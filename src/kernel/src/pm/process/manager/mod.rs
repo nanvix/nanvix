@@ -1000,8 +1000,9 @@ impl ProcessManager {
     /// Atomically installs the temporary blocked-signal mask for a `sigsuspend()` and records the
     /// mask to reinstate once the call completes.
     ///
-    /// The previous mask is saved so that `sigreturn()` restores it after the interrupting handler
-    /// runs, matching the POSIX requirement that `sigsuspend()` leave the mask unchanged on return.
+    /// The previous mask is transferred to the interrupting signal's frame so that `sigreturn()`
+    /// restores it after that handler runs, independently of any nested handlers or suspensions.
+    /// This matches the POSIX requirement that `sigsuspend()` leave the mask unchanged on return.
     /// Signals that can never be blocked (`SIGKILL`/`SIGSTOP`) are cleared from the installed mask.
     /// The caller must evaluate pending default actions and caught signals under the temporary mask
     /// before sleeping.

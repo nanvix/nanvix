@@ -360,7 +360,7 @@ fn receive_expected_lifecycle(
 ///
 /// The local process-manager fixture, or [`None`] if its resources could not be prepared.
 ///
-fn new_user_process_manager() -> Option<ProcessManager> {
+pub(super) fn new_user_process_manager() -> Option<ProcessManager> {
     new_process_manager_running(ProcessIdentifier::from(1), ProcessIdentifier::KERNEL)
 }
 
@@ -2879,6 +2879,7 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_pending_default_signal_respects_target_masks);
     passed &= run_test!(test_blocked_job_control_discards_opposite_pending);
     passed &= run_test!(test_rendezvous_mask_reconciles_pending_defaults);
+    passed &= super::signal::test();
     passed &= run_test!(test_ipc_precedes_newer_lifecycle);
     passed &= run_test!(test_lifecycle_precedes_newer_ipc_after_failed_wakeup);
     passed &= run_test!(test_other_thread_ipc_does_not_block_lifecycle);

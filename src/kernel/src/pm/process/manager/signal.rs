@@ -25,6 +25,11 @@
 //! `sigreturn()` reverses the process: it validates the on-stack frame, restores the saved context,
 //! FPU state, and mask, and resumes the interrupted instruction stream.
 //!
+//! A pending `sigsuspend()` transfers its original mask into the first successfully built signal
+//! frame, leaving the temporary mask in effect for the handler. Nested frames then save their own
+//! entry masks, so each return restores only its interrupted context's mask. If no restorer is
+//! registered, delivery retains the pending signal and undoes any pending suspension's mask.
+//!
 //! [`sigframe`]: crate::pm::process::state::sigframe
 //!
 
@@ -113,7 +118,7 @@ use ::sys::{
 ///
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignalDeliveryOutcome {
-    /// No deliverable signal was pending; the thread resumes normally.
+    /// No signal was delivered; the thread resumes normally.
     None,
     /// A signal frame was built and the thread was redirected to its handler.
     Delivered,
@@ -542,12 +547,9 @@ impl ProcessManager {
             Some(restorer) => restorer.into_raw_value(),
             None => {
                 error!("no signal restorer registered (pid={pid:?}, signum={signum})");
-                self.get_running_mut()
-                    .state_mut()
-                    .signals_mut()
-                    .clear_pending(signum);
-                if let Some(mut thread) = self.get_running_mut().find_thread_mut(tid) {
-                    thread.thread_state_mut().clear_pending(signum);
+                if let Err(error) = self.restore_sigsuspend_mask(tid) {
+                    error!("failed to restore suspended mask (tid={tid:?}, error={error:?})");
+                    return SignalDeliveryOutcome::Escalate;
                 }
                 return SignalDeliveryOutcome::None;
             },
@@ -752,7 +754,8 @@ impl ProcessManager {
     ///
     /// The caller is responsible for snapshotting the interrupted context into `cpu`, redirecting
     /// the interrupted thread into the handler, and committing the blocked-mask and pending-set
-    /// changes; this method only writes the frame to user space.
+    /// changes. A pending suspension's saved mask is transferred to the frame only after every
+    /// write succeeds, so nested handlers cannot consume or overwrite that restoration.
     ///
     /// # Parameters
     ///
@@ -760,7 +763,8 @@ impl ProcessManager {
     /// - `tid`: Identifier of the running (target) thread.
     /// - `owner_tid`: Identifier of the thread that currently owns the live FPU.
     /// - `cpu`: Snapshot of the interrupted CPU context saved into the frame.
-    /// - `blocked`: The blocked mask in effect before delivery, saved into the frame.
+    /// - `blocked`: The blocked mask in effect before delivery, saved into the frame unless a
+    ///   pending `sigsuspend()` supplies its original mask.
     /// - `signum`: The signal being delivered (1-based).
     /// - `sa_flags`: The handler flags (consulted for `SA_SIGINFO`).
     /// - `restorer`: Address of the user-space restorer trampoline used as the handler's return
@@ -807,9 +811,15 @@ impl ProcessManager {
         // Capture the FPU state of the interrupted thread.
         let fpu: [u8; FPU_AREA_SIZE] = self.snapshot_thread_fpu(tid, owner_tid == tid);
 
-        // Build the frame, saving the mask that was in effect before delivery.
+        // The frame owns restoration; the handler still runs under the temporary suspension mask.
+        let restore_mask: u64 = self
+            .get_running()
+            .find_thread(tid)?
+            .thread_state()
+            .saved_blocked()
+            .unwrap_or(blocked);
         let has_siginfo: bool = (sa_flags & SA_SIGINFO) != 0;
-        let frame: SigFrame = build_frame(cpu, blocked, fpu, signum, has_siginfo);
+        let frame: SigFrame = build_frame(cpu, restore_mask, fpu, signum, has_siginfo);
 
         // Copy the save area to user space.
         if self
@@ -851,6 +861,11 @@ impl ProcessManager {
         {
             return None;
         }
+
+        self.get_running_mut()
+            .find_thread_mut(tid)?
+            .thread_state_mut()
+            .take_saved_blocked();
 
         Some((layout.frame_top, info_ptr, ctx_ptr))
     }
@@ -970,18 +985,11 @@ impl ProcessManager {
             Err(_) => return Err(SigReturnFailure::Forged),
         };
 
-        // Restore the blocked mask and FPU state, then rewrite the trap frame to resume. If a
-        // `sigsuspend()` is unwinding through this return, reinstate the mask it saved (restoring
-        // the pre-suspend mask now that its interrupting handler has run) instead of the frame's
-        // saved mask.
+        // Each frame owns its restoration, including the mask from an interrupted sigsuspend().
         {
             if let Some(mut thread) = self.get_running_mut().find_thread_mut(tid) {
                 let state = thread.thread_state_mut();
-                let restored_blocked: u64 = match state.take_saved_blocked() {
-                    Some(saved) => saved & !UNBLOCKABLE,
-                    None => frame.blocked & !UNBLOCKABLE,
-                };
-                state.set_blocked(restored_blocked);
+                state.set_blocked(frame.blocked & !UNBLOCKABLE);
             }
         }
         self.restore_thread_fpu(tid, owner_tid == tid, &frame.fpu);
@@ -1030,3 +1038,14 @@ impl ProcessManager {
         }
     }
 }
+
+//==================================================================================================
+// Tests
+//==================================================================================================
+
+#[cfg(feature = "test")]
+#[path = "signal_test.rs"]
+mod signal_test;
+
+#[cfg(feature = "test")]
+pub(super) use signal_test::test;
