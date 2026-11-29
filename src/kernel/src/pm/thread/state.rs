@@ -102,11 +102,11 @@ pub struct ThreadState {
     pending: u64,
     /// Wrapping count of caught signals committed for delivery to this thread.
     signal_epoch: u32,
-    /// Mask to restore once a pending `sigsuspend()` completes.
+    /// Original mask awaiting transfer to the frame that interrupts a pending `sigsuspend()`.
     ///
     /// Set by `sigsuspend()` to the mask in effect before it installed its temporary mask. When
-    /// present, `sigreturn()` restores it (instead of the frame's saved mask) so the original mask
-    /// is reinstated after the interrupting handler runs.
+    /// present, signal delivery saves it in the first successfully built frame and clears this
+    /// slot. Each nested handler then restores its own frame's mask independently.
     saved_blocked: Option<u64>,
     /// Interrupted blocking kernel call awaiting an `SA_RESTART` decision, if any.
     ///
@@ -515,11 +515,20 @@ impl ThreadState {
     ///
     /// # Description
     ///
-    /// Takes the mask to restore once a pending `sigsuspend()` completes, clearing it.
+    /// Returns the original mask awaiting a pending `sigsuspend()`'s interrupting signal frame.
+    ///
+    pub(crate) fn saved_blocked(&self) -> Option<u64> {
+        self.saved_blocked
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Takes the original mask after a signal frame is built or a pending `sigsuspend()` fails.
     ///
     /// # Returns
     ///
-    /// The saved mask, or [`None`] if no `sigsuspend()` is in progress.
+    /// The saved mask, or [`None`] if no suspension is awaiting delivery.
     ///
     pub(crate) fn take_saved_blocked(&mut self) -> Option<u64> {
         self.saved_blocked.take()
