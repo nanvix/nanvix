@@ -164,6 +164,26 @@ pub fn now() -> SystemTime {
         return time;
     }
 
+    tick_time()
+}
+
+///
+/// # Description
+///
+/// Returns monotonic time since VM boot without applying the wall-clock offset.
+///
+/// Snapshot restore preserves this timeline; unavailable pvclock falls back to timer ticks.
+///
+pub fn monotonic() -> SystemTime {
+    #[cfg(feature = "microvm")]
+    if let Some(time) = pvclock::monotonic() {
+        return time;
+    }
+
+    tick_time()
+}
+
+fn tick_time() -> SystemTime {
     // Fallback: PIT-based tick counting.
     #[cfg(feature = "pit")]
     let timer_freq: u32 = crate::hal::platform::pit::get_timer_frequency();
@@ -179,7 +199,7 @@ pub fn now() -> SystemTime {
         None => {
             // SAFETY: This should not happen because `ticks` should be always in a valid range of `SystemTime`.
             unreachable!(
-                "now(): failed to get system time (major_ticks={major_ticks:?}, \
+                "tick_time(): failed to get system time (major_ticks={major_ticks:?}, \
                  minor_ticks={minor_ticks:?}, timer_freq={timer_freq:?})"
             )
         },

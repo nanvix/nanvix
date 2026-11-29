@@ -13,25 +13,30 @@
 // Imports
 //==================================================================================================
 
+extern crate alloc;
 extern crate libc_string;
 extern crate nvx;
 extern crate nvx_crt0;
 
-use ::core::sync::atomic::Ordering;
-use ::sys::error::{
-    Error,
-    ErrorCode,
+use ::core::{
+    sync::atomic::Ordering,
+    time::Duration,
+};
+use ::sys::{
+    error::{
+        Error,
+        ErrorCode,
+    },
+    time::SystemTime,
 };
 
 //==================================================================================================
 // Constants
 //==================================================================================================
 
-/// Sentinel exit-code returned after the post-snapshot region completes. The integration test
-/// asserts that both the snapshot-save phase and the snapshot-restore phase observe this
-/// code; a broken restore path bypasses the post-snapshot region and the guest exits with
-/// `0` instead. `BrokenPipe` (POSIX `EPIPE` = 32) is used because it is unlikely to surface
-/// elsewhere in this workload.
+/// Sentinel exit-code returned after the restored guest validates its clocks. The save phase
+/// exits with zero in the VMM, before the snapshot call returns. `BrokenPipe` (POSIX `EPIPE` = 32)
+/// distinguishes successful restore from that host-side exit.
 const SNAPSHOT_RESTORE_SENTINEL: ErrorCode = ErrorCode::BrokenPipe;
 
 /// Flag passed by the test harness to request that the workload trigger a snapshot.
@@ -41,6 +46,9 @@ const SNAPSHOT_FLAG: &[u8] = b"--snapshot";
 /// `pm::snapshot()` returns, so any clean host exit must originate from the snapshot-completion
 /// path rather than guest termination.
 const NO_EXIT_FLAG: &[u8] = b"--no-exit";
+
+/// The snapshot-restore executor waits two seconds before restoring.
+const MIN_SNAPSHOT_AGE: Duration = Duration::from_secs(1);
 
 //==================================================================================================
 // Standalone Functions
@@ -96,10 +104,9 @@ fn has_flag(flag: &[u8]) -> bool {
 /// flag it exits successfully (`Ok(())`) so the workload can also be used in non-snapshot
 /// configurations.
 ///
-/// `pm::snapshot()` returns in both the snapshot-creation run (after the VMM saves state and
-/// resumes the guest) and in the snapshot-restore run (after the VMM loads state and resumes
-/// the guest). Both runs therefore execute the post-snapshot region and exit with the
-/// sentinel, which is what the `snapshot-restore` executor in nanvix-test asserts.
+/// Only the restored guest returns from `pm::snapshot()`. It checks that monotonic time has not
+/// decreased and that wall-clock time includes the delay imposed by the snapshot-restore executor,
+/// then exits with the sentinel.
 ///
 #[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
@@ -107,6 +114,7 @@ pub fn main() -> Result<(), Error> {
         return Ok(());
     }
 
+    let (before, monotonic_before): (SystemTime, SystemTime) = sample_clocks()?;
     ::sys::kcall::pm::snapshot()?;
 
     if should_loop_after_snapshot() {
@@ -116,5 +124,29 @@ pub fn main() -> Result<(), Error> {
         }
     }
 
+    let (after, monotonic_after): (SystemTime, SystemTime) = sample_clocks()?;
+    let elapsed: Duration = after
+        .checked_sub(&before)
+        .expect("wall clock went backwards");
+    let monotonic_elapsed: Duration = monotonic_after
+        .checked_sub(&monotonic_before)
+        .expect("monotonic clock decreased across restore");
+    let snapshot_age: Duration = elapsed
+        .checked_sub(monotonic_elapsed)
+        .expect("wall clock must advance at least as far as monotonic time");
+    assert!(snapshot_age >= MIN_SNAPSHOT_AGE, "only wall clock must include the snapshot's age");
+
     Err(Error::new(SNAPSHOT_RESTORE_SENTINEL, "post-snapshot region executed"))
+}
+
+/// Records the guest clock for host-side comparison with the restore time.
+fn sample_clocks() -> Result<(SystemTime, SystemTime), Error> {
+    let mut realtime: SystemTime = SystemTime::default();
+    let mut monotonic: SystemTime = SystemTime::default();
+    ::sys::kcall::pm::__kcall_getmonotonic(&mut monotonic)?;
+    ::sys::kcall::pm::__kcall_gettime(&mut realtime)?;
+    let message =
+        alloc::format!("snapshot clocks: realtime={realtime:?}, monotonic={monotonic:?}\n");
+    ::sys::kcall::debug::__kcall_debug(message.as_ptr(), message.len())?;
+    Ok((realtime, monotonic))
 }

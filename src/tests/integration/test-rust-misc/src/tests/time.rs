@@ -30,6 +30,9 @@ use ::syscall::{
 // Standalone Functions
 //==================================================================================================
 
+/// Epoch seconds at 2025-01-01, well beyond the uptime of a test VM.
+const MIN_REALTIME_SECONDS: i64 = 1_735_689_600;
+
 /// Runs all time-related tests.
 pub fn run() -> Result<(), Error> {
     test_clock_getres()?;
@@ -110,7 +113,19 @@ fn test_clock_gettime() -> Result<(), Error> {
         };
         time::clock_gettime(CLOCK_MONOTONIC, &mut Some(&mut ts))?;
         assert!(ts.tv_sec >= 0, "clock_gettime(CLOCK_MONOTONIC): tv_sec must be non-negative");
+        assert!(ts.tv_sec < MIN_REALTIME_SECONDS, "CLOCK_MONOTONIC must return uptime, not UTC");
         assert!(ts.tv_nsec >= 0, "clock_gettime(CLOCK_MONOTONIC): tv_nsec must be non-negative");
+        assert!(ts.tv_nsec < 1_000_000_000, "CLOCK_MONOTONIC: nanoseconds must be normalized");
+
+        for _ in 0..100 {
+            let previous = ts;
+            time::clock_gettime(CLOCK_MONOTONIC, &mut Some(&mut ts))?;
+            assert!(
+                ts.tv_sec > previous.tv_sec
+                    || (ts.tv_sec == previous.tv_sec && ts.tv_nsec >= previous.tv_nsec),
+                "CLOCK_MONOTONIC must not decrease"
+            );
+        }
     }
 
     // Get the current time of the real-time clock and check the result.
@@ -120,8 +135,9 @@ fn test_clock_gettime() -> Result<(), Error> {
             tv_nsec: 0,
         };
         time::clock_gettime(CLOCK_REALTIME, &mut Some(&mut ts))?;
-        assert!(ts.tv_sec >= 0, "clock_gettime(CLOCK_REALTIME): tv_sec must be non-negative");
+        assert!(ts.tv_sec > MIN_REALTIME_SECONDS, "CLOCK_REALTIME must return a current UTC date");
         assert!(ts.tv_nsec >= 0, "clock_gettime(CLOCK_REALTIME): tv_nsec must be non-negative");
+        assert!(ts.tv_nsec < 1_000_000_000, "CLOCK_REALTIME: nanoseconds must be normalized");
     }
 
     // Get the current time of the process CPU-time clock and check the result.

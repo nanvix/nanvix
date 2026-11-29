@@ -28,11 +28,16 @@ fn do_gettime(
     pm: &mut ProcessManager,
     pid: ProcessIdentifier,
     buffer_addr: VirtualAddress,
+    monotonic: bool,
 ) -> Result<(), Error> {
     trace!("pid={pid:?}, buffer_addr={buffer_addr:?}");
 
     // Get system time.
-    let now: SystemTime = clock::now();
+    let now: SystemTime = if monotonic {
+        clock::monotonic()
+    } else {
+        clock::now()
+    };
 
     // Copy system time to user space.
     pm.vmcopy_to_user(
@@ -52,13 +57,14 @@ fn do_gettime(
 ///
 /// - `pid`: Identifier of the calling process.
 /// - `arg0`: The address of the buffer where the system time should be stored.
+/// - `monotonic`: Whether to read uptime instead of wall-clock time.
 ///
 /// # Returns
 ///
 /// If successful, `gettime` returns `KcallResult::Success`. Otherwise it returns a
 /// `KcallResult::Error` to indicate the error.
 ///
-pub fn gettime(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
+pub fn gettime(pid: ProcessIdentifier, arg0: u32, monotonic: bool) -> KcallResult {
     // SAFETY: the process manager is initialized and access is synchronized.
     let pm: &mut ProcessManager = unsafe { ProcessManager::get_mut() };
 
@@ -66,7 +72,7 @@ pub fn gettime(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
     let buffer_addr: VirtualAddress = VirtualAddress::new(arg0 as usize);
 
     // Get system time and parse result.
-    match do_gettime(pm, pid, buffer_addr) {
+    match do_gettime(pm, pid, buffer_addr, monotonic) {
         Ok(()) => KcallResult::ok(),
         Err(error) => KcallResult::Error(error.code.into()),
     }

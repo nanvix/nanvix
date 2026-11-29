@@ -54,7 +54,11 @@ pub fn clock_gettime(clock_id: clockid_t, tp: &mut Option<&mut timespec>) -> Res
         CLOCK_MONOTONIC | CLOCK_REALTIME => {
             // Get system time and store it in the provided timespec structure.
             let mut now: SystemTime = SystemTime::default();
-            ::sys::kcall::pm::__kcall_gettime(&mut now)?;
+            if clock_id == CLOCK_MONOTONIC {
+                ::sys::kcall::pm::__kcall_getmonotonic(&mut now)?;
+            } else {
+                ::sys::kcall::pm::__kcall_gettime(&mut now)?;
+            }
             ::syslog::debug!("clock_gettime(): now={:?}", now);
             if let Some(tp) = tp {
                 tp.tv_sec = now.seconds() as time_t;
