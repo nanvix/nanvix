@@ -7,7 +7,6 @@
 
 mod clock_getres;
 mod clock_gettime;
-pub(crate) mod cpu_clock;
 mod nanosleep;
 
 //==================================================================================================

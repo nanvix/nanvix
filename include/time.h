@@ -16,7 +16,6 @@
 
 #include <stddef.h>
 #include <locale.h>
-#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -120,7 +119,6 @@ extern size_t strftime_l(char *s, size_t max, const char *format,
 extern int clock_gettime(clockid_t clock_id, struct timespec *tp);
 extern int clock_getres(clockid_t clock_id, struct timespec *res);
 extern int clock_settime(clockid_t clock_id, const struct timespec *tp);
-extern int clock_getcpuclockid(pid_t pid, clockid_t *clock_id);
 extern int nanosleep(const struct timespec *req, struct timespec *rem);
 
 /*==================================================================================================

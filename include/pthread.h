@@ -109,7 +109,6 @@ extern void pthread_exit(void *retval);
 extern pthread_t pthread_self(void);
 extern int pthread_equal(pthread_t thread1, pthread_t thread2);
 extern int pthread_getschedparam(pthread_t thread, int *policy, struct sched_param *param);
-extern int pthread_getcpuclockid(pthread_t thread, clockid_t *clock_id);
 extern int pthread_setcancelstate(int state, int *oldstate);
 extern int pthread_setcanceltype(int type_, int *oldtype);
 extern void pthread_testcancel(void);
