@@ -5,18 +5,17 @@
 // Imports
 //==================================================================================================
 
-use crate::unistd;
-use ::sys::{
-    error::ErrorCode,
-    pm::ProcessIdentifier,
+use crate::{
+    time::cpu_clock,
+    unistd,
 };
+use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::c_int,
     sys_types::{
         clockid_t,
         pid_t,
     },
-    time::clock_ids::CLOCK_PROCESS_CPUTIME_ID,
 };
 use ::syslog::trace_syscall;
 
@@ -27,8 +26,9 @@ use ::syslog::trace_syscall;
 ///
 /// # Description
 ///
-/// Gets the identifier of the CPU-time clock of a process. Only the CPU-time clock of the calling
-/// process can be read, so other processes are rejected.
+/// Gets the identifier of the CPU-time clock of a process. The identifier names that process, even
+/// if it is later used by another process (for instance, a child created by `fork()`). Only the
+/// CPU-time clock of the calling process can be read, so other processes are rejected.
 ///
 /// # Parameters
 ///
@@ -37,14 +37,16 @@ use ::syslog::trace_syscall;
 ///
 /// # Return Value
 ///
-/// On success, this function stores `CLOCK_PROCESS_CPUTIME_ID` in `clock_id` and returns zero.
-/// Otherwise, it returns an error number and leaves `clock_id` unchanged.
+/// On success, this function stores the identifier of the CPU-time clock of the calling process in
+/// `clock_id` and returns zero. Otherwise, it returns an error number and leaves `clock_id`
+/// unchanged.
 ///
 /// # Errors
 ///
 /// - [`ErrorCode::BadAddress`] if `clock_id` is null.
 /// - [`ErrorCode::NoSuchProcess`] if `pid` is negative.
 /// - [`ErrorCode::OperationNotPermitted`] if `pid` identifies another process.
+/// - [`ErrorCode::ValueOutOfRange`] if the identifier of the calling process cannot be encoded.
 ///
 /// # Safety
 ///
@@ -64,19 +66,22 @@ pub unsafe extern "C" fn clock_getcpuclockid(pid: pid_t, clock_id: *mut clockid_
     if pid < 0 {
         return ErrorCode::NoSuchProcess.get();
     }
-    if pid != 0 {
-        let self_pid: ProcessIdentifier = match unistd::getpid() {
-            Ok(self_pid) => self_pid,
-            Err(error) => {
-                ::syslog::warn!("clock_getcpuclockid(): {error:?} (pid={pid:?})");
-                return error.code.get();
-            },
-        };
-        if pid_t::from(self_pid) != pid {
-            return ErrorCode::OperationNotPermitted.get();
-        }
+    let self_pid: pid_t = match unistd::getpid() {
+        Ok(self_pid) => pid_t::from(self_pid),
+        Err(error) => {
+            ::syslog::warn!("clock_getcpuclockid(): {error:?} (pid={pid:?})");
+            return error.code.get();
+        },
+    };
+    if pid != 0 && pid != self_pid {
+        return ErrorCode::OperationNotPermitted.get();
     }
 
-    *clock_id = CLOCK_PROCESS_CPUTIME_ID;
-    0
+    match cpu_clock::process_clock_id(self_pid) {
+        Some(id) => {
+            *clock_id = id;
+            0
+        },
+        None => ErrorCode::ValueOutOfRange.get(),
+    }
 }

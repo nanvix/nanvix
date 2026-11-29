@@ -88,13 +88,16 @@ static void test_cputime_clocks(void)
     assert(ticks <= (read_clock_ns(CLOCK_PROCESS_CPUTIME_ID) / (1000000000LL / CLOCKS_PER_SEC)));
     assert(ticks >= (SPIN_CPU_NS / (1000000000LL / CLOCKS_PER_SEC)));
 
-    // clock_getcpuclockid() names the CPU-time clock of the calling process only.
+    // clock_getcpuclockid() names the CPU-time clock of the calling process, which is readable.
     clockid_t clock_id = 0;
     assert(clock_getcpuclockid(0, &clock_id) == 0);
-    assert(clock_id == CLOCK_PROCESS_CPUTIME_ID);
-    clock_id = 0;
-    assert(clock_getcpuclockid(getpid(), &clock_id) == 0);
-    assert(clock_id == CLOCK_PROCESS_CPUTIME_ID);
+    clockid_t self_clock_id = 0;
+    assert(clock_getcpuclockid(getpid(), &self_clock_id) == 0);
+    assert(self_clock_id == clock_id);
+    assert(read_clock_ns(clock_id) >= SPIN_CPU_NS);
+    struct timespec res = {0};
+    assert(clock_getres(clock_id, &res) == 0);
+    assert(res.tv_sec > 0 || res.tv_nsec > 0);
     assert(clock_getcpuclockid(-1, &clock_id) == ESRCH);
 
     // The process CPU-time clocks option is reported at runtime.

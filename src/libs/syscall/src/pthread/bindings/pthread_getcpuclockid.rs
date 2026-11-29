@@ -5,6 +5,7 @@
 // Imports
 //==================================================================================================
 
+use crate::time::cpu_clock;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::c_int,
@@ -12,7 +13,6 @@ use ::sysapi::{
         clockid_t,
         pthread_t,
     },
-    time::clock_ids::CLOCK_THREAD_CPUTIME_ID,
 };
 use ::syslog::trace_libcall;
 
@@ -23,8 +23,9 @@ use ::syslog::trace_libcall;
 ///
 /// # Description
 ///
-/// Gets the identifier of the CPU-time clock of a thread. Only the CPU-time clock of the calling
-/// thread can be read, so other threads are rejected and `_POSIX_THREAD_CPUTIME` is not advertised.
+/// Gets the identifier of the CPU-time clock of a thread. The identifier names that thread, even if
+/// it is later used by another thread. Only the CPU-time clock of the calling thread can be read,
+/// so other threads are rejected and `_POSIX_THREAD_CPUTIME` is not advertised.
 ///
 /// # Parameters
 ///
@@ -33,13 +34,15 @@ use ::syslog::trace_libcall;
 ///
 /// # Return Value
 ///
-/// On success, this function stores `CLOCK_THREAD_CPUTIME_ID` in `clock_id` and returns zero.
-/// Otherwise, it returns an error number and leaves `clock_id` unchanged.
+/// On success, this function stores the identifier of the CPU-time clock of the calling thread in
+/// `clock_id` and returns zero. Otherwise, it returns an error number and leaves `clock_id`
+/// unchanged.
 ///
 /// # Errors
 ///
 /// - [`ErrorCode::InvalidArgument`] if `clock_id` is null.
 /// - [`ErrorCode::OperationNotSupported`] if `thread` is not the calling thread.
+/// - [`ErrorCode::ValueOutOfRange`] if the identifier of `thread` cannot be encoded.
 ///
 /// # Safety
 ///
@@ -64,6 +67,11 @@ pub unsafe extern "C" fn pthread_getcpuclockid(
         return ErrorCode::OperationNotSupported.get();
     }
 
-    *clock_id = CLOCK_THREAD_CPUTIME_ID;
-    0
+    match cpu_clock::thread_clock_id(thread) {
+        Some(id) => {
+            *clock_id = id;
+            0
+        },
+        None => ErrorCode::ValueOutOfRange.get(),
+    }
 }
