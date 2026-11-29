@@ -167,10 +167,11 @@ fn encode(target: c_int, kind: clockid_t) -> Option<clockid_t> {
     if target < 0 {
         return None;
     }
+    // Negate before scaling, so the most negative identifier remains representable.
     target
         .checked_add(1)?
-        .checked_mul(KIND_SCALE)?
         .checked_neg()?
+        .checked_mul(KIND_SCALE)?
         .checked_add(kind)
 }
 
