@@ -841,6 +841,19 @@ impl ProcessManager {
     ///
     /// # Description
     ///
+    /// Returns the CPU time consumed by the running process and by its running thread, up to now.
+    ///
+    /// # Returns
+    ///
+    /// A tuple with the CPU time of the process and of the thread, in nanoseconds.
+    ///
+    pub fn get_cpu_times_ns(&mut self) -> (u64, u64) {
+        self.get_running_mut().cpu_times_ns()
+    }
+
+    ///
+    /// # Description
+    ///
     /// Gets and/or sets the disposition of a signal for a target process.
     ///
     /// The previous disposition is always captured (for the `oldact` return) before the new

@@ -19,6 +19,7 @@ use crate::{
     },
     pm::{
         self,
+        ClockSource,
         InterruptReason,
         KcallRestart,
         ProcessManager,
@@ -114,8 +115,10 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
         // Handle `pmio_write()` locally.
         KcallNumber::WritePmio => io::pmio_write(pid, arg0, arg1, arg2),
         // Handle `gettime()` locally.
-        KcallNumber::GetTime => pm::gettime(pid, arg0, false),
-        KcallNumber::GetMonotonicTime => pm::gettime(pid, arg0, true),
+        KcallNumber::GetTime => pm::gettime(pid, arg0, ClockSource::Realtime),
+        KcallNumber::GetMonotonicTime => pm::gettime(pid, arg0, ClockSource::Monotonic),
+        KcallNumber::GetProcessCpuTime => pm::gettime(pid, arg0, ClockSource::ProcessCpuTime),
+        KcallNumber::GetThreadCpuTime => pm::gettime(pid, arg0, ClockSource::ThreadCpuTime),
         // Handle `debug()` locally.
         KcallNumber::Debug => debug::debug(pid, arg0, arg1),
         // Handle `mmap()` locally.

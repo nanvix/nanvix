@@ -1159,6 +1159,42 @@ pub fn __kcall_getmonotonic(buffer: &mut SystemTime) -> Result<(), Error> {
     gettime(buffer, KcallNumber::GetMonotonicTime)
 }
 
+///
+/// # Description
+///
+/// Gets the CPU time consumed by all threads of the calling process, including terminated ones.
+///
+/// # Parameters
+///
+/// - `buffer`: Buffer receiving the consumed seconds and fractional nanoseconds.
+///
+/// # Returns
+///
+/// Returns empty on success, or an error if the kernel cannot write the buffer.
+///
+#[unsafe(no_mangle)]
+pub fn __kcall_get_process_cputime(buffer: &mut SystemTime) -> Result<(), Error> {
+    gettime(buffer, KcallNumber::GetProcessCpuTime)
+}
+
+///
+/// # Description
+///
+/// Gets the CPU time consumed by the calling thread.
+///
+/// # Parameters
+///
+/// - `buffer`: Buffer receiving the consumed seconds and fractional nanoseconds.
+///
+/// # Returns
+///
+/// Returns empty on success, or an error if the kernel cannot write the buffer.
+///
+#[unsafe(no_mangle)]
+pub fn __kcall_get_thread_cputime(buffer: &mut SystemTime) -> Result<(), Error> {
+    gettime(buffer, KcallNumber::GetThreadCpuTime)
+}
+
 fn gettime(buffer: &mut SystemTime, number: KcallNumber) -> Result<(), Error> {
     let result: i64 = kcall1!(number.into(), buffer as *mut SystemTime as usize as u32);
 

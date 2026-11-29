@@ -26,6 +26,7 @@ pub mod pthread_condattr_setclock;
 pub mod pthread_condattr_setpshared;
 pub mod pthread_create;
 pub mod pthread_getattr_np;
+pub mod pthread_getcpuclockid;
 pub mod pthread_getschedparam;
 pub mod pthread_getspecific;
 pub mod pthread_join;

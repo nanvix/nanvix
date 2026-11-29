@@ -5,10 +5,7 @@
 // Imports
 //==================================================================================================
 
-use ::sys::error::{
-    Error,
-    ErrorCode,
-};
+use ::sys::error::Error;
 use ::sysapi::{
     sys_times::tms,
     time::{
@@ -66,38 +63,16 @@ fn test_clock_getres() -> Result<(), Error> {
         assert!(res.tv_nsec >= 0, "clock_getres(CLOCK_REALTIME): tv_nsec must be non-negative");
     }
 
-    // Get the resolution of the process CPU-time clock and check the result.
-    {
+    // Get the resolution of the CPU-time clocks and check the result.
+    for clock_id in [CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID] {
         let mut res = timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        let result = time::clock_getres(CLOCK_PROCESS_CPUTIME_ID, &mut Some(&mut res));
-        match result {
-            Err(e) => assert_eq!(
-                e.code,
-                ErrorCode::OperationNotSupported,
-                "clock_getres(CLOCK_PROCESS_CPUTIME_ID): expected OperationNotSupported"
-            ),
-            Ok(()) => panic!("clock_getres(CLOCK_PROCESS_CPUTIME_ID) should have failed"),
-        }
-    }
-
-    // Get the resolution of the thread CPU-time clock and check the result.
-    {
-        let mut res = timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let result = time::clock_getres(CLOCK_THREAD_CPUTIME_ID, &mut Some(&mut res));
-        match result {
-            Err(e) => assert_eq!(
-                e.code,
-                ErrorCode::OperationNotSupported,
-                "clock_getres(CLOCK_THREAD_CPUTIME_ID): expected OperationNotSupported"
-            ),
-            Ok(()) => panic!("clock_getres(CLOCK_THREAD_CPUTIME_ID) should have failed"),
-        }
+        time::clock_getres(clock_id, &mut Some(&mut res))?;
+        assert!(res.tv_sec >= 0, "clock_getres({clock_id}): tv_sec must be non-negative");
+        assert!(res.tv_sec > 0 || res.tv_nsec > 0, "clock_getres({clock_id}): must be non-zero");
+        assert!(res.tv_nsec < 1_000_000_000, "clock_getres({clock_id}): must be normalized");
     }
 
     Ok(())
@@ -140,37 +115,25 @@ fn test_clock_gettime() -> Result<(), Error> {
         assert!(ts.tv_nsec < 1_000_000_000, "CLOCK_REALTIME: nanoseconds must be normalized");
     }
 
-    // Get the current time of the process CPU-time clock and check the result.
-    {
+    // Get the current time of the CPU-time clocks and check that they never decrease.
+    for clock_id in [CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID] {
         let mut ts = timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        let result = time::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut Some(&mut ts));
-        match result {
-            Err(e) => assert_eq!(
-                e.code,
-                ErrorCode::OperationNotSupported,
-                "clock_gettime(CLOCK_PROCESS_CPUTIME_ID): expected OperationNotSupported"
-            ),
-            Ok(()) => panic!("clock_gettime(CLOCK_PROCESS_CPUTIME_ID) should have failed"),
-        }
-    }
+        time::clock_gettime(clock_id, &mut Some(&mut ts))?;
+        assert!(ts.tv_sec >= 0, "clock_gettime({clock_id}): tv_sec must be non-negative");
+        assert!(ts.tv_nsec >= 0, "clock_gettime({clock_id}): tv_nsec must be non-negative");
+        assert!(ts.tv_nsec < 1_000_000_000, "clock_gettime({clock_id}): must be normalized");
 
-    // Get the current time of the thread CPU-time clock and check the result.
-    {
-        let mut ts = timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let result = time::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut Some(&mut ts));
-        match result {
-            Err(e) => assert_eq!(
-                e.code,
-                ErrorCode::OperationNotSupported,
-                "clock_gettime(CLOCK_THREAD_CPUTIME_ID): expected OperationNotSupported"
-            ),
-            Ok(()) => panic!("clock_gettime(CLOCK_THREAD_CPUTIME_ID) should have failed"),
+        for _ in 0..100 {
+            let previous = ts;
+            time::clock_gettime(clock_id, &mut Some(&mut ts))?;
+            assert!(
+                ts.tv_sec > previous.tv_sec
+                    || (ts.tv_sec == previous.tv_sec && ts.tv_nsec >= previous.tv_nsec),
+                "clock_gettime({clock_id}): CPU time must not decrease"
+            );
         }
     }
 

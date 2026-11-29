@@ -51,13 +51,16 @@ pub fn clock_gettime(clock_id: clockid_t, tp: &mut Option<&mut timespec>) -> Res
     ::syslog::trace!("clock_gettime(): clock_id={:?}, tp={:?}", clock_id, tp);
 
     match clock_id {
-        CLOCK_MONOTONIC | CLOCK_REALTIME => {
-            // Get system time and store it in the provided timespec structure.
+        CLOCK_MONOTONIC | CLOCK_REALTIME | CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
+            // Read the clock and store its time in the provided timespec structure.
             let mut now: SystemTime = SystemTime::default();
-            if clock_id == CLOCK_MONOTONIC {
-                ::sys::kcall::pm::__kcall_getmonotonic(&mut now)?;
-            } else {
-                ::sys::kcall::pm::__kcall_gettime(&mut now)?;
+            match clock_id {
+                CLOCK_MONOTONIC => ::sys::kcall::pm::__kcall_getmonotonic(&mut now)?,
+                CLOCK_PROCESS_CPUTIME_ID => {
+                    ::sys::kcall::pm::__kcall_get_process_cputime(&mut now)?
+                },
+                CLOCK_THREAD_CPUTIME_ID => ::sys::kcall::pm::__kcall_get_thread_cputime(&mut now)?,
+                _ => ::sys::kcall::pm::__kcall_gettime(&mut now)?,
             }
             ::syslog::debug!("clock_gettime(): now={:?}", now);
             if let Some(tp) = tp {
@@ -66,11 +69,6 @@ pub fn clock_gettime(clock_id: clockid_t, tp: &mut Option<&mut timespec>) -> Res
             }
 
             Ok(())
-        },
-        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
-            let reason: &str = "unsupported clock id";
-            ::syslog::warn!("clock_gettime(): {} (clock_id={:?}, tp={:x?})", reason, clock_id, tp);
-            Err(Error::new(ErrorCode::OperationNotSupported, reason))
         },
 
         clock_id => {

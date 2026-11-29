@@ -331,6 +331,8 @@ pub struct ProcessState {
     /// the scheduler — none of its threads run — until it is continued, modelling the POSIX
     /// *stopped* state without a dedicated scheduling list.
     stopped: bool,
+    /// CPU time charged to all threads of the process, including terminated ones, in nanoseconds.
+    cpu_time_ns: u64,
 }
 
 impl ProcessState {
@@ -356,11 +358,38 @@ impl ProcessState {
             pending_exit_status: None,
             signals: SignalControl::default(),
             stopped: false,
+            cpu_time_ns: 0,
         }
     }
 
     pub fn pid(&self) -> ProcessIdentifier {
         self.pid
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the CPU time charged to the process.
+    ///
+    /// # Returns
+    ///
+    /// The CPU time charged to all threads of the process, in nanoseconds.
+    ///
+    pub fn cpu_time_ns(&self) -> u64 {
+        self.cpu_time_ns
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Adds CPU time charged to one of the threads of the process.
+    ///
+    /// # Parameters
+    ///
+    /// - `elapsed_ns`: CPU time to add, in nanoseconds.
+    ///
+    pub(super) fn add_cpu_time_ns(&mut self, elapsed_ns: u64) {
+        self.cpu_time_ns = self.cpu_time_ns.saturating_add(elapsed_ns);
     }
 
     pub fn ppid(&self) -> ProcessIdentifier {

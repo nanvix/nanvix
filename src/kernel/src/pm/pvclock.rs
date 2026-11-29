@@ -70,6 +70,15 @@ pub fn monotonic() -> Option<::sys::time::SystemTime> {
     to_system_time(monotonic_time_ns()?)
 }
 
+///
+/// # Description
+///
+/// Returns monotonic nanoseconds since VM boot, or `None` when pvclock is unavailable.
+///
+pub fn monotonic_ns() -> Option<u64> {
+    monotonic_time_ns()
+}
+
 fn to_system_time(total_ns: u64) -> Option<::sys::time::SystemTime> {
     let seconds: u64 = total_ns / NANOSECONDS_PER_SECOND;
     let nanos_remainder: u64 = total_ns % NANOSECONDS_PER_SECOND;

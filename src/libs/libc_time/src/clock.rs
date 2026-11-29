@@ -15,7 +15,7 @@ use ::sysapi::{
         clockid_t,
     },
     time::{
-        clock_ids::CLOCK_MONOTONIC,
+        clock_ids::CLOCK_PROCESS_CPUTIME_ID,
         timespec,
     },
 };
@@ -39,7 +39,7 @@ extern "C" {
 // Private Functions
 //==================================================================================================
 
-/// Converts a monotonic-clock `timespec` into clock ticks of `CLOCKS_PER_SEC` (microseconds).
+/// Converts a CPU-time clock `timespec` into clock ticks of `CLOCKS_PER_SEC` (microseconds).
 ///
 /// Sub-microsecond nanosecond resolution is truncated, matching the microsecond tick rate that
 /// `CLOCKS_PER_SEC` advertises. Returns `None` if the conversion overflows `clock_t`.
@@ -56,11 +56,11 @@ fn ticks_from_timespec(sec: clock_t, nsec: c_long) -> Option<clock_t> {
 /// # Description
 ///
 /// Returns an approximation of processor time used by the program, expressed in clock ticks of
-/// `CLOCKS_PER_SEC` (one microsecond). Nanvix approximates this with the monotonic clock.
+/// `CLOCKS_PER_SEC` (one microsecond). It reads `CLOCK_PROCESS_CPUTIME_ID`.
 ///
 /// # Returns
 ///
-/// The elapsed time in microseconds, or `(clock_t)-1` if it is unavailable.
+/// The CPU time of the calling process in microseconds, or `(clock_t)-1` if it is unavailable.
 ///
 /// # References
 ///
@@ -73,7 +73,7 @@ pub extern "C" fn clock() -> clock_t {
         tv_nsec: 0,
     };
     // SAFETY: ts is a valid, writable timespec.
-    let rc: c_int = unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) };
+    let rc: c_int = unsafe { clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
     if rc != 0 {
         return -1;
     }

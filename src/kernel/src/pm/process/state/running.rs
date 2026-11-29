@@ -9,6 +9,7 @@ use crate::{
     hal::arch::ContextInformation,
     mm::Vmem,
     pm::{
+        clock,
         process::state::{
             interrupted::fold_killed,
             sleeping::SleepingProcess,
@@ -102,6 +103,34 @@ impl RunningProcess {
 
     pub fn state_mut(&mut self) -> &mut ProcessState {
         &mut self.state
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Charges the running thread and the process for the CPU time elapsed since the running
+    /// thread was last charged. Must be called before the running thread leaves the processor.
+    ///
+    /// Elapsed time is read from the monotonic clock, so time during which the hypervisor
+    /// deschedules the virtual CPU is charged to the running thread.
+    ///
+    fn charge_cpu_time(&mut self) {
+        let elapsed_ns: u64 = self.running.charge_cpu_time(clock::monotonic_ns());
+        self.state.add_cpu_time_ns(elapsed_ns);
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the CPU time consumed by the process and by its running thread, up to now.
+    ///
+    /// # Returns
+    ///
+    /// A tuple with the CPU time of the process and of the running thread, in nanoseconds.
+    ///
+    pub fn cpu_times_ns(&mut self) -> (u64, u64) {
+        self.charge_cpu_time();
+        (self.state.cpu_time_ns(), self.running.thread_state().cpu_time_ns())
     }
 
     ///
@@ -222,6 +251,11 @@ impl RunningProcess {
         new_thread.thread_state_mut().set_blocked(blocked);
         new_thread.thread_state_mut().set_pending(pending_signals);
 
+        // The new image runs on the calling thread, so its CPU time carries over to the new thread.
+        self.charge_cpu_time();
+        let cpu_time_ns: u64 = self.running.thread_state().cpu_time_ns();
+        new_thread.thread_state_mut().set_cpu_time_ns(cpu_time_ns);
+
         // Transition the freshly built thread into the running state; its context is the "to"
         // side of the upcoming switch.
         let (new_running, _reason, to_ctx, user_tda) = new_thread.run();
@@ -243,6 +277,7 @@ impl RunningProcess {
     }
 
     pub fn schedule(mut self) -> (RunnableProcess, *mut ContextInformation) {
+        self.charge_cpu_time();
         let running_thread = self.running;
         let (ready_thread, ctx) = running_thread.schedule();
 
@@ -273,6 +308,7 @@ impl RunningProcess {
         (RunnableProcess, *mut ContextInformation),
         (SleepingProcess, *mut ContextInformation),
     > {
+        self.charge_cpu_time();
         let (sleeping_thread, ctx) = self.running.sleep(alarm);
 
         // Push sleeping thread.
@@ -353,6 +389,7 @@ impl RunningProcess {
         // detached thread teardown). The set_pending_exit_status() method is a no-op when a
         // pending status is already set, so only the first caller's status is retained.
         self.state.set_pending_exit_status(status);
+        self.charge_cpu_time();
 
         let pid: ProcessIdentifier = self.state.pid();
         let (transition, ctx) = self.running.exit(pid, status);
@@ -422,7 +459,7 @@ impl RunningProcess {
     ///
     #[allow(clippy::type_complexity)]
     pub(in crate::pm) fn exit_thread(
-        self,
+        mut self,
         status: ExitStatus,
         on_thread_termination: &mut impl FnMut(PendingThreadTermination),
     ) -> (
@@ -435,6 +472,7 @@ impl RunningProcess {
         >,
         Option<ZombieThread>, // Detached zombie that must be reaped after the context switch.
     ) {
+        self.charge_cpu_time();
         let is_detached: bool = self.running.is_detached();
         let join_cond: Condvar = self.running.join_cond();
 
