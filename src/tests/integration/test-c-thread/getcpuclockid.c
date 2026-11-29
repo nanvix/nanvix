@@ -48,10 +48,11 @@ static void spin(void)
     }
 }
 
-// CPU times observed by the child thread.
+// CPU and wall-clock times observed by the child thread.
 struct child_times
 {
     long long initial_ns;
+    long long initial_monotonic_ns;
     long long final_ns;
 };
 
@@ -65,6 +66,7 @@ static void *child(void *arg)
     assert(clock_id == CLOCK_THREAD_CPUTIME_ID);
 
     times->initial_ns = read_clock_ns(CLOCK_THREAD_CPUTIME_ID);
+    times->initial_monotonic_ns = read_clock_ns(CLOCK_MONOTONIC);
     spin();
     times->final_ns = read_clock_ns(CLOCK_THREAD_CPUTIME_ID);
 
@@ -93,6 +95,7 @@ void test_pthread_getcpuclockid(void)
 
     struct child_times times = {0};
     pthread_t tid;
+    long long create_monotonic_ns = read_clock_ns(CLOCK_MONOTONIC);
     assert(pthread_create(&tid, NULL, child, &times) == 0);
     assert(pthread_getcpuclockid(tid, &clock_id) == ENOTSUP);
     assert(pthread_join(tid, NULL) == 0);
@@ -100,8 +103,10 @@ void test_pthread_getcpuclockid(void)
     long long main_after_ns = read_clock_ns(CLOCK_THREAD_CPUTIME_ID);
     long long process_after_ns = read_clock_ns(CLOCK_PROCESS_CPUTIME_ID);
 
-    // The child clock started at zero rather than at the CPU time of the main thread.
-    assert(times.initial_ns < SPIN_CPU_NS);
+    // The child clock started at zero rather than at the CPU time of the main thread: it cannot
+    // exceed the wall-clock time elapsed since the child was created, whereas an inherited clock
+    // would also include the CPU time that the main thread consumed beforehand.
+    assert(times.initial_ns <= (times.initial_monotonic_ns - create_monotonic_ns));
     assert(times.final_ns >= (times.initial_ns + SPIN_CPU_NS));
 
     // The process clock includes the CPU time of the joined child and of the main thread.

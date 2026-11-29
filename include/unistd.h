@@ -70,6 +70,7 @@ extern "C" {
 #define _SC_NPROCESSORS_ONLN 10 /**< Number of online processors. */
 #define _SC_PHYS_PAGES 11 /**< Total number of physical pages. */
 #define _SC_AVPHYS_PAGES 12 /**< Number of available physical pages. */
+#define _SC_CPUTIME 63 /**< Process CPU-time clocks option. */
 
 /* pathconf()/fpathconf() name selectors. */
 #define _PC_LINK_MAX 0 /**< Maximum number of links to a file. */

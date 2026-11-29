@@ -68,7 +68,8 @@ static void test_cputime_clocks(void)
     }
     assert((read_clock_ns(CLOCK_PROCESS_CPUTIME_ID) - process_start_ns) >= SPIN_CPU_NS);
 
-    // Time spent asleep is not charged.
+    // Time spent asleep is not charged. Both deltas are compared against the same measured interval,
+    // so host descheduling of the vCPU, which is charged as CPU time, cannot fail the check.
     struct timespec request = {
         .tv_sec = 0,
         .tv_nsec = SLEEP_NS,
@@ -77,8 +78,9 @@ static void test_cputime_clocks(void)
     process_start_ns = read_clock_ns(CLOCK_PROCESS_CPUTIME_ID);
     assert(nanosleep(&request, NULL) == 0);
     long long process_delta_ns = read_clock_ns(CLOCK_PROCESS_CPUTIME_ID) - process_start_ns;
-    assert((read_clock_ns(CLOCK_MONOTONIC) - monotonic_start_ns) >= SLEEP_NS);
-    assert(process_delta_ns < (SLEEP_NS / 2));
+    long long monotonic_delta_ns = read_clock_ns(CLOCK_MONOTONIC) - monotonic_start_ns;
+    assert(monotonic_delta_ns >= SLEEP_NS);
+    assert(process_delta_ns <= (monotonic_delta_ns - (SLEEP_NS / 2)));
 
     // clock() reports the CPU time of the process.
     clock_t ticks = clock();
@@ -94,6 +96,9 @@ static void test_cputime_clocks(void)
     assert(clock_getcpuclockid(getpid(), &clock_id) == 0);
     assert(clock_id == CLOCK_PROCESS_CPUTIME_ID);
     assert(clock_getcpuclockid(-1, &clock_id) == ESRCH);
+
+    // The process CPU-time clocks option is reported at runtime.
+    assert(sysconf(_SC_CPUTIME) == _POSIX_CPUTIME);
 }
 
 // Tests whether we can get the current time of a clock with `clock_gettime()`.
