@@ -5,6 +5,7 @@
 // Modules
 //==================================================================================================
 
+pub mod clock_getcpuclockid;
 pub mod clock_getres;
 pub mod clock_gettime;
 pub use clock_gettime::clock_gettime;

@@ -8,7 +8,7 @@ brief = "Date and time."
 description = '''
 Declares functions for calendar time manipulation and conversion.
 Implemented by the libc_time Rust crate.'''
-includes = ["stddef.h", "locale.h"]
+includes = ["stddef.h", "locale.h", "sys/types.h"]
 guard = "_NANVIX_TIME_H"
 symbol_crates = ["sysapi"]
 content_order = [
@@ -137,6 +137,7 @@ text = '''
 extern int clock_gettime(clockid_t clock_id, struct timespec *tp);
 extern int clock_getres(clockid_t clock_id, struct timespec *res);
 extern int clock_settime(clockid_t clock_id, const struct timespec *tp);
+extern int clock_getcpuclockid(pid_t pid, clockid_t *clock_id);
 extern int nanosleep(const struct timespec *req, struct timespec *rem);'''
 
 [[raw_sections]]

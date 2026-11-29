@@ -102,6 +102,9 @@ extern void test_pthread_getschedparam(void);
 // Tests per-thread CPU-time clocks and their aggregation into the process CPU-time clock.
 extern void test_thread_cputime(void);
 
+// Tests that CPU-time clock identifiers name their target thread or process.
+extern void test_pthread_getcpuclockid(void);
+
 // Tests if pthread_attr_getstack() can retrieve stack attributes and they can be destroyed.
 extern void test_pthread_attr_getstack(void);
 
