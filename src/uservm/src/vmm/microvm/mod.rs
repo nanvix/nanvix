@@ -13,6 +13,7 @@
 
 pub mod emulator;
 pub mod guest;
+mod pvclock;
 pub mod ramfs;
 
 cfg_if::cfg_if! {
@@ -601,20 +602,7 @@ impl Vmm {
             let pvclock_gpa: u64 = ::config::microvm::DEFAULT_PVCLOCK_PAGE as u64;
             vcpu.setup_pvclock(pvclock_gpa)?;
 
-            // Write boot time (UTC nanoseconds since Unix epoch) to the pvclock page so
-            // the guest can compute wall-clock time from the monotonic pvclock.
-            let boot_time_ns: u64 = {
-                let d: std::time::Duration = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                let nanos_per_sec: u64 = u64::from(::sys::time::NANOSECONDS_PER_SECOND);
-                d.as_secs() * nanos_per_sec + u64::from(d.subsec_nanos())
-            };
-            let boot_time_offset: u64 = (::config::microvm::DEFAULT_PVCLOCK_PAGE
-                + ::config::microvm::PVCLOCK_BOOT_TIME_NS_OFFSET)
-                as u64;
-            vmem.write_bytes(boot_time_offset, &boot_time_ns.to_le_bytes())?;
-            trace!("pvclock: boot_time_ns={boot_time_ns}, page_gpa={pvclock_gpa:#010x}");
+            pvclock::refresh_boot_time(&mut vmem, vm.get_clock()?.clock)?;
 
             #[cfg(feature = "profile-time")]
             #[allow(clippy::cast_possible_truncation)]
@@ -1429,6 +1417,8 @@ impl Vmm {
             error!("load_snapshot(): {reason}");
             anyhow::bail!(reason)
         }
+
+        pvclock::refresh_boot_time(&mut *self.vmem.lock().await, vm.get_clock()?.clock)?;
 
         // Mark that the next snapshot command from the guest should be skipped,
         // since KVM will re-execute the `out` instruction that triggered the original snapshot.

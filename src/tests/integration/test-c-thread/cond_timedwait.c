@@ -44,7 +44,7 @@ static void *worker_thread(void *arg)
     assert((size_t)arg == EXPECTED_WORKER_ARG);
 
     struct timespec ts = {0};
-    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    assert(clock_gettime(CLOCK_REALTIME, &ts) == 0);
     ts.tv_sec += 1;
 
     // Wait for the main thread to signal the condition variable.

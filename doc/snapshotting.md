@@ -36,7 +36,7 @@ Where `<stem>` is derived from the kernel filename (e.g., `kernel` from `bin/ker
 | Component             | Reason                                                    |
 | --------------------- | --------------------------------------------------------- |
 | Host TSC value        | Host CPU timestamp counter continues independently        |
-| Wall-clock time       | `pvclock boot_time_ns` is not re-written on restore       |
+| Wall-clock time       | The pvclock wall-clock offset is refreshed from host UTC on restore |
 | IKC channels          | Host-side Tokio mpsc channels are recreated on each spawn |
 | hostfsd worker thread | Host OS thread with open file descriptors; spawned fresh  |
 | Host file descriptors | Kernel fd table entries are per-process, not serialized   |
@@ -133,10 +133,18 @@ When `-snapshot` points to an existing snapshot, the restore path:
 2. **Skips** kernel, initrd, and RAMFS loading entirely.
 3. Maps the `.vmem` file as guest physical memory (COW on WHP, `MAP_FIXED` on KVM).
 4. Restores vCPU registers, interrupt controller, and timer state from the state file.
-5. Sets `skip_next_snapshot = true` to prevent re-triggering.
-6. Resumes execution from the instruction following the snapshot call.
+5. Refreshes the pvclock wall-clock offset using host UTC minus the restored monotonic time.
+6. Sets `skip_next_snapshot = true` on KVM to prevent re-triggering.
+7. Resumes execution from the instruction following the snapshot call.
 
 The guest resumes as if `snapshot()` just returned `Ok(())`.
+
+`CLOCK_MONOTONIC` reads pvclock nanoseconds since VM boot, without the wall-clock offset.
+It resumes the snapshotted timeline without decreasing; time spent storing the snapshot is
+not added to this clock. `CLOCK_REALTIME` adds the refreshed offset, so it reflects current
+host UTC rather than the date at which the snapshot was taken. The same snapshot can therefore
+be restored repeatedly without accumulating stale wall-clock time. Snapshots of older kernels
+retain those kernels' clock semantics; create a new snapshot to use separate clocks.
 
 ### 4.3 The `skip_next_snapshot` Mechanism
 
@@ -239,4 +247,4 @@ latencies.push(start.elapsed());
 - [ ] On restore, provide `-mount <dir>` if hostfs access is needed post-restore.
 - [ ] On restore, the guest must explicitly mount hostfs again.
 - [ ] RAMFS state from before the snapshot is available immediately on restore.
-- [ ] Do not rely on wall-clock time being consistent across restores.
+- [ ] Use `CLOCK_MONOTONIC` for elapsed guest time and `CLOCK_REALTIME` for current host UTC.

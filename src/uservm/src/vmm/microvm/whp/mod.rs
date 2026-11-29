@@ -1512,6 +1512,8 @@ impl Vmm {
             .store(restored_time_ns, std::sync::atomic::Ordering::Relaxed);
         trace!("load_snapshot(): restored pvclock_time_base_ns={restored_time_ns}");
 
+        super::pvclock::refresh_boot_time(&mut *self.vmem.lock().await, restored_time_ns)?;
+
         Ok(())
     }
 
@@ -1706,11 +1708,6 @@ impl Vmm {
     /// host clock (see [`update_pvclock`]). This avoids depending on the
     /// guest's `rdtsc` matching the host's TSC — which is unreliable on WHP.
     fn setup_pvclock(vmem: &mut VirtualMemory) -> Result<()> {
-        use std::time::{
-            SystemTime,
-            UNIX_EPOCH,
-        };
-
         // Build the KvmPvclockVcpuTimeInfo structure (32 bytes).
         //   [0..4]   version: u32           (2 = valid, even)
         //   [4..8]   _pad0: u32             (0)
@@ -1730,15 +1727,7 @@ impl Vmm {
         let pvclock_gpa = ::config::microvm::DEFAULT_PVCLOCK_PAGE as u64;
         vmem.write_bytes(pvclock_gpa, &data)?;
 
-        // Write boot time (UTC nanoseconds since Unix epoch) at offset 0x20.
-        let boot_time_ns: u64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        let boot_offset = pvclock_gpa + ::config::microvm::PVCLOCK_BOOT_TIME_NS_OFFSET as u64;
-        vmem.write_bytes(boot_offset, &boot_time_ns.to_le_bytes())?;
-
-        trace!("pvclock: VMM-driven mode (mul=0), boot_ns={boot_time_ns}");
+        super::pvclock::refresh_boot_time(vmem, 0)?;
 
         Ok(())
     }

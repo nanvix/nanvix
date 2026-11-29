@@ -1138,8 +1138,29 @@ pub fn __kcall_wait_cond(
 ///
 #[unsafe(no_mangle)]
 pub fn __kcall_gettime(buffer: &mut SystemTime) -> Result<(), Error> {
-    let result: i64 =
-        kcall1!(KcallNumber::GetTime.into(), buffer as *mut SystemTime as usize as u32);
+    gettime(buffer, KcallNumber::GetTime)
+}
+
+///
+/// # Description
+///
+/// Gets monotonic time since VM boot, excluding time spent in snapshot storage.
+///
+/// # Parameters
+///
+/// - `buffer`: Buffer receiving the elapsed seconds and fractional nanoseconds.
+///
+/// # Returns
+///
+/// Returns empty on success, or an error if the kernel cannot write the buffer.
+///
+#[unsafe(no_mangle)]
+pub fn __kcall_getmonotonic(buffer: &mut SystemTime) -> Result<(), Error> {
+    gettime(buffer, KcallNumber::GetMonotonicTime)
+}
+
+fn gettime(buffer: &mut SystemTime, number: KcallNumber) -> Result<(), Error> {
+    let result: i64 = kcall1!(number.into(), buffer as *mut SystemTime as usize as u32);
 
     // NOTE: errors are unlikely because gettime typically succeeds for a valid buffer.
     if unlikely(result != 0) {

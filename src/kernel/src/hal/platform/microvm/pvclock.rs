@@ -277,14 +277,14 @@ pub fn monotonic_time_ns() -> Option<u64> {
 ///
 /// # Description
 ///
-/// Reads the boot time in nanoseconds since the Unix epoch.
+/// Reads the wall-clock offset in nanoseconds since the Unix epoch.
 ///
-/// This value is written by the VMM during VM initialization at a well-known
-/// offset within the pvclock page.
+/// The VMM writes this value during initialization and refreshes it after snapshot restore,
+/// before resuming the vCPU, without changing the monotonic pvclock.
 ///
 /// # Returns
 ///
-/// UTC nanoseconds since 1970-01-01 00:00:00 at the time the VM was started.
+/// Host UTC minus the guest monotonic time at initialization or restore.
 ///
 pub fn boot_time_ns() -> u64 {
     let offset: usize =

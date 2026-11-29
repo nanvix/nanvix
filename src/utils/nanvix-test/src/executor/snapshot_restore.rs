@@ -48,6 +48,8 @@ use ::tokio_util::sync::CancellationToken;
 // Constants
 //==================================================================================================
 
+/// Ages the snapshot enough to distinguish a refreshed wall clock from a restored uptime.
+const SNAPSHOT_AGE_DURATION_MS: u64 = 2_000;
 /// Brief pause (milliseconds) between iterations to let nanvixd resources drain.
 const CLEANUP_SLEEP_DURATION_MS: u64 = 200;
 /// Path (relative to nanvixd's working directory) at which the VMM stores snapshot artifacts.
@@ -264,7 +266,7 @@ async fn run_iterations(
             return Err(anyhow!(reason));
         }
 
-        sleep(Duration::from_millis(CLEANUP_SLEEP_DURATION_MS)).await;
+        sleep(Duration::from_millis(SNAPSHOT_AGE_DURATION_MS)).await;
 
         // Phase 2: restore the snapshot and run the post-snapshot workload to completion. This is
         // the path that regressed under issue #2434.

@@ -135,6 +135,8 @@ pub enum KcallNumber {
     RecvRestoringSignals = KcallNumber::NR_RECV_RESTORING_SIGNALS_SYSCALL,
     /// Posts a signal to a thread in the calling process.
     KillThread = KcallNumber::NR_KILL_THREAD_SYSCALL,
+    /// Gets monotonic time since VM boot.
+    GetMonotonicTime = KcallNumber::NR_GET_MONOTONIC_TIME_SYSCALL,
     /// Invalid kernel call.
     Invalid = KcallNumber::NR_INVALID_SYSCALL,
 }
@@ -192,6 +194,7 @@ impl KcallNumber {
     const NR_SIGCHECKPOINT_SYSCALL: u32 = 48;
     const NR_RECV_RESTORING_SIGNALS_SYSCALL: u32 = 49;
     const NR_KILL_THREAD_SYSCALL: u32 = 50;
+    const NR_GET_MONOTONIC_TIME_SYSCALL: u32 = 51;
     const NR_INVALID_SYSCALL: u32 = u32::MAX;
 }
 
@@ -250,6 +253,7 @@ impl From<u32> for KcallNumber {
             Self::NR_SIGCHECKPOINT_SYSCALL => KcallNumber::Sigcheckpoint,
             Self::NR_RECV_RESTORING_SIGNALS_SYSCALL => KcallNumber::RecvRestoringSignals,
             Self::NR_KILL_THREAD_SYSCALL => KcallNumber::KillThread,
+            Self::NR_GET_MONOTONIC_TIME_SYSCALL => KcallNumber::GetMonotonicTime,
             _ => KcallNumber::Invalid,
         }
     }
@@ -310,6 +314,7 @@ impl From<KcallNumber> for u32 {
             KcallNumber::Sigcheckpoint => KcallNumber::NR_SIGCHECKPOINT_SYSCALL,
             KcallNumber::RecvRestoringSignals => KcallNumber::NR_RECV_RESTORING_SIGNALS_SYSCALL,
             KcallNumber::KillThread => KcallNumber::NR_KILL_THREAD_SYSCALL,
+            KcallNumber::GetMonotonicTime => KcallNumber::NR_GET_MONOTONIC_TIME_SYSCALL,
             KcallNumber::Invalid => KcallNumber::NR_INVALID_SYSCALL,
         }
     }

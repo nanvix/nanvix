@@ -4,7 +4,7 @@
 //! KVM paravirtualized clock — time conversion layer.
 //!
 //! Combines the platform-specific monotonic and boot-time readings from the
-//! microvm pvclock helpers to produce wall-clock `SystemTime` values.
+//! microvm pvclock helpers to produce wall-clock and monotonic `SystemTime` values.
 //!
 //! Reference: <https://docs.kernel.org/virt/kvm/x86/msr.html#pvclock>
 
@@ -58,7 +58,19 @@ pub fn wall_clock_time_ns() -> Option<u64> {
 /// - `None`: The pvclock is not initialized.
 ///
 pub fn now() -> Option<::sys::time::SystemTime> {
-    let total_ns: u64 = wall_clock_time_ns()?;
+    to_system_time(wall_clock_time_ns()?)
+}
+
+///
+/// # Description
+///
+/// Returns monotonic time since VM boot, or `None` when pvclock is unavailable.
+///
+pub fn monotonic() -> Option<::sys::time::SystemTime> {
+    to_system_time(monotonic_time_ns()?)
+}
+
+fn to_system_time(total_ns: u64) -> Option<::sys::time::SystemTime> {
     let seconds: u64 = total_ns / NANOSECONDS_PER_SECOND;
     let nanos_remainder: u64 = total_ns % NANOSECONDS_PER_SECOND;
 
