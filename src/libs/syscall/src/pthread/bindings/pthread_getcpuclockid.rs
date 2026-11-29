@@ -43,6 +43,7 @@ use ::syslog::trace_libcall;
 /// - [`ErrorCode::InvalidArgument`] if `clock_id` is null.
 /// - [`ErrorCode::OperationNotSupported`] if `thread` is not the calling thread.
 /// - [`ErrorCode::ValueOutOfRange`] if the identifier of `thread` cannot be encoded.
+/// - Any error reported while resolving the kernel identifier of the calling thread.
 ///
 /// # Safety
 ///
@@ -67,11 +68,11 @@ pub unsafe extern "C" fn pthread_getcpuclockid(
         return ErrorCode::OperationNotSupported.get();
     }
 
-    match cpu_clock::thread_clock_id(thread) {
-        Some(id) => {
+    match cpu_clock::thread_clock_id() {
+        Ok(id) => {
             *clock_id = id;
             0
         },
-        None => ErrorCode::ValueOutOfRange.get(),
+        Err(error) => error.code.get(),
     }
 }

@@ -14,15 +14,13 @@
 // Imports
 //==================================================================================================
 
-use crate::{
-    pthread,
-    unistd,
-};
+use crate::unistd;
 use ::sys::{
     error::{
         Error,
         ErrorCode,
     },
+    kcall::pm::__kcall_gettid,
     pm::ProcessIdentifier,
 };
 use ::sysapi::{
@@ -86,18 +84,36 @@ pub fn process_clock_id(pid: pid_t) -> Option<clockid_t> {
 ///
 /// # Description
 ///
-/// Encodes the identifier of the CPU-time clock of a thread.
-///
-/// # Parameters
-///
-/// - `thread`: Target thread.
+/// Encodes the identifier of the CPU-time clock of the calling thread.
 ///
 /// # Returns
 ///
-/// The encoded clock identifier, or `None` if `thread` cannot be encoded.
+/// On success, the encoded clock identifier is returned. On failure, an error is returned instead.
 ///
-pub fn thread_clock_id(thread: pthread_t) -> Option<clockid_t> {
-    encode(c_int::try_from(thread).ok()?, CLOCK_THREAD_CPUTIME_ID)
+/// # Errors
+///
+/// - [`ErrorCode::ValueOutOfRange`] if the identifier of the calling thread cannot be encoded.
+///
+pub fn thread_clock_id() -> Result<clockid_t, Error> {
+    let tid: c_int = current_tid()?;
+    encode(tid, CLOCK_THREAD_CPUTIME_ID).ok_or_else(|| {
+        Error::new(ErrorCode::ValueOutOfRange, "thread identifier cannot be encoded")
+    })
+}
+
+///
+/// # Description
+///
+/// Returns the kernel identifier of the calling thread.
+///
+/// The cached `pthread_self()` value is not used: a child created by `fork()` keeps the
+/// `pthread_self()` value of the forking thread, but its thread has a distinct kernel identifier,
+/// so the CPU-time clock of the forking thread is not mistaken for the clock of the child.
+///
+fn current_tid() -> Result<c_int, Error> {
+    let tid: pthread_t = __kcall_gettid()?.try_into()?;
+    c_int::try_from(tid)
+        .map_err(|_| Error::new(ErrorCode::ValueOutOfRange, "thread identifier out of range"))
 }
 
 ///
@@ -134,7 +150,7 @@ pub fn resolve(clock_id: clockid_t) -> Result<Option<CpuClock>, Error> {
         let pid: ProcessIdentifier = unistd::getpid()?;
         (CpuClock::Process, pid_t::from(pid) == target)
     } else {
-        (CpuClock::Thread, c_int::try_from(pthread::pthread_self()).ok() == Some(target))
+        (CpuClock::Thread, current_tid()? == target)
     };
 
     if !is_caller {

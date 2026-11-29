@@ -74,6 +74,48 @@ static void test_fork(void)
     assert(WEXITSTATUS(status) == 0);
 }
 
+// Thread that forks: checks that the forked child does not inherit the clock of this thread.
+static void *forking_thread(void *arg)
+{
+    int *ok = (int *)arg;
+
+    clockid_t parent_clock_id = 0;
+    struct timespec ts = {0};
+    if ((pthread_getcpuclockid(pthread_self(), &parent_clock_id) != 0) ||
+        (clock_gettime(parent_clock_id, &ts) != 0))
+    {
+        return (NULL);
+    }
+
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        errno = 0;
+        int rejected = (clock_gettime(parent_clock_id, &ts) == -1) && (errno == EINVAL);
+        clockid_t child_clock_id = 0;
+        int distinct = (pthread_getcpuclockid(pthread_self(), &child_clock_id) == 0) &&
+                       (child_clock_id != parent_clock_id) &&
+                       (clock_gettime(child_clock_id, &ts) == 0);
+        _exit((rejected && distinct) ? 0 : 1);
+    }
+
+    int status = 0;
+    *ok = (pid > 0) && (waitpid(pid, &status, 0) == pid) && WIFEXITED(status) &&
+          (WEXITSTATUS(status) == 0);
+
+    return (NULL);
+}
+
+// Checks that a child forked from a thread does not resolve the clock of that thread as its own.
+static void test_fork_from_thread(void)
+{
+    int ok = 0;
+    pthread_t tid;
+    assert(pthread_create(&tid, NULL, forking_thread, &ok) == 0);
+    assert(pthread_join(tid, NULL) == 0);
+    assert(ok);
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
@@ -101,6 +143,7 @@ void test_pthread_getcpuclockid(void)
     assert(result.own_clock_ok);
 
     test_fork();
+    test_fork_from_thread();
 
     fprintf(stderr, "passed\n");
 }
