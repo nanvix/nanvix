@@ -146,6 +146,9 @@ host UTC rather than the date at which the snapshot was taken. The same snapshot
 be restored repeatedly without accumulating stale wall-clock time. Snapshots of older kernels
 retain those kernels' clock semantics; create a new snapshot to use separate clocks.
 
+On WHP, the offset is sampled again when the vCPU run-loop clock starts, so delays between
+snapshot loading and execution (for example, profiler setup) do not leave UTC behind the host.
+
 ### 4.3 The `skip_next_snapshot` Mechanism
 
 On KVM, the vCPU's RIP remains on the `out` instruction that triggered the snapshot (KVM

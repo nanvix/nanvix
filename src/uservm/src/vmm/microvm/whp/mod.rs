@@ -823,6 +823,15 @@ impl Vmm {
 
         let loop_start: Instant = Instant::now();
 
+        // Profiling setup or thread scheduling may delay entry after snapshot loading.
+        // Anchor UTC to the same origin used for subsequent monotonic updates.
+        {
+            let mut vmem: MutexGuard<'_, VirtualMemory> = self.vmem.blocking_lock();
+            let base_ns: u64 = self.pvclock_time_base_ns.load(Ordering::Relaxed);
+            let system_time_ns: u64 = base_ns + loop_start.elapsed().as_nanos() as u64;
+            super::pvclock::refresh_boot_time(&mut vmem, system_time_ns)?;
+        }
+
         // Throttle pvclock updates to once per millisecond instead of every
         // VMM loop iteration. This avoids unnecessary mutex acquisition and
         // memory writes on fast-path exits (HLT, Interrupted, legacy PMIO).
