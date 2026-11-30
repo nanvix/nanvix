@@ -5,6 +5,7 @@
 // Modules
 //==================================================================================================
 
+use crate::time::cpu_clock;
 use ::config::kernel::TIMER_FREQ;
 use ::sys::{
     error::{
@@ -19,9 +20,7 @@ use sysapi::{
     time::{
         clock_ids::{
             CLOCK_MONOTONIC,
-            CLOCK_PROCESS_CPUTIME_ID,
             CLOCK_REALTIME,
-            CLOCK_THREAD_CPUTIME_ID,
         },
         timespec,
     },
@@ -48,19 +47,18 @@ use sysapi::{
 pub fn clock_getres(clock_id: clockid_t, res: &mut Option<&mut timespec>) -> Result<(), Error> {
     ::syslog::trace!("clock_getres(): clock_id={:?}, res={:?}", clock_id, res);
 
-    match clock_id {
-        // Check if the clock ID is valid. CPU-time clocks are charged from the same time source.
-        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
-            if let Some(res) = res {
-                res.tv_sec = 0;
-                res.tv_nsec = NANOSECONDS_PER_SECOND as c_long / TIMER_FREQ as c_long;
-            }
-            Ok(())
-        },
-        clock_id => {
-            let reason: &str = "invalid clock id";
-            ::syslog::warn!("clock_getres(): {} (clock_id={:?}, res={:?})", reason, clock_id, res);
-            Err(Error::new(ErrorCode::InvalidArgument, "clock_getres() failed"))
-        },
+    // Check if the clock ID is valid. CPU-time clocks are charged from the same time source.
+    let is_valid: bool = matches!(clock_id, CLOCK_REALTIME | CLOCK_MONOTONIC)
+        || cpu_clock::resolve(clock_id)?.is_some();
+    if !is_valid {
+        let reason: &str = "invalid clock id";
+        ::syslog::warn!("clock_getres(): {} (clock_id={:?}, res={:?})", reason, clock_id, res);
+        return Err(Error::new(ErrorCode::InvalidArgument, "clock_getres() failed"));
     }
+
+    if let Some(res) = res {
+        res.tv_sec = 0;
+        res.tv_nsec = NANOSECONDS_PER_SECOND as c_long / TIMER_FREQ as c_long;
+    }
+    Ok(())
 }
