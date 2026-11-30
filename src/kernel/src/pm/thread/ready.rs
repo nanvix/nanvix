@@ -182,6 +182,7 @@ impl ReadyThread {
         let ctx: *mut ContextInformation = self.state.context_mut();
         let interrupt_reason: Option<InterruptReason> = self.state.take_interrupt_reason();
         let user_tda: Option<VirtualAddress> = self.state.get_thread_data_area();
+        self.state.start_cpu_time(clock::monotonic_ns());
         (RunningThread::from_state(self.state), interrupt_reason, ctx, user_tda)
     }
 

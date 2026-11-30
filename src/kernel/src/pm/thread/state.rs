@@ -113,6 +113,10 @@ pub struct ThreadState {
     /// Recorded when a caught signal interrupts a blocking call and consumed at the signal-delivery
     /// checkpoint to transparently restart the call when the handler requests it.
     restart: Option<KcallRestart>,
+    /// CPU time charged to the thread, in nanoseconds.
+    cpu_time_ns: u64,
+    /// Monotonic timestamp, in nanoseconds, up to which CPU time was charged while running.
+    cpu_time_mark_ns: u64,
 }
 
 //==================================================================================================
@@ -165,7 +169,68 @@ impl ThreadState {
             signal_epoch: 0,
             saved_blocked: None,
             restart: None,
+            cpu_time_ns: 0,
+            cpu_time_mark_ns: 0,
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Starts charging CPU time to the thread, which is about to run.
+    ///
+    /// # Parameters
+    ///
+    /// - `now_ns`: Current monotonic time in nanoseconds.
+    ///
+    pub(super) fn start_cpu_time(&mut self, now_ns: u64) {
+        self.cpu_time_mark_ns = now_ns;
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Charges the running thread for the CPU time elapsed since it was last charged.
+    ///
+    /// # Parameters
+    ///
+    /// - `now_ns`: Current monotonic time in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// The CPU time charged by this call, in nanoseconds.
+    ///
+    pub(super) fn charge_cpu_time(&mut self, now_ns: u64) -> u64 {
+        let elapsed_ns: u64 = now_ns.saturating_sub(self.cpu_time_mark_ns);
+        self.cpu_time_ns = self.cpu_time_ns.saturating_add(elapsed_ns);
+        self.cpu_time_mark_ns = now_ns;
+        elapsed_ns
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the CPU time charged to the thread.
+    ///
+    /// # Returns
+    ///
+    /// The CPU time charged to the thread, in nanoseconds.
+    ///
+    pub fn cpu_time_ns(&self) -> u64 {
+        self.cpu_time_ns
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Sets the CPU time charged to the thread.
+    ///
+    /// # Parameters
+    ///
+    /// - `cpu_time_ns`: CPU time in nanoseconds.
+    ///
+    pub fn set_cpu_time_ns(&mut self, cpu_time_ns: u64) {
+        self.cpu_time_ns = cpu_time_ns;
     }
 
     ///

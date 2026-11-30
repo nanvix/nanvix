@@ -148,6 +148,23 @@ impl RunningThread {
     ///
     /// # Description
     ///
+    /// Charges the running thread for the CPU time elapsed since it was last charged.
+    ///
+    /// # Parameters
+    ///
+    /// - `now_ns`: Current monotonic time in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// The CPU time charged by this call, in nanoseconds.
+    ///
+    pub fn charge_cpu_time(&mut self, now_ns: u64) -> u64 {
+        self.state.charge_cpu_time(now_ns)
+    }
+
+    ///
+    /// # Description
+    ///
     /// Wakes up all threads waiting on the join condition variable.
     ///
     /// # Returns

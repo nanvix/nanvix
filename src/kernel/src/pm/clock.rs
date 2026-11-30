@@ -183,6 +183,46 @@ pub fn monotonic() -> SystemTime {
     tick_time()
 }
 
+///
+/// # Description
+///
+/// Returns monotonic nanoseconds since VM boot, using the same timeline as [`monotonic`].
+///
+/// Used to account CPU time, so it saturates instead of wrapping.
+///
+pub fn monotonic_ns() -> u64 {
+    #[cfg(feature = "microvm")]
+    if let Some(ns) = pvclock::monotonic_ns() {
+        return ns;
+    }
+
+    let time: SystemTime = tick_time();
+    time.seconds()
+        .saturating_mul(u64::from(NANOSECONDS_PER_SECOND))
+        .saturating_add(u64::from(time.nanoseconds()))
+}
+
+///
+/// # Description
+///
+/// Converts a duration in nanoseconds into a [`SystemTime`] relative to the epoch.
+///
+/// # Parameters
+///
+/// - `ns`: Duration in nanoseconds.
+///
+/// # Returns
+///
+/// The duration split into whole seconds and remaining nanoseconds.
+///
+pub fn from_nanoseconds(ns: u64) -> SystemTime {
+    let seconds: u64 = ns / u64::from(NANOSECONDS_PER_SECOND);
+    // NOTE: the remainder is always below `NANOSECONDS_PER_SECOND`, so both conversions succeed.
+    let nanoseconds: u32 =
+        u32::try_from(ns % u64::from(NANOSECONDS_PER_SECOND)).unwrap_or(NANOSECONDS_PER_SECOND - 1);
+    SystemTime::new(seconds, nanoseconds).unwrap_or(SystemTime::EPOCH)
+}
+
 fn tick_time() -> SystemTime {
     // Fallback: PIT-based tick counting.
     #[cfg(feature = "pit")]

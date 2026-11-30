@@ -97,6 +97,8 @@ impl System {
         match name {
             SysConfigName::PageSize => Ok(PAGE_SIZE.try_into()?),
             SysConfigName::NumProcessorsAvailable => Ok(NUM_PROCESSORS.try_into()?),
+            // Process CPU-time clocks are supported (POSIX.1-2008 option value).
+            SysConfigName::CpuTime => Ok(SysConfigValue::from(200809_i32)),
             _ => {
                 let reason: &str = "unsupported system configuration name";
                 ::syslog::trace!("config(): {reason}");

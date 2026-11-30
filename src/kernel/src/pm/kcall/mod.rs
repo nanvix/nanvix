@@ -44,7 +44,10 @@ pub use detach_thread::detach_thread;
 pub use duplicate::duplicate;
 pub use execv::execv;
 pub use get_thread_data_area::get_thread_data_area;
-pub use gettime::gettime;
+pub use gettime::{
+    gettime,
+    ClockSource,
+};
 pub use join_thread::join_thread;
 pub use kill::{
     kill,

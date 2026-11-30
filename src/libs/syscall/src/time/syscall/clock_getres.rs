@@ -49,18 +49,13 @@ pub fn clock_getres(clock_id: clockid_t, res: &mut Option<&mut timespec>) -> Res
     ::syslog::trace!("clock_getres(): clock_id={:?}, res={:?}", clock_id, res);
 
     match clock_id {
-        // Check if the clock ID is valid.
-        CLOCK_REALTIME | CLOCK_MONOTONIC => {
+        // Check if the clock ID is valid. CPU-time clocks are charged from the same time source.
+        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
             if let Some(res) = res {
                 res.tv_sec = 0;
                 res.tv_nsec = NANOSECONDS_PER_SECOND as c_long / TIMER_FREQ as c_long;
             }
             Ok(())
-        },
-        CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => {
-            let reason: &str = "unsupported clock id";
-            ::syslog::warn!("clock_getres(): {} (clock_id={:?}, res={:?})", reason, clock_id, res);
-            Err(Error::new(ErrorCode::OperationNotSupported, "clock_getres() failed"))
         },
         clock_id => {
             let reason: &str = "invalid clock id";

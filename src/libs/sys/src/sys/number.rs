@@ -137,6 +137,10 @@ pub enum KcallNumber {
     KillThread = KcallNumber::NR_KILL_THREAD_SYSCALL,
     /// Gets monotonic time since VM boot.
     GetMonotonicTime = KcallNumber::NR_GET_MONOTONIC_TIME_SYSCALL,
+    /// Gets the CPU time consumed by the calling process.
+    GetProcessCpuTime = KcallNumber::NR_GET_PROCESS_CPU_TIME_SYSCALL,
+    /// Gets the CPU time consumed by the calling thread.
+    GetThreadCpuTime = KcallNumber::NR_GET_THREAD_CPU_TIME_SYSCALL,
     /// Invalid kernel call.
     Invalid = KcallNumber::NR_INVALID_SYSCALL,
 }
@@ -195,6 +199,8 @@ impl KcallNumber {
     const NR_RECV_RESTORING_SIGNALS_SYSCALL: u32 = 49;
     const NR_KILL_THREAD_SYSCALL: u32 = 50;
     const NR_GET_MONOTONIC_TIME_SYSCALL: u32 = 51;
+    const NR_GET_PROCESS_CPU_TIME_SYSCALL: u32 = 52;
+    const NR_GET_THREAD_CPU_TIME_SYSCALL: u32 = 53;
     const NR_INVALID_SYSCALL: u32 = u32::MAX;
 }
 
@@ -254,6 +260,8 @@ impl From<u32> for KcallNumber {
             Self::NR_RECV_RESTORING_SIGNALS_SYSCALL => KcallNumber::RecvRestoringSignals,
             Self::NR_KILL_THREAD_SYSCALL => KcallNumber::KillThread,
             Self::NR_GET_MONOTONIC_TIME_SYSCALL => KcallNumber::GetMonotonicTime,
+            Self::NR_GET_PROCESS_CPU_TIME_SYSCALL => KcallNumber::GetProcessCpuTime,
+            Self::NR_GET_THREAD_CPU_TIME_SYSCALL => KcallNumber::GetThreadCpuTime,
             _ => KcallNumber::Invalid,
         }
     }
@@ -315,6 +323,8 @@ impl From<KcallNumber> for u32 {
             KcallNumber::RecvRestoringSignals => KcallNumber::NR_RECV_RESTORING_SIGNALS_SYSCALL,
             KcallNumber::KillThread => KcallNumber::NR_KILL_THREAD_SYSCALL,
             KcallNumber::GetMonotonicTime => KcallNumber::NR_GET_MONOTONIC_TIME_SYSCALL,
+            KcallNumber::GetProcessCpuTime => KcallNumber::NR_GET_PROCESS_CPU_TIME_SYSCALL,
+            KcallNumber::GetThreadCpuTime => KcallNumber::NR_GET_THREAD_CPU_TIME_SYSCALL,
             KcallNumber::Invalid => KcallNumber::NR_INVALID_SYSCALL,
         }
     }
