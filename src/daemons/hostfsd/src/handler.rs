@@ -2561,15 +2561,21 @@ impl HostFsHandler {
             },
         };
 
-        match entry.file.seek(seek_from) {
+        let result: Result<u64, i32> = if entry.execute_only {
+            seek_execute(entry, seek_from)
+        } else {
+            entry.file.seek(seek_from).map_err(|_| HOSTFS_ERR_IO)
+        };
+        match result {
             Ok(pos) => {
                 let resp: LseekResponse = LseekResponse { offset: pos as i64 };
                 resp.encode(response);
                 set_kind(response, SystemCallMessageKind::HostFsLseekResponse as u16);
             },
-            Err(_) => {
+            Err(error) => {
+                log::warn!("hostfsd: lseek failed (fd={}, error={})", req.fd, error);
                 set_kind(response, SystemCallMessageKind::HostFsLseekResponse as u16);
-                set_payload_data(response, &(HOSTFS_ERR_IO as i64).to_le_bytes());
+                set_payload_data(response, &(error as i64).to_le_bytes());
             },
         }
     }
@@ -2765,6 +2771,32 @@ fn io_error_to_code(e: &io::Error) -> i32 {
         io::ErrorKind::Unsupported => HOSTFS_ERR_NOT_SUPPORTED,
         _ => HOSTFS_ERR_IO,
     }
+}
+
+/// Keeps seek state without requiring data access on metadata-only native handles.
+fn seek_execute(entry: &mut FdEntry, from: SeekFrom) -> Result<u64, i32> {
+    let (base, offset): (u64, i64) = match from {
+        SeekFrom::Start(position) => (position, 0),
+        SeekFrom::Current(offset) => (entry.execute_position, offset),
+        SeekFrom::End(offset) => (
+            entry
+                .file
+                .metadata()
+                .map_err(|error| io_error_to_code(&error))?
+                .len(),
+            offset,
+        ),
+    };
+    let position: u64 = base.checked_add_signed(offset).ok_or(if offset < 0 {
+        HOSTFS_ERR_INVALID
+    } else {
+        HOSTFS_ERR_OVERFLOW
+    })?;
+    if position > i64::MAX as u64 {
+        return Err(HOSTFS_ERR_OVERFLOW);
+    }
+    entry.execute_position = position;
+    Ok(position)
 }
 
 /// Opens a directory as a [`File`] in a cross-platform way.

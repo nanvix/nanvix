@@ -459,6 +459,7 @@ fn test_open_execute_search() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        use sysapi::unistd::file_seek::SEEK_CUR;
         fs::set_permissions(tmp.path().join("file"), fs::Permissions::from_mode(0o100))
             .expect("allow execution without reading");
         let fd: i32 = open_file(&mut handler, "file", O_EXEC);
@@ -466,6 +467,21 @@ fn test_open_execute_search() {
         let moved: PathBuf = tmp.path().join("moved");
         fs::rename(tmp.path().join("file"), &moved).expect("rename opened executable");
         fs::write(tmp.path().join("file"), b"replacement").expect("replace original path");
+        for (offset, whence, expected) in [
+            (0, SEEK_SET, 0),
+            (2, SEEK_CUR, 2),
+            (-1, SEEK_END, 3),
+            (-4, SEEK_CUR, HOSTFS_ERR_INVALID as i64),
+            (0, SEEK_CUR, 3),
+            (i64::MAX, SEEK_SET, i64::MAX),
+            (1, SEEK_CUR, HOSTFS_ERR_OVERFLOW as i64),
+            (0, SEEK_CUR, i64::MAX),
+        ] {
+            let response = handler
+                .handle_request(&make_lseek_request(fd, offset, whence))
+                .expect("execute-only seek");
+            assert_eq!(LseekResponse::decode(&response).offset, expected);
+        }
         let chmod = ChmodRequest::new(fd, 0o300).serialize(
             SystemCallMessageKind::HostFsFchmodRequest as u16,
             OperationId::from_raw(97),

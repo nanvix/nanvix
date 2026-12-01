@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -66,6 +67,16 @@ void test_open_access_modes(bool host)
         fd = open("oa-dir/file", O_EXEC);
         assert(fd >= 0);
         assert((fcntl(fd, F_GETFL) & O_ACCMODE) == O_EXEC);
+        assert(lseek(fd, 0, SEEK_SET) == 0);
+        assert(lseek(fd, 2, SEEK_CUR) == 2);
+        assert(lseek(fd, -1, SEEK_END) == 3);
+        assert(lseek(fd, -4, SEEK_CUR) == -1);
+        assert(errno == EINVAL);
+        assert(lseek(fd, 0, SEEK_CUR) == 3);
+        assert(lseek(fd, INT64_MAX, SEEK_SET) == INT64_MAX);
+        assert(lseek(fd, 1, SEEK_CUR) == -1);
+        assert(errno == EOVERFLOW);
+        assert(lseek(fd, 0, SEEK_CUR) == INT64_MAX);
         char byte = 0;
         assert(read(fd, &byte, 1) == -1);
         assert(errno == EBADF);

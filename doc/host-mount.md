@@ -204,6 +204,8 @@ be used by `fchdir()` and descriptor-relative operations such as `openat()`.
 Hostfs `fchdir()` support is limited to these search-only handles.
 Linux metadata updates on these handles use `/proc/self/fd` to retain inode identity after renames;
 they require procfs, not read permission on the opened file.
+Execute-only seeks maintain a virtual offset and use the pinned inode for `SEEK_END`;
+failed negative or overflowing seeks leave the offset unchanged.
 
 The existing permission model is unchanged: Linux hostfs checks the owner's execute/search bit
 and does not require read permission. Windows hostfs and local FAT report no execute bits on

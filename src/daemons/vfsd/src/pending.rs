@@ -1846,6 +1846,7 @@ fn hostfs_error_to_code(code: i32) -> ErrorCode {
         ::hostfs_api::HOSTFS_ERR_INVALID => ErrorCode::InvalidArgument,
         ::hostfs_api::HOSTFS_ERR_NOT_EMPTY => ErrorCode::DirectoryNotEmpty,
         ::hostfs_api::HOSTFS_ERR_LOOP => ErrorCode::SymbolicLinkLoop,
+        ::hostfs_api::HOSTFS_ERR_OVERFLOW => ErrorCode::ValueOverflow,
         ::hostfs_api::HOSTFS_ERR_NOT_SUPPORTED => ErrorCode::OperationNotSupported,
         _ => ErrorCode::IoErr,
     }

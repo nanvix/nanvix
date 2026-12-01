@@ -35,6 +35,8 @@ pub struct FdEntry {
     pub is_dir: bool,
     /// Whether the descriptor is for execution/search rather than data I/O.
     pub execute_only: bool,
+    /// Virtual seek position for execute/search descriptors.
+    pub execute_position: u64,
     /// The path of the file (for stat and readdir operations).
     pub path: String,
     /// Cached directory entries (lazily populated on first readdir call).
@@ -135,6 +137,7 @@ impl FdTable {
                 file,
                 is_dir,
                 execute_only,
+                execute_position: 0,
                 path,
                 dir_cache: None,
             },

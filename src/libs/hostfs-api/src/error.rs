@@ -25,6 +25,8 @@ pub const HOSTFS_ERR_IS_DIR: i32 = -21;
 pub const HOSTFS_ERR_INVALID: i32 = -22;
 /// Error code: too many levels of symbolic links (ELOOP).
 pub const HOSTFS_ERR_LOOP: i32 = -40;
+/// Error code: value too large to represent (EOVERFLOW).
+pub const HOSTFS_ERR_OVERFLOW: i32 = -75;
 /// Error code: directory not empty.
 pub const HOSTFS_ERR_NOT_EMPTY: i32 = -90;
 /// Error code: operation not supported on this host platform (EOPNOTSUPP).
