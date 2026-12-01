@@ -22,6 +22,7 @@ use ::sysapi::{
     fcntl::{
         file_access_mode::{
             O_ACCMODE,
+            O_EXEC,
             O_RDONLY,
             O_RDWR,
             O_WRONLY,
@@ -143,7 +144,40 @@ fn file_times(times: &[::sysapi::time::timespec; 2]) -> io::Result<FileTimes> {
     Ok(result)
 }
 
+/// Opens an executable without requiring read permission or granting guest data access.
+fn open_execute_file(host_path: &PathBuf, mode: u32, flags: i32) -> io::Result<(File, bool)> {
+    let create: bool = flags & O_CREAT != 0;
+    let exclusive: bool = flags & O_EXCL != 0;
+    let create_flags: i32 = (flags & !O_ACCMODE) | O_RDONLY | O_EXCL;
+    if create && exclusive {
+        return open_regular_file(host_path, mode, create_flags);
+    }
+    let mut options: OpenOptions = OpenOptions::new();
+    options.read(true);
+    configure_open_flags(&mut options, flags, false);
+    loop {
+        match open_checked(&options, host_path, flags) {
+            Ok(file) => return Ok((file, false)),
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                match open_regular_file(host_path, mode, create_flags) {
+                    Ok(result) => return Ok(result),
+                    Err(create_error) if create_error.kind() == io::ErrorKind::AlreadyExists => {
+                        if fs::symlink_metadata(host_path)?.file_type().is_symlink() {
+                            return Err(error);
+                        }
+                    },
+                    Err(error) => return Err(error),
+                }
+            },
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn open_regular_file(host_path: &PathBuf, mode: u32, flags: i32) -> io::Result<(File, bool)> {
+    if flags & O_EXEC != 0 {
+        return open_execute_file(host_path, mode, flags);
+    }
     let read_only: bool = (flags & O_ACCMODE) == O_RDONLY;
     let write_only: bool = (flags & O_ACCMODE) == O_WRONLY;
     let read_write: bool = (flags & O_ACCMODE) == O_RDWR;
@@ -259,6 +293,11 @@ pub struct HostFsHandler {
 impl HostFsHandler {
     /// Resolves an open without losing the final link before checking its flags.
     fn resolve_open_path(&self, path: &HostResolvedPath, flags: i32) -> Result<PathBuf, i32> {
+        if !matches!(flags & O_ACCMODE, O_RDONLY | O_WRONLY | O_RDWR | O_EXEC)
+            || (flags & O_EXEC != 0 && flags & O_TRUNC != 0)
+        {
+            return Err(HOSTFS_ERR_INVALID);
+        }
         let exclusive: bool = flags & O_CREAT != 0 && flags & O_EXCL != 0;
         let final_name: &str = path.as_str().rsplit('/').next().unwrap_or("");
         // A trailing separator, "." or ".." requires traversal, even with O_NOFOLLOW.
@@ -736,7 +775,10 @@ impl HostFsHandler {
         }
 
         let path_string: String = host_path.to_string_lossy().into_owned();
-        match self.fd_table.alloc(file, is_dir, path_string) {
+        match self
+            .fd_table
+            .alloc(file, is_dir, path_string, flags & O_EXEC != 0)
+        {
             Ok(fd) => {
                 let resp: OpenResponse = OpenResponse {
                     fd,
@@ -1861,7 +1903,10 @@ impl HostFsHandler {
         }
 
         let path_string: String = host_path.to_string_lossy().into_owned();
-        match self.fd_table.alloc(file, is_dir, path_string) {
+        match self
+            .fd_table
+            .alloc(file, is_dir, path_string, flags & O_EXEC != 0)
+        {
             Ok(fd) => {
                 let resp: OpenResponse = OpenResponse {
                     fd,
@@ -1909,9 +1954,13 @@ impl HostFsHandler {
         };
 
         // Reject reads on directory file descriptors.
-        if entry.is_dir {
+        if entry.is_dir || entry.execute_only {
             let resp: ReadResponse = ReadResponse {
-                bytes_read: -1,
+                bytes_read: if entry.execute_only {
+                    HOSTFS_ERR_BAD_FD
+                } else {
+                    -1
+                },
                 data: [0u8; MAX_INLINE_READ_DATA],
             };
             resp.encode(response);
@@ -1988,9 +2037,13 @@ impl HostFsHandler {
         };
 
         // Reject writes on directory file descriptors.
-        if entry.is_dir {
+        if entry.is_dir || entry.execute_only {
             let resp: WriteResponse = WriteResponse {
-                bytes_written: -1,
+                bytes_written: if entry.execute_only {
+                    HOSTFS_ERR_BAD_FD
+                } else {
+                    -1
+                },
                 offset: -1,
             };
             resp.encode(response);
@@ -2126,13 +2179,17 @@ impl HostFsHandler {
         // Copy the entry out of the cache so the mutable borrow of `self.fd_table` is
         // released before we may need `&mut self` to emit a multi-part response.
         let cached: Option<(String, bool, u64)> = match self.fd_table.get_mut(req.fd) {
-            Some(entry) => entry
+            Some(entry) if !entry.execute_only => entry
                 .readdir_at(req.offset as usize)
                 .map(|c| (c.name.to_string_lossy().into_owned(), c.is_dir, c.size)),
-            None => {
-                log::warn!("hostfsd: readdir on unknown fd {} (offset={})", req.fd, req.offset);
+            entry => {
+                log::warn!("hostfsd: readdir on unreadable fd {} (offset={})", req.fd, req.offset);
                 ReadDirEntry {
-                    status: HOSTFS_ERR_IO,
+                    status: if entry.is_some() {
+                        HOSTFS_ERR_BAD_FD
+                    } else {
+                        HOSTFS_ERR_IO
+                    },
                     name_len: 0,
                     is_dir: 0,
                     size: 0,
@@ -2520,6 +2577,12 @@ impl HostFsHandler {
             },
         };
 
+        if entry.execute_only {
+            set_kind(response, SystemCallMessageKind::HostFsTruncateResponse as u16);
+            set_payload_data(response, &HOSTFS_ERR_BAD_FD.to_le_bytes());
+            return;
+        }
+
         // Reject truncate on directory file descriptors.
         if entry.is_dir {
             set_kind(response, SystemCallMessageKind::HostFsTruncateResponse as u16);
@@ -2620,6 +2683,11 @@ impl HostFsHandler {
             },
         };
 
+        if entry.execute_only {
+            set_kind(response, SystemCallMessageKind::HostFsFlushResponse as u16);
+            set_payload_data(response, &HOSTFS_ERR_BAD_FD.to_le_bytes());
+            return;
+        }
         match entry.file.flush() {
             Ok(()) => {
                 set_kind(response, SystemCallMessageKind::HostFsFlushResponse as u16);
@@ -2692,7 +2760,9 @@ fn open_dir_handle(path: &std::path::Path, flags: i32) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         const GENERIC_READ: u32 = 0x8000_0000;
         const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
-        options.access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+        if flags & O_EXEC == 0 {
+            options.access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+        }
     }
     open_checked(&options, path, flags)
 }
@@ -2702,12 +2772,17 @@ fn configure_open_flags(options: &mut OpenOptions, flags: i32, directory: bool) 
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        let execute_flags: i32 = if flags & O_EXEC != 0 { libc::O_PATH } else { 0 };
+        #[cfg(not(target_os = "linux"))]
+        let execute_flags: i32 = 0;
         options.custom_flags(
             (if flags & O_NOFOLLOW != 0 {
                 libc::O_NOFOLLOW
             } else {
                 0
-            }) | (if directory { libc::O_DIRECTORY } else { 0 }),
+            }) | (if directory { libc::O_DIRECTORY } else { 0 })
+                | execute_flags,
         );
     }
     #[cfg(windows)]
@@ -2715,6 +2790,11 @@ fn configure_open_flags(options: &mut OpenOptions, flags: i32, directory: bool) 
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_EXECUTE: u32 = 0x0000_0020;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+        if flags & O_EXEC != 0 {
+            options.access_mode(FILE_EXECUTE | FILE_READ_ATTRIBUTES);
+        }
         options.custom_flags(
             (if flags & O_NOFOLLOW != 0 {
                 FILE_FLAG_OPEN_REPARSE_POINT
@@ -2729,16 +2809,23 @@ fn configure_open_flags(options: &mut OpenOptions, flags: i32, directory: bool) 
     }
 }
 
-/// Rejects a final symlink handle on Windows, where opening a reparse point itself succeeds.
+/// Checks handles that may refer to a link itself, and the existing execute permission model.
 fn open_checked(options: &OpenOptions, path: &Path, flags: i32) -> io::Result<File> {
     let file: File = options.open(path)?;
-    #[cfg(windows)]
     if flags & O_NOFOLLOW != 0 && file.metadata()?.file_type().is_symlink() {
+        #[cfg(windows)]
         return Err(io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
+        #[cfg(unix)]
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
     }
-    #[cfg(not(windows))]
-    {
-        let _ = flags;
+    if flags & O_EXEC != 0 {
+        let metadata: fs::Metadata = file.metadata()?;
+        if metadata_mode(&metadata, metadata_kind(&metadata))
+            & ::sysapi::sys_stat::file_mode::S_IXUSR
+            == 0
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
     }
     Ok(file)
 }

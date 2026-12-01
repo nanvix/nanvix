@@ -21,9 +21,11 @@ use ::core::sync::atomic::{
     AtomicI32,
     Ordering,
 };
+use ::fat32::Fat32Error;
 use ::spin::Mutex;
 use ::sys::pm::ProcessIdentifier;
 use ::sysapi::{
+    fcntl::file_access_mode::O_EXEC,
     ffi::c_int,
     sys_types::{
         mode_t,
@@ -48,8 +50,18 @@ pub(crate) struct VfsEntry {
     pub(crate) handle: VfsFileHandle,
     /// POSIX-compliant virtual file position.
     pub(crate) virtual_pos: off_t,
-    /// Mutable open file status flags.
+    /// File access mode and open file status flags.
     pub(crate) status_flags: c_int,
+}
+
+impl VfsEntry {
+    /// Rejects data operations on execute/search-only descriptions, including empty I/O.
+    pub(crate) fn require_data_access(&self) -> Result<(), Fat32Error> {
+        if self.status_flags & O_EXEC != 0 {
+            return Err(Fat32Error::InvalidFd);
+        }
+        Ok(())
+    }
 }
 
 // SAFETY: `VfsEntry` is private and every shared instance is accessed through its `spin::Mutex`.

@@ -106,6 +106,20 @@ pub fn open(path: &filesystem::VfsResolvedPath, flags: c_int) -> Result<VfsFileH
     }
 
     let access_mode: c_int = flags & file_access_mode::O_ACCMODE;
+    if access_mode == file_access_mode::O_EXEC && path.device().is_none() {
+        if flags & file_creation_flags::O_CREAT != 0 {
+            return match filesystem::open(path, true, false, false, true, false) {
+                Ok(file) => Ok(VfsFileHandle::Fat32(file)),
+                Err(Fat32Error::AlreadyExists) if flags & file_creation_flags::O_EXCL == 0 => {
+                    Err(Fat32Error::PermissionDenied)
+                },
+                Err(error) => Err(error),
+            };
+        }
+        filesystem::stat(path)?;
+        // FAT regular files expose no execute permission bits.
+        return Err(Fat32Error::PermissionDenied);
+    }
     let is_read_only: bool = access_mode == file_access_mode::O_RDONLY;
     match path.device() {
         Some(DevicePath::Null) => {

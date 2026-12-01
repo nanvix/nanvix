@@ -25,15 +25,20 @@ extern "C" {
  * Constants
  *==================================================================================================*/
 
-#define O_ACCMODE 0x3 /**< Mask for file access mode. */
+#define O_ACCMODE (0x3 | O_EXEC) /**< Mask for file access mode. */
 #define O_RDONLY 0 /**< Open for reading only. */
 #define O_WRONLY 1 /**< Open for writing only. */
 #define O_RDWR 2 /**< Open for reading and writing. */
+#define O_EXEC 0x400000 /**< Open for execution only. */
+#define O_SEARCH O_EXEC /**< Open a directory for searching only. */
 #define O_APPEND 0x0008 /**< Set append mode. */
 #define O_CREAT 0x0200 /**< Create file if it does not exist. */
 #define O_TRUNC 0x0400 /**< Truncate file to size zero. */
 #define O_EXCL 0x0800 /**< Fail if file already exists. */
-#define O_SYNC 0x2000 /**< Synchronized I/O data integrity. */
+#define O_SYNC 0x2000 /**< Advisory synchronization request; currently a no-op. */
+#define O_DSYNC O_SYNC /**< Data synchronization request; currently a no-op. */
+#define O_RSYNC O_SYNC /**< Read synchronization request; currently a no-op. */
+#define O_TTY_INIT 0 /**< Terminals already have conforming defaults. */
 #define O_NONBLOCK 0x4000 /**< Non-blocking mode. */
 #define O_NDELAY O_NONBLOCK /**< Non-blocking mode (legacy alias). */
 #define O_NOCTTY 0x8000 /**< Do not assign controlling terminal. */

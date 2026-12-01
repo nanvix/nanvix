@@ -33,6 +33,16 @@ fn nofollow_rejects_link_installed_after_preflight() {
         open_regular_file(&resolved, 0, flags).expect_err("native open must reject the link");
     assert_eq!(io_error_to_code(&error), HOSTFS_ERR_LOOP);
     assert_eq!(fs::read(&target).expect("read target"), b"unchanged");
+    let error: io::Error = open_regular_file(&resolved, 0, O_EXEC | O_NOFOLLOW)
+        .expect_err("execute-only open must also reject the link");
+    assert_eq!(io_error_to_code(&error), HOSTFS_ERR_LOOP);
+    #[cfg(unix)]
+    {
+        fs::remove_file(&target).expect("leave a dangling link");
+        let error: io::Error = open_regular_file(&resolved, 0, O_EXEC | O_CREAT)
+            .expect_err("creation must not retry a dangling link forever");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
 }
 
 fn part(total_parts: u16, part_number: u16) -> SystemCallMessagePart {

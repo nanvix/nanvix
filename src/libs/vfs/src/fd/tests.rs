@@ -13,6 +13,83 @@ use ::sysapi::fcntl::{
 
 // -- Device namespace tests -------------------------------------------------
 
+#[test]
+fn sync_flags_survive_status_updates() {
+    let _guard = FORK_TEST_GUARD.lock();
+    if !crate::state::is_initialized() {
+        crate::state::init().expect("initialize VFS");
+    }
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7411);
+    set_current_process(pid);
+    let flags: c_int = file_access_mode::O_RDWR | file_status_flags::O_SYNC;
+    for fd in [
+        vfs_open("/dev/null", flags).expect("open null"),
+        vfs_alloc_hostfs(77, false, None, flags).expect("allocate host descriptor"),
+    ] {
+        let duplicate: c_int = vfs_dup(fd).expect("duplicate descriptor");
+        vfs_fcntl(fd, file_control_request::F_SETFL, file_status_flags::O_NONBLOCK)
+            .expect("set nonblocking");
+        assert_eq!(
+            vfs_fcntl(duplicate, file_control_request::F_GETFL, 0),
+            Ok(flags | file_status_flags::O_NONBLOCK)
+        );
+        vfs_fcntl(fd, file_control_request::F_SETFL, 0).expect("clear nonblocking");
+        assert_eq!(vfs_fcntl(duplicate, file_control_request::F_GETFL, 0), Ok(flags));
+        vfs_close(duplicate).expect("close duplicate");
+        vfs_close(fd).expect("close descriptor");
+    }
+    forget_processes(&[pid]);
+}
+
+#[test]
+fn execute_search_access_modes() {
+    let _guard = FORK_TEST_GUARD.lock();
+    if !crate::state::is_initialized() {
+        crate::state::init().expect("initialize VFS");
+    }
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7410);
+    set_current_process(pid);
+    crate::state::create_mount("/open-modes", crate::state::MIN_FAT_SIZE).expect("create mount");
+    let file: c_int =
+        vfs_open("/open-modes/file", file_access_mode::O_WRONLY | file_creation_flags::O_CREAT)
+            .expect("create file");
+    vfs_close(file).expect("close file");
+    assert_eq!(
+        vfs_open("/open-modes/file", file_access_mode::O_EXEC),
+        Err(Fat32Error::PermissionDenied)
+    );
+    let create_flags: c_int = file_access_mode::O_EXEC | file_creation_flags::O_CREAT;
+    let fd: c_int = vfs_open("/open-modes/created", create_flags).expect("create execute-only");
+    assert_eq!(vfs_read(fd, &mut [0; 1]), Err(Fat32Error::InvalidFd));
+    vfs_close(fd).expect("close created file");
+    assert_eq!(vfs_open("/open-modes/created", create_flags), Err(Fat32Error::PermissionDenied));
+    assert_eq!(
+        vfs_open("/open-modes/created", create_flags | file_creation_flags::O_EXCL),
+        Err(Fat32Error::AlreadyExists)
+    );
+    for path in ["/dev", "/open-modes"] {
+        let fd: c_int = vfs_open(path, file_access_mode::O_SEARCH).expect("search-only open");
+        assert_eq!(vfs_fcntl(fd, file_control_request::F_GETFL, 0), Ok(file_access_mode::O_SEARCH));
+        vfs_fcntl(fd, file_control_request::F_SETFL, file_status_flags::O_NONBLOCK)
+            .expect("set nonblocking");
+        let duplicate: c_int = vfs_dup(fd).expect("duplicate search descriptor");
+        assert_eq!(
+            vfs_fcntl(duplicate, file_control_request::F_GETFL, 0),
+            Ok(file_access_mode::O_SEARCH | file_status_flags::O_NONBLOCK)
+        );
+        assert!(matches!(vfs_getdents(duplicate, 1), Err(Fat32Error::InvalidFd)));
+        assert_eq!(vfs_read(duplicate, &mut [0; 1]), Err(Fat32Error::InvalidFd));
+        assert_eq!(vfs_pread(duplicate, &mut [0; 1], 0), Err(Fat32Error::InvalidFd));
+        assert_eq!(vfs_write(duplicate, b"x"), Err(Fat32Error::InvalidFd));
+        vfs_fchdir(fd).expect("search descriptor is usable by fchdir");
+        vfs_close(duplicate).expect("close duplicate");
+        vfs_close(fd).expect("close search descriptor");
+    }
+    vfs_chdir("/").expect("restore cwd");
+    crate::state::unmount("/open-modes").expect("unmount");
+    forget_processes(&[pid]);
+}
+
 /// Tests pathname metadata and enumeration for the synthetic `/dev` directory.
 #[test]
 fn devfs_directory() {
