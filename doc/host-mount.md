@@ -175,7 +175,7 @@ The following file operations are supported on hostfs-mounted paths (`/mnt/...`)
 
 | Operation      | Syscall                  | Notes                                                                                      |
 | -------------- | ------------------------ | ------------------------------------------------------------------------------------------ |
-| Open/Create    | `openat()`               | Supports `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`, `O_DIRECTORY`, `O_APPEND` |
+| Open/Create    | `openat()`               | Supports `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`, `O_DIRECTORY`, `O_APPEND`, `O_NOFOLLOW` |
 | Close          | `close()`                | Releases local and remote FD                                                               |
 | Read           | `read()` / `pread()`     | Positional reads supported; data clamped per IKC round-trip; caller handles short reads    |
 | Write          | `write()` / `pwrite()`   | Positional writes supported; data clamped per IKC round-trip; caller handles short writes  |
@@ -188,6 +188,14 @@ The following file operations are supported on hostfs-mounted paths (`/mnt/...`)
 | Rmdir          | `unlinkat(AT_REMOVEDIR)` | Removes empty directory on host                                                            |
 | Unlink         | `unlinkat()`             | Removes file on host                                                                       |
 | Rename         | `renameat()`             | Both paths must resolve within the sandbox                                                 |
+
+`O_NOFOLLOW` rejects a final symbolic link with `ELOOP`, including dangling links.
+Intermediate links are still followed, and a trailing slash requires directory traversal.
+`O_CREAT | O_EXCL` takes precedence and reports `EEXIST` for an existing final link.
+These checks apply to both inline and multipart requests. The guest VFS forwards these flags
+unchanged to hostfsd; local FAT filesystems have no symbolic links.
+Native no-follow opens protect the final component; the sandbox's documented ancestor-path
+TOCTOU limitation still applies.
 
 #### Not Supported
 

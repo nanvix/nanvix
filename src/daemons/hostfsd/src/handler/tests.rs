@@ -3,6 +3,38 @@
 
 use super::*;
 
+#[test]
+fn nofollow_rejects_link_installed_after_preflight() {
+    let tmp: ::tempfile::TempDir = ::tempfile::TempDir::new().expect("create sandbox");
+    let handler: HostFsHandler =
+        HostFsHandler::new(tmp.path().to_path_buf()).expect("create handler");
+    fs::write(tmp.path().join("file"), b"unchanged").expect("create target");
+    let path: HostResolvedPath =
+        HostResolvedPath::from_wire(String::from("file")).expect("decode path");
+    let flags: i32 = O_WRONLY | O_TRUNC | O_NOFOLLOW;
+    let resolved: PathBuf = handler
+        .resolve_open_path(&path, flags)
+        .expect("preflight file");
+    let target: PathBuf = tmp.path().join("target");
+    fs::rename(&resolved, &target).expect("move target");
+    #[cfg(unix)]
+    let link: io::Result<()> = std::os::unix::fs::symlink(&target, &resolved);
+    #[cfg(windows)]
+    let link: io::Result<()> = std::os::windows::fs::symlink_file(&target, &resolved);
+    if let Err(error) = link {
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(1314) {
+            println!("skipping: host cannot create symlinks ({error})");
+            return;
+        }
+        panic!("create link: {error}");
+    }
+    let error: io::Error =
+        open_regular_file(&resolved, 0, flags).expect_err("native open must reject the link");
+    assert_eq!(io_error_to_code(&error), HOSTFS_ERR_LOOP);
+    assert_eq!(fs::read(&target).expect("read target"), b"unchanged");
+}
+
 fn part(total_parts: u16, part_number: u16) -> SystemCallMessagePart {
     SystemCallMessagePart {
         total_parts,

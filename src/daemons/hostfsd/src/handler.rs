@@ -30,6 +30,7 @@ use ::sysapi::{
             O_CREAT,
             O_DIRECTORY,
             O_EXCL,
+            O_NOFOLLOW,
             O_TRUNC,
         },
         file_status_flags::O_APPEND,
@@ -69,6 +70,9 @@ use std::{
         UNIX_EPOCH,
     },
 };
+
+#[cfg(windows)]
+const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
 
 #[cfg(unix)]
 use std::{
@@ -149,6 +153,7 @@ fn open_regular_file(host_path: &PathBuf, mode: u32, flags: i32) -> io::Result<(
     let append: bool = (flags & O_APPEND) != 0;
 
     let mut options: OpenOptions = OpenOptions::new();
+    configure_open_flags(&mut options, flags, false);
     options.read(read_only || read_write);
     #[cfg(windows)]
     if read_only {
@@ -164,7 +169,7 @@ fn open_regular_file(host_path: &PathBuf, mode: u32, flags: i32) -> io::Result<(
     options.append(append && (write_only || read_write));
 
     if !create {
-        return options.open(host_path).map(|file| (file, false));
+        return open_checked(&options, host_path, flags).map(|file| (file, false));
     }
 
     loop {
@@ -177,7 +182,15 @@ fn open_regular_file(host_path: &PathBuf, mode: u32, flags: i32) -> io::Result<(
                 let fd: i32 = unsafe {
                     libc::open(
                         path.as_ptr(),
-                        libc::O_RDONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                        libc::O_RDONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_CLOEXEC
+                            | if flags & O_NOFOLLOW != 0 {
+                                libc::O_NOFOLLOW
+                            } else {
+                                0
+                            },
                         mode as libc::mode_t,
                     )
                 };
@@ -197,12 +210,12 @@ fn open_regular_file(host_path: &PathBuf, mode: u32, flags: i32) -> io::Result<(
                 #[cfg(windows)]
                 create_options.write(true);
                 create_options.create_new(true);
-                create_options.open(host_path)
+                open_checked(&create_options, host_path, flags)
             }
         } else {
             let mut create_options: OpenOptions = options.clone();
             create_options.create_new(true);
-            create_options.open(host_path)
+            open_checked(&create_options, host_path, flags)
         };
 
         match create_result {
@@ -210,7 +223,7 @@ fn open_regular_file(host_path: &PathBuf, mode: u32, flags: i32) -> io::Result<(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && !exclusive => {
                 let mut existing_options: OpenOptions = options.clone();
                 existing_options.create(false);
-                match existing_options.open(host_path) {
+                match open_checked(&existing_options, host_path, flags) {
                     Ok(file) => return Ok((file, false)),
                     Err(error)
                         if error.kind() == io::ErrorKind::NotFound
@@ -244,6 +257,39 @@ pub struct HostFsHandler {
 }
 
 impl HostFsHandler {
+    /// Resolves an open without losing the final link before checking its flags.
+    fn resolve_open_path(&self, path: &HostResolvedPath, flags: i32) -> Result<PathBuf, i32> {
+        let exclusive: bool = flags & O_CREAT != 0 && flags & O_EXCL != 0;
+        let final_name: &str = path.as_str().rsplit('/').next().unwrap_or("");
+        // A trailing separator, "." or ".." requires traversal, even with O_NOFOLLOW.
+        if (flags & O_NOFOLLOW == 0 && !exclusive) || matches!(final_name, "" | "." | "..") {
+            let host_path: PathBuf = self
+                .sandbox
+                .resolve(path)
+                .map_err(|error| io_error_to_code(&error))?;
+            if matches!(final_name, "" | "." | "..")
+                && !fs::metadata(&host_path)
+                    .map_err(|error| io_error_to_code(&error))?
+                    .is_dir()
+            {
+                return Err(HOSTFS_ERR_NOT_DIR);
+            }
+            return Ok(host_path);
+        }
+        let host_path: PathBuf = self
+            .sandbox
+            .resolve_nofollow(path)
+            .map_err(|error| io_error_to_code(&error))?;
+        match fs::symlink_metadata(&host_path) {
+            Ok(_) if exclusive => return Err(HOSTFS_ERR_EXISTS),
+            Ok(metadata) if metadata.file_type().is_symlink() => return Err(HOSTFS_ERR_LOOP),
+            Ok(_) => {},
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+            Err(error) => return Err(io_error_to_code(&error)),
+        }
+        Ok(host_path)
+    }
+
     /// Creates a new handler with the given root directory.
     ///
     /// Returns an error if the root directory does not exist or is not a directory.
@@ -620,12 +666,12 @@ impl HostFsHandler {
             return;
         };
 
-        let host_path = match self.sandbox.resolve(&path) {
+        let host_path = match self.resolve_open_path(&path, req.flags) {
             Ok(p) => p,
             Err(error) => {
                 log::warn!("hostfsd: path resolution failed: {:?}", path.as_str());
                 set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
+                set_payload_data(response, &error.to_le_bytes());
                 return;
             },
         };
@@ -656,7 +702,7 @@ impl HostFsHandler {
         }
 
         let (file, created): (File, bool) = if is_dir {
-            match open_dir_handle(&host_path) {
+            match open_dir_handle(&host_path, flags) {
                 Ok(file) => (file, false),
                 Err(e) => {
                     set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
@@ -1725,12 +1771,12 @@ impl HostFsHandler {
             },
         };
 
-        let host_path = match self.sandbox.resolve(&path) {
+        let host_path = match self.resolve_open_path(&path, req.flags) {
             Ok(p) => p,
             Err(error) => {
                 log::warn!("hostfsd: path resolution failed: {:?}", path.as_str());
                 set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
+                set_payload_data(response, &error.to_le_bytes());
                 return;
             },
         };
@@ -1768,7 +1814,7 @@ impl HostFsHandler {
 
         let (file, created): (File, bool) = if is_dir {
             // For directories, open as read-only. Readdir uses the stored path.
-            match open_dir_handle(&host_path) {
+            match open_dir_handle(&host_path, flags) {
                 Ok(file) => (file, false),
                 Err(e) => {
                     log::debug!(
@@ -2608,8 +2654,6 @@ fn io_error_to_code(e: &io::Error) -> i32 {
         const ELOOP_RAW: i32 = 62;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         const ELOOP_RAW: i32 = i32::MIN; // sentinel: no match on this platform
-        #[cfg(windows)]
-        const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
         if raw == ELOOP_RAW {
             return HOSTFS_ERR_LOOP;
         }
@@ -2639,25 +2683,64 @@ fn io_error_to_code(e: &io::Error) -> i32 {
 /// `CreateFileW` call requires `FILE_FLAG_BACKUP_SEMANTICS` to open a
 /// directory handle. This helper sets that flag on Windows so that directory
 /// handles (e.g., dirfds opened with `O_DIRECTORY`) can be obtained.
-fn open_dir_handle(path: &std::path::Path) -> io::Result<File> {
+fn open_dir_handle(path: &std::path::Path, flags: i32) -> io::Result<File> {
+    let mut options: OpenOptions = OpenOptions::new();
+    options.read(true);
+    configure_open_flags(&mut options, flags, true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_BACKUP_SEMANTICS is required to obtain a handle on a
-        // directory via CreateFileW.
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const GENERIC_READ: u32 = 0x8000_0000;
         const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
-        OpenOptions::new()
-            .read(true)
-            .access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)
+        options.access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+    }
+    open_checked(&options, path, flags)
+}
+
+/// Keeps final-component checks in the native open, including after sandbox preflight.
+fn configure_open_flags(options: &mut OpenOptions, flags: i32, directory: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(
+            (if flags & O_NOFOLLOW != 0 {
+                libc::O_NOFOLLOW
+            } else {
+                0
+            }) | (if directory { libc::O_DIRECTORY } else { 0 }),
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.custom_flags(
+            (if flags & O_NOFOLLOW != 0 {
+                FILE_FLAG_OPEN_REPARSE_POINT
+            } else {
+                0
+            }) | (if directory {
+                FILE_FLAG_BACKUP_SEMANTICS
+            } else {
+                0
+            }),
+        );
+    }
+}
+
+/// Rejects a final symlink handle on Windows, where opening a reparse point itself succeeds.
+fn open_checked(options: &OpenOptions, path: &Path, flags: i32) -> io::Result<File> {
+    let file: File = options.open(path)?;
+    #[cfg(windows)]
+    if flags & O_NOFOLLOW != 0 && file.metadata()?.file_type().is_symlink() {
+        return Err(io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
     }
     #[cfg(not(windows))]
     {
-        File::open(path)
+        let _ = flags;
     }
+    Ok(file)
 }
 
 /// Removes a file or symlink without following a directory symlink into its target.

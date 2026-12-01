@@ -20,6 +20,9 @@ extern void test_dirent(void);
 // Tests whether we can open and close a file.
 extern void test_open_close(void);
 
+// Tests O_NOFOLLOW, with symbolic links when supported by the filesystem.
+extern void test_open_nofollow(bool links);
+
 // Tests whether we can create and unlink a file.
 extern void test_create_unlink(void);
 

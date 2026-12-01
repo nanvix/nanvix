@@ -32,6 +32,7 @@ use sysapi::{
             O_CREAT,
             O_DIRECTORY,
             O_EXCL,
+            O_NOFOLLOW,
             O_TRUNC,
         },
     },
@@ -405,6 +406,73 @@ fn test_decoded_paths_do_not_strip_a_second_mount_prefix() {
 //==================================================================================================
 // Tests: File Open/Close
 //==================================================================================================
+
+#[test]
+fn test_open_nofollow() {
+    let (mut handler, tmp) = setup();
+    fs::create_dir(tmp.path().join("dir")).expect("create directory");
+    fs::write(tmp.path().join("dir/file"), b"unchanged").expect("create target");
+    for (target, link) in [("dir/file", "link"), ("missing", "dangling")] {
+        if let Err(error) = host_symlink(std::path::Path::new(target), &tmp.path().join(link)) {
+            if is_privilege_error(&error) {
+                println!("skipping: host cannot create symlinks ({error})");
+                return;
+            }
+            panic!("host_symlink failed: {error}");
+        }
+    }
+    host_symlink_dir(std::path::Path::new("dir"), &tmp.path().join("alias"))
+        .expect("create directory link");
+
+    for multipart in [false, true] {
+        for (path, flags, expected) in [
+            ("link", O_RDONLY, HOSTFS_ERR_LOOP),
+            ("dangling", O_RDONLY, HOSTFS_ERR_LOOP),
+            ("dangling/", O_RDONLY, HOSTFS_ERR_NOT_FOUND),
+            ("absent/", O_WRONLY | O_CREAT, HOSTFS_ERR_NOT_FOUND),
+            ("dangling", O_WRONLY | O_CREAT, HOSTFS_ERR_LOOP),
+            ("link", O_WRONLY | O_TRUNC, HOSTFS_ERR_LOOP),
+            ("link", O_WRONLY | O_CREAT | O_EXCL, HOSTFS_ERR_EXISTS),
+            ("dangling", O_WRONLY | O_CREAT | O_EXCL, HOSTFS_ERR_EXISTS),
+            ("alias", O_RDONLY | O_DIRECTORY, HOSTFS_ERR_LOOP),
+            ("absent", O_RDONLY, HOSTFS_ERR_NOT_FOUND),
+            ("dir/file", O_RDONLY | O_DIRECTORY, HOSTFS_ERR_NOT_DIR),
+        ] {
+            let flags: i32 = flags | O_NOFOLLOW;
+            let response = if multipart {
+                let parts = make_long_open_parts(path, flags, 0o600, OperationId::from_raw(94));
+                feed_parts(&mut handler, &parts)
+            } else {
+                handler
+                    .handle_request(&make_open_request(path, flags, 0o600))
+                    .expect("open response")
+            };
+            assert_eq!(
+                OpenResponse::decode(&response).fd,
+                expected,
+                "path={path}, flags={flags:#x}, multipart={multipart}"
+            );
+        }
+        for path in ["dir/file", "alias/file", "alias/", ".", "dir/..", "/"] {
+            let response = if multipart {
+                let parts =
+                    make_long_open_parts(path, O_RDONLY | O_NOFOLLOW, 0, OperationId::from_raw(95));
+                feed_parts(&mut handler, &parts)
+            } else {
+                handler
+                    .handle_request(&make_open_request(path, O_RDONLY | O_NOFOLLOW, 0))
+                    .expect("open response")
+            };
+            let fd: i32 = OpenResponse::decode(&response).fd;
+            assert!(fd > 0, "open {path} (multipart={multipart}) returned {fd}");
+            handler
+                .handle_request(&make_close_request(fd))
+                .expect("close response");
+        }
+    }
+    assert_eq!(fs::read(tmp.path().join("dir/file")).expect("read target"), b"unchanged");
+    assert!(!tmp.path().join("missing").exists(), "no target may be created through a link");
+}
 
 #[test]
 fn test_open_and_close_existing_file() {
