@@ -144,6 +144,22 @@ fn file_times(times: &[::sysapi::time::timespec; 2]) -> io::Result<FileTimes> {
     Ok(result)
 }
 
+/// Uses the pinned inode for metadata updates, including Linux O_PATH descriptors.
+fn update_metadata(
+    entry: &FdEntry,
+    by_fd: impl FnOnce(&File) -> io::Result<()>,
+    by_path: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if entry.execute_only {
+        use std::os::fd::AsRawFd;
+        return by_path(Path::new(&format!("/proc/self/fd/{}", entry.file.as_raw_fd())));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = by_path;
+    by_fd(&entry.file)
+}
+
 /// Opens an executable without requiring read permission or granting guest data access.
 fn open_execute_file(host_path: &PathBuf, mode: u32, flags: i32) -> io::Result<(File, bool)> {
     let create: bool = flags & O_CREAT != 0;
@@ -1306,7 +1322,11 @@ impl HostFsHandler {
             permissions.set_readonly(request.mode() & ::sysapi::sys_stat::file_mode::S_IWUSR == 0);
             permissions
         };
-        let status: i32 = match entry.file.set_permissions(permissions) {
+        let status: i32 = match update_metadata(
+            entry,
+            |file| file.set_permissions(permissions.clone()),
+            |path| fs::set_permissions(path, permissions.clone()),
+        ) {
             Ok(()) => 0,
             Err(error) => io_error_to_code(&error),
         };
@@ -2621,7 +2641,11 @@ impl HostFsHandler {
         let result: io::Result<()> = {
             let owner: Option<u32> = (req.owner != u32::MAX).then_some(req.owner);
             let group: Option<u32> = (req.group != u32::MAX).then_some(req.group);
-            ::std::os::unix::fs::fchown(&entry.file, owner, group)
+            update_metadata(
+                entry,
+                |file| ::std::os::unix::fs::fchown(file, owner, group),
+                |path| ::std::os::unix::fs::chown(path, owner, group),
+            )
         };
         #[cfg(not(unix))]
         let result: io::Result<()> = {
@@ -2660,11 +2684,10 @@ impl HostFsHandler {
                 return;
             },
         };
-        let status: i32 = entry
-            .file
-            .set_times(times)
-            .map(|()| 0)
-            .unwrap_or_else(|error| io_error_to_code(&error));
+        let status: i32 =
+            update_metadata(entry, |file| file.set_times(times), |path| fs::set_times(path, times))
+                .map(|()| 0)
+                .unwrap_or_else(|error| io_error_to_code(&error));
         set_payload_data(response, &status.to_le_bytes());
     }
 
@@ -2792,8 +2815,9 @@ fn configure_open_flags(options: &mut OpenOptions, flags: i32, directory: bool) 
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_EXECUTE: u32 = 0x0000_0020;
         const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
         if flags & O_EXEC != 0 {
-            options.access_mode(FILE_EXECUTE | FILE_READ_ATTRIBUTES);
+            options.access_mode(FILE_EXECUTE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES);
         }
         options.custom_flags(
             (if flags & O_NOFOLLOW != 0 {

@@ -201,6 +201,8 @@ TOCTOU limitation still applies.
 execution or directories for searching, not for reading, writing, or directory enumeration.
 `F_GETFL`, `F_SETFL`, and descriptor duplication preserve this mode. Search-only directories can
 be used by `fchdir()` and descriptor-relative operations such as `openat()`.
+Linux metadata updates on these handles use `/proc/self/fd` to retain inode identity after renames;
+they require procfs, not read permission on the opened file.
 
 The existing permission model is unchanged: Linux hostfs checks the owner's execute/search bit
 and does not require read permission. Windows hostfs and local FAT report no execute bits on

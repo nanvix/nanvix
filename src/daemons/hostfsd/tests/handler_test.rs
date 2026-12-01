@@ -443,6 +443,14 @@ fn test_open_execute_search() {
             .handle_request(&make_stat_request(fd))
             .expect("directory stat");
         assert_eq!(StatResponse::decode(&response).status, 0);
+        let times: [timespec; 2] = [timespec {
+            tv_sec: 0,
+            tv_nsec: UTIME_NOW,
+        }; 2];
+        let response = handler
+            .handle_request(&make_update_times_request(fd, times))
+            .expect("search descriptor timestamps");
+        assert_eq!(response_status(&response), 0);
         handler
             .handle_request(&make_close_request(fd))
             .expect("close directory");
@@ -450,10 +458,46 @@ fn test_open_execute_search() {
 
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
         fs::set_permissions(tmp.path().join("file"), fs::Permissions::from_mode(0o100))
             .expect("allow execution without reading");
         let fd: i32 = open_file(&mut handler, "file", O_EXEC);
         assert!(fd > 0, "execute-only file open: {fd}");
+        let moved: PathBuf = tmp.path().join("moved");
+        fs::rename(tmp.path().join("file"), &moved).expect("rename opened executable");
+        fs::write(tmp.path().join("file"), b"replacement").expect("replace original path");
+        let chmod = ChmodRequest::new(fd, 0o300).serialize(
+            SystemCallMessageKind::HostFsFchmodRequest as u16,
+            OperationId::from_raw(97),
+        );
+        assert_eq!(response_status(&handler.handle_request(&chmod).expect("fchmod")), 0);
+        assert_eq!(fs::metadata(&moved).expect("stat moved").mode() & 0o777, 0o300);
+        let chown = ChownRequest {
+            fd,
+            owner: u32::MAX,
+            group: u32::MAX,
+        }
+        .serialize(SystemCallMessageKind::HostFsChownRequest as u16, OperationId::from_raw(98));
+        assert_eq!(response_status(&handler.handle_request(&chown).expect("fchown")), 0);
+        let times: [timespec; 2] = [timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 0,
+        }; 2];
+        assert_eq!(
+            response_status(
+                &handler
+                    .handle_request(&make_update_times_request(fd, times))
+                    .expect("update times")
+            ),
+            0
+        );
+        assert_eq!(fs::metadata(&moved).expect("stat moved").mtime(), times[1].tv_sec);
+        assert_ne!(
+            fs::metadata(tmp.path().join("file"))
+                .expect("stat replacement")
+                .mtime(),
+            times[1].tv_sec
+        );
         for offset in [-1, 0] {
             let response = handler
                 .handle_request(&make_read_request(fd, 1, offset))
@@ -1660,12 +1704,9 @@ fn run_long_request(
         .expect("final request part should return a response")
 }
 
-#[cfg(unix)]
 const OFFSET_OF_RESPONSE_STATUS: usize = HOSTFS_DATA_START;
-#[cfg(unix)]
 const SIZE_OF_RESPONSE_STATUS: usize = ::core::mem::size_of::<i32>();
 
-#[cfg(unix)]
 fn response_status(response: &[u8; Message::PAYLOAD_SIZE]) -> i32 {
     i32::from_le_bytes(
         response[OFFSET_OF_RESPONSE_STATUS..OFFSET_OF_RESPONSE_STATUS + SIZE_OF_RESPONSE_STATUS]
