@@ -175,7 +175,7 @@ The following file operations are supported on hostfs-mounted paths (`/mnt/...`)
 
 | Operation      | Syscall                  | Notes                                                                                      |
 | -------------- | ------------------------ | ------------------------------------------------------------------------------------------ |
-| Open/Create    | `openat()`               | Supports `O_RDONLY`, `O_WRONLY`, `O_RDWR`, `O_CREAT`, `O_TRUNC`, `O_DIRECTORY`, `O_APPEND`, `O_NOFOLLOW` |
+| Open/Create    | `openat()`               | Supports read/write, execute/search, creation, directory, append, and no-follow flags (see below) |
 | Close          | `close()`                | Releases local and remote FD                                                               |
 | Read           | `read()` / `pread()`     | Positional reads supported; data clamped per IKC round-trip; caller handles short reads    |
 | Write          | `write()` / `pwrite()`   | Positional writes supported; data clamped per IKC round-trip; caller handles short writes  |
@@ -196,6 +196,35 @@ These checks apply to both inline and multipart requests. The guest VFS forwards
 unchanged to hostfsd; local FAT filesystems have no symbolic links.
 Native no-follow opens protect the final component; the sandbox's documented ancestor-path
 TOCTOU limitation still applies.
+
+`O_EXEC` and `O_SEARCH` share an access-mode value, included in `O_ACCMODE`. They open files for
+execution or directories for searching, not for reading, writing, or directory enumeration.
+`F_GETFL`, `F_SETFL`, and descriptor duplication preserve this mode. Search-only directories can
+be used by `fchdir()` and descriptor-relative operations such as `openat()`.
+Hostfs `fchdir()` support is limited to these search-only handles.
+Linux metadata updates on these handles use `/proc/self/fd` to retain inode identity after renames;
+they require procfs, not read permission on the opened file.
+Execute-only seeks maintain a virtual offset and use the pinned inode for `SEEK_END`;
+failed negative or overflowing seeks leave the offset unchanged.
+
+The existing permission model is unchanged: Linux hostfs checks the owner's execute/search bit
+and does not require read permission. Windows hostfs and local FAT report no execute bits on
+regular files, so opening existing regular files with `O_EXEC` fails with `EACCES` there; directory
+search is supported. Host filesystem access remains constrained by the daemon's native permissions
+and path-based sandbox routing. `O_EXEC | O_TRUNC` and combinations with another nonzero access
+mode are rejected with `EINVAL`. As with other access modes, `O_CREAT` may create a new file
+without requiring its resulting permissions to allow reopening it; the returned execute-only
+descriptor still rejects data I/O.
+
+`O_SYNC`, `O_DSYNC`, and `O_RSYNC` are currently advisory no-ops on both local FAT and hostfs.
+The three names share a bit that is retained by `F_GETFL` and cannot be changed by `F_SETFL`.
+They do **not** make writes or reads durable, flush host caches, or enable POSIX synchronized-I/O
+completion; applications must not infer storage durability from a successful open or write.
+
+`O_TTY_INIT` is defined as zero: the shared terminal state is initialized with conforming defaults,
+so no extra initialization occurs on open. `O_NOCTTY` is satisfied by design because open never
+assigns a controlling terminal. `O_NONBLOCK` remains effective for guest pipes and terminals;
+ordinary file opens accept it without changing their I/O behavior.
 
 #### Not Supported
 

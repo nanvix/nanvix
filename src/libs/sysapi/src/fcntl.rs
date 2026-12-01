@@ -32,7 +32,7 @@ pub mod file_access_mode {
     use crate::ffi::c_int;
 
     /// Mask for file access mode.
-    pub const O_ACCMODE: c_int = 0x3;
+    pub const O_ACCMODE: c_int = 0x3 | O_EXEC;
     /// Set read-only access.
     pub const O_RDONLY: c_int = 0;
     /// Set write-only access.
@@ -76,7 +76,8 @@ pub mod file_creation_flags {
     /// Close-on-fork flag.
     pub const O_CLOFORK: c_int = 0x80000;
 
-    // TODO: Support O_TTY_INIT
+    /// Terminals already have conforming defaults; no additional open-time initialization.
+    pub const O_TTY_INIT: c_int = 0;
 }
 
 /// File status flags for open(), openat(), and fcntl()
@@ -85,8 +86,12 @@ pub mod file_status_flags {
 
     /// Set append mode.
     pub const O_APPEND: c_int = 0x0008;
-    /// Write I/O operations on the file descriptor will complete as defined by synchronized I/O data integrity completion.
+    /// Advisory synchronization request; currently no per-I/O durability guarantee.
     pub const O_SYNC: c_int = 0x2000;
+    /// Data synchronization request; currently the same advisory no-op as `O_SYNC`.
+    pub const O_DSYNC: c_int = O_SYNC;
+    /// Read synchronization request; currently the same advisory no-op as `O_SYNC`.
+    pub const O_RSYNC: c_int = O_SYNC;
     /// Non-blocking mode.
     pub const O_NONBLOCK: c_int = 0x4000;
     /// Non-blocking mode (legacy alias).

@@ -24,8 +24,10 @@ use sysapi::{
     fcntl::{
         atflags::AT_SYMLINK_NOFOLLOW,
         file_access_mode::{
+            O_EXEC,
             O_RDONLY,
             O_RDWR,
+            O_SEARCH,
             O_WRONLY,
         },
         file_creation_flags::{
@@ -406,6 +408,156 @@ fn test_decoded_paths_do_not_strip_a_second_mount_prefix() {
 //==================================================================================================
 // Tests: File Open/Close
 //==================================================================================================
+
+#[test]
+fn test_open_execute_search() {
+    let (mut handler, tmp) = setup();
+    fs::write(tmp.path().join("file"), b"data").expect("create file");
+    fs::create_dir(tmp.path().join("dir")).expect("create directory");
+    fs::write(tmp.path().join("dir/child"), b"data").expect("create child");
+    #[cfg(unix)]
+    {
+        fs::set_permissions(tmp.path().join("file"), fs::Permissions::from_mode(0o600))
+            .expect("set non-executable mode");
+        fs::set_permissions(tmp.path().join("dir"), fs::Permissions::from_mode(0o100))
+            .expect("allow searching without reading");
+    }
+    for multipart in [false, true] {
+        let open = |handler: &mut HostFsHandler, path: &str, flags: i32| -> i32 {
+            if multipart {
+                let parts = make_long_open_parts(path, flags, 0o700, OperationId::from_raw(96));
+                OpenResponse::decode(&feed_parts(handler, &parts)).fd
+            } else {
+                open_file(handler, path, flags)
+            }
+        };
+        assert_eq!(open(&mut handler, "file", O_EXEC), HOSTFS_ERR_PERMISSION);
+        assert_eq!(open(&mut handler, "file", O_EXEC | O_WRONLY), HOSTFS_ERR_INVALID);
+        let fd: i32 = open(&mut handler, "dir", O_SEARCH | O_DIRECTORY);
+        assert!(fd > 0, "search-only directory open: {fd}");
+        let response = handler
+            .handle_request(&make_readdir_request(fd))
+            .expect("directory read response");
+        assert_eq!(ReadDirEntry::decode(&response).status, HOSTFS_ERR_BAD_FD);
+        let response = handler
+            .handle_request(&make_stat_request(fd))
+            .expect("directory stat");
+        assert_eq!(StatResponse::decode(&response).status, 0);
+        let times: [timespec; 2] = [timespec {
+            tv_sec: 0,
+            tv_nsec: UTIME_NOW,
+        }; 2];
+        let response = handler
+            .handle_request(&make_update_times_request(fd, times))
+            .expect("search descriptor timestamps");
+        assert_eq!(response_status(&response), 0);
+        handler
+            .handle_request(&make_close_request(fd))
+            .expect("close directory");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        use sysapi::unistd::file_seek::SEEK_CUR;
+        fs::set_permissions(tmp.path().join("file"), fs::Permissions::from_mode(0o100))
+            .expect("allow execution without reading");
+        let fd: i32 = open_file(&mut handler, "file", O_EXEC);
+        assert!(fd > 0, "execute-only file open: {fd}");
+        let moved: PathBuf = tmp.path().join("moved");
+        fs::rename(tmp.path().join("file"), &moved).expect("rename opened executable");
+        fs::write(tmp.path().join("file"), b"replacement").expect("replace original path");
+        for (offset, whence, expected) in [
+            (0, SEEK_SET, 0),
+            (2, SEEK_CUR, 2),
+            (-1, SEEK_END, 3),
+            (-4, SEEK_CUR, HOSTFS_ERR_INVALID as i64),
+            (0, SEEK_CUR, 3),
+            (i64::MAX, SEEK_SET, i64::MAX),
+            (1, SEEK_CUR, HOSTFS_ERR_OVERFLOW as i64),
+            (0, SEEK_CUR, i64::MAX),
+        ] {
+            let response = handler
+                .handle_request(&make_lseek_request(fd, offset, whence))
+                .expect("execute-only seek");
+            assert_eq!(LseekResponse::decode(&response).offset, expected);
+        }
+        let chmod = ChmodRequest::new(fd, 0o300).serialize(
+            SystemCallMessageKind::HostFsFchmodRequest as u16,
+            OperationId::from_raw(97),
+        );
+        assert_eq!(response_status(&handler.handle_request(&chmod).expect("fchmod")), 0);
+        assert_eq!(fs::metadata(&moved).expect("stat moved").mode() & 0o777, 0o300);
+        let chown = ChownRequest {
+            fd,
+            owner: u32::MAX,
+            group: u32::MAX,
+        }
+        .serialize(SystemCallMessageKind::HostFsChownRequest as u16, OperationId::from_raw(98));
+        assert_eq!(response_status(&handler.handle_request(&chown).expect("fchown")), 0);
+        let times: [timespec; 2] = [timespec {
+            tv_sec: 1_700_000_000,
+            tv_nsec: 0,
+        }; 2];
+        assert_eq!(
+            response_status(
+                &handler
+                    .handle_request(&make_update_times_request(fd, times))
+                    .expect("update times")
+            ),
+            0
+        );
+        assert_eq!(fs::metadata(&moved).expect("stat moved").mtime(), times[1].tv_sec);
+        assert_ne!(
+            fs::metadata(tmp.path().join("file"))
+                .expect("stat replacement")
+                .mtime(),
+            times[1].tv_sec
+        );
+        for offset in [-1, 0] {
+            let response = handler
+                .handle_request(&make_read_request(fd, 1, offset))
+                .expect("read response");
+            assert_eq!(ReadResponse::decode(&response).bytes_read, HOSTFS_ERR_BAD_FD);
+            let response = handler
+                .handle_request(&make_write_request(fd, b"x", offset))
+                .expect("write response");
+            assert_eq!(WriteResponse::decode(&response).bytes_written, HOSTFS_ERR_BAD_FD);
+        }
+        let response = handler
+            .handle_request(&make_truncate_request(fd, 0))
+            .expect("truncate response");
+        assert_eq!(response_status(&response), HOSTFS_ERR_BAD_FD);
+        handler
+            .handle_request(&make_close_request(fd))
+            .expect("close executable");
+        for (path, flags) in [
+            ("created-exec", O_EXEC | O_CREAT),
+            ("exclusive-exec", O_EXEC | O_CREAT | O_EXCL),
+        ] {
+            let response = handler
+                .handle_request(&make_open_request(path, flags, 0o100))
+                .expect("create executable");
+            let fd: i32 = OpenResponse::decode(&response).fd;
+            assert!(fd > 0, "create execute-only file: {fd}");
+            let response = handler
+                .handle_request(&make_write_request(fd, b"x", 0))
+                .expect("write response");
+            assert_eq!(WriteResponse::decode(&response).bytes_written, HOSTFS_ERR_BAD_FD);
+            handler
+                .handle_request(&make_close_request(fd))
+                .expect("close created file");
+        }
+        host_symlink(std::path::Path::new("absent"), &tmp.path().join("dangling-exec"))
+            .expect("create dangling link");
+        assert_eq!(
+            open_file(&mut handler, "dangling-exec", O_EXEC | O_CREAT),
+            HOSTFS_ERR_NOT_FOUND
+        );
+        fs::set_permissions(tmp.path().join("dir"), fs::Permissions::from_mode(0o700))
+            .expect("restore directory permissions for cleanup");
+    }
+}
 
 #[test]
 fn test_open_nofollow() {
@@ -1568,12 +1720,9 @@ fn run_long_request(
         .expect("final request part should return a response")
 }
 
-#[cfg(unix)]
 const OFFSET_OF_RESPONSE_STATUS: usize = HOSTFS_DATA_START;
-#[cfg(unix)]
 const SIZE_OF_RESPONSE_STATUS: usize = ::core::mem::size_of::<i32>();
 
-#[cfg(unix)]
 fn response_status(response: &[u8; Message::PAYLOAD_SIZE]) -> i32 {
     i32::from_le_bytes(
         response[OFFSET_OF_RESPONSE_STATUS..OFFSET_OF_RESPONSE_STATUS + SIZE_OF_RESPONSE_STATUS]

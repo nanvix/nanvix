@@ -45,6 +45,7 @@ use crate::{
         TerminalSignal,
     },
     path::{
+        vfs_resolve_path,
         AnchoredPath,
         ResolvedPath,
     },
@@ -148,6 +149,10 @@ const DEFAULT_FILE_CREATION_MASK: mode_t = 0;
 
 /// File permission bits affected by the file mode creation mask.
 const FILE_PERMISSION_BITS: mode_t = file_mode::S_IRWXU | file_mode::S_IRWXG | file_mode::S_IRWXO;
+
+/// Access mode and supported status flags retained by an open file description.
+const OPEN_STATUS_FLAGS: c_int =
+    file_access_mode::O_ACCMODE | file_status_flags::O_NONBLOCK | file_status_flags::O_SYNC;
 
 //==================================================================================================
 // Global State
@@ -657,8 +662,8 @@ pub fn vfs_pipe_is_last_ref(fd: c_int) -> bool {
 /// This is called by vfsd after receiving a successful OPEN response from hostfsd.
 /// The returned FD is handed back to the user process.
 ///
-/// `open_flags` are the flags the caller passed to `open`. The access mode and `O_NONBLOCK` are
-/// recorded as the status flags of the new open file description, exactly as for a local open, so
+/// `open_flags` are the flags the caller passed to `open`. The access mode, `O_NONBLOCK`, and
+/// advisory synchronization flags are recorded in the open file description, as for a local open, so
 /// `F_GETFL` and duplicates of the descriptor observe the access the host file was opened with.
 pub fn vfs_alloc_hostfs(
     remote_fd: i32,
@@ -667,8 +672,7 @@ pub fn vfs_alloc_hostfs(
     open_flags: c_int,
 ) -> Result<c_int, Fat32Error> {
     let handle: VfsFileHandle = VfsFileHandle::HostFs(HostFsHandle::new(remote_fd, is_dir, path));
-    let status_flags: c_int =
-        open_flags & (file_access_mode::O_ACCMODE | file_status_flags::O_NONBLOCK);
+    let status_flags: c_int = open_flags & OPEN_STATUS_FLAGS;
     alloc_fd_with_status(handle, status_flags)
 }
 
@@ -1100,6 +1104,7 @@ fn description_access(entry: &VfsEntry) -> (bool, bool) {
         | VfsFileHandle::Directory(_)
         | VfsFileHandle::HostFs(_)
         | VfsFileHandle::Null(_) => match entry.status_flags & file_access_mode::O_ACCMODE {
+            file_access_mode::O_EXEC => (false, false),
             file_access_mode::O_WRONLY => (false, true),
             file_access_mode::O_RDWR => (true, true),
             _ => (true, false),
@@ -1206,6 +1211,16 @@ pub fn vfs_open(path: &str, flags: c_int) -> Result<c_int, Fat32Error> {
 
 /// Opens a path whose descriptor provenance has already been captured.
 fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Error> {
+    match flags & file_access_mode::O_ACCMODE {
+        file_access_mode::O_RDONLY
+        | file_access_mode::O_WRONLY
+        | file_access_mode::O_RDWR
+        | file_access_mode::O_EXEC => {},
+        _ => return Err(Fat32Error::InvalidArgument),
+    }
+    if flags & file_access_mode::O_EXEC != 0 && flags & file_creation_flags::O_TRUNC != 0 {
+        return Err(Fat32Error::InvalidArgument);
+    }
     let path = filesystem::VfsResolvedPath::new(path)?;
     if let Some(target) = descriptor_alias(&path) {
         let require_directory: bool =
@@ -1217,7 +1232,9 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
             return Err(Fat32Error::AlreadyExists);
         }
         let access_mode: c_int = flags & file_access_mode::O_ACCMODE;
-        if access_mode != file_access_mode::O_RDONLY || flags & file_creation_flags::O_TRUNC != 0 {
+        if !matches!(access_mode, file_access_mode::O_RDONLY | file_access_mode::O_SEARCH)
+            || flags & file_creation_flags::O_TRUNC != 0
+        {
             return Err(Fat32Error::NotAFile);
         }
     }
@@ -1229,8 +1246,7 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
         }
         let normalized = String::from(path.normalized()?);
         let handle = VfsFileHandle::Directory(DirectoryHandle::new(normalized));
-        let status_flags: c_int =
-            flags & (file_access_mode::O_ACCMODE | file_status_flags::O_NONBLOCK);
+        let status_flags: c_int = flags & OPEN_STATUS_FLAGS;
         return alloc_fd_with_status(handle, status_flags);
     }
 
@@ -1264,13 +1280,12 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
         };
         let handle: VfsFileHandle =
             VfsFileHandle::Terminal(TerminalHandle::new(device, access_mode, console_device()));
-        let status_flags: c_int =
-            flags & (file_access_mode::O_ACCMODE | file_status_flags::O_NONBLOCK);
+        let status_flags: c_int = flags & OPEN_STATUS_FLAGS;
         return alloc_fd_with_status(handle, status_flags);
     }
 
     let handle: VfsFileHandle = open_adapter::open(&path, flags)?;
-    let status_flags: c_int = flags & (file_access_mode::O_ACCMODE | file_status_flags::O_NONBLOCK);
+    let status_flags: c_int = flags & OPEN_STATUS_FLAGS;
     alloc_fd_with_status(handle, status_flags)
 }
 
@@ -1303,6 +1318,7 @@ pub fn vfs_read(fd: c_int, buf: &mut [u8]) -> Result<c_size_t, Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
     let entry: &mut VfsEntry = &mut guard;
+    entry.require_data_access()?;
 
     if let VfsFileHandle::Null(handle) = &entry.handle {
         return handle.read().map(|count| count as c_size_t);
@@ -1335,6 +1351,7 @@ pub fn vfs_write(fd: c_int, buf: &[u8]) -> Result<c_size_t, Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
     let entry: &mut VfsEntry = &mut guard;
+    entry.require_data_access()?;
 
     if let VfsFileHandle::Null(handle) = &entry.handle {
         return handle.write(buf).map(|count| count as c_size_t);
@@ -1907,6 +1924,7 @@ pub fn vfs_set_cwd(path: ResolvedPath) {
 /// Changes the current working directory to the directory referenced by a VFS FD.
 ///
 /// Only works on directory handles. Returns an error for file handles.
+/// Hostfs requires `O_SEARCH`, which validates search permission at open time.
 pub fn vfs_fchdir(fd: c_int) -> Result<(), Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     // Extract the directory path and release the file lock before calling `chdir`, which acquires
@@ -1915,6 +1933,14 @@ pub fn vfs_fchdir(fd: c_int) -> Result<(), Fat32Error> {
         let guard = file.lock();
         match &guard.handle {
             VfsFileHandle::Directory(dir) => String::from(dir.path()),
+            VfsFileHandle::HostFs(dir)
+                if dir.is_dir() && guard.status_flags & file_access_mode::O_SEARCH != 0 =>
+            {
+                let path: String = String::from(dir.path().ok_or(Fat32Error::InvalidFd)?);
+                drop(guard);
+                vfs_set_cwd(vfs_resolve_path(AT_FDCWD, &path)?);
+                return Ok(());
+            },
             _ => return Err(Fat32Error::NotADirectory),
         }
     };
@@ -1948,6 +1974,7 @@ pub fn vfs_ftruncate(fd: c_int, length: off_t) -> Result<(), Fat32Error> {
     let open_file: OpenFile = entry_arc(fd)?;
     let mut guard = open_file.lock();
     let entry: &mut VfsEntry = &mut guard;
+    entry.require_data_access()?;
     match &mut entry.handle {
         VfsFileHandle::Fat32(file) => {
             let current_size: u64 = file.size()?;
@@ -2001,6 +2028,7 @@ pub fn vfs_fallocate(fd: c_int, offset: off_t, len: off_t) -> Result<(), Fat32Er
     let open_file: OpenFile = entry_arc(fd)?;
     let mut guard = open_file.lock();
     let entry: &mut VfsEntry = &mut guard;
+    entry.require_data_access()?;
     match &mut entry.handle {
         VfsFileHandle::Fat32(file) => {
             let target_size: u64 = (offset + len) as u64;
@@ -2058,6 +2086,7 @@ pub fn vfs_fsync(fd: c_int) -> Result<(), Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
     let entry: &mut VfsEntry = &mut guard;
+    entry.require_data_access()?;
     match &mut entry.handle {
         VfsFileHandle::Fat32(file) => file.flush(),
         VfsFileHandle::Null(_) | VfsFileHandle::Terminal(_) => Err(Fat32Error::InvalidArgument),
@@ -2221,6 +2250,7 @@ pub fn vfs_pread(fd: c_int, buf: &mut [u8], offset: off_t) -> Result<c_size_t, F
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
     let entry: &mut VfsEntry = &mut guard;
+    entry.require_data_access()?;
 
     if let VfsFileHandle::Null(handle) = &entry.handle {
         return handle.read().map(|count| count as c_size_t);
@@ -2255,6 +2285,7 @@ pub fn vfs_pwrite(fd: c_int, buf: &[u8], offset: off_t) -> Result<c_size_t, Fat3
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
     let entry: &mut VfsEntry = &mut guard;
+    entry.require_data_access()?;
 
     if let VfsFileHandle::Null(handle) = &entry.handle {
         return handle.write(buf).map(|count| count as c_size_t);
@@ -2359,10 +2390,10 @@ pub fn vfs_fcntl(fd: c_int, cmd: c_int, arg: c_int) -> Result<c_int, Fat32Error>
         file_control_request::F_GETFL => Ok(entry_arc(fd)?.lock().status_flags),
         file_control_request::F_SETFL => {
             // Persist only the mutable status-flag subset (currently `O_NONBLOCK`). The remaining
-            // bits (access mode, creation flags) are not changeable via `F_SETFL` per POSIX.
+            // bits (access mode, synchronization flags) are not changeable via `F_SETFL` per POSIX.
             let file: OpenFile = entry_arc(fd)?;
             let mut entry = file.lock();
-            entry.status_flags = (entry.status_flags & file_access_mode::O_ACCMODE)
+            entry.status_flags = (entry.status_flags & !file_status_flags::O_NONBLOCK)
                 | (arg & file_status_flags::O_NONBLOCK);
             Ok(0)
         },
@@ -2388,6 +2419,7 @@ pub fn vfs_getdents(
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
     let entry: &mut VfsEntry = &mut guard;
+    entry.require_data_access()?;
 
     let dir_handle: &mut DirectoryHandle = match &mut entry.handle {
         VfsFileHandle::Directory(dh) => dh,

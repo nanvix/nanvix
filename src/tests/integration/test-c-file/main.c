@@ -122,6 +122,8 @@ int main(int argc, const char *argv[])
     // Run tests.
     test_open_close();
     test_open_nofollow(false);
+    test_open_access_modes(false);
+    test_open_sync_flags();
     test_create_unlink(); // tests open() and unlink().
     test_write_read();    // tests open(), close() and unlink.
     test_write_visibility(); // requires open(), write(), read(), stat(), ftruncate() and unlink().
@@ -162,6 +164,8 @@ int main(int argc, const char *argv[])
         assert(cwd != -1);
         assert(chdir("/mnt") == 0);
         test_open_nofollow(true);
+        test_open_access_modes(true);
+        test_open_sync_flags();
         test_hostfs_stat_identity(); // requires open(), stat(), lstat(), fstat(), and unlink().
         test_stdio_alias_redirection(); // requires open(), dup2(), stat() and unlink().
         test_select();     // requires open(), close(), write(), read(), and unlink().

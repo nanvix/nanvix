@@ -292,7 +292,7 @@ pub(crate) fn handle_seek_with_hostfs(
         let (offset, whence): (i64, i32) = if req.whence == SEEK_CUR {
             match previous_offset.checked_add(req.offset) {
                 Some(offset) => (offset, SEEK_SET),
-                None => return Some(build_error(source, ErrorCode::InvalidArgument)),
+                None => return Some(build_error(source, ErrorCode::ValueOverflow)),
             }
         } else {
             (req.offset, req.whence)

@@ -11,6 +11,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -22,6 +24,7 @@
 // Tests named terminal devices independently of the standard descriptor slots.
 void test_terminal_devices(void)
 {
+    fprintf(stderr, "testing terminal open flags ... ");
     int dev = open("/dev/", O_RDONLY | O_DIRECTORY);
     assert(dev >= 0);
     const int modes[] = {O_RDONLY, O_WRONLY, O_RDWR, O_WRONLY | O_CREAT | O_TRUNC};
@@ -87,8 +90,17 @@ void test_terminal_devices(void)
         errno = 0;
         assert(tcsetpgrp(tty, getpgrp()) == -1);
         assert(errno == ENOTTY);
-        int detached_console = open("/dev/console", O_RDONLY);
+        int detached_console = open("/dev/console", O_RDWR | O_NOCTTY | O_TTY_INIT | O_NONBLOCK);
         assert(detached_console >= 0);
+        struct winsize size;
+        assert(tcgetattr(detached_console, &attrs) == 0);
+        assert(ioctl(detached_console, TIOCGWINSZ, &size) == 0);
+        assert(size.ws_row > 0 && size.ws_col > 0);
+        assert(fcntl(detached_console, F_GETFL) & O_NONBLOCK);
+        assert(tcgetpgrp(detached_console) == -1);
+        assert(errno == ENOTTY);
+        assert(open("/dev/tty", O_RDONLY | O_TTY_INIT) == -1);
+        assert(errno == ENXIO);
         assert(close(detached_console) == 0);
         _exit(0);
     }
@@ -99,4 +111,5 @@ void test_terminal_devices(void)
     assert(WEXITSTATUS(status) == 0);
     assert(close(tty) == 0);
     assert(close(console) == 0);
+    fprintf(stderr, "passed\n");
 }

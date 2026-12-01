@@ -33,6 +33,10 @@ pub struct FdEntry {
     pub file: File,
     /// Whether this entry is a directory (for readdir operations).
     pub is_dir: bool,
+    /// Whether the descriptor is for execution/search rather than data I/O.
+    pub execute_only: bool,
+    /// Virtual seek position for execute/search descriptors.
+    pub execute_position: u64,
     /// The path of the file (for stat and readdir operations).
     pub path: String,
     /// Cached directory entries (lazily populated on first readdir call).
@@ -100,7 +104,13 @@ impl FdTable {
     /// Allocates a new remote FD for the given file.
     ///
     /// Returns the remote FD, or an error if the table is full.
-    pub fn alloc(&mut self, file: File, is_dir: bool, path: String) -> io::Result<i32> {
+    pub fn alloc(
+        &mut self,
+        file: File,
+        is_dir: bool,
+        path: String,
+        execute_only: bool,
+    ) -> io::Result<i32> {
         if self.entries.len() >= MAX_OPEN_FDS {
             return Err(io::Error::other("too many open file descriptors"));
         }
@@ -126,6 +136,8 @@ impl FdTable {
             FdEntry {
                 file,
                 is_dir,
+                execute_only,
+                execute_position: 0,
                 path,
                 dir_cache: None,
             },
