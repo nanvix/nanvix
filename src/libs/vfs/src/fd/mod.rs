@@ -45,6 +45,7 @@ use crate::{
         TerminalSignal,
     },
     path::{
+        vfs_resolve_path,
         AnchoredPath,
         ResolvedPath,
     },
@@ -1923,6 +1924,7 @@ pub fn vfs_set_cwd(path: ResolvedPath) {
 /// Changes the current working directory to the directory referenced by a VFS FD.
 ///
 /// Only works on directory handles. Returns an error for file handles.
+/// Hostfs requires `O_SEARCH`, which validates search permission at open time.
 pub fn vfs_fchdir(fd: c_int) -> Result<(), Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     // Extract the directory path and release the file lock before calling `chdir`, which acquires
@@ -1931,6 +1933,14 @@ pub fn vfs_fchdir(fd: c_int) -> Result<(), Fat32Error> {
         let guard = file.lock();
         match &guard.handle {
             VfsFileHandle::Directory(dir) => String::from(dir.path()),
+            VfsFileHandle::HostFs(dir)
+                if dir.is_dir() && guard.status_flags & file_access_mode::O_SEARCH != 0 =>
+            {
+                let path: String = String::from(dir.path().ok_or(Fat32Error::InvalidFd)?);
+                drop(guard);
+                vfs_set_cwd(vfs_resolve_path(AT_FDCWD, &path)?);
+                return Ok(());
+            },
             _ => return Err(Fat32Error::NotADirectory),
         }
     };

@@ -67,8 +67,12 @@ fn execute_search_access_modes() {
         vfs_open("/open-modes/created", create_flags | file_creation_flags::O_EXCL),
         Err(Fat32Error::AlreadyExists)
     );
-    for path in ["/dev", "/open-modes"] {
-        let fd: c_int = vfs_open(path, file_access_mode::O_SEARCH).expect("search-only open");
+    for fd in [
+        vfs_open("/dev", file_access_mode::O_SEARCH).expect("search dev"),
+        vfs_open("/open-modes", file_access_mode::O_SEARCH).expect("search mount"),
+        vfs_alloc_hostfs(77, true, Some(String::from("/host-search")), file_access_mode::O_SEARCH)
+            .expect("search host directory"),
+    ] {
         assert_eq!(vfs_fcntl(fd, file_control_request::F_GETFL, 0), Ok(file_access_mode::O_SEARCH));
         vfs_fcntl(fd, file_control_request::F_SETFL, file_status_flags::O_NONBLOCK)
             .expect("set nonblocking");
@@ -85,6 +89,7 @@ fn execute_search_access_modes() {
         vfs_close(duplicate).expect("close duplicate");
         vfs_close(fd).expect("close search descriptor");
     }
+    assert_eq!(vfs_getcwd().expect("host cwd"), "/host-search");
     vfs_chdir("/").expect("restore cwd");
     crate::state::unmount("/open-modes").expect("unmount");
     forget_processes(&[pid]);

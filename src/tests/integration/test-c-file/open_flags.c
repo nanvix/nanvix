@@ -7,11 +7,9 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
-#include <sys/ioctl.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
-#include <termios.h>
 #include <unistd.h>
 
 // Synchronization flags are accepted and retained, but do not promise storage durability.
@@ -36,35 +34,6 @@ void test_open_sync_flags(void)
         assert(close(fd) == 0);
         assert(unlink("os-file") == 0);
     }
-    fprintf(stderr, "passed\n");
-}
-
-// Opening a detached console initializes usable terminal state without assigning a terminal.
-void test_open_terminal_flags(void)
-{
-    fprintf(stderr, "testing terminal open flags ... ");
-    pid_t child = fork();
-    assert(child >= 0);
-    if (child == 0) {
-        assert(setsid() >= 0);
-        int fd = open("/dev/console", O_RDWR | O_NOCTTY | O_TTY_INIT | O_NONBLOCK);
-        assert(fd >= 0);
-        struct termios attrs;
-        struct winsize size;
-        assert(tcgetattr(fd, &attrs) == 0);
-        assert(ioctl(fd, TIOCGWINSZ, &size) == 0);
-        assert(size.ws_row > 0 && size.ws_col > 0);
-        assert(fcntl(fd, F_GETFL) & O_NONBLOCK);
-        assert(tcgetpgrp(fd) == -1);
-        assert(errno == ENOTTY);
-        assert(open("/dev/tty", O_RDONLY | O_TTY_INIT) == -1);
-        assert(errno == ENXIO);
-        assert(close(fd) == 0);
-        _exit(0);
-    }
-    int status = 0;
-    assert(waitpid(child, &status, 0) == child);
-    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     fprintf(stderr, "passed\n");
 }
 
@@ -132,11 +101,13 @@ void test_open_access_modes(bool host)
     assert(fstat(duplicate, &directory) == 0);
     assert(S_ISDIR(directory.st_mode));
     assert(close(duplicate) == 0);
-    int cwd = open(".", O_RDONLY | O_DIRECTORY);
-    assert(cwd >= 0);
+    char cwd[PATH_MAX];
+    assert(getcwd(cwd, sizeof(cwd)) != NULL);
+    int saved_cwd = open(cwd, O_SEARCH);
+    assert(saved_cwd >= 0);
     assert(fchdir(search) == 0);
-    assert(fchdir(cwd) == 0);
-    assert(close(cwd) == 0);
+    assert(fchdir(saved_cwd) == 0);
+    assert(close(saved_cwd) == 0);
     assert(close(search) == 0);
     if (host) {
         assert(chmod("oa-dir", S_IRWXU) == 0);

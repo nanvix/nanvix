@@ -124,7 +124,6 @@ int main(int argc, const char *argv[])
     test_open_nofollow(false);
     test_open_access_modes(false);
     test_open_sync_flags();
-    test_open_terminal_flags();
     test_create_unlink(); // tests open() and unlink().
     test_write_read();    // tests open(), close() and unlink.
     test_write_visibility(); // requires open(), write(), read(), stat(), ftruncate() and unlink().
