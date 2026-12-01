@@ -428,6 +428,8 @@ fn test_open_nofollow() {
         for (path, flags, expected) in [
             ("link", O_RDONLY, HOSTFS_ERR_LOOP),
             ("dangling", O_RDONLY, HOSTFS_ERR_LOOP),
+            ("dangling/", O_RDONLY, HOSTFS_ERR_NOT_FOUND),
+            ("absent/", O_WRONLY | O_CREAT, HOSTFS_ERR_NOT_FOUND),
             ("dangling", O_WRONLY | O_CREAT, HOSTFS_ERR_LOOP),
             ("link", O_WRONLY | O_TRUNC, HOSTFS_ERR_LOOP),
             ("link", O_WRONLY | O_CREAT | O_EXCL, HOSTFS_ERR_EXISTS),

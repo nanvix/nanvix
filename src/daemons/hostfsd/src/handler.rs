@@ -263,10 +263,18 @@ impl HostFsHandler {
         let final_name: &str = path.as_str().rsplit('/').next().unwrap_or("");
         // A trailing separator, "." or ".." requires traversal, even with O_NOFOLLOW.
         if (flags & O_NOFOLLOW == 0 && !exclusive) || matches!(final_name, "" | "." | "..") {
-            return self
+            let host_path: PathBuf = self
                 .sandbox
                 .resolve(path)
-                .map_err(|error| io_error_to_code(&error));
+                .map_err(|error| io_error_to_code(&error))?;
+            if matches!(final_name, "" | "." | "..")
+                && !fs::metadata(&host_path)
+                    .map_err(|error| io_error_to_code(&error))?
+                    .is_dir()
+            {
+                return Err(HOSTFS_ERR_NOT_DIR);
+            }
+            return Ok(host_path);
         }
         let host_path: PathBuf = self
             .sandbox
