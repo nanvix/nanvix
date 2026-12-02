@@ -53,7 +53,8 @@ impl InterruptController {
     ///
     pub unsafe fn init(controller: arch::InterruptController) -> Result<Self, Error> {
         // Check if the interrupt controller was already initialized.
-        if INTERRUPT_CONTROLLER.is_some() {
+        let slot: *const Option<InterruptController> = &raw const INTERRUPT_CONTROLLER;
+        if (*slot).is_some() {
             let reason: &str = "interrupt controller already initialized";
             error!("reason={:?}", reason);
             return Err(Error::new(
@@ -104,7 +105,8 @@ impl InterruptController {
     }
 
     pub fn try_get() -> Result<InterruptController, Error> {
-        match unsafe { INTERRUPT_CONTROLLER.clone() } {
+        let slot: *const Option<InterruptController> = &raw const INTERRUPT_CONTROLLER;
+        match unsafe { (*slot).clone() } {
             Some(controller) => Ok(controller),
             None => {
                 Err(Error::new(ErrorCode::NoSuchDevice, "interrupt controller not initialized"))

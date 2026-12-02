@@ -124,7 +124,7 @@ static mut BACKING_PTR: *mut u8 = core::ptr::null_mut();
 static mut BACKING_SIZE: usize = 0;
 
 #[global_allocator]
-static mut ALLOCATOR: ArenaAllocator = ArenaAllocator;
+static ALLOCATOR: ArenaAllocator = ArenaAllocator;
 
 //==================================================================================================
 // Implementations

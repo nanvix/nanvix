@@ -943,9 +943,10 @@ fn instance() -> &'static mut Inner {
         panic!("frame allocator used before init()");
     }
 
+    let instance: *mut MaybeUninit<Inner> = &raw mut INSTANCE;
     // SAFETY: `INSTANCE_INIT` is `true`, so `INSTANCE` has been fully written by `init()`.
     // The kernel is single-threaded with interrupts disabled, so no concurrent access is possible.
-    unsafe { INSTANCE.assume_init_mut() }
+    unsafe { (*instance).assume_init_mut() }
 }
 
 //==================================================================================================
@@ -977,8 +978,9 @@ pub(super) unsafe fn init(bitmap: Bitmap) -> Result<(), Error> {
         ));
     }
 
+    let storage: *mut [u8] = &raw mut REFCOUNT_STORAGE;
     // SAFETY: single-threaded boot; no other reference to `REFCOUNT_STORAGE` exists.
-    let refcount: &'static mut [u8] = unsafe { &mut REFCOUNT_STORAGE[..] };
+    let refcount: &'static mut [u8] = unsafe { &mut *storage };
 
     // Defensively sync refcounts with any bits already set in the incoming bitmap. The
     // current microvm boot path supplies an empty bitmap and performs all reservations
@@ -994,7 +996,7 @@ pub(super) unsafe fn init(bitmap: Bitmap) -> Result<(), Error> {
     }
 
     // SAFETY: single-threaded boot; no other reference to `INSTANCE` exists.
-    unsafe { INSTANCE.write(Inner { bitmap, refcount }) };
+    unsafe { (&raw mut INSTANCE).write(MaybeUninit::new(Inner { bitmap, refcount })) };
     INSTANCE_INIT.store(true, ORDER);
     Ok(())
 }

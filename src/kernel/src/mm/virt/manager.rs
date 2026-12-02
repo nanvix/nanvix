@@ -128,7 +128,7 @@ impl VirtMemoryManager {
             VirtMemoryManager::new(kernel_pages, kernel_page_tables)?;
 
         // SAFETY: This happens during kernel initialization and no other threads are running.
-        unsafe { MEMORY_MANAGER.write(manager) };
+        unsafe { (&raw mut MEMORY_MANAGER).write(MaybeUninit::new(manager)) };
         MEMORY_MANAGER_INIT.store(true, ORDER);
 
         Ok(root)
@@ -155,8 +155,9 @@ impl VirtMemoryManager {
             panic!("memory manager is not initialized");
         }
 
+        let manager: *const MaybeUninit<VirtMemoryManager> = &raw const MEMORY_MANAGER;
         // SAFETY: The memory manager has been initialized, so the value is valid.
-        MEMORY_MANAGER.assume_init_ref()
+        (*manager).assume_init_ref()
     }
 
     ///
@@ -179,8 +180,9 @@ impl VirtMemoryManager {
             panic!("memory manager is not initialized");
         }
 
+        let manager: *mut MaybeUninit<VirtMemoryManager> = &raw mut MEMORY_MANAGER;
         // SAFETY: The memory manager has been initialized, so the value is valid.
-        MEMORY_MANAGER.assume_init_mut()
+        (*manager).assume_init_mut()
     }
 
     ///

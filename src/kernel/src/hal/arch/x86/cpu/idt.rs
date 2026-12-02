@@ -311,14 +311,15 @@ pub unsafe fn init() {
 ///
 /// Loads the IDT.
 pub unsafe fn load() {
+    let idt: *mut Idte = IDT;
     debug_assert!(
-        !IDT.is_null(),
+        !idt.is_null(),
         "IDT backing storage not installed; call Idt::set_backing_storage() first"
     );
     debug_assert!(
         !IDTR.is_null(),
         "IDTR backing storage not installed; call Idt::set_backing_storage() first"
     );
-    info!("loading idt (base={:p}, size={})", IDT, IDT_SIZE);
+    info!("loading idt (base={:p}, size={})", idt, IDT_SIZE);
     (*IDTR).load();
 }

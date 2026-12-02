@@ -202,7 +202,7 @@ impl Hal {
         };
 
         // SAFETY: This happens during kernel initialization and no other threads are running.
-        unsafe { HAL.write(hal) };
+        unsafe { (&raw mut HAL).write(MaybeUninit::new(hal)) };
         HAL_INIT.store(true, ORDER);
 
         Ok(physical_memory_layout)
@@ -229,8 +229,9 @@ impl Hal {
             panic!("hardware abstraction layer is not initialized");
         }
 
+        let hal: *const MaybeUninit<Hal> = &raw const HAL;
         // SAFETY: The hardware abstraction layer has been initialized, so the value is valid.
-        HAL.assume_init_ref()
+        (*hal).assume_init_ref()
     }
 
     ///
@@ -253,8 +254,9 @@ impl Hal {
             panic!("hardware abstraction layer is not initialized");
         }
 
+        let hal: *mut MaybeUninit<Hal> = &raw mut HAL;
         // SAFETY: The hardware abstraction layer has been initialized, so the value is valid.
-        HAL.assume_init_mut()
+        (*hal).assume_init_mut()
     }
 
     ///
