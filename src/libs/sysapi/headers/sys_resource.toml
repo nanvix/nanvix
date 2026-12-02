@@ -2,17 +2,19 @@
 # Licensed under the MIT License.
 #
 # C header specification for sys/resource.h.
-# The rlimit layout mirrors src/libs/sysapi/src/sys_resource.rs; the resource
-# limit and priority interfaces are generated from the libc_sys_resource crate.
+# The rlimit and rusage layouts mirror src/libs/sysapi/src/sys_resource.rs; the
+# resource limit and priority interfaces are generated from the
+# libc_sys_resource crate.
 
 file = "sys/resource.h"
-brief = "Resource limits and priorities."
+brief = "Resource limits, priorities, and usage."
 description = """
 Declares the resource limit interfaces (getrlimit/setrlimit) and the process
-priority interfaces (getpriority/setpriority), together with the rlimit
-structure and the associated resource and priority identifiers. The rlimit
-layout mirrors the Rust definition in the sysapi crate (sys_resource.rs)."""
-includes = ["sys/types.h"]
+priority interfaces (getpriority/setpriority), together with the rlimit and
+rusage structures and the associated resource, priority, and resource usage
+identifiers. The rlimit and rusage layouts mirror the Rust definitions in the
+sysapi crate (sys_resource.rs)."""
+includes = ["sys/types.h", "sys/time.h"]
 guard = "_NANVIX_SYS_RESOURCE_H"
 scan_crates = ["libc_sys_resource"]
 content_order = [
@@ -20,6 +22,7 @@ content_order = [
     "rust_types",
     "raw:1",
     "raw:2",
+    "rust_constants:rusage",
     "section:0",
     "section:1",
 ]
@@ -95,6 +98,15 @@ emit = false
 path = "sys_resource::PRIO_USER"
 emit = false
 
+[[rust_constants]]
+path = "sys_resource::RUSAGE_SELF"
+group = "rusage"
+section_title = "Resource Usage Identifiers"
+
+[[rust_constants]]
+path = "sys_resource::RUSAGE_CHILDREN"
+group = "rusage"
+
 [[raw_sections]]
 title = "Resource Limit Identifiers"
 text = """
@@ -126,6 +138,10 @@ struct rlimit {
 path = "sys_resource::rlimit"
 style = "tag"
 emit = false
+
+[[rust_types]]
+path = "sys_resource::rusage"
+style = "tag"
 
 [[raw_sections]]
 title = "Resource Limit Values"
