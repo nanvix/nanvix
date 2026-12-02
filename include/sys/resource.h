@@ -10,11 +10,11 @@
  * @file sys/resource.h
  * @brief Resource limits, priorities, and usage.
  *
- * Declares the resource limit interfaces (getrlimit/setrlimit) and the process
- * priority interfaces (getpriority/setpriority), together with the rlimit and
- * rusage structures and the associated resource, priority, and resource usage
- * identifiers. The rlimit and rusage layouts mirror the Rust definitions in the
- * sysapi crate (sys_resource.rs).
+ * Declares the resource limit interfaces (getrlimit/setrlimit), the process
+ * priority interfaces (getpriority/setpriority), and the resource usage interface
+ * (getrusage), together with the rlimit and rusage structures and the associated
+ * resource, priority, and resource usage identifiers. The rlimit and rusage
+ * layouts mirror the Rust definitions in the sysapi crate (sys_resource.rs).
  */
 
 #include <sys/types.h>
@@ -112,6 +112,12 @@ extern int setrlimit(int resource, const struct rlimit *rlim);
 
 extern int getpriority(int which, int who);
 extern int setpriority(int which, int who, int prio);
+
+/*==================================================================================================
+ * Resource Usage
+ *==================================================================================================*/
+
+extern int getrusage(int who, struct rusage *r_usage);
 
 #ifdef __cplusplus
 }
