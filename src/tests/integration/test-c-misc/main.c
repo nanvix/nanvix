@@ -60,6 +60,7 @@ int main(int argc, const char *argv[])
 #endif
     test_times();
     test_getrlimit();
+    test_getrusage();
     test_uname();
     test_gethostname();
     test_getenv();

@@ -71,6 +71,9 @@ extern void test_gethostname(void);
 // Tests whether we can get resource limits with `getrlimit()`.
 extern void test_getrlimit(void);
 
+// Tests whether we can get resource usage with `getrusage()`.
+extern void test_getrusage(void);
+
 // Tests whether we can the user ID of the calling process with `getuid()`.
 extern void test_getuid(void);
 

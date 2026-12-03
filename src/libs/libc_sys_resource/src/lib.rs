@@ -29,10 +29,14 @@ use ::sys::error::{
     ErrorCode,
 };
 use ::sysapi::{
-    ffi::c_int,
+    ffi::{
+        c_int,
+        c_long,
+    },
     sys_resource::{
         rlim_t,
         rlimit,
+        rusage,
         PRIO_PGRP,
         PRIO_PROCESS,
         PRIO_USER,
@@ -47,6 +51,13 @@ use ::sysapi::{
         RLIMIT_RSS,
         RLIMIT_STACK,
         RLIM_INFINITY,
+        RUSAGE_CHILDREN,
+        RUSAGE_SELF,
+    },
+    sys_time::timeval,
+    time::{
+        clock_ids::CLOCK_PROCESS_CPUTIME_ID,
+        timespec,
     },
 };
 use ::syscall::errno::__errno_location;
@@ -58,6 +69,9 @@ use ::syslog::trace_syscall;
 
 /// Size of the user address space, in which every mapping of a process lies.
 const USER_ADDRESS_SPACE_SIZE: usize = USER_END_RAW - USER_BASE_RAW;
+
+/// Number of nanoseconds in a microsecond.
+const NANOSECONDS_PER_MICROSECOND: c_long = 1_000;
 
 // Resource limits are computed as `usize` values and then cast to `rlim_t`, which is lossless only
 // if `rlim_t` is at least as wide as `usize` and the descriptor bound is non-negative.
@@ -111,6 +125,69 @@ fn resource_limit(resource: c_int) -> Result<rlim_t, Error> {
     };
 
     Ok(limit as rlim_t)
+}
+
+///
+/// # Description
+///
+/// Reads the CPU time that the calling process consumed, including that of its terminated threads.
+///
+/// The time is read from the `CLOCK_PROCESS_CPUTIME_ID` clock and truncated to microsecond
+/// resolution, so that it never runs ahead of that clock.
+///
+/// # Returns
+///
+/// On success, returns the CPU time that the calling process consumed. Otherwise, returns an error.
+///
+/// # Errors
+///
+/// Fails with the error that reading the `CLOCK_PROCESS_CPUTIME_ID` clock fails with.
+///
+fn process_cpu_time() -> Result<timeval, Error> {
+    let mut now: timespec = timespec::default();
+    ::syscall::time::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut Some(&mut now))?;
+
+    // `clock_gettime()` reports nanoseconds below one second, so the microseconds are below one
+    // second too.
+    Ok(timeval {
+        tv_sec: now.tv_sec,
+        tv_usec: now.tv_nsec / NANOSECONDS_PER_MICROSECOND,
+    })
+}
+
+///
+/// # Description
+///
+/// Measures the resources that a set of processes used.
+///
+/// Nanvix accounts the CPU time that each process consumes, but it does not split that time between
+/// user and system mode, it does not add the CPU time of terminated children to that of their
+/// parent, and it does not account any other resource that [`rusage`] describes. Thus, the CPU time
+/// of the calling process is reported as user CPU time, no CPU time is reported for its children,
+/// and every other field is zero.
+///
+/// # Parameters
+///
+/// - `who`: Set of processes to measure.
+///
+/// # Returns
+///
+/// On success, returns the resources that the processes in `who` used. Otherwise, returns an error.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: `who` is not a valid set of processes.
+/// - Any error that reading the CPU time of the calling process fails with.
+///
+fn resource_usage(who: c_int) -> Result<rusage, Error> {
+    let mut usage: rusage = rusage::default();
+    match who {
+        RUSAGE_SELF => usage.ru_utime = process_cpu_time()?,
+        RUSAGE_CHILDREN => {},
+        _ => return Err(Error::new(ErrorCode::InvalidArgument, "invalid who")),
+    }
+
+    Ok(usage)
 }
 
 ///
@@ -228,5 +305,78 @@ pub unsafe extern "C" fn setpriority(which: c_int, _who: c_int, _prio: c_int) ->
     // Nanvix has no process-scheduling-priority concept; accept and ignore the
     // request so that nice/renice succeed as no-ops rather than hard-failing.
     ::syslog::debug!("setpriority(): not implemented; ignoring");
+    0
+}
+
+///
+/// # Description
+///
+/// Gets information about the resources that the calling process or its terminated and waited-for
+/// children used.
+///
+/// Nanvix accounts the CPU time that each process consumes, including that of its terminated
+/// threads. However, it does not split that time between user and system mode, it does not add the
+/// CPU time of terminated children to that of their parent, and it does not account any other
+/// resource that [`rusage`] describes. Thus:
+///
+/// - [`RUSAGE_SELF`] reports the CPU time of the calling process as user CPU time (`ru_utime`),
+///   truncated to microseconds.
+/// - [`RUSAGE_CHILDREN`] reports no CPU time.
+///
+/// Every other field is zero.
+///
+/// # Parameters
+///
+/// - `who`: Set of processes to measure, either [`RUSAGE_SELF`] or [`RUSAGE_CHILDREN`].
+/// - `r_usage`: Storage location for the resources that the processes in `who` used.
+///
+/// # Returns
+///
+/// Upon successful completion, `0` is returned. Otherwise, `-1` is returned, `errno` is set to
+/// indicate the error, and the storage pointed to by `r_usage` is left unchanged.
+///
+/// # Errors
+///
+/// - `EINVAL`: `who` is not a valid set of processes, or `r_usage` is a null pointer.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences a raw pointer.
+///
+/// It is safe to call this function if `r_usage` is either a null pointer or points to a valid
+/// [`rusage`] structure.
+///
+/// # References
+///
+/// - https://pubs.opengroup.org/onlinepubs/9799919799/functions/getrusage.html
+///
+#[unsafe(no_mangle)]
+#[trace_syscall]
+pub unsafe extern "C" fn getrusage(who: c_int, r_usage: *mut rusage) -> c_int {
+    // Measure the resources that `who` used and check for errors.
+    let usage: rusage = match resource_usage(who) {
+        Ok(usage) => usage,
+        Err(error) => {
+            ::syslog::warn!("getrusage(): {} (who={})", error.reason, who);
+            unsafe {
+                *__errno_location() = error.code.get();
+            }
+            return -1;
+        },
+    };
+
+    // Check if `r_usage` is not valid.
+    if r_usage.is_null() {
+        ::syslog::warn!("getrusage(): r_usage is null (who={})", who);
+        unsafe {
+            *__errno_location() = ErrorCode::InvalidArgument.get();
+        }
+        return -1;
+    }
+
+    unsafe {
+        *r_usage = usage;
+    }
+
     0
 }
