@@ -1528,8 +1528,9 @@ impl EventManager {
     }
 
     fn get<'a>() -> Result<&'a EventManager, Error> {
+        let manager: *const Option<EventManager> = &raw const MANAGER;
         unsafe {
-            match MANAGER {
+            match *manager {
                 Some(ref em) => Ok(em),
                 None => {
                     let reason: &str = "event manager is not initialized";
@@ -1541,8 +1542,9 @@ impl EventManager {
     }
 
     fn get_mut<'a>() -> Result<&'a mut EventManager, Error> {
+        let manager: *mut Option<EventManager> = &raw mut MANAGER;
         unsafe {
-            match MANAGER {
+            match *manager {
                 Some(ref mut em) => Ok(em),
                 None => {
                     let reason: &str = "event manager is not initialized";

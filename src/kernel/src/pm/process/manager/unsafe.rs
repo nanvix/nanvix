@@ -216,7 +216,7 @@ impl ProcessManager {
         let pm: ProcessManager = ProcessManager::new(interrupt_capable, kernel, root, tm)?;
 
         // SAFETY: This happens during kernel initialization and no other threads are running.
-        unsafe { PROCESS_MANAGER.write(pm) };
+        unsafe { (&raw mut PROCESS_MANAGER).write(MaybeUninit::new(pm)) };
         PROCESS_MANAGER_INIT.store(true, ORDER);
         Ok(())
     }
@@ -241,8 +241,9 @@ impl ProcessManager {
             panic!("process manager is not initialized");
         }
 
+        let pm: *const MaybeUninit<ProcessManager> = &raw const PROCESS_MANAGER;
         // SAFETY: The process manager has been initialized, so the value is valid.
-        PROCESS_MANAGER.assume_init_ref()
+        (*pm).assume_init_ref()
     }
 
     ///
@@ -265,8 +266,9 @@ impl ProcessManager {
             panic!("process manager is not initialized");
         }
 
+        let pm: *mut MaybeUninit<ProcessManager> = &raw mut PROCESS_MANAGER;
         // SAFETY: The process manager has been initialized, so the value is valid.
-        PROCESS_MANAGER.assume_init_mut()
+        (*pm).assume_init_mut()
     }
 
     ///

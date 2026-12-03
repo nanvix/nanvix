@@ -213,5 +213,5 @@ pub unsafe fn init() {
 
     // Save the initial FPU state.
     // SAFETY: access to INITIAL_FPU_STATE is synchronized.
-    asm!("fxsave [{}]", in(reg) &mut INITIAL_FPU_STATE.data);
+    asm!("fxsave [{}]", in(reg) &raw mut INITIAL_FPU_STATE.data);
 }

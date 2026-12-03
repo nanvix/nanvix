@@ -147,5 +147,6 @@ unsafe impl Sync for TssRef {}
 /// A pointer to the currently active task state segment (TSS).
 ///
 pub unsafe fn get_curr() -> *const Tss {
-    TSS.as_ref().unwrap().0.as_ref().as_ptr()
+    let tss: *const Option<TssRef> = &raw const TSS;
+    (*tss).as_ref().unwrap().0.as_ref().as_ptr()
 }

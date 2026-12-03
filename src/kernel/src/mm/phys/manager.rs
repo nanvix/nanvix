@@ -89,8 +89,9 @@ impl PhysMemoryManager {
             ));
         }
 
+        let pmm: PhysMemoryManager = PhysMemoryManager { upool };
         // SAFETY: this happens during kernel initialization and no other threads are running.
-        unsafe { PHYS_MEMORY_MANAGER.write(PhysMemoryManager { upool }) };
+        unsafe { (&raw mut PHYS_MEMORY_MANAGER).write(MaybeUninit::new(pmm)) };
         PHYS_MEMORY_MANAGER_INIT.store(true, ORDER);
         Ok(())
     }
@@ -120,8 +121,9 @@ impl PhysMemoryManager {
             panic!("physical memory manager is not initialized");
         }
 
+        let pmm: *mut MaybeUninit<PhysMemoryManager> = &raw mut PHYS_MEMORY_MANAGER;
         // SAFETY: the physical memory manager has been initialized, so the value is valid.
-        PHYS_MEMORY_MANAGER.assume_init_mut()
+        (*pmm).assume_init_mut()
     }
 
     ///

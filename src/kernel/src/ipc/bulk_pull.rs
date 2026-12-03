@@ -82,6 +82,26 @@ static mut PENDING_BULK_PULLS: BTreeMap<PendingBulkPullKey, PendingBulkPull> = B
 ///
 /// # Description
 ///
+/// Returns the table of pending bulk pull requests.
+///
+/// # Returns
+///
+/// A mutable reference to the table of pending bulk pull requests.
+///
+/// # Safety
+///
+/// The caller must run on the single-core kernel with interrupts disabled and must not hold
+/// another reference returned by this function at the same time.
+///
+unsafe fn pending_bulk_pulls<'a>() -> &'a mut BTreeMap<PendingBulkPullKey, PendingBulkPull> {
+    let pending: *mut BTreeMap<PendingBulkPullKey, PendingBulkPull> = &raw mut PENDING_BULK_PULLS;
+    // SAFETY: guaranteed by the caller.
+    unsafe { &mut *pending }
+}
+
+///
+/// # Description
+///
 /// Tests whether a sleep error was caused by a timeout rather than by a real abort condition.
 ///
 /// # Parameters
@@ -158,7 +178,7 @@ pub fn register_and_sleep(
 
     // SAFETY: single-core system with interrupts disabled.
     let pending: &mut BTreeMap<PendingBulkPullKey, PendingBulkPull> =
-        unsafe { &mut PENDING_BULK_PULLS };
+        unsafe { pending_bulk_pulls() };
 
     if pending.len() >= MAX_PENDING_BULK_PULLS {
         let reason: &str = "too many pending host bulk pulls";
@@ -200,7 +220,7 @@ pub fn register_and_sleep(
                 // mis-delivered to a different request.
                 // SAFETY: single-core system with interrupts disabled.
                 let pending: &mut BTreeMap<PendingBulkPullKey, PendingBulkPull> =
-                    unsafe { &mut PENDING_BULK_PULLS };
+                    unsafe { pending_bulk_pulls() };
                 pending.remove(&key);
             }
             Err(error)
@@ -245,7 +265,7 @@ pub fn complete(message: &Message) -> bool {
 
     // SAFETY: single-core system with interrupts disabled.
     let pending: &mut BTreeMap<PendingBulkPullKey, PendingBulkPull> =
-        unsafe { &mut PENDING_BULK_PULLS };
+        unsafe { pending_bulk_pulls() };
 
     // Find and remove the exact pending pull.
     if let Some(entry) = pending.remove(&key) {
@@ -290,7 +310,7 @@ pub fn complete(message: &Message) -> bool {
 pub unsafe fn cleanup_process(pid: ProcessIdentifier) {
     // SAFETY: guaranteed by the caller.
     let pending: &mut BTreeMap<PendingBulkPullKey, PendingBulkPull> =
-        unsafe { &mut PENDING_BULK_PULLS };
+        unsafe { pending_bulk_pulls() };
     pending.retain(|_, pull| pull.pid != pid);
 }
 
@@ -311,6 +331,6 @@ pub unsafe fn cleanup_process(pid: ProcessIdentifier) {
 pub unsafe fn cleanup_thread(tid: ThreadIdentifier) {
     // SAFETY: guaranteed by the caller.
     let pending: &mut BTreeMap<PendingBulkPullKey, PendingBulkPull> =
-        unsafe { &mut PENDING_BULK_PULLS };
+        unsafe { pending_bulk_pulls() };
     pending.retain(|(pending_tid, _), _| *pending_tid != tid);
 }

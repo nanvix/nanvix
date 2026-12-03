@@ -63,7 +63,7 @@ static HEAP: Mutex<Option<Talc<NanvixOomHandler>>> = Mutex::new(None);
 
 #[cfg_attr(not(feature = "rustc-dep-of-std"), global_allocator)]
 #[cfg(not(feature = "rustc-dep-of-std"))]
-static mut ALLOCATOR: Allocator = Allocator;
+static ALLOCATOR: Allocator = Allocator;
 
 /// Holds the heap mutex across a process duplication.
 pub struct HeapForkGuard {
@@ -296,7 +296,6 @@ impl OomHandler for NanvixOomHandler {
 ///
 /// Upon success, empty is returned. Upon failure, an error is returned instead.
 ///
-#[allow(static_mut_refs)]
 pub fn init(base: VirtualAddress, capacity: usize) -> Result<(), Error> {
     let size: usize = PAGE_SIZE;
 

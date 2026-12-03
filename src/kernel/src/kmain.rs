@@ -8,7 +8,6 @@
 #![deny(clippy::all)]
 #![forbid(clippy::large_stack_frames)]
 #![forbid(clippy::large_stack_arrays)]
-#![allow(static_mut_refs)] // https://github.com/nanvix/kernel/issues/454
 #![allow(internal_features)]
 // Rust 1.100 stabilized never_type and most of allocator_api, but Verus ships its own toolchain,
 // which may be older and still need these gates. Allowing stable_features keeps them from failing
@@ -128,8 +127,9 @@ mod startup {
     }
 
     pub fn wait() -> Result<(), Error> {
+        let slot: *const Option<Fence> = &raw const STARTUP_FENCE;
         unsafe {
-            match STARTUP_FENCE.as_ref() {
+            match (*slot).as_ref() {
                 Some(fence) => fence.wait(),
                 None => {
                     let reason: &str = "startup fence not initialized";
@@ -143,8 +143,9 @@ mod startup {
     }
 
     pub fn signal() -> Result<(), Error> {
+        let slot: *const Option<Fence> = &raw const STARTUP_FENCE;
         unsafe {
-            match STARTUP_FENCE.as_ref() {
+            match (*slot).as_ref() {
                 Some(fence) => fence.signal(),
                 None => {
                     let reason: &str = "startup fence not initialized";

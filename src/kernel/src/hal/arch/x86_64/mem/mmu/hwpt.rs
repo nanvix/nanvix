@@ -115,7 +115,7 @@ unsafe fn alloc_pt_page() -> u64 {
     }
     PT_POOL_NEXT += 1;
     // The pool lives in identity-mapped kernel BSS, so virtual address == physical address.
-    let ptr: *const PtPage = &PT_POOL[idx];
+    let ptr: *const PtPage = &raw const PT_POOL[idx];
     ptr as u64
 }
 

@@ -172,10 +172,8 @@ static mut KLOG_BUFFER_STORAGE: KlogBufferStorage = KlogBufferStorage {
 /// This function accesses the `HEAP_STORAGE` static mutable.
 ///
 pub unsafe fn setup_heap_backing_storage() -> Result<(), ::sys::error::Error> {
-    crate::mm::kheap::set_backing_storage(
-        HEAP_STORAGE.memory.as_mut_ptr(),
-        HEAP_STORAGE.memory.len(),
-    )
+    let memory: *mut [u8] = &raw mut HEAP_STORAGE.memory;
+    crate::mm::kheap::set_backing_storage(memory.cast::<u8>(), memory.len())
 }
 
 ///
@@ -191,7 +189,7 @@ pub unsafe fn setup_heap_backing_storage() -> Result<(), ::sys::error::Error> {
 ///
 #[cfg(not(feature = "smp"))]
 pub unsafe fn setup_klog_backing_storage() -> Result<(), ::sys::error::Error> {
-    crate::klog::set_backing_storage(KLOG_BUFFER_STORAGE.memory.as_mut_ptr())
+    crate::klog::set_backing_storage((&raw mut KLOG_BUFFER_STORAGE.memory).cast::<u8>())
 }
 
 ///
@@ -990,7 +988,7 @@ pub fn init(
     // The static lifetime guarantees the storage outlives all GDT usage.
     // This is the only call to set_backing_storage() in the microvm init path.
     unsafe {
-        gdt::Gdt::set_backing_storage(GDT_STORAGE.as_mut_ptr())?;
+        gdt::Gdt::set_backing_storage((&raw mut GDT_STORAGE).cast::<Gdte>())?;
     }
 
     // Install IDT and IDTR backing storage. On microvm these live in BSS-allocated area.
@@ -1000,7 +998,10 @@ pub fn init(
     // The static lifetime guarantees the storage outlives all IDT usage.
     // This is the only call to Idt::set_backing_storage() in the microvm init path.
     unsafe {
-        idt::Idt::set_backing_storage(IDT_STORAGE.as_mut_ptr(), &raw mut IDTR_STORAGE)?;
+        idt::Idt::set_backing_storage(
+            (&raw mut IDT_STORAGE).cast::<Idte>(),
+            &raw mut IDTR_STORAGE,
+        )?;
     }
 
     let arch = x86::init(ioports, ioaddresses, madt)?;
@@ -1009,9 +1010,8 @@ pub fn init(
     let physical_memory_layout: Bitmap = {
         // Safety: the frame allocator storage is valid and has a static lifetime.
         let storage: RawArray<u8> = unsafe {
-            let (ptr, len): (*mut u8, usize) =
-                (FRAME_ALLOCATOR_STORAGE.as_mut_ptr(), FRAME_ALLOCATOR_STORAGE.len());
-            RawArray::from_raw_parts(ptr, len)?
+            let bytes: *mut [u8] = &raw mut FRAME_ALLOCATOR_STORAGE;
+            RawArray::from_raw_parts(bytes.cast::<u8>(), bytes.len())?
         };
         Bitmap::from_raw_array(storage)?
     };
