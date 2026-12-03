@@ -43,9 +43,9 @@ use ::sysapi::{
     },
 };
 use ::syscall::{
-    message::SystemCallMessagePart,
     SystemCallMessage,
     SystemCallMessageKind,
+    message::SystemCallMessagePart,
 };
 use std::{
     fs::{

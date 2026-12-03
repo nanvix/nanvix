@@ -10,9 +10,9 @@ use ::log::{
     trace,
 };
 use ::net_backend::{
-    error::NetError,
     HostFilter,
     NetBackend,
+    error::NetError,
 };
 use ::sys::{
     error::ErrorCode,
@@ -28,11 +28,15 @@ use ::sys::{
     },
 };
 use ::syscall::{
+    SOCKET_FD_BASE,
+    SystemCallMessage,
+    SystemCallMessageKind,
     poll::socket_message::{
         PollSocketRequest,
         PollSocketResponse,
     },
     sys::socket::{
+        SocketAddr,
         message::{
             AcceptSocketRequest,
             AcceptSocketResponse,
@@ -61,15 +65,11 @@ use ::syscall::{
             ShutdownSocketRequest,
             ShutdownSocketResponse,
         },
-        SocketAddr,
     },
     unistd::message::{
         CloseRequest,
         CloseResponse,
     },
-    SystemCallMessage,
-    SystemCallMessageKind,
-    SOCKET_FD_BASE,
 };
 
 //==================================================================================================

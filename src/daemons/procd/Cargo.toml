@@ -5,7 +5,7 @@
 name = "procd"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "Process Management Daemon"
 homepage.workspace = true

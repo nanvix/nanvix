@@ -392,12 +392,11 @@ pub fn main() {
                                 match step {
                                     Some(pending::StatMetadataStep::Wait) => continue,
                                     Some(pending::StatMetadataStep::Complete) => {
-                                        if let Some(op) = pending.remove(op_id) {
-                                            if let Some(op) =
+                                        if let Some(op) = pending.remove(op_id)
+                                            && let Some(op) =
                                                 pending::complete_pending_op(op, &message.payload)
-                                            {
-                                                pending.defer_read_delivery(op_id, op);
-                                            }
+                                        {
+                                            pending.defer_read_delivery(op_id, op);
                                         }
                                         continue;
                                     },

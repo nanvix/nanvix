@@ -34,8 +34,8 @@ use ::sys::{
 };
 use ::sysapi::time::timespec;
 use ::syscall::{
-    message::SystemCallMessagePart,
     SystemCallMessageKind,
+    message::SystemCallMessagePart,
 };
 use ::vfs::path::ResolvedPath;
 

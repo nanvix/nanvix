@@ -13,9 +13,9 @@ mod windows;
 use self::windows::WindowsPath;
 #[cfg(windows)]
 use ::fs_core::path::{
-    walk,
     FinalComponent,
     WalkError,
+    walk,
 };
 use ::hostfs_api::HostResolvedPath;
 use std::{

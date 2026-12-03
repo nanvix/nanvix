@@ -20,8 +20,8 @@ extern crate alloc;
 
 use crate::{
     error::{
-        build_error,
         ResponseContext,
+        build_error,
     },
     hostfs::{
         self,
@@ -43,12 +43,12 @@ use ::core::{
     time::Duration,
 };
 use ::hostfs_api::{
-    file_kind,
     LstatResponse,
     OpenResponse,
     OperationId,
     OperationIdAllocator,
     StatTimesResponse,
+    file_kind,
 };
 use ::sys::{
     error::ErrorCode,
@@ -577,18 +577,16 @@ impl PendingQueue {
         let response: ::hostfs_api::OpenResponse =
             ::hostfs_api::OpenResponse::decode(response_payload);
         let remote_fd: i32 = response.fd;
-        if remote_fd >= 0 {
-            if let Err(error) =
+        if remote_fd >= 0
+            && let Err(error) =
                 crate::hostfs::send_close_request(remote_fd, OperationId::FIRE_AND_FORGET)
-            {
-                ::syslog::warn!(
-                    "failed to close late abandoned hostfs open (op_id={}, remote_fd={}, \
-                     error={:?})",
-                    op_id,
-                    remote_fd,
-                    error
-                );
-            }
+        {
+            ::syslog::warn!(
+                "failed to close late abandoned hostfs open (op_id={}, remote_fd={}, error={:?})",
+                op_id,
+                remote_fd,
+                error
+            );
         }
         true
     }
@@ -632,15 +630,15 @@ impl PendingQueue {
 /// due to assembler desync) where the op must be cancelled rather than completed.
 pub(crate) fn cancel_pending_op(op: PendingOp, code: ErrorCode) {
     if matches!(op.kind, PendingOpKind::Read { .. }) {
-        if let Err(error) = fail_pending_read(&op, code) {
-            if !matches!(error.code, ErrorCode::NoSuchEntry | ErrorCode::NoSuchProcess) {
-                ::syslog::warn!(
-                    "failed to deliver HostFS read cancellation (pid={:?}, tid={:?}, error={:?})",
-                    op.source_pid,
-                    op.source_tid,
-                    error
-                );
-            }
+        if let Err(error) = fail_pending_read(&op, code)
+            && !matches!(error.code, ErrorCode::NoSuchEntry | ErrorCode::NoSuchProcess)
+        {
+            ::syslog::warn!(
+                "failed to deliver HostFS read cancellation (pid={:?}, tid={:?}, error={:?})",
+                op.source_pid,
+                op.source_tid,
+                error
+            );
         }
         return;
     }
@@ -1555,10 +1553,10 @@ pub(crate) extern "C" fn read_retry_scheduler(main_tid_raw: usize) -> usize {
                 deadline,
             )
         };
-        if let Err(error) = wait_result {
-            if error.code != ErrorCode::OperationTimedOut {
-                ::syslog::warn!("HostFS read retry scheduler wait failed (error={:?})", error);
-            }
+        if let Err(error) = wait_result
+            && error.code != ErrorCode::OperationTimedOut
+        {
+            ::syslog::warn!("HostFS read retry scheduler wait failed (error={:?})", error);
         }
 
         if READ_RETRY_SHUTDOWN.load(Ordering::Acquire) {

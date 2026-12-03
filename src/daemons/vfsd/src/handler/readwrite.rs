@@ -11,9 +11,9 @@ use crate::{
         ConsoleWaitTable,
     },
     error::{
+        ResponseContext,
         build_error,
         fat32_to_error_code,
-        ResponseContext,
     },
     pending::prepare_read_error,
 };
@@ -35,29 +35,30 @@ use ::sys::{
     },
     pm::{
         ProcessIdentifier,
-        ThreadIdentifier,
         SIGINT,
         SIGQUIT,
         SIGTSTP,
+        ThreadIdentifier,
     },
 };
 use ::sysapi::{
     fcntl::file_status_flags,
     sys_ioctl::{
-        Winsize,
         TCGETS,
         TCSETS,
         TIOCGWINSZ,
         TIOCSWINSZ,
+        Winsize,
     },
     sys_types::c_size_t,
     termios::Termios,
     unistd::{
-        file_seek::SEEK_SET,
         STDOUT_FILENO,
+        file_seek::SEEK_SET,
     },
 };
 use ::syscall::{
+    SystemCallMessage,
     poll::input_message::{
         ConsoleReadRetry,
         PollInputRequest,
@@ -76,7 +77,6 @@ use ::syscall::{
         WriteRequest,
         WriteResponse,
     },
-    SystemCallMessage,
 };
 use ::vfs::{
     fd::TtyError,
@@ -604,10 +604,10 @@ pub(crate) fn retry_console_readers(console_wait: &mut ConsoleWaitTable) {
 /// Cooks raw console bytes and handles echo and terminal-generated signals.
 fn process_console_input(fd: i32, raw: &[u8]) -> Result<(), ErrorCode> {
     let echo: Vec<u8> = ::vfs::fd::vfs_console_push_input(fd, raw).map_err(tty_error_code)?;
-    if !echo.is_empty() {
-        if let Err(error) = kernel_write_console(STDOUT_FILENO, &echo) {
-            ::syslog::warn!("console read: failed to echo input (error={:?})", error);
-        }
+    if !echo.is_empty()
+        && let Err(error) = kernel_write_console(STDOUT_FILENO, &echo)
+    {
+        ::syslog::warn!("console read: failed to echo input (error={:?})", error);
     }
 
     // Forward any terminal-generated signals (`^C`/`^\`/`^Z`) recognized by the line discipline to
@@ -620,10 +620,10 @@ fn process_console_input(fd: i32, raw: &[u8]) -> Result<(), ErrorCode> {
 /// Cooks raw bytes through the persistent console device and forwards echo and signals.
 fn process_console_device_input(raw: &[u8]) {
     let echo: Vec<u8> = ::vfs::fd::vfs_console_device_push_input(raw);
-    if !echo.is_empty() {
-        if let Err(error) = kernel_write_console(STDOUT_FILENO, &echo) {
-            ::syslog::warn!("console input: failed to echo input (error={:?})", error);
-        }
+    if !echo.is_empty()
+        && let Err(error) = kernel_write_console(STDOUT_FILENO, &echo)
+    {
+        ::syslog::warn!("console input: failed to echo input (error={:?})", error);
     }
     forward_console_device_signals();
 }

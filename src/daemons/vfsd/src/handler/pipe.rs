@@ -13,9 +13,9 @@ extern crate alloc;
 
 use crate::{
     error::{
+        ResponseContext,
         build_error,
         fat32_to_error_code,
-        ResponseContext,
     },
     pipe_wait::{
         BlockedReader,
@@ -49,17 +49,17 @@ use ::syscall::{
     },
 };
 use ::vfs::{
+    Fat32Error,
     fd::{
+        PipeReadOutcome,
+        PipeWriteOutcome,
         set_current_process,
         vfs_get_status_flags,
         vfs_pipe,
         vfs_pipe_consume,
         vfs_pipe_peek,
         vfs_pipe_write,
-        PipeReadOutcome,
-        PipeWriteOutcome,
     },
-    Fat32Error,
 };
 
 //==================================================================================================

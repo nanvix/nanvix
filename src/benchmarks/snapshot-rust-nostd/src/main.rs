@@ -72,11 +72,7 @@ const fn parse_u64(s: &str) -> u64 {
 /// Returns the initial PRNG state, ensuring it is non-zero (xorshift requires a non-zero seed).
 const fn initial_prng_state() -> u64 {
     let seed: u64 = BENCH_SEED;
-    if seed == 0 {
-        0x9E3779B97F4A7C15
-    } else {
-        seed
-    }
+    if seed == 0 { 0x9E3779B97F4A7C15 } else { seed }
 }
 
 /// Advances a xorshift64 PRNG and returns the next pseudo-random `u64`.

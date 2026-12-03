@@ -21,6 +21,7 @@ use ::sys::{
     },
 };
 use ::syscall::{
+    SystemCallMessage,
     fcntl::message::{
         FileAdvisoryInformationRequest,
         FileAdvisoryInformationResponse,
@@ -57,7 +58,6 @@ use ::syscall::{
         SeekRequest,
         SeekResponse,
     },
-    SystemCallMessage,
 };
 use ::vfs::fd::VfsRoute;
 
