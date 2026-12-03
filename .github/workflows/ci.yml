@@ -871,21 +871,49 @@ jobs:
 
       # The runner image does not ship ShellCheck, which shell-lint-check needs. Install a pinned
       # release with a verified checksum, so that new ShellCheck releases cannot break this job.
+      # Retry in an explicit loop that sends a fresh request and checks the checksum per attempt.
+      # The built-in retry of Invoke-WebRequest (-MaximumRetryCount) re-sends the same request
+      # after an unexpected status, such as an unfollowed redirect, which .NET rejects ("The
+      # request message was already sent"), and it never retries network errors or timeouts.
       - name: "Install ShellCheck"
         shell: pwsh
+        timeout-minutes: 10
         env:
           SHELLCHECK_VERSION: "v0.11.0"
           SHELLCHECK_SHA256: "8a4e35ab0b331c85d73567b12f2a444df187f483e5079ceffa6bda1faa2e740e"
+          MAX_ATTEMPTS: "5"
+          RETRY_DELAY_SECONDS: "10"
         run: |
           $archive = Join-Path $env:RUNNER_TEMP "shellcheck.zip"
           $installDir = Join-Path $env:RUNNER_TEMP "shellcheck"
           $releases = "https://github.com/koalaman/shellcheck/releases/download"
           $asset = "shellcheck-$env:SHELLCHECK_VERSION.zip"
-          Invoke-WebRequest -Uri "$releases/$env:SHELLCHECK_VERSION/$asset" -OutFile $archive `
-            -MaximumRetryCount 3 -RetryIntervalSec 10
-          $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
-          if ($hash -ne $env:SHELLCHECK_SHA256) {
-            throw "ShellCheck checksum mismatch: expected $env:SHELLCHECK_SHA256, got $hash."
+          $url = "$releases/$env:SHELLCHECK_VERSION/$asset"
+          $maxAttempts = [int]$env:MAX_ATTEMPTS
+          for ($attempt = 1; ; $attempt++) {
+            Write-Host "Downloading $url (attempt $attempt/$maxAttempts)..."
+            try {
+              Invoke-WebRequest -Uri $url -OutFile $archive -ConnectionTimeoutSeconds 30 `
+                -OperationTimeoutSeconds 30
+              $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+              if ($hash -ne $env:SHELLCHECK_SHA256) {
+                throw "ShellCheck checksum mismatch: expected $env:SHELLCHECK_SHA256, got $hash."
+              }
+              break
+            } catch {
+              $errorMessage = $_.Exception.Message
+              $cause = $_.Exception.GetBaseException().Message
+              if (-not $errorMessage.Contains($cause)) {
+                $errorMessage += " ($cause)"
+              }
+              if ($attempt -ge $maxAttempts) {
+                throw "Failed to download ShellCheck after $maxAttempts attempts: $errorMessage"
+              }
+              $delay = $attempt * [int]$env:RETRY_DELAY_SECONDS
+              $warning = "ShellCheck download attempt $attempt/$maxAttempts failed: $errorMessage"
+              Write-Host "::warning::$warning Retrying in ${delay}s..."
+              Start-Sleep -Seconds $delay
+            }
           }
           Expand-Archive -Path $archive -DestinationPath $installDir -Force
           & (Join-Path $installDir "shellcheck.exe") --version
