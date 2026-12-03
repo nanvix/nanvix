@@ -140,7 +140,10 @@ pub fn __kcall_mmio_alloc(tag: u64) -> Result<(), Error> {
 /// # Description
 ///
 /// Releases a previously allocated memory-mapped I/O region identified by `tag` from the calling
-/// process.
+/// process. User access to the region is revoked before it is released, so accesses to the region
+/// from the calling process fault while the region remains unallocated. MMIO mappings currently
+/// live in page tables shared by all processes, so once any process allocates the region again,
+/// the calling process can reach it as well.
 ///
 /// # Parameters
 ///

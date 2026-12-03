@@ -4208,6 +4208,10 @@ impl ProcessManager {
             self.tm.on_thread_reaped();
         }
 
+        // Revoke user access to the MMIO regions that the dying process still holds, before they
+        // return to the allocator when `state` is dropped.
+        Self::release_mmio(&mut state);
+
         // Reclaim all remaining user frames of the dying process (code, data, heap, mmap, and any
         // stack pages not unmapped above). Dropping `state` frees only the address space's
         // page-table structures, not the user frames their entries map, so without this the
@@ -4411,7 +4415,10 @@ impl ProcessManager {
     ///
     /// # Description
     ///
-    /// Detaches a memory-mapped I/O region identified by `tag` from the process.
+    /// Detaches a memory-mapped I/O region identified by `tag` from the process. User access to
+    /// every page of the region is revoked before the region is detached, because detaching the
+    /// region returns it to the allocator, which may hand it out again. If user access cannot be
+    /// revoked, the region stays attached to the process.
     ///
     /// # Parameters
     ///
@@ -4425,9 +4432,74 @@ impl ProcessManager {
     pub fn mmio_free(&mut self, pid: ProcessIdentifier, tag: MmioTag) -> Result<(), Error> {
         let mut process: ProcessRefMut = self.find_process_mut(pid)?;
         let state: &mut ProcessState = process.state_mut();
+
+        let (pages, perm): (PageRange, AccessPermission) = match state.mmio_info(tag) {
+            Some(region) => (PageRange::new(region.base(), region.size())?, region.perm()),
+            // The process does not hold the region, so there is nothing to revoke.
+            None => return Ok(()),
+        };
+        Self::revoke_mmio(state.vmem_mut(), pages, perm)?;
         state.remove_mmio(tag);
 
         Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Revokes user access to every page of a memory-mapped I/O region, while the kernel keeps its
+    /// own mapping of the region. Revocation is best-effort: a page that cannot be revoked does not
+    /// prevent the remaining pages from being revoked.
+    ///
+    /// # Parameters
+    ///
+    /// - `vmem`: Virtual memory space through which the region was exposed.
+    /// - `pages`: Pages of the region.
+    /// - `perm`: Access permissions of the region, which the kernel keeps on its pages.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Upon failure, the error of the first page that could not
+    /// be revoked is returned instead.
+    ///
+    fn revoke_mmio(vmem: &mut Vmem, pages: PageRange, perm: AccessPermission) -> Result<(), Error> {
+        let mut result: Result<(), Error> = Ok(());
+        for vaddr in pages {
+            if let Err(error) = vmem.krevoke(vaddr, perm) {
+                error!("failed to revoke mmio page (vaddr={vaddr:?}, error={error:?})");
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
+        }
+        result
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Detaches every memory-mapped I/O region from a process that is being torn down, revoking user
+    /// access to the pages of each region before the region returns to the allocator. A region
+    /// whose pages cannot be revoked is never returned to the allocator, so that it cannot be
+    /// handed out again while it is still accessible.
+    ///
+    /// # Parameters
+    ///
+    /// - `state`: State of the process that is being torn down.
+    ///
+    fn release_mmio(state: &mut ProcessState) {
+        for region in state.take_mmio() {
+            let revoked: Result<(), Error> = PageRange::new(region.base(), region.size())
+                .and_then(|pages| Self::revoke_mmio(state.vmem_mut(), pages, region.perm()));
+            if let Err(error) = revoked {
+                error!(
+                    "failed to revoke mmio region, leaking it (pid={:?}, region={region:?}, \
+                     error={error:?})",
+                    state.pid()
+                );
+                ::core::mem::forget(region);
+            }
+        }
     }
 
     ///

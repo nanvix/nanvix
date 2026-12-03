@@ -18,6 +18,7 @@ ALL_GUEST_TESTS := \
 	test-rust-stress \
 	test-rust-kernel \
 	test-rust-mmio-fault \
+	test-rust-mmio-revoke \
 	test-rust-sigsegv \
 	test-rust-linux-app \
 	test-rust-arch \

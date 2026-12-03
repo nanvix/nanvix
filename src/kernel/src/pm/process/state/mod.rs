@@ -773,11 +773,28 @@ impl ProcessState {
     ///
     /// Tag uniqueness is enforced by [`IoMemoryAllocator`], so at most one region will match.
     ///
+    /// The removed region is dropped, which returns it to the allocator. Callers must therefore
+    /// revoke user access to the pages of the region first.
+    ///
     pub fn remove_mmio(&mut self, tag: MmioTag) {
         if let Some(index) = self.mmio.iter().position(|r| r.tag() == tag) {
             // Remove only the first region that matches the given tag.
             self.mmio.remove(index);
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Removes all MMIO regions from the process state.
+    ///
+    /// # Returns
+    ///
+    /// The MMIO regions that were attached to the process. Dropping a region returns it to the
+    /// allocator, so callers must revoke user access to the pages of a region before dropping it.
+    ///
+    pub fn take_mmio(&mut self) -> LinkedList<IoMemoryRegion> {
+        ::core::mem::take(&mut self.mmio)
     }
 
     ///

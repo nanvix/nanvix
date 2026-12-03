@@ -325,6 +325,20 @@ pub unsafe fn map_kernel_mmio(vaddr: usize, paddr: usize, writable: bool) {
     map_in(PML4_PADDR as u64, vaddr, paddr, true, writable);
 }
 
+/// Revokes user access to a single 4 KiB page that [`map_kernel_mmio`] exposed, restoring the
+/// supervisor-only, writable identity mapping that the boot page tables provide for kernel space.
+/// Because every per-process PML4 references the same boot `PD0`, user access is revoked in all
+/// address spaces, while the kernel keeps its own mapping of the page.
+///
+/// # Safety
+///
+/// Must be called after [`init`]. `vaddr` must be 4 KiB aligned and lie within the boot `PD0`
+/// coverage (the low 1 GiB).
+pub unsafe fn revoke_kernel_mmio(vaddr: usize) {
+    assert!(INITIALIZED, "hwpt: not initialized");
+    map_in(PML4_PADDR as u64, vaddr, vaddr, false, true);
+}
+
 /// Updates the writable permission of an already-mapped 4 KiB user page (used for copy-on-write).
 /// If the page is not currently mapped at 4 KiB granularity, this is a no-op.
 ///
