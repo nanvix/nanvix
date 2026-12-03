@@ -58,10 +58,11 @@ impl FdEntry {
     ///
     /// Returns `None` if the offset is past the end of the directory.
     ///
-    /// NOTE: The cache is built once on first call and never invalidated. If files are
-    /// created or deleted after the first readdir, subsequent calls will return stale results.
+    /// A read of the first entry (offset 0, as after `opendir()` or `rewinddir()`) rebuilds the
+    /// cache, so each pass over the directory lists its current contents. Later offsets are
+    /// served from the cache of that pass.
     pub fn readdir_at(&mut self, offset: usize) -> Option<&DirCacheEntry> {
-        if self.dir_cache.is_none() {
+        if offset == 0 || self.dir_cache.is_none() {
             self.dir_cache = Some(Self::build_dir_cache(&self.path));
         }
         self.dir_cache

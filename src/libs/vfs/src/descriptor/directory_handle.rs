@@ -19,7 +19,15 @@ use ::alloc::{
     vec::Vec,
 };
 use ::fat32::Fat32Error;
-use ::sysapi::fcntl::atflags::AT_FDCWD;
+use ::sysapi::{
+    fcntl::atflags::AT_FDCWD,
+    ffi::c_int,
+    sys_types::off_t,
+    unistd::file_seek::{
+        SEEK_CUR,
+        SEEK_SET,
+    },
+};
 
 //==================================================================================================
 // Structures
@@ -78,4 +86,47 @@ impl DirectoryHandle {
         self.cursor += take;
         Ok(batch)
     }
+
+    /// Moves the read position of the directory.
+    ///
+    /// The position of a directory is the index of the entry that the next read returns.
+    /// Seeking to position zero rewinds the directory: it also drops the cached entries, so the
+    /// next read reflects the current contents of the directory, as `rewinddir()` requires.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Fat32Error::InvalidArgument`] if `whence` is not `SEEK_SET` or `SEEK_CUR`
+    /// (a directory has no end to seek from), and with [`Fat32Error::InvalidSeek`] if the new
+    /// position would be negative.
+    pub fn seek(&mut self, offset: off_t, whence: c_int) -> Result<off_t, Fat32Error> {
+        let position: off_t = seek_position(self.cursor as off_t, offset, whence)?;
+        self.cursor = usize::try_from(position).map_err(|_| Fat32Error::InvalidSeek)?;
+        if self.cursor == 0 {
+            self.entries = None;
+        }
+        Ok(position)
+    }
+}
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+/// Computes the position that a directory seek moves to.
+///
+/// Directory positions are entry indices, so only `SEEK_SET` and `SEEK_CUR` are meaningful.
+pub(super) fn seek_position(
+    current: off_t,
+    offset: off_t,
+    whence: c_int,
+) -> Result<off_t, Fat32Error> {
+    let position: off_t = match whence {
+        SEEK_SET => offset,
+        SEEK_CUR => current.checked_add(offset).ok_or(Fat32Error::InvalidSeek)?,
+        _ => return Err(Fat32Error::InvalidArgument),
+    };
+    if position < 0 {
+        return Err(Fat32Error::InvalidSeek);
+    }
+    Ok(position)
 }

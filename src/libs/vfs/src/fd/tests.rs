@@ -190,6 +190,103 @@ fn devfs_directory() {
     forget_processes(&[pid]);
 }
 
+/// Returns the names of directory entries.
+fn dirent_names(dents: &[::sysapi::dirent::posix_dent]) -> Vec<String> {
+    dents
+        .iter()
+        .map(|dent| {
+            let len: usize = dent
+                .d_name
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(dent.d_name.len());
+            String::from(core::str::from_utf8(&dent.d_name[..len]).expect("valid entry name"))
+        })
+        .collect()
+}
+
+/// Tests that seeking a directory moves its read cursor and that rewinding it relists it.
+#[test]
+fn directory_seek_and_rewind() {
+    let _guard = FORK_TEST_GUARD.lock();
+    if !crate::state::is_initialized() {
+        crate::state::init().expect("initialize VFS");
+    }
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7424);
+    set_current_process(pid);
+    crate::state::create_mount("/dir-seek", crate::state::MIN_FAT_SIZE).expect("create mount");
+    let create: c_int = file_access_mode::O_WRONLY | file_creation_flags::O_CREAT;
+    vfs_close(vfs_open("/dir-seek/first", create).expect("create first")).expect("close first");
+
+    let dir: c_int = vfs_open("/dir-seek", file_access_mode::O_RDONLY).expect("open directory");
+    let listed: Vec<String> = dirent_names(&vfs_getdents(dir, 16).expect("list directory"));
+    assert!(listed.iter().any(|name| name == "first"));
+    assert_eq!(vfs_lseek(dir, 0, file_seek::SEEK_CUR), Ok(listed.len() as off_t));
+
+    // A file created after the listing shows up only once the directory is rewound.
+    vfs_close(vfs_open("/dir-seek/second", create).expect("create second")).expect("close second");
+    assert!(vfs_getdents(dir, 16).expect("read past the end").is_empty());
+    assert_eq!(vfs_lseek(dir, 0, file_seek::SEEK_SET), Ok(0));
+    let relisted: Vec<String> = dirent_names(&vfs_getdents(dir, 16).expect("relist directory"));
+    assert_eq!(relisted.len(), listed.len() + 1);
+    assert!(relisted.iter().any(|name| name == "second"));
+
+    // Seeking to an entry index resumes the listing at that entry.
+    assert_eq!(vfs_lseek(dir, 1, file_seek::SEEK_SET), Ok(1));
+    let tail: Vec<String> = dirent_names(&vfs_getdents(dir, 16).expect("read tail"));
+    assert_eq!(tail, relisted[1..]);
+    assert_eq!(vfs_lseek(dir, -1, file_seek::SEEK_CUR), Ok(relisted.len() as off_t - 1));
+
+    // A directory has no end to seek from, and no negative positions.
+    assert_eq!(vfs_lseek(dir, 0, file_seek::SEEK_END), Err(Fat32Error::InvalidArgument));
+    assert_eq!(vfs_lseek(dir, -1, file_seek::SEEK_SET), Err(Fat32Error::InvalidSeek));
+
+    // Duplicates share the position of the directory.
+    let duplicate: c_int = vfs_dup(dir).expect("duplicate directory");
+    assert_eq!(vfs_lseek(duplicate, 0, file_seek::SEEK_SET), Ok(0));
+    assert_eq!(vfs_lseek(dir, 0, file_seek::SEEK_CUR), Ok(0));
+
+    vfs_close(duplicate).expect("close duplicate");
+    vfs_close(dir).expect("close directory");
+    vfs_unlink("/dir-seek/first").expect("unlink first");
+    vfs_unlink("/dir-seek/second").expect("unlink second");
+    crate::state::unmount("/dir-seek").expect("unmount");
+    forget_processes(&[pid]);
+}
+
+/// Tests that seeking a hostfs directory moves the readdir cursor that vfsd keeps for it.
+#[test]
+fn hostfs_directory_seek() {
+    let _guard = FORK_TEST_GUARD.lock();
+    if !crate::state::is_initialized() {
+        crate::state::init().expect("initialize VFS");
+    }
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7425);
+    set_current_process(pid);
+    let read_only: c_int = file_access_mode::O_RDONLY;
+    let dir: c_int = vfs_alloc_hostfs(78, true, Some(String::from("/host-dir")), read_only)
+        .expect("allocate host directory");
+    assert!(vfs_hostfs_set_readdir_offset(dir, 5));
+    assert_eq!(vfs_lseek(dir, 0, file_seek::SEEK_CUR), Ok(5));
+    assert_eq!(vfs_lseek(dir, -2, file_seek::SEEK_CUR), Ok(3));
+    assert_eq!(vfs_hostfs_readdir_offset(dir), Some(3));
+    assert_eq!(vfs_lseek(dir, 0, file_seek::SEEK_SET), Ok(0));
+    assert_eq!(vfs_hostfs_readdir_offset(dir), Some(0));
+    assert_eq!(vfs_lseek(dir, 0, file_seek::SEEK_END), Err(Fat32Error::InvalidArgument));
+    assert_eq!(vfs_lseek(dir, -1, file_seek::SEEK_SET), Err(Fat32Error::InvalidSeek));
+    assert_eq!(vfs_lseek(dir, 1 << 32, file_seek::SEEK_SET), Err(Fat32Error::InvalidSeek));
+    assert_eq!(vfs_hostfs_readdir_offset(dir), Some(0));
+
+    // A hostfs regular file keeps a byte offset instead.
+    let file: c_int = vfs_alloc_hostfs(79, false, None, read_only).expect("allocate host file");
+    assert_eq!(vfs_lseek(file, 7, file_seek::SEEK_SET), Ok(7));
+    assert_eq!(vfs_hostfs_readdir_offset(file), None);
+
+    vfs_close(file).expect("close host file");
+    vfs_close(dir).expect("close host directory");
+    forget_processes(&[pid]);
+}
+
 /// Tests null-device reads, writes, positioned I/O, and seeks.
 #[test]
 fn null_device_io() {

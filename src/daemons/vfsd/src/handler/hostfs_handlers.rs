@@ -278,7 +278,10 @@ pub(crate) fn handle_seek_with_hostfs(
         return Some(build_error(source, ErrorCode::IllegalSeek));
     }
 
-    if let Some(remote_fd) = ::vfs::fd::vfs_hostfs_remote_fd(fd) {
+    // The position of a hostfs directory is the readdir cursor that vfsd keeps, so seek it here.
+    let remote_fd: Option<i32> = ::vfs::fd::vfs_hostfs_remote_fd(fd)
+        .filter(|_| ::vfs::fd::vfs_hostfs_readdir_offset(fd).is_none());
+    if let Some(remote_fd) = remote_fd {
         if !pending.has_capacity() {
             return Some(build_error(source, ErrorCode::ResourceBusy));
         }

@@ -8,6 +8,11 @@
 //==================================================================================================
 
 use ::alloc::string::String;
+use ::fat32::Fat32Error;
+use ::sysapi::{
+    ffi::c_int,
+    sys_types::off_t,
+};
 
 //==================================================================================================
 // Structures
@@ -74,5 +79,26 @@ impl HostFsHandle {
     /// Sets the directory iteration cursor.
     pub fn set_readdir_offset(&mut self, offset: u32) {
         self.readdir_offset = offset;
+    }
+
+    /// Moves the directory iteration cursor, as `lseek()` does on a directory.
+    ///
+    /// The position of a directory is the index of the entry that the next read returns, and it is
+    /// kept here rather than on the host. Rewinding to position zero makes hostfsd list the
+    /// directory afresh, because a read from the first entry rebuilds its cached listing.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`Fat32Error::NotADirectory`] if this handle is not a directory, with
+    /// [`Fat32Error::InvalidArgument`] if `whence` is not `SEEK_SET` or `SEEK_CUR`, and with
+    /// [`Fat32Error::InvalidSeek`] if the new position is negative or does not fit the cursor.
+    pub fn seek_directory(&mut self, offset: off_t, whence: c_int) -> Result<off_t, Fat32Error> {
+        if !self.is_dir {
+            return Err(Fat32Error::NotADirectory);
+        }
+        let position: off_t =
+            super::directory_handle::seek_position(self.readdir_offset.into(), offset, whence)?;
+        self.readdir_offset = u32::try_from(position).map_err(|_| Fat32Error::InvalidSeek)?;
+        Ok(position)
     }
 }

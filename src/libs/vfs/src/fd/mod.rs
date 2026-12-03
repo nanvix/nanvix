@@ -1392,13 +1392,21 @@ pub fn vfs_write(fd: c_int, buf: &[u8]) -> Result<c_size_t, Fat32Error> {
 /// are allowed) and stores it in the entry's virtual position tracker. The
 /// underlying backend handle is only synced when the position is within the
 /// file bounds.
+///
+/// A directory has no byte offset: its position is the index of the entry that the next
+/// `getdents()` returns, so seeking it moves that cursor, and seeking it to zero rewinds it.
 pub fn vfs_lseek(fd: c_int, offset: off_t, whence: c_int) -> Result<off_t, Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
     let entry: &mut VfsEntry = &mut guard;
 
-    if let VfsFileHandle::Null(handle) = &entry.handle {
-        return handle.seek(whence);
+    match &mut entry.handle {
+        VfsFileHandle::Null(handle) => return handle.seek(whence),
+        VfsFileHandle::Directory(handle) => return handle.seek(offset, whence),
+        VfsFileHandle::HostFs(handle) if handle.is_dir() => {
+            return handle.seek_directory(offset, whence)
+        },
+        _ => {},
     }
 
     let size: i64 = entry.handle.size()? as i64;

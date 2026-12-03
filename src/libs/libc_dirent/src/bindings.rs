@@ -5,12 +5,13 @@
 // Imports
 //==================================================================================================
 
-use ::sys::error::ErrorCode;
-use ::sysapi::ffi::{
-    c_int,
-    c_void,
+use ::alloc::boxed::Box;
+use ::core::ptr;
+use ::sysapi::ffi::c_int;
+use ::syscall::{
+    dirent::DirectoryStream,
+    errno::__errno_location,
 };
-use ::syscall::errno::__errno_location;
 use ::syslog::trace_libcall;
 
 //==================================================================================================
@@ -20,52 +21,68 @@ use ::syslog::trace_libcall;
 ///
 /// # Description
 ///
-/// Opens a directory stream positioned at the first entry, for the directory associated with
-/// the already-open file descriptor `fd`.
+/// Opens a directory stream for the directory associated with the already-open file descriptor
+/// `fd`. The stream is positioned at the current position of the directory, which is its first
+/// entry unless the directory was read or sought through `fd` before.
+///
+/// Upon success, the stream owns `fd`: `closedir()` closes it, and the caller should use `fd`
+/// only through `dirfd()` until then.
 ///
 /// # Parameters
 ///
-/// - `fd`: An open file descriptor referring to a directory.
+/// - `fd`: An open file descriptor referring to a directory, open for reading.
 ///
 /// # Returns
 ///
 /// On success returns a pointer to an opaque `DIR` stream object. On failure returns a null
-/// pointer and sets `errno`.
+/// pointer, sets `errno`, and leaves `fd` open:
 ///
-/// # Notes
-///
-/// This is a dummy implementation that always fails with `ENOSYS` (function not implemented).
-/// It exists so that consumers which only reference the symbol (notably libstdc++'s
-/// `std::filesystem` directory iterators) link successfully; such callers treat the null
-/// return as "directory could not be opened". A future implementation should take ownership of
-/// `fd` and return a `DIR` stream backed by the directory it refers to.
+/// - `EBADF`: `fd` is not a valid file descriptor open for reading.
+/// - `ENOTDIR`: `fd` does not refer to a directory.
 ///
 /// # Safety
 ///
-/// This function is safe to call with any integer; passing a descriptor that is not currently
-/// open does not change the (stub) behaviour.
+/// This function is safe to call with any integer. The returned pointer must be released with
+/// `closedir()`.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]
-pub unsafe extern "C" fn fdopendir(_fd: c_int) -> *mut c_void {
-    ::syslog::debug!("fdopendir(): not implemented");
-    *__errno_location() = ErrorCode::InvalidSysCall.get();
-    core::ptr::null_mut()
+pub unsafe extern "C" fn fdopendir(fd: c_int) -> *mut DirectoryStream {
+    match ::syscall::dirent::fdopendir(fd) {
+        Ok(dirp) => Box::into_raw(dirp),
+        Err(error) => {
+            ::syslog::warn!("fdopendir(): {error:?} (fd={fd})");
+            *__errno_location() = error.code.get();
+            ptr::null_mut()
+        },
+    }
 }
 
 ///
 /// # Description
 ///
-/// Resets the position of the directory stream `dirp` to the beginning. Minimal stub: the
-/// underlying getdents-backed stream cannot be re-seeked, so this is a no-op kept so consumers
-/// (e.g. CPython's posixmodule) link successfully.
+/// Resets the position of the directory stream `dirp` to the beginning of the directory. The
+/// following reads list the current contents of the directory, as a new `opendir()` would.
+///
+/// # Parameters
+///
+/// - `dirp`: Directory stream returned by `opendir()` or `fdopendir()`.
 ///
 /// # Safety
 ///
-/// Safe to call with any pointer; the value is not dereferenced.
+/// This function is unsafe because it dereferences `dirp`. It is safe to call if `dirp` is null
+/// (which is ignored) or points to a directory stream that has not been closed by `closedir()`.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]
-pub unsafe extern "C" fn rewinddir(_dirp: *mut c_void) {
-    ::syslog::debug!("rewinddir(): not implemented");
+pub unsafe extern "C" fn rewinddir(dirp: *mut DirectoryStream) {
+    let Some(dirp) = dirp.as_mut() else {
+        ::syslog::warn!("rewinddir(): invalid directory stream (dirp={dirp:?})");
+        return;
+    };
+
+    // POSIX defines no errors for rewinddir(), so a failure leaves errno untouched.
+    if let Err(error) = ::syscall::dirent::rewinddir(dirp) {
+        ::syslog::warn!("rewinddir(): {error:?} (fd={})", dirp.fd());
+    }
 }
