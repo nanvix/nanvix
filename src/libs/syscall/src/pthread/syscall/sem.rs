@@ -52,9 +52,8 @@ pub fn sem_init(sem: &mut sem_t, value: c_uint) -> Result<(), Error> {
         return Err(Error::new(ErrorCode::InvalidArgument, reason));
     }
 
-    // Initialize the semaphore state. The `lock` and `cond` words are set to their static
-    // initializer sentinels so that they are recognized as initialized even along the lazy
-    // registration path (e.g. after `fork()`).
+    // Initialize the semaphore state, giving the embedded mutex and condition variable the values
+    // of their static initializers.
     sem.count = value as c_int;
     sem.lock = PTHREAD_MUTEX_INITIALIZER;
     sem.cond = PTHREAD_COND_INITIALIZER;
