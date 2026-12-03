@@ -8,8 +8,12 @@
 //==================================================================================================
 
 use crate::{
+    FatResolvedPath,
     error::Fat32Error,
     fat::{
+        InternalFatFs,
+        ReadOnlyInternalFatFile,
+        ReadOnlyInternalFatFs,
         epoch::Epoch,
         error::map_fatfs_error,
         file::{
@@ -22,18 +26,14 @@ use crate::{
             ReadOnlyMemoryStorage,
         },
         time::{
+            FAT_EPOCH_SECS,
+            NanvixTimeProvider,
             date_to_unix,
             datetime_to_unix,
             is_fat_timestamp,
             unix_to_datetime,
-            NanvixTimeProvider,
-            FAT_EPOCH_SECS,
         },
-        InternalFatFs,
-        ReadOnlyInternalFatFile,
-        ReadOnlyInternalFatFs,
     },
-    FatResolvedPath,
 };
 use ::core::fmt;
 use ::fatfs::Write;

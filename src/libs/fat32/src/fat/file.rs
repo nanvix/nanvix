@@ -15,13 +15,13 @@
 use crate::{
     error::Fat32Error,
     fat::{
-        epoch::Epoch,
-        error::{
-            map_fatfs_error,
-            MemoryIoError,
-        },
         InternalFatFile,
         ReadOnlyInternalFatFile,
+        epoch::Epoch,
+        error::{
+            MemoryIoError,
+            map_fatfs_error,
+        },
     },
 };
 use ::core::{

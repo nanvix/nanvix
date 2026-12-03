@@ -5,7 +5,7 @@
 name = "nanvix"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "A crate for interacting with Nanvix"
 homepage.workspace = true

@@ -49,7 +49,7 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut FILE {
-    extern "C" {
+    unsafe extern "C" {
         fn malloc(size: c_size_t) -> *mut c_void;
     }
 
@@ -58,7 +58,8 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut FILE {
     }
 
     // Validate the access mode's first character.
-    match *mode as u8 {
+    // SAFETY: `mode` is not null, and the caller guarantees that it points to a valid C string.
+    match unsafe { *mode as u8 } {
         b'r' | b'w' | b'a' => {},
         _ => return core::ptr::null_mut(),
     }
@@ -70,11 +71,14 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut FILE {
     }
 
     let file: *mut FILE = ptr.cast::<FILE>();
-    (*file).fd = fd;
-    (*file).eof = 0;
-    (*file).error = 0;
-    (*file).ungetc_buf = -1;
-    (*file).orientation = 0;
+    // SAFETY: `file` points to a fresh allocation of `size_of::<FILE>()` bytes from `malloc()`.
+    unsafe {
+        (*file).fd = fd;
+        (*file).eof = 0;
+        (*file).error = 0;
+        (*file).ungetc_buf = -1;
+        (*file).orientation = 0;
+    }
 
     file
 }

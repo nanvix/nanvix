@@ -17,11 +17,7 @@
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub extern "C" fn floorf(x: f32) -> f32 {
     let t: f32 = crate::truncf::truncf(x);
-    if x < t {
-        t - 1.0
-    } else {
-        t
-    }
+    if x < t { t - 1.0 } else { t }
 }
 
 //==================================================================================================

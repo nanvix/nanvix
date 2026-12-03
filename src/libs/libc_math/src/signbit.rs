@@ -18,11 +18,7 @@ use sysapi::ffi::c_int;
 /// Non-zero if the sign bit is set, zero otherwise.
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub extern "C" fn __signbitf(x: f32) -> c_int {
-    if x.to_bits() & 0x8000_0000 != 0 {
-        1
-    } else {
-        0
-    }
+    if x.to_bits() & 0x8000_0000 != 0 { 1 } else { 0 }
 }
 
 /// Tests whether the sign bit of a double-precision value is set.

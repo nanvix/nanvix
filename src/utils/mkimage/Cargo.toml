@@ -5,7 +5,7 @@
 name = "mkimage"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "Multibinary image builder for Nanvix"
 homepage.workspace = true

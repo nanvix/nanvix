@@ -1021,7 +1021,8 @@ impl MxcsrRegister {
     pub unsafe fn read() -> Self {
         let mut value: u32 = 0;
         #[cfg(target_arch = "x86")]
-        {
+        // SAFETY: the caller guarantees that the CPU and the OS support SSE.
+        unsafe {
             asm!(
                 "stmxcsr [{0}]",
                 in(reg) &mut value,
@@ -1029,7 +1030,8 @@ impl MxcsrRegister {
             );
         }
         #[cfg(target_arch = "x86_64")]
-        {
+        // SAFETY: the caller guarantees that the CPU and the OS support SSE.
+        unsafe {
             asm!(
                 "stmxcsr [{0}]",
                 in(reg) &mut value,
@@ -1055,7 +1057,8 @@ impl MxcsrRegister {
     pub unsafe fn write(&self) {
         let value: u32 = self.into_u32();
         #[cfg(target_arch = "x86")]
-        {
+        // SAFETY: the caller guarantees that the CPU and the OS support SSE.
+        unsafe {
             asm!(
                 "ldmxcsr [{0}]",
                 in(reg) &value,
@@ -1063,7 +1066,8 @@ impl MxcsrRegister {
             );
         }
         #[cfg(target_arch = "x86_64")]
-        {
+        // SAFETY: the caller guarantees that the CPU and the OS support SSE.
+        unsafe {
             asm!(
                 "ldmxcsr [{0}]",
                 in(reg) &value,

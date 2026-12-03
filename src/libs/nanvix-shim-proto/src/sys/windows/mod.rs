@@ -63,8 +63,8 @@ pub fn signal_server_started() {
         use windows_sys::Win32::{
             Foundation::INVALID_HANDLE_VALUE,
             System::Console::{
-                SetStdHandle,
                 STD_OUTPUT_HANDLE,
+                SetStdHandle,
             },
         };
         SetStdHandle(STD_OUTPUT_HANDLE, INVALID_HANDLE_VALUE);

@@ -6,8 +6,8 @@
 //==================================================================================================
 
 use super::syscall::{
-    pw_dir_copy_len,
     PW_DIR_CAP,
+    pw_dir_copy_len,
 };
 use ::core::{
     cell::UnsafeCell,
@@ -126,11 +126,7 @@ pub unsafe extern "C" fn getpwuid(uid: uid_t) -> *mut passwd {
         // SAFETY: `getenv()` returns either null or a pointer to a NUL-terminated string
         // that lives in the process environment table.
         let bytes: &[u8] = unsafe { CStr::from_ptr(home_ptr) }.to_bytes();
-        if bytes.is_empty() {
-            b"/"
-        } else {
-            bytes
-        }
+        if bytes.is_empty() { b"/" } else { bytes }
     };
 
     // Copy the home directory into the static buffer, truncating to fit and always

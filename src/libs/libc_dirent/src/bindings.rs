@@ -49,7 +49,8 @@ use ::syslog::trace_libcall;
 #[trace_libcall]
 pub unsafe extern "C" fn fdopendir(_fd: c_int) -> *mut c_void {
     ::syslog::debug!("fdopendir(): not implemented");
-    *__errno_location() = ErrorCode::InvalidSysCall.get();
+    // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+    unsafe { *__errno_location() = ErrorCode::InvalidSysCall.get() };
     core::ptr::null_mut()
 }
 

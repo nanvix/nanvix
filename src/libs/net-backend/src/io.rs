@@ -6,8 +6,11 @@
 //==================================================================================================
 
 use crate::{
+    NetBackend,
     error::NetError,
     platform::{
+        MAX_IO_LEN,
+        SocklenT,
         i32_to_raw,
         is_interrupted,
         last_socket_error,
@@ -16,14 +19,11 @@ use crate::{
         raw_send,
         raw_sendto,
         sa_data_to_u8,
-        SocklenT,
-        MAX_IO_LEN,
     },
     types::{
         LibcMessageFlags,
         LibcSocketAddress,
     },
-    NetBackend,
 };
 use ::core::mem;
 use ::log::{
@@ -31,8 +31,8 @@ use ::log::{
     error,
 };
 use ::sys::error::{
-    errno_to_error_code,
     ErrorCode,
+    errno_to_error_code,
 };
 use ::sysapi::sys_socket::sockaddr;
 

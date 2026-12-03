@@ -25,8 +25,8 @@ use ::alloc::{
     vec::Vec,
 };
 use ::fat32::{
-    Fat32Error,
     FAT_EPOCH_SECS,
+    Fat32Error,
 };
 use ::sys::pm::{
     GroupIdentifier,

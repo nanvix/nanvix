@@ -56,7 +56,7 @@ pub unsafe extern "C" fn sigsuspend(mask: *const sigset_t) -> c_int {
 /// pointer to a `sigset_t`.
 #[cfg(not(any(feature = "std", test)))]
 unsafe fn sigsuspend_impl(mask: *const sigset_t) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn __nanvix_sigsuspend(mask: *const sigset_t) -> c_int;
     }
 

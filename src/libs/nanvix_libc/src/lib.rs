@@ -225,7 +225,8 @@ pub unsafe extern "C" fn sigaction(
     } {
         Ok(()) => 0,
         Err(error) => {
-            *__errno() = error.code.get();
+            // SAFETY: `__errno()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno() = error.code.get() };
             -1
         },
     }
@@ -274,7 +275,8 @@ pub unsafe extern "C" fn __nanvix_sigprocmask(
     } {
         Ok(()) => 0,
         Err(error) => {
-            *__errno() = error.code.get();
+            // SAFETY: `__errno()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno() = error.code.get() };
             -1
         },
     }
@@ -313,7 +315,8 @@ pub unsafe extern "C" fn __nanvix_sigpending(set: *mut libc_signal::signal::sigs
     match unsafe { ::sys::kcall::pm::__kcall_sigpending(set as *mut ::sys::pm::SigSet) } {
         Ok(()) => 0,
         Err(error) => {
-            *__errno() = error.code.get();
+            // SAFETY: `__errno()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno() = error.code.get() };
             -1
         },
     }
@@ -345,7 +348,8 @@ pub unsafe extern "C" fn __nanvix_sigsuspend(mask: *const libc_signal::signal::s
         // sigsuspend() never succeeds; this arm is unreachable but keeps the match total.
         Ok(()) => 0,
         Err(error) => {
-            *__errno() = error.code.get();
+            // SAFETY: `__errno()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno() = error.code.get() };
             -1
         },
     }
@@ -531,35 +535,46 @@ pub unsafe extern "C" fn iconv(
     outbytesleft: *mut c_size_t,
 ) -> c_size_t {
     // A null/!inbuf request resets state; nothing to do for identity.
-    if inbuf.is_null() || (*inbuf).is_null() {
+    // SAFETY: `inbuf` is read only when it is not null, and the caller guarantees that it is then
+    // valid.
+    if inbuf.is_null() || unsafe { (*inbuf).is_null() } {
         return 0;
     }
 
     let in_left: c_size_t = if inbytesleft.is_null() {
         0
     } else {
-        *inbytesleft
+        // SAFETY: `inbytesleft` is not null, and the caller guarantees that it is valid.
+        unsafe { *inbytesleft }
     };
     let out_left: c_size_t = if outbytesleft.is_null() {
         0
     } else {
-        *outbytesleft
+        // SAFETY: `outbytesleft` is not null, and the caller guarantees that it is valid.
+        unsafe { *outbytesleft }
     };
     let n: c_size_t = core::cmp::min(in_left, out_left);
 
-    core::ptr::copy_nonoverlapping(*inbuf, *outbuf, n as usize);
-    *inbuf = (*inbuf).add(n as usize);
-    *outbuf = (*outbuf).add(n as usize);
+    // SAFETY: the caller guarantees that `*inbuf` and `*outbuf` are valid for `in_left` and
+    // `out_left` bytes, and `n` is at most both.
+    unsafe {
+        core::ptr::copy_nonoverlapping(*inbuf, *outbuf, n as usize);
+        *inbuf = (*inbuf).add(n as usize);
+        *outbuf = (*outbuf).add(n as usize);
+    }
     if !inbytesleft.is_null() {
-        *inbytesleft = in_left - n;
+        // SAFETY: `inbytesleft` is not null, and the caller guarantees that it is valid.
+        unsafe { *inbytesleft = in_left - n };
     }
     if !outbytesleft.is_null() {
-        *outbytesleft = out_left - n;
+        // SAFETY: `outbytesleft` is not null, and the caller guarantees that it is valid.
+        unsafe { *outbytesleft = out_left - n };
     }
 
     // If input remains, the output buffer was too small.
     if in_left > n {
-        *__errno() = ::sysapi::errno::E2BIG;
+        // SAFETY: `__errno()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno() = ::sysapi::errno::E2BIG };
         return c_size_t::MAX;
     }
     0

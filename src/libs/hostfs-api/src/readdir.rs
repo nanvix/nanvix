@@ -4,11 +4,11 @@
 //! ReadDir request and response wire format.
 
 use crate::{
-    set_kind,
-    set_op_id,
-    OperationId,
     HOSTFS_DATA_START,
     MAX_DIR_ENTRY_NAME_LEN,
+    OperationId,
+    set_kind,
+    set_op_id,
 };
 use ::sys::ipc::Message;
 

@@ -12,9 +12,6 @@
 //==================================================================================================
 
 use crate::elf32::{
-    Elf32Fhdr,
-    Elf32Shdr,
-    Elf32Sym,
     EI_CLASS,
     EI_DATA,
     ELFCLASS32,
@@ -23,11 +20,14 @@ use crate::elf32::{
     ELFMAG1,
     ELFMAG2,
     ELFMAG3,
+    Elf32Fhdr,
+    Elf32Shdr,
+    Elf32Sym,
     SHT_DYNSYM,
     SHT_SYMTAB,
+    ST_TYPE_MASK,
     STT_FUNC,
     STT_NOTYPE,
-    ST_TYPE_MASK,
 };
 use ::alloc::{
     string::{

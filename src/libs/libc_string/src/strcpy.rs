@@ -57,8 +57,11 @@ pub unsafe extern "C" fn strcpy(dest: *mut c_char, src: *const c_char) -> *mut c
 
     let mut i: usize = 0;
     loop {
-        let c: c_char = *src.add(i);
-        *dest.add(i) = c;
+        // SAFETY: the caller guarantees that `src` is a valid C string, and the loop stops at its
+        // terminator.
+        let c: c_char = unsafe { *src.add(i) };
+        // SAFETY: the caller guarantees that `dest` can hold a copy of `src`.
+        unsafe { *dest.add(i) = c };
         if c == 0 {
             break;
         }

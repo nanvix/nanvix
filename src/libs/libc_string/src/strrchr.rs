@@ -54,9 +54,12 @@ pub unsafe extern "C" fn strrchr(s: *const c_char, c: c_int) -> *mut c_char {
     let mut last: *mut c_char = core::ptr::null_mut();
     let mut i: usize = 0;
     loop {
-        let ch: c_uchar = *p.add(i);
+        // SAFETY: the caller guarantees that `s` is a valid C string, and the loop stops at its
+        // terminator.
+        let ch: c_uchar = unsafe { *p.add(i) };
         if ch == target {
-            last = s.add(i).cast_mut();
+            // SAFETY: `i` has not passed the terminator, so the result stays within the string `s`.
+            unsafe { last = s.add(i).cast_mut() };
         }
         if ch == 0 {
             return last;

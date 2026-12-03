@@ -336,11 +336,10 @@ fn rejects_grouped_private_constant_exports() {
         syn::parse_file("mod private { pub const VALUE: u32 = 1; }").expect("source should parse");
     let mut symbols: RustSymbols = RustSymbols::default();
     collect_rust_symbols(&source.items, &[], &mut symbols).expect("constant should be indexed");
-    let exports: Vec<RustConstantExport> =
-        vec![
-            toml::from_str("path = \"private::VALUE\"\ngroup = \"private\"")
-                .expect("constant export should parse"),
-        ];
+    let exports: Vec<RustConstantExport> = vec![
+        toml::from_str("path = \"private::VALUE\"\ngroup = \"private\"")
+            .expect("constant export should parse"),
+    ];
     let error: anyhow::Error = resolve_rust_constant_group(&exports, &symbols, "private", true)
         .expect_err("private grouped constant must be rejected");
     assert!(error.to_string().contains("not publicly reachable"));
@@ -385,16 +384,22 @@ fn follows_enabled_public_out_of_line_modules() {
     assert!(symbols.constants.contains_key("enabled::VISIBLE"));
     assert!(symbols.constants.contains_key("enabled::nested::NESTED"));
     assert!(symbols.constants.contains_key("via_path::PATHED"));
-    assert!(symbols
-        .constants
-        .contains_key("via_path::child::RENAMED_CHILD"));
-    assert!(symbols
-        .constants
-        .contains_key("inline::child::INLINE_CHILD"));
-    assert!(!symbols
-        .constants
-        .keys()
-        .any(|path| path.starts_with("disabled::")));
+    assert!(
+        symbols
+            .constants
+            .contains_key("via_path::child::RENAMED_CHILD")
+    );
+    assert!(
+        symbols
+            .constants
+            .contains_key("inline::child::INLINE_CHILD")
+    );
+    assert!(
+        !symbols
+            .constants
+            .keys()
+            .any(|path| path.starts_with("disabled::"))
+    );
     assert!(!symbols.constants["private::EXPOSED"].public);
     assert!(!symbols.constants["enabled::hidden::HIDDEN"].public);
     assert!(symbols.constants["EXPOSED"].public);

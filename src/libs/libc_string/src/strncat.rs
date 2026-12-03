@@ -67,24 +67,32 @@ pub unsafe extern "C" fn strncat(
 
     // Find the end of dest.
     let mut d: usize = 0;
-    while *dest.add(d) != 0 {
+    // SAFETY: the caller guarantees that `dest` is a valid C string, and the loop stops at its
+    // terminator.
+    while unsafe { *dest.add(d) != 0 } {
         d += 1;
     }
 
     // Append at most n bytes from src.
     let mut s: usize = 0;
     while s < n {
-        let c: c_char = *src.add(s);
+        // SAFETY: `s < n`, and the caller guarantees that `src` is readable up to its terminator or
+        // `n` bytes.
+        let c: c_char = unsafe { *src.add(s) };
         if c == 0 {
             break;
         }
-        *dest.add(d) = c;
+        // SAFETY: the caller guarantees that `dest` has room for the concatenated string, including
+        // its terminator.
+        unsafe { *dest.add(d) = c };
         d += 1;
         s += 1;
     }
 
     // Always null-terminate.
-    *dest.add(d) = 0 as c_char;
+    // SAFETY: the caller guarantees that `dest` has room for the concatenated string, including its
+    // terminator.
+    unsafe { *dest.add(d) = 0 as c_char };
 
     dest
 }

@@ -69,8 +69,11 @@ pub unsafe extern "C" fn strncpy(
 
     // Copy bytes from src until null terminator or n bytes.
     while i < n {
-        let c: c_char = *src.add(i);
-        *dest.add(i) = c;
+        // SAFETY: `i < n`, and the caller guarantees that `src` is readable up to its terminator or
+        // `n` bytes.
+        let c: c_char = unsafe { *src.add(i) };
+        // SAFETY: `i < n`, and the caller guarantees that `dest` is writable for `n` bytes.
+        unsafe { *dest.add(i) = c };
         if c == 0 {
             i += 1;
             break;
@@ -80,7 +83,8 @@ pub unsafe extern "C" fn strncpy(
 
     // Pad remainder with null bytes.
     while i < n {
-        *dest.add(i) = 0 as c_char;
+        // SAFETY: `i < n`, and the caller guarantees that `dest` is writable for `n` bytes.
+        unsafe { *dest.add(i) = 0 as c_char };
         i += 1;
     }
 

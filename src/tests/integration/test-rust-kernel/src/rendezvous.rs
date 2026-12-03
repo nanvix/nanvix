@@ -1182,11 +1182,7 @@ extern "C" fn concurrent_puller_thread(arg: usize) -> usize {
     // SAFETY: recv_ptr was allocated with the same layout.
     unsafe { ::alloc::alloc::dealloc(recv_ptr, layout) };
 
-    if success {
-        0
-    } else {
-        1
-    }
+    if success { 0 } else { 1 }
 }
 
 ///
@@ -1696,11 +1692,7 @@ extern "C" fn bidir_large_child_thread(_arg: usize) -> usize {
 
     unsafe { ::alloc::alloc::dealloc(buf_ptr, layout) };
 
-    if success {
-        0
-    } else {
-        1
-    }
+    if success { 0 } else { 1 }
 }
 
 ///

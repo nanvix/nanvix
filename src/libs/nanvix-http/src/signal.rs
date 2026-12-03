@@ -22,14 +22,14 @@ use ::std::{
 };
 #[cfg(unix)]
 use ::tokio::signal::unix::{
-    signal,
     Signal,
     SignalKind,
+    signal,
 };
 #[cfg(windows)]
 use ::tokio::signal::windows::{
-    ctrl_c,
     CtrlC,
+    ctrl_c,
 };
 
 //==================================================================================================

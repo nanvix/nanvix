@@ -6,8 +6,8 @@
 //==================================================================================================
 
 use super::{
-    PteWord,
     PTE_WORD_SIZE_LOG2,
+    PteWord,
 };
 
 //==================================================================================================
@@ -140,7 +140,8 @@ impl<E: TableEntry> Table<E> {
     pub unsafe fn read(&self, index: TableIndex) -> Option<E> {
         let offset: usize = index.into_raw() << PTE_WORD_SIZE_LOG2;
         let ptr: *const PteWord = (self.base + offset) as *const PteWord;
-        E::from_raw(::core::ptr::read_volatile(ptr))
+        // SAFETY: the caller guarantees that `ptr` is valid for a volatile read.
+        E::from_raw(unsafe { ::core::ptr::read_volatile(ptr) })
     }
 
     ///
@@ -155,6 +156,7 @@ impl<E: TableEntry> Table<E> {
     pub unsafe fn write(&self, index: TableIndex, entry: E) {
         let offset: usize = index.into_raw() << PTE_WORD_SIZE_LOG2;
         let ptr: *mut PteWord = (self.base + offset) as *mut PteWord;
-        ::core::ptr::write_volatile(ptr, entry.raw());
+        // SAFETY: the caller guarantees that `ptr` is valid for a volatile write.
+        unsafe { ::core::ptr::write_volatile(ptr, entry.raw()) };
     }
 }

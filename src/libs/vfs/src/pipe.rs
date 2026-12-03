@@ -18,9 +18,9 @@ mod pipe_write_outcome;
 
 pub use self::{
     pipe_end::{
-        PipeEnd,
         PIPE_BUF,
         PIPE_CAPACITY,
+        PipeEnd,
     },
     pipe_end_error::PipeEndError,
     pipe_read_outcome::PipeReadOutcome,

@@ -184,13 +184,8 @@ impl MetadataCache {
         }
 
         let region: Option<(*const u8, usize)> = query();
-        self.regions.put(
-            String::from(path),
-            region.map(|(ptr, len)| RawRegion {
-                ptr,
-                len,
-            }),
-        );
+        self.regions
+            .put(String::from(path), region.map(|(ptr, len)| RawRegion { ptr, len }));
         region
     }
 

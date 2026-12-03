@@ -24,7 +24,6 @@ use ::sysapi::{
         c_void,
     },
     netdb::{
-        addrinfo,
         AI_ADDRCONFIG,
         AI_ALL,
         AI_CANONNAME,
@@ -39,6 +38,7 @@ use ::sysapi::{
         EAI_NONAME,
         EAI_SERVICE,
         EAI_SOCKTYPE,
+        addrinfo,
     },
     netinet_in::{
         in_addr,
@@ -73,7 +73,7 @@ use ::syslog::{
 // External Functions
 //==================================================================================================
 
-extern "C" {
+unsafe extern "C" {
     fn malloc(size: c_size_t) -> *mut c_void;
     fn free(ptr: *mut c_void);
     fn inet_aton(cp: *const c_char, inp: *mut in_addr) -> c_int;
@@ -132,9 +132,13 @@ pub unsafe extern "C" fn freeaddrinfo(res: *mut addrinfo) {
     // whole entry. Walk the list, capturing `ai_next` before releasing each node.
     let mut cursor: *mut addrinfo = res;
     while !cursor.is_null() {
-        let next: *mut addrinfo = (*cursor).ai_next;
-        free(cursor as *mut c_void);
-        cursor = next;
+        // SAFETY: the caller guarantees that `res` is a list built by `getaddrinfo()`, so `cursor`
+        // is one of its nodes, each a single `malloc()` allocation that is not used once freed.
+        unsafe {
+            let next: *mut addrinfo = (*cursor).ai_next;
+            free(cursor as *mut c_void);
+            cursor = next;
+        }
     }
 }
 
@@ -177,7 +181,8 @@ pub unsafe extern "C" fn getaddrinfo(
         return EAI_FAIL;
     }
     // Start from an empty list so the caller never observes a stale pointer on error.
-    *res = ptr::null_mut();
+    // SAFETY: `res` is not null, and the caller guarantees that it points to a writable pointer.
+    unsafe { *res = ptr::null_mut() };
 
     // At least one of `node` and `service` must be supplied.
     if node.is_null() && service.is_null() {
@@ -189,7 +194,11 @@ pub unsafe extern "C" fn getaddrinfo(
         if hints.is_null() {
             (0, AF_UNSPEC, 0, 0)
         } else {
-            ((*hints).ai_flags, (*hints).ai_family, (*hints).ai_socktype, (*hints).ai_protocol)
+            // SAFETY: `hints` is not null, and the caller guarantees that it points to a valid
+            // `addrinfo`.
+            unsafe {
+                ((*hints).ai_flags, (*hints).ai_family, (*hints).ai_socktype, (*hints).ai_protocol)
+            }
         };
 
     // Reject flags outside the recognized set.
@@ -212,11 +221,13 @@ pub unsafe extern "C" fn getaddrinfo(
     }
 
     // Resolve the host and service. No name resolver is available, so only numeric forms succeed.
-    let addr: in_addr = match resolve_node(node, flags) {
+    // SAFETY: the caller guarantees that `node` is null or a valid C string.
+    let addr: in_addr = match unsafe { resolve_node(node, flags) } {
         Ok(addr) => addr,
         Err(code) => return code,
     };
-    let port: u16 = match resolve_service(service, flags) {
+    // SAFETY: the caller guarantees that `service` is null or a valid C string.
+    let port: u16 = match unsafe { resolve_service(service, flags) } {
         Ok(port) => port,
         Err(code) => return code,
     };
@@ -237,7 +248,9 @@ pub unsafe extern "C" fn getaddrinfo(
                 b"127.0.0.1".as_slice()
             }
         } else {
-            slice::from_raw_parts(node as *const u8, c_str_len(node))
+            // SAFETY: `node` is not null, and the caller guarantees that it points to a valid C
+            // string, whose bytes before the null terminator are borrowed here.
+            unsafe { slice::from_raw_parts(node as *const u8, c_str_len(node)) }
         })
     } else {
         None
@@ -248,20 +261,25 @@ pub unsafe extern "C" fn getaddrinfo(
     let mut tail: *mut addrinfo = ptr::null_mut();
     for (index, &(socktype, protocol)) in pairs.iter().take(count).enumerate() {
         let node_canon: Option<&[u8]> = if index == 0 { canon } else { None };
-        let entry: *mut addrinfo = alloc_node(socktype, protocol, port, addr, node_canon);
+        // SAFETY: `alloc_node()` has no preconditions.
+        let entry: *mut addrinfo =
+            unsafe { alloc_node(socktype, protocol, port, addr, node_canon) };
         if entry.is_null() {
-            freeaddrinfo(head);
+            // SAFETY: `head` is null or a list of nodes from `alloc_node()`, which is discarded.
+            unsafe { freeaddrinfo(head) };
             return EAI_MEMORY;
         }
         if head.is_null() {
             head = entry;
         } else {
-            (*tail).ai_next = entry;
+            // SAFETY: `tail` is the last node that `alloc_node()` returned.
+            unsafe { (*tail).ai_next = entry };
         }
         tail = entry;
     }
 
-    *res = head;
+    // SAFETY: `res` is not null, and the caller guarantees that it points to a writable pointer.
+    unsafe { *res = head };
     0
 }
 
@@ -570,7 +588,8 @@ unsafe fn resolve_node(node: *const c_char, flags: c_int) -> Result<in_addr, c_i
     }
 
     let mut addr: in_addr = in_addr { s_addr: 0 };
-    if inet_aton(node, &raw mut addr) != 0 {
+    // SAFETY: `node` is not null, and the caller guarantees that it points to a valid C string.
+    if unsafe { inet_aton(node, &raw mut addr) } != 0 {
         Ok(addr)
     } else {
         // Not a numeric address, and there is no resolver to consult.
@@ -602,7 +621,8 @@ unsafe fn resolve_service(service: *const c_char, flags: c_int) -> Result<u16, c
         return Ok(0);
     }
 
-    match parse_port(service) {
+    // SAFETY: `service` is not null, and the caller guarantees that it points to a valid C string.
+    match unsafe { parse_port(service) } {
         Some(port) => Ok(port),
         None => {
             if flags & AI_NUMERICSERV != 0 {
@@ -639,7 +659,9 @@ unsafe fn parse_port(service: *const c_char) -> Option<u16> {
     let mut value: u32 = 0;
     let mut digits: usize = 0;
     loop {
-        let byte: u8 = *service.add(index) as u8;
+        // SAFETY: the caller guarantees that `service` points to a valid C string, and `index` only
+        // advances over bytes before its null terminator.
+        let byte: u8 = unsafe { *service.add(index) as u8 };
         if byte == 0 {
             break;
         }
@@ -771,15 +793,19 @@ unsafe fn alloc_node(
     let canon_size: usize = canon.map_or(0, |bytes| bytes.len() + 1);
     let total: usize = ai_size + sa_size + canon_size;
 
-    let block: *mut u8 = malloc(total as c_size_t) as *mut u8;
+    // SAFETY: `malloc()` has no preconditions.
+    let block: *mut u8 = unsafe { malloc(total as c_size_t) } as *mut u8;
     if block.is_null() {
         return ptr::null_mut();
     }
 
     // Carve the block into the addrinfo header, the socket address, and the canonical name.
-    let sa_ptr: *mut sockaddr_in = block.add(ai_size) as *mut sockaddr_in;
+    // SAFETY: `block` holds `total` bytes, and `ai_size + sa_size <= total`.
+    let sa_ptr: *mut sockaddr_in = unsafe { block.add(ai_size) } as *mut sockaddr_in;
     let canon_ptr: *const c_char = match canon {
-        Some(bytes) => {
+        // SAFETY: the canonical name and its terminator take the last `canon_size` bytes of the
+        // fresh `block`, which cannot overlap `bytes`.
+        Some(bytes) => unsafe {
             let dst: *mut u8 = block.add(ai_size + sa_size);
             ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
             *dst.add(bytes.len()) = 0;
@@ -796,7 +822,8 @@ unsafe fn alloc_node(
         sin_addr: addr,
         sin_zero: [0; 8],
     };
-    ptr::write(sa_ptr, sin);
+    // SAFETY: `sa_ptr` points to `sa_size` bytes of `block`, and `sockaddr_in` is packed.
+    unsafe { ptr::write(sa_ptr, sin) };
 
     let info: addrinfo = addrinfo {
         ai_flags: 0,
@@ -808,7 +835,9 @@ unsafe fn alloc_node(
         ai_addr: sa_ptr as *const sockaddr,
         ai_next: ptr::null_mut(),
     };
-    ptr::write(block as *mut addrinfo, info);
+    // SAFETY: `block` comes from `malloc()`, so it is suitably aligned for `addrinfo`, and its
+    // first `ai_size` bytes are reserved for it.
+    unsafe { ptr::write(block as *mut addrinfo, info) };
 
     block as *mut addrinfo
 }
@@ -832,7 +861,9 @@ unsafe fn alloc_node(
 ///
 unsafe fn c_str_len(s: *const c_char) -> usize {
     let mut len: usize = 0;
-    while *s.add(len) != 0 {
+    // SAFETY: the caller guarantees that `s` points to a valid C string, so every byte up to its
+    // null terminator is readable.
+    while unsafe { *s.add(len) } != 0 {
         len += 1;
     }
     len

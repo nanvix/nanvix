@@ -48,7 +48,7 @@ pub unsafe extern "C" fn sigpending(set: *mut sigset_t) -> c_int {
 /// pointer to a `sigset_t`.
 #[cfg(not(any(feature = "std", test)))]
 unsafe fn sigpending_impl(set: *mut sigset_t) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn __nanvix_sigpending(set: *mut sigset_t) -> c_int;
     }
 

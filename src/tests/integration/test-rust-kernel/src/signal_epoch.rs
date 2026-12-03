@@ -2,9 +2,9 @@
 // Licensed under the MIT License.
 
 use ::alloc::alloc::{
+    Layout,
     alloc,
     dealloc,
-    Layout,
 };
 use ::arch::mem::PAGE_SIZE;
 use ::config::memory_layout::USER_THREAD_STACK_SIZE;
@@ -33,13 +33,13 @@ use ::sys::{
     number::KcallNumber,
     pm::{
         ProcessIdentifier,
+        SIG_IGN,
+        SIGUSR1,
+        SIGUSR2,
         SigAction,
         SigSet,
         ThreadCreateArgs,
         ThreadIdentifier,
-        SIGUSR1,
-        SIGUSR2,
-        SIG_IGN,
     },
 };
 

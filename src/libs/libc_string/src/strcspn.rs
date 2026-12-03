@@ -58,12 +58,18 @@ pub unsafe extern "C" fn strcspn(s: *const c_char, reject: *const c_char) -> c_s
     );
 
     let mut count: c_size_t = 0;
-    while *s.add(count as usize) != 0 {
-        let ch: c_char = *s.add(count as usize);
+    // SAFETY: the caller guarantees that `s` is a valid C string, and the loop stops at its
+    // terminator.
+    while unsafe { *s.add(count as usize) != 0 } {
+        // SAFETY: this byte was just read by the loop condition.
+        let ch: c_char = unsafe { *s.add(count as usize) };
         let mut rejected: bool = false;
         let mut r: usize = 0;
-        while *reject.add(r) != 0 {
-            if ch == *reject.add(r) {
+        // SAFETY: the caller guarantees that `reject` is a valid C string, and the loop stops at
+        // its terminator.
+        while unsafe { *reject.add(r) != 0 } {
+            // SAFETY: this byte was just read by the loop condition.
+            if unsafe { ch == *reject.add(r) } {
                 rejected = true;
                 break;
             }

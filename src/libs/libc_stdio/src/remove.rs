@@ -45,7 +45,7 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn remove(pathname: *const c_char) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn unlink(path: *const c_char) -> c_int;
         fn rmdir(path: *const c_char) -> c_int;
     }

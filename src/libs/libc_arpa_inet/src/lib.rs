@@ -75,7 +75,9 @@ const INET6_ADDRSTRLEN: usize = 46;
 #[trace_libcall]
 pub unsafe extern "C" fn inet_addr(cp: *const c_char) -> in_addr_t {
     let mut addr: in_addr = in_addr { s_addr: 0 };
-    if inet_aton(cp, &raw mut addr) != 0 {
+    // SAFETY: the caller guarantees that `cp` points to a valid C string, and `addr` is a local
+    // `in_addr`.
+    if unsafe { inet_aton(cp, &raw mut addr) } != 0 {
         addr.s_addr
     } else {
         // INADDR_NONE.
@@ -127,7 +129,7 @@ pub unsafe extern "C" fn inet_ntoa(addr: in_addr) -> *const c_char {
     let buffer: *mut u8 = ptr::addr_of_mut!(BUFFER) as *mut u8;
     // SAFETY: `len < INET_ADDRSTRLEN`, so copying `len + 1` bytes (string plus NUL) stays within
     // the bounds of `BUFFER`; the source and destination do not overlap.
-    ptr::copy_nonoverlapping(scratch.as_ptr(), buffer, len + 1);
+    unsafe { ptr::copy_nonoverlapping(scratch.as_ptr(), buffer, len + 1) };
 
     buffer as *const c_char
 }
@@ -169,10 +171,13 @@ pub unsafe extern "C" fn inet_ntop(
     // when the caller's buffer can hold the whole string.
     let mut tmp: [u8; INET6_ADDRSTRLEN] = [0; INET6_ADDRSTRLEN];
     let result: Option<usize> = match af {
-        AF_INET => format_in_addr(src, &mut tmp),
-        AF_INET6 => format_ipv6(src as *const u8, &mut tmp),
+        // SAFETY: the caller guarantees that `src` points to an address of family `af`.
+        AF_INET => unsafe { format_in_addr(src, &mut tmp) },
+        // SAFETY: same as above.
+        AF_INET6 => unsafe { format_ipv6(src as *const u8, &mut tmp) },
         _ => {
-            *__errno_location() = ErrorCode::AddressFamilyNotSupported.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = ErrorCode::AddressFamilyNotSupported.get() };
             return ptr::null();
         },
     };
@@ -180,20 +185,23 @@ pub unsafe extern "C" fn inet_ntop(
     let len: usize = match result {
         Some(len) => len,
         None => {
-            *__errno_location() = ErrorCode::NoSpaceOnDevice.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = ErrorCode::NoSpaceOnDevice.get() };
             return ptr::null();
         },
     };
 
     // The full string plus its terminating NUL must fit within the caller's buffer.
     if len + 1 > size as usize {
-        *__errno_location() = ErrorCode::NoSpaceOnDevice.get();
+        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno_location() = ErrorCode::NoSpaceOnDevice.get() };
         return ptr::null();
     }
 
     // Copy the formatted string, including its terminating NUL, into the caller's buffer.
     for (i, &byte) in tmp[..=len].iter().enumerate() {
-        *dst.add(i) = byte as c_char;
+        // SAFETY: `i <= len < size`, and the caller guarantees that `dst` has room for `size` bytes.
+        unsafe { *dst.add(i) = byte as c_char };
     }
 
     dst
@@ -227,28 +235,35 @@ pub unsafe extern "C" fn inet_ntop(
 #[trace_libcall]
 pub unsafe extern "C" fn inet_pton(af: c_int, src: *const c_char, dst: *mut c_void) -> c_int {
     match af {
-        AF_INET => match parse_ipv4(src) {
+        // SAFETY: the caller guarantees that `src` points to a valid C string.
+        AF_INET => match unsafe { parse_ipv4(src) } {
             Some(octets) => {
                 let out: *mut u8 = dst as *mut u8;
                 for (i, &byte) in octets.iter().enumerate() {
-                    *out.add(i) = byte;
+                    // SAFETY: the caller guarantees that `dst` has room for an address of family
+                    // `af`, which `i` indexes.
+                    unsafe { *out.add(i) = byte };
                 }
                 1
             },
             None => 0,
         },
-        AF_INET6 => match parse_ipv6(src) {
+        // SAFETY: same as above.
+        AF_INET6 => match unsafe { parse_ipv6(src) } {
             Some(bytes) => {
                 let out: *mut u8 = dst as *mut u8;
                 for (i, &byte) in bytes.iter().enumerate() {
-                    *out.add(i) = byte;
+                    // SAFETY: the caller guarantees that `dst` has room for an address of family
+                    // `af`, which `i` indexes.
+                    unsafe { *out.add(i) = byte };
                 }
                 1
             },
             None => 0,
         },
         _ => {
-            *__errno_location() = ErrorCode::AddressFamilyNotSupported.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = ErrorCode::AddressFamilyNotSupported.get() };
             -1
         },
     }
@@ -272,14 +287,16 @@ pub unsafe extern "C" fn inet_pton(af: c_int, src: *const c_char, dst: *mut c_vo
 ///
 unsafe fn parse_component(cp: *const c_char, start: usize) -> (u32, usize, bool) {
     let mut i: usize = start;
-    let first: u8 = *cp.add(i) as u8;
+    // SAFETY: the caller guarantees that `cp` points to a valid C string and `start` is within it.
+    let first: u8 = unsafe { *cp.add(i) as u8 };
     if !first.is_ascii_digit() {
         return (0, 0, false);
     }
 
     let mut base: u64 = 10;
     if first == b'0' {
-        let next: u8 = *cp.add(i + 1) as u8;
+        // SAFETY: `cp + i` is a digit, so `cp + i + 1` is at most the null terminator.
+        let next: u8 = unsafe { *cp.add(i + 1) as u8 };
         if next == b'x' || next == b'X' {
             base = 16;
             i += 2;
@@ -292,7 +309,8 @@ unsafe fn parse_component(cp: *const c_char, start: usize) -> (u32, usize, bool)
     let mut value: u64 = 0;
     let mut digits: usize = 0;
     loop {
-        let c: u8 = *cp.add(i) as u8;
+        // SAFETY: `i` only advances over non-null bytes, so `cp + i` is at most the null terminator.
+        let c: u8 = unsafe { *cp.add(i) as u8 };
         let digit: u64 = match c {
             b'0'..=b'9' => u64::from(c - b'0'),
             b'a'..=b'f' => u64::from(c - b'a' + 10),
@@ -357,7 +375,9 @@ pub unsafe extern "C" fn inet_aton(cp: *const c_char, inp: *mut in_addr) -> c_in
     let mut i: usize = 0;
 
     loop {
-        let (value, consumed, ok) = parse_component(cp, i);
+        // SAFETY: `cp` is not null, the caller guarantees that it points to a valid C string, and `i`
+        // only advances over bytes before its null terminator.
+        let (value, consumed, ok) = unsafe { parse_component(cp, i) };
         if !ok || nparts >= 4 {
             return 0;
         }
@@ -365,7 +385,8 @@ pub unsafe extern "C" fn inet_aton(cp: *const c_char, inp: *mut in_addr) -> c_in
         nparts += 1;
         i += consumed;
 
-        let c: u8 = *cp.add(i) as u8;
+        // SAFETY: `parse_component()` consumed only bytes before the null terminator.
+        let c: u8 = unsafe { *cp.add(i) as u8 };
         if c == b'.' {
             i += 1;
         } else if c == 0 {
@@ -401,7 +422,8 @@ pub unsafe extern "C" fn inet_aton(cp: *const c_char, inp: *mut in_addr) -> c_in
 
     if !inp.is_null() {
         // Store in network (big-endian) byte order.
-        (*inp).s_addr = addr.to_be();
+        // SAFETY: `inp` is not null, and the caller guarantees that it points to a valid `in_addr`.
+        unsafe { (*inp).s_addr = addr.to_be() };
     }
 
     1
@@ -578,7 +600,8 @@ unsafe fn format_ipv6(src: *const u8, dst: &mut [u8]) -> Option<usize> {
     // Combine the sixteen bytes into eight 16-bit groups (network byte order).
     let mut words: [u16; 8] = [0; 8];
     for (i, word) in words.iter_mut().enumerate() {
-        *word = ((*src.add(i * 2) as u16) << 8) | (*src.add(i * 2 + 1) as u16);
+        // SAFETY: `i < 8`, and the caller guarantees that `src` points to sixteen readable bytes.
+        *word = unsafe { ((*src.add(i * 2) as u16) << 8) | (*src.add(i * 2 + 1) as u16) };
     }
 
     let (best_base, best_len) = longest_zero_run(&words);
@@ -604,7 +627,9 @@ unsafe fn format_ipv6(src: *const u8, dst: &mut [u8]) -> Option<usize> {
 
         // IPv4-compatible and IPv4-mapped addresses end in dotted-decimal form.
         if i == 6 && best_base == 0 && (best_len == 6 || (best_len == 5 && words[5] == 0xffff)) {
-            let octets: [u8; 4] = [*src.add(12), *src.add(13), *src.add(14), *src.add(15)];
+            // SAFETY: the caller guarantees that `src` points to sixteen readable bytes.
+            let octets: [u8; 4] =
+                unsafe { [*src.add(12), *src.add(13), *src.add(14), *src.add(15)] };
             len = write_ipv4(octets, dst, len)?;
             break;
         }
@@ -644,7 +669,8 @@ unsafe fn format_ipv6(src: *const u8, dst: &mut [u8]) -> Option<usize> {
 ///
 unsafe fn format_in_addr(src: *const c_void, dst: &mut [u8]) -> Option<usize> {
     let bytes: *const u8 = src as *const u8;
-    let octets: [u8; 4] = [*bytes, *bytes.add(1), *bytes.add(2), *bytes.add(3)];
+    // SAFETY: the caller guarantees that `src` points to a readable `in_addr`.
+    let octets: [u8; 4] = unsafe { [*bytes, *bytes.add(1), *bytes.add(2), *bytes.add(3)] };
     format_ipv4(octets, dst)
 }
 
@@ -693,7 +719,9 @@ unsafe fn parse_ipv4(src: *const c_char) -> Option<[u8; 4]> {
     let mut i: usize = 0;
 
     loop {
-        let ch: u8 = *src.add(i) as u8;
+        // SAFETY: `src` is not null, the caller guarantees that it points to a valid C string, and
+        // `i` only advances over bytes before its null terminator.
+        let ch: u8 = unsafe { *src.add(i) as u8 };
         if ch == 0 {
             break;
         }
@@ -768,16 +796,19 @@ unsafe fn parse_ipv6(src: *const c_char) -> Option<[u8; 16]> {
     let mut i: usize = 0;
 
     // Only a leading "::" may begin with a colon.
-    if *src.add(i) as u8 == b':' {
+    // SAFETY: `src` is not null, and the caller guarantees that it points to a valid C string.
+    if unsafe { *src.add(i) as u8 == b':' } {
         i += 1;
-        if *src.add(i) as u8 != b':' {
+        // SAFETY: `src + 0` is a colon, so `src + 1` is at most the null terminator.
+        if unsafe { *src.add(i) as u8 != b':' } {
             return None;
         }
     }
 
     let mut curtok: usize = i;
     loop {
-        let ch: u8 = *src.add(i) as u8;
+        // SAFETY: `i` only advances over bytes before the null terminator of `src`.
+        let ch: u8 = unsafe { *src.add(i) as u8 };
         if ch == 0 {
             break;
         }
@@ -803,7 +834,8 @@ unsafe fn parse_ipv6(src: *const c_char) -> Option<[u8; 16]> {
                 continue;
             }
             // A colon may not terminate the address.
-            if *src.add(i) as u8 == 0 {
+            // SAFETY: `src + i - 1` is a colon, so `src + i` is at most the null terminator.
+            if unsafe { *src.add(i) as u8 == 0 } {
                 return None;
             }
             if tp + 2 > 16 {
@@ -819,7 +851,8 @@ unsafe fn parse_ipv6(src: *const c_char) -> Option<[u8; 16]> {
 
         // A trailing dotted-decimal IPv4 address fills the final four bytes.
         if ch == b'.' && tp + 4 <= 16 {
-            if let Some(octets) = parse_ipv4(src.add(curtok)) {
+            // SAFETY: `curtok < i`, so `src + curtok` points into the same C string.
+            if let Some(octets) = unsafe { parse_ipv4(src.add(curtok)) } {
                 tmp[tp] = octets[0];
                 tmp[tp + 1] = octets[1];
                 tmp[tp + 2] = octets[2];

@@ -319,7 +319,7 @@ impl WriteTarget for VecWriter {
 ///
 /// `buf` must point to at least `len` valid bytes.
 unsafe fn write_fd(fd: c_int, buf: *const u8, len: usize) -> isize {
-    extern "C" {
+    unsafe extern "C" {
         fn write(
             fd: c_int,
             buf: *const ::sysapi::ffi::c_void,

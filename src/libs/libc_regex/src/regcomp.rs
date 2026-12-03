@@ -8,17 +8,17 @@
 use crate::{
     parser::Parser,
     prog::{
-        build_prog,
         Prog,
+        build_prog,
     },
     types::{
-        regex_t,
         REG_BADPAT,
         REG_EXTENDED,
         REG_ICASE,
         REG_MINIMAL,
         REG_NEWLINE,
         REG_NOERROR,
+        regex_t,
     },
 };
 use ::sysapi::ffi::{
@@ -64,7 +64,8 @@ pub unsafe extern "C" fn regcomp(
         return REG_BADPAT;
     }
 
-    let bytes: &[u8] = core::ffi::CStr::from_ptr(pattern).to_bytes();
+    // SAFETY: the caller guarantees that `pattern` points to a valid C string.
+    let bytes: &[u8] = unsafe { core::ffi::CStr::from_ptr(pattern).to_bytes() };
     let ere: bool = cflags & REG_EXTENDED != 0;
     let icase: bool = cflags & REG_ICASE != 0;
     let newline: bool = cflags & REG_NEWLINE != 0;
@@ -87,8 +88,11 @@ pub unsafe extern "C" fn regcomp(
     let prog: Prog = build_prog(&tree, parser.ngroup, icase, newline);
     let boxed: Box<Prog> = Box::new(prog);
 
-    (*preg).re_nsub = usize::try_from(parser.ngroup).unwrap_or(0);
-    (*preg).priv_ = Box::into_raw(boxed).cast::<c_void>();
-    (*preg).cflags = cflags;
+    // SAFETY: the caller guarantees that `preg` points to a valid `regex_t`.
+    unsafe {
+        (*preg).re_nsub = usize::try_from(parser.ngroup).unwrap_or(0);
+        (*preg).priv_ = Box::into_raw(boxed).cast::<c_void>();
+        (*preg).cflags = cflags;
+    }
     REG_NOERROR
 }

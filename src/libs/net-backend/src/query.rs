@@ -6,23 +6,23 @@
 //==================================================================================================
 
 use crate::{
+    NetBackend,
     error::NetError,
     platform::{
+        SocklenT,
         i32_to_raw,
         is_interrupted,
         last_socket_error,
         sa_data_to_u8,
-        SocklenT,
     },
-    NetBackend,
 };
 use ::log::{
     debug,
     error,
 };
 use ::sys::error::{
-    errno_to_error_code,
     ErrorCode,
+    errno_to_error_code,
 };
 use ::sysapi::sys_socket::sockaddr;
 

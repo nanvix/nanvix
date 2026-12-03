@@ -141,7 +141,8 @@ pub fn gnu_hash(name: &[u8]) -> u32 {
 ///
 #[inline]
 unsafe fn read_u32(base: *const u8, off: usize) -> u32 {
-    u32::from_le(ptr::read_unaligned(base.add(off) as *const u32))
+    // SAFETY: the caller guarantees that `[base + off, base + off + 4)` is readable.
+    u32::from_le(unsafe { ptr::read_unaligned(base.add(off) as *const u32) })
 }
 
 ///
@@ -158,11 +159,13 @@ unsafe fn read_u32(base: *const u8, off: usize) -> u32 {
 unsafe fn read_bloom_word(base: *const u8, off: usize) -> ElfBloomWord {
     #[cfg(not(target_arch = "x86_64"))]
     {
-        u32::from_le(ptr::read_unaligned(base.add(off) as *const u32))
+        // SAFETY: the caller guarantees that `ELFCLASS_BYTES` bytes at `base + off` are readable.
+        u32::from_le(unsafe { ptr::read_unaligned(base.add(off) as *const u32) })
     }
     #[cfg(target_arch = "x86_64")]
     {
-        u64::from_le(ptr::read_unaligned(base.add(off) as *const u64))
+        // SAFETY: the caller guarantees that `ELFCLASS_BYTES` bytes at `base + off` are readable.
+        u64::from_le(unsafe { ptr::read_unaligned(base.add(off) as *const u64) })
     }
 }
 
@@ -251,8 +254,11 @@ impl SysvHashTable {
         if byte_len < 8 {
             return None;
         }
-        let nbucket: u32 = read_u32(base, 0);
-        let nchain: u32 = read_u32(base, 4);
+        // SAFETY: `byte_len >= 8` and the caller guarantees that `byte_len` bytes at `base` are
+        // readable, so both header words are in bounds.
+        let nbucket: u32 = unsafe { read_u32(base, 0) };
+        // SAFETY: as above.
+        let nchain: u32 = unsafe { read_u32(base, 4) };
 
         // A table with no buckets cannot resolve anything and would divide by
         // zero on lookup; reject it so the caller falls back to a linear scan.
@@ -412,10 +418,15 @@ impl GnuHashTable {
         if byte_len < 16 {
             return None;
         }
-        let nbuckets: u32 = read_u32(base, 0);
-        let symoffset: u32 = read_u32(base, 4);
-        let bloom_size: u32 = read_u32(base, 8);
-        let bloom_shift: u32 = read_u32(base, 12);
+        // SAFETY: `byte_len >= 16` and the caller guarantees that `byte_len` bytes at `base` are
+        // readable, so all four header words are in bounds.
+        let nbuckets: u32 = unsafe { read_u32(base, 0) };
+        // SAFETY: as above.
+        let symoffset: u32 = unsafe { read_u32(base, 4) };
+        // SAFETY: as above.
+        let bloom_size: u32 = unsafe { read_u32(base, 8) };
+        // SAFETY: as above.
+        let bloom_shift: u32 = unsafe { read_u32(base, 12) };
 
         // Guard against degenerate headers that would divide by zero, shift by
         // an out-of-range amount, or place the first hashed symbol past the end

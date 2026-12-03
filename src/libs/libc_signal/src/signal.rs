@@ -95,7 +95,7 @@ pub unsafe extern "C" fn signal(signum: c_int, handler: SignalHandler) -> Signal
 /// process-wide signal handling state.
 #[cfg(not(feature = "std"))]
 unsafe fn install_handler(signum: c_int, handler: SignalHandler) -> SignalHandler {
-    extern "C" {
+    unsafe extern "C" {
         fn sigaction(sig: c_int, act: *const sigaction_t, oact: *mut sigaction_t) -> c_int;
     }
 

@@ -19,8 +19,8 @@ use ::log::{
 use ::std::io::Result;
 #[cfg(unix)]
 use ::tokio::net::{
-    unix,
     UnixStream,
+    unix,
 };
 use ::tokio::{
     io::{
@@ -30,8 +30,8 @@ use ::tokio::{
         AsyncWriteExt,
     },
     net::{
-        tcp,
         TcpStream,
+        tcp,
     },
 };
 

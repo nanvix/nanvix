@@ -60,33 +60,41 @@ unsafe fn unescape_in_place(s: *mut c_char) {
     let mut read: usize = 0;
     let mut write: usize = 0;
     loop {
-        let c: c_char = *s.add(read);
+        // SAFETY: the caller guarantees that `s` points to a valid C string.
+        let c: c_char = unsafe { *s.add(read) };
         if c == 0 {
             break;
         }
         // A backslash followed by three octal digits is decoded to a single byte. The `&&`
         // short-circuits before reading past the terminator, since a null byte is not octal.
+        // SAFETY: as explained above, each read is at most the null terminator of `s`.
         if i32::from(c) == BACKSLASH
-            && is_octal(*s.add(read + 1))
-            && is_octal(*s.add(read + 2))
-            && is_octal(*s.add(read + 3))
+            && is_octal(unsafe { *s.add(read + 1) })
+            && is_octal(unsafe { *s.add(read + 2) })
+            && is_octal(unsafe { *s.add(read + 3) })
         {
-            let d0: i32 = i32::from(*s.add(read + 1)) - ZERO;
-            let d1: i32 = i32::from(*s.add(read + 2)) - ZERO;
-            let d2: i32 = i32::from(*s.add(read + 3)) - ZERO;
+            // SAFETY: the three bytes after the backslash are octal digits within `s`.
+            let d0: i32 = unsafe { i32::from(*s.add(read + 1)) - ZERO };
+            // SAFETY: same as above.
+            let d1: i32 = unsafe { i32::from(*s.add(read + 2)) - ZERO };
+            // SAFETY: same as above.
+            let d2: i32 = unsafe { i32::from(*s.add(read + 3)) - ZERO };
             let value: i32 = d0 * 64 + d1 * 8 + d2;
             if let Ok(byte) = u8::try_from(value) {
-                *s.add(write) = c_char::from_ne_bytes(byte.to_ne_bytes());
+                // SAFETY: `write <= read`, so the write stays within the writable string `s`.
+                unsafe { *s.add(write) = c_char::from_ne_bytes(byte.to_ne_bytes()) };
                 write += 1;
                 read += 4;
                 continue;
             }
         }
-        *s.add(write) = c;
+        // SAFETY: `write <= read`, so the write stays within the writable string `s`.
+        unsafe { *s.add(write) = c };
         write += 1;
         read += 1;
     }
-    *s.add(write) = 0;
+    // SAFETY: `write <= read`, and `s + read` is the null terminator of `s`.
+    unsafe { *s.add(write) = 0 };
 }
 
 /// Returns the length of the null-terminated C string `s`, excluding the terminator.
@@ -96,7 +104,8 @@ unsafe fn unescape_in_place(s: *mut c_char) {
 /// `s` must be a valid null-terminated C string.
 unsafe fn c_strlen(s: *const c_char) -> usize {
     let mut n: usize = 0;
-    while *s.add(n) != 0 {
+    // SAFETY: the caller guarantees that `s` points to a valid C string.
+    while unsafe { *s.add(n) != 0 } {
         n += 1;
     }
     n
@@ -110,7 +119,8 @@ unsafe fn c_strlen(s: *const c_char) -> usize {
 unsafe fn bytes_equal(a: *const c_char, b: *const c_char, n: usize) -> bool {
     let mut i: usize = 0;
     while i < n {
-        if *a.add(i) != *b.add(i) {
+        // SAFETY: `i < n`, and the caller guarantees that `a` and `b` are readable for `n` bytes.
+        if unsafe { *a.add(i) != *b.add(i) } {
             return false;
         }
         i += 1;
@@ -129,19 +139,28 @@ unsafe fn bytes_equal(a: *const c_char, b: *const c_char, n: usize) -> bool {
 ///
 /// `*p` must point into a writable, null-terminated buffer.
 unsafe fn take_token(p: &mut *mut c_char) -> *mut c_char {
-    while is_space(**p) {
-        *p = (*p).add(1);
+    // SAFETY: `*p` stays within the caller's writable, null-terminated buffer.
+    while unsafe { is_space(**p) } {
+        // SAFETY: `*p` stays within the caller's writable, null-terminated buffer.
+        unsafe { *p = (*p).add(1) };
     }
-    if **p == 0 {
+    // SAFETY: `*p` stays within the caller's writable, null-terminated buffer.
+    if unsafe { **p == 0 } {
         return core::ptr::null_mut();
     }
     let start: *mut c_char = *p;
-    while **p != 0 && !is_space(**p) {
-        *p = (*p).add(1);
+    // SAFETY: `*p` stays within the caller's writable, null-terminated buffer.
+    while unsafe { **p != 0 && !is_space(**p) } {
+        // SAFETY: `*p` stays within the caller's writable, null-terminated buffer.
+        unsafe { *p = (*p).add(1) };
     }
-    if **p != 0 {
-        **p = 0;
-        *p = (*p).add(1);
+    // SAFETY: `*p` stays within the caller's writable, null-terminated buffer.
+    if unsafe { **p != 0 } {
+        // SAFETY: `*p` stays within the caller's writable, null-terminated buffer.
+        unsafe {
+            **p = 0;
+            *p = (*p).add(1);
+        }
     }
     start
 }
@@ -153,13 +172,15 @@ unsafe fn take_token(p: &mut *mut c_char) -> *mut c_char {
 ///
 /// `*p` must point into a writable, null-terminated buffer.
 unsafe fn take_int(p: &mut *mut c_char) -> c_int {
-    let token: *mut c_char = take_token(p);
+    // SAFETY: the caller guarantees that `*p` points into a writable, null-terminated buffer.
+    let token: *mut c_char = unsafe { take_token(p) };
     if token.is_null() {
         return 0;
     }
 
     let mut index: usize = 0;
-    let negative: bool = i32::from(*token) == MINUS;
+    // SAFETY: `token` is a null-terminated token within the caller's buffer.
+    let negative: bool = unsafe { i32::from(*token) == MINUS };
     if negative {
         index = 1;
     }
@@ -169,7 +190,8 @@ unsafe fn take_int(p: &mut *mut c_char) -> c_int {
     // `c_int` range.
     let mut magnitude: i64 = 0;
     loop {
-        let digit: i32 = i32::from(*token.add(index));
+        // SAFETY: `index` only advances over non-null bytes of the null-terminated `token`.
+        let digit: i32 = unsafe { i32::from(*token.add(index)) };
         if !(ZERO..=NINE).contains(&digit) {
             break;
         }
@@ -202,17 +224,24 @@ pub(crate) unsafe fn parse_line(line: *mut c_char, ent: *mut Mntent) -> bool {
     let mut p: *mut c_char = line;
 
     // Detect blank and comment lines.
-    while is_space(*p) {
-        p = p.add(1);
+    // SAFETY: `p` stays within the caller's writable, null-terminated `line`.
+    while unsafe { is_space(*p) } {
+        // SAFETY: `p` stays within the caller's writable, null-terminated `line`.
+        unsafe { p = p.add(1) };
     }
-    if *p == 0 || i32::from(*p) == HASH {
+    // SAFETY: `p` stays within the caller's writable, null-terminated `line`.
+    if unsafe { *p == 0 || i32::from(*p) == HASH } {
         return false;
     }
 
-    let fsname: *mut c_char = take_token(&mut p);
-    let dir: *mut c_char = take_token(&mut p);
-    let typ: *mut c_char = take_token(&mut p);
-    let opts: *mut c_char = take_token(&mut p);
+    // SAFETY: `p` points into the caller's writable, null-terminated `line`.
+    let fsname: *mut c_char = unsafe { take_token(&mut p) };
+    // SAFETY: same as above.
+    let dir: *mut c_char = unsafe { take_token(&mut p) };
+    // SAFETY: same as above.
+    let typ: *mut c_char = unsafe { take_token(&mut p) };
+    // SAFETY: same as above.
+    let opts: *mut c_char = unsafe { take_token(&mut p) };
     if fsname.is_null() || dir.is_null() || typ.is_null() || opts.is_null() {
         return false;
     }
@@ -220,20 +249,28 @@ pub(crate) unsafe fn parse_line(line: *mut c_char, ent: *mut Mntent) -> bool {
     // Decode glibc-style octal escapes in the four string fields (e.g. `\040` -> space). This is
     // safe to do after tokenizing because escaped whitespace contains no literal separator, so the
     // fields were not split on it.
-    unescape_in_place(fsname);
-    unescape_in_place(dir);
-    unescape_in_place(typ);
-    unescape_in_place(opts);
+    // SAFETY: each field is a non-null, null-terminated token within the writable `line`.
+    unsafe {
+        unescape_in_place(fsname);
+        unescape_in_place(dir);
+        unescape_in_place(typ);
+        unescape_in_place(opts);
+    }
 
-    let freq: c_int = take_int(&mut p);
-    let passno: c_int = take_int(&mut p);
+    // SAFETY: `p` points into the caller's writable, null-terminated `line`.
+    let freq: c_int = unsafe { take_int(&mut p) };
+    // SAFETY: same as above.
+    let passno: c_int = unsafe { take_int(&mut p) };
 
-    (*ent).mnt_fsname = fsname;
-    (*ent).mnt_dir = dir;
-    (*ent).mnt_type = typ;
-    (*ent).mnt_opts = opts;
-    (*ent).mnt_freq = freq;
-    (*ent).mnt_passno = passno;
+    // SAFETY: the caller guarantees that `ent` points to a valid `Mntent`.
+    unsafe {
+        (*ent).mnt_fsname = fsname;
+        (*ent).mnt_dir = dir;
+        (*ent).mnt_type = typ;
+        (*ent).mnt_opts = opts;
+        (*ent).mnt_freq = freq;
+        (*ent).mnt_passno = passno;
+    }
     true
 }
 
@@ -250,7 +287,8 @@ pub(crate) unsafe fn option_search(opts: *const c_char, opt: *const c_char) -> *
     if opts.is_null() || opt.is_null() {
         return core::ptr::null_mut();
     }
-    let optlen: usize = c_strlen(opt);
+    // SAFETY: `opt` is not null, and the caller guarantees that it is a valid C string.
+    let optlen: usize = unsafe { c_strlen(opt) };
     if optlen == 0 {
         return core::ptr::null_mut();
     }
@@ -258,28 +296,37 @@ pub(crate) unsafe fn option_search(opts: *const c_char, opt: *const c_char) -> *
     let mut p: *const c_char = opts;
     loop {
         // Skip separators.
-        while i32::from(*p) == COMMA {
-            p = p.add(1);
+        // SAFETY: `p` stays within the null-terminated `opts`.
+        while unsafe { i32::from(*p) == COMMA } {
+            // SAFETY: `p` stays within the null-terminated `opts`.
+            unsafe { p = p.add(1) };
         }
-        if *p == 0 {
+        // SAFETY: `p` stays within the null-terminated `opts`.
+        if unsafe { *p == 0 } {
             return core::ptr::null_mut();
         }
 
         let token: *const c_char = p;
-        while *p != 0 && i32::from(*p) != COMMA {
-            p = p.add(1);
+        // SAFETY: `p` stays within the null-terminated `opts`.
+        while unsafe { *p != 0 && i32::from(*p) != COMMA } {
+            // SAFETY: `p` stays within the null-terminated `opts`.
+            unsafe { p = p.add(1) };
         }
-        let tokenlen: usize = usize::try_from(p.offset_from(token)).unwrap_or(0);
+        // SAFETY: `p` stays within the null-terminated `opts`.
+        let tokenlen: usize = unsafe { usize::try_from(p.offset_from(token)).unwrap_or(0) };
 
         // Match the option name, requiring a whole-token (or `name=value`) match.
-        if tokenlen >= optlen && bytes_equal(token, opt, optlen) {
-            let trailing: i32 = i32::from(*token.add(optlen));
+        // SAFETY: `token` holds `tokenlen >= optlen` readable bytes, and `opt` holds `optlen`.
+        if tokenlen >= optlen && unsafe { bytes_equal(token, opt, optlen) } {
+            // SAFETY: `token + optlen` is at most the end of the token, within `opts`.
+            let trailing: i32 = unsafe { i32::from(*token.add(optlen)) };
             if trailing == 0 || trailing == COMMA || trailing == EQUALS {
                 return token.cast_mut();
             }
         }
 
-        if *p == 0 {
+        // SAFETY: `p` stays within the null-terminated `opts`.
+        if unsafe { *p == 0 } {
             return core::ptr::null_mut();
         }
     }

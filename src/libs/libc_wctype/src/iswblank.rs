@@ -37,11 +37,7 @@ use ::sysapi::ffi::c_int;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub extern "C" fn iswblank(wc: wint_t) -> c_int {
-    if wc == 0x20 || wc == 0x09 {
-        1
-    } else {
-        0
-    }
+    if wc == 0x20 || wc == 0x09 { 1 } else { 0 }
 }
 
 //==================================================================================================

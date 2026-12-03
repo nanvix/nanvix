@@ -89,7 +89,9 @@ pub unsafe extern "C" fn memmove(
         // Non-overlapping or dest entirely before src: forward copy.
         let mut i: usize = 0;
         while i < len {
-            *d.add(i) = *s.add(i);
+            // SAFETY: `i < len`, and the caller guarantees that `src` is readable and `dest` is
+            // writable for `len` bytes.
+            unsafe { *d.add(i) = *s.add(i) };
             i += 1;
         }
     } else {
@@ -97,7 +99,9 @@ pub unsafe extern "C" fn memmove(
         let mut i: usize = len;
         while i != 0 {
             i -= 1;
-            *d.add(i) = *s.add(i);
+            // SAFETY: `i < len`, and the caller guarantees that `src` is readable and `dest` is
+            // writable for `len` bytes.
+            unsafe { *d.add(i) = *s.add(i) };
         }
     }
     dest

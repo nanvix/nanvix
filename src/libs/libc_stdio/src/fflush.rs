@@ -67,5 +67,7 @@ pub unsafe extern "C" fn fflush(_stream: *mut FILE) -> c_int {
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fflush_unlocked(stream: *mut FILE) -> c_int {
-    fflush(stream)
+    // SAFETY: the caller upholds the safety contract of `fflush()`, which is this
+    // function's contract.
+    unsafe { fflush(stream) }
 }

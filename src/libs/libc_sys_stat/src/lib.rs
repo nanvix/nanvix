@@ -70,7 +70,8 @@ use ::syslog::{
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn chmod(path: *const c_char, mode: mode_t) -> c_int {
-    fchmodat(AT_FDCWD, path, mode, 0)
+    // SAFETY: the caller guarantees that `path` points to a valid C string.
+    unsafe { fchmodat(AT_FDCWD, path, mode, 0) }
 }
 
 ///
@@ -103,7 +104,8 @@ pub unsafe extern "C" fn fchmod(fd: c_int, mode: mode_t) -> c_int {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!("fchmod(): {:?} (fd={}, mode={})", error, fd, mode);
-            *__errno_location() = error.code.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = error.code.get() };
             -1
         },
     }
@@ -142,7 +144,8 @@ pub unsafe extern "C" fn fchmodat(
     flag: c_int,
 ) -> c_int {
     // Attempt to convert `path`.
-    let pathname: &str = match ffi::CStr::from_ptr(path).to_str() {
+    // SAFETY: the caller guarantees that `path` points to a valid C string.
+    let pathname: &str = match unsafe { ffi::CStr::from_ptr(path).to_str() } {
         Ok(pathname) => pathname,
         Err(error) => {
             ::syslog::warn!(
@@ -152,7 +155,8 @@ pub unsafe extern "C" fn fchmodat(
                 flag,
                 error
             );
-            *__errno_location() = ErrorCode::InvalidArgument.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
             return -1;
         },
     };
@@ -169,7 +173,8 @@ pub unsafe extern "C" fn fchmodat(
                 flag,
                 error
             );
-            *__errno_location() = error.code.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = error.code.get() };
             -1
         },
     }
@@ -192,7 +197,8 @@ unsafe fn resolve_times(times: *const timespec) -> Option<[timespec; 2]> {
         };
         return Some([now; 2]);
     }
-    slice::from_raw_parts(times, 2).try_into().ok()
+    // SAFETY: `times` is not null, and the caller guarantees that it points to two `timespec`s.
+    unsafe { slice::from_raw_parts(times, 2) }.try_into().ok()
 }
 
 ///
@@ -223,11 +229,13 @@ unsafe fn resolve_times(times: *const timespec) -> Option<[timespec; 2]> {
 #[unsafe(no_mangle)]
 #[trace_libcall]
 pub unsafe extern "C" fn futimens(fd: c_int, times: *const timespec) -> c_int {
-    let times: [timespec; 2] = match resolve_times(times) {
+    // SAFETY: the caller guarantees that `times` is null or points to two `timespec`s.
+    let times: [timespec; 2] = match unsafe { resolve_times(times) } {
         Some(times) => times,
         None => {
             ::syslog::warn!("futimens(): invalid times array (fd={})", fd);
-            *__errno_location() = ErrorCode::InvalidArgument.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
             return -1;
         },
     };
@@ -237,7 +245,8 @@ pub unsafe extern "C" fn futimens(fd: c_int, times: *const timespec) -> c_int {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!("futimens(): failed (fd={}, times={:?}, error={:?})", fd, times, error);
-            *__errno_location() = error.code.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = error.code.get() };
             -1
         },
     }
@@ -266,7 +275,8 @@ pub unsafe extern "C" fn futimens(fd: c_int, times: *const timespec) -> c_int {
 #[unsafe(no_mangle)]
 #[trace_libcall]
 pub unsafe extern "C" fn lchmod(path: *const c_char, mode: mode_t) -> c_int {
-    fchmodat(AT_FDCWD, path, mode, AT_SYMLINK_NOFOLLOW)
+    // SAFETY: the caller guarantees that `path` points to a valid C string.
+    unsafe { fchmodat(AT_FDCWD, path, mode, AT_SYMLINK_NOFOLLOW) }
 }
 
 ///
@@ -296,16 +306,19 @@ pub unsafe extern "C" fn lchmod(path: *const c_char, mode: mode_t) -> c_int {
 #[trace_syscall]
 pub unsafe extern "C" fn lstat(pathname: *const c_char, statbuf: *mut sys_stat::stat) -> c_int {
     // Convert C string to Rust string.
-    let pathname: &str = match ffi::CStr::from_ptr(pathname).to_str() {
+    // SAFETY: the caller guarantees that `pathname` points to a valid C string.
+    let pathname: &str = match unsafe { ffi::CStr::from_ptr(pathname).to_str() } {
         Ok(pathname) => pathname,
         Err(_) => {
             ::syslog::warn!("lstat(): invalid pathname");
-            *__errno_location() = ErrorCode::InvalidArgument.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
             return -1;
         },
     };
 
-    let statbuf: &mut sys_stat::stat = &mut *statbuf;
+    // SAFETY: the caller guarantees that `statbuf` points to a writable `stat`.
+    let statbuf: &mut sys_stat::stat = unsafe { &mut *statbuf };
 
     match stat::lstat(pathname, statbuf) {
         Ok(_) => 0,
@@ -316,7 +329,8 @@ pub unsafe extern "C" fn lstat(pathname: *const c_char, statbuf: *mut sys_stat::
                 statbuf,
                 error
             );
-            *__errno_location() = error.code.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = error.code.get() };
             -1
         },
     }
@@ -347,7 +361,8 @@ pub unsafe extern "C" fn lstat(pathname: *const c_char, statbuf: *mut sys_stat::
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn mkdir(pathname: *const c_char, mode: mode_t) -> c_int {
-    mkdirat(AT_FDCWD, pathname, mode)
+    // SAFETY: the caller guarantees that `pathname` points to a valid C string.
+    unsafe { mkdirat(AT_FDCWD, pathname, mode) }
 }
 
 ///
@@ -377,11 +392,13 @@ pub unsafe extern "C" fn mkdir(pathname: *const c_char, mode: mode_t) -> c_int {
 #[trace_syscall]
 pub unsafe extern "C" fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: mode_t) -> c_int {
     // Attempt to convert `pathname`.
-    let pathname: &str = match ffi::CStr::from_ptr(pathname).to_str() {
+    // SAFETY: the caller guarantees that `pathname` points to a valid C string.
+    let pathname: &str = match unsafe { ffi::CStr::from_ptr(pathname).to_str() } {
         Ok(pathname) => pathname,
         Err(_) => {
             ::syslog::warn!("mkdirat(): invalid pathname");
-            *__errno_location() = ErrorCode::InvalidArgument.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
             return -1;
         },
     };
@@ -397,7 +414,8 @@ pub unsafe extern "C" fn mkdirat(dirfd: c_int, pathname: *const c_char, mode: mo
                 mode,
                 error
             );
-            *__errno_location() = error.code.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = error.code.get() };
             -1
         },
     }
@@ -434,7 +452,8 @@ pub unsafe extern "C" fn mknod(path: *const c_char, mode: mode_t, dev: dev_t) ->
     // Nanvix does not support creating special files; the arguments are unused.
     let _ = (path, mode, dev);
     ::syslog::debug!("mknod(): not supported");
-    *__errno_location() = ErrorCode::OperationNotSupported.get();
+    // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+    unsafe { *__errno_location() = ErrorCode::OperationNotSupported.get() };
     -1
 }
 
@@ -468,7 +487,8 @@ pub unsafe extern "C" fn mkfifo(path: *const c_char, mode: mode_t) -> c_int {
     // Nanvix does not support FIFO special files; the arguments are unused.
     let _ = (path, mode);
     ::syslog::debug!("mkfifo(): not supported");
-    *__errno_location() = ErrorCode::OperationNotSupported.get();
+    // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+    unsafe { *__errno_location() = ErrorCode::OperationNotSupported.get() };
     -1
 }
 
@@ -535,7 +555,8 @@ pub unsafe extern "C" fn utimensat(
     flags: c_int,
 ) -> c_int {
     // Convert C string to Rust string.
-    let pathname: &str = match ffi::CStr::from_ptr(filename).to_str() {
+    // SAFETY: the caller guarantees that `filename` points to a valid C string.
+    let pathname: &str = match unsafe { ffi::CStr::from_ptr(filename).to_str() } {
         Ok(pathname) => pathname,
         Err(_) => {
             ::syslog::warn!(
@@ -544,12 +565,14 @@ pub unsafe extern "C" fn utimensat(
                 times,
                 flags
             );
-            *__errno_location() = ErrorCode::InvalidArgument.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
             return -1;
         },
     };
 
-    let times: [timespec; 2] = match resolve_times(times) {
+    // SAFETY: the caller guarantees that `times` is null or points to two `timespec`s.
+    let times: [timespec; 2] = match unsafe { resolve_times(times) } {
         Some(times) => times,
         None => {
             ::syslog::warn!(
@@ -558,7 +581,8 @@ pub unsafe extern "C" fn utimensat(
                 pathname,
                 flags
             );
-            *__errno_location() = ErrorCode::InvalidArgument.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
             return -1;
         },
     };
@@ -574,7 +598,8 @@ pub unsafe extern "C" fn utimensat(
                 flags,
                 error
             );
-            *__errno_location() = error.code.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = error.code.get() };
             -1
         },
     }

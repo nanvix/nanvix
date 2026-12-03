@@ -68,8 +68,11 @@ pub unsafe extern "C" fn mempcpy(
     debug_assert!(!dest.is_null(), "mempcpy(): null destination pointer");
     debug_assert!(!src.is_null(), "mempcpy(): null source pointer");
 
-    crate::memcpy::memcpy(dest, src, len);
-    dest.cast::<c_uchar>().add(len as usize).cast::<c_void>()
+    // SAFETY: `memcpy()` has the same contract as this function, which the caller upholds.
+    unsafe { crate::memcpy::memcpy(dest, src, len) };
+    // SAFETY: the caller guarantees that `dest` is writable for `len` bytes, so the result is at
+    // most one byte past its end.
+    unsafe { dest.cast::<c_uchar>().add(len as usize).cast::<c_void>() }
 }
 
 #[cfg(all(test, feature = "std"))]

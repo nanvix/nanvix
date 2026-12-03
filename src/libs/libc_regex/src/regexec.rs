@@ -9,14 +9,14 @@ use crate::{
     matcher::exec,
     prog::Prog,
     types::{
-        regex_t,
-        regmatch_t,
-        regoff_t,
         REG_NOERROR,
         REG_NOMATCH,
         REG_NOSUB,
         REG_NOTBOL,
         REG_NOTEOL,
+        regex_t,
+        regmatch_t,
+        regoff_t,
     },
 };
 use ::sysapi::ffi::{
@@ -63,24 +63,30 @@ pub unsafe extern "C" fn regexec(
     if preg.is_null() || string.is_null() {
         return REG_NOMATCH;
     }
-    let priv_: *mut core::ffi::c_void = (*preg).priv_;
+    // SAFETY: `preg` is not null, and the caller guarantees that `regcomp()` initialized it.
+    let priv_: *mut core::ffi::c_void = unsafe { (*preg).priv_ };
     if priv_.is_null() {
         return REG_NOMATCH;
     }
-    let prog: &Prog = &*priv_.cast::<Prog>();
-    let s: &[u8] = core::ffi::CStr::from_ptr(string).to_bytes();
+    // SAFETY: `priv_` is not null, so it holds the `Prog` that `regcomp()` stored in `preg`.
+    let prog: &Prog = unsafe { &*priv_.cast::<Prog>() };
+    // SAFETY: `string` is not null, and the caller guarantees that it points to a valid C string.
+    let s: &[u8] = unsafe { core::ffi::CStr::from_ptr(string).to_bytes() };
     let notbol: bool = eflags & REG_NOTBOL != 0;
     let noteol: bool = eflags & REG_NOTEOL != 0;
 
     match exec(prog, s, notbol, noteol) {
         None => REG_NOMATCH,
         Some(matched) => {
-            let nosub: bool = (*preg).cflags & REG_NOSUB != 0;
+            // SAFETY: `preg` is not null, and the caller guarantees that `regcomp()` initialized it.
+            let nosub: bool = unsafe { (*preg).cflags & REG_NOSUB != 0 };
             if !nosub && nmatch > 0 && !pmatch.is_null() {
                 for i in 0..nmatch {
                     let so: i32 = matched.get(2 * i).copied().unwrap_or(-1);
                     let eo: i32 = matched.get(2 * i + 1).copied().unwrap_or(-1);
-                    let m: &mut regmatch_t = &mut *pmatch.add(i);
+                    // SAFETY: `i < nmatch`, and the caller guarantees that `pmatch` has room for
+                    // `nmatch` entries.
+                    let m: &mut regmatch_t = unsafe { &mut *pmatch.add(i) };
                     // Widen the engine's internal `i32` offsets to the public `regoff_t`.
                     m.rm_so = regoff_t::try_from(so).unwrap_or(-1);
                     m.rm_eo = regoff_t::try_from(eo).unwrap_or(-1);

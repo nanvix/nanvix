@@ -17,11 +17,7 @@ use ::sysapi::ffi::{
 /// Folds an ASCII upper-case byte to lower case.
 #[inline]
 fn to_lower(b: u8) -> u8 {
-    if b.is_ascii_uppercase() {
-        b + 32
-    } else {
-        b
-    }
+    if b.is_ascii_uppercase() { b + 32 } else { b }
 }
 
 //==================================================================================================
@@ -54,16 +50,22 @@ pub unsafe extern "C" fn strcasecmp(s1: *const c_char, s2: *const c_char) -> c_i
     let mut a: *const c_char = s1;
     let mut b: *const c_char = s2;
     loop {
-        let ca: u8 = to_lower(*a as u8);
-        let cb: u8 = to_lower(*b as u8);
+        // SAFETY: the caller guarantees that `s1` is a valid C string, and `a` has not passed its
+        // terminator.
+        let ca: u8 = unsafe { to_lower(*a as u8) };
+        // SAFETY: the caller guarantees that `s2` is a valid C string, and `b` has not passed its
+        // terminator.
+        let cb: u8 = unsafe { to_lower(*b as u8) };
         if ca != cb {
             return c_int::from(ca) - c_int::from(cb);
         }
         if ca == 0 {
             return 0;
         }
-        a = a.add(1);
-        b = b.add(1);
+        // SAFETY: `*a` is not the terminator, so `a.add(1)` stays within the string `s1`.
+        unsafe { a = a.add(1) };
+        // SAFETY: `*b` is not the terminator, so `b.add(1)` stays within the string `s2`.
+        unsafe { b = b.add(1) };
     }
 }
 

@@ -6,9 +6,9 @@
 //==================================================================================================
 
 use crate::format_engine::{
-    format_core,
     ArgSource,
     FdWriter,
+    format_core,
 };
 use ::core::ffi::VaList;
 use ::sysapi::ffi::{

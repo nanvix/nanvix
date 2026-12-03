@@ -17,9 +17,9 @@ use ::core::sync::atomic::{
     Ordering,
 };
 use ::proc::{
-    wait,
     WaitOutcome,
     WaitTarget,
+    wait,
 };
 use ::sys::{
     error::{

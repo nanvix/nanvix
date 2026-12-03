@@ -37,11 +37,7 @@ use ::sysapi::ffi::c_int;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub extern "C" fn iswupper(wc: wint_t) -> c_int {
-    if (0x41..=0x5A).contains(&wc) {
-        1
-    } else {
-        0
-    }
+    if (0x41..=0x5A).contains(&wc) { 1 } else { 0 }
 }
 
 //==================================================================================================

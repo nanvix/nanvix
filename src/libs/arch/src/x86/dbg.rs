@@ -31,7 +31,9 @@ use crate::x86::io;
 pub unsafe fn puts(s: &str) {
     // Write each byte of the string to the standard output device.
     for b in s.bytes() {
-        putb(b);
+        // SAFETY: the caller guarantees that the standard output device is present, initialized,
+        // and not accessed concurrently.
+        unsafe { putb(b) };
     }
 }
 
@@ -62,10 +64,13 @@ unsafe fn putb(b: u8) {
     const UART_LSR_THRE: u8 = 0x20;
 
     // Wait for the transmit buffer to be empty.
-    while (io::in8(UART_LSR) & UART_LSR_THRE) == 0 {
+    // SAFETY: the caller guarantees that the UART is present and initialized, so its line status
+    // register can be read.
+    while (unsafe { io::in8(UART_LSR) } & UART_LSR_THRE) == 0 {
         // Do nothing
     }
 
     // Write the byte to the transmit buffer.
-    io::out8(UART_THR, b);
+    // SAFETY: the caller guarantees exclusive access to the UART, whose transmit buffer is empty.
+    unsafe { io::out8(UART_THR, b) };
 }

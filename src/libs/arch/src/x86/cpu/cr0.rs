@@ -766,14 +766,16 @@ impl Cr0Register {
         #[cfg(target_arch = "x86")]
         {
             let value: u32;
-            asm!("mov {0:e}, cr0", out(reg) value);
+            // SAFETY: the caller guarantees that it runs at privilege level 0.
+            unsafe { asm!("mov {0:e}, cr0", out(reg) value) };
             Self::from_u32(value)
         }
 
         #[cfg(target_arch = "x86_64")]
         {
             let value: u64;
-            asm!("mov {0:r}, cr0", out(reg) value);
+            // SAFETY: the caller guarantees that it runs at privilege level 0.
+            unsafe { asm!("mov {0:r}, cr0", out(reg) value) };
             let value32: u32 = (value & 0xffff_ffff) as u32;
             Self::from_u32(value32)
         }
@@ -795,13 +797,15 @@ impl Cr0Register {
         #[cfg(target_arch = "x86")]
         {
             let value: u32 = self.into_u32();
-            asm!("mov cr0, {0:e}", in(reg) value);
+            // SAFETY: the caller guarantees that it runs at privilege level 0.
+            unsafe { asm!("mov cr0, {0:e}", in(reg) value) };
         }
 
         #[cfg(target_arch = "x86_64")]
         {
             let value64: u64 = self.into_u32() as u64;
-            asm!("mov cr0, {0:r}", in(reg) value64);
+            // SAFETY: the caller guarantees that it runs at privilege level 0.
+            unsafe { asm!("mov cr0, {0:r}", in(reg) value64) };
         }
     }
 }

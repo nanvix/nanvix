@@ -8,8 +8,6 @@
 use ::sysapi::ffi::c_int;
 
 pub use ::sysapi::fenv::{
-    fenv_t,
-    fexcept_t,
     FE_ALL_EXCEPT,
     FE_DENORMAL,
     FE_DFL_ENV,
@@ -22,6 +20,8 @@ pub use ::sysapi::fenv::{
     FE_TOWARDZERO,
     FE_UNDERFLOW,
     FE_UPWARD,
+    fenv_t,
+    fexcept_t,
 };
 
 //==================================================================================================
@@ -188,7 +188,8 @@ pub unsafe extern "C" fn fesetenv(envp: *const fenv_t) -> c_int {
 /// `envp` must point to a writable `fenv_t` (a `c_int`).
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn feholdexcept(envp: *mut fenv_t) -> c_int {
-    fegetenv(envp)
+    // SAFETY: the caller guarantees that `envp` points to a writable `fenv_t`.
+    unsafe { fegetenv(envp) }
 }
 
 /// Restores the environment saved in `*envp`.
@@ -198,7 +199,8 @@ pub unsafe extern "C" fn feholdexcept(envp: *mut fenv_t) -> c_int {
 /// `envp` must point to a readable `fenv_t` (a `c_int`).
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn feupdateenv(envp: *const fenv_t) -> c_int {
-    fesetenv(envp)
+    // SAFETY: the caller guarantees that `envp` points to a readable `fenv_t`.
+    unsafe { fesetenv(envp) }
 }
 
 //==================================================================================================

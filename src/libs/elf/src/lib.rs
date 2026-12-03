@@ -25,12 +25,12 @@ pub mod symtab;
 pub mod hash;
 
 pub use hash::{
-    elf_hash,
-    gnu_hash,
     GnuHashTable,
     Lookup,
     SymbolHashTable,
     SysvHashTable,
+    elf_hash,
+    gnu_hash,
 };
 
 //==================================================================================================

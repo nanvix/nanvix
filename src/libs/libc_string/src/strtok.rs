@@ -27,8 +27,11 @@ static mut LAST: *mut c_char = core::ptr::null_mut();
 /// Checks whether `c` is one of the delimiter characters in `delim`.
 unsafe fn is_delim(c: c_char, delim: *const c_char) -> bool {
     let mut d: usize = 0;
-    while *delim.add(d) != 0 {
-        if c == *delim.add(d) {
+    // SAFETY: the caller guarantees that `delim` is a valid C string, and the loop stops at its
+    // terminator.
+    while unsafe { *delim.add(d) != 0 } {
+        // SAFETY: this byte was just read by the loop condition.
+        if unsafe { c == *delim.add(d) } {
             return true;
         }
         d += 1;
@@ -69,34 +72,52 @@ pub unsafe extern "C" fn strtok(s: *mut c_char, delim: *const c_char) -> *mut c_
         "strtok(): delimiter pointer is not properly aligned"
     );
 
-    let mut current: *mut c_char = if !s.is_null() { s } else { LAST };
+    // SAFETY: `strtok()` is not thread-safe, so the caller guarantees exclusive access to `LAST`.
+    let mut current: *mut c_char = if !s.is_null() { s } else { unsafe { LAST } };
 
     if current.is_null() {
         return core::ptr::null_mut();
     }
 
     // Skip leading delimiters.
-    while *current != 0 && is_delim(*current, delim) {
-        current = current.add(1);
+    // SAFETY: the caller guarantees that the string being tokenized and `delim` are valid C
+    // strings, and `current` has not passed the terminator of the former.
+    while unsafe { *current != 0 && is_delim(*current, delim) } {
+        // SAFETY: `*current` is not the terminator, so `current.add(1)` stays within the string.
+        unsafe { current = current.add(1) };
     }
 
-    if *current == 0 {
-        LAST = core::ptr::null_mut();
+    // SAFETY: `current` has not passed the terminator of the string being tokenized.
+    if unsafe { *current == 0 } {
+        // SAFETY: `strtok()` is not thread-safe, so the caller guarantees exclusive access to
+        // `LAST`.
+        unsafe { LAST = core::ptr::null_mut() };
         return core::ptr::null_mut();
     }
 
     let token: *mut c_char = current;
 
     // Find end of token.
-    while *current != 0 && !is_delim(*current, delim) {
-        current = current.add(1);
+    // SAFETY: the caller guarantees that the string being tokenized and `delim` are valid C
+    // strings, and `current` has not passed the terminator of the former.
+    while unsafe { *current != 0 && !is_delim(*current, delim) } {
+        // SAFETY: `*current` is not the terminator, so `current.add(1)` stays within the string.
+        unsafe { current = current.add(1) };
     }
 
-    if *current != 0 {
-        *current = 0 as c_char;
-        LAST = current.add(1);
+    // SAFETY: `current` has not passed the terminator of the string being tokenized.
+    if unsafe { *current != 0 } {
+        // SAFETY: `*current` is a delimiter inside the writable string being tokenized, so
+        // `current.add(1)` stays within the string, and the caller guarantees exclusive access to
+        // `LAST`.
+        unsafe {
+            *current = 0 as c_char;
+            LAST = current.add(1);
+        }
     } else {
-        LAST = core::ptr::null_mut();
+        // SAFETY: `strtok()` is not thread-safe, so the caller guarantees exclusive access to
+        // `LAST`.
+        unsafe { LAST = core::ptr::null_mut() };
     }
 
     token

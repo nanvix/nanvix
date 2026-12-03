@@ -17,11 +17,7 @@
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub extern "C" fn floor(x: f64) -> f64 {
     let t: f64 = crate::trunc::trunc(x);
-    if x < t {
-        t - 1.0
-    } else {
-        t
-    }
+    if x < t { t - 1.0 } else { t }
 }
 
 //==================================================================================================

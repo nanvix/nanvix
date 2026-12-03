@@ -17,8 +17,8 @@ use ::alloc::string::String;
 use ::core::{
     ffi,
     ffi::{
-        c_int,
         CStr,
+        c_int,
     },
     mem,
     ptr,
@@ -200,7 +200,8 @@ pub unsafe extern "C" fn dladdr(addr: *const c_void, dlip: *mut DlInfo) -> i32 {
     let addr: VirtualAddress = VirtualAddress::from_raw_value(addr as usize);
 
     // Attempt to get the symbol information.
-    match dlfcn::dladdr(addr, &mut *dlip) {
+    // SAFETY: `dlip` is not null, and the caller guarantees that it points to a writable `Dl_info`.
+    match dlfcn::dladdr(addr, unsafe { &mut *dlip }) {
         Ok(()) => 0,
         Err(error) => {
             DL_LAST_ERROR.lock().set(error.reason);
@@ -326,7 +327,8 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, mode: c_int) -> *mut c_
     }
 
     // Attempt to convert `filename` to a Rust string.
-    let filename: &str = match ffi::CStr::from_ptr(filename).to_str() {
+    // SAFETY: `filename` is not null, and the caller guarantees that it points to a valid C string.
+    let filename: &str = match unsafe { ffi::CStr::from_ptr(filename) }.to_str() {
         Ok(pathname) => pathname,
         Err(error) => {
             let reason: String = alloc::format!("invalid filename (error={error:?})");
@@ -402,7 +404,8 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
     }
 
     // Attempt to convert `symbol` to a Rust string.
-    let symbol: &str = match ffi::CStr::from_ptr(symbol).to_str() {
+    // SAFETY: `symbol` is not null, and the caller guarantees that it points to a valid C string.
+    let symbol: &str = match unsafe { ffi::CStr::from_ptr(symbol) }.to_str() {
         Ok(symbol) => symbol,
         Err(error) => {
             let reason: String = alloc::format!("invalid symbol (error={error:?})");

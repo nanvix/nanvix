@@ -75,18 +75,22 @@ pub unsafe extern "C" fn memset(ptr: *mut c_void, val: c_int, len: c_size_t) -> 
     // Fill leading bytes until the destination is word-aligned.
     let mut offset: usize = 0;
     while ((d_addr + offset) & (WORD_ALIGN - 1)) != 0 && offset < len {
-        *dst.add(offset) = byte;
+        // SAFETY: `offset < len`, and the caller guarantees that `ptr` is writable for `len` bytes.
+        unsafe { *dst.add(offset) = byte };
         offset += 1;
     }
     // Bulk fill a word at a time.
     let mut i: usize = offset;
     while i + WORD_SIZE <= len {
-        *dst.add(i).cast::<usize>() = word;
+        // SAFETY: `i + WORD_SIZE <= len`, so the write stays within the `len` bytes that the caller
+        // guarantees to be writable, and `dst.add(i)` is word-aligned.
+        unsafe { *dst.add(i).cast::<usize>() = word };
         i += WORD_SIZE;
     }
     // Fill the trailing bytes.
     while i < len {
-        *dst.add(i) = byte;
+        // SAFETY: `i < len`, and the caller guarantees that `ptr` is writable for `len` bytes.
+        unsafe { *dst.add(i) = byte };
         i += 1;
     }
     ptr

@@ -48,14 +48,14 @@ use ::sysapi::{
     },
 };
 use ::syscall::safe::{
+    FileSystemPath,
+    FileType,
     dir::{
+        RawDirectory,
         closedir,
         opendir,
         readdir,
-        RawDirectory,
     },
-    FileSystemPath,
-    FileType,
 };
 use alloc::{
     format,

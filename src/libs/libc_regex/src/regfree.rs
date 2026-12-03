@@ -35,10 +35,14 @@ pub unsafe extern "C" fn regfree(preg: *mut regex_t) {
     if preg.is_null() {
         return;
     }
-    let priv_: *mut core::ffi::c_void = (*preg).priv_;
+    // SAFETY: the caller guarantees that `preg` points to a valid `regex_t`.
+    let priv_: *mut core::ffi::c_void = unsafe { (*preg).priv_ };
     if priv_.is_null() {
         return;
     }
-    drop(Box::from_raw(priv_.cast::<Prog>()));
-    (*preg).priv_ = core::ptr::null_mut();
+    // SAFETY: `priv_` is not null, so it holds the `Prog` that `regcomp()` leaked with
+    // `Box::into_raw()`, and it is cleared below so it is not freed twice.
+    unsafe { drop(Box::from_raw(priv_.cast::<Prog>())) };
+    // SAFETY: the caller guarantees that `preg` points to a valid `regex_t`.
+    unsafe { (*preg).priv_ = core::ptr::null_mut() };
 }

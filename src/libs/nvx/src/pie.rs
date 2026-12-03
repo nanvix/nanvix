@@ -7,10 +7,6 @@
 
 use ::elf::{
     elf32::{
-        Elf32Dyn,
-        Elf32Ehdr,
-        Elf32Phdr,
-        Elf32Rel,
         DT_JMPREL,
         DT_NULL,
         DT_PLTRELSZ,
@@ -24,21 +20,25 @@ use ::elf::{
         ELFMAG2,
         ELFMAG3,
         ET_DYN,
+        Elf32Dyn,
+        Elf32Ehdr,
+        Elf32Phdr,
+        Elf32Rel,
         PT_DYNAMIC,
         PT_LOAD,
         R_386_RELATIVE,
     },
     elf64::{
-        Elf64Dyn,
-        Elf64Ehdr,
-        Elf64Phdr,
-        Elf64Rela,
         DT_JMPREL as DT_JMPREL_64,
         DT_NULL as DT_NULL_64,
         DT_PLTREL as DT_PLTREL_64,
         DT_PLTRELSZ as DT_PLTRELSZ_64,
         DT_RELA as DT_RELA_64,
         DT_RELASZ as DT_RELASZ_64,
+        Elf64Dyn,
+        Elf64Ehdr,
+        Elf64Phdr,
+        Elf64Rela,
         R_X86_64_RELATIVE,
     },
 };
@@ -81,15 +81,20 @@ use ::elf::{
 /// accessible in memory.
 ///
 pub unsafe fn relocate_pie_binary(base_address: usize) {
-    let ident: &[u8] = core::slice::from_raw_parts(base_address as *const u8, EI_CLASS + 1);
+    // SAFETY: the caller guarantees that the first five bytes at `base_address` are readable.
+    let ident: &[u8] =
+        unsafe { core::slice::from_raw_parts(base_address as *const u8, EI_CLASS + 1) };
     if ident[..4] != [ELFMAG0, ELFMAG1, ELFMAG2, ELFMAG3] {
         return;
     }
 
     // The EI_CLASS byte is at the same offset in both ELF32 and ELF64 identification arrays.
     match ident[EI_CLASS] {
-        ELFCLASS32 => relocate_pie_binary_32(base_address),
-        ELFCLASS64 => relocate_pie_binary_64(base_address),
+        // SAFETY: the image is an ELF image, so the caller guarantees that its program headers
+        // and dynamic section are accessible.
+        ELFCLASS32 => unsafe { relocate_pie_binary_32(base_address) },
+        // SAFETY: same as above.
+        ELFCLASS64 => unsafe { relocate_pie_binary_64(base_address) },
         _ => {},
     }
 }
@@ -104,16 +109,20 @@ pub unsafe fn relocate_pie_binary(base_address: usize) {
 /// See [`relocate_pie_binary`].
 ///
 unsafe fn relocate_pie_binary_32(base_address: usize) {
-    let ehdr: &Elf32Ehdr = &*(base_address as *const Elf32Ehdr);
+    // SAFETY: the caller guarantees that an ELF header is mapped at `base_address`.
+    let ehdr: &Elf32Ehdr = unsafe { &*(base_address as *const Elf32Ehdr) };
 
     if ehdr.e_type != ET_DYN {
         return;
     }
 
-    let phdrs: &[Elf32Phdr] = core::slice::from_raw_parts(
-        (base_address + ehdr.e_phoff as usize) as *const Elf32Phdr,
-        ehdr.e_phnum as usize,
-    );
+    // SAFETY: the caller guarantees that the program headers of the image are accessible.
+    let phdrs: &[Elf32Phdr] = unsafe {
+        core::slice::from_raw_parts(
+            (base_address + ehdr.e_phoff as usize) as *const Elf32Phdr,
+            ehdr.e_phnum as usize,
+        )
+    };
 
     // Find the lowest PT_LOAD p_vaddr (link-time base address).
     let link_base: u32 = phdrs
@@ -138,8 +147,9 @@ unsafe fn relocate_pie_binary_32(base_address: usize) {
     // Access dynamic entries at their relocated address.
     let dyn_addr: usize = dyn_phdr.p_vaddr as usize + delta as usize;
     let dyn_count: usize = dyn_phdr.p_memsz as usize / core::mem::size_of::<Elf32Dyn>();
+    // SAFETY: the caller guarantees that the dynamic section of the image is accessible.
     let dyn_entries: &[Elf32Dyn] =
-        core::slice::from_raw_parts(dyn_addr as *const Elf32Dyn, dyn_count);
+        unsafe { core::slice::from_raw_parts(dyn_addr as *const Elf32Dyn, dyn_count) };
 
     // Parse relocation table addresses from dynamic entries.
     let mut dt_rel: Option<u32> = None;
@@ -160,12 +170,14 @@ unsafe fn relocate_pie_binary_32(base_address: usize) {
 
     // Apply R_386_RELATIVE relocations from .rel.dyn.
     if let (Some(vaddr), Some(size)) = (dt_rel, dt_relsz) {
-        apply_relative_relocations(vaddr, size, delta);
+        // SAFETY: the dynamic section of the mapped image describes this relocation table.
+        unsafe { apply_relative_relocations(vaddr, size, delta) };
     }
 
     // Apply R_386_RELATIVE relocations from .rel.plt.
     if let (Some(vaddr), Some(size)) = (dt_jmprel, dt_pltrelsz) {
-        apply_relative_relocations(vaddr, size, delta);
+        // SAFETY: the dynamic section of the mapped image describes this relocation table.
+        unsafe { apply_relative_relocations(vaddr, size, delta) };
     }
 }
 
@@ -189,13 +201,17 @@ unsafe fn relocate_pie_binary_32(base_address: usize) {
 unsafe fn apply_relative_relocations(rel_vaddr: u32, rel_size: u32, delta: u32) {
     let rel_addr: usize = rel_vaddr as usize + delta as usize;
     let rel_count: usize = rel_size as usize / core::mem::size_of::<Elf32Rel>();
-    let rels: &[Elf32Rel] = core::slice::from_raw_parts(rel_addr as *const Elf32Rel, rel_count);
+    // SAFETY: the caller guarantees that `rel_vaddr + delta` points to a valid relocation table.
+    let rels: &[Elf32Rel] =
+        unsafe { core::slice::from_raw_parts(rel_addr as *const Elf32Rel, rel_count) };
 
     for rel in rels {
         if (rel.r_info & 0xff) == R_386_RELATIVE {
             let target: *mut u32 = (rel.r_offset as usize + delta as usize) as *mut u32;
-            let addend: u32 = target.read_unaligned();
-            target.write_unaligned(addend.wrapping_add(delta));
+            // SAFETY: the caller guarantees that all relocation targets are writable.
+            let addend: u32 = unsafe { target.read_unaligned() };
+            // SAFETY: same as above.
+            unsafe { target.write_unaligned(addend.wrapping_add(delta)) };
         }
     }
 }
@@ -212,16 +228,20 @@ unsafe fn apply_relative_relocations(rel_vaddr: u32, rel_size: u32, delta: u32) 
 /// See [`relocate_pie_binary`].
 ///
 unsafe fn relocate_pie_binary_64(base_address: usize) {
-    let ehdr: &Elf64Ehdr = &*(base_address as *const Elf64Ehdr);
+    // SAFETY: the caller guarantees that an ELF header is mapped at `base_address`.
+    let ehdr: &Elf64Ehdr = unsafe { &*(base_address as *const Elf64Ehdr) };
 
     if ehdr.e_type != ET_DYN {
         return;
     }
 
-    let phdrs: &[Elf64Phdr] = core::slice::from_raw_parts(
-        (base_address + ehdr.e_phoff as usize) as *const Elf64Phdr,
-        ehdr.e_phnum as usize,
-    );
+    // SAFETY: the caller guarantees that the program headers of the image are accessible.
+    let phdrs: &[Elf64Phdr] = unsafe {
+        core::slice::from_raw_parts(
+            (base_address + ehdr.e_phoff as usize) as *const Elf64Phdr,
+            ehdr.e_phnum as usize,
+        )
+    };
 
     // Find the lowest PT_LOAD p_vaddr (link-time base address).
     let link_base: u64 = phdrs
@@ -246,8 +266,9 @@ unsafe fn relocate_pie_binary_64(base_address: usize) {
     // Access dynamic entries at their relocated address.
     let dyn_addr: usize = dyn_phdr.p_vaddr as usize + delta as usize;
     let dyn_count: usize = dyn_phdr.p_memsz as usize / core::mem::size_of::<Elf64Dyn>();
+    // SAFETY: the caller guarantees that the dynamic section of the image is accessible.
     let dyn_entries: &[Elf64Dyn] =
-        core::slice::from_raw_parts(dyn_addr as *const Elf64Dyn, dyn_count);
+        unsafe { core::slice::from_raw_parts(dyn_addr as *const Elf64Dyn, dyn_count) };
 
     // Parse relocation table addresses from dynamic entries.
     let mut dt_rela: Option<u64> = None;
@@ -270,14 +291,16 @@ unsafe fn relocate_pie_binary_64(base_address: usize) {
 
     // Apply R_X86_64_RELATIVE relocations from .rela.dyn.
     if let (Some(vaddr), Some(size)) = (dt_rela, dt_relasz) {
-        apply_rela_relocations_64(vaddr, size, delta);
+        // SAFETY: the dynamic section of the mapped image describes this relocation table.
+        unsafe { apply_rela_relocations_64(vaddr, size, delta) };
     }
 
     // Apply relocations from .rela.plt, but only when the PLT relocation type is RELA (it always is
     // on x86-64). This guards against a malformed DT_PLTREL claiming REL entries.
     if dt_pltrel == Some(DT_RELA_64 as u64) {
         if let (Some(vaddr), Some(size)) = (dt_jmprel, dt_pltrelsz) {
-            apply_rela_relocations_64(vaddr, size, delta);
+            // SAFETY: the dynamic section of the mapped image describes this relocation table.
+            unsafe { apply_rela_relocations_64(vaddr, size, delta) };
         }
     }
 }
@@ -302,15 +325,17 @@ unsafe fn relocate_pie_binary_64(base_address: usize) {
 unsafe fn apply_rela_relocations_64(rela_vaddr: u64, rela_size: u64, delta: u64) {
     let rela_addr: usize = rela_vaddr as usize + delta as usize;
     let rela_count: usize = rela_size as usize / core::mem::size_of::<Elf64Rela>();
+    // SAFETY: the caller guarantees that `rela_vaddr + delta` points to a valid relocation table.
     let relas: &[Elf64Rela] =
-        core::slice::from_raw_parts(rela_addr as *const Elf64Rela, rela_count);
+        unsafe { core::slice::from_raw_parts(rela_addr as *const Elf64Rela, rela_count) };
 
     for rela in relas {
         // The relocation type is the low 32 bits of r_info.
         if (rela.r_info & 0xffff_ffff) == R_X86_64_RELATIVE as u64 {
             let target: *mut u64 = (rela.r_offset as usize + delta as usize) as *mut u64;
             // RELA semantics: the relocated value is `base (delta) + addend`.
-            target.write_unaligned(delta.wrapping_add(rela.r_addend as u64));
+            // SAFETY: the caller guarantees that all relocation targets are writable.
+            unsafe { target.write_unaligned(delta.wrapping_add(rela.r_addend as u64)) };
         }
     }
 }

@@ -150,7 +150,8 @@ impl<T> RawArrayStorage<T> {
         };
 
         // Initialize the backing storage.
-        ptr::write_bytes(ptr.as_ptr(), 0, len);
+        // SAFETY: the caller guarantees that `ptr` is valid for writes of `len` elements.
+        unsafe { ptr::write_bytes(ptr.as_ptr(), 0, len) };
 
         Ok(RawArrayStorage::Unmanaged { ptr, len })
     }
@@ -301,7 +302,8 @@ impl<T> RawArray<T> {
     )]
     pub unsafe fn from_raw_parts(ptr: *mut T, len: usize) -> Result<RawArray<T>, Error> {
         Ok(RawArray {
-            storage: RawArrayStorage::new_unmanaged(ptr, len)?,
+            // SAFETY: the caller upholds the safety contract of `new_unmanaged()`.
+            storage: unsafe { RawArrayStorage::new_unmanaged(ptr, len) }?,
         })
     }
 

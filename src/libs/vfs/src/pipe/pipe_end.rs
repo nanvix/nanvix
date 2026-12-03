@@ -32,8 +32,8 @@ use super::{
 };
 use ::alloc::{
     collections::{
-        vec_deque::Drain,
         VecDeque,
+        vec_deque::Drain,
     },
     sync::Arc,
 };

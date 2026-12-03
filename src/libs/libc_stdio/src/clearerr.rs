@@ -35,8 +35,11 @@ pub unsafe extern "C" fn clearerr(stream: *mut FILE) {
         return;
     }
 
-    (*stream).eof = 0;
-    (*stream).error = 0;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    unsafe {
+        (*stream).eof = 0;
+        (*stream).error = 0;
+    }
 }
 
 ///
@@ -60,5 +63,7 @@ pub unsafe extern "C" fn clearerr(stream: *mut FILE) {
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn clearerr_unlocked(stream: *mut FILE) {
-    clearerr(stream)
+    // SAFETY: the caller upholds the safety contract of `clearerr()`, which is this
+    // function's contract.
+    unsafe { clearerr(stream) }
 }

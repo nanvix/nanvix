@@ -218,8 +218,8 @@ fn test_physical_parent_resolution() -> Result<(), Error> {
             unlinkat,
         },
         safe::{
-            fs::lstat,
             RegularFileOpenFlags,
+            fs::lstat,
         },
         sys::stat::{
             fstatat,

@@ -23,10 +23,10 @@ use crate::message::{
 };
 use ::http_body_util::Full;
 use ::hyper::{
-    body::Bytes,
     Request,
     Response,
     StatusCode,
+    body::Bytes,
 };
 use ::log::error;
 

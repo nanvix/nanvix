@@ -77,14 +77,17 @@ static CURRENT_LOCALE: AtomicPtr<c_char> = AtomicPtr::new(::core::ptr::null_mut(
 /// Returns `true` if the strings match.
 unsafe fn c_str_eq(s: *const c_char, expected: &[u8]) -> bool {
     for (i, &byte) in expected.iter().enumerate() {
-        let current: c_char = *s.add(i);
+        // SAFETY: the caller guarantees that `s` points to a valid C string, and every byte before
+        // index `i` is non-NUL, so index `i` is at most its terminator.
+        let current: c_char = unsafe { *s.add(i) };
         // A NUL here means the C string is shorter than `expected`, so stop before reading past it.
         if current == 0 || current != byte.cast_signed() {
             return false;
         }
     }
-    // All expected bytes matched, so reading the terminator is in bounds: the C string ends here.
-    *s.add(expected.len()) == 0
+    // SAFETY: all expected bytes matched, so reading the terminator is in bounds: the C string
+    // ends here.
+    unsafe { *s.add(expected.len()) == 0 }
 }
 
 /// Returns a pointer to the name of the currently selected locale.
@@ -128,21 +131,24 @@ pub unsafe extern "C" fn setlocale(_category: c_int, locale: *const c_char) -> *
     }
 
     // Empty string means use the default ("C") locale.
-    if *locale == 0 {
+    // SAFETY: `locale` is not null, and the caller guarantees that it points to a valid C string.
+    if unsafe { *locale } == 0 {
         let name: *mut c_char = C_LOCALE.as_ptr() as *mut c_char;
         CURRENT_LOCALE.store(name, Ordering::Relaxed);
         return name;
     }
 
     // Accept "C".
-    if c_str_eq(locale, b"C") {
+    // SAFETY: `locale` points to a valid C string, as above.
+    if unsafe { c_str_eq(locale, b"C") } {
         let name: *mut c_char = C_LOCALE.as_ptr() as *mut c_char;
         CURRENT_LOCALE.store(name, Ordering::Relaxed);
         return name;
     }
 
     // Accept "POSIX".
-    if c_str_eq(locale, b"POSIX") {
+    // SAFETY: `locale` points to a valid C string, as above.
+    if unsafe { c_str_eq(locale, b"POSIX") } {
         let name: *mut c_char = POSIX_LOCALE.as_ptr() as *mut c_char;
         CURRENT_LOCALE.store(name, Ordering::Relaxed);
         return name;

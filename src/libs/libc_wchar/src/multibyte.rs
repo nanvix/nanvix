@@ -151,11 +151,7 @@ unsafe fn mbrtowc_core(
     if !pwc.is_null() {
         unsafe { *pwc = wchar_t::from(b) };
     }
-    if b == 0 {
-        0
-    } else {
-        1
-    }
+    if b == 0 { 0 } else { 1 }
 }
 
 //==================================================================================================
@@ -183,11 +179,7 @@ pub unsafe extern "C" fn mbtowc(pwc: *mut wchar_t, s: *const c_char, n: usize) -
     if !pwc.is_null() {
         unsafe { *pwc = wchar_t::from(b) };
     }
-    if b == 0 {
-        0
-    } else {
-        1
-    }
+    if b == 0 { 0 } else { 1 }
 }
 
 /// Determines the number of bytes in the multibyte character pointed to by `s`. Equivalent to
@@ -367,11 +359,7 @@ pub unsafe extern "C" fn mbsinit(ps: *const mbstate_t) -> c_int {
     if ps.is_null() {
         return 1;
     }
-    if unsafe { (*ps).count } == 0 {
-        1
-    } else {
-        0
-    }
+    if unsafe { (*ps).count } == 0 { 1 } else { 0 }
 }
 
 /// Restartable conversion of a multibyte string to a wide-character string.

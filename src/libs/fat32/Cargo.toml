@@ -5,7 +5,7 @@
 name = "fat32"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "no_std FAT32 filesystem library for nanvix guest applications"
 homepage.workspace = true

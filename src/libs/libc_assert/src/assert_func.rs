@@ -30,7 +30,7 @@ const U32_MAX_DIGITS: usize = 10;
 //==================================================================================================
 
 #[cfg(not(feature = "std"))]
-extern "C" {
+unsafe extern "C" {
     fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
     fn abort() -> !;
 }
@@ -146,12 +146,14 @@ unsafe fn write_cstr<S: Sink>(sink: &mut S, s: *const c_char) {
         return;
     }
     let mut len: usize = 0;
-    while *s.add(len) != 0 {
+    // SAFETY: the caller guarantees that `s` points to a valid C string, so every byte up to its
+    // null terminator is readable.
+    while unsafe { *s.add(len) } != 0 {
         len += 1;
     }
     if len > 0 {
         // SAFETY: `s` points to `len` valid bytes that precede the null terminator.
-        let bytes: &[u8] = ::core::slice::from_raw_parts(s.cast::<u8>(), len);
+        let bytes: &[u8] = unsafe { ::core::slice::from_raw_parts(s.cast::<u8>(), len) };
         sink.write(bytes);
     }
 }
@@ -170,13 +172,16 @@ unsafe fn emit_assert_func<S: Sink>(
     expression: *const c_char,
 ) {
     // Format: "file:line: function: Assertion `expression' failed.\n"
-    write_cstr(sink, file);
+    // SAFETY: the caller guarantees that `file` is null or a valid C string.
+    unsafe { write_cstr(sink, file) };
     sink.write(b":");
     write_int(sink, line);
     sink.write(b": ");
-    write_cstr(sink, function);
+    // SAFETY: the caller guarantees that `function` is null or a valid C string.
+    unsafe { write_cstr(sink, function) };
     sink.write(b": Assertion `");
-    write_cstr(sink, expression);
+    // SAFETY: the caller guarantees that `expression` is null or a valid C string.
+    unsafe { write_cstr(sink, expression) };
     sink.write(b"' failed.\n");
 }
 
@@ -192,11 +197,13 @@ unsafe fn emit_assert<S: Sink>(
     expression: *const c_char,
 ) {
     // Format: "file:line: Assertion `expression' failed.\n"
-    write_cstr(sink, file);
+    // SAFETY: the caller guarantees that `file` is null or a valid C string.
+    unsafe { write_cstr(sink, file) };
     sink.write(b":");
     write_int(sink, line);
     sink.write(b": Assertion `");
-    write_cstr(sink, expression);
+    // SAFETY: the caller guarantees that `expression` is null or a valid C string.
+    unsafe { write_cstr(sink, expression) };
     sink.write(b"' failed.\n");
 }
 
@@ -229,7 +236,9 @@ pub unsafe extern "C" fn __assert_func(
     function: *const c_char,
     expression: *const c_char,
 ) -> ! {
-    emit_assert_func(&mut err_sink(), file, line, function, expression);
+    // SAFETY: the caller guarantees that `file`, `function`, and `expression` are each null or a
+    // valid C string.
+    unsafe { emit_assert_func(&mut err_sink(), file, line, function, expression) };
     do_abort()
 }
 
@@ -256,7 +265,8 @@ pub unsafe extern "C" fn __assert(
     line: c_int,
     expression: *const c_char,
 ) -> ! {
-    emit_assert(&mut err_sink(), file, line, expression);
+    // SAFETY: the caller guarantees that `file` and `expression` are each null or a valid C string.
+    unsafe { emit_assert(&mut err_sink(), file, line, expression) };
     do_abort()
 }
 

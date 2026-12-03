@@ -15,11 +15,7 @@ use ::sysapi::ffi::c_char;
 /// Folds an ASCII upper-case byte to lower case.
 #[inline]
 fn to_lower(b: u8) -> u8 {
-    if b.is_ascii_uppercase() {
-        b + 32
-    } else {
-        b
-    }
+    if b.is_ascii_uppercase() { b + 32 } else { b }
 }
 
 //==================================================================================================
@@ -70,22 +66,30 @@ pub unsafe extern "C" fn strcasestr(haystack: *const c_char, needle: *const c_ch
     );
 
     // Empty needle: return haystack.
-    if *needle == 0 {
+    // SAFETY: the caller guarantees that `needle` is a valid C string, so it has at least one byte.
+    if unsafe { *needle == 0 } {
         return haystack.cast_mut();
     }
 
     let mut h: usize = 0;
-    while *haystack.add(h) != 0 {
+    // SAFETY: the caller guarantees that `haystack` is a valid C string, and the loop stops at its
+    // terminator.
+    while unsafe { *haystack.add(h) != 0 } {
         let mut hi: usize = h;
         let mut ni: usize = 0;
-        while *needle.add(ni) != 0
-            && to_lower(*haystack.add(hi) as u8) == to_lower(*needle.add(ni) as u8)
-        {
+        // SAFETY: both strings are valid C strings, and the loop stops at the first mismatch or at
+        // the terminator of `needle`, so neither index passes a terminator.
+        while unsafe {
+            *needle.add(ni) != 0
+                && to_lower(*haystack.add(hi) as u8) == to_lower(*needle.add(ni) as u8)
+        } {
             hi += 1;
             ni += 1;
         }
-        if *needle.add(ni) == 0 {
-            return haystack.add(h).cast_mut();
+        // SAFETY: `ni` has not passed the terminator of `needle`.
+        if unsafe { *needle.add(ni) == 0 } {
+            // SAFETY: `h` is before the terminator of `haystack`.
+            return unsafe { haystack.add(h).cast_mut() };
         }
         h += 1;
     }

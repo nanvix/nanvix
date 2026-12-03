@@ -49,13 +49,15 @@ pub unsafe extern "C" fn vfprintf(stream: *mut FILE, fmt: *const c_char, ap: VaL
     if stream.is_null() {
         return -1;
     }
-    let fd: c_int = (*stream).fd;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    let fd: c_int = unsafe { (*stream).fd };
     // SAFETY: forwarding the argument list to vdprintf with the stream's file descriptor.
     let ret: c_int = unsafe { crate::vdprintf::vdprintf(fd, fmt, ap) };
     if ret < 0 {
         // Reflect the failure (write error or invalid format) in the stream's error indicator
         // so ferror() reports it.
-        (*stream).error = 1;
+        // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+        unsafe { (*stream).error = 1 };
     }
     ret
 }

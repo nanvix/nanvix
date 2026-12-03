@@ -53,16 +53,20 @@ use ::sysapi::ffi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn dirname(path: *mut c_char) -> *mut c_char {
-    if path.is_null() || *path == 0 {
+    // SAFETY: `path` is read only when it is not null, and the caller guarantees that it then points
+    // to a valid C string.
+    if path.is_null() || unsafe { *path } == 0 {
         return dot_ptr();
     }
 
     let p: *mut c_uchar = path.cast::<c_uchar>();
-    let mut i: usize = c_len(p) - 1;
+    // SAFETY: `p` points to a valid, non-empty C string.
+    let mut i: usize = unsafe { c_len(p) } - 1;
 
     // Strip trailing slashes; a path consisting solely of slashes resolves to the root.
     loop {
-        if *p.add(i) != b'/' {
+        // SAFETY: `i < c_len(p)`, so `p + i` is a byte of the string.
+        if unsafe { *p.add(i) } != b'/' {
             break;
         }
         if i == 0 {
@@ -73,7 +77,8 @@ pub unsafe extern "C" fn dirname(path: *mut c_char) -> *mut c_char {
 
     // Skip the trailing (basename) component; with no separator the directory is the cwd.
     loop {
-        if *p.add(i) == b'/' {
+        // SAFETY: `i < c_len(p)`, so `p + i` is a byte of the string.
+        if unsafe { *p.add(i) } == b'/' {
             break;
         }
         if i == 0 {
@@ -84,7 +89,8 @@ pub unsafe extern "C" fn dirname(path: *mut c_char) -> *mut c_char {
 
     // Strip the slash(es) separating the directory from the basename; all slashes means root.
     loop {
-        if *p.add(i) != b'/' {
+        // SAFETY: `i < c_len(p)`, so `p + i` is a byte of the string.
+        if unsafe { *p.add(i) } != b'/' {
             break;
         }
         if i == 0 {
@@ -93,7 +99,9 @@ pub unsafe extern "C" fn dirname(path: *mut c_char) -> *mut c_char {
         i -= 1;
     }
 
-    *p.add(i + 1) = 0;
+    // SAFETY: `i + 1 < c_len(p)`, as `p + i + 1` holds a slash, and the caller allows `path` to be
+    // modified.
+    unsafe { *p.add(i + 1) = 0 };
     path
 }
 

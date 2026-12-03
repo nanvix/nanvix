@@ -221,7 +221,9 @@ unsafe fn dump_ramfs_bytes(base_ptr: *const u8, dump_size: usize) {
         let mut chunk_buf: [u8; RAMFS_DUMP_LINE_BYTES] = [0; RAMFS_DUMP_LINE_BYTES];
 
         for (idx, byte_ref) in chunk_buf.iter_mut().enumerate().take(chunk_len) {
-            *byte_ref = ptr::read_volatile(base_ptr.add(offset + idx));
+            // SAFETY: `offset + idx < dump_size`, and the caller guarantees that `base_ptr` is valid
+            // for reads of `dump_size` bytes.
+            *byte_ref = unsafe { ptr::read_volatile(base_ptr.add(offset + idx)) };
         }
 
         log_ramfs_line(offset, &chunk_buf[..chunk_len]);

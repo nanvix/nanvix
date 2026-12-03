@@ -52,7 +52,7 @@ const STDOUT_FD: c_int = 1;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn puts(s: *const c_char) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
     }
 

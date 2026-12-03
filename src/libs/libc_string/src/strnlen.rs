@@ -54,7 +54,9 @@ pub unsafe extern "C" fn strnlen(s: *const c_char, maxlen: c_size_t) -> c_size_t
     );
 
     let mut i: c_size_t = 0;
-    while i < maxlen && *s.add(i as usize) != 0 {
+    // SAFETY: `i < maxlen`, and the caller guarantees that `s` is readable up to its terminator or
+    // `maxlen` bytes.
+    while i < maxlen && unsafe { *s.add(i as usize) != 0 } {
         i += 1;
     }
     i

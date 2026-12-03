@@ -24,7 +24,7 @@ use ::sysapi::{
 // External Functions
 //==================================================================================================
 
-extern "C" {
+unsafe extern "C" {
     fn malloc(size: c_size_t) -> *mut c_void;
     fn strlen(s: *const c_char) -> c_size_t;
 }
@@ -65,9 +65,11 @@ pub unsafe extern "C" fn strndup(s: *const c_char, n: c_size_t) -> *mut c_char {
         "strndup(): pointer is not properly aligned"
     );
 
-    let len: c_size_t = strlen(s);
+    // SAFETY: the caller guarantees that `s` is a valid C string.
+    let len: c_size_t = unsafe { strlen(s) };
     let copy_len: c_size_t = if n < len { n } else { len };
-    let ptr: *mut c_void = malloc(copy_len + 1);
+    // SAFETY: `malloc()` has no preconditions, and a null result is handled below.
+    let ptr: *mut c_void = unsafe { malloc(copy_len + 1) };
     if ptr.is_null() {
         return core::ptr::null_mut();
     }
@@ -76,10 +78,13 @@ pub unsafe extern "C" fn strndup(s: *const c_char, n: c_size_t) -> *mut c_char {
     let mut i: usize = 0;
     let total: usize = copy_len as usize;
     while i < total {
-        *dest.add(i) = *s.add(i);
+        // SAFETY: `i < copy_len <= len`, so this reads within the string `s` and writes within the
+        // `copy_len + 1` bytes allocated at `dest`.
+        unsafe { *dest.add(i) = *s.add(i) };
         i += 1;
     }
-    *dest.add(total) = 0 as c_char;
+    // SAFETY: `total == copy_len`, the last of the `copy_len + 1` bytes allocated at `dest`.
+    unsafe { *dest.add(total) = 0 as c_char };
 
     dest
 }

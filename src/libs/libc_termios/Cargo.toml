@@ -5,7 +5,7 @@
 name = "libc_termios"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "POSIX Terminal Control Library"
 homepage.workspace = true

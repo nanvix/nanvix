@@ -5,7 +5,7 @@
 name = "error"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "Error Codes for Nanvix"
 homepage.workspace = true

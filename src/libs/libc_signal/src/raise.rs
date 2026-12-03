@@ -47,7 +47,7 @@ pub unsafe extern "C" fn raise(sig: c_int) -> c_int {
 /// modify process state.
 #[cfg(not(feature = "std"))]
 unsafe fn raise_impl(sig: c_int) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn getpid() -> pid_t;
         fn kill(pid: pid_t, sig: c_int) -> c_int;
     }

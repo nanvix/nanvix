@@ -2,11 +2,11 @@
 // Licensed under the MIT License.
 
 use super::{
-    fnmatch,
     FNM_CASEFOLD,
     FNM_NOESCAPE,
     FNM_PATHNAME,
     FNM_PERIOD,
+    fnmatch,
 };
 use ::std::ffi::CString;
 use ::sysapi::ffi::c_int;

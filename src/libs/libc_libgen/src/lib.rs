@@ -52,7 +52,9 @@ use ::sysapi::ffi::{
 /// `p` must point to a valid null-terminated C string.
 pub(crate) unsafe fn c_len(p: *const c_uchar) -> usize {
     let mut n: usize = 0;
-    while *p.add(n) != 0 {
+    // SAFETY: the caller guarantees that `p` points to a valid C string, so every byte up to its
+    // null terminator is readable.
+    while unsafe { *p.add(n) } != 0 {
         n += 1;
     }
     n

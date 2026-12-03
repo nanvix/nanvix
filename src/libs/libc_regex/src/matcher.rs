@@ -47,37 +47,37 @@ impl Vm<'_> {
         pc: usize,
         slots: &mut [i32],
         sp: usize,
-        gen: i32,
+        generation: i32,
         cost: i32,
     ) {
-        if self.onlist.get(pc) == Some(&gen) {
+        if self.onlist.get(pc) == Some(&generation) {
             return;
         }
         if let Some(slot) = self.onlist.get_mut(pc) {
-            *slot = gen;
+            *slot = generation;
         }
         let inst: &Inst = match self.prog.insts.get(pc) {
             Some(inst) => inst,
             None => return,
         };
         match *inst {
-            Inst::Jmp(x) => self.add_thread(list, x, slots, sp, gen, cost),
+            Inst::Jmp(x) => self.add_thread(list, x, slots, sp, generation, cost),
             Inst::Split(x, y, penalize_y) => {
                 let mut copy: Vec<i32> = slots.to_vec();
-                self.add_thread(list, x, slots, sp, gen, cost);
+                self.add_thread(list, x, slots, sp, generation, cost);
                 let y_cost: i32 = if penalize_y {
                     cost.saturating_add(1)
                 } else {
                     cost
                 };
-                self.add_thread(list, y, &mut copy, sp, gen, y_cost);
+                self.add_thread(list, y, &mut copy, sp, generation, y_cost);
             },
             Inst::Save(slot_idx) => {
                 let saved: i32 = slots.get(slot_idx).copied().unwrap_or(-1);
                 if let Some(cell) = slots.get_mut(slot_idx) {
                     *cell = i32::try_from(sp).unwrap_or(-1);
                 }
-                self.add_thread(list, pc + 1, slots, sp, gen, cost);
+                self.add_thread(list, pc + 1, slots, sp, generation, cost);
                 if let Some(cell) = slots.get_mut(slot_idx) {
                     *cell = saved;
                 }
@@ -85,19 +85,19 @@ impl Vm<'_> {
             Inst::Bol => {
                 if sp == 0 {
                     if !self.notbol {
-                        self.add_thread(list, pc + 1, slots, sp, gen, cost);
+                        self.add_thread(list, pc + 1, slots, sp, generation, cost);
                     }
                 } else if self.prog.newline && self.s.get(sp - 1) == Some(&b'\n') {
-                    self.add_thread(list, pc + 1, slots, sp, gen, cost);
+                    self.add_thread(list, pc + 1, slots, sp, generation, cost);
                 }
             },
             Inst::Eol => {
                 if sp == self.s.len() {
                     if !self.noteol {
-                        self.add_thread(list, pc + 1, slots, sp, gen, cost);
+                        self.add_thread(list, pc + 1, slots, sp, generation, cost);
                     }
                 } else if self.prog.newline && self.s.get(sp) == Some(&b'\n') {
-                    self.add_thread(list, pc + 1, slots, sp, gen, cost);
+                    self.add_thread(list, pc + 1, slots, sp, generation, cost);
                 }
             },
             // Consuming instruction (Char/Any/AnyByte/Set) or Match: park the thread for this step.
@@ -155,18 +155,18 @@ pub(crate) fn exec(prog: &Prog, s: &[u8], notbol: bool, noteol: bool) -> Option<
     let mut clist: Vec<Thread> = Vec::new();
     let mut nlist: Vec<Thread> = Vec::new();
     let mut matched: Option<Match> = None;
-    let mut gen: i32 = 0;
+    let mut generation: i32 = 0;
 
     {
         let mut init: Vec<i32> = alloc::vec![-1i32; nslots];
-        vm.add_thread(&mut clist, 0, &mut init, 0, gen, 0);
+        vm.add_thread(&mut clist, 0, &mut init, 0, generation, 0);
     }
 
     let slen: usize = s.len();
     let mut sp: usize = 0;
     loop {
         nlist.clear();
-        gen += 1;
+        generation += 1;
         let ch: u8 = if sp < slen { s[sp] } else { 0 };
         let fch: u8 = if prog.icase {
             ch.to_ascii_lowercase()
@@ -197,7 +197,7 @@ pub(crate) fn exec(prog: &Prog, s: &[u8], notbol: bool, noteol: bool) -> Option<
             };
             if consume {
                 let mut sl: Vec<i32> = clist[t].slots.clone();
-                vm.add_thread(&mut nlist, pc + 1, &mut sl, sp + 1, gen, clist[t].cost);
+                vm.add_thread(&mut nlist, pc + 1, &mut sl, sp + 1, generation, clist[t].cost);
             }
             t += 1;
         }

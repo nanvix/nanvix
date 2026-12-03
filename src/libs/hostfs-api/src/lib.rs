@@ -35,8 +35,8 @@ use ::sys::ipc::Message;
 // Modules
 //==================================================================================================
 
-mod chown;
 mod chmod;
+mod chown;
 mod close;
 mod error;
 mod flush;
@@ -59,8 +59,8 @@ mod update_times;
 mod write;
 
 pub use self::{
-    chown::ChownRequest,
     chmod::ChmodRequest,
+    chown::ChownRequest,
     close::CloseRequest,
     flush::FlushRequest,
     lseek::{
@@ -68,9 +68,9 @@ pub use self::{
         LseekResponse,
     },
     lstat::{
-        file_kind,
         LstatRequest,
         LstatResponse,
+        file_kind,
     },
     mkdir::MkdirRequest,
     open::{
@@ -78,8 +78,8 @@ pub use self::{
         OpenResponse,
     },
     path::{
-        HostResolvedPath,
         HOSTFS_MOUNT_PATH,
+        HostResolvedPath,
     },
     read::{
         ReadRequest,
@@ -90,9 +90,9 @@ pub use self::{
         ReadDirRequest,
     },
     readlink::{
+        MAX_INLINE_READLINK_TARGET,
         ReadlinkRequest,
         ReadlinkResponse,
-        MAX_INLINE_READLINK_TARGET,
     },
     rename::RenameRequest,
     rmdir::RmdirRequest,

@@ -16,8 +16,8 @@ use crate::{
     message,
     message::{
         ErrorCode,
-        MessageType,
         HTTP_HEADER_MESSAGE_TYPE,
+        MessageType,
     },
 };
 #[cfg(unix)]
@@ -28,14 +28,14 @@ use ::http_body_util::{
     Full,
 };
 use ::hyper::{
+    Request,
+    Response,
+    StatusCode,
     body::{
         Bytes,
         Incoming,
     },
     service::Service,
-    Request,
-    Response,
-    StatusCode,
 };
 #[cfg(unix)]
 use ::log::warn;
@@ -51,13 +51,13 @@ use ::std::{
     pin::Pin,
     sync::Arc,
 };
+#[cfg(unix)]
+use ::tokio::net::UnixListener;
 #[cfg(windows)]
 use ::tokio::net::windows::named_pipe::{
     NamedPipeServer,
     ServerOptions,
 };
-#[cfg(unix)]
-use ::tokio::net::UnixListener;
 use ::tokio::{
     io::{
         AsyncReadExt,
@@ -855,8 +855,7 @@ where
             // allocation below and avoid a memory-exhaustion DoS.
             trace!(
                 "gateway_bridge_task(): input frame too large ({} > {} bytes), aborting relay",
-                payload_len,
-                GATEWAY_INPUT_FRAME_MAX_PAYLOAD_LEN
+                payload_len, GATEWAY_INPUT_FRAME_MAX_PAYLOAD_LEN
             );
             break;
         }

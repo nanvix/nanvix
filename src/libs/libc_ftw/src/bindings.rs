@@ -65,6 +65,7 @@ pub unsafe extern "C" fn ftw(
     nopenfd: c_int,
 ) -> c_int {
     ::syslog::debug!("ftw(): not implemented");
-    *__errno_location() = ErrorCode::InvalidSysCall.get();
+    // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+    unsafe { *__errno_location() = ErrorCode::InvalidSysCall.get() };
     -1
 }

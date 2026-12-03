@@ -5,7 +5,7 @@
 name = "syslog"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "System Logging Library"
 homepage.workspace = true

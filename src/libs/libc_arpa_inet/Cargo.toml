@@ -5,7 +5,7 @@
 name = "libc_arpa_inet"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "POSIX Internet Address Manipulation Library"
 homepage.workspace = true

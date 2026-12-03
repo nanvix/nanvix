@@ -5,7 +5,7 @@
 name = "raw-array"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "Raw Array Container"
 homepage.workspace = true

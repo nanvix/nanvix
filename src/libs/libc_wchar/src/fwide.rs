@@ -45,15 +45,18 @@ pub unsafe extern "C" fn fwide(stream: *mut FILE, mode: c_int) -> c_int {
         return 0;
     }
 
-    if (*stream).orientation == 0 {
-        if mode > 0 {
-            (*stream).orientation = 1;
-        } else if mode < 0 {
-            (*stream).orientation = -1;
+    // SAFETY: `stream` is not null, and the caller guarantees that it points to a valid `FILE`.
+    unsafe {
+        if (*stream).orientation == 0 {
+            if mode > 0 {
+                (*stream).orientation = 1;
+            } else if mode < 0 {
+                (*stream).orientation = -1;
+            }
         }
-    }
 
-    (*stream).orientation
+        (*stream).orientation
+    }
 }
 
 //==================================================================================================

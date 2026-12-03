@@ -49,9 +49,9 @@ fn checks_wire_paths_without_normalizing_them() {
 #[test]
 fn typed_paths_keep_existing_wire_encoding() {
     use crate::{
-        long_msg,
         LstatRequest,
         OperationId,
+        long_msg,
     };
 
     let path = HostResolvedPath::from_guest_path("/mnt/a/../b//").expect("valid hostfs guest path");

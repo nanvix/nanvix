@@ -11,8 +11,8 @@ use crate::{
     descriptor::VfsFileHandle,
     fd::entry_arc,
     process::{
-        current_cwd,
         OpenFile,
+        current_cwd,
     },
 };
 use ::alloc::{

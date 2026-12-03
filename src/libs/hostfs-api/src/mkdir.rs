@@ -4,11 +4,11 @@
 //! Mkdir request wire format.
 
 use crate::{
-    set_kind,
-    set_op_id,
-    OperationId,
     HOSTFS_DATA_START,
     MAX_INLINE_PATH_LEN,
+    OperationId,
+    set_kind,
+    set_op_id,
 };
 use ::sys::ipc::Message;
 

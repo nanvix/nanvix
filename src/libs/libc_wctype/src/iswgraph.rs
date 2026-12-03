@@ -37,11 +37,7 @@ use ::sysapi::ffi::c_int;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub extern "C" fn iswgraph(wc: wint_t) -> c_int {
-    if (0x21..=0x7E).contains(&wc) {
-        1
-    } else {
-        0
-    }
+    if (0x21..=0x7E).contains(&wc) { 1 } else { 0 }
 }
 
 //==================================================================================================

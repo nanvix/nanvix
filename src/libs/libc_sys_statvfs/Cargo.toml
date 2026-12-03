@@ -5,7 +5,7 @@
 name = "libc_sys_statvfs"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "POSIX File System Information Library"
 homepage.workspace = true

@@ -8,8 +8,8 @@
 use crate::{
     wchar_t::wchar_t,
     wcs_narrow::{
-        to_narrow_alloc,
         NarrowString,
+        to_narrow_alloc,
     },
 };
 use ::sysapi::ffi::c_char;
@@ -30,7 +30,7 @@ use ::sysapi::ffi::c_char;
 /// valid pointer.
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn wcstof(nptr: *const wchar_t, endptr: *mut *mut wchar_t) -> f32 {
-    extern "C" {
+    unsafe extern "C" {
         fn strtof(s: *const c_char, e: *mut *mut c_char) -> f32;
     }
     let narrow: NarrowString = match unsafe { to_narrow_alloc(nptr) } {

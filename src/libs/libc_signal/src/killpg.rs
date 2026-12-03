@@ -74,7 +74,7 @@ fn target_pid_for_group(pgrp: pid_t, caller_pid: pid_t) -> pid_t {
 /// state.
 #[cfg(not(feature = "std"))]
 unsafe fn killpg_impl(pgrp: pid_t, sig: c_int) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn getpid() -> pid_t;
         fn kill(pid: pid_t, sig: c_int) -> c_int;
     }

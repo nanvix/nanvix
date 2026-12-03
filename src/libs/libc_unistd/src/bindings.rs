@@ -83,7 +83,8 @@ unsafe fn pathconf_value(name: c_int) -> c_long {
         | PC_REC_XFER_ALIGN => -1,
         // Unrecognized selector: POSIX mandates EINVAL (not ENOSYS).
         _ => {
-            *__errno_location() = EINVAL;
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = EINVAL };
             -1
         },
     }
@@ -127,10 +128,12 @@ unsafe fn pathconf_value(name: c_int) -> c_long {
 #[trace_libcall]
 pub unsafe extern "C" fn pathconf(path: *const c_char, name: c_int) -> c_long {
     if path.is_null() {
-        *__errno_location() = EFAULT;
+        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno_location() = EFAULT };
         return -1;
     }
-    pathconf_value(name)
+    // SAFETY: `pathconf_value()` only writes `errno` through `__errno_location()`.
+    unsafe { pathconf_value(name) }
 }
 
 ///
@@ -164,8 +167,10 @@ pub unsafe extern "C" fn pathconf(path: *const c_char, name: c_int) -> c_long {
 #[trace_libcall]
 pub unsafe extern "C" fn fpathconf(fd: c_int, name: c_int) -> c_long {
     if fd < 0 {
-        *__errno_location() = EBADF;
+        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno_location() = EBADF };
         return -1;
     }
-    pathconf_value(name)
+    // SAFETY: `pathconf_value()` only writes `errno` through `__errno_location()`.
+    unsafe { pathconf_value(name) }
 }

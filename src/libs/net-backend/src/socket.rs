@@ -6,20 +6,9 @@
 //==================================================================================================
 
 use crate::{
+    NetBackend,
     error::NetError,
     platform::{
-        close_socket,
-        i32_to_raw,
-        is_interrupted,
-        last_socket_error,
-        raw_poll,
-        raw_set_nonblocking,
-        raw_shutdown,
-        raw_socketpair,
-        raw_to_i32,
-        sa_data_to_u8,
-        socket_failed,
-        SocklenT,
         PLATFORM_POLLERR,
         PLATFORM_POLLHUP,
         PLATFORM_POLLIN,
@@ -31,6 +20,18 @@ use crate::{
         PLATFORM_POLLWRBAND,
         PLATFORM_POLLWRNORM,
         SOCKETPAIR_SUPPORTED,
+        SocklenT,
+        close_socket,
+        i32_to_raw,
+        is_interrupted,
+        last_socket_error,
+        raw_poll,
+        raw_set_nonblocking,
+        raw_shutdown,
+        raw_socketpair,
+        raw_to_i32,
+        sa_data_to_u8,
+        socket_failed,
     },
     types::{
         LibcShutdownReason,
@@ -39,7 +40,6 @@ use crate::{
         LibcSocketProtocol,
         LibcSocketType,
     },
-    NetBackend,
 };
 use ::core::mem;
 use ::log::{
@@ -47,9 +47,9 @@ use ::log::{
     error,
 };
 use ::sys::error::{
+    ErrorCode,
     connect_errno_to_error_code,
     errno_to_error_code,
-    ErrorCode,
 };
 use ::sysapi::{
     ffi::c_short,

@@ -58,8 +58,10 @@ pub unsafe extern "C" fn memrchr(s: *const c_void, c: c_int, n: c_size_t) -> *mu
     let mut i: usize = n;
     while i > 0 {
         i -= 1;
-        if *p.add(i) == target {
-            return s.add(i).cast_mut();
+        // SAFETY: `i < n`, and the caller guarantees that `s` is readable for `n` bytes.
+        if unsafe { *p.add(i) == target } {
+            // SAFETY: `i < n`, so the result stays within the `n` bytes at `s`.
+            return unsafe { s.add(i).cast_mut() };
         }
     }
 

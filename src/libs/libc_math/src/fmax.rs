@@ -33,11 +33,7 @@ pub extern "C" fn fmax(x: f64, y: f64) -> f64 {
     if x.is_sign_negative() != y.is_sign_negative() {
         return if x.is_sign_negative() { y } else { x };
     }
-    if x > y {
-        x
-    } else {
-        y
-    }
+    if x > y { x } else { y }
 }
 
 //==================================================================================================

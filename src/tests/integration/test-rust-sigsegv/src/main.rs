@@ -39,8 +39,8 @@ use ::sys::{
     },
     pm::{
         ProcessIdentifier,
-        SigAction,
         SIGSEGV,
+        SigAction,
     },
 };
 
@@ -114,7 +114,7 @@ fn sigsegv_handler_addr() -> usize {
 /// The handler runs exactly once, maps the faulting page, and the resumed write stores
 /// [`WILD_VALUE`] at [`WILD_PTR`]. The process then exits successfully (exit code 0).
 ///
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
     // Install a catching disposition for SIGSEGV.
     let act: SigAction = SigAction {

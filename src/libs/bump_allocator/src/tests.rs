@@ -4,10 +4,10 @@
 extern crate std;
 
 use super::{
-    align_up,
     BssStorage,
     BumpAllocError,
     FixedSizeBumpAllocator,
+    align_up,
 };
 use std::vec::Vec;
 

@@ -57,15 +57,21 @@ pub unsafe extern "C" fn strcat(dest: *mut c_char, src: *const c_char) -> *mut c
 
     // Find the end of dest.
     let mut d: usize = 0;
-    while *dest.add(d) != 0 {
+    // SAFETY: the caller guarantees that `dest` is a valid C string, and the loop stops at its
+    // terminator.
+    while unsafe { *dest.add(d) != 0 } {
         d += 1;
     }
 
     // Copy src to end of dest.
     let mut s: usize = 0;
     loop {
-        let c: c_char = *src.add(s);
-        *dest.add(d) = c;
+        // SAFETY: the caller guarantees that `src` is a valid C string, and the loop stops at its
+        // terminator.
+        let c: c_char = unsafe { *src.add(s) };
+        // SAFETY: the caller guarantees that `dest` has room for the concatenated string, including
+        // its terminator.
+        unsafe { *dest.add(d) = c };
         if c == 0 {
             break;
         }

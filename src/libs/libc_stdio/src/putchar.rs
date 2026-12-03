@@ -50,7 +50,7 @@ const STDOUT_FD: c_int = 1;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn putchar(c: c_int) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
     }
 
@@ -58,11 +58,7 @@ pub unsafe extern "C" fn putchar(c: c_int) -> c_int {
     // SAFETY: byte is a valid 1-byte value on the stack.
     let ret: c_ssize_t =
         unsafe { write(STDOUT_FD, (&raw const byte).cast::<c_void>(), 1 as c_size_t) };
-    if ret < 0 {
-        -1
-    } else {
-        byte as c_int
-    }
+    if ret < 0 { -1 } else { byte as c_int }
 }
 
 ///
@@ -89,5 +85,7 @@ pub unsafe extern "C" fn putchar(c: c_int) -> c_int {
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn putchar_unlocked(c: c_int) -> c_int {
-    putchar(c)
+    // SAFETY: the caller upholds the safety contract of `putchar()`, which is this
+    // function's contract.
+    unsafe { putchar(c) }
 }

@@ -55,7 +55,8 @@ pub unsafe extern "C" fn bzero(s: *mut c_void, n: c_size_t) {
     let n: usize = n as usize;
     let mut i: usize = 0;
     while i < n {
-        *dst.add(i) = 0;
+        // SAFETY: `i < n`, and the caller guarantees that `s` is writable for `n` bytes.
+        unsafe { *dst.add(i) = 0 };
         i += 1;
     }
 }

@@ -25,7 +25,7 @@ use ::sysapi::{
 // Private Standalone Functions
 //==================================================================================================
 
-extern "C" {
+unsafe extern "C" {
     fn malloc(size: c_size_t) -> *mut c_void;
     fn realloc(ptr: *mut c_void, size: c_size_t) -> *mut c_void;
 }
@@ -79,25 +79,32 @@ pub unsafe extern "C" fn getdelim(
         return -1;
     }
 
-    let mut buf: *mut c_char = *lineptr;
-    let mut cap: usize = *n as usize;
+    // SAFETY: `lineptr` is not null, and the caller guarantees that it is valid.
+    let mut buf: *mut c_char = unsafe { *lineptr };
+    // SAFETY: `n` is not null, and the caller guarantees that it is valid.
+    let mut cap: usize = unsafe { *n as usize };
 
     // Allocate an initial buffer if the caller did not provide one.
     if buf.is_null() || cap == 0 {
         cap = INITIAL_CAPACITY;
-        buf = malloc(cap as c_size_t).cast::<c_char>();
+        // SAFETY: `malloc()` has no preconditions.
+        buf = unsafe { malloc(cap as c_size_t) }.cast::<c_char>();
         if buf.is_null() {
             return -1;
         }
-        *lineptr = buf;
-        *n = cap as c_size_t;
+        // SAFETY: `lineptr` and `n` are not null, and the caller guarantees that they are valid.
+        unsafe {
+            *lineptr = buf;
+            *n = cap as c_size_t;
+        }
     }
 
     let delim_byte: c_int = delim & 0xff;
     let mut pos: usize = 0;
 
     loop {
-        let c: c_int = fgetc(stream);
+        // SAFETY: `stream` is not null, and the caller guarantees that it points to a valid `FILE`.
+        let c: c_int = unsafe { fgetc(stream) };
         if c == -1 {
             // End-of-file or read error: report failure only when nothing was read.
             if pos == 0 {
@@ -112,18 +119,24 @@ pub unsafe extern "C" fn getdelim(
                 Some(value) => value,
                 None => return -1,
             };
+            // SAFETY: `buf` comes from the C allocator, either from the caller (as it guarantees) or
+            // from this function, and it is replaced by the result below.
             let new_buf: *mut c_char =
-                realloc(buf.cast::<c_void>(), new_cap as c_size_t).cast::<c_char>();
+                unsafe { realloc(buf.cast::<c_void>(), new_cap as c_size_t) }.cast::<c_char>();
             if new_buf.is_null() {
                 return -1;
             }
             buf = new_buf;
             cap = new_cap;
-            *lineptr = buf;
-            *n = cap as c_size_t;
+            // SAFETY: `lineptr` and `n` are not null, and the caller guarantees they are valid.
+            unsafe {
+                *lineptr = buf;
+                *n = cap as c_size_t;
+            }
         }
 
-        *buf.add(pos).cast::<u8>() = (c & 0xff) as u8;
+        // SAFETY: `pos + 1 < cap`, and `buf` holds `cap` bytes.
+        unsafe { *buf.add(pos).cast::<u8>() = (c & 0xff) as u8 };
         pos += 1;
 
         if c == delim_byte {
@@ -131,7 +144,9 @@ pub unsafe extern "C" fn getdelim(
         }
     }
 
-    *buf.add(pos) = 0;
+    // SAFETY: `pos < cap`, as room for the null terminator is kept above, and `buf` holds `cap`
+    // bytes.
+    unsafe { *buf.add(pos) = 0 };
     pos as c_ssize_t
 }
 
@@ -168,5 +183,7 @@ pub unsafe extern "C" fn getline(
     n: *mut c_size_t,
     stream: *mut FILE,
 ) -> c_ssize_t {
-    getdelim(lineptr, n, c_int::from(b'\n'), stream)
+    // SAFETY: the caller upholds the safety contract of `getdelim()`, which is this
+    // function's contract.
+    unsafe { getdelim(lineptr, n, c_int::from(b'\n'), stream) }
 }

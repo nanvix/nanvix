@@ -31,9 +31,9 @@ use ::sysapi::{
     ffi::c_int,
     sys_types::mode_t,
     unistd::{
-        file_seek::SEEK_SET,
         STDERR_FILENO,
         STDIN_FILENO,
+        file_seek::SEEK_SET,
     },
 };
 use ::syscall::{

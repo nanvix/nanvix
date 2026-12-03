@@ -56,7 +56,7 @@ pub unsafe extern "C" fn fwrite(
     nmemb: c_size_t,
     stream: *mut FILE,
 ) -> c_size_t {
-    extern "C" {
+    unsafe extern "C" {
         fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
     }
 
@@ -64,13 +64,15 @@ pub unsafe extern "C" fn fwrite(
         return 0;
     }
 
-    let fd: c_int = (*stream).fd;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    let fd: c_int = unsafe { (*stream).fd };
     // Compute the request size with overflow checking: a wrapping multiply could silently
     // change the number of bytes written.
     let total_bytes: usize = match (size as usize).checked_mul(nmemb as usize) {
         Some(total_bytes) => total_bytes,
         None => {
-            (*stream).error = 1;
+            // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+            unsafe { (*stream).error = 1 };
             return 0;
         },
     };
@@ -92,7 +94,8 @@ pub unsafe extern "C" fn fwrite(
             // A negative result is a write error; a zero result means no progress can be
             // made. Either way, flag the stream's error indicator and stop to keep the
             // stream state consistent and avoid an infinite loop.
-            (*stream).error = 1;
+            // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+            unsafe { (*stream).error = 1 };
             break;
         }
         written += ret as usize;
@@ -135,5 +138,7 @@ pub unsafe extern "C" fn fwrite_unlocked(
     nmemb: c_size_t,
     stream: *mut FILE,
 ) -> c_size_t {
-    fwrite(ptr, size, nmemb, stream)
+    // SAFETY: the caller upholds the safety contract of `fwrite()`, which is this
+    // function's contract.
+    unsafe { fwrite(ptr, size, nmemb, stream) }
 }

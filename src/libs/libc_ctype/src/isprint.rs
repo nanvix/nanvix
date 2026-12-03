@@ -30,11 +30,7 @@ use ::sysapi::ffi::c_int;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub extern "C" fn isprint(c: c_int) -> c_int {
-    if (0x20..=0x7E).contains(&c) {
-        1
-    } else {
-        0
-    }
+    if (0x20..=0x7E).contains(&c) { 1 } else { 0 }
 }
 
 //==================================================================================================

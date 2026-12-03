@@ -67,7 +67,7 @@ pub unsafe extern "C" fn freopen(
     mode: *const c_char,
     stream: *mut FILE,
 ) -> *mut FILE {
-    extern "C" {
+    unsafe extern "C" {
         fn open(path: *const c_char, flags: c_int, ...) -> c_int;
         fn close(fd: c_int) -> c_int;
         fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
@@ -79,12 +79,19 @@ pub unsafe extern "C" fn freopen(
 
     // Parse the mode string, matching fopen(). Guard against an empty mode string so that the second
     // and third bytes are only read when they lie within the null-terminated string.
-    let first: u8 = *mode as u8;
+    // SAFETY: `mode` is not null, and the caller guarantees that it points to a valid C string.
+    let first: u8 = unsafe { *mode as u8 };
     if first == 0 {
         return core::ptr::null_mut();
     }
-    let second: u8 = *mode.add(1) as u8;
-    let third: u8 = if second != 0 { *mode.add(2) as u8 } else { 0 };
+    // SAFETY: the first byte is not the null terminator, so the second one is within `mode`.
+    let second: u8 = unsafe { *mode.add(1) as u8 };
+    // SAFETY: the second byte is not the null terminator, so the third one is within `mode`.
+    let third: u8 = if second != 0 {
+        unsafe { *mode.add(2) as u8 }
+    } else {
+        0
+    };
     let has_plus: bool = second == b'+' || third == b'+';
 
     let flags: c_int = match (first, has_plus) {
@@ -113,7 +120,8 @@ pub unsafe extern "C" fn freopen(
         return core::ptr::null_mut();
     }
 
-    let oldfd: c_int = (*stream).fd;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    let oldfd: c_int = unsafe { (*stream).fd };
     if oldfd < 0 {
         // SAFETY: newfd is a valid open descriptor.
         unsafe { close(newfd) };
@@ -133,10 +141,13 @@ pub unsafe extern "C" fn freopen(
     }
 
     // Reset the stream's status indicators for the new file.
-    (*stream).eof = 0;
-    (*stream).error = 0;
-    (*stream).ungetc_buf = -1;
-    (*stream).orientation = 0;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    unsafe {
+        (*stream).eof = 0;
+        (*stream).error = 0;
+        (*stream).ungetc_buf = -1;
+        (*stream).orientation = 0;
+    }
 
     stream
 }

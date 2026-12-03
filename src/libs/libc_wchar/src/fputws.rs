@@ -8,8 +8,8 @@
 use crate::{
     fputwc::fputwc,
     wchar_t::{
-        wchar_t,
         WEOF,
+        wchar_t,
     },
 };
 use ::libc_stdio::FILE;

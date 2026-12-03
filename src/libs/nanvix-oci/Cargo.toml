@@ -5,7 +5,7 @@
 name = "nanvix-oci"
 description = "OCI annotation constants and parsing for Nanvix container images"
 version.workspace = true
-edition.workspace = true
+edition = "2024"
 homepage.workspace = true
 authors.workspace = true
 license-file.workspace = true

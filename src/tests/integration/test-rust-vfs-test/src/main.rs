@@ -47,10 +47,10 @@ use ::sysapi::{
         file_descriptor_flags,
     },
     sys_stat::{
-        file_type,
-        stat,
         UTIME_NOW,
         UTIME_OMIT,
+        file_type,
+        stat,
     },
     time::timespec,
 };
@@ -80,7 +80,7 @@ fn fat_err(e: vfs::Fat32Error, reason: &'static str) -> Error {
 // Entry Point
 //==================================================================================================
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
     // Initialize the vfs filesystem.
     vfs::init().map_err(|e| fat_err(e, "vfs init failed"))?;

@@ -30,11 +30,7 @@ use ::sysapi::ffi::c_int;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub extern "C" fn isascii(c: c_int) -> c_int {
-    if (0x00..=0x7F).contains(&c) {
-        1
-    } else {
-        0
-    }
+    if (0x00..=0x7F).contains(&c) { 1 } else { 0 }
 }
 
 //==================================================================================================

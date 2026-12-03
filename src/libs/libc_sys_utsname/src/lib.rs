@@ -51,7 +51,8 @@ pub unsafe extern "C" fn uname(name: *mut utsname::utsname) -> c_int {
     // Check if name is not valid.
     if name.is_null() {
         ::syslog::warn!("uname(): name is null");
-        *__errno_location() = ErrorCode::InvalidArgument.get();
+        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
         return -1;
     }
 
@@ -59,12 +60,15 @@ pub unsafe extern "C" fn uname(name: *mut utsname::utsname) -> c_int {
     match utsname::uname() {
         // Success, copy data to user buffer.
         Ok(name_) => {
-            *name = name_;
+            // SAFETY: `name` is not null, and the caller guarantees that it points to a valid
+            // `utsname`.
+            unsafe { *name = name_ };
             0
         },
         // Error, set errno.
         Err(error) => {
-            *__errno_location() = error.code.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = error.code.get() };
             -1
         },
     }

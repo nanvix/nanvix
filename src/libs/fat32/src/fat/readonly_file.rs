@@ -15,9 +15,9 @@
 use crate::{
     error::Fat32Error,
     fat::{
+        ReadOnlyInternalFatFile,
         error::map_fatfs_error,
         file::seek_len,
-        ReadOnlyInternalFatFile,
     },
 };
 use ::core::{

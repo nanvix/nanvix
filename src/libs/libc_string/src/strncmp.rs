@@ -69,8 +69,12 @@ pub unsafe extern "C" fn strncmp(s1: *const c_char, s2: *const c_char, n: c_size
     let n: usize = n as usize;
     let mut i: usize = 0;
     while i < n {
-        let va: c_uchar = *a.add(i);
-        let vb: c_uchar = *b.add(i);
+        // SAFETY: `i < n`, and the caller guarantees that `s1` is readable up to its terminator or
+        // `n` bytes.
+        let va: c_uchar = unsafe { *a.add(i) };
+        // SAFETY: `i < n`, and the caller guarantees that `s2` is readable up to its terminator or
+        // `n` bytes.
+        let vb: c_uchar = unsafe { *b.add(i) };
         if va != vb {
             return (va as c_int) - (vb as c_int);
         }

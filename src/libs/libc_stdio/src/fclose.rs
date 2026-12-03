@@ -6,10 +6,10 @@
 //==================================================================================================
 
 use crate::streams::{
+    FILE,
     stderr,
     stdin,
     stdout,
-    FILE,
 };
 use ::sysapi::ffi::{
     c_int,
@@ -47,7 +47,7 @@ use ::sysapi::ffi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fclose(stream: *mut FILE) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn close(fd: c_int) -> c_int;
         fn free(ptr: *mut c_void);
     }
@@ -69,7 +69,8 @@ pub unsafe extern "C" fn fclose(stream: *mut FILE) -> c_int {
         return 0;
     }
 
-    let fd: c_int = (*stream).fd;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    let fd: c_int = unsafe { (*stream).fd };
     let mut result: c_int = 0;
 
     // SAFETY: fd is a valid open file descriptor.

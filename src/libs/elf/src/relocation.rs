@@ -17,13 +17,13 @@ use ::core::{
 use ::goblin::elf::{
     section_header::SHN_UNDEF,
     sym::{
-        st_bind,
-        st_type,
         STB_GLOBAL,
         STB_LOCAL,
         STB_WEAK,
         STT_FUNC,
         STT_OBJECT,
+        st_bind,
+        st_type,
     },
 };
 // The guest dynamic linker only ever processes objects built for its own ABI, so the
@@ -32,10 +32,10 @@ use ::goblin::elf::{
 #[cfg(not(target_arch = "x86_64"))]
 use ::goblin::{
     elf::reloc::{
+        R_386_8,
         R_386_16,
         R_386_32,
         R_386_32PLT,
-        R_386_8,
         R_386_COPY,
         R_386_GLOB_DAT,
         R_386_GOT32,
@@ -46,9 +46,9 @@ use ::goblin::{
         R_386_JMP_SLOT,
         R_386_NONE,
         R_386_NUM,
+        R_386_PC8,
         R_386_PC16,
         R_386_PC32,
-        R_386_PC8,
         R_386_PLT32,
         R_386_RELATIVE,
         R_386_SIZE32,
@@ -78,9 +78,9 @@ use ::goblin::{
     },
     elf32::{
         reloc::{
+            Rel as RawReloc,
             r_sym,
             r_type,
-            Rel as RawReloc,
         },
         sym::Sym,
     },
@@ -88,11 +88,11 @@ use ::goblin::{
 #[cfg(target_arch = "x86_64")]
 use ::goblin::{
     elf::reloc::{
+        R_X86_64_8,
         R_X86_64_16,
         R_X86_64_32,
         R_X86_64_32S,
         R_X86_64_64,
-        R_X86_64_8,
         R_X86_64_COPY,
         R_X86_64_GLOB_DAT,
         R_X86_64_GOT32,
@@ -100,19 +100,19 @@ use ::goblin::{
         R_X86_64_IRELATIVE,
         R_X86_64_JUMP_SLOT,
         R_X86_64_NONE,
+        R_X86_64_PC8,
         R_X86_64_PC16,
         R_X86_64_PC32,
         R_X86_64_PC64,
-        R_X86_64_PC8,
         R_X86_64_PLT32,
         R_X86_64_RELATIVE,
         R_X86_64_SIZE32,
     },
     elf64::{
         reloc::{
+            Rela as RawReloc,
             r_sym,
             r_type,
-            Rela as RawReloc,
         },
         sym::Sym,
     },

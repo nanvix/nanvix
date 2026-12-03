@@ -5,7 +5,7 @@
 name = "libc_sys_stat"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "POSIX File Status Library"
 homepage.workspace = true

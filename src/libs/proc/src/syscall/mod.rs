@@ -37,6 +37,6 @@ pub use kill::kill;
 pub use lookup::lookup;
 pub use signup::signup;
 pub use wait::{
-    wait,
     WaitOutcome,
+    wait,
 };

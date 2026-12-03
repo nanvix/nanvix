@@ -5,7 +5,7 @@
 name = "user-vm-api"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "User VM API Library"
 homepage.workspace = true

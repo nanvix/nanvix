@@ -56,7 +56,7 @@ const EXIT_CODE: i32 = 13;
 ///
 /// Returns an error with the specified exit code.
 ///
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
     detach::run()?;
 

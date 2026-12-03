@@ -107,6 +107,10 @@ mod time;
 
 pub use crate::{
     file::{
+        DirEntry,
+        File,
+        OpenOptions,
+        Stat,
         chdir,
         cwd,
         file_raw_region,
@@ -118,19 +122,15 @@ pub use crate::{
         rmdir,
         stat,
         unlink,
-        DirEntry,
-        File,
-        OpenOptions,
-        Stat,
     },
     state::{
+        MAX_FAT_SIZE,
+        MIN_FAT_SIZE,
         create_mount,
         init,
         is_initialized,
         mount_image,
         unmount,
-        MAX_FAT_SIZE,
-        MIN_FAT_SIZE,
     },
 };
 

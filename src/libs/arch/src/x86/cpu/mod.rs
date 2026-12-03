@@ -67,7 +67,8 @@ pub fn pause() {
 /// This function is unsafe because `hlt` is a privileged instruction.
 ///
 pub unsafe fn halt() {
-    core::arch::asm!("hlt");
+    // SAFETY: the caller guarantees that the CPU runs at a privilege level that allows `hlt`.
+    unsafe { core::arch::asm!("hlt") }
 }
 
 ///
@@ -80,7 +81,8 @@ pub unsafe fn halt() {
 /// This function is unsafe because `cli` is a privileged instruction.
 ///
 pub unsafe fn cli() {
-    core::arch::asm!("cli");
+    // SAFETY: the caller guarantees that the CPU runs at a privilege level that allows `cli`.
+    unsafe { core::arch::asm!("cli") }
 }
 
 ///
@@ -93,7 +95,8 @@ pub unsafe fn cli() {
 /// This function is unsafe because `sti` is a privileged instruction.
 ///
 pub unsafe fn sti() {
-    core::arch::asm!("sti");
+    // SAFETY: the caller guarantees that the CPU runs at a privilege level that allows `sti`.
+    unsafe { core::arch::asm!("sti") }
 }
 
 ///

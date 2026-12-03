@@ -342,12 +342,12 @@ pub(crate) mod winsock {
     //! Minimal Winsock2 FFI bindings for functions missing from the `libc` crate on Windows.
 
     use libc::{
+        SOCKET,
         c_char,
         c_int,
         c_long,
         c_ulong,
         sockaddr,
-        SOCKET,
     };
 
     // Winsock error codes

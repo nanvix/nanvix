@@ -45,11 +45,7 @@ pub extern "C" fn tanh(x: f64) -> f64 {
         // |x| is zero or subnormal: tanh(x) rounds to x.
         t = ax;
     }
-    if sign {
-        -t
-    } else {
-        t
-    }
+    if sign { -t } else { t }
 }
 
 //==================================================================================================

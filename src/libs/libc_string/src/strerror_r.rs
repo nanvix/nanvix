@@ -68,11 +68,7 @@ pub unsafe extern "C" fn strerror_r(errnum: c_int, buf: *mut c_char, buflen: c_s
         *buf.add(copy_len) = 0;
     }
 
-    if len >= buflen as usize {
-        ERANGE
-    } else {
-        0
-    }
+    if len >= buflen as usize { ERANGE } else { 0 }
 }
 
 #[cfg(all(test, feature = "std"))]

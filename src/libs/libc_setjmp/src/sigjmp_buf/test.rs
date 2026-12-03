@@ -3,8 +3,8 @@
 
 use super::sigjmp_buf;
 use crate::jmp_buf::{
-    jmp_buf_reg,
     JMP_BUF_REGS,
+    jmp_buf_reg,
 };
 use ::core::mem::{
     align_of,

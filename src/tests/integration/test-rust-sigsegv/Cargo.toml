@@ -5,7 +5,7 @@
 name = "test-rust-sigsegv"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "Validates that a wild pointer write triggers a catchable SIGSEGV"
 homepage.workspace = true

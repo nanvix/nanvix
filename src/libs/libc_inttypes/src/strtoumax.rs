@@ -8,9 +8,9 @@
 use crate::{
     inttypes::uintmax_t,
     strtoimax::{
+        Prefix,
         digit_value,
         parse_prefix,
-        Prefix,
     },
 };
 use ::sysapi::ffi::{
@@ -42,7 +42,9 @@ pub unsafe extern "C" fn strtoumax(
 ) -> uintmax_t {
     debug_assert!(!nptr.is_null());
 
-    let Some(prefix): Option<Prefix> = parse_prefix(nptr, endptr, base) else {
+    // SAFETY: the caller upholds the safety contract of `parse_prefix()`, which is the same as
+    // this function's.
+    let Some(prefix): Option<Prefix> = (unsafe { parse_prefix(nptr, endptr, base) }) else {
         return 0;
     };
     let mut idx: usize = prefix.idx;
@@ -54,7 +56,8 @@ pub unsafe extern "C" fn strtoumax(
         Ok(v) => v,
         Err(_) => {
             if !endptr.is_null() {
-                *endptr = nptr as *mut c_char;
+                // SAFETY: the caller guarantees that `endptr` is valid.
+                unsafe { *endptr = nptr as *mut c_char };
             }
             return 0;
         },
@@ -66,7 +69,8 @@ pub unsafe extern "C" fn strtoumax(
     let mut any_digits = false;
 
     loop {
-        let c = i64::from(*nptr.add(idx));
+        // SAFETY: the caller guarantees that `nptr` points to a valid C string.
+        let c = unsafe { i64::from(*nptr.add(idx)) };
         let digit_i64 = match digit_value(c) {
             Some(d) if d < effective_base => d,
             _ => break,
@@ -95,15 +99,17 @@ pub unsafe extern "C" fn strtoumax(
     // Set endptr.
     if !endptr.is_null() {
         if any_digits {
-            *endptr = nptr.add(idx) as *mut c_char;
+            // SAFETY: the caller guarantees that `endptr` and `nptr` are valid.
+            unsafe { *endptr = nptr.add(idx) as *mut c_char };
         } else {
-            *endptr = nptr as *mut c_char;
+            // SAFETY: the caller guarantees that `endptr` is valid.
+            unsafe { *endptr = nptr as *mut c_char };
         }
     }
 
     if overflow {
         // SAFETY: `__errno_location()` returns a valid pointer to thread-local `errno`.
-        *::sysapi::errno::__errno_location() = ::sysapi::errno::ERANGE;
+        unsafe { *::sysapi::errno::__errno_location() = ::sysapi::errno::ERANGE };
         u64::MAX
     } else if negative {
         result.wrapping_neg()

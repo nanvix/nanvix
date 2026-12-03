@@ -24,14 +24,14 @@ use ::log::{
     error,
 };
 use ::serde_json::{
-    json,
     Value,
+    json,
 };
 use ::std::{
     env,
     sync::{
-        atomic::AtomicUsize,
         Arc,
+        atomic::AtomicUsize,
     },
     thread,
     time::{
@@ -47,8 +47,8 @@ use ::tokio::{
     },
     net::TcpStream,
     sync::{
-        mpsc,
         Mutex,
+        mpsc,
     },
 };
 

@@ -6,10 +6,10 @@
 //==================================================================================================
 
 use crate::format_engine::{
-    format_core,
     ArgSource,
     UnboundedBufWriter,
     WriteTarget,
+    format_core,
 };
 use ::core::ffi::VaList;
 use ::sysapi::ffi::{

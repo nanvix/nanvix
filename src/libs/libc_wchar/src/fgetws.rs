@@ -8,9 +8,9 @@
 use crate::{
     fgetwc::fgetwc,
     wchar_t::{
+        WEOF,
         wchar_t,
         wint_t,
-        WEOF,
     },
 };
 use ::libc_stdio::FILE;

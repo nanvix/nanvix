@@ -5,8 +5,8 @@ use super::*;
 #[cfg(unix)]
 use crate::message::{
     self,
-    MessageType,
     HTTP_HEADER_MESSAGE_TYPE,
+    MessageType,
 };
 use ::nanvix_sandbox_config::{
     HostFilter,

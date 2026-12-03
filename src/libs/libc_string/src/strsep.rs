@@ -21,8 +21,11 @@ use ::sysapi::ffi::c_char;
 /// Checks whether `c` is one of the delimiter characters in `delim`.
 unsafe fn is_delim(c: c_char, delim: *const c_char) -> bool {
     let mut d: usize = 0;
-    while *delim.add(d) != 0 {
-        if c == *delim.add(d) {
+    // SAFETY: the caller guarantees that `delim` is a valid C string, and the loop stops at its
+    // terminator.
+    while unsafe { *delim.add(d) != 0 } {
+        // SAFETY: this byte was just read by the loop condition.
+        if unsafe { c == *delim.add(d) } {
             return true;
         }
         d += 1;
@@ -69,24 +72,34 @@ pub unsafe extern "C" fn strsep(stringp: *mut *mut c_char, delim: *const c_char)
         "strsep(): delimiter pointer is not properly aligned"
     );
 
-    let s: *mut c_char = *stringp;
+    // SAFETY: the caller guarantees that `stringp` is valid for reads and writes.
+    let s: *mut c_char = unsafe { *stringp };
     if s.is_null() {
         return core::ptr::null_mut();
     }
 
     let token: *mut c_char = s;
     let mut i: usize = 0;
-    while *s.add(i) != 0 {
-        if is_delim(*s.add(i), delim) {
-            *s.add(i) = 0 as c_char;
-            *stringp = s.add(i + 1);
+    // SAFETY: the caller guarantees that `*stringp` is a valid C string, and the loop stops at its
+    // terminator.
+    while unsafe { *s.add(i) != 0 } {
+        // SAFETY: this byte was just read by the loop condition, and the caller guarantees that
+        // `delim` is a valid C string.
+        if unsafe { is_delim(*s.add(i), delim) } {
+            // SAFETY: `s.add(i)` is a byte of the writable string `*stringp`, before its
+            // terminator.
+            unsafe { *s.add(i) = 0 as c_char };
+            // SAFETY: `s.add(i + 1)` is at most the terminator of the string, and the caller
+            // guarantees that `stringp` is valid for writes.
+            unsafe { *stringp = s.add(i + 1) };
             return token;
         }
         i += 1;
     }
 
     // No delimiter found.
-    *stringp = core::ptr::null_mut();
+    // SAFETY: the caller guarantees that `stringp` is valid for reads and writes.
+    unsafe { *stringp = core::ptr::null_mut() };
     token
 }
 

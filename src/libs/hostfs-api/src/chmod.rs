@@ -4,10 +4,10 @@
 //! Wire format for hostfs descriptor-based permission changes.
 
 use crate::{
+    HOSTFS_DATA_START,
+    OperationId,
     set_kind,
     set_op_id,
-    OperationId,
-    HOSTFS_DATA_START,
 };
 use ::core::mem;
 use ::sys::ipc::Message;

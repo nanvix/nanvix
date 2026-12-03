@@ -7,10 +7,10 @@
 
 #[cfg(unix)]
 use ::libc::{
-    cpu_set_t,
-    sched_setaffinity,
     CPU_SET,
     CPU_ZERO,
+    cpu_set_t,
+    sched_setaffinity,
 };
 use ::log::error;
 use ::serde::Deserialize;

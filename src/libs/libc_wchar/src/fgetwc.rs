@@ -6,13 +6,13 @@
 //==================================================================================================
 
 use crate::wchar_t::{
-    wint_t,
     WEOF,
+    wint_t,
 };
 use ::libc_stdio::{
+    FILE,
     fgetc::fgetc,
     stdin,
-    FILE,
 };
 use ::sysapi::ffi::c_int;
 
@@ -56,8 +56,11 @@ pub unsafe extern "C" fn fgetwc(stream: *mut FILE) -> wint_t {
         return WEOF;
     }
 
-    if (*stream).orientation == 0 {
-        (*stream).orientation = 1;
+    // SAFETY: `stream` is not null, and the caller guarantees that it points to a valid `FILE`.
+    unsafe {
+        if (*stream).orientation == 0 {
+            (*stream).orientation = 1;
+        }
     }
 
     // The C/POSIX locale is single-byte, so one byte read yields exactly one wide character.

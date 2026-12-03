@@ -57,5 +57,7 @@ pub unsafe extern "C" fn getchar() -> c_int {
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn getchar_unlocked() -> c_int {
-    getchar()
+    // SAFETY: the caller upholds the safety contract of `getchar()`, which is this
+    // function's contract.
+    unsafe { getchar() }
 }

@@ -48,7 +48,8 @@ pub unsafe extern "C" fn sigemptyset(set: *mut sigset_t) -> c_int {
         set_errno(EFAULT);
         return -1;
     }
-    *set = 0;
+    // SAFETY: `set` is not null, and the caller guarantees that it points to a valid `sigset_t`.
+    unsafe { *set = 0 };
     0
 }
 
@@ -76,7 +77,8 @@ pub unsafe extern "C" fn sigfillset(set: *mut sigset_t) -> c_int {
         set_errno(EFAULT);
         return -1;
     }
-    *set = u64::MAX;
+    // SAFETY: `set` is not null, and the caller guarantees that it points to a valid `sigset_t`.
+    unsafe { *set = u64::MAX };
     0
 }
 
@@ -104,7 +106,8 @@ pub unsafe extern "C" fn sigisemptyset(set: *const sigset_t) -> c_int {
         set_errno(EFAULT);
         return -1;
     }
-    if *set == 0 {
+    // SAFETY: `set` is not null, and the caller guarantees that it points to a valid `sigset_t`.
+    if unsafe { *set } == 0 {
         1
     } else {
         0
@@ -143,7 +146,8 @@ pub unsafe extern "C" fn sigaddset(set: *mut sigset_t, signum: c_int) -> c_int {
     }
     // `signum` is validated to be in `1..=SIG_MAX`, so `(signum - 1)` is a non-negative shift
     // amount that fits in `u32`.
-    *set |= 1u64 << ((signum - 1) as u32);
+    // SAFETY: `set` is not null, and the caller guarantees that it points to a valid `sigset_t`.
+    unsafe { *set |= 1u64 << ((signum - 1) as u32) };
     0
 }
 
@@ -179,7 +183,8 @@ pub unsafe extern "C" fn sigdelset(set: *mut sigset_t, signum: c_int) -> c_int {
     }
     // `signum` is validated to be in `1..=SIG_MAX`, so `(signum - 1)` is a non-negative shift
     // amount that fits in `u32`.
-    *set &= !(1u64 << ((signum - 1) as u32));
+    // SAFETY: `set` is not null, and the caller guarantees that it points to a valid `sigset_t`.
+    unsafe { *set &= !(1u64 << ((signum - 1) as u32)) };
     0
 }
 
@@ -215,7 +220,8 @@ pub unsafe extern "C" fn sigismember(set: *const sigset_t, signum: c_int) -> c_i
     }
     // `signum` is validated to be in `1..=SIG_MAX`, so `(signum - 1)` is a non-negative shift
     // amount that fits in `u32`.
-    if *set & (1u64 << ((signum - 1) as u32)) != 0 {
+    // SAFETY: `set` is not null, and the caller guarantees that it points to a valid `sigset_t`.
+    if unsafe { *set } & (1u64 << ((signum - 1) as u32)) != 0 {
         1
     } else {
         0

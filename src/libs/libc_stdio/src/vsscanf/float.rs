@@ -5,9 +5,9 @@ extern crate alloc;
 
 use self::alloc::vec::Vec;
 use super::{
-    digit_value,
     Cursor,
     Length,
+    digit_value,
 };
 use ::core::ffi::VaList;
 use ::sysapi::{
@@ -119,7 +119,7 @@ pub(super) unsafe fn convert(
     length: Length,
     suppress: bool,
 ) -> Result<bool, c_int> {
-    extern "C" {
+    unsafe extern "C" {
         fn strtod(s: *const c_char, end: *mut *mut c_char) -> f64;
     }
 

@@ -55,12 +55,19 @@ pub unsafe extern "C" fn strpbrk(s: *const c_char, accept: *const c_char) -> *mu
     );
 
     let mut i: usize = 0;
-    while *s.add(i) != 0 {
-        let ch: c_char = *s.add(i);
+    // SAFETY: the caller guarantees that `s` is a valid C string, and the loop stops at its
+    // terminator.
+    while unsafe { *s.add(i) != 0 } {
+        // SAFETY: this byte was just read by the loop condition.
+        let ch: c_char = unsafe { *s.add(i) };
         let mut a: usize = 0;
-        while *accept.add(a) != 0 {
-            if ch == *accept.add(a) {
-                return s.add(i).cast_mut();
+        // SAFETY: the caller guarantees that `accept` is a valid C string, and the loop stops at
+        // its terminator.
+        while unsafe { *accept.add(a) != 0 } {
+            // SAFETY: this byte was just read by the loop condition.
+            if unsafe { ch == *accept.add(a) } {
+                // SAFETY: `i` is before the terminator of `s`.
+                return unsafe { s.add(i).cast_mut() };
             }
             a += 1;
         }

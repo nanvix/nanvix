@@ -57,7 +57,8 @@ pub unsafe extern "C" fn times(buffer: *mut tms) -> clock_t {
     let mut buffer: Option<&mut tms> = if buffer.is_null() {
         None
     } else {
-        Some(&mut *buffer)
+        // SAFETY: `buffer` is not null, and the caller guarantees that it points to a valid `tms`.
+        Some(unsafe { &mut *buffer })
     };
 
     // Get process times and parse the result.
@@ -67,7 +68,8 @@ pub unsafe extern "C" fn times(buffer: *mut tms) -> clock_t {
         // System call failed.
         Err(error) => {
             ::syslog::warn!("times(): failed (buffer={:?}, error={:?})", buffer, error);
-            *__errno_location() = error.code.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = error.code.get() };
             -1 as clock_t
         },
     }

@@ -5,7 +5,7 @@
 name = "test-rust-execv-test"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "Test for the execv() system call"
 homepage.workspace = true

@@ -2,9 +2,9 @@
 // Licensed under the MIT License.
 
 use super::{
+    JMP_BUF_REGS,
     jmp_buf,
     jmp_buf_reg,
-    JMP_BUF_REGS,
 };
 use ::core::mem::{
     align_of,

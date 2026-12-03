@@ -94,9 +94,12 @@ impl MadtEntryHeader {
     const _SIZE: usize = 2;
 
     pub unsafe fn from_ptr(ptr: *const MadtEntryHeader) -> Self {
-        Self {
-            typ: (*ptr).typ,
-            len: (*ptr).len,
+        // SAFETY: the caller guarantees that `ptr` points to a readable MADT entry header.
+        unsafe {
+            Self {
+                typ: (*ptr).typ,
+                len: (*ptr).len,
+            }
         }
     }
 }
@@ -144,11 +147,14 @@ impl MadtEntryLocalApic {
     pub const ONLINE_CAPABLE: u32 = 1 << 1;
 
     pub unsafe fn from_ptr(ptr: *const MadtEntryLocalApic) -> Self {
-        Self {
-            header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
-            processor_id: (*ptr).processor_id,
-            apic_id: (*ptr).apic_id,
-            flags: (*ptr).flags,
+        // SAFETY: the caller guarantees that `ptr` points to a readable MADT Local APIC entry.
+        unsafe {
+            Self {
+                header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
+                processor_id: (*ptr).processor_id,
+                apic_id: (*ptr).apic_id,
+                flags: (*ptr).flags,
+            }
         }
     }
 }
@@ -177,12 +183,15 @@ impl MadtEntryIoApic {
     const _SIZE: usize = MadtEntryHeader::_SIZE + 10;
 
     pub unsafe fn from_ptr(ptr: *const MadtEntryIoApic) -> Self {
-        Self {
-            header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
-            io_apic_id: (*ptr).io_apic_id,
-            reserved: (*ptr).reserved,
-            io_apic_addr: (*ptr).io_apic_addr,
-            global_sys_int_base: (*ptr).global_sys_int_base,
+        // SAFETY: the caller guarantees that `ptr` points to a readable MADT I/O APIC entry.
+        unsafe {
+            Self {
+                header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
+                io_apic_id: (*ptr).io_apic_id,
+                reserved: (*ptr).reserved,
+                io_apic_addr: (*ptr).io_apic_addr,
+                global_sys_int_base: (*ptr).global_sys_int_base,
+            }
         }
     }
 }
@@ -211,12 +220,15 @@ impl MadtEntryIoApicSourceOverride {
     const _SIZE: usize = MadtEntryHeader::_SIZE + 8;
 
     pub unsafe fn from_ptr(ptr: *const MadtEntryIoApicSourceOverride) -> Self {
-        Self {
-            header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
-            bus: (*ptr).bus,
-            source: (*ptr).source,
-            global_sys_int: (*ptr).global_sys_int,
-            flags: (*ptr).flags,
+        // SAFETY: the caller guarantees that `ptr` points to a readable MADT source override entry.
+        unsafe {
+            Self {
+                header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
+                bus: (*ptr).bus,
+                source: (*ptr).source,
+                global_sys_int: (*ptr).global_sys_int,
+                flags: (*ptr).flags,
+            }
         }
     }
 }
@@ -248,12 +260,15 @@ impl MadtEntryIoApicNmi {
     const _SIZE: usize = MadtEntryHeader::_SIZE + 8;
 
     pub unsafe fn from_ptr(ptr: *const MadtEntryIoApicNmi) -> Self {
-        Self {
-            header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
-            io_apic_id: (*ptr).io_apic_id,
-            reserved: (*ptr).reserved,
-            flags: (*ptr).flags,
-            global_sys_int: (*ptr).global_sys_int,
+        // SAFETY: the caller guarantees that `ptr` points to a readable MADT NMI entry.
+        unsafe {
+            Self {
+                header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
+                io_apic_id: (*ptr).io_apic_id,
+                reserved: (*ptr).reserved,
+                flags: (*ptr).flags,
+                global_sys_int: (*ptr).global_sys_int,
+            }
         }
     }
 }
@@ -281,11 +296,14 @@ impl MadtEntryLocalApicNmi {
     const _SIZE: usize = MadtEntryHeader::_SIZE + 4;
 
     pub unsafe fn from_ptr(ptr: *const MadtEntryLocalApicNmi) -> Self {
-        Self {
-            header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
-            processor_id: (*ptr).processor_id,
-            flags: (*ptr).flags,
-            local_apic_lint: (*ptr).local_apic_lint,
+        // SAFETY: the caller guarantees that `ptr` points to a readable MADT Local APIC NMI entry.
+        unsafe {
+            Self {
+                header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
+                processor_id: (*ptr).processor_id,
+                flags: (*ptr).flags,
+                local_apic_lint: (*ptr).local_apic_lint,
+            }
         }
     }
 }
@@ -312,10 +330,14 @@ impl MadtLocalApicAddressOverride {
     const _SIZE: usize = MadtEntryHeader::_SIZE + 10;
 
     pub unsafe fn from_ptr(ptr: *const MadtLocalApicAddressOverride) -> Self {
-        Self {
-            header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
-            reserved: (*ptr).reserved,
-            local_apic_address: (*ptr).local_apic_address,
+        // SAFETY: the caller guarantees that `ptr` points to a readable MADT Local APIC address
+        // override entry.
+        unsafe {
+            Self {
+                header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
+                reserved: (*ptr).reserved,
+                local_apic_address: (*ptr).local_apic_address,
+            }
         }
     }
 }
@@ -344,12 +366,15 @@ impl MadtEntryLocalX2Apic {
     const _SIZE: usize = MadtEntryHeader::_SIZE + 14;
 
     pub unsafe fn from_ptr(ptr: *const MadtEntryLocalX2Apic) -> Self {
-        Self {
-            header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
-            reserved: (*ptr).reserved,
-            x2apic_id: (*ptr).x2apic_id,
-            flags: (*ptr).flags,
-            acpi_processor_uid: (*ptr).acpi_processor_uid,
+        // SAFETY: the caller guarantees that `ptr` points to a readable MADT Local X2APIC entry.
+        unsafe {
+            Self {
+                header: MadtEntryHeader::from_ptr(ptr as *const MadtEntryHeader),
+                reserved: (*ptr).reserved,
+                x2apic_id: (*ptr).x2apic_id,
+                flags: (*ptr).flags,
+                acpi_processor_uid: (*ptr).acpi_processor_uid,
+            }
         }
     }
 }

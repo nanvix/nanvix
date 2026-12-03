@@ -28,10 +28,13 @@ impl Idtr {
 
     /// Loads the IDT.
     pub unsafe fn load(&self) {
-        arch::asm!(
-            "lidt (%rax)",
-            in("rax") self,
-            options(nostack, readonly, preserves_flags, att_syntax)
-        );
+        // SAFETY: the caller guarantees that `self` describes a valid IDT that outlives its use.
+        unsafe {
+            arch::asm!(
+                "lidt (%rax)",
+                in("rax") self,
+                options(nostack, readonly, preserves_flags, att_syntax)
+            );
+        }
     }
 }

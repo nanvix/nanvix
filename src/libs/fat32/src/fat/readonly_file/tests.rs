@@ -3,11 +3,11 @@
 
 use super::*;
 use crate::{
+    FatResolvedPath,
     fat::{
         Fat,
         RawMemoryStorage,
     },
-    FatResolvedPath,
 };
 use ::alloc::{
     string::String,

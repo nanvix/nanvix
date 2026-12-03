@@ -37,11 +37,7 @@ use ::sysapi::ffi::c_int;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub extern "C" fn iswdigit(wc: wint_t) -> c_int {
-    if (0x30..=0x39).contains(&wc) {
-        1
-    } else {
-        0
-    }
+    if (0x30..=0x39).contains(&wc) { 1 } else { 0 }
 }
 
 //==================================================================================================

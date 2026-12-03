@@ -24,7 +24,7 @@ use ::sysapi::{
 // External Functions
 //==================================================================================================
 
-extern "C" {
+unsafe extern "C" {
     fn malloc(size: c_size_t) -> *mut c_void;
     fn strlen(s: *const c_char) -> c_size_t;
 }
@@ -63,8 +63,10 @@ pub unsafe extern "C" fn strdup(s: *const c_char) -> *mut c_char {
         "strdup(): pointer is not properly aligned"
     );
 
-    let len: c_size_t = strlen(s);
-    let ptr: *mut c_void = malloc(len + 1);
+    // SAFETY: the caller guarantees that `s` is a valid C string.
+    let len: c_size_t = unsafe { strlen(s) };
+    // SAFETY: `malloc()` has no preconditions, and a null result is handled below.
+    let ptr: *mut c_void = unsafe { malloc(len + 1) };
     if ptr.is_null() {
         return core::ptr::null_mut();
     }
@@ -73,7 +75,9 @@ pub unsafe extern "C" fn strdup(s: *const c_char) -> *mut c_char {
     let mut i: usize = 0;
     let total: usize = (len + 1) as usize;
     while i < total {
-        *dest.add(i) = *s.add(i);
+        // SAFETY: `i <= len`, so this reads `s` up to its terminator and writes within the `len +
+        // 1` bytes allocated at `dest`.
+        unsafe { *dest.add(i) = *s.add(i) };
         i += 1;
     }
 

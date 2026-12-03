@@ -26,7 +26,7 @@ fn c_str_to_bytes(p: *const c_char) -> Vec<u8> {
     v
 }
 
-extern "C" {
+unsafe extern "C" {
     fn free(ptr: *mut core::ffi::c_void);
 }
 

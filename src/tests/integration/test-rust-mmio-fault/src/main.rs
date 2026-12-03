@@ -58,7 +58,7 @@ const RAMFS_MMIO_TAG: u64 = u64::from_be_bytes(*b"RAMFS   ");
 /// signal's default action terminates the process. The process exits with error code 4 (`EINTR`),
 /// the status the kernel assigns to a process terminated by a signal's default action.
 ///
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
     // Acquire IO management capability.
     pm::__kcall_capctl(Capability::IoManagement, true)?;

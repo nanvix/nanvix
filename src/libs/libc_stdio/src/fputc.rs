@@ -46,7 +46,7 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fputc(c: c_int, stream: *mut FILE) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
     }
 
@@ -54,13 +54,15 @@ pub unsafe extern "C" fn fputc(c: c_int, stream: *mut FILE) -> c_int {
         return -1;
     }
 
-    let fd: c_int = (*stream).fd;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    let fd: c_int = unsafe { (*stream).fd };
     let byte: u8 = c as u8;
     // SAFETY: byte is a valid 1-byte value on the stack, fd comes from a valid FILE.
     let ret: c_ssize_t = unsafe { write(fd, (&raw const byte).cast::<c_void>(), 1 as c_size_t) };
     if ret < 0 {
         // POSIX: on a write error the error indicator for the stream shall be set.
-        (*stream).error = 1;
+        // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+        unsafe { (*stream).error = 1 };
         -1
     } else {
         byte as c_int
@@ -93,7 +95,9 @@ pub unsafe extern "C" fn fputc(c: c_int, stream: *mut FILE) -> c_int {
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fputc_unlocked(c: c_int, stream: *mut FILE) -> c_int {
-    fputc(c, stream)
+    // SAFETY: the caller upholds the safety contract of `fputc()`, which is this
+    // function's contract.
+    unsafe { fputc(c, stream) }
 }
 
 ///
@@ -122,5 +126,7 @@ pub unsafe extern "C" fn fputc_unlocked(c: c_int, stream: *mut FILE) -> c_int {
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn putc_unlocked(c: c_int, stream: *mut FILE) -> c_int {
-    fputc(c, stream)
+    // SAFETY: the caller upholds the safety contract of `fputc()`, which is this
+    // function's contract.
+    unsafe { fputc(c, stream) }
 }

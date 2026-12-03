@@ -130,7 +130,7 @@ pub unsafe extern "C" fn tcsetattr(
 /// On a non-terminal or invalid descriptor this sets `errno` (`ENOTTY` or `EBADF`, respectively) as
 /// a side effect of `isatty`, so the terminal-control calls below can simply propagate the failure.
 fn fd_is_terminal(fd: c_int) -> bool {
-    extern "C" {
+    unsafe extern "C" {
         fn isatty(fd: c_int) -> c_int;
     }
 
@@ -148,8 +148,8 @@ fn is_baud_rate(speed: c_uint) -> bool {
     use ::sysapi::termios::{
         B0,
         B38400,
-        B4000000,
         B57600,
+        B4000000,
     };
 
     matches!(speed, B0..=B38400 | B57600..=B4000000)
@@ -372,7 +372,6 @@ pub unsafe extern "C" fn cfsetspeed(termios_p: *mut c_void, speed: c_uint) -> c_
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn cfmakeraw(termios_p: *mut c_void) {
     use ::sysapi::termios::{
-        Termios,
         ECHO,
         ICANON,
         ICRNL,
@@ -380,6 +379,7 @@ pub unsafe extern "C" fn cfmakeraw(termios_p: *mut c_void) {
         ISIG,
         IXON,
         OPOST,
+        Termios,
         VMIN,
         VTIME,
     };
@@ -404,7 +404,7 @@ pub unsafe extern "C" fn cfmakeraw(termios_p: *mut c_void) {
 /// not refer to a terminal, returns `-1` with `errno` set, as reported by `isatty`.
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub extern "C" fn tcgetsid(fd: c_int) -> pid_t {
-    extern "C" {
+    unsafe extern "C" {
         fn isatty(fd: c_int) -> c_int;
         fn getpid() -> pid_t;
     }

@@ -19,11 +19,7 @@ pub extern "C" fn roundf(x: f32) -> f32 {
     let t: f32 = crate::truncf::truncf(x);
     let d: f32 = crate::fabsf::fabsf(x - t);
     if d >= 0.5 {
-        if x > 0.0 {
-            t + 1.0
-        } else {
-            t - 1.0
-        }
+        if x > 0.0 { t + 1.0 } else { t - 1.0 }
     } else {
         t
     }

@@ -18,12 +18,12 @@ use ::std::{
     vec::Vec,
 };
 use ::syn::{
-    spanned::Spanned,
     FnArg,
     ItemFn,
     LitStr,
     Pat,
     Result,
+    spanned::Spanned,
 };
 
 ///

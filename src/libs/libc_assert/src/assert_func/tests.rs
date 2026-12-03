@@ -2,13 +2,13 @@
 // Licensed under the MIT License.
 
 use super::{
+    Sink,
+    U32_MAX_DIGITS,
     emit_assert,
     emit_assert_func,
     format_uint,
     write_cstr,
     write_int,
-    Sink,
-    U32_MAX_DIGITS,
 };
 
 /// Test sink that accumulates written bytes in memory for inspection.

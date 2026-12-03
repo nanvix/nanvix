@@ -56,9 +56,12 @@ pub unsafe extern "C" fn strchrnul(s: *const c_char, c: c_int) -> *mut c_char {
     let p: *const c_uchar = s.cast::<c_uchar>();
     let mut i: usize = 0;
     loop {
-        let ch: c_uchar = *p.add(i);
+        // SAFETY: the caller guarantees that `s` is a valid C string, and the loop stops at its
+        // terminator.
+        let ch: c_uchar = unsafe { *p.add(i) };
         if ch == target || ch == 0 {
-            return s.add(i).cast_mut();
+            // SAFETY: `i` has not passed the terminator, so the result stays within the string `s`.
+            return unsafe { s.add(i).cast_mut() };
         }
         i += 1;
     }

@@ -90,14 +90,16 @@ pub unsafe extern "C" fn pwritev(
     // Check if number of elements in the vector is valid.
     if iovcnt < 0 {
         ::syslog::warn!("pwritev(): invalid iovcnt {iovcnt}");
-        *__errno_location() = ErrorCode::InvalidArgument.get();
+        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
         return -1;
     }
 
     // Check if vector base is invalid.
     if iov.is_null() {
         ::syslog::warn!("pwritev(): invalid iov {iov:?}");
-        *__errno_location() = ErrorCode::InvalidArgument.get();
+        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
         return -1;
     }
 
@@ -138,7 +140,10 @@ pub unsafe extern "C" fn pwritev(
             // Copy data only if not running in dry-run mode.
             let count: c_size_t = if !dry_run {
                 // Construct buffer from raw parts.
-                let buffer: &[u8] = slice::from_raw_parts(iov_base as *const u8, iov_len as usize);
+                // SAFETY: the caller guarantees that each `iovec` describes `iov_len` readable bytes
+                // at `iov_base`.
+                let buffer: &[u8] =
+                    unsafe { slice::from_raw_parts(iov_base as *const u8, iov_len as usize) };
                 // Write data and parse result.
                 match unistd::syscall::pwrite(fd, buffer, offset) {
                     Ok(count) => {
@@ -147,7 +152,8 @@ pub unsafe extern "C" fn pwritev(
                     },
                     Err(error) => {
                         ::syslog::warn!("pwritev(): write failed (errno={:?})", error);
-                        *__errno_location() = error.code.get();
+                        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+                        unsafe { *__errno_location() = error.code.get() };
                         return Err(error);
                     },
                 }
@@ -178,7 +184,8 @@ pub unsafe extern "C" fn pwritev(
                 // Real write failed.
                 Err(error) => {
                     ::syslog::warn!("pwritev(): write failed (errno={:?})", error);
-                    *__errno_location() = error.code.get();
+                    // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+                    unsafe { *__errno_location() = error.code.get() };
                     -1
                 },
             }
@@ -186,7 +193,8 @@ pub unsafe extern "C" fn pwritev(
         // Dry-mode run failed because some other error.
         Err(error) => {
             ::syslog::warn!("pwritev(): dry-run failed (errno={:?})", error);
-            *__errno_location() = error.code.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = error.code.get() };
             -1
         },
     }
@@ -230,14 +238,16 @@ pub unsafe extern "C" fn preadv(
     // Check if number of elements in the vector is valid.
     if (iovcnt < 0) || (iovcnt > IOV_MAX as i32) {
         ::syslog::warn!("preadv(): invalid iovcnt {iovcnt}");
-        *__errno_location() = ErrorCode::InvalidArgument.get();
+        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
         return -1;
     }
 
     // Check if vector base is invalid.
     if iov.is_null() {
         ::syslog::warn!("preadv(): invalid iov {iov:?}");
-        *__errno_location() = ErrorCode::InvalidArgument.get();
+        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
         return -1;
     }
 
@@ -281,7 +291,8 @@ pub unsafe extern "C" fn preadv(
                     },
                     Err(error) => {
                         ::syslog::warn!("preadv(): read failed (errno={:?})", error);
-                        *__errno_location() = error.code.get();
+                        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+                        unsafe { *__errno_location() = error.code.get() };
                         return Err(error);
                     },
                 }
@@ -301,7 +312,8 @@ pub unsafe extern "C" fn preadv(
                 Ok(count) => count as c_ssize_t,
                 Err(error) => {
                     ::syslog::warn!("preadv(): read failed (errno={:?})", error);
-                    *__errno_location() = error.code.get();
+                    // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+                    unsafe { *__errno_location() = error.code.get() };
                     -1
                 },
             }
@@ -309,7 +321,8 @@ pub unsafe extern "C" fn preadv(
         // Dry-run failed because some other error.
         Err(error) => {
             ::syslog::warn!("preadv(): dry-run failed (errno={:?})", error);
-            *__errno_location() = error.code.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = error.code.get() };
             -1
         },
     }
@@ -347,14 +360,16 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
     // Check if number of elements in the vector is valid.
     if (iovcnt < 0) || (iovcnt > IOV_MAX as i32) {
         ::syslog::warn!("readv(): invalid iovcnt {iovcnt}");
-        *__errno_location() = ErrorCode::InvalidArgument.get();
+        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
         return -1;
     }
 
     // Check if vector base is invalid.
     if iov.is_null() {
         ::syslog::warn!("readv(): invalid iov {iov:?}");
-        *__errno_location() = ErrorCode::InvalidArgument.get();
+        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
         return -1;
     }
 
@@ -412,7 +427,8 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
                 Ok(count) => count as c_ssize_t,
                 Err(error) => {
                     ::syslog::warn!("readv(): read failed (errno={:?})", error);
-                    *__errno_location() = error.code.get();
+                    // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+                    unsafe { *__errno_location() = error.code.get() };
                     -1
                 },
             }
@@ -420,7 +436,8 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
         // Dry-run failed because some other error.
         Err(error) => {
             ::syslog::warn!("readv(): dry-run failed (errno={:?})", error);
-            *__errno_location() = error.code.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = error.code.get() };
             -1
         },
     }
@@ -466,14 +483,16 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> 
     // Check if number of elements in the vector is valid.
     if iovcnt < 0 {
         ::syslog::warn!("writev(): invalid iovcnt {iovcnt}");
-        *__errno_location() = ErrorCode::InvalidArgument.get();
+        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
         return -1;
     }
 
     // Check if vector base is invalid.
     if iov.is_null() {
         ::syslog::warn!("writev(): invalid iov {iov:?}");
-        *__errno_location() = ErrorCode::InvalidArgument.get();
+        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+        unsafe { *__errno_location() = ErrorCode::InvalidArgument.get() };
         return -1;
     }
 
@@ -513,13 +532,17 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> 
             // Copy data only if not running in dry-run mode.
             let count: c_size_t = if !dry_run {
                 // Construct buffer from raw parts.
-                let buffer: &[u8] = slice::from_raw_parts(iov_base as *const u8, iov_len as usize);
+                // SAFETY: the caller guarantees that each `iovec` describes `iov_len` readable bytes
+                // at `iov_base`.
+                let buffer: &[u8] =
+                    unsafe { slice::from_raw_parts(iov_base as *const u8, iov_len as usize) };
                 // Write data and parse result.
                 match unistd::syscall::write(fd, buffer) {
                     Ok(count) => count,
                     Err(error) => {
                         ::syslog::warn!("writev(): write failed (errno={:?})", error);
-                        *__errno_location() = error.code.get();
+                        // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+                        unsafe { *__errno_location() = error.code.get() };
                         return Err(error);
                     },
                 }
@@ -550,7 +573,8 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> 
                 // Real write failed.
                 Err(error) => {
                     ::syslog::warn!("writev(): write failed (errno={:?})", error);
-                    *__errno_location() = error.code.get();
+                    // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+                    unsafe { *__errno_location() = error.code.get() };
                     -1
                 },
             }
@@ -558,7 +582,8 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> 
         // Dry-mode run failed because some other error.
         Err(error) => {
             ::syslog::warn!("writev(): dry-run failed (errno={:?})", error);
-            *__errno_location() = error.code.get();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = error.code.get() };
             -1
         },
     }

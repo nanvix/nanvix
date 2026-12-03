@@ -2,9 +2,9 @@
 // Licensed under the MIT License.
 
 use super::{
-    wctrans,
     WCTRANS_TOLOWER,
     WCTRANS_TOUPPER,
+    wctrans,
 };
 
 #[test]

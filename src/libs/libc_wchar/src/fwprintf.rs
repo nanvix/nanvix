@@ -12,9 +12,9 @@ use crate::{
 };
 use ::core::ffi::VaList;
 use ::libc_stdio::{
+    FILE,
     stdout,
     vfprintf::vfprintf,
-    FILE,
 };
 use ::sysapi::{
     ffi::{
@@ -29,7 +29,7 @@ use ::sysapi::{
 // External Symbols
 //==================================================================================================
 
-extern "C" {
+unsafe extern "C" {
     fn malloc(size: c_size_t) -> *mut c_void;
     fn free(ptr: *mut c_void);
 }
@@ -82,8 +82,11 @@ pub unsafe extern "C" fn vfwprintf(
         return -1;
     }
 
-    if (*stream).orientation == 0 {
-        (*stream).orientation = 1;
+    // SAFETY: `stream` is not null, and the caller guarantees that it points to a valid `FILE`.
+    unsafe {
+        if (*stream).orientation == 0 {
+            (*stream).orientation = 1;
+        }
     }
 
     // Convert the wide format string to a narrow (multibyte) format string.

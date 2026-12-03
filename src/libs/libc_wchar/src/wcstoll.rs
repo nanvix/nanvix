@@ -8,8 +8,8 @@
 use crate::{
     wchar_t::wchar_t,
     wcs_narrow::{
-        to_narrow_alloc,
         NarrowString,
+        to_narrow_alloc,
     },
 };
 use ::sysapi::ffi::{
@@ -34,7 +34,7 @@ pub unsafe extern "C" fn wcstoll(
     endptr: *mut *mut wchar_t,
     base: c_int,
 ) -> c_longlong {
-    extern "C" {
+    unsafe extern "C" {
         fn strtoll(s: *const c_char, e: *mut *mut c_char, b: c_int) -> c_longlong;
     }
     let narrow: NarrowString = match unsafe { to_narrow_alloc(nptr) } {

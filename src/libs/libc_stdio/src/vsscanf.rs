@@ -8,10 +8,10 @@ mod float;
 //==================================================================================================
 
 use crate::{
-    fgetc::fgetc,
-    ungetc::ungetc,
     EOF,
     FILE,
+    fgetc::fgetc,
+    ungetc::ungetc,
 };
 use ::core::ffi::VaList;
 use ::sysapi::ffi::{
@@ -67,11 +67,7 @@ impl Cursor {
                 c
             },
         };
-        if c == EOF {
-            None
-        } else {
-            Some(c as u8)
-        }
+        if c == EOF { None } else { Some(c as u8) }
     }
 
     /// Returns the current byte and advances the cursor.
@@ -105,11 +101,7 @@ fn digit_value(b: u8, base: u32) -> Option<u32> {
         b'A'..=b'Z' => u32::from(b - b'A') + 10,
         _ => return None,
     };
-    if v < base {
-        Some(v)
-    } else {
-        None
-    }
+    if v < base { Some(v) } else { None }
 }
 
 //==================================================================================================

@@ -100,9 +100,10 @@ pub(crate) unsafe fn parse_prefix(
     let requested_base: i64 = i64::from(base);
     if requested_base != 0 && !(2..=36).contains(&requested_base) {
         // SAFETY: `__errno_location()` returns a valid pointer to thread-local `errno`.
-        *::sysapi::errno::__errno_location() = ::sysapi::errno::EINVAL;
+        unsafe { *::sysapi::errno::__errno_location() = ::sysapi::errno::EINVAL };
         if !endptr.is_null() {
-            *endptr = nptr as *mut c_char;
+            // SAFETY: the caller guarantees that `endptr` is valid.
+            unsafe { *endptr = nptr as *mut c_char };
         }
         return None;
     }
@@ -111,7 +112,8 @@ pub(crate) unsafe fn parse_prefix(
 
     // Skip leading whitespace.
     loop {
-        let c = i64::from(*nptr.add(idx));
+        // SAFETY: the caller guarantees that `nptr` points to a valid C string.
+        let c = unsafe { i64::from(*nptr.add(idx)) };
         if !is_whitespace(c) {
             break;
         }
@@ -120,7 +122,8 @@ pub(crate) unsafe fn parse_prefix(
 
     // Handle optional sign.
     let negative = {
-        let c = i64::from(*nptr.add(idx));
+        // SAFETY: the caller guarantees that `nptr` points to a valid C string.
+        let c = unsafe { i64::from(*nptr.add(idx)) };
         if c == CHAR_MINUS {
             idx += 1;
             true
@@ -134,16 +137,18 @@ pub(crate) unsafe fn parse_prefix(
 
     // Determine effective base.
     let mut effective_base: i64 = requested_base;
-    let c = i64::from(*nptr.add(idx));
+    // SAFETY: the caller guarantees that `nptr` points to a valid C string.
+    let c = unsafe { i64::from(*nptr.add(idx)) };
     if c == CHAR_ZERO {
-        let next = i64::from(*nptr.add(idx + 1));
+        // SAFETY: the caller guarantees that `nptr` points to a valid C string.
+        let next = unsafe { i64::from(*nptr.add(idx + 1)) };
         let next_is_x = next == CHAR_LOWER_X || next == CHAR_UPPER_X;
         // Only honor a `0x`/`0X` prefix when it is immediately followed by at least one
         // hexadecimal digit. Otherwise the leading `0` is itself the (only) digit and parsing
         // must stop at `x`, leaving `endptr` pointing at it (e.g. "0x" or "0xG").
         let prefix_has_hex_digit = next_is_x && {
             // SAFETY: `next` is `x`/`X` (non-null), so reading `idx + 2` stays within the string.
-            let after = i64::from(*nptr.add(idx + 2));
+            let after = unsafe { i64::from(*nptr.add(idx + 2)) };
             matches!(digit_value(after), Some(d) if d < 16)
         };
         if prefix_has_hex_digit && (effective_base == 0 || effective_base == 16) {
@@ -187,7 +192,9 @@ pub unsafe extern "C" fn strtoimax(
 ) -> intmax_t {
     debug_assert!(!nptr.is_null());
 
-    let Some(prefix): Option<Prefix> = parse_prefix(nptr, endptr, base) else {
+    // SAFETY: the caller upholds the safety contract of `parse_prefix()`, which is the same as
+    // this function's.
+    let Some(prefix): Option<Prefix> = (unsafe { parse_prefix(nptr, endptr, base) }) else {
         return 0;
     };
     let mut idx: usize = prefix.idx;
@@ -201,7 +208,8 @@ pub unsafe extern "C" fn strtoimax(
     let mut any_digits = false;
 
     loop {
-        let c = i64::from(*nptr.add(idx));
+        // SAFETY: the caller guarantees that `nptr` points to a valid C string.
+        let c = unsafe { i64::from(*nptr.add(idx)) };
         let digit = match digit_value(c) {
             Some(d) if d < effective_base => d,
             _ => break,
@@ -225,21 +233,19 @@ pub unsafe extern "C" fn strtoimax(
     // Set endptr.
     if !endptr.is_null() {
         if any_digits {
-            *endptr = nptr.add(idx) as *mut c_char;
+            // SAFETY: the caller guarantees that `endptr` and `nptr` are valid.
+            unsafe { *endptr = nptr.add(idx) as *mut c_char };
         } else {
-            *endptr = nptr as *mut c_char;
+            // SAFETY: the caller guarantees that `endptr` is valid.
+            unsafe { *endptr = nptr as *mut c_char };
         }
     }
 
     // Produce the final value.
     if overflow {
         // SAFETY: `__errno_location()` returns a valid pointer to thread-local `errno`.
-        *::sysapi::errno::__errno_location() = ::sysapi::errno::ERANGE;
-        if negative {
-            i64::MIN
-        } else {
-            i64::MAX
-        }
+        unsafe { *::sysapi::errno::__errno_location() = ::sysapi::errno::ERANGE };
+        if negative { i64::MIN } else { i64::MAX }
     } else if negative {
         result
     } else {
@@ -249,7 +255,7 @@ pub unsafe extern "C" fn strtoimax(
             Some(v) => v,
             None => {
                 // SAFETY: `__errno_location()` returns a valid pointer to thread-local `errno`.
-                *::sysapi::errno::__errno_location() = ::sysapi::errno::ERANGE;
+                unsafe { *::sysapi::errno::__errno_location() = ::sysapi::errno::ERANGE };
                 i64::MAX
             },
         }

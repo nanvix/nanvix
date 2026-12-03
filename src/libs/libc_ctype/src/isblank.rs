@@ -30,11 +30,7 @@ use ::sysapi::ffi::c_int;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub extern "C" fn isblank(c: c_int) -> c_int {
-    if c == 0x20 || c == 0x09 {
-        1
-    } else {
-        0
-    }
+    if c == 0x20 || c == 0x09 { 1 } else { 0 }
 }
 
 //==================================================================================================

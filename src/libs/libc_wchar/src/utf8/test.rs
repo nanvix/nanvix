@@ -2,9 +2,9 @@
 // Licensed under the MIT License.
 
 use super::{
+    Decoded,
     decode,
     encode,
-    Decoded,
 };
 
 /// Extracts the decoded code point and consumed length, or `None` for non-`Ok` outcomes.

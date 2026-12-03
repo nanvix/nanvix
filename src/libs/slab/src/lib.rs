@@ -207,7 +207,9 @@ impl Slab {
             Slab::lemma_can_compute_data_addr(addr, total_num_blocks, num_index_blocks,
                                               block_size, len);
         }
-        let data_addr: *mut u8 = addr.add(num_index_blocks * block_size);
+        // SAFETY: the index blocks lie within the `len` bytes at `addr`, which the caller guarantees
+        // to be valid.
+        let data_addr: *mut u8 = unsafe { addr.add(num_index_blocks * block_size) };
 
         let num_data_blocks: usize = total_num_blocks - num_index_blocks;
         let index_len: usize = (num_data_blocks / u8_bits)
@@ -222,7 +224,8 @@ impl Slab {
             Slab::lemma_can_create_raw_array(addr, total_num_blocks, num_index_blocks,
                                              num_data_blocks, block_size, len, index_len);
         }
-        let storage: RawArray<u8> = RawArray::from_raw_parts(addr, index_len)?;
+        // SAFETY: the index fits in the first `index_len` bytes of the valid region at `addr`.
+        let storage: RawArray<u8> = unsafe { RawArray::from_raw_parts(addr, index_len) }?;
 
         proof! {
             assert forall|i| 0 <= i < index_len implies storage@[i] == 0 by {
@@ -251,7 +254,8 @@ impl Slab {
             index.set(i)?;
         }
 
-        let end_addr = addr.add(total_num_blocks * block_size);
+        // SAFETY: `total_num_blocks * block_size <= len`, so the end address is within the region.
+        let end_addr = unsafe { addr.add(total_num_blocks * block_size) };
         proof! {
             Slab::lemma_from_raw_parts_establishes_inv(
                 block_size, data_addr, end_addr, &index,

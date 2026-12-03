@@ -47,11 +47,11 @@ use ::alloc::{
     vec::Vec,
 };
 use ::fat32::{
+    FAT_EPOCH_SECS,
     Fat32Error,
     FatFile,
     FatResolvedPath,
     ReadOnlyFatFile,
-    FAT_EPOCH_SECS,
 };
 
 //==================================================================================================

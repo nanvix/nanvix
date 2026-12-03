@@ -103,7 +103,7 @@ pub unsafe extern "C" fn sigprocmask(
 /// are either null or valid pointers to `sigset_t` values.
 #[cfg(not(any(feature = "std", test)))]
 unsafe fn sigprocmask_impl(how: c_int, set: *const sigset_t, oldset: *mut sigset_t) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn __nanvix_sigprocmask(how: c_int, set: *const sigset_t, oldset: *mut sigset_t) -> c_int;
     }
 

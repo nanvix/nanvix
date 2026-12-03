@@ -59,7 +59,8 @@ pub unsafe extern "C" fn pthread_mutexattr_init(attr: *mut pthread_mutexattr_t) 
         return ErrorCode::InvalidArgument.get();
     }
 
-    *attr = pthread_mutexattr_t::default();
+    // SAFETY: the caller guarantees that `attr` points to a valid `pthread_mutexattr_t`.
+    unsafe { *attr = pthread_mutexattr_t::default() };
     0
 }
 
@@ -97,12 +98,14 @@ pub unsafe extern "C" fn pthread_mutexattr_destroy(attr: *mut pthread_mutexattr_
     }
 
     // Check if the mutex attributes object is initialized.
-    if !(*attr).is_initialized() {
+    // SAFETY: the caller guarantees that `attr` points to a valid `pthread_mutexattr_t`.
+    if unsafe { !(*attr).is_initialized() } {
         ::syslog::warn!("pthread_mutexattr_destroy(): attr is not initialized");
         return ErrorCode::InvalidArgument.get();
     }
 
-    (*attr).uninitialize();
+    // SAFETY: the caller guarantees that `attr` points to a valid `pthread_mutexattr_t`.
+    unsafe { (*attr).uninitialize() };
     0
 }
 
@@ -152,12 +155,14 @@ pub unsafe extern "C" fn pthread_mutexattr_getpshared(
     }
 
     // Check if the mutex attributes object is initialized.
-    if !(*attr).is_initialized() {
+    // SAFETY: the caller guarantees that `attr` points to a valid `pthread_mutexattr_t`.
+    if unsafe { !(*attr).is_initialized() } {
         ::syslog::warn!("pthread_mutexattr_getpshared(): attr is not initialized");
         return ErrorCode::InvalidArgument.get();
     }
 
-    *pshared = (*attr).pshared();
+    // SAFETY: the caller guarantees that `pshared` and `attr` are valid.
+    unsafe { *pshared = (*attr).pshared() };
     0
 }
 
@@ -205,7 +210,8 @@ pub unsafe extern "C" fn pthread_mutexattr_settype(
         | PTHREAD_MUTEX_RECURSIVE
         | PTHREAD_MUTEX_ERRORCHECK
         | PTHREAD_MUTEX_DEFAULT => {
-            (*attr).set_type(type_);
+            // SAFETY: the caller guarantees that `attr` points to a valid `pthread_mutexattr_t`.
+            unsafe { (*attr).set_type(type_) };
             0
         },
         _ => {
@@ -260,7 +266,8 @@ pub unsafe extern "C" fn pthread_mutexattr_gettype(
         return ErrorCode::InvalidArgument.get();
     }
 
-    *type_ = (*attr).type_();
+    // SAFETY: the caller guarantees that `type_` and `attr` are valid.
+    unsafe { *type_ = (*attr).type_() };
     0
 }
 
@@ -309,19 +316,20 @@ pub unsafe extern "C" fn pthread_mutex_timedlock(
     }
 
     // Try to convert the `abstime`.
-    let timeout: SystemTime =
-        match SystemTime::new((*abstime).tv_sec as u64, (*abstime).tv_nsec as u32) {
-            Some(timeout) => timeout,
-            None => {
-                ::syslog::warn!(
-                    "pthread_mutex_timedlock(): invalid timeout (abstime={:?})",
-                    abstime
-                );
-                return ErrorCode::InvalidArgument.get();
-            },
-        };
+    // SAFETY: `abstime` is not null, and the caller guarantees that it points to a valid `timespec`.
+    let timeout: SystemTime = match unsafe {
+        SystemTime::new((*abstime).tv_sec as u64, (*abstime).tv_nsec as u32)
+    } {
+        Some(timeout) => timeout,
+        None => {
+            ::syslog::warn!("pthread_mutex_timedlock(): invalid timeout (abstime={:?})", abstime);
+            return ErrorCode::InvalidArgument.get();
+        },
+    };
 
-    match pthread::pthread_mutex_timedlock(&mut *mutex, Some(timeout)) {
+    // SAFETY: `mutex` is not null, and the caller guarantees that it points to a valid
+    // `pthread_mutex_t`.
+    match pthread::pthread_mutex_timedlock(unsafe { &mut *mutex }, Some(timeout)) {
         Ok(_) => 0,
         Err(error) => {
             ::syslog::warn!(
@@ -368,7 +376,9 @@ pub unsafe extern "C" fn pthread_mutex_trylock(mutex: *mut pthread_mutex_t) -> c
         return ErrorCode::InvalidArgument.get();
     }
 
-    match pthread::pthread_mutex_trylock(&mut *mutex) {
+    // SAFETY: `mutex` is not null, and the caller guarantees that it points to a valid
+    // `pthread_mutex_t`.
+    match pthread::pthread_mutex_trylock(unsafe { &mut *mutex }) {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!("pthread_mutex_trylock(): failed to lock mutex (error={:?})", error);

@@ -75,8 +75,11 @@ pub unsafe extern "C" fn stpncpy(
 
     // Copy bytes from src until null terminator or n bytes.
     while i < n {
-        let c: c_char = *src.add(i);
-        *dest.add(i) = c;
+        // SAFETY: the caller guarantees that `src` is a valid C string, and the loop stops at its
+        // terminator.
+        let c: c_char = unsafe { *src.add(i) };
+        // SAFETY: `i < n`, and the caller guarantees that `dest` is writable for `n` bytes.
+        unsafe { *dest.add(i) = c };
         if c == 0 {
             break;
         }
@@ -85,11 +88,13 @@ pub unsafe extern "C" fn stpncpy(
 
     // The end pointer is the position of the first null byte written, or dest + n when src is at
     // least n bytes long (no null byte was written).
-    let end: *mut c_char = dest.add(i);
+    // SAFETY: `i <= n`, so the result is at most one byte past the `n` bytes at `dest`.
+    let end: *mut c_char = unsafe { dest.add(i) };
 
     // Pad the remainder of the buffer with null bytes.
     while i < n {
-        *dest.add(i) = 0 as c_char;
+        // SAFETY: `i < n`, and the caller guarantees that `dest` is writable for `n` bytes.
+        unsafe { *dest.add(i) = 0 as c_char };
         i += 1;
     }
 

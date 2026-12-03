@@ -6,9 +6,9 @@
 //==================================================================================================
 
 use crate::{
-    streams::FILE,
     EOF,
     SEEK_CUR,
+    streams::FILE,
 };
 use ::sysapi::{
     errno::{
@@ -51,7 +51,7 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fseeko(stream: *mut FILE, offset: off_t, whence: c_int) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t;
     }
 
@@ -59,29 +59,36 @@ pub unsafe extern "C" fn fseeko(stream: *mut FILE, offset: off_t, whence: c_int)
         return -1;
     }
 
-    let offset: off_t = if whence == SEEK_CUR && (*stream).ungetc_buf != EOF {
+    // SAFETY: `stream` is not null, and the caller guarantees that it points to a valid `FILE`.
+    let offset: off_t = if whence == SEEK_CUR && unsafe { (*stream).ungetc_buf } != EOF {
         match offset.checked_sub(1) {
             Some(offset) => offset,
             None => {
                 unsafe { *__errno_location() = EOVERFLOW };
-                (*stream).error = 1;
+                // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+                unsafe { (*stream).error = 1 };
                 return EOF;
             },
         }
     } else {
         offset
     };
-    let fd: c_int = (*stream).fd;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    let fd: c_int = unsafe { (*stream).fd };
     // SAFETY: fd comes from a valid FILE, offset and whence are caller-provided.
     let ret: off_t = unsafe { lseek(fd, offset, whence) };
     if ret < 0 {
-        (*stream).error = 1;
+        // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+        unsafe { (*stream).error = 1 };
         return -1;
     }
 
     // A successful seek clears the end-of-file indicator and the push-back buffer.
-    (*stream).eof = 0;
-    (*stream).ungetc_buf = -1;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    unsafe {
+        (*stream).eof = 0;
+        (*stream).ungetc_buf = -1;
+    }
 
     0
 }

@@ -9,12 +9,12 @@
 use std::sync::Arc;
 
 use nanvix_shim_core::{
-    runtime::WorkloadRuntime,
     NanvixRuntimeConfig,
+    runtime::WorkloadRuntime,
 };
 use nanvix_shim_proto::args::{
-    parse_args,
     Action,
+    parse_args,
 };
 
 fn build_runtime(id: &str) -> Arc<dyn WorkloadRuntime> {

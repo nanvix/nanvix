@@ -6,14 +6,14 @@
 //==================================================================================================
 
 use crate::wchar_t::{
+    WEOF,
     wchar_t,
     wint_t,
-    WEOF,
 };
 use ::libc_stdio::{
+    FILE,
     fputc::fputc,
     stdout,
-    FILE,
 };
 use ::sysapi::{
     errno::{
@@ -77,8 +77,11 @@ pub unsafe extern "C" fn fputwc(wc: wchar_t, stream: *mut FILE) -> wint_t {
         return WEOF;
     }
 
-    if (*stream).orientation == 0 {
-        (*stream).orientation = 1;
+    // SAFETY: `stream` is not null, and the caller guarantees that it points to a valid `FILE`.
+    unsafe {
+        if (*stream).orientation == 0 {
+            (*stream).orientation = 1;
+        }
     }
 
     // The C/POSIX locale is single-byte: only wide characters in 0..=255 have a representation.

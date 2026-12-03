@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 use super::{
-    walk,
     Adapter,
     Component::{
         self,
@@ -28,12 +27,13 @@ use super::{
         NotDirectory,
         TooManySymlinks,
     },
+    walk,
 };
+use Call::*;
 use core::{
     array::IntoIter,
     cell::RefCell,
 };
-use Call::*;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Fault {

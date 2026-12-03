@@ -20,8 +20,8 @@
 //==================================================================================================
 
 use super::{
-    path_cache::PathCache,
     Mount,
+    path_cache::PathCache,
 };
 use crate::path::AnchoredPath;
 use ::alloc::{

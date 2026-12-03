@@ -49,7 +49,7 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fputs(s: *const c_char, stream: *mut FILE) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
     }
 
@@ -57,7 +57,8 @@ pub unsafe extern "C" fn fputs(s: *const c_char, stream: *mut FILE) -> c_int {
         return -1;
     }
 
-    let fd: c_int = (*stream).fd;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    let fd: c_int = unsafe { (*stream).fd };
 
     // Compute string length.
     let mut len: usize = 0;
@@ -83,7 +84,8 @@ pub unsafe extern "C" fn fputs(s: *const c_char, stream: *mut FILE) -> c_int {
         // A negative return is an error; a zero return makes no forward progress. In either case
         // POSIX requires the stream's error indicator to be set and EOF returned.
         if ret <= 0 {
-            (*stream).error = 1;
+            // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+            unsafe { (*stream).error = 1 };
             return -1;
         }
         offset += ret as usize;
@@ -118,5 +120,7 @@ pub unsafe extern "C" fn fputs(s: *const c_char, stream: *mut FILE) -> c_int {
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fputs_unlocked(s: *const c_char, stream: *mut FILE) -> c_int {
-    fputs(s, stream)
+    // SAFETY: the caller upholds the safety contract of `fputs()`, which is this
+    // function's contract.
+    unsafe { fputs(s, stream) }
 }

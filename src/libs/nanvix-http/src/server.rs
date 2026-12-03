@@ -13,9 +13,9 @@
 //==================================================================================================
 
 use crate::{
+    StandaloneState,
     client::HttpClient,
     signal::ShutdownSignal,
-    StandaloneState,
 };
 use ::anyhow::Result;
 use ::hyper::server::conn::http1;

@@ -84,12 +84,13 @@ fn test_insert_maintains_order() {
 #[test]
 fn test_insert_duplicate_replaces() {
     let mut sv: SortedVec<KeyValue> = SortedVec::new();
-    assert!(sv
-        .insert(KeyValue {
+    assert!(
+        sv.insert(KeyValue {
             key: 10,
             payload: "first",
         })
-        .is_none());
+        .is_none()
+    );
     let old: Option<KeyValue> = sv.insert(KeyValue {
         key: 10,
         payload: "second",

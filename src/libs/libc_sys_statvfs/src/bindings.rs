@@ -54,7 +54,8 @@ use ::syslog::trace_libcall;
 #[trace_libcall]
 pub unsafe extern "C" fn statvfs(_path: *const c_char, _buf: *mut statvfs_t) -> c_int {
     ::syslog::debug!("statvfs(): not implemented");
-    *__errno_location() = ErrorCode::InvalidSysCall.get();
+    // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+    unsafe { *__errno_location() = ErrorCode::InvalidSysCall.get() };
     -1
 }
 
@@ -89,6 +90,7 @@ pub unsafe extern "C" fn statvfs(_path: *const c_char, _buf: *mut statvfs_t) -> 
 #[trace_libcall]
 pub unsafe extern "C" fn fstatvfs(_fd: c_int, _buf: *mut statvfs_t) -> c_int {
     ::syslog::debug!("fstatvfs(): not implemented");
-    *__errno_location() = ErrorCode::InvalidSysCall.get();
+    // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+    unsafe { *__errno_location() = ErrorCode::InvalidSysCall.get() };
     -1
 }

@@ -68,7 +68,9 @@ pub unsafe extern "C" fn strlcpy(
 
     // Calculate strlen(src) using c_size_t to avoid usize->c_size_t cast.
     let mut src_len: c_size_t = 0;
-    while *src.add(src_len as usize) != 0 {
+    // SAFETY: the caller guarantees that `src` is a valid C string, and the loop stops at its
+    // terminator.
+    while unsafe { *src.add(src_len as usize) != 0 } {
         src_len += 1;
     }
 
@@ -80,10 +82,13 @@ pub unsafe extern "C" fn strlcpy(
         };
         let mut i: usize = 0;
         while i < copy_len {
-            *dest.add(i) = *src.add(i);
+            // SAFETY: `i < copy_len`, where `copy_len <= src_len` and `copy_len < size`, so both
+            // accesses stay within their buffers.
+            unsafe { *dest.add(i) = *src.add(i) };
             i += 1;
         }
-        *dest.add(copy_len) = 0 as c_char;
+        // SAFETY: `copy_len < size`, so the terminator fits in the `size` bytes at `dest`.
+        unsafe { *dest.add(copy_len) = 0 as c_char };
     }
 
     src_len

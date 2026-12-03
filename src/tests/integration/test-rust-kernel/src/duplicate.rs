@@ -18,8 +18,8 @@ use ::alloc::alloc::Layout;
 use ::arch::mem::PAGE_SIZE;
 use ::core::{
     sync::atomic::{
-        AtomicU32,
         AtomicU8,
+        AtomicU32,
         Ordering,
     },
     time::Duration,
@@ -527,7 +527,7 @@ fn exercise_mutex_condvar(write_value: u8) -> Result<u8, Error> {
             return Err(Error::new(
                 ErrorCode::OperationNotPermitted,
                 "wait_cond returned without a signal; expected a timeout",
-            ))
+            ));
         },
     }
 

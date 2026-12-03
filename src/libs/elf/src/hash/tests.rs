@@ -163,7 +163,7 @@ fn rejects_truncated_tables() {
     let mut sysv: Vec<u8> = Vec::new();
     sysv.extend_from_slice(&4u32.to_le_bytes()); // nbucket
     sysv.extend_from_slice(&4u32.to_le_bytes()); // nchain
-                                                 // SAFETY: pointer/len describe a real (too-small) allocation.
+    // SAFETY: pointer/len describe a real (too-small) allocation.
     assert!(unsafe { SysvHashTable::from_raw_parts(sysv.as_ptr(), sysv.len()) }.is_none());
 
     // GNU: a header that is too short is rejected.

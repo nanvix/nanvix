@@ -2,11 +2,11 @@
 // Licensed under the MIT License.
 
 use super::{
+    Cursor,
+    Input,
     digit_value,
     is_space,
     vsscanf,
-    Cursor,
-    Input,
 };
 use ::std::vec::Vec;
 use ::sysapi::ffi::{

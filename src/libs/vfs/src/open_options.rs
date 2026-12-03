@@ -8,8 +8,8 @@
 //==================================================================================================
 
 use crate::file::{
-    open_with_options,
     File,
+    open_with_options,
 };
 use ::fat32::Fat32Error;
 

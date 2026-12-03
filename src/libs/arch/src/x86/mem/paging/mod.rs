@@ -62,9 +62,12 @@ pub const NUM_HIERARCHY_PAGES: usize = 1;
 ///
 #[inline]
 pub unsafe fn invlpg(vaddr: usize) {
-    core::arch::asm!(
-        "invlpg ({0})",
-        in(reg) vaddr,
-        options(nostack, preserves_flags, att_syntax)
-    );
+    // SAFETY: the caller guarantees that this code runs in kernel mode (ring 0).
+    unsafe {
+        core::arch::asm!(
+            "invlpg ({0})",
+            in(reg) vaddr,
+            options(nostack, preserves_flags, att_syntax)
+        );
+    }
 }

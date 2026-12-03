@@ -52,25 +52,32 @@ use ::sysapi::ffi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn basename(path: *mut c_char) -> *mut c_char {
-    if path.is_null() || *path == 0 {
+    // SAFETY: `path` is read only when it is not null, and the caller guarantees that it then points
+    // to a valid C string.
+    if path.is_null() || unsafe { *path } == 0 {
         return dot_ptr();
     }
 
     let p: *mut c_uchar = path.cast::<c_uchar>();
-    let mut i: usize = c_len(p) - 1;
+    // SAFETY: `p` points to a valid, non-empty C string.
+    let mut i: usize = unsafe { c_len(p) } - 1;
 
     // Strip trailing slashes, but keep at least the first byte so an all-slash path stays "/".
-    while i != 0 && *p.add(i) == b'/' {
-        *p.add(i) = 0;
+    // SAFETY: `i < c_len(p)`, so `p + i` is a byte of the string.
+    while i != 0 && unsafe { *p.add(i) } == b'/' {
+        // SAFETY: same as above, and the caller allows `path` to be modified.
+        unsafe { *p.add(i) = 0 };
         i -= 1;
     }
 
     // Back up to the first byte of the final component.
-    while i != 0 && *p.add(i - 1) != b'/' {
+    // SAFETY: `0 < i < c_len(p)`, so `p + i - 1` is a byte of the string.
+    while i != 0 && unsafe { *p.add(i - 1) } != b'/' {
         i -= 1;
     }
 
-    path.add(i)
+    // SAFETY: `i < c_len(p)`, so the result points into the string.
+    unsafe { path.add(i) }
 }
 
 //==================================================================================================

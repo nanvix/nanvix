@@ -65,21 +65,28 @@ mod bindings {
         // A NULL `times` means "set both timestamps to the current time" per POSIX.
         // Forward the NULL down to utimensat(), which handles it.
         if times.is_null() {
-            return utimensat(AT_FDCWD, filename, ::core::ptr::null(), 0);
+            // SAFETY: the caller guarantees that `filename` points to a valid C string, and
+            // `utimensat()` accepts a null `times`.
+            return unsafe { utimensat(AT_FDCWD, filename, ::core::ptr::null(), 0) };
         }
 
         // Attempt to convert `times`.
         let times: [timespec; 2] = [
             timespec {
-                tv_sec: (*times).actime as time_t,
+                // SAFETY: `times` is not null, and the caller guarantees that it points to a valid
+                // `utimbuf`.
+                tv_sec: unsafe { (*times).actime } as time_t,
                 tv_nsec: 0,
             },
             timespec {
-                tv_sec: (*times).modtime as time_t,
+                // SAFETY: same as above.
+                tv_sec: unsafe { (*times).modtime } as time_t,
                 tv_nsec: 0,
             },
         ];
 
-        utimensat(AT_FDCWD, filename, times.as_ptr(), 0)
+        // SAFETY: the caller guarantees that `filename` points to a valid C string, and `times`
+        // holds two timestamps.
+        unsafe { utimensat(AT_FDCWD, filename, times.as_ptr(), 0) }
     }
 }

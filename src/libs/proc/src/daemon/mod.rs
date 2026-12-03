@@ -12,8 +12,6 @@ use self::tests::{
     send_terminal_detach_notification,
 };
 use crate::{
-    identity::ProcessIdentity,
-    message,
     ExecAckMessage,
     ForkCloneAckMessage,
     ForkSyncAckMessage,
@@ -22,6 +20,7 @@ use crate::{
     JobControlRequest,
     KillMessage,
     LookupMessage,
+    MAX_BLOCKED_WAITERS,
     ProcessManagementMessage,
     ProcessManagementMessageHeader,
     SignupMessage,
@@ -31,7 +30,8 @@ use crate::{
     WaitCancelMessage,
     WaitMessage,
     WaitTarget,
-    MAX_BLOCKED_WAITERS,
+    identity::ProcessIdentity,
+    message,
 };
 use ::alloc::{
     collections::btree_map::BTreeMap,
@@ -69,11 +69,11 @@ use ::sys::{
         Capability,
         GroupIdentifier,
         ProcessIdentifier,
-        ThreadIdentifier,
-        UserIdentifier,
         SIGCHLD,
         SIGTTIN,
         SIGTTOU,
+        ThreadIdentifier,
+        UserIdentifier,
     },
 };
 

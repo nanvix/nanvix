@@ -86,9 +86,11 @@ fn reads_only_the_device_directory() {
     let names: Vec<&str> = entries.iter().map(DirEntry::name).collect();
     assert_eq!(names, ["null", "tty", "console", "stdin", "stdout", "stderr"]);
     assert!(entries[..3].iter().all(DirEntry::is_character_device));
-    assert!(entries[3..]
-        .iter()
-        .all(|entry| entry.is_descriptor_alias() && !entry.is_character_device()));
+    assert!(
+        entries[3..]
+            .iter()
+            .all(|entry| entry.is_descriptor_alias() && !entry.is_character_device())
+    );
     assert_eq!(read_dir(DevicePath::Null), Err(Fat32Error::NotADirectory));
     assert_eq!(read_dir(DevicePath::Alias(DescriptorAlias::Stdin)), Err(Fat32Error::NotADirectory));
     assert_eq!(read_dir(DevicePath::Missing), Err(Fat32Error::NotFound));

@@ -20,11 +20,7 @@ use ::sysapi::{
 /// Folds an ASCII upper-case byte to lower case.
 #[inline]
 fn to_lower(b: u8) -> u8 {
-    if b.is_ascii_uppercase() {
-        b + 32
-    } else {
-        b
-    }
+    if b.is_ascii_uppercase() { b + 32 } else { b }
 }
 
 //==================================================================================================
@@ -56,8 +52,12 @@ pub unsafe extern "C" fn strncasecmp(s1: *const c_char, s2: *const c_char, n: c_
 
     let mut i: c_size_t = 0;
     while i < n {
-        let ca: u8 = to_lower(*s1.add(i as usize) as u8);
-        let cb: u8 = to_lower(*s2.add(i as usize) as u8);
+        // SAFETY: the caller guarantees that `s1` is a valid C string, and `i` has not passed its
+        // terminator.
+        let ca: u8 = unsafe { to_lower(*s1.add(i as usize) as u8) };
+        // SAFETY: the caller guarantees that `s2` is a valid C string, and `i` has not passed its
+        // terminator.
+        let cb: u8 = unsafe { to_lower(*s2.add(i as usize) as u8) };
         if ca != cb {
             return c_int::from(ca) - c_int::from(cb);
         }

@@ -6,7 +6,7 @@ name = "bump-allocator"
 version.workspace = true
 license-file.workspace = true
 authors.workspace = true
-edition.workspace = true
+edition = "2024"
 description = "Generic fixed-size bump allocator"
 homepage.workspace = true
 

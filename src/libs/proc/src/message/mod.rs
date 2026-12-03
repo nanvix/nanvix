@@ -47,11 +47,11 @@ use ::sys::{
     },
     ipc::{
         Message,
+        REQUEST_IDENTIFIER_OFFSET,
+        REQUEST_IDENTIFIER_PREFIX_SIZE,
         RequestIdentifier,
         SystemMessage,
         SystemMessageHeader,
-        REQUEST_IDENTIFIER_OFFSET,
-        REQUEST_IDENTIFIER_PREFIX_SIZE,
     },
 };
 

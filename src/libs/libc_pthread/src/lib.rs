@@ -111,7 +111,8 @@ pub unsafe extern "C" fn pthread_attr_getdetachstate(
     }
 
     // Store the detach state.
-    *detachstate = (*attr).detachstate;
+    // SAFETY: the caller guarantees that `detachstate` and `attr` are valid.
+    unsafe { *detachstate = (*attr).detachstate };
 
     0
 }
@@ -162,7 +163,8 @@ pub unsafe extern "C" fn pthread_attr_getguardsize(
     }
 
     // Store the guard size.
-    *guardsize = (*attr).guardsize;
+    // SAFETY: the caller guarantees that `guardsize` and `attr` are valid.
+    unsafe { *guardsize = (*attr).guardsize };
 
     0
 }
@@ -213,7 +215,8 @@ pub unsafe extern "C" fn pthread_attr_getschedparam(
     }
 
     // Store the scheduling parameter.
-    *param = (*attr).schedparam;
+    // SAFETY: the caller guarantees that `param` and `attr` are valid.
+    unsafe { *param = (*attr).schedparam };
 
     0
 }
@@ -264,7 +267,8 @@ pub unsafe extern "C" fn pthread_attr_getstackaddr(
     }
 
     // Store the stack address.
-    *stackaddr = (*attr).stackaddr;
+    // SAFETY: the caller guarantees that `stackaddr` and `attr` are valid.
+    unsafe { *stackaddr = (*attr).stackaddr };
 
     0
 }
@@ -315,7 +319,8 @@ pub unsafe extern "C" fn pthread_attr_getstacksize(
     }
 
     // Store the stack size.
-    *stacksize = (*attr).stacksize;
+    // SAFETY: the caller guarantees that `stacksize` and `attr` are valid.
+    unsafe { *stacksize = (*attr).stacksize };
 
     0
 }
@@ -385,11 +390,7 @@ pub extern "C" fn pthread_exit(retval: *mut c_void) -> ! {
 #[unsafe(no_mangle)]
 #[trace_libcall]
 pub extern "C" fn pthread_equal(thread1: pthread_t, thread2: pthread_t) -> c_int {
-    if thread1 == thread2 {
-        1
-    } else {
-        0
-    }
+    if thread1 == thread2 { 1 } else { 0 }
 }
 
 //==================================================================================================
@@ -820,7 +821,8 @@ pub unsafe extern "C" fn pthread_attr_setdetachstate(
     }
 
     // Store the detach state.
-    (*attr).detachstate = detachstate;
+    // SAFETY: the caller guarantees that `attr` points to a valid `pthread_attr_t`.
+    unsafe { (*attr).detachstate = detachstate };
 
     0
 }
@@ -864,7 +866,8 @@ pub unsafe extern "C" fn pthread_attr_setguardsize(
     }
 
     // Store the guard size.
-    (*attr).guardsize = guardsize;
+    // SAFETY: the caller guarantees that `attr` points to a valid `pthread_attr_t`.
+    unsafe { (*attr).guardsize = guardsize };
 
     0
 }
@@ -915,7 +918,8 @@ pub unsafe extern "C" fn pthread_attr_setschedparam(
     }
 
     // Store the scheduling parameters.
-    (*attr).schedparam = *param;
+    // SAFETY: the caller guarantees that `attr` and `param` are valid.
+    unsafe { (*attr).schedparam = *param };
 
     0
 }
@@ -975,7 +979,8 @@ pub unsafe extern "C" fn pthread_attr_setstack(
     }
 
     // Check if `attr` was initialized.
-    if (*attr).is_initialized == 0 {
+    // SAFETY: the caller guarantees that `attr` points to a valid `pthread_attr_t`.
+    if unsafe { (*attr).is_initialized == 0 } {
         ::syslog::warn!("pthread_attr_setstack(): attribute object was not initialized");
         return ErrorCode::InvalidArgument.get();
     }
@@ -1013,8 +1018,11 @@ pub unsafe extern "C" fn pthread_attr_setstack(
     }
 
     // Store the stack attributes.
-    (*attr).stackaddr = stackaddr;
-    (*attr).stacksize = stacksize;
+    // SAFETY: the caller guarantees that `attr` points to a valid `pthread_attr_t`.
+    unsafe {
+        (*attr).stackaddr = stackaddr;
+        (*attr).stacksize = stacksize;
+    }
 
     0
 }

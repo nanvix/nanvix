@@ -54,7 +54,7 @@ pub unsafe extern "C" fn vasprintf(
     fmt: *const c_char,
     ap: VaList<'_>,
 ) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn malloc(size: c_size_t) -> *mut c_void;
         fn free(ptr: *mut c_void);
     }
@@ -87,6 +87,7 @@ pub unsafe extern "C" fn vasprintf(
         return -1;
     }
 
-    *strp = out;
+    // SAFETY: `strp` is not null, and the caller guarantees that it points to a writable pointer.
+    unsafe { *strp = out };
     ret
 }

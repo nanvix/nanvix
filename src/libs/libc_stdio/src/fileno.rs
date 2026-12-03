@@ -40,7 +40,8 @@ pub unsafe extern "C" fn fileno(stream: *mut FILE) -> c_int {
         return -1;
     }
 
-    (*stream).fd
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    unsafe { (*stream).fd }
 }
 
 ///
@@ -68,5 +69,7 @@ pub unsafe extern "C" fn fileno(stream: *mut FILE) -> c_int {
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fileno_unlocked(stream: *mut FILE) -> c_int {
-    fileno(stream)
+    // SAFETY: the caller upholds the safety contract of `fileno()`, which is this
+    // function's contract.
+    unsafe { fileno(stream) }
 }

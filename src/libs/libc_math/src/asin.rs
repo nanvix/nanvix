@@ -50,11 +50,7 @@ pub extern "C" fn asin(x: f64) -> f64 {
         let half: f64 = (1.0 - abs_x) * 0.5;
         let s: f64 = crate::sqrt::sqrt(half);
         let result: f64 = FRAC_PI_2 - 2.0 * crate::atan::atan(s / crate::sqrt::sqrt(1.0 - half));
-        if x < 0.0 {
-            -result
-        } else {
-            result
-        }
+        if x < 0.0 { -result } else { result }
     }
 }
 

@@ -29,7 +29,15 @@ use ::core::arch;
 /// - It does not check whether writing an 8-bit value to the specified port is allowed.
 ///
 pub unsafe fn out8(port: u16, val: u8) {
-    arch::asm!("out dx, al", in("dx") port, in("al") val, options(preserves_flags, nomem, nostack));
+    // SAFETY: the caller guarantees that `port` is valid and accepts 8-bit writes.
+    unsafe {
+        arch::asm!(
+            "out dx, al",
+            in("dx") port,
+            in("al") val,
+            options(preserves_flags, nomem, nostack)
+        );
+    }
 }
 
 ///
@@ -50,7 +58,15 @@ pub unsafe fn out8(port: u16, val: u8) {
 /// - It does not check whether writing a 16-bit value to the specified port is allowed.
 ///
 pub unsafe fn out16(port: u16, val: u16) {
-    arch::asm!("out dx, ax", in("dx") port, in("ax") val, options(preserves_flags, nomem, nostack));
+    // SAFETY: the caller guarantees that `port` is valid and accepts 16-bit writes.
+    unsafe {
+        arch::asm!(
+            "out dx, ax",
+            in("dx") port,
+            in("ax") val,
+            options(preserves_flags, nomem, nostack)
+        );
+    }
 }
 
 ///
@@ -72,7 +88,15 @@ pub unsafe fn out16(port: u16, val: u16) {
 ///
 #[allow(dead_code)]
 pub unsafe fn out32(port: u16, val: u32) {
-    arch::asm!("out dx, eax", in("dx") port, in("eax") val, options(preserves_flags, nomem, nostack));
+    // SAFETY: the caller guarantees that `port` is valid and accepts 32-bit writes.
+    unsafe {
+        arch::asm!(
+            "out dx, eax",
+            in("dx") port,
+            in("eax") val,
+            options(preserves_flags, nomem, nostack)
+        );
+    }
 }
 
 ///
@@ -97,7 +121,15 @@ pub unsafe fn out32(port: u16, val: u32) {
 ///
 pub unsafe fn in8(port: u16) -> u8 {
     let ret: u8;
-    arch::asm!("in al, dx", out("al") ret, in("dx") port, options(preserves_flags, nomem, nostack));
+    // SAFETY: the caller guarantees that `port` is valid and allows 8-bit reads.
+    unsafe {
+        arch::asm!(
+            "in al, dx",
+            out("al") ret,
+            in("dx") port,
+            options(preserves_flags, nomem, nostack)
+        );
+    }
     ret
 }
 
@@ -123,7 +155,15 @@ pub unsafe fn in8(port: u16) -> u8 {
 ///
 pub unsafe fn in16(port: u16) -> u16 {
     let ret: u16;
-    arch::asm!("in eax, dx", out("eax") ret, in("dx") port, options(preserves_flags, nomem, nostack));
+    // SAFETY: the caller guarantees that `port` is valid and allows 16-bit reads.
+    unsafe {
+        arch::asm!(
+            "in eax, dx",
+            out("eax") ret,
+            in("dx") port,
+            options(preserves_flags, nomem, nostack)
+        );
+    }
     ret
 }
 
@@ -150,7 +190,15 @@ pub unsafe fn in16(port: u16) -> u16 {
 #[allow(dead_code)]
 pub unsafe fn in32(port: u16) -> u32 {
     let ret: u32;
-    arch::asm!("in eax, dx", out("eax") ret, in("dx") port, options(preserves_flags, nomem, nostack));
+    // SAFETY: the caller guarantees that `port` is valid and allows 32-bit reads.
+    unsafe {
+        arch::asm!(
+            "in eax, dx",
+            out("eax") ret,
+            in("dx") port,
+            options(preserves_flags, nomem, nostack)
+        );
+    }
     ret
 }
 

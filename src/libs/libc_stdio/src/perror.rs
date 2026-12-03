@@ -55,26 +55,32 @@ const STDERR_FD: c_int = 2;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn perror(s: *const c_char) {
-    extern "C" {
+    unsafe extern "C" {
         fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
     }
 
     // Write prefix string if provided.
     if !s.is_null() {
-        let first_byte: c_char = *s;
+        // SAFETY: `s` is not null, and the caller guarantees that it points to a valid C string.
+        let first_byte: c_char = unsafe { *s };
         if first_byte != 0 {
             // Compute string length.
             let mut len: usize = 0;
-            while *s.add(len) != 0 {
+            // SAFETY: the scan stops at the null terminator of the valid C string `s`.
+            while unsafe { *s.add(len) } != 0 {
                 len += 1;
             }
-            let _ = write(STDERR_FD, s.cast::<c_void>(), len as c_size_t);
+            // SAFETY: `s` points to `len` readable bytes.
+            let _ = unsafe { write(STDERR_FD, s.cast::<c_void>(), len as c_size_t) };
             let sep: &[u8] = b": ";
-            let _ = write(STDERR_FD, sep.as_ptr().cast::<c_void>(), sep.len() as c_size_t);
+            // SAFETY: `sep` points to `sep.len()` readable bytes.
+            let _ =
+                unsafe { write(STDERR_FD, sep.as_ptr().cast::<c_void>(), sep.len() as c_size_t) };
         }
     }
 
     // Write a generic error message (errno-to-string mapping is not available in no_std).
     let msg: &[u8] = b"error\n";
-    let _ = write(STDERR_FD, msg.as_ptr().cast::<c_void>(), msg.len() as c_size_t);
+    // SAFETY: `msg` points to `msg.len()` readable bytes.
+    let _ = unsafe { write(STDERR_FD, msg.as_ptr().cast::<c_void>(), msg.len() as c_size_t) };
 }

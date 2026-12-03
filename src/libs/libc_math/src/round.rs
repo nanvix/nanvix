@@ -19,11 +19,7 @@ pub extern "C" fn round(x: f64) -> f64 {
     let t: f64 = crate::trunc::trunc(x);
     let d: f64 = crate::fabs::fabs(x - t);
     if d >= 0.5 {
-        if x > 0.0 {
-            t + 1.0
-        } else {
-            t - 1.0
-        }
+        if x > 0.0 { t + 1.0 } else { t - 1.0 }
     } else {
         t
     }

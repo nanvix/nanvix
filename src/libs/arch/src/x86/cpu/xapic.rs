@@ -659,10 +659,12 @@ impl Xapic {
     }
 
     pub unsafe fn read(&self, reg: u32) -> u32 {
-        self.0.add(reg as usize).read_volatile()
+        // SAFETY: the caller guarantees that `reg` is a valid register of the mapped xAPIC.
+        unsafe { self.0.add(reg as usize).read_volatile() }
     }
 
     pub unsafe fn write(&self, reg: u32, value: u32) {
-        self.0.add(reg as usize).write_volatile(value)
+        // SAFETY: the caller guarantees that `reg` is a valid register of the mapped xAPIC.
+        unsafe { self.0.add(reg as usize).write_volatile(value) }
     }
 }

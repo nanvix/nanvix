@@ -59,12 +59,18 @@ pub unsafe extern "C" fn strspn(s: *const c_char, accept: *const c_char) -> c_si
     );
 
     let mut count: c_size_t = 0;
-    while *s.add(count as usize) != 0 {
-        let ch: c_char = *s.add(count as usize);
+    // SAFETY: the caller guarantees that `s` is a valid C string, and the loop stops at its
+    // terminator.
+    while unsafe { *s.add(count as usize) != 0 } {
+        // SAFETY: this byte was just read by the loop condition.
+        let ch: c_char = unsafe { *s.add(count as usize) };
         let mut found: bool = false;
         let mut a: usize = 0;
-        while *accept.add(a) != 0 {
-            if ch == *accept.add(a) {
+        // SAFETY: the caller guarantees that `accept` is a valid C string, and the loop stops at
+        // its terminator.
+        while unsafe { *accept.add(a) != 0 } {
+            // SAFETY: this byte was just read by the loop condition.
+            if unsafe { ch == *accept.add(a) } {
                 found = true;
                 break;
             }

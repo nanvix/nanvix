@@ -44,11 +44,7 @@ pub extern "C" fn asinf(x: f32) -> f32 {
         let s: f32 = crate::sqrtf::sqrtf(half);
         let result: f32 =
             FRAC_PI_2 - 2.0 * crate::atanf::atanf(s / crate::sqrtf::sqrtf(1.0 - half));
-        if x < 0.0 {
-            -result
-        } else {
-            result
-        }
+        if x < 0.0 { -result } else { result }
     }
 }
 

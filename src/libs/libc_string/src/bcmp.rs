@@ -40,7 +40,8 @@ pub unsafe extern "C" fn bcmp(s1: *const c_void, s2: *const c_void, n: c_size_t)
     let b: *const u8 = s2.cast::<u8>();
     let mut i: c_size_t = 0;
     while i < n {
-        if *a.add(i as usize) != *b.add(i as usize) {
+        // SAFETY: `i < n`, and the caller guarantees that `s1` and `s2` are readable for `n` bytes.
+        if unsafe { *a.add(i as usize) != *b.add(i as usize) } {
             return 1;
         }
         i += 1;

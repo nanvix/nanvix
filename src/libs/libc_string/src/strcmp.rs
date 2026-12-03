@@ -64,8 +64,12 @@ pub unsafe extern "C" fn strcmp(s1: *const c_char, s2: *const c_char) -> c_int {
     let b: *const c_uchar = s2.cast::<c_uchar>();
     let mut i: usize = 0;
     loop {
-        let va: c_uchar = *a.add(i);
-        let vb: c_uchar = *b.add(i);
+        // SAFETY: the caller guarantees that `s1` is a valid C string, and `i` has not passed its
+        // terminator.
+        let va: c_uchar = unsafe { *a.add(i) };
+        // SAFETY: the caller guarantees that `s2` is a valid C string, and `i` has not passed its
+        // terminator.
+        let vb: c_uchar = unsafe { *b.add(i) };
         if va != vb {
             return (va as c_int) - (vb as c_int);
         }

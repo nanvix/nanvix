@@ -39,12 +39,12 @@ mod path;
 pub use crate::{
     error::Fat32Error,
     fat::{
+        FAT_EPOCH_SECS,
         Fat,
         FatFile,
         RawMemoryStorage,
         ReadOnlyFatFile,
         ReadOnlyMemoryStorage,
-        FAT_EPOCH_SECS,
     },
     path::FatResolvedPath,
 };

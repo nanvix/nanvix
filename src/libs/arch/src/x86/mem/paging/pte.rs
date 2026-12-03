@@ -11,6 +11,7 @@ use crate::{
         paging::TableEntry,
     },
     x86::mem::paging::{
+        PteWord,
         flags::{
             AccessedFlag,
             CopyOnWriteFlag,
@@ -22,7 +23,6 @@ use crate::{
             UserSupervisorFlag,
         },
         frame::FrameNumber,
-        PteWord,
     },
 };
 

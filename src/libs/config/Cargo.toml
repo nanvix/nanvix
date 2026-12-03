@@ -6,7 +6,7 @@ name = "config"
 version.workspace = true
 license-file.workspace = true
 authors.workspace = true
-edition.workspace = true
+edition = "2024"
 description = "Configuration and constants for Nanvix"
 homepage.workspace = true
 

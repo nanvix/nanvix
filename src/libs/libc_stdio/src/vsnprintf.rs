@@ -6,11 +6,11 @@
 //==================================================================================================
 
 use crate::format_engine::{
-    format_core,
     ArgSource,
     BufWriter,
     VecWriter,
     WriteTarget,
+    format_core,
 };
 use ::core::ffi::VaList;
 use ::sysapi::{

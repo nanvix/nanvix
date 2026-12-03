@@ -11,8 +11,6 @@ use crate::{
     regexec::regexec,
     regfree::regfree,
     types::{
-        regex_t,
-        regmatch_t,
         REG_EESCAPE,
         REG_EXTENDED,
         REG_ICASE,
@@ -22,6 +20,8 @@ use crate::{
         REG_NOMATCH,
         REG_NOTBOL,
         REG_NOTEOL,
+        regex_t,
+        regmatch_t,
     },
 };
 use ::std::{

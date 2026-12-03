@@ -67,13 +67,17 @@ pub unsafe extern "C" fn strlcat(
 
     // Find current length of dest (up to size), using c_size_t to avoid truncation casts.
     let mut dest_len: c_size_t = 0;
-    while (dest_len as usize) < size && *dest.add(dest_len as usize) != 0 {
+    // SAFETY: `dest_len < size`, and the caller guarantees that `dest` is readable for `size`
+    // bytes.
+    while (dest_len as usize) < size && unsafe { *dest.add(dest_len as usize) != 0 } {
         dest_len += 1;
     }
 
     // Calculate strlen(src).
     let mut src_len: c_size_t = 0;
-    while *src.add(src_len as usize) != 0 {
+    // SAFETY: the caller guarantees that `src` is a valid C string, and the loop stops at its
+    // terminator.
+    while unsafe { *src.add(src_len as usize) != 0 } {
         src_len += 1;
     }
 
@@ -91,10 +95,13 @@ pub unsafe extern "C" fn strlcat(
     };
     let mut i: usize = 0;
     while i < copy_len {
-        *dest.add((dest_len as usize) + i) = *src.add(i);
+        // SAFETY: `i < copy_len`, where `copy_len <= src_len` and `dest_len + copy_len < size`, so
+        // both accesses stay within their buffers.
+        unsafe { *dest.add((dest_len as usize) + i) = *src.add(i) };
         i += 1;
     }
-    *dest.add((dest_len as usize) + copy_len) = 0 as c_char;
+    // SAFETY: `dest_len + copy_len < size`, so the terminator fits in the `size` bytes at `dest`.
+    unsafe { *dest.add((dest_len as usize) + copy_len) = 0 as c_char };
 
     dest_len + src_len
 }

@@ -6,8 +6,8 @@
 //==================================================================================================
 
 use crate::{
-    streams::FILE,
     EOF,
+    streams::FILE,
 };
 use ::sysapi::ffi::c_int;
 
@@ -47,15 +47,18 @@ pub unsafe extern "C" fn ungetc(c: c_int, stream: *mut FILE) -> c_int {
     }
 
     // Only one character of push-back is supported.
-    if (*stream).ungetc_buf != -1 {
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    if unsafe { (*stream).ungetc_buf != -1 } {
         return EOF;
     }
 
     // POSIX: the pushed-back character is the value of `c` converted to `unsigned char`.
     let byte: c_int = c_int::from(c as u8);
-    (*stream).ungetc_buf = byte;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    unsafe { (*stream).ungetc_buf = byte };
     // A successful ungetc clears the end-of-file indicator.
-    (*stream).eof = 0;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    unsafe { (*stream).eof = 0 };
 
     byte
 }

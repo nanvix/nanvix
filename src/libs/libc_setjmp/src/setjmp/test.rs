@@ -3,8 +3,8 @@
 
 use super::setjmp;
 use crate::jmp_buf::{
-    jmp_buf,
     JMP_BUF_REGS,
+    jmp_buf,
 };
 use ::sysapi::ffi::c_int;
 

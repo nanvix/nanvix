@@ -5,7 +5,7 @@
 name = "net-backend"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "Platform-agnostic networking backend for Nanvix daemons"
 homepage.workspace = true

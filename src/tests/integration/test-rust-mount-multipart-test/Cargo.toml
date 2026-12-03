@@ -5,7 +5,7 @@
 name = "test-rust-mount-multipart-test"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "Regression test for nanvixd hang on multi-part hostfs ops without -mount (issue #2401)"
 homepage.workspace = true

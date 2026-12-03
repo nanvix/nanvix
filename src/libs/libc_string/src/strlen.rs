@@ -54,7 +54,9 @@ pub unsafe extern "C" fn strlen(s: *const c_char) -> c_size_t {
     let mut i: usize = 0;
 
     // Scan one byte at a time so that no memory beyond the terminating null byte is ever read.
-    while *bytes.add(i) != 0 {
+    // SAFETY: the caller guarantees that `s` is a valid C string, and the loop stops at its
+    // terminator.
+    while unsafe { *bytes.add(i) != 0 } {
         i += 1;
     }
 

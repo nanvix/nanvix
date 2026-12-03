@@ -53,11 +53,13 @@ pub unsafe extern "C" fn fgets(s: *mut c_char, size: c_int, stream: *mut FILE) -
     let mut i: usize = 0;
 
     while i < max {
-        let c: c_int = crate::fgetc::fgetc(stream);
+        // SAFETY: `stream` is not null, and the caller guarantees that it points to a valid `FILE`.
+        let c: c_int = unsafe { crate::fgetc::fgetc(stream) };
         if c == -1 {
             break;
         }
-        *s.add(i) = c as c_char;
+        // SAFETY: `i < max < size`, and the caller guarantees that `s` has room for `size` bytes.
+        unsafe { *s.add(i) = c as c_char };
         i += 1;
         if c == b'\n' as c_int {
             break;
@@ -68,7 +70,8 @@ pub unsafe extern "C" fn fgets(s: *mut c_char, size: c_int, stream: *mut FILE) -
         return core::ptr::null_mut();
     }
 
-    *s.add(i) = 0;
+    // SAFETY: `i <= max < size`, and the caller guarantees that `s` has room for `size` bytes.
+    unsafe { *s.add(i) = 0 };
     s
 }
 
@@ -103,5 +106,7 @@ pub unsafe extern "C" fn fgets_unlocked(
     size: c_int,
     stream: *mut FILE,
 ) -> *mut c_char {
-    fgets(s, size, stream)
+    // SAFETY: the caller upholds the safety contract of `fgets()`, which is this
+    // function's contract.
+    unsafe { fgets(s, size, stream) }
 }

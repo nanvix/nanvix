@@ -5,7 +5,7 @@
 name = "nanvix-shim-proto"
 description = "Shimv2 protocol layer for the Nanvix containerd shim (ttrpc Task + Sandbox services)"
 version.workspace = true
-edition.workspace = true
+edition = "2024"
 homepage.workspace = true
 authors.workspace = true
 license-file.workspace = true

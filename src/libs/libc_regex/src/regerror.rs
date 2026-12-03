@@ -6,7 +6,6 @@
 //==================================================================================================
 
 use crate::types::{
-    regex_t,
     REG_BADBR,
     REG_BADPAT,
     REG_BADRPT,
@@ -20,6 +19,7 @@ use crate::types::{
     REG_ESPACE,
     REG_ESUBREG,
     REG_NOMATCH,
+    regex_t,
 };
 use ::sysapi::ffi::{
     c_char,
@@ -82,9 +82,12 @@ pub unsafe extern "C" fn regerror(
             errbuf_size - 1
         };
         for (i, &b) in msg.iter().take(n).enumerate() {
-            *errbuf.add(i).cast::<u8>() = b;
+            // SAFETY: `i < n < errbuf_size`, and the caller guarantees that `errbuf` has room for
+            // `errbuf_size` bytes.
+            unsafe { *errbuf.add(i).cast::<u8>() = b };
         }
-        *errbuf.add(n).cast::<u8>() = 0;
+        // SAFETY: `n < errbuf_size`, as above.
+        unsafe { *errbuf.add(n).cast::<u8>() = 0 };
     }
     len + 1
 }

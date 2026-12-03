@@ -56,17 +56,9 @@ pub extern "C" fn __fpclassifyf(x: f32) -> c_int {
     let mantissa: u32 = bits & 0x007F_FFFF;
 
     if exp == 0x7F80_0000 {
-        if mantissa != 0 {
-            FP_NAN
-        } else {
-            FP_INFINITE
-        }
+        if mantissa != 0 { FP_NAN } else { FP_INFINITE }
     } else if exp == 0 {
-        if mantissa == 0 {
-            FP_ZERO
-        } else {
-            FP_SUBNORMAL
-        }
+        if mantissa == 0 { FP_ZERO } else { FP_SUBNORMAL }
     } else {
         FP_NORMAL
     }
@@ -88,17 +80,9 @@ pub extern "C" fn __fpclassifyd(x: f64) -> c_int {
     let mantissa: u64 = bits & 0x000F_FFFF_FFFF_FFFF;
 
     if exp == 0x7FF0_0000_0000_0000 {
-        if mantissa != 0 {
-            FP_NAN
-        } else {
-            FP_INFINITE
-        }
+        if mantissa != 0 { FP_NAN } else { FP_INFINITE }
     } else if exp == 0 {
-        if mantissa == 0 {
-            FP_ZERO
-        } else {
-            FP_SUBNORMAL
-        }
+        if mantissa == 0 { FP_ZERO } else { FP_SUBNORMAL }
     } else {
         FP_NORMAL
     }

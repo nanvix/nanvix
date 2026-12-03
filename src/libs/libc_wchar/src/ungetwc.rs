@@ -6,12 +6,12 @@
 //==================================================================================================
 
 use crate::wchar_t::{
-    wint_t,
     WEOF,
+    wint_t,
 };
 use ::libc_stdio::{
-    ungetc::ungetc,
     FILE,
+    ungetc::ungetc,
 };
 use ::sysapi::{
     errno::{
@@ -90,8 +90,11 @@ pub unsafe extern "C" fn ungetwc(wc: wint_t, stream: *mut FILE) -> wint_t {
         return WEOF;
     }
 
-    if (*stream).orientation == 0 {
-        (*stream).orientation = 1;
+    // SAFETY: `stream` is not null, and the caller guarantees that it points to a valid `FILE`.
+    unsafe {
+        if (*stream).orientation == 0 {
+            (*stream).orientation = 1;
+        }
     }
 
     wc

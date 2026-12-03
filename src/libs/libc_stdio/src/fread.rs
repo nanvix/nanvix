@@ -56,7 +56,7 @@ pub unsafe extern "C" fn fread(
     nmemb: c_size_t,
     stream: *mut FILE,
 ) -> c_size_t {
-    extern "C" {
+    unsafe extern "C" {
         fn read(fd: c_int, buf: *mut c_void, count: c_size_t) -> c_ssize_t;
     }
 
@@ -69,7 +69,8 @@ pub unsafe extern "C" fn fread(
     let total: usize = match (size as usize).checked_mul(nmemb as usize) {
         Some(total) => total,
         None => {
-            (*stream).error = 1;
+            // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+            unsafe { (*stream).error = 1 };
             return 0;
         },
     };
@@ -77,14 +78,20 @@ pub unsafe extern "C" fn fread(
     let mut offset: usize = 0;
 
     // Drain the push-back buffer first.
-    if (*stream).ungetc_buf != -1 {
-        *buf = (*stream).ungetc_buf as u8;
-        (*stream).ungetc_buf = -1;
+    // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+    if unsafe { (*stream).ungetc_buf != -1 } {
+        // SAFETY: `total >= 1`, and the caller guarantees that `ptr` points to `total` writable
+        // bytes and that `stream` points to a valid `FILE`.
+        unsafe {
+            *buf = (*stream).ungetc_buf as u8;
+            (*stream).ungetc_buf = -1;
+        }
         offset = 1;
     }
 
     if offset < total {
-        let fd: c_int = (*stream).fd;
+        // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+        let fd: c_int = unsafe { (*stream).fd };
         // Loop until the request is satisfied: a single `read` may return fewer
         // bytes than requested without being at end-of-file, and `fread` must
         // only report a short count on a genuine EOF or error.
@@ -93,10 +100,12 @@ pub unsafe extern "C" fn fread(
             // SAFETY: buf + offset is valid for remaining bytes, fd comes from a valid FILE.
             let ret: c_ssize_t = unsafe { read(fd, buf.add(offset).cast::<c_void>(), remaining) };
             if ret < 0 {
-                (*stream).error = 1;
+                // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+                unsafe { (*stream).error = 1 };
                 break;
             } else if ret == 0 {
-                (*stream).eof = 1;
+                // SAFETY: the caller guarantees that `stream` points to a valid `FILE`.
+                unsafe { (*stream).eof = 1 };
                 break;
             }
             offset += ret as usize;
@@ -141,5 +150,7 @@ pub unsafe extern "C" fn fread_unlocked(
     nmemb: c_size_t,
     stream: *mut FILE,
 ) -> c_size_t {
-    fread(ptr, size, nmemb, stream)
+    // SAFETY: the caller upholds the safety contract of `fread()`, which is this
+    // function's contract.
+    unsafe { fread(ptr, size, nmemb, stream) }
 }

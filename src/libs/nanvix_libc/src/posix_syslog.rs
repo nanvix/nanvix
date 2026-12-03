@@ -24,9 +24,9 @@ use ::sysapi::syslog::{
 #[cfg(all(feature = "backend-nanvix", feature = "staticlib"))]
 use ::core::{
     ffi::{
-        c_void,
         CStr,
         VaList,
+        c_void,
     },
     fmt::Write,
 };
@@ -387,7 +387,7 @@ fn emit_console(mut bytes: &[u8]) {
 
 #[cfg(all(feature = "backend-nanvix", feature = "staticlib"))]
 fn emit_stderr(bytes: &[u8]) {
-    extern "C" {
+    unsafe extern "C" {
         fn write(fd: c_int, buffer: *const c_void, count: c_size_t) -> c_ssize_t;
     }
 
@@ -440,7 +440,7 @@ unsafe fn expand_errno_specifiers(
     format: *const c_char,
     error_number: c_int,
 ) -> Option<::alloc::vec::Vec<u8>> {
-    extern "C" {
+    unsafe extern "C" {
         fn strerror(errnum: c_int) -> *mut c_char;
     }
 
@@ -504,7 +504,7 @@ impl Drop for ErrnoGuard {
 }
 
 #[cfg(all(feature = "backend-nanvix", feature = "staticlib"))]
-extern "C" {
+unsafe extern "C" {
     fn getpid() -> pid_t;
     fn time(tloc: *mut time_t) -> time_t;
 }

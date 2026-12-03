@@ -38,37 +38,40 @@ impl AcpiSdtHeader {
             return None;
         }
 
-        let sdt: AcpiSdtHeader = Self {
-            signature: [
-                (*ptr).signature[0],
-                (*ptr).signature[1],
-                (*ptr).signature[2],
-                (*ptr).signature[3],
-            ],
-            length: (*ptr).length,
-            revision: (*ptr).revision,
-            checksum: (*ptr).checksum,
-            oem_id: [
-                (*ptr).oem_id[0],
-                (*ptr).oem_id[1],
-                (*ptr).oem_id[2],
-                (*ptr).oem_id[3],
-                (*ptr).oem_id[4],
-                (*ptr).oem_id[5],
-            ],
-            oem_table_id: [
-                (*ptr).oem_table_id[0],
-                (*ptr).oem_table_id[1],
-                (*ptr).oem_table_id[2],
-                (*ptr).oem_table_id[3],
-                (*ptr).oem_table_id[4],
-                (*ptr).oem_table_id[5],
-                (*ptr).oem_table_id[6],
-                (*ptr).oem_table_id[7],
-            ],
-            oem_revision: (*ptr).oem_revision,
-            creator_id: (*ptr).creator_id,
-            creator_rev: (*ptr).creator_rev,
+        // SAFETY: the caller guarantees that `ptr` points to a readable SDT.
+        let sdt: AcpiSdtHeader = unsafe {
+            Self {
+                signature: [
+                    (*ptr).signature[0],
+                    (*ptr).signature[1],
+                    (*ptr).signature[2],
+                    (*ptr).signature[3],
+                ],
+                length: (*ptr).length,
+                revision: (*ptr).revision,
+                checksum: (*ptr).checksum,
+                oem_id: [
+                    (*ptr).oem_id[0],
+                    (*ptr).oem_id[1],
+                    (*ptr).oem_id[2],
+                    (*ptr).oem_id[3],
+                    (*ptr).oem_id[4],
+                    (*ptr).oem_id[5],
+                ],
+                oem_table_id: [
+                    (*ptr).oem_table_id[0],
+                    (*ptr).oem_table_id[1],
+                    (*ptr).oem_table_id[2],
+                    (*ptr).oem_table_id[3],
+                    (*ptr).oem_table_id[4],
+                    (*ptr).oem_table_id[5],
+                    (*ptr).oem_table_id[6],
+                    (*ptr).oem_table_id[7],
+                ],
+                oem_revision: (*ptr).oem_revision,
+                creator_id: (*ptr).creator_id,
+                creator_rev: (*ptr).creator_rev,
+            }
         };
 
         Some(sdt)
@@ -105,28 +108,31 @@ impl Rsdp {
 
         // print signature.
 
-        let rsdp: Self = Self {
-            signature: [
-                (*ptr).signature[0],
-                (*ptr).signature[1],
-                (*ptr).signature[2],
-                (*ptr).signature[3],
-                (*ptr).signature[4],
-                (*ptr).signature[5],
-                (*ptr).signature[6],
-                (*ptr).signature[7],
-            ],
-            checksum: (*ptr).checksum,
-            oemid: [
-                (*ptr).oemid[0],
-                (*ptr).oemid[1],
-                (*ptr).oemid[2],
-                (*ptr).oemid[3],
-                (*ptr).oemid[4],
-                (*ptr).oemid[5],
-            ],
-            revision: (*ptr).revision,
-            rsdt_addr: (*ptr).rsdt_addr,
+        // SAFETY: the caller guarantees that `ptr` points to a readable RSDP.
+        let rsdp: Self = unsafe {
+            Self {
+                signature: [
+                    (*ptr).signature[0],
+                    (*ptr).signature[1],
+                    (*ptr).signature[2],
+                    (*ptr).signature[3],
+                    (*ptr).signature[4],
+                    (*ptr).signature[5],
+                    (*ptr).signature[6],
+                    (*ptr).signature[7],
+                ],
+                checksum: (*ptr).checksum,
+                oemid: [
+                    (*ptr).oemid[0],
+                    (*ptr).oemid[1],
+                    (*ptr).oemid[2],
+                    (*ptr).oemid[3],
+                    (*ptr).oemid[4],
+                    (*ptr).oemid[5],
+                ],
+                revision: (*ptr).revision,
+                rsdt_addr: (*ptr).rsdt_addr,
+            }
         };
 
         if rsdp.revision != 0 {
@@ -149,6 +155,7 @@ impl Rsdp {
 ///
 /// Upon successful completion, `true` is returned. Upon failure, `false` is returned instead.
 unsafe fn do_checksum(start: *const u8, len: usize) -> bool {
-    let data = core::slice::from_raw_parts(start, len);
+    // SAFETY: the caller guarantees that `len` bytes starting at `start` are readable.
+    let data = unsafe { core::slice::from_raw_parts(start, len) };
     data.iter().fold(0u8, |acc, &x| acc.wrapping_add(x)) == 0
 }

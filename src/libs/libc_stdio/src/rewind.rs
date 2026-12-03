@@ -6,8 +6,8 @@
 //==================================================================================================
 
 use crate::{
-    streams::FILE,
     SEEK_SET,
+    streams::FILE,
 };
 
 //==================================================================================================
@@ -40,6 +40,9 @@ pub unsafe extern "C" fn rewind(stream: *mut FILE) {
         return;
     }
 
-    crate::fseek::fseek(stream, 0, SEEK_SET);
-    (*stream).error = 0;
+    // SAFETY: `stream` is not null, and the caller guarantees that it points to a valid `FILE`.
+    unsafe {
+        crate::fseek::fseek(stream, 0, SEEK_SET);
+        (*stream).error = 0;
+    }
 }

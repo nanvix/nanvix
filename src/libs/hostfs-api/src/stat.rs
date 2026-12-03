@@ -4,10 +4,10 @@
 //! Stat request and response wire format.
 
 use crate::{
+    HOSTFS_DATA_START,
+    OperationId,
     set_kind,
     set_op_id,
-    OperationId,
-    HOSTFS_DATA_START,
 };
 use ::sys::ipc::Message;
 

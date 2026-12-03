@@ -2,7 +2,6 @@
 // Licensed under the MIT License.
 
 use super::{
-    wctype,
     WCTYPE_ALNUM,
     WCTYPE_ALPHA,
     WCTYPE_BLANK,
@@ -15,6 +14,7 @@ use super::{
     WCTYPE_SPACE,
     WCTYPE_UPPER,
     WCTYPE_XDIGIT,
+    wctype,
 };
 
 #[test]

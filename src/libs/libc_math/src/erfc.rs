@@ -149,11 +149,7 @@ pub extern "C" fn erfc(x: f64) -> f64 {
         let z: f64 = f64::from_bits(ax.to_bits() & 0xffff_ffff_0000_0000); // high word only
         let r2: f64 =
             crate::exp::exp(-z * z - 0.5625) * crate::exp::exp((z - ax) * (z + ax) + r / big_s);
-        if hx > 0 {
-            r2 / ax
-        } else {
-            2.0 - r2 / ax
-        }
+        if hx > 0 { r2 / ax } else { 2.0 - r2 / ax }
     } else if hx > 0 {
         TINY_ERF * TINY_ERF
     } else {

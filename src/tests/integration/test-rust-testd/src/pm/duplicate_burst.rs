@@ -44,9 +44,9 @@
 
 use ::arch::mem::PAGE_SIZE;
 use ::proc::{
-    wait,
     WaitOutcome,
     WaitTarget,
+    wait,
 };
 use ::sys::{
     kcall::{

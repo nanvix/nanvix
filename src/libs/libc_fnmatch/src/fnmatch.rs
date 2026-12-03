@@ -330,11 +330,7 @@ unsafe fn fnmatch_internal(
             }
         }
 
-        if *s == 0 {
-            0
-        } else {
-            FNM_NOMATCH
-        }
+        if *s == 0 { 0 } else { FNM_NOMATCH }
     }
 }
 

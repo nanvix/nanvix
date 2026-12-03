@@ -62,7 +62,7 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fopen(pathname: *const c_char, mode: *const c_char) -> *mut FILE {
-    extern "C" {
+    unsafe extern "C" {
         fn open(path: *const c_char, flags: c_int, ...) -> c_int;
         fn malloc(size: c_size_t) -> *mut c_void;
         fn close(fd: c_int) -> c_int;
@@ -73,9 +73,14 @@ pub unsafe extern "C" fn fopen(pathname: *const c_char, mode: *const c_char) -> 
     }
 
     // Parse the mode string.
-    let first: u8 = *mode as u8;
-    let second: u8 = *mode.add(1) as u8;
-    let has_plus: bool = second == b'+' || (second != 0 && *mode.add(2) as u8 == b'+');
+    // SAFETY: `mode` is not null, and the caller guarantees that it points to a valid mode string,
+    // which holds at least one character before its null terminator.
+    let first: u8 = unsafe { *mode as u8 };
+    // SAFETY: same as above.
+    let second: u8 = unsafe { *mode.add(1) as u8 };
+    // SAFETY: same as above; the third byte is read only when the second one is not the null
+    // terminator.
+    let has_plus: bool = second == b'+' || (second != 0 && unsafe { *mode.add(2) as u8 } == b'+');
 
     let flags: c_int = match (first, has_plus) {
         (b'r', false) => O_RDONLY,
@@ -104,11 +109,14 @@ pub unsafe extern "C" fn fopen(pathname: *const c_char, mode: *const c_char) -> 
     }
 
     let file: *mut FILE = ptr.cast::<FILE>();
-    (*file).fd = fd;
-    (*file).eof = 0;
-    (*file).error = 0;
-    (*file).ungetc_buf = -1;
-    (*file).orientation = 0;
+    // SAFETY: `file` points to a fresh allocation of `size_of::<FILE>()` bytes from `malloc()`.
+    unsafe {
+        (*file).fd = fd;
+        (*file).eof = 0;
+        (*file).error = 0;
+        (*file).ungetc_buf = -1;
+        (*file).orientation = 0;
+    }
 
     file
 }

@@ -61,12 +61,16 @@ fn empty_is_allow_all() {
 #[test]
 fn is_allow_all_reflects_filtering() {
     assert!(HostFilter::allow_all().is_allow_all());
-    assert!(!HostFilter::from_lists(&["1.1.1.1".to_string()], &[], false)
-        .unwrap()
-        .is_allow_all());
-    assert!(!HostFilter::from_lists(&[], &["8.8.8.8".to_string()], false)
-        .unwrap()
-        .is_allow_all());
+    assert!(
+        !HostFilter::from_lists(&["1.1.1.1".to_string()], &[], false)
+            .unwrap()
+            .is_allow_all()
+    );
+    assert!(
+        !HostFilter::from_lists(&[], &["8.8.8.8".to_string()], false)
+            .unwrap()
+            .is_allow_all()
+    );
 }
 
 #[test]

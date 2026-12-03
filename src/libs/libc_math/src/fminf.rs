@@ -29,11 +29,7 @@ pub extern "C" fn fminf(x: f32, y: f32) -> f32 {
     if x.is_sign_negative() != y.is_sign_negative() {
         return if x.is_sign_negative() { x } else { y };
     }
-    if x < y {
-        x
-    } else {
-        y
-    }
+    if x < y { x } else { y }
 }
 
 //==================================================================================================

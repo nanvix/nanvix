@@ -201,19 +201,22 @@ fn readonly_epoch_never_changes() {
     }
 
     // Every modification is rejected.
-    assert!(fat
-        .open(&test_path("hello.txt"), true, true, false, true)
-        .is_err());
+    assert!(
+        fat.open(&test_path("hello.txt"), true, true, false, true)
+            .is_err()
+    );
     assert!(fat.create_new(&test_path("new.txt"), true, true).is_err());
     assert!(fat.mkdir(&test_path("newdir")).is_err());
     assert!(fat.rmdir(&test_path("subdir")).is_err());
     assert!(fat.unlink(&test_path("hello.txt")).is_err());
-    assert!(fat
-        .rename(&test_path("hello.txt"), &test_path("renamed.txt"))
-        .is_err());
-    assert!(fat
-        .set_times(&test_path("hello.txt"), Some(1_718_454_600), None)
-        .is_err());
+    assert!(
+        fat.rename(&test_path("hello.txt"), &test_path("renamed.txt"))
+            .is_err()
+    );
+    assert!(
+        fat.set_times(&test_path("hello.txt"), Some(1_718_454_600), None)
+            .is_err()
+    );
 
     assert_eq!(fat.epoch(), before, "the epoch of a read-only filesystem should not change");
 }

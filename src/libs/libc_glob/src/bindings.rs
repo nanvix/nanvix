@@ -28,7 +28,6 @@ use ::sysapi::{
         c_void,
     },
     glob::{
-        glob_t as GlobT,
         GLOB_ABORTED,
         GLOB_APPEND,
         GLOB_DOOFFS,
@@ -39,6 +38,7 @@ use ::sysapi::{
         GLOB_NOMATCH,
         GLOB_NOSORT,
         GLOB_NOSPACE,
+        glob_t as GlobT,
     },
     sys_stat::{
         file_type::S_ISDIR,
@@ -64,7 +64,7 @@ const FNM_PERIOD: c_int = 1 << 2;
 // External Functions
 //==================================================================================================
 
-extern "C" {
+unsafe extern "C" {
     fn malloc(size: c_size_t) -> *mut c_void;
     fn free(ptr: *mut c_void);
     fn opendir(dirname: *const c_char) -> *mut c_void;
@@ -161,12 +161,16 @@ fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
 ///
 /// When non-null, the returned pointer owns a `malloc()` allocation of `bytes.len() + 1` bytes.
 unsafe fn dup_to_malloc(bytes: &[u8]) -> *mut c_char {
-    let copy: *mut u8 = malloc((bytes.len() + 1) as c_size_t).cast::<u8>();
+    // SAFETY: `malloc()` has no preconditions.
+    let copy: *mut u8 = unsafe { malloc((bytes.len() + 1) as c_size_t) }.cast::<u8>();
     if copy.is_null() {
         return ptr::null_mut();
     }
-    ptr::copy_nonoverlapping(bytes.as_ptr(), copy, bytes.len());
-    *copy.add(bytes.len()) = 0;
+    // SAFETY: `copy` is a fresh `bytes.len() + 1`-byte allocation, which cannot overlap `bytes`.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), copy, bytes.len());
+        *copy.add(bytes.len()) = 0;
+    }
     copy.cast::<c_char>()
 }
 
@@ -182,13 +186,20 @@ unsafe fn dup_to_malloc(bytes: &[u8]) -> *mut c_char {
 /// `pglob` must point to a valid `glob_t`; under `GLOB_APPEND` its existing `gl_pathv` must have
 /// been produced by a previous [`glob()`] call.
 unsafe fn finalize(pglob: *mut GlobT, flags: c_int, paths: &[Vec<u8>]) -> c_int {
-    let append: bool = (flags & GLOB_APPEND) != 0 && !(*pglob).gl_pathv.is_null();
-    let old_count: usize = if append { (*pglob).gl_pathc } else { 0 };
+    // SAFETY: the caller guarantees that `pglob` points to a valid `glob_t`.
+    let append: bool = (flags & GLOB_APPEND) != 0 && !unsafe { (*pglob).gl_pathv }.is_null();
+    // SAFETY: same as above.
+    let old_count: usize = if append {
+        unsafe { (*pglob).gl_pathc }
+    } else {
+        0
+    };
     // When appending, the previous call already laid out `gl_pathv` using its own `gl_offs`, so the
     // same offset must be reused to carry those entries over correctly even if the caller did not
     // repeat `GLOB_DOOFFS` on this call. Otherwise honor `GLOB_DOOFFS` for a fresh expansion.
     let offs: usize = if append || (flags & GLOB_DOOFFS) != 0 {
-        (*pglob).gl_offs
+        // SAFETY: same as above.
+        unsafe { (*pglob).gl_offs }
     } else {
         0
     };
@@ -204,7 +215,8 @@ unsafe fn finalize(pglob: *mut GlobT, flags: c_int, paths: &[Vec<u8>]) -> c_int 
         None => return GLOB_NOSPACE,
     };
     let array: *mut *mut c_char = match slots.checked_mul(size_of::<*mut c_char>()) {
-        Some(bytes) => malloc(bytes as c_size_t).cast::<*mut c_char>(),
+        // SAFETY: `malloc()` has no preconditions.
+        Some(bytes) => unsafe { malloc(bytes as c_size_t) }.cast::<*mut c_char>(),
         None => return GLOB_NOSPACE,
     };
     if array.is_null() {
@@ -212,39 +224,56 @@ unsafe fn finalize(pglob: *mut GlobT, flags: c_int, paths: &[Vec<u8>]) -> c_int 
     }
 
     // The reserved leading slots are null pointers owned by the caller.
-    ptr::write_bytes(array, 0, offs);
+    // SAFETY: `array` holds `slots > offs` pointer slots.
+    unsafe { ptr::write_bytes(array, 0, offs) };
 
     // Carry over the pathnames from a previous call; their storage is reused, not copied.
     if append {
-        let old: *mut *mut c_char = (*pglob).gl_pathv;
-        for i in 0..old_count {
-            *array.add(offs + i) = *old.add(offs + i);
+        // SAFETY: under `GLOB_APPEND`, the caller guarantees that `gl_pathv` comes from a previous
+        // `glob()` call, so it holds `offs + old_count` slots, and `array` holds more than that.
+        unsafe {
+            let old: *mut *mut c_char = (*pglob).gl_pathv;
+            for i in 0..old_count {
+                *array.add(offs + i) = *old.add(offs + i);
+            }
         }
     }
 
     // Duplicate the new pathnames into `malloc()`ed storage.
     for (i, path) in paths.iter().enumerate() {
-        let copy: *mut c_char = dup_to_malloc(path);
+        // SAFETY: `dup_to_malloc()` has no preconditions.
+        let copy: *mut c_char = unsafe { dup_to_malloc(path) };
         if copy.is_null() {
             // Roll back the duplicates made so far before reporting the failure.
-            for j in 0..i {
-                free((*array.add(offs + old_count + j)).cast::<c_void>());
+            // SAFETY: the first `i` new slots and `array` itself were allocated with `malloc()`
+            // above, and none of them is used afterwards.
+            unsafe {
+                for j in 0..i {
+                    free((*array.add(offs + old_count + j)).cast::<c_void>());
+                }
+                free(array.cast::<c_void>());
             }
-            free(array.cast::<c_void>());
             return GLOB_NOSPACE;
         }
-        *array.add(offs + old_count + i) = copy;
+        // SAFETY: `offs + old_count + i < slots`.
+        unsafe { *array.add(offs + old_count + i) = copy };
     }
-    *array.add(offs + old_count + new_count) = ptr::null_mut();
+    // SAFETY: `offs + old_count + new_count < slots`.
+    unsafe { *array.add(offs + old_count + new_count) = ptr::null_mut() };
 
     // Release the previous pointer array; its strings were carried over above.
     if append {
-        free((*pglob).gl_pathv.cast::<c_void>());
+        // SAFETY: a previous `glob()` call allocated `gl_pathv` with `malloc()`, and it is replaced
+        // below.
+        unsafe { free((*pglob).gl_pathv.cast::<c_void>()) };
     }
 
-    (*pglob).gl_pathv = array;
-    (*pglob).gl_pathc = old_count + new_count;
-    (*pglob).gl_offs = offs;
+    // SAFETY: the caller guarantees that `pglob` points to a valid `glob_t`.
+    unsafe {
+        (*pglob).gl_pathv = array;
+        (*pglob).gl_pathc = old_count + new_count;
+        (*pglob).gl_offs = offs;
+    }
     0
 }
 
@@ -296,7 +325,8 @@ impl GlobCtx {
                 return;
             };
             let mut st: stat_t = stat_t::default();
-            if stat(cpath.as_ptr(), &mut st) == 0 {
+            // SAFETY: `cpath` is a valid C string, and `st` is a writable `stat_t`.
+            if unsafe { stat(cpath.as_ptr(), &mut st) } == 0 {
                 is_dir = S_ISDIR(st.st_mode);
             } else if !known_exists {
                 // A literal component that does not exist contributes no match.
@@ -326,10 +356,13 @@ impl GlobCtx {
             let literal: Vec<u8> = unescape(comp, self.noescape);
             let next: Vec<u8> = join(prefix, &literal);
             if is_last {
-                self.emit(&next, false);
+                // SAFETY: `emit()` has no preconditions; it is unsafe only because it calls
+                // `stat()`.
+                unsafe { self.emit(&next, false) };
                 return Ok(());
             }
-            return self.walk(comps, &next, idx + 1);
+            // SAFETY: `next` extends `prefix` with a component of `comps`, as `walk()` requires.
+            return unsafe { self.walk(comps, &next, idx + 1) };
         }
 
         // A wildcard component is matched against the entries of `prefix` (or the current working
@@ -338,19 +371,23 @@ impl GlobCtx {
         let Ok(cdir) = CString::new(dir) else {
             return Ok(());
         };
-        let dirp: *mut c_void = opendir(cdir.as_ptr());
+        // SAFETY: `cdir` is a valid C string.
+        let dirp: *mut c_void = unsafe { opendir(cdir.as_ptr()) };
         if dirp.is_null() {
-            let err: c_int = *__errno_location();
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            let err: c_int = unsafe { *__errno_location() };
             // A missing path or a non-directory simply yields no matches and is never fatal, which
             // mirrors the empty-list result POSIX describes for a pattern such as "non-existing/*".
             if err != ENOENT && err != ENOTDIR {
-                self.handle_error(dir, err)?;
+                // SAFETY: the caller of `glob()` guarantees that `errfunc` is a valid function.
+                unsafe { self.handle_error(dir, err) }?;
             }
             return Ok(());
         }
 
         let Ok(cpattern) = CString::new(comp) else {
-            closedir(dirp);
+            // SAFETY: `dirp` is an open directory stream, which is not used afterwards.
+            unsafe { closedir(dirp) };
             return Ok(());
         };
         let fnm_flags: c_int = self.fnmatch_flags();
@@ -359,31 +396,43 @@ impl GlobCtx {
         loop {
             // `readdir()` leaves `errno` unchanged at end-of-directory but sets it on error, so it
             // is cleared first to tell the two apart.
-            *__errno_location() = 0;
-            let entry: *mut dirent = readdir(dirp);
+            // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's `errno`.
+            unsafe { *__errno_location() = 0 };
+            // SAFETY: `dirp` is an open directory stream.
+            let entry: *mut dirent = unsafe { readdir(dirp) };
             if entry.is_null() {
-                let err: c_int = *__errno_location();
+                // SAFETY: `__errno_location()` returns a valid pointer to the calling thread's
+                // `errno`.
+                let err: c_int = unsafe { *__errno_location() };
                 if err != 0 {
-                    outcome = self.handle_error(dir, err);
+                    // SAFETY: the caller of `glob()` guarantees that `errfunc` is a valid function.
+                    outcome = unsafe { self.handle_error(dir, err) };
                 }
                 break;
             }
 
-            let name_ptr: *const c_char = (*entry).d_name.as_ptr().cast::<c_char>();
-            let name: &[u8] = CStr::from_ptr(name_ptr).to_bytes();
+            // SAFETY: `entry` is not null, so it points to the entry that `readdir()` returned.
+            let name_ptr: *const c_char = unsafe { (*entry).d_name.as_ptr() }.cast::<c_char>();
+            // SAFETY: `d_name` holds a null-terminated name.
+            let name: &[u8] = unsafe { CStr::from_ptr(name_ptr) }.to_bytes();
 
             // The "." and ".." entries are never produced by wildcard expansion.
             if name == b"." || name == b".." {
                 continue;
             }
 
-            if fnmatch(cpattern.as_ptr(), name_ptr, fnm_flags) == 0 {
+            // SAFETY: `cpattern` and `name_ptr` are valid C strings.
+            if unsafe { fnmatch(cpattern.as_ptr(), name_ptr, fnm_flags) } == 0 {
                 let next: Vec<u8> = join(prefix, name);
                 let step: Result<(), GlobError> = if is_last {
-                    self.emit(&next, true);
+                    // SAFETY: `emit()` has no preconditions; it is unsafe only because it calls
+                    // `stat()`.
+                    unsafe { self.emit(&next, true) };
                     Ok(())
                 } else {
-                    self.walk(comps, &next, idx + 1)
+                    // SAFETY: `next` extends `prefix` with a directory entry name, as `walk()`
+                    // requires.
+                    unsafe { self.walk(comps, &next, idx + 1) }
                 };
                 if let Err(err) = step {
                     outcome = Err(err);
@@ -392,7 +441,8 @@ impl GlobCtx {
             }
         }
 
-        closedir(dirp);
+        // SAFETY: `dirp` is an open directory stream, which is not used afterwards.
+        unsafe { closedir(dirp) };
         outcome
     }
 }
@@ -456,11 +506,13 @@ pub unsafe extern "C" fn glob(
 
     // A null pattern matches nothing; publish an empty but valid result.
     if pattern.is_null() {
-        let code: c_int = finalize(pglob, flags, &[]);
+        // SAFETY: `pglob` is not null, and the caller guarantees that it points to a `glob_t`.
+        let code: c_int = unsafe { finalize(pglob, flags, &[]) };
         return if code != 0 { code } else { GLOB_NOMATCH };
     }
 
-    let pattern_bytes: &[u8] = CStr::from_ptr(pattern).to_bytes();
+    // SAFETY: `pattern` is not null, and the caller guarantees that it points to a valid C string.
+    let pattern_bytes: &[u8] = unsafe { CStr::from_ptr(pattern) }.to_bytes();
     let absolute: bool = pattern_bytes.first() == Some(&b'/');
     let components: Vec<&[u8]> = pattern_bytes
         .split(|&byte| byte == b'/')
@@ -482,12 +534,15 @@ pub unsafe extern "C" fn glob(
         // The pattern is empty or consists solely of slashes.
         if absolute {
             // Any number of leading slashes denotes the root directory.
-            ctx.emit(&b"/"[..], false);
+            // SAFETY: `emit()` has no preconditions; it is unsafe only because it calls `stat()`.
+            unsafe { ctx.emit(&b"/"[..], false) };
         }
         Ok(())
     } else {
         let start: &[u8] = if absolute { &b"/"[..] } else { &b""[..] };
-        ctx.walk(&components, start, 0)
+        // SAFETY: `components` are the components of `pattern`, as `walk()` requires, and the
+        // caller guarantees that `errfunc` is a valid function.
+        unsafe { ctx.walk(&components, start, 0) }
     };
 
     // Sort the new matches by pathname (before any trailing mark) unless asked not to.
@@ -522,7 +577,8 @@ pub unsafe extern "C" fn glob(
         })
         .collect();
 
-    let published: c_int = finalize(pglob, flags, &paths);
+    // SAFETY: `pglob` is not null, and the caller guarantees that it points to a valid `glob_t`.
+    let published: c_int = unsafe { finalize(pglob, flags, &paths) };
     if published != 0 {
         return published;
     }
@@ -551,22 +607,27 @@ pub unsafe extern "C" fn globfree(pglob: *mut c_void) {
         return;
     }
     let pglob: *mut GlobT = pglob.cast::<GlobT>();
-    let pathv: *mut *mut c_char = (*pglob).gl_pathv;
+    // SAFETY: `pglob` is not null, and the caller guarantees that a previous `glob()` call
+    // populated it and that it was not freed yet, so `gl_pathv` is null or a `malloc()`ed array
+    // whose `gl_pathc` pathnames after the first `gl_offs` slots were allocated with `malloc()`.
+    unsafe {
+        let pathv: *mut *mut c_char = (*pglob).gl_pathv;
 
-    // Release the allocations only when there is a pathname array to free; an already-empty result
-    // has nothing to release.
-    if !pathv.is_null() {
-        // The pathnames occupy `gl_pathc` slots that follow the `gl_offs` caller-owned reserved
-        // slots; `glob()` always records the matching offset in `gl_offs`.
-        let base: usize = (*pglob).gl_offs;
-        for i in 0..(*pglob).gl_pathc {
-            free((*pathv.add(base + i)).cast::<c_void>());
+        // Release the allocations only when there is a pathname array to free; an already-empty
+        // result has nothing to release.
+        if !pathv.is_null() {
+            // The pathnames occupy `gl_pathc` slots that follow the `gl_offs` caller-owned reserved
+            // slots; `glob()` always records the matching offset in `gl_offs`.
+            let base: usize = (*pglob).gl_offs;
+            for i in 0..(*pglob).gl_pathc {
+                free((*pathv.add(base + i)).cast::<c_void>());
+            }
+            free(pathv.cast::<c_void>());
         }
-        free(pathv.cast::<c_void>());
-    }
 
-    // Reset the result to an empty state unconditionally so the documented post-condition holds
-    // regardless of whether any memory was allocated. The caller-owned `gl_offs` is preserved.
-    (*pglob).gl_pathv = ptr::null_mut();
-    (*pglob).gl_pathc = 0;
+        // Reset the result to an empty state unconditionally so the documented post-condition holds
+        // regardless of whether any memory was allocated. The caller-owned `gl_offs` is preserved.
+        (*pglob).gl_pathv = ptr::null_mut();
+        (*pglob).gl_pathc = 0;
+    }
 }

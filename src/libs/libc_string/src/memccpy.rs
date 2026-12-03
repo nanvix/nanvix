@@ -67,10 +67,13 @@ pub unsafe extern "C" fn memccpy(
 
     let mut i: c_size_t = 0;
     while i < n {
-        let byte: c_uchar = *s.add(i as usize);
-        *d.add(i as usize) = byte;
+        // SAFETY: `i < n`, and the caller guarantees that `src` is readable for `n` bytes.
+        let byte: c_uchar = unsafe { *s.add(i as usize) };
+        // SAFETY: `i < n`, and the caller guarantees that `dest` is writable for `n` bytes.
+        unsafe { *d.add(i as usize) = byte };
         if byte == target {
-            return d.add(i as usize + 1).cast::<c_void>();
+            // SAFETY: `i < n`, so the result is at most one byte past the `n` bytes at `dest`.
+            return unsafe { d.add(i as usize + 1).cast::<c_void>() };
         }
         i += 1;
     }

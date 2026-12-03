@@ -54,7 +54,7 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn tmpfile() -> *mut FILE {
-    extern "C" {
+    unsafe extern "C" {
         fn open(path: *const c_char, flags: c_int, ...) -> c_int;
         fn fdopen(fd: c_int, mode: *const c_char) -> *mut FILE;
         fn close(fd: c_int) -> c_int;

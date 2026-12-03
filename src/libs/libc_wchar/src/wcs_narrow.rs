@@ -18,7 +18,7 @@ use ::sysapi::{
 // External Symbols
 //==================================================================================================
 
-extern "C" {
+unsafe extern "C" {
     fn malloc(size: c_size_t) -> *mut c_void;
     fn free(ptr: *mut c_void);
 }

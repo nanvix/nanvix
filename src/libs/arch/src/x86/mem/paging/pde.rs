@@ -8,6 +8,7 @@
 use crate::{
     mem::paging::TableEntry,
     x86::mem::paging::{
+        PteWord,
         flags::{
             AccessedFlag,
             DirtyFlag,
@@ -19,7 +20,6 @@ use crate::{
             UserSupervisorFlag,
         },
         frame::FrameNumber,
-        PteWord,
     },
 };
 

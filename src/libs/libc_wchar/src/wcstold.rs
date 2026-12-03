@@ -8,8 +8,8 @@
 use crate::{
     wchar_t::wchar_t,
     wcs_narrow::{
-        to_narrow_alloc,
         NarrowString,
+        to_narrow_alloc,
     },
 };
 use ::sysapi::ffi::c_char;
@@ -74,7 +74,7 @@ core::arch::global_asm!(
 /// `nptr` must point to a valid, null-terminated wide string. `endptr`, if non-null, must be a
 /// valid pointer.
 unsafe fn wcstold_impl(nptr: *const wchar_t, endptr: *mut *mut wchar_t) -> f64 {
-    extern "C" {
+    unsafe extern "C" {
         fn strtod(s: *const c_char, e: *mut *mut c_char) -> f64;
     }
     let narrow: NarrowString = match unsafe { to_narrow_alloc(nptr) } {

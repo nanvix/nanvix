@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use super::{
+    SIZE_INCOMPLETE,
     cchar_of,
     mbrlen,
     mbrtowc,
@@ -11,7 +12,6 @@ use super::{
     wcrtomb,
     wcsnrtombs,
     wcsrtombs,
-    SIZE_INCOMPLETE,
 };
 use crate::{
     mbstate::mbstate_t,

@@ -45,22 +45,22 @@ use crate::{
         TerminalSignal,
     },
     path::{
-        vfs_resolve_path,
         AnchoredPath,
         ResolvedPath,
+        vfs_resolve_path,
     },
     process::{
+        DEFAULT_CWD,
+        OpenFile,
+        PROCESSES,
+        ProcessState,
+        ROOT_CONSOLE_SEEDED,
+        Slot,
+        VfsEntry,
         current_cwd,
         current_pid,
         root_process_identifier,
         set_current_cwd,
-        OpenFile,
-        ProcessState,
-        Slot,
-        VfsEntry,
-        DEFAULT_CWD,
-        PROCESSES,
-        ROOT_CONSOLE_SEEDED,
     },
 };
 use ::alloc::{
@@ -75,8 +75,8 @@ use ::alloc::{
 use ::config::fds::MAX_OPEN_FDS;
 use ::core::sync::atomic::Ordering;
 use ::fat32::{
-    Fat32Error,
     FAT_EPOCH_SECS,
+    Fat32Error,
 };
 use ::spin::Mutex;
 use ::sys::pm::{
@@ -107,10 +107,10 @@ use ::sysapi::{
     },
     sys_ioctl::Winsize,
     sys_stat::{
-        file_mode,
-        file_type,
         UTIME_NOW,
         UTIME_OMIT,
+        file_mode,
+        file_type,
     },
     sys_types::{
         c_size_t,
@@ -124,10 +124,10 @@ use ::sysapi::{
     termios::Termios,
     time::timespec,
     unistd::{
-        file_seek,
         STDERR_FILENO,
         STDIN_FILENO,
         STDOUT_FILENO,
+        file_seek,
     },
 };
 

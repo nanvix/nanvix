@@ -43,7 +43,7 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int {
-    extern "C" {
+    unsafe extern "C" {
         fn renameat(
             olddirfd: c_int,
             oldpath: *const c_char,

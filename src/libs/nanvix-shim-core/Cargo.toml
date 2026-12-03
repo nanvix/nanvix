@@ -5,7 +5,7 @@
 name = "nanvix-shim-core"
 description = "Core abstractions for the Nanvix containerd shim runtime"
 version.workspace = true
-edition.workspace = true
+edition = "2024"
 homepage.workspace = true
 authors.workspace = true
 license-file.workspace = true

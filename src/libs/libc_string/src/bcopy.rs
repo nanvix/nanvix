@@ -70,7 +70,9 @@ pub unsafe extern "C" fn bcopy(src: *const c_void, dest: *mut c_void, n: c_size_
         // Forward copy.
         let mut i: usize = 0;
         while i < n {
-            *d.add(i) = *s.add(i);
+            // SAFETY: `i < n`, and the caller guarantees that `src` is readable and `dest` is
+            // writable for `n` bytes.
+            unsafe { *d.add(i) = *s.add(i) };
             i += 1;
         }
     } else {
@@ -78,7 +80,9 @@ pub unsafe extern "C" fn bcopy(src: *const c_void, dest: *mut c_void, n: c_size_
         let mut i: usize = n;
         while i != 0 {
             i -= 1;
-            *d.add(i) = *s.add(i);
+            // SAFETY: `i < n`, and the caller guarantees that `src` is readable and `dest` is
+            // writable for `n` bytes.
+            unsafe { *d.add(i) = *s.add(i) };
         }
     }
 }

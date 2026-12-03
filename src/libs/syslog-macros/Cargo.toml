@@ -5,7 +5,7 @@
 name = "syslog-macros"
 version.workspace = true
 license-file.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 description = "Proc-macro helpers for syslog instrumentation"
 homepage.workspace = true

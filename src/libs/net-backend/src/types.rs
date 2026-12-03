@@ -6,11 +6,6 @@
 //==================================================================================================
 
 use crate::platform::{
-    message_flag_mappings,
-    sa_data_from_u8,
-    shutdown_to_platform,
-    to_sa_family,
-    SaFamilyT,
     AF_INET,
     AF_INET6,
     AF_UNIX,
@@ -21,6 +16,11 @@ use crate::platform::{
     SOCK_RAW,
     SOCK_SEQPACKET,
     SOCK_STREAM,
+    SaFamilyT,
+    message_flag_mappings,
+    sa_data_from_u8,
+    shutdown_to_platform,
+    to_sa_family,
 };
 use ::sys::error::{
     Error,
@@ -122,7 +122,7 @@ impl TryFrom<sockaddr> for LibcSocketAddress {
                 return Err(Error::new(
                     ErrorCode::InvalidArgument,
                     "failed to convert socket address",
-                ))
+                ));
             },
         };
         Ok(Self(libc::sockaddr {

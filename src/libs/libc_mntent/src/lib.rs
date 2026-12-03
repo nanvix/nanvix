@@ -101,7 +101,7 @@ pub struct Mntent {
 
 // These are provided by `libc_stdio` and resolved when the libc archive is linked.
 #[cfg(not(test))]
-extern "C" {
+unsafe extern "C" {
     fn fopen(pathname: *const c_char, mode: *const c_char) -> *mut CFile;
     fn fclose(stream: *mut CFile) -> c_int;
     fn fgets(s: *mut c_char, size: c_int, stream: *mut CFile) -> *mut c_char;
@@ -180,7 +180,9 @@ static mut STATIC_ENTRY: Mntent = Mntent {
 #[cfg(not(test))]
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn setmntent(filename: *const c_char, r#type: *const c_char) -> *mut CFile {
-    fopen(filename, r#type)
+    // SAFETY: the caller upholds the safety contract of `fopen()`, which is this
+    // function's contract.
+    unsafe { fopen(filename, r#type) }
 }
 
 ///
@@ -204,7 +206,8 @@ pub unsafe extern "C" fn setmntent(filename: *const c_char, r#type: *const c_cha
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn endmntent(stream: *mut CFile) -> c_int {
     if !stream.is_null() {
-        fclose(stream);
+        // SAFETY: `stream` is not null, so the caller guarantees that `setmntent()` returned it.
+        unsafe { fclose(stream) };
     }
     1
 }
@@ -233,7 +236,9 @@ pub unsafe extern "C" fn endmntent(stream: *mut CFile) -> c_int {
 pub unsafe extern "C" fn getmntent(stream: *mut CFile) -> *mut Mntent {
     let entry: *mut Mntent = core::ptr::addr_of_mut!(STATIC_ENTRY);
     let buffer: *mut c_char = core::ptr::addr_of_mut!(LINE_BUFFER).cast::<c_char>();
-    getmntent_r(stream, entry, buffer, LINE_CAPACITY_INT)
+    // SAFETY: the caller guarantees that `setmntent()` returned `stream`, and `entry` and `buffer`
+    // point to static storage of the expected sizes.
+    unsafe { getmntent_r(stream, entry, buffer, LINE_CAPACITY_INT) }
 }
 
 ///
@@ -270,10 +275,14 @@ pub unsafe extern "C" fn getmntent_r(
     }
 
     loop {
-        if fgets(buffer, bufsize, stream).is_null() {
+        // SAFETY: the caller guarantees that `stream` is valid and `buffer` is writable for
+        // `bufsize` bytes.
+        if unsafe { fgets(buffer, bufsize, stream) }.is_null() {
             return core::ptr::null_mut();
         }
-        if parse::parse_line(buffer, result) {
+        // SAFETY: `fgets()` stored a null-terminated line in `buffer`, and the caller guarantees
+        // that `result` is valid.
+        if unsafe { parse::parse_line(buffer, result) } {
             return result;
         }
     }
@@ -306,27 +315,35 @@ pub unsafe extern "C" fn addmntent(stream: *mut CFile, mnt: *const Mntent) -> c_
     if stream.is_null() || mnt.is_null() {
         return 1;
     }
-    let entry: &Mntent = &*mnt;
-    if field_is_empty(entry.mnt_fsname)
-        || field_is_empty(entry.mnt_dir)
-        || field_is_empty(entry.mnt_type)
-        || field_is_empty(entry.mnt_opts)
-    {
+    // SAFETY: the caller guarantees that `mnt` points to a valid `Mntent`.
+    let entry: &Mntent = unsafe { &*mnt };
+    // SAFETY: the caller guarantees that the string fields of `entry` are valid C strings or null.
+    let incomplete: bool = unsafe {
+        field_is_empty(entry.mnt_fsname)
+            || field_is_empty(entry.mnt_dir)
+            || field_is_empty(entry.mnt_type)
+            || field_is_empty(entry.mnt_opts)
+    };
+    if incomplete {
         return 1;
     }
-    if write_field(stream, entry.mnt_fsname) != 0
-        || fputc(SPACE, stream) < 0
-        || write_field(stream, entry.mnt_dir) != 0
-        || fputc(SPACE, stream) < 0
-        || write_field(stream, entry.mnt_type) != 0
-        || fputc(SPACE, stream) < 0
-        || write_field(stream, entry.mnt_opts) != 0
-        || fputc(SPACE, stream) < 0
-        || write_int(stream, entry.mnt_freq) != 0
-        || fputc(SPACE, stream) < 0
-        || write_int(stream, entry.mnt_passno) != 0
-        || fputc(NEWLINE, stream) < 0
-    {
+    // SAFETY: the caller guarantees that `stream` is writable, and the string fields of `entry` are
+    // valid C strings.
+    let failed: bool = unsafe {
+        write_field(stream, entry.mnt_fsname) != 0
+            || fputc(SPACE, stream) < 0
+            || write_field(stream, entry.mnt_dir) != 0
+            || fputc(SPACE, stream) < 0
+            || write_field(stream, entry.mnt_type) != 0
+            || fputc(SPACE, stream) < 0
+            || write_field(stream, entry.mnt_opts) != 0
+            || fputc(SPACE, stream) < 0
+            || write_int(stream, entry.mnt_freq) != 0
+            || fputc(SPACE, stream) < 0
+            || write_int(stream, entry.mnt_passno) != 0
+            || fputc(NEWLINE, stream) < 0
+    };
+    if failed {
         return 1;
     }
     0
@@ -355,7 +372,9 @@ pub unsafe extern "C" fn hasmntopt(mnt: *const Mntent, opt: *const c_char) -> *m
     if mnt.is_null() {
         return core::ptr::null_mut();
     }
-    parse::option_search((*mnt).mnt_opts, opt)
+    // SAFETY: `mnt` is not null, and the caller guarantees that it is valid and that `opt` is a
+    // valid C string.
+    unsafe { parse::option_search((*mnt).mnt_opts, opt) }
 }
 
 //==================================================================================================
@@ -366,7 +385,9 @@ pub unsafe extern "C" fn hasmntopt(mnt: *const Mntent, opt: *const c_char) -> *m
 /// mandatory field value for [`addmntent`].
 #[cfg(not(test))]
 unsafe fn field_is_empty(field: *const c_char) -> bool {
-    field.is_null() || *field == 0
+    // SAFETY: `field` is read only when it is not null, and the caller guarantees that it is then
+    // a valid C string.
+    field.is_null() || unsafe { *field } == 0
 }
 
 /// Writes a single (possibly null) field to `stream`, octal-escaping the characters that are
@@ -379,17 +400,22 @@ unsafe fn write_field(stream: *mut CFile, field: *const c_char) -> c_int {
     }
     let mut i: usize = 0;
     loop {
-        let c: c_char = *field.add(i);
+        // SAFETY: the caller guarantees that `field` points to a valid C string.
+        let c: c_char = unsafe { *field.add(i) };
         if c == 0 {
             return 0;
         }
         let byte: u8 = u8::from_ne_bytes(c.to_ne_bytes());
         if matches!(byte, b' ' | b'\t' | b'\n' | b'\\') {
-            if write_octal_escape(stream, byte) != 0 {
+            // SAFETY: the caller guarantees that `stream` is writable.
+            if unsafe { write_octal_escape(stream, byte) } != 0 {
                 return 1;
             }
-        } else if fputc(c_int::from(byte), stream) < 0 {
-            return 1;
+        } else {
+            // SAFETY: the caller guarantees that `stream` is writable.
+            if unsafe { fputc(c_int::from(byte), stream) } < 0 {
+                return 1;
+            }
         }
         i += 1;
     }
@@ -402,11 +428,14 @@ unsafe fn write_octal_escape(stream: *mut CFile, byte: u8) -> c_int {
     let d0: c_int = c_int::from((byte >> 6) & 0o7);
     let d1: c_int = c_int::from((byte >> 3) & 0o7);
     let d2: c_int = c_int::from(byte & 0o7);
-    if fputc(BACKSLASH, stream) < 0
-        || fputc(DIGIT_ZERO + d0, stream) < 0
-        || fputc(DIGIT_ZERO + d1, stream) < 0
-        || fputc(DIGIT_ZERO + d2, stream) < 0
-    {
+    // SAFETY: the caller guarantees that `stream` is writable.
+    let failed: bool = unsafe {
+        fputc(BACKSLASH, stream) < 0
+            || fputc(DIGIT_ZERO + d0, stream) < 0
+            || fputc(DIGIT_ZERO + d1, stream) < 0
+            || fputc(DIGIT_ZERO + d2, stream) < 0
+    };
+    if failed {
         return 1;
     }
     0
@@ -421,7 +450,8 @@ unsafe fn write_int(stream: *mut CFile, value: c_int) -> c_int {
     // Widen to i64 so that negating i32::MIN cannot overflow.
     let mut remaining: i64 = i64::from(value);
     if remaining < 0 {
-        if fputc(MINUS, stream) < 0 {
+        // SAFETY: the caller guarantees that `stream` is writable.
+        if unsafe { fputc(MINUS, stream) } < 0 {
             return 1;
         }
         remaining = -remaining;
@@ -444,7 +474,8 @@ unsafe fn write_int(stream: *mut CFile, value: c_int) -> c_int {
     let mut index: usize = count;
     while index > 0 {
         index -= 1;
-        if fputc(DIGIT_ZERO + digits[index], stream) < 0 {
+        // SAFETY: the caller guarantees that `stream` is writable.
+        if unsafe { fputc(DIGIT_ZERO + digits[index], stream) } < 0 {
             return 1;
         }
     }

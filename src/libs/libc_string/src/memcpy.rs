@@ -106,7 +106,8 @@ pub unsafe extern "C" fn memcpy(
 
     // Small copies: simple byte loop.
     if len < SMALL_COPY_THRESHOLD {
-        copy_bytes(d, s, len);
+        // SAFETY: `copy_bytes()` has the same contract as this function, which the caller upholds.
+        unsafe { copy_bytes(d, s, len) };
         return dest;
     }
 
@@ -115,27 +116,35 @@ pub unsafe extern "C" fn memcpy(
 
     // If alignments differ, fallback to byte copy (cannot safely build aligned word copies).
     if !same_alignment {
-        copy_bytes(d, s, len);
+        // SAFETY: `copy_bytes()` has the same contract as this function, which the caller upholds.
+        unsafe { copy_bytes(d, s, len) };
         return dest;
     }
 
     // Align destination (and thus source) to word boundary.
     let mut offset: usize = 0;
     while ((d_addr + offset) & (WORD_SIZE - 1)) != 0 && offset < len {
-        *d.add(offset) = *s.add(offset);
+        // SAFETY: `offset < len`, and the caller guarantees that `src` is readable and `dest` is
+        // writable for `len` bytes.
+        unsafe { *d.add(offset) = *s.add(offset) };
         offset += 1;
     }
 
     // Word-sized bulk copy.
     let mut i: usize = offset;
     while i + WORD_SIZE <= len {
-        *d.add(i).cast::<usize>() = *s.add(i).cast::<usize>();
+        // SAFETY: `i + WORD_SIZE <= len`, so both accesses stay within the `len` bytes that the
+        // caller guarantees to be valid, and both are word-aligned because `dest` and `src` have
+        // the same alignment.
+        unsafe { *d.add(i).cast::<usize>() = *s.add(i).cast::<usize>() };
         i += WORD_SIZE;
     }
 
     // Copy tail bytes.
     if i < len {
-        copy_bytes(d.add(i), s.add(i), len - i);
+        // SAFETY: `i < len`, so the remaining `len - i` bytes at `d.add(i)` and `s.add(i)` lie
+        // within the regions that the caller guarantees to be valid.
+        unsafe { copy_bytes(d.add(i), s.add(i), len - i) };
     }
 
     dest
@@ -163,7 +172,9 @@ pub unsafe extern "C" fn memcpy(
 unsafe fn copy_bytes(dst: *mut c_uchar, src: *const c_uchar, len: usize) {
     let mut i: usize = 0;
     while i < len {
-        *dst.add(i) = *src.add(i);
+        // SAFETY: `i < len`, and the caller guarantees that `src` is readable and `dst` is writable
+        // for `len` bytes.
+        unsafe { *dst.add(i) = *src.add(i) };
         i += 1;
     }
 }
