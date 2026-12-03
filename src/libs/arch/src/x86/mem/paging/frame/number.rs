@@ -13,10 +13,13 @@ include!("number.spec.rs");
 include!("number.proof.rs");
 
 use crate::mem;
-use ::sys::mm::{
-    Address,
-    PhysicalAddress,
-    VirtualAddress,
+use ::sys::{
+    error::Error,
+    mm::{
+        Address,
+        PhysicalAddress,
+        VirtualAddress,
+    },
 };
 
 //==================================================================================================
@@ -106,21 +109,57 @@ impl FrameNumber {
         proof! { use_type_invariant(self); }
         self.0
     }
-}
 
-#[verus_verify]
-impl From<FrameNumber> for PhysicalAddress {
+    ///
+    /// # Description
+    ///
+    /// Converts a [`FrameNumber`] into the base [`PhysicalAddress`] of the target frame, without
+    /// checking whether the frame lies within physical memory.
+    ///
+    /// # Returns
+    ///
+    /// The base physical address of the target frame.
+    ///
+    /// # Safety
+    ///
+    /// It is unsafe to call this function because, unlike the [`TryFrom`] conversion, the resulting
+    /// address is not validated against the size of physical memory.
+    ///
+    /// It is safe to call this function if the frame is backed either by physical memory or by a
+    /// memory-mapped I/O device. This holds for frame numbers decoded from page-table entries,
+    /// which may refer to memory-mapped I/O frames that lie above physical memory, such as the
+    /// local APIC page near the top of the 32-bit address space.
+    ///
     #[verus_verify(external_body)]
     #[verus_spec(result =>
         ensures
-            result@ == frame_number@ * (mem::FRAME_SIZE as int),
+            result@ == self@ * (mem::FRAME_SIZE as int),
     )]
-    fn from(frame_number: FrameNumber) -> Self {
-        let raw_addr: usize = frame_number.into_raw_value() * mem::FRAME_SIZE;
-        // SAFETY: frame-number conversions intentionally bypass the RAM-only physical-address
-        // validator. Page-table entries may refer to MMIO frames, such as the LAPIC page near the
-        // top of the u32 address space.
+    pub unsafe fn into_physical_address_unchecked(self) -> PhysicalAddress {
+        let raw_addr: usize = self.into_raw_value() * mem::FRAME_SIZE;
+        // SAFETY: the caller guarantees that the frame is backed by physical memory or by a
+        // memory-mapped I/O device.
         unsafe { PhysicalAddress::from_mmio_address(VirtualAddress::from_raw_value(raw_addr)) }
+    }
+}
+
+///
+/// # Description
+///
+/// Converts a [`FrameNumber`] into the base [`PhysicalAddress`] of the target frame.
+///
+/// # Errors
+///
+/// The conversion fails with [`sys::error::ErrorCode::BadAddress`] if the frame lies outside
+/// physical memory. Frames that may legitimately lie there, such as memory-mapped I/O frames
+/// referenced by page-table entries, must be converted with
+/// [`FrameNumber::into_physical_address_unchecked()`] instead.
+///
+impl TryFrom<FrameNumber> for PhysicalAddress {
+    type Error = Error;
+
+    fn try_from(frame_number: FrameNumber) -> Result<Self, Self::Error> {
+        PhysicalAddress::from_raw_value(frame_number.into_raw_value() * mem::FRAME_SIZE)
     }
 }
 
