@@ -12,10 +12,21 @@
 //==================================================================================================
 
 use crate::{
-    ffi::c_long,
+    ffi::{
+        c_int,
+        c_long,
+    },
     sys_types::time_t,
 };
 use ::core::mem::size_of;
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Flag that makes `clock_nanosleep()` take the requested time as an absolute time of the clock,
+/// rather than as an interval relative to the current time.
+pub const TIMER_ABSTIME: c_int = 1;
 
 //==================================================================================================
 // Types

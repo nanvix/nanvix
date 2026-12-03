@@ -61,6 +61,10 @@ typedef int clockid_t;
 #define CLOCK_MONOTONIC 4
 #endif
 
+#ifndef TIMER_ABSTIME
+#define TIMER_ABSTIME 1
+#endif
+
 /** @brief Broken-down time representation. */
 struct tm {
     int tm_sec;   /**< Seconds [0, 60].            */
@@ -121,6 +125,8 @@ extern int clock_gettime(clockid_t clock_id, struct timespec *tp);
 extern int clock_getres(clockid_t clock_id, struct timespec *res);
 extern int clock_settime(clockid_t clock_id, const struct timespec *tp);
 extern int clock_getcpuclockid(pid_t pid, clockid_t *clock_id);
+extern int clock_nanosleep(clockid_t clock_id, int flags, const struct timespec *req,
+                           struct timespec *rem);
 extern int nanosleep(const struct timespec *req, struct timespec *rem);
 
 /*==================================================================================================

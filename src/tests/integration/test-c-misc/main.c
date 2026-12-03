@@ -55,6 +55,7 @@ int main(int argc, const char *argv[])
     test_gettimeofday();
 #ifndef __hyperlight__
     test_nanosleep();
+    test_clock_nanosleep();
     test_sleep();
     test_usleep();
 #endif
