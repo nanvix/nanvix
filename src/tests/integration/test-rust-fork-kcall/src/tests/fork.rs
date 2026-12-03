@@ -17,6 +17,9 @@
 //!    doubles as a regression test for the userspace pthread-registry bug fixed by PR #2606: the
 //!    address-keyed registry is inherited copy-on-write, so before the fix the child's
 //!    `pthread_mutex_init`/`pthread_cond_init` reject the re-initialization.
+//! 5. A child can use mutexes and condition variables that its copy of the userspace pthread
+//!    registry has never seen. This is a regression test for #2612: the registry is a lazy cache,
+//!    so every operation registers an unknown address instead of failing with "not initialized".
 //!
 //! The parent and child rendezvous over IPC so that the parent's post-`fork()` write is
 //! guaranteed to happen before the child observes the shared byte. This turns a copy-on-write
@@ -31,6 +34,7 @@
 // Imports
 //==================================================================================================
 
+use ::alloc::boxed::Box;
 use ::core::{
     ptr,
     sync::atomic::{
@@ -75,11 +79,16 @@ use ::sysapi::{
     },
 };
 use ::syscall::pthread::{
+    pthread_cond_broadcast,
+    pthread_cond_destroy,
     pthread_cond_init,
     pthread_cond_signal,
     pthread_cond_timedwait,
+    pthread_mutex_destroy,
     pthread_mutex_init,
     pthread_mutex_lock,
+    pthread_mutex_timedlock,
+    pthread_mutex_trylock,
     pthread_mutex_unlock,
 };
 
@@ -641,6 +650,212 @@ fn test_fork_mutex_condvar() -> Result<(), Error> {
 }
 
 //==================================================================================================
+// Unregistered Mutex / Condition Variable
+//==================================================================================================
+
+/// Mutexes and condition variables that the child of [`test_fork_unregistered_mutex_condvar`] uses
+/// although its copy of the userspace pthread registry has never seen them.
+///
+/// The objects are zero-filled, like memory returned by `calloc()`, so they do not hold
+/// `PTHREAD_MUTEX_INITIALIZER` or `PTHREAD_COND_INITIALIZER` and the registry cannot recognize them
+/// as statically initialized either. Each object is first used by a different operation, so that
+/// every operation has to cope with an unknown address on its own.
+#[derive(Default)]
+struct UnregisteredObjects {
+    /// Mutexes first used by `pthread_mutex_lock`, `pthread_mutex_trylock`,
+    /// `pthread_mutex_timedlock` and `pthread_mutex_destroy`, respectively.
+    mutexes: [pthread_mutex_t; 4],
+    /// Condition variables first used by `pthread_cond_timedwait`, `pthread_cond_signal`,
+    /// `pthread_cond_broadcast` and `pthread_cond_destroy`, respectively.
+    conds: [pthread_cond_t; 4],
+}
+
+/// Attaches the number of the step of [`exercise_unregistered_mutex_condvar`] to an error.
+fn at_step<T>(step: u8, result: Result<T, Error>) -> Result<T, (u8, Error)> {
+    result.map_err(|error| (step, error))
+}
+
+/// Drives mutexes and condition variables that the calling process never registered through the
+/// pthread operations. Every operation other than an unlock is the first use of its object, so it
+/// has to accept an unknown address on its own.
+///
+/// On failure, returns the number of the failing step (see the comments) along with its error.
+fn exercise_unregistered_mutex_condvar(
+    objects: &mut UnregisteredObjects,
+) -> Result<(), (u8, Error)> {
+    let [lock_mutex, trylock_mutex, timedlock_mutex, destroy_mutex] = &mut objects.mutexes;
+    let [wait_cond, signal_cond, broadcast_cond, destroy_cond] = &mut objects.conds;
+
+    // Steps 1-3: lock / wait / unlock cycle. Nothing signals the condition variable, so the wait
+    // must time out.
+    at_step(1, pthread_mutex_lock(lock_mutex))?;
+    let deadline: SystemTime = at_step(2, cond_wait_deadline())?;
+    match pthread_cond_timedwait(wait_cond, lock_mutex, Some(deadline)) {
+        Err(error) if error.code == ErrorCode::OperationTimedOut => {},
+        Err(error) => return Err((2, error)),
+        Ok(()) => {
+            return Err((
+                2,
+                Error::new(
+                    ErrorCode::OperationNotPermitted,
+                    "pthread_cond_timedwait returned without a signal; expected a timeout",
+                ),
+            ));
+        },
+    }
+    at_step(3, pthread_mutex_unlock(lock_mutex))?;
+
+    // Steps 4-7: the other ways of locking a mutex.
+    at_step(4, pthread_mutex_trylock(trylock_mutex))?;
+    at_step(5, pthread_mutex_unlock(trylock_mutex))?;
+    let deadline: SystemTime = at_step(6, cond_wait_deadline())?;
+    at_step(6, pthread_mutex_timedlock(timedlock_mutex, Some(deadline)))?;
+    at_step(7, pthread_mutex_unlock(timedlock_mutex))?;
+
+    // Steps 8-9: waking up the (absent) waiters of a condition variable.
+    at_step(8, pthread_cond_signal(signal_cond))?;
+    at_step(9, pthread_cond_broadcast(broadcast_cond))?;
+
+    // Steps 10-11: destroying objects that were never used.
+    at_step(10, pthread_mutex_destroy(destroy_mutex))?;
+    at_step(11, pthread_cond_destroy(destroy_cond))?;
+
+    Ok(())
+}
+
+/// Runs the child's operations on objects that its registry has never seen, then reports the
+/// outcome to the parent.
+///
+/// The payload carries the number of the step of [`exercise_unregistered_mutex_condvar`] that
+/// failed (zero on success) and the raw error code of that step.
+fn run_child_unregistered_mutex_condvar(
+    parent_pid: ProcessIdentifier,
+    objects: &mut UnregisteredObjects,
+) -> Result<(), Error> {
+    let my_pid: ProcessIdentifier = pm::getpid_uncached()?;
+
+    // Barrier: block until the parent has initialized the objects in its own address space.
+    ipc::__kcall_recv()?;
+
+    let (failed_step, errcode): (u8, i32) = match exercise_unregistered_mutex_condvar(objects) {
+        Ok(()) => (0, 0),
+        Err((step, error)) => (step, i32::from(error.code)),
+    };
+
+    // Report the outcome to the parent: the failing step and its error code.
+    let mut payload: [u8; Message::PAYLOAD_SIZE] = [0u8; Message::PAYLOAD_SIZE];
+    payload[0] = failed_step;
+    payload[4..8].copy_from_slice(&errcode.to_le_bytes());
+    let reply: Message = Message::new(
+        MessageSender::new(my_pid, ThreadIdentifier::NONE),
+        MessageReceiver::new(parent_pid, ThreadIdentifier::NONE),
+        MessageType::Ipc,
+        None,
+        payload,
+    );
+    ipc::__kcall_send(&reply)?;
+
+    Ok(())
+}
+
+/// Verifies that a child can use mutexes and condition variables that its copy of the userspace
+/// pthread registry has never seen (#2612).
+///
+/// The registry keys the attributes of each object by its address and lives in ordinary process
+/// memory, so a forked child works on a copy-on-write snapshot of it. Here the parent allocates
+/// zero-filled storage for the objects before `fork()` but initializes them only afterwards, so the
+/// parent's registry knows them while the child's snapshot does not. The child then drives each
+/// object through a different operation as its first use (see [`UnregisteredObjects`]).
+///
+/// As far as the child is concerned, the objects were never initialized: POSIX leaves their use
+/// undefined, and Nanvix defines it as an implicit initialization with default attributes, because
+/// the registry is a lazy cache rather than the authority on which objects are valid (just as the
+/// kernel lazily creates its objects on first access). Before the fix for #2612, the child's first
+/// `pthread_mutex_lock` failed with `InvalidArgument` (EINVAL, "mutex is not initialized"), and so
+/// did every other operation on these objects.
+fn test_fork_unregistered_mutex_condvar() -> Result<(), Error> {
+    let parent_pid: ProcessIdentifier = pm::getpid_uncached()?;
+    PARENT_PID_RAW.store(u32::try_from(parent_pid)?, ORDER);
+
+    // Allocate the objects before forking, so that both processes find them at the same address.
+    let mut objects: Box<UnregisteredObjects> = Box::default();
+
+    // Fork the calling process. Both processes resume execution at this point.
+    let child_pid: ProcessIdentifier = fork::__kcall_fork()?;
+
+    // Child: `fork()` returns a process identifier of zero. It drives the objects, reports to the
+    // parent, and terminates without returning to the shared test flow.
+    if child_pid == ProcessIdentifier::from(0) {
+        let parent: ProcessIdentifier =
+            match ProcessIdentifier::try_from(PARENT_PID_RAW.load(ORDER)) {
+                Ok(pid) => pid,
+                // The freshly forked child is at a safe point to terminate; it holds no locks or
+                // resources that require explicit cleanup.
+                Err(_) => pm::__kcall_exit(CHILD_EXIT_FAIL)?,
+            };
+        let status: i32 = match run_child_unregistered_mutex_condvar(parent, &mut objects) {
+            Ok(()) => CHILD_EXIT_OK,
+            Err(_) => CHILD_EXIT_FAIL,
+        };
+        // The child terminates here and never returns.
+        pm::__kcall_exit(status)?;
+    }
+
+    // Parent: reaching here means this is the parent.
+    assert!(child_pid != parent_pid, "child PID must differ from parent PID");
+
+    // Initialize the objects only now, after the child took its snapshot of the registry.
+    let mutex_attr: pthread_mutexattr_t = pthread_mutexattr_t::default();
+    let cond_attr: pthread_condattr_t = pthread_condattr_t::default();
+    for mutex in objects.mutexes.iter_mut() {
+        pthread_mutex_init(mutex, &mutex_attr)?;
+    }
+    for cond in objects.conds.iter_mut() {
+        pthread_cond_init(cond, &cond_attr)?;
+    }
+
+    // Release the child to use the objects.
+    let go: Message = Message::new(
+        MessageSender::new(parent_pid, ThreadIdentifier::NONE),
+        MessageReceiver::new(child_pid, ThreadIdentifier::NONE),
+        MessageType::Ipc,
+        None,
+        [0u8; Message::PAYLOAD_SIZE],
+    );
+    ipc::__kcall_send(&go)?;
+
+    // Receive the child's report.
+    let reply: Message = ipc::__kcall_recv()?;
+    assert!(reply.message_type == MessageType::Ipc, "expected IPC reply from child");
+    let failed_step: u8 = reply.payload[0];
+    let child_errcode: i32 = i32::from_le_bytes([
+        reply.payload[4],
+        reply.payload[5],
+        reply.payload[6],
+        reply.payload[7],
+    ]);
+
+    // Drop the parent's registry entries before the storage of the objects is released.
+    for mutex in objects.mutexes.iter_mut() {
+        pthread_mutex_destroy(mutex)?;
+    }
+    for cond in objects.conds.iter_mut() {
+        pthread_cond_destroy(cond)?;
+    }
+
+    assert!(
+        failed_step == 0,
+        "child failed step {} of exercise_unregistered_mutex_condvar() (error code={}) on a \
+         mutex/condition variable that its pthread registry has never seen; the registry must \
+         register unknown addresses lazily (#2612)",
+        failed_step,
+        child_errcode
+    );
+
+    Ok(())
+}
+
+//==================================================================================================
 // Public Entry Point
 //==================================================================================================
 
@@ -653,5 +868,7 @@ pub fn run() -> Result<(), Error> {
     ::syslog::info!("test-fork-kcall: PASS - fork_pid_cache_invalidation");
     test_fork_mutex_condvar()?;
     ::syslog::info!("test-fork-kcall: PASS - fork_mutex_condvar");
+    test_fork_unregistered_mutex_condvar()?;
+    ::syslog::info!("test-fork-kcall: PASS - fork_unregistered_mutex_condvar");
     Ok(())
 }

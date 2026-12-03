@@ -5,14 +5,10 @@
 // Imports
 //==================================================================================================
 
-use ::alloc::collections::btree_map::{
-    BTreeMap,
-    Entry,
-};
+use ::alloc::collections::btree_map::BTreeMap;
 use ::spin::{
     Lazy,
     Mutex,
-    MutexGuard,
 };
 use ::sys::{
     error::{
@@ -26,20 +22,24 @@ use ::sys::{
     pm::MutexAddress,
     time::SystemTime,
 };
-use ::sysapi::{
-    pthread::PTHREAD_MUTEX_INITIALIZER,
-    sys_types::{
-        pthread_mutex_t,
-        pthread_mutexattr_t,
-    },
+use ::sysapi::sys_types::{
+    pthread_mutex_t,
+    pthread_mutexattr_t,
 };
 
 //==================================================================================================
 // Global Variables
 //==================================================================================================
 
-/// Global map of mutexes for threads.
-pub(super) static MUTEXES: Lazy<Mutex<BTreeMap<usize, pthread_mutexattr_t>>> =
+/// Lazily populated cache of mutex attributes, keyed by the address of the mutex.
+///
+/// The cache never decides whether a mutex is valid. An operation on an address that it does not
+/// know registers the mutex with default attributes, much like the kernel lazily creates mutexes on
+/// first access (`Process::get_mutex`), and destroying such an address has nothing to evict.
+/// Presence in this cache cannot be relied upon anyway: it lives in ordinary process memory, so a
+/// child created by `fork()` inherits a copy-on-write snapshot of it, while the kernel drops the
+/// child's mutexes and recreates them lazily.
+static MUTEXES: Lazy<Mutex<BTreeMap<usize, pthread_mutexattr_t>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 
 //==================================================================================================
@@ -68,41 +68,17 @@ pub fn pthread_mutex_init(
 }
 
 pub fn pthread_mutex_destroy(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
-    let mut mutexes: MutexGuard<'_, BTreeMap<usize, pthread_mutexattr_t>> = MUTEXES.lock();
-
-    // Check if mutex is not initialized.
-    if !mutexes.contains_key(&(mutex as *const pthread_mutex_t as usize)) {
-        // Check if mutex was statically initialized.
-        if *mutex == PTHREAD_MUTEX_INITIALIZER {
-            // No need to remove in this case, as it was not lazily registered.
-            return Ok(());
-        } else {
-            let reason: &str = "mutex is not initialized";
-            ::syslog::warn!("pthread_mutex_destroy(): {}", reason);
-            return Err(Error::new(ErrorCode::InvalidArgument, reason));
-        }
-    }
-
-    mutexes.remove(&(mutex as *const pthread_mutex_t as usize));
-
+    // Evict the mutex from the cache. A mutex that is not cached has nothing to evict, and that is
+    // not an error: the cache cannot tell a mutex that was never initialized from a valid one that
+    // this process has not used yet (see `MUTEXES`). glibc and musl do not report this case either.
+    MUTEXES
+        .lock()
+        .remove(&(mutex as *const pthread_mutex_t as usize));
     Ok(())
 }
 
 pub fn pthread_mutex_lock(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
-    if let Entry::Vacant(entry) = MUTEXES
-        .lock()
-        .entry(mutex as *const pthread_mutex_t as usize)
-    {
-        // Check if mutex was statically initialized.
-        if *mutex == PTHREAD_MUTEX_INITIALIZER {
-            // Lazily register mutex.
-            entry.insert(pthread_mutexattr_t::default());
-        } else {
-            let reason: &str = "mutex is not initialized";
-            ::syslog::warn!("pthread_mutex_lock(): {}", reason);
-            return Err(Error::new(ErrorCode::InvalidArgument, reason));
-        }
-    }
+    lazy_register_mutex(mutex);
 
     __kcall_lock_mutex(MutexAddress::from(mutex as *const pthread_mutex_t as usize), None)
 }
@@ -111,39 +87,13 @@ pub fn pthread_mutex_timedlock(
     mutex: &mut pthread_mutex_t,
     timeout: Option<SystemTime>,
 ) -> Result<(), Error> {
-    if let Entry::Vacant(entry) = MUTEXES
-        .lock()
-        .entry(mutex as *const pthread_mutex_t as usize)
-    {
-        // Check if mutex was statically initialized.
-        if *mutex == PTHREAD_MUTEX_INITIALIZER {
-            // Lazily register mutex.
-            entry.insert(pthread_mutexattr_t::default());
-        } else {
-            let reason: &str = "mutex is not initialized";
-            ::syslog::warn!("pthread_mutex_timedlock(): {}", reason);
-            return Err(Error::new(ErrorCode::InvalidArgument, reason));
-        }
-    }
+    lazy_register_mutex(mutex);
 
     __kcall_lock_mutex(MutexAddress::from(mutex as *const pthread_mutex_t as usize), timeout)
 }
 
 pub fn pthread_mutex_trylock(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
-    if let Entry::Vacant(entry) = MUTEXES
-        .lock()
-        .entry(mutex as *const pthread_mutex_t as usize)
-    {
-        // Check if mutex was statically initialized.
-        if *mutex == PTHREAD_MUTEX_INITIALIZER {
-            // Lazily register mutex.
-            entry.insert(pthread_mutexattr_t::default());
-        } else {
-            let reason: &str = "mutex is not initialized";
-            ::syslog::warn!("pthread_mutex_trylock(): {}", reason);
-            return Err(Error::new(ErrorCode::InvalidArgument, reason));
-        }
-    }
+    lazy_register_mutex(mutex);
 
     // Try to lock the mutex and parse the result.
     match __kcall_lock_mutex(
@@ -172,20 +122,23 @@ pub fn pthread_mutex_trylock(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
 }
 
 pub fn pthread_mutex_unlock(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
-    if let Entry::Vacant(entry) = MUTEXES
-        .lock()
-        .entry(mutex as *const pthread_mutex_t as usize)
-    {
-        // Check if mutex was statically initialized.
-        if *mutex == PTHREAD_MUTEX_INITIALIZER {
-            // Lazily register mutex.
-            entry.insert(pthread_mutexattr_t::default());
-        } else {
-            let reason: &str = "mutex is not initialized";
-            ::syslog::warn!("pthread_mutex_unlock(): {}", reason);
-            return Err(Error::new(ErrorCode::InvalidArgument, reason));
-        }
-    }
+    lazy_register_mutex(mutex);
 
     __kcall_unlock_mutex(MutexAddress::from(mutex as *const pthread_mutex_t as usize))
+}
+
+///
+/// # Description
+///
+/// Registers a mutex with default attributes, unless it is already registered.
+///
+/// # Parameters
+///
+/// - `mutex`: Mutex object.
+///
+pub(super) fn lazy_register_mutex(mutex: &pthread_mutex_t) {
+    MUTEXES
+        .lock()
+        .entry(mutex as *const pthread_mutex_t as usize)
+        .or_default();
 }
