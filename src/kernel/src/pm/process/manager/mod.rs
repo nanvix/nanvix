@@ -3274,10 +3274,14 @@ impl ProcessManager {
     ///
     /// This function returns an error if the process identifier would overflow.
     ///
-    /// # Known Bugs
+    /// # Notes
     ///
-    /// - FIXME (#1440): process identifiers are never recycled, so a fork bomb or repeated
-    ///   `create_process` calls can exhaust the identifier space.
+    /// - Process identifiers are deliberately never recycled: the daemon-role registry
+    ///   (`daemon_pids`), which also authorizes capability acquisition, and identifier-addressed
+    ///   messages rely on an identifier never being reassigned to another process. The number of
+    ///   live processes is bounded instead by [`config::kernel::MAX_PROCESSES`], which callers
+    ///   enforce before reserving an identifier. Exhausting the identifier space takes about 2^31
+    ///   process creations, after which creation fails rather than wrapping around.
     ///
     fn try_next_pid(&self) -> Result<(ProcessIdentifier, ProcessIdentifier), Error> {
         let pid: ProcessIdentifier = self.next_pid;

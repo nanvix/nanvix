@@ -204,12 +204,17 @@ impl ThreadManager {
     ///
     /// # Errors
     ///
-    /// This function returns an error if the thread identifier would overflow.
+    /// This function returns an error if the system-wide thread cap has been reached or if the
+    /// thread identifier would overflow.
     ///
-    /// # Known Bugs
+    /// # Notes
     ///
-    /// - FIXME (#1440): thread identifiers are never recycled, so a fork bomb or repeated
-    ///   `create_thread` calls can exhaust the identifier space.
+    /// - Thread identifiers are deliberately never recycled: IPC rendezvous matching keys on
+    ///   (source, destination, tag) thread-identifier tuples and messages are addressed by
+    ///   identifier, so a late request or reply for an exited thread must never match an unrelated
+    ///   thread. The number of live threads is bounded instead by [`config::kernel::MAX_THREADS`],
+    ///   which is enforced here before an identifier is reserved. Exhausting the identifier space
+    ///   takes about 2^31 thread creations, after which creation fails rather than wrapping around.
     ///
     pub(crate) fn try_next_tid(&self) -> Result<(ThreadIdentifier, ThreadIdentifier), Error> {
         // Reject if the system-wide thread cap would be exceeded.

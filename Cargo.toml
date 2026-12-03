@@ -378,8 +378,8 @@ unexpected_cfgs = { level = "deny", check-cfg = [
 
 [workspace.lints.clippy]
 all = "deny"
-# TODO (#1146): Enable restriction linting rules, once they are fixed.
-# restriction = "deny"
+# The restriction group is intentionally not enabled wholesale: its lints are meant to be picked
+# individually (some contradict each other or forbid idiomatic code), so enable them case by case.
 # TODO (#1147): Enable pedantic linting rules, once they are fixed.
 # pedantic = "deny"
 # TODO (#1148): Enable nursery linting rules, once they are fixed.
