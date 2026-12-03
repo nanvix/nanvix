@@ -230,10 +230,10 @@ the allowlist is flagged for [review](#flagging-changes-to-existing-tests).
 Adding a test is routine. Changing a test that already exists can hide a regression (a weakened
 assertion, a removed case, a test turned into a no-op), so those changes get extra scrutiny. The
 `Test Change Review` workflow (`.github/workflows/test-change-review.yml`) runs
-`scripts/flag-test-changes.py` on every pull request to `dev`. When it finds a change to an existing
-test, it adds the `review::tests-modified` label and keeps a single comment up to date that lists
-each change. The check is advisory: it never fails the pull request, and the label and comment
-disappear when a later push no longer changes existing tests.
+`scripts/flag-test-changes.py` on every pull request to `dev` from a branch of this repository. When
+it finds a change to an existing test, it adds the `review::tests-modified` label and keeps a single
+comment up to date that lists each change. The check is advisory: it never fails the pull request,
+and the label and comment disappear when a later push no longer changes existing tests.
 
 A change is flagged when it:
 
@@ -275,8 +275,11 @@ Keep these limits in mind:
   like a move.
 - Only the tracked languages and paths are analyzed. Test logic that lives in other files (shell
   scripts, build files) is not.
-- The workflow runs on `pull_request_target` so that it can label pull requests from forks. It
-  therefore only reads git objects and never checks out or runs code from the pull request, and the
-  workflow and script are taken from `dev`, so a pull request cannot change how it is checked.
-  For the same reason, the check only takes effect once it has been merged into `dev`.
+- The workflow runs on `pull_request`, as GitHub blocks `pull_request_target` on public
+  repositories by default. A pull request from a fork only gets a read-only token, which can
+  neither label nor comment, so the workflow skips it. Check such a pull request locally instead,
+  with `git fetch origin pull/<N>/head` and
+  `python3 scripts/flag-test-changes.py --base origin/dev --head FETCH_HEAD`. For pull requests from
+  branches of this repository, the workflow and the script come from the pull request itself, so a
+  change to them takes effect on the pull request that makes it.
 - A pull request that adds `scripts/test-layout-allowlist.txt` itself reports every entry as new.
