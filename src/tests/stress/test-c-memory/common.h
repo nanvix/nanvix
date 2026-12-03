@@ -9,6 +9,9 @@
 // Tests whether we can map and unmap memory using `mmap()` and `munmap()`.
 extern void test_mmap_munmap(void);
 
+// Tests whether `munmap()` releases memory, so that later calls to `mmap()` can reuse it.
+extern void test_mmap_munmap_reclaim(void);
+
 // Tests whether we can advise the system about the use of mapped memory with `madvise()`.
 extern void test_madvise(void);
 

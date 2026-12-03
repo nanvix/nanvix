@@ -135,10 +135,16 @@ pub fn munmap(base: VirtualAddress, length: usize) -> Result<(), Error> {
                 return Ok(());
             }
 
-            // Remove the segment from the map.
-            debug_assert!(segments.remove(&segment_base).is_some());
+            // Remove the segment from the map. Keep the removal out of `debug_assert!()`, whose
+            // arguments are not evaluated in release builds.
+            let removed: Option<MemorySegment> = segments.remove(&segment_base);
+            debug_assert!(removed.is_some(), "segment should be in the map");
 
-            // Segment is unmapped when this scope ends.
+            // Release the lock before dropping the segment, which unmaps its pages one at a time.
+            // Addresses of the mmap region are never reused, so no other mapping can overlap the
+            // segment while it is unmapped.
+            drop(segments);
+            drop(removed);
 
             Ok(())
         },
