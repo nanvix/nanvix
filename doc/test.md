@@ -95,6 +95,12 @@ A non-restarting variant leaves the pipe full after the handler, checking that t
 wait cancels a parked write without a reader freeing space.
 The existing `posix/test-c-signal-rpc` suite additionally checks nested handler RPCs and mailbox
 correlation.
+The `posix/test-c-signal-exec` suite calls `execv()` from a `SIGCHLD` handler without `SA_RESTART`
+while a pipe `read()`, a pipe `write()`, or a `waitpid()` of the process is parked in a daemon. The
+replacement image must read the byte that a helper writes after the image replacement, must not
+find the byte of the abandoned write in the pipe, and must reap both of its children with their
+exit statuses. Each scenario ends with a `fork()` that checks that no stale response is left in the
+mailbox of the process.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges

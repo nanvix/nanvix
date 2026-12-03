@@ -399,6 +399,14 @@ expected_exit_code = 0
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
+name = "posix/test-c-signal-exec"
+program = "./bin/test-c-signal-exec.initrd"
+extra_nanvixd_args = "-ramfs ./bin/posix-tests-ramfs-test-c-signal-exec.img"
+expected_exit_code = 0
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
 name = "posix/test-c-signal-rpc"
 program = "./bin/test-c-signal-rpc.initrd"
 expected_exit_code = 0
