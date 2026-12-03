@@ -9,16 +9,20 @@ name: "Test Change Review"
 # advisory: it never fails the pull request. See `doc/test.md` ("Flagging changes to existing
 # tests") for the rules.
 #
-# SECURITY: this workflow runs on `pull_request_target`, so it has a write token and runs in the
-# context of the base branch. It therefore must never check out, build or execute anything from
-# the pull request. The tooling comes from the base branch, and the pull request is only fetched
-# as git objects, which `scripts/flag-test-changes.py` reads through `git diff` and
+# SECURITY: this workflow runs on `pull_request` (GitHub blocks `pull_request_target` on public
+# repositories by default), so the workflow definition and `scripts/flag-test-changes.py` come
+# from the merge commit of the pull request and run with a token that can write labels and
+# comments. That is acceptable because the job only runs for pull requests from branches of this
+# repository: only collaborators with write access can push those, and the token gives them
+# nothing that they do not already have. Pull requests from forks and from Dependabot only get a
+# read-only token, so the job skips them. Besides the script itself, nothing from the pull request
+# is built or run: the script reads the changes as git objects through `git diff` and
 # `git cat-file`. Every value derived from the pull request reaches the shell through `env`, never
-# through `${{ }}` interpolation in a script. As the workflow definition and the script are taken
-# from the base branch, this check only takes effect once it has been merged there.
+# through `${{ }}` interpolation in a script. A change to this workflow or to the script takes
+# effect on the pull request that makes it.
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - "opened"
       - "synchronize"
@@ -39,8 +43,11 @@ env:
 jobs:
   flag:
     name: "Flag Changes to Existing Tests"
-    # Dependabot pull requests get a read-only token here and never touch tests.
-    if: github.actor != 'dependabot[bot]'
+    # Pull requests from forks and from Dependabot get a read-only token, which can neither label
+    # nor comment (and Dependabot never touches tests).
+    if: |
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -48,30 +55,22 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      # The default ref of `pull_request_target` is the tip of the base branch, which is trusted.
-      # Only `scripts/` is needed, and the whole history is needed to find the merge base.
-      - name: "Checkout base branch (tooling only)"
+      # The default ref of `pull_request` is the merge commit of the pull request, whose parents
+      # are the tip of the base branch and the head of the pull request. Only `scripts/` is needed
+      # in the working tree. The whole history, which includes the base and head commits named by
+      # the event, is needed to find their merge base.
+      - name: "Checkout merge commit (scripts only)"
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
           sparse-checkout: scripts
-
-      - name: "Fetch pull request commits (objects only)"
-        id: fetch
-        shell: bash
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          git fetch --no-tags --no-recurse-submodules origin "refs/pull/${PR_NUMBER}/head"
-          echo "head_sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: "Compare tests against the base branch"
         id: flag
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ steps.fetch.outputs.head_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           python3 ./scripts/flag-test-changes.py \

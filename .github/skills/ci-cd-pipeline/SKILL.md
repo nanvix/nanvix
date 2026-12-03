@@ -83,12 +83,15 @@ job), on pull requests and in the merge queue. It fails if any job that it needs
 cancelled, and in the merge queue the source check, lint, verify, build, and test jobs must also
 succeed. Add every new validation job to its `needs`, or the merge queue will not wait for it.
 
-The separate `Test Change Review` workflow (`test-change-review.yml`) runs on `pull_request_target`
-for pull requests to `dev`. It runs `scripts/flag-test-changes.py`, which labels the pull request
-`review::tests-modified` and keeps one sticky comment when an existing test is modified, removed or
-renamed, or when the test layout allowlist grows. It is advisory (it never fails the
-pull request) and never checks out or runs pull request code, so keep it that way when editing it:
-pass event values through `env`, not `${{ }}` in scripts. It takes effect only once merged to `dev`.
+The separate `Test Change Review` workflow (`test-change-review.yml`) runs on `pull_request` for
+pull requests to `dev` (GitHub blocks `pull_request_target` on public repositories by default). It
+runs `scripts/flag-test-changes.py`, which labels the pull request `review::tests-modified` and
+keeps one sticky comment when an existing test is modified, removed or renamed, or when the test
+layout allowlist grows. It is advisory (it never fails the pull request). The workflow and the
+script run from the merge commit of the pull request with a token that can label and comment, so
+the job skips pull requests from forks (their token is read-only) and from Dependabot; keep that
+guard when editing it, and pass event values through `env`, not `${{ }}` in scripts. Changes to it
+take effect on the pull request that makes them.
 
 Pull requests that only change documentation (Markdown files other than the root `README.md`, or
 files under `doc/`) skip the build, test, and benchmark jobs; source checks, lint, and verify still

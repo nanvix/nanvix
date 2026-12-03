@@ -152,7 +152,8 @@ both on the pull request and in the merge queue, and an approval from the
 
 Pull requests that modify, remove or rename an existing test are labeled `review::tests-modified`
 and receive a comment that lists the changes, so that a reviewer can look at them carefully. Adding
-tests is never flagged. See [doc/test.md](doc/test.md#flagging-changes-to-existing-tests).
+tests is never flagged. Pull requests from forks are not checked automatically. See
+[doc/test.md](doc/test.md#flagging-changes-to-existing-tests).
 
 ## License
 

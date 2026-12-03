@@ -3,8 +3,9 @@
 
 """Guards for .github/workflows/test-change-review.yml.
 
-The workflow runs on `pull_request_target`, so it has a write token. These tests keep it
-consistent with `scripts/flag-test-changes.py` and keep it from ever running pull request code.
+The workflow runs on `pull_request`, where pull requests from forks only get a read-only token that
+can neither label nor comment, so it must skip them. These tests keep it consistent with
+`scripts/flag-test-changes.py` and keep event values out of its scripts.
 """
 
 from __future__ import annotations
@@ -37,11 +38,13 @@ class TestChangeReviewWorkflow(unittest.TestCase):
         self.assertIn('REVIEW_LABEL: "review::tests-modified"', self.text)
         self.assertIn("review%3A%3Atests-modified", self.text)
 
-    def test_pull_request_code_is_never_checked_out(self) -> None:
-        self.assertIn("pull_request_target:", self.text)
-        self.assertNotIn("pull_request.head", self.text)
-        self.assertEqual(self.text.count("actions/checkout@"), 1)
-        self.assertNotIn("ref:", self.text)
+    def test_runs_only_for_pull_requests_from_this_repository(self) -> None:
+        self.assertIn("\n  pull_request:\n", self.text)
+        self.assertNotIn("pull_request_target:", self.text)
+        self.assertIn(
+            "github.event.pull_request.head.repo.full_name == github.repository",
+            self.text,
+        )
 
     def test_default_token_has_no_permissions(self) -> None:
         self.assertIn("\npermissions: {}\n", self.text)
