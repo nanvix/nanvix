@@ -25,19 +25,19 @@ extern crate alloc;
 use crate::{
     console_wait::ConsoleWaitTable,
     error::{
+        ResponseContext,
         build_error,
         fat32_to_error_code,
-        ResponseContext,
     },
     hostfs::{
         self,
         RoutedPath,
     },
     pending::{
-        prepare_read_error,
         PendingOp,
         PendingOpKind,
         PendingQueue,
+        prepare_read_error,
     },
     pipe_wait::PipeWaitTable,
 };
@@ -68,6 +68,7 @@ use ::sysapi::{
     },
 };
 use ::syscall::{
+    SystemCallMessage,
     unistd::message::{
         ChangeDirectoryRequest,
         CloseRequest,
@@ -79,7 +80,6 @@ use ::syscall::{
         SeekRequest,
         WriteRequest,
     },
-    SystemCallMessage,
 };
 
 /// Maximum time an initial request handler waits for the caller to register its bulk transfer.
@@ -163,15 +163,13 @@ pub(crate) fn handle_close_with_hostfs(
     if let Some(remote_fd) = ::vfs::fd::vfs_socket_remote_fd(fd) {
         let last_ref: bool = ::vfs::fd::vfs_socket_is_last_ref(fd);
         let response: Message = super::short::handle_close(source, msg);
-        if last_ref {
-            if let Err(e) = crate::networkd::send_close_request(remote_fd) {
-                ::syslog::warn!(
-                    "socket close: failed to forward endpoint close to networkd (remote_fd={}, \
-                     error={:?})",
-                    remote_fd,
-                    e
-                );
-            }
+        if last_ref && let Err(e) = crate::networkd::send_close_request(remote_fd) {
+            ::syslog::warn!(
+                "socket close: failed to forward endpoint close to networkd (remote_fd={}, \
+                 error={:?})",
+                remote_fd,
+                e
+            );
         }
         return Some(response);
     }
@@ -237,27 +235,26 @@ pub(crate) fn handle_dup2(
     }
 
     // A displaced host-backed last reference must have its remote handle closed so it does not leak.
-    if let Some(remote_fd) = displaced_hostfs {
-        if let Err(e) =
+    if let Some(remote_fd) = displaced_hostfs
+        && let Err(e) =
             hostfs::send_close_request(remote_fd, ::hostfs_api::OperationId::FIRE_AND_FORGET)
-        {
-            ::syslog::warn!(
-                "dup2: failed to close displaced hostfs handle (remote_fd={}, error={:?})",
-                remote_fd,
-                e
-            );
-        }
+    {
+        ::syslog::warn!(
+            "dup2: failed to close displaced hostfs handle (remote_fd={}, error={:?})",
+            remote_fd,
+            e
+        );
     }
 
     // A displaced socket last reference must have its networkd endpoint closed so it does not leak.
-    if let Some(remote_fd) = displaced_socket {
-        if let Err(e) = crate::networkd::send_close_request(remote_fd) {
-            ::syslog::warn!(
-                "dup2: failed to close displaced socket endpoint (remote_fd={}, error={:?})",
-                remote_fd,
-                e
-            );
-        }
+    if let Some(remote_fd) = displaced_socket
+        && let Err(e) = crate::networkd::send_close_request(remote_fd)
+    {
+        ::syslog::warn!(
+            "dup2: failed to close displaced socket endpoint (remote_fd={}, error={:?})",
+            remote_fd,
+            e
+        );
     }
 
     Dup2Response::build(source, newfd, ProcessIdentifier::VFSD, MessageType::Ipc)
@@ -1194,7 +1191,7 @@ pub(crate) fn handle_unlinkat_with_hostfs(
 
     let resolved = match resolved {
         RoutedPath::Local(local) => {
-            return Some(long::handle_unlinkat(source, local, request.flags))
+            return Some(long::handle_unlinkat(source, local, request.flags));
         },
         RoutedPath::Host(host) => host,
     };

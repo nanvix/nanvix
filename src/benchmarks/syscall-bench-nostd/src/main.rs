@@ -42,7 +42,6 @@ use ::sysapi::{
     },
     sys_stat,
     termios::{
-        Termios,
         ECHO,
         ECHOE,
         ECHOK,
@@ -53,6 +52,7 @@ use ::sysapi::{
         IXON,
         ONLCR,
         OPOST,
+        Termios,
         VMIN,
         VTIME,
     },
@@ -77,11 +77,11 @@ use ::syscall::{
     },
 };
 use ::syscall_bench_common::{
-    decode_request,
-    SyscallOp,
     ACK_ERR,
     ACK_OK,
     REQUEST_SIZE,
+    SyscallOp,
+    decode_request,
 };
 
 //==================================================================================================

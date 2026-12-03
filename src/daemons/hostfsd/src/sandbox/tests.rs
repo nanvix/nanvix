@@ -206,18 +206,22 @@ fn physical_parent_walk_preserves_creation_and_containment() {
     assert!(sandbox.resolve(&wire_path("file/../new")).is_err());
     assert!(sandbox.resolve_nofollow(&wire_path("file/../new")).is_err());
     assert!(sandbox.resolve(&wire_path("missing/../new")).is_err());
-    assert!(sandbox
-        .resolve_nofollow(&wire_path("missing/../new"))
-        .is_err());
+    assert!(
+        sandbox
+            .resolve_nofollow(&wire_path("missing/../new"))
+            .is_err()
+    );
     let outside = TempDir::new().expect("outside sandbox");
     fs::create_dir(outside.path().join("child")).expect("outside child");
     fs::write(outside.path().join("secret"), b"secret").expect("outside sentinel");
     symlink_dir(&outside.path().join("child"), &sandbox.root().join("escape"))
         .expect("outside ancestor symlink");
     assert!(sandbox.resolve(&wire_path("escape/../secret")).is_err());
-    assert!(sandbox
-        .resolve_nofollow(&wire_path("escape/../secret"))
-        .is_err());
+    assert!(
+        sandbox
+            .resolve_nofollow(&wire_path("escape/../secret"))
+            .is_err()
+    );
 }
 
 #[test]
@@ -694,17 +698,21 @@ fn resolve_nofollow_root_slash_returns_root() {
 #[test]
 fn resolve_nofollow_missing_parent_returns_error() {
     let (_tmp, sandbox) = make_sandbox();
-    assert!(sandbox
-        .resolve_nofollow(&wire_path("missing/file.txt"))
-        .is_err());
+    assert!(
+        sandbox
+            .resolve_nofollow(&wire_path("missing/file.txt"))
+            .is_err()
+    );
 }
 
 #[test]
 fn resolve_nofollow_rejects_dotdot_escape() {
     let (_tmp, sandbox) = make_sandbox();
-    assert!(sandbox
-        .resolve_nofollow(&wire_path("../escape.txt"))
-        .is_err());
+    assert!(
+        sandbox
+            .resolve_nofollow(&wire_path("../escape.txt"))
+            .is_err()
+    );
 }
 
 #[test]
@@ -772,11 +780,13 @@ fn resolve_nofollow_does_not_follow_final_symlink() {
         .expect("resolve");
     // The returned path must still point at the link itself, not the target.
     assert_eq!(resolved, sandbox.root().join("link.txt"));
-    assert!(resolved
-        .symlink_metadata()
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    assert!(
+        resolved
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }
 
 #[test]
@@ -814,7 +824,9 @@ fn resolve_nofollow_rejects_parent_symlink_escape() {
     let (_tmp, sandbox) = make_sandbox();
     symlink_dir(outside.path(), &sandbox.root().join("escape")).unwrap();
 
-    assert!(sandbox
-        .resolve_nofollow(&wire_path("escape/file.txt"))
-        .is_err());
+    assert!(
+        sandbox
+            .resolve_nofollow(&wire_path("escape/file.txt"))
+            .is_err()
+    );
 }

@@ -3,8 +3,8 @@
 
 use super::*;
 use ::hostfs_api::{
-    set_kind,
     StatResponse,
+    set_kind,
 };
 use ::sys::ipc::{
     MessageSender,

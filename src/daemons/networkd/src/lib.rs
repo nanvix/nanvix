@@ -18,9 +18,9 @@ pub mod wire;
 //==================================================================================================
 
 use ::net_backend::{
-    error::NetError,
     HostFilter,
     NetBackend,
+    error::NetError,
 };
 use ::sys::ipc::{
     Message,
@@ -241,6 +241,7 @@ impl NetworkDaemon {
 
 impl Default for NetworkDaemon {
     fn default() -> Self {
-        Self::new(HostFilter::allow_all()).expect("platform networking initialization should succeed")
+        Self::new(HostFilter::allow_all())
+            .expect("platform networking initialization should succeed")
     }
 }

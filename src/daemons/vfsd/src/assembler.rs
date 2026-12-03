@@ -8,8 +8,8 @@
 use crate::{
     console_wait::ConsoleWaitTable,
     error::{
-        build_error,
         ResponseContext,
+        build_error,
     },
     handler,
     pending::PendingQueue,
@@ -26,6 +26,7 @@ use ::sys::{
     },
 };
 use ::syscall::{
+    SystemCallMessageKind,
     fcntl::message::{
         OpenAtRequest,
         RenameAtRequest,
@@ -57,7 +58,6 @@ use ::syscall::{
         ReadLinkAtRequest,
         SymbolicLinkAtRequest,
     },
-    SystemCallMessageKind,
 };
 use alloc::{
     collections::BTreeMap,

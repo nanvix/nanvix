@@ -320,8 +320,8 @@ fn test_inline_paths_reject_invalid_wire_spelling() {
 
 #[test]
 fn test_multipart_paths_reject_invalid_wire_spelling() {
-    use long_msg::*;
     use SystemCallMessageKind::*;
+    use long_msg::*;
 
     let (mut handler, tmp) = setup();
     fs::write(tmp.path().join("file"), b"unchanged").expect("create sentinel");

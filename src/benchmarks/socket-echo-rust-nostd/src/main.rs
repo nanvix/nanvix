@@ -27,6 +27,9 @@ use ::syscall::{
         SocketAddrV4,
     },
     sys::socket::{
+        AddressFamily,
+        SocketAddr,
+        SocketType,
         syscall::{
             accept,
             bind,
@@ -35,9 +38,6 @@ use ::syscall::{
             send,
             socket,
         },
-        AddressFamily,
-        SocketAddr,
-        SocketType,
     },
 };
 
@@ -151,7 +151,7 @@ fn parse_port(arg: *const u8) -> Result<u16, Error> {
         {
             Some(value) => value,
             None => {
-                return Err(Error::new(ErrorCode::InvalidArgument, "port argument out of range"))
+                return Err(Error::new(ErrorCode::InvalidArgument, "port argument out of range"));
             },
         };
         if value > u32::from(u16::MAX) {

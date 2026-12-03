@@ -22,6 +22,7 @@ use ::sys::{
 };
 use ::sysapi::sys_stat::stat;
 use ::syscall::{
+    SystemCallMessage,
     dirent::message::{
         GetDirectoryEntriesRequest,
         GetDirectoryEntriesResponse,
@@ -53,7 +54,6 @@ use ::syscall::{
         ReadLinkAtRequest,
         SymbolicLinkAtRequest,
     },
-    SystemCallMessage,
 };
 use ::vfs::path::ResolvedPath;
 use alloc::{

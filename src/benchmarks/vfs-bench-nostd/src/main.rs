@@ -58,7 +58,6 @@ use ::sysapi::{
     sys_stat,
     sys_types::mode_t,
     termios::{
-        Termios,
         ECHO,
         ECHOE,
         ECHOK,
@@ -69,6 +68,7 @@ use ::sysapi::{
         IXON,
         ONLCR,
         OPOST,
+        Termios,
         VMIN,
         VTIME,
     },
@@ -87,7 +87,6 @@ use ::syscall::{
     unistd,
 };
 use ::vfs_bench_common::{
-    VfsOp,
     ACK_ERR,
     ACK_OK,
     ACK_READ_ONLY,
@@ -96,6 +95,7 @@ use ::vfs_bench_common::{
     SCRATCH_FILE,
     SCRATCH_RENAMED_FILE,
     SCRATCH_SUBDIR,
+    VfsOp,
 };
 
 //==================================================================================================

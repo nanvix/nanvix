@@ -29,7 +29,6 @@ use ::sysapi::{
     },
     sys_types::c_ssize_t,
     termios::{
-        Termios,
         ECHO,
         ECHOE,
         ECHOK,
@@ -40,6 +39,7 @@ use ::sysapi::{
         IXON,
         ONLCR,
         OPOST,
+        Termios,
         VMIN,
         VTIME,
     },
