@@ -63,6 +63,7 @@ int main(int argc, const char *argv[])
     (void)argv;
 
     test_mmap_munmap();
+    test_mmap_munmap_reclaim();
     test_madvise();
     test_mlock_munlock();
     test_mlockall_munlockall();
