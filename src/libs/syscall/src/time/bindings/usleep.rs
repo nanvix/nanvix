@@ -45,7 +45,8 @@ use ::syslog::trace_libcall;
 ///
 /// # Errors
 ///
-/// - `EINTR`: A signal interrupted the sleep.
+/// - `EINTR`: A signal interrupted the sleep. The sleep is not restarted, even if the signal
+///   handler was installed with `SA_RESTART`.
 ///
 #[trace_libcall]
 #[unsafe(no_mangle)]

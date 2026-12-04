@@ -208,6 +208,12 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
         // SAFETY: The calling thread does not hold any resources.
         KcallNumber::Sleep => match unsafe { pm::sleep(arg0 as usize, arg1 as usize) } {
             Ok(()) => KcallResult::ok(),
+            // As on Linux, a caught signal ends a sleep for good, even if its handler was installed
+            // with `SA_RESTART`: no restart is recorded, so the sleep fails with `EINTR` once the
+            // handler returns.
+            Err(SleepError::Interrupted(InterruptReason::Signaled)) => {
+                KcallResult::Error(ErrorCode::Interrupted.into())
+            },
             Err(sleep_error) => handle_sleep_error(sleep_error, number, arg0, arg1, arg2, arg3),
         },
 

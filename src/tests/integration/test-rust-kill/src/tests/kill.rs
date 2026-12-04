@@ -714,22 +714,19 @@ fn test_eintr_interrupts_usleep() -> Result<(), Error> {
     Ok(())
 }
 
-/// Verifies that an `SA_RESTART` handler transparently restarts a blocked sleep instead of reporting
-/// `EINTR`: the sleep is interrupted, the handler runs, and the call re-executes with its original
-/// arguments to completion. The sleep duration travels in the kernel call's second argument
-/// register, so a faithful restart must also restore that register.
-fn test_sa_restart_restarts_sleep() -> Result<(), Error> {
+/// Verifies that an `SA_RESTART` handler does not restart a blocked sleep: as on Linux, the sleep
+/// is interrupted, the handler runs, and the call fails with `EINTR` instead of sleeping again.
+fn test_sa_restart_does_not_restart_sleep() -> Result<(), Error> {
     HANDLER_RAN.store(false, Ordering::SeqCst);
     install_sigusr1_handler(SA_RESTART)?;
 
     let signaller: ProcessIdentifier = spawn_signaller()?;
     send_empty(signaller)?;
-    // A sub-second sleep whose duration is carried entirely in the nanoseconds field (the call's
-    // second argument). The signal arrives well within it; the handler runs and the call restarts
-    // for the full duration, so a correct restart completes successfully rather than failing.
+    // As long as the interruptible `nanosleep()` above, for the same reasons. A restarted sleep
+    // would run for the whole interval again and then complete successfully.
     let req: timespec = timespec {
-        tv_sec: 0,
-        tv_nsec: 900_000_000,
+        tv_sec: INTERRUPTIBLE_SLEEP_SECS,
+        tv_nsec: 0,
     };
     // SAFETY: `req` is a valid `timespec`; passing a null `rem` is permitted.
     let ret: c_int = unsafe { nanosleep(&raw const req, ptr::null_mut()) };
@@ -738,10 +735,10 @@ fn test_sa_restart_restarts_sleep() -> Result<(), Error> {
         HANDLER_RAN.load(Ordering::SeqCst),
         "SIGUSR1 handler did not run during an SA_RESTART sleep"
     );
+    assert!(ret == -1, "SA_RESTART nanosleep() must report interruption (ret={})", ret);
     assert!(
-        ret == 0,
-        "SA_RESTART nanosleep() must complete after restarting (ret={}, errno={})",
-        ret,
+        read_errno() == ErrorCode::Interrupted.get(),
+        "SA_RESTART nanosleep() must fail with EINTR (errno={})",
         read_errno()
     );
     reap_signaller(signaller);
@@ -1732,7 +1729,7 @@ pub fn run() -> Result<(), Error> {
     test_eintr_interrupts_recv()?;
     test_eintr_interrupts_sleep()?;
     test_eintr_interrupts_usleep()?;
-    test_sa_restart_restarts_sleep()?;
+    test_sa_restart_does_not_restart_sleep()?;
     test_sigsuspend_returns_after_handler()?;
     test_sigsuspend_delivers_pending_unblocked_signal()?;
     test_sigpending_reports_blocked_pending()?;

@@ -27,7 +27,8 @@ use ::syslog::trace_libcall;
 ///
 /// Suspends the calling thread until either the number of real-time seconds specified by `seconds`
 /// has elapsed, or a signal whose action is to invoke a handler or to terminate the process is
-/// delivered to the calling thread.
+/// delivered to the calling thread. A signal handler ends the sleep even if it was installed with
+/// `SA_RESTART`.
 ///
 /// # Parameters
 ///

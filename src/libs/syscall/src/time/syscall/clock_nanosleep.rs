@@ -152,10 +152,9 @@ impl SleepClock {
 /// clock does not). Both kinds of sleep therefore wait for a deadline on the requested clock, which
 /// they check again whenever the kernel wakes the thread up.
 ///
-/// A signal whose action is to invoke a handler interrupts the sleep. As with `nanosleep()`, the
-/// kernel currently restarts the interrupted sleep instead if the handler was installed with
-/// `SA_RESTART`. The unslept interval of an interrupted relative sleep is measured after the
-/// handler returns, so it counts the time that the handler ran as slept.
+/// A signal whose action is to invoke a handler interrupts the sleep, even if the handler was
+/// installed with `SA_RESTART`, as on Linux. The unslept interval of an interrupted relative sleep
+/// is measured after the handler returns, so it counts the time that the handler ran as slept.
 ///
 /// # Parameters
 ///
@@ -216,8 +215,6 @@ pub fn clock_nanosleep(
             _ => return Ok(()),
         };
 
-        // TODO (#3389): Stop the kernel from restarting an interrupted sleep when the signal handler
-        // was installed with `SA_RESTART`, so that sleeps always fail with `EINTR`, as on Linux.
         match __kcall_sleep(remaining.min(MAX_SLEEP_INTERVAL)) {
             Ok(()) => {},
             Err(error) if error.code == ErrorCode::Interrupted => {
