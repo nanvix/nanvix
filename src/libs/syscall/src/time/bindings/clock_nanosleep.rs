@@ -37,8 +37,8 @@ use ::syslog::trace_syscall;
 /// - `req`: Requested time interval or absolute time.
 /// - `rem`: Storage for the unslept interval of a relative sleep that a signal interrupts, or null.
 ///   It is written only in that case and never read, so it may be uninitialized or point to the
-///   same object as `req`. Absolute sleeps ignore it. The unslept interval counts the time that the
-///   signal handler ran as slept.
+///   same object as `req`. Absolute sleeps ignore it. The time that the signal handler runs for
+///   does not count as slept.
 ///
 /// # Return Value
 ///

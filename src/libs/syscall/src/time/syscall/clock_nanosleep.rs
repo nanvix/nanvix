@@ -154,7 +154,9 @@ impl SleepClock {
 ///
 /// A signal whose action is to invoke a handler interrupts the sleep, even if the handler was
 /// installed with `SA_RESTART`, as on Linux. The unslept interval of an interrupted relative sleep
-/// is measured after the handler returns, so it counts the time that the handler ran as slept.
+/// is the time that was left when the signal interrupted the sleep, so the time that the handler
+/// runs for does not count as slept. Like the sleep itself, the kernel measures it against its own
+/// clock.
 ///
 /// # Parameters
 ///
@@ -215,22 +217,26 @@ pub fn clock_nanosleep(
             _ => return Ok(()),
         };
 
-        match __kcall_sleep(remaining.min(MAX_SLEEP_INTERVAL)) {
+        // Only an interrupted relative sleep reports the time left unslept, so only then is the
+        // kernel asked for it.
+        let interval: Duration = remaining.min(MAX_SLEEP_INTERVAL);
+        let mut unslept: Duration = Duration::ZERO;
+        let unslept_storage: Option<&mut Duration> = if !is_absolute && rem.is_some() {
+            Some(&mut unslept)
+        } else {
+            None
+        };
+        match __kcall_sleep(interval, unslept_storage) {
             Ok(()) => {},
             Err(error) if error.code == ErrorCode::Interrupted => {
                 if !is_absolute {
                     if let Some(rem) = rem {
-                        // TODO (#3390): Report the interval that was left when the kernel
-                        // interrupted the sleep, rather than when the signal handler returned.
-                        //
-                        // If the clock cannot be read, report the interval that the interrupted
-                        // kernel call was asked to sleep, which is never shorter than the unslept
-                        // interval.
-                        let unslept: Duration = clock
-                            .now()
-                            .map(|now| deadline.checked_sub(&now).unwrap_or(Duration::ZERO))
-                            .unwrap_or(remaining);
-                        rem.write(to_timespec(unslept));
+                        // The kernel measures the time left in its sleep when the signal interrupts
+                        // it, before the handler runs. The part of the interval that did not fit in
+                        // that sleep is left too.
+                        let unslept_interval: Duration =
+                            remaining.saturating_sub(interval).saturating_add(unslept);
+                        rem.write(to_timespec(unslept_interval));
                     }
                 }
                 return Err(error);

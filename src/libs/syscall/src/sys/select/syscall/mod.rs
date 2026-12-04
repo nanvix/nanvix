@@ -266,7 +266,7 @@ pub fn select(
             Some(duration) => cmp::min(probe_interval, duration),
             None => probe_interval,
         };
-        ::sys::kcall::pm::__kcall_sleep(sleep)?;
+        ::sys::kcall::pm::__kcall_sleep(sleep, None)?;
         if let Some(duration) = remaining.as_mut() {
             *duration = duration.checked_sub(sleep).ok_or_else(|| {
                 Error::new(ErrorCode::InvalidArgument, "select timeout underflow")

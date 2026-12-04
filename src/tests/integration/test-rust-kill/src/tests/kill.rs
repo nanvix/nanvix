@@ -53,6 +53,7 @@ use ::core::{
     },
 };
 use ::sys::{
+    config::memory_layout::USER_MMAP_END_RAW,
     error::{
         Error,
         ErrorCode,
@@ -67,6 +68,7 @@ use ::sys::{
         ipc,
         pm,
     },
+    number::KcallNumber,
     pm::{
         ProcessIdentifier,
         SA_RESTART,
@@ -144,6 +146,17 @@ const MICROSECONDS_PER_SECOND: time_t = 1_000_000;
 
 /// Parent-side watchdog for a child receiving with a pending default-fatal signal.
 const RECEIVE_WATCHDOG_SECONDS: u32 = 5;
+
+/// Address that is not null but lies outside user space (in the kernel half of the address space),
+/// so that the kernel cannot store anything there on behalf of the caller.
+const KERNEL_SPACE_ADDRESS: usize = 0x1000;
+
+/// Value of every byte of [`READ_ONLY_DATA`].
+const READ_ONLY_BYTE: u8 = 0xa5;
+
+/// Size of [`READ_ONLY_DATA`] in bytes, which exceeds the size of the unslept time that the sleep
+/// kernel call stores.
+const READ_ONLY_SIZE: usize = 64;
 
 //==================================================================================================
 // Wait Selection
@@ -740,6 +753,70 @@ fn test_sa_restart_does_not_restart_sleep() -> Result<(), Error> {
         read_errno() == ErrorCode::Interrupted.get(),
         "SA_RESTART nanosleep() must fail with EINTR (errno={})",
         read_errno()
+    );
+    reap_signaller(signaller);
+    Ok(())
+}
+
+/// Data that the program image maps read-only, so that the kernel must not store anything there on
+/// behalf of the caller.
+static READ_ONLY_DATA: [u8; READ_ONLY_SIZE] = [READ_ONLY_BYTE; READ_ONLY_SIZE];
+
+/// Verifies that a sleep that a caught signal interrupts fails with `EFAULT`, once the handler
+/// runs, when the kernel cannot store the unslept time where the caller asked it to: outside user
+/// space, in an unmapped page of user space, or in a read-only page of user space, which the kernel
+/// must leave untouched.
+fn test_interrupted_sleep_reports_bad_remaining_address() -> Result<(), Error> {
+    let destinations: [(&str, usize); 3] = [
+        ("outside user space", KERNEL_SPACE_ADDRESS),
+        ("in an unmapped page", USER_MMAP_END_RAW),
+        ("in a read-only page", READ_ONLY_DATA.as_ptr().addr()),
+    ];
+    for (destination, address) in destinations {
+        interrupt_sleep_with_bad_remaining_address(destination, address)?;
+    }
+
+    // SAFETY: `READ_ONLY_DATA` is a valid, initialized, and properly aligned static. The volatile read
+    // keeps the compiler from assuming its contents.
+    let data: [u8; READ_ONLY_SIZE] = unsafe { ptr::read_volatile(&raw const READ_ONLY_DATA) };
+    assert!(
+        data.iter().all(|byte| *byte == READ_ONLY_BYTE),
+        "an interrupted sleep must not store the unslept time in a read-only page"
+    );
+    Ok(())
+}
+
+/// Interrupts a sleep with a caught signal, asking the kernel to store the unslept time at
+/// `address`, which lies `destination`, and checks that the handler runs and the sleep then fails
+/// with `EFAULT`.
+fn interrupt_sleep_with_bad_remaining_address(
+    destination: &str,
+    address: usize,
+) -> Result<(), Error> {
+    HANDLER_RAN.store(false, Ordering::SeqCst);
+    install_sigusr1_handler(0)?;
+
+    let signaller: ProcessIdentifier = spawn_signaller()?;
+    send_empty(signaller)?;
+    // As long as the interruptible `nanosleep()` above, for the same reasons. The sleep kernel call
+    // is issued directly, because its wrapper only ever passes valid storage for the unslept time.
+    let seconds: u32 = u32::try_from(INTERRUPTIBLE_SLEEP_SECS)
+        .map_err(|_| Error::new(ErrorCode::ValueOutOfRange, "sleep interval out of range"))?;
+    let remaining: u32 = u32::try_from(address)
+        .map_err(|_| Error::new(ErrorCode::ValueOutOfRange, "address out of range"))?;
+    let result: i64 = ::sys::kcall3!(KcallNumber::Sleep.into(), seconds, 0, remaining);
+
+    assert!(
+        HANDLER_RAN.load(Ordering::SeqCst),
+        "SIGUSR1 handler did not run after interrupting a blocked sleep"
+    );
+    assert!(
+        matches!(ErrorCode::try_from(result), Ok(ErrorCode::BadAddress)),
+        "sleep must fail with EFAULT if the unslept time cannot be stored {} (address={:#x}, \
+         result={})",
+        destination,
+        address,
+        result
     );
     reap_signaller(signaller);
     Ok(())
@@ -1730,6 +1807,7 @@ pub fn run() -> Result<(), Error> {
     test_eintr_interrupts_sleep()?;
     test_eintr_interrupts_usleep()?;
     test_sa_restart_does_not_restart_sleep()?;
+    test_interrupted_sleep_reports_bad_remaining_address()?;
     test_sigsuspend_returns_after_handler()?;
     test_sigsuspend_delivers_pending_unblocked_signal()?;
     test_sigpending_reports_blocked_pending()?;

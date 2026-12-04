@@ -66,7 +66,7 @@ pub fn test() -> Result<(), Error> {
         token.identifier().write_to(&mut request);
         ::sys::kcall::ipc::__kcall_send(&request)?;
 
-        ::sys::kcall::pm::__kcall_sleep(DELIVERY_TIMEOUT)?;
+        ::sys::kcall::pm::__kcall_sleep(DELIVERY_TIMEOUT, None)?;
 
         let mut delayed_byte: [u8; 1] = [0u8; 1];
         let pulled: usize = ::sys::kcall::ipc::__kcall_pull_tagged(
@@ -106,7 +106,7 @@ pub fn test() -> Result<(), Error> {
         token.identifier().write_to(&mut request);
         ::sys::kcall::ipc::__kcall_send(&request)?;
 
-        ::sys::kcall::pm::__kcall_sleep(DELIVERY_TIMEOUT)?;
+        ::sys::kcall::pm::__kcall_sleep(DELIVERY_TIMEOUT, None)?;
 
         let mut byte: [u8; 1] = [0u8; 1];
         let pulled: usize = ::sys::kcall::ipc::__kcall_pull_tagged(
@@ -144,7 +144,7 @@ pub fn test() -> Result<(), Error> {
         token.identifier().write_to(&mut request);
         ::sys::kcall::ipc::__kcall_send(&request)?;
 
-        ::sys::kcall::pm::__kcall_sleep(DELIVERY_TIMEOUT)?;
+        ::sys::kcall::pm::__kcall_sleep(DELIVERY_TIMEOUT, None)?;
 
         let push_error: Error = ::sys::kcall::ipc::__kcall_push_tagged_timed(
             ::syscall::VFS_PUSH_PULL_PID,

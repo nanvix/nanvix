@@ -50,7 +50,7 @@ pub fn run() -> Result<(), StressError> {
             .map_err(|_| Error::new(ErrorCode::ValueOutOfRange, "round overflow"))?;
         let delay_micros: u64 = SLEEP_BASE_MICROS + (round_u64 & 0xF) * SLEEP_JITTER_MICROS;
         let duration: Duration = Duration::from_micros(delay_micros);
-        __kcall_sleep(duration)?;
+        __kcall_sleep(duration, None)?;
 
         if round & 0x3 == 0 {
             __kcall_sched_yield()?;

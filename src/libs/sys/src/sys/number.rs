@@ -95,7 +95,7 @@ pub enum KcallNumber {
     CondWait = KcallNumber::NR_COND_WAIT_SYSCALL,
     /// Gets the current system time.
     GetTime = KcallNumber::NR_GET_TIME_SYSCALL,
-    /// Puts the calling thread to sleep.
+    /// Puts the calling thread to sleep, reporting the time left if a signal interrupts it.
     Sleep = KcallNumber::NR_SLEEP_SYSCALL,
     /// Sets the thread-local storage.
     SetThreadDataArea = KcallNumber::NR_SET_TDA_SYSCALL,
