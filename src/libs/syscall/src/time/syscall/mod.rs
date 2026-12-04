@@ -7,6 +7,7 @@
 
 mod clock_getres;
 mod clock_gettime;
+mod clock_nanosleep;
 pub(crate) mod cpu_clock;
 mod nanosleep;
 
@@ -17,5 +18,6 @@ mod nanosleep;
 pub use self::{
     clock_getres::clock_getres,
     clock_gettime::clock_gettime,
+    clock_nanosleep::clock_nanosleep,
     nanosleep::nanosleep,
 };

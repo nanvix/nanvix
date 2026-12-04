@@ -60,6 +60,10 @@ typedef int clockid_t;
 #define CLOCK_MONOTONIC 4
 #endif
 
+#ifndef TIMER_ABSTIME
+#define TIMER_ABSTIME 1
+#endif
+
 /** @brief Broken-down time representation. */
 struct tm {
     int tm_sec;   /**< Seconds [0, 60].            */
@@ -118,6 +122,10 @@ emit = false
 path = "sysapi::time::clock_ids::CLOCK_MONOTONIC"
 emit = false
 
+[[rust_constants]]
+path = "sysapi::time::TIMER_ABSTIME"
+emit = false
+
 [[raw_sections]]
 title = "Time Formatting"
 text = '''
@@ -138,6 +146,8 @@ extern int clock_gettime(clockid_t clock_id, struct timespec *tp);
 extern int clock_getres(clockid_t clock_id, struct timespec *res);
 extern int clock_settime(clockid_t clock_id, const struct timespec *tp);
 extern int clock_getcpuclockid(pid_t pid, clockid_t *clock_id);
+extern int clock_nanosleep(clockid_t clock_id, int flags, const struct timespec *req,
+                           struct timespec *rem);
 extern int nanosleep(const struct timespec *req, struct timespec *rem);'''
 
 [[raw_sections]]

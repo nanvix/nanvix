@@ -86,6 +86,9 @@ extern void test_gettimeofday(void);
 // Tests whether we can sleep for a given amount of time with `nanosleep()`.
 extern void test_nanosleep(void);
 
+// Tests whether `clock_nanosleep()` suspends the caller for an interval or until an absolute time.
+extern void test_clock_nanosleep(void);
+
 // Tests whether `sleep()` suspends the caller for the requested number of seconds.
 extern void test_sleep(void);
 
