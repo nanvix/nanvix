@@ -151,7 +151,9 @@ Delete temporary message, body, and reply files.
 ## Pitfalls
 
 - `git commit --fixup` may exceed the hook's title limit; use the step 5 recipe.
-- After rebasing a new workspace crate across a release bump, refresh stale `Cargo.lock` entries.
+- After rebasing a new workspace crate across a release bump, run `cargo update --workspace` before
+  building locally. CI refreshes these `Cargo.lock` entries itself (see the `ci-cd-pipeline`
+  skill).
 - Direct Cargo commands for crates depending on `config` may require
   `MEMORY_SIZE_BYTES=268435456`; prefer `./z build -- <target>`.
 

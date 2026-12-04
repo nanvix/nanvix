@@ -98,6 +98,15 @@ files under `doc/`) skip the build, test, and benchmark jobs; source checks, lin
 run. The root `README.md` does not count as documentation because it is copied into the guest root
 file system images that the integration tests read.
 
+Every crate inherits the workspace version, which every merge to `dev` bumps (see Release Process),
+so a pull request that adds a crate leaves a stale `Cargo.lock` entry once `dev` moves past its
+base, and every `--locked` command fails. `ci.yml` sets `NANVIX_REFRESH_WORKSPACE_LOCK=1`, which
+makes `z.py` run `cargo update --workspace` before invoking Make. It refreshes only the versions
+of workspace members: if anything else in `Cargo.lock` would change (for example, a dependency
+missing from it), `z.py` restores the file and fails. Local builds do not refresh `Cargo.lock`;
+after rebasing a new crate across a release bump, run `cargo update --workspace` (or set the same
+variable).
+
 > **Note:** The `ci-windows` workflow validates Windows host builds (nanvixd, UserVM, source checks)
 > and runs a smoke test using nanvixd in standalone interactive mode on WHP-enabled runners.
 

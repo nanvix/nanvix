@@ -45,6 +45,11 @@ concurrency:
 # debug compilations cacheable and raises the sccache hit rate.
 env:
   CARGO_INCREMENTAL: 0
+  # Refresh the versions of workspace members in Cargo.lock before building (see
+  # refresh_workspace_lock() in z.py). Every merge to dev bumps the workspace version, so a pull
+  # request that adds a crate leaves a stale Cargo.lock entry once dev moves past its base, and
+  # every --locked command would fail. Dependencies stay locked.
+  NANVIX_REFRESH_WORKSPACE_LOCK: "1"
 
 # Build-type strategy:
 #   pull_request      → debug only   (fast feedback during development)

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -678,6 +679,9 @@ def invoke_make(
     if plat.is_windows:
         setup_windows_make_env(plat)
 
+    if not refresh_workspace_lock(plat):
+        return 1
+
     cmd: list[str] = [make_bin]
     if injected_vars:
         cmd.extend(injected_vars)
@@ -691,6 +695,106 @@ def invoke_make(
 
     result = subprocess.run(cmd, cwd=str(plat.repo_root))
     return result.returncode
+
+
+# ==================================================================================================
+# Cargo.lock Refresh
+# ==================================================================================================
+
+# Environment variable that opts in to refreshing the versions of workspace members in Cargo.lock
+# before Make runs. CI sets it; see refresh_workspace_lock().
+REFRESH_WORKSPACE_LOCK_ENV = "NANVIX_REFRESH_WORKSPACE_LOCK"
+
+
+def _find_cargo() -> str:
+    """Return the Cargo binary that Make uses ($(CARGO_HOME)/bin/cargo), or the one on PATH."""
+    cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
+    for name in ("cargo.exe", "cargo") if sys.platform == "win32" else ("cargo",):
+        candidate = cargo_home / "bin" / name
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("cargo") or "cargo"
+
+
+def _split_cargo_lock(
+    text: str,
+) -> tuple[str, dict[str, str], dict[tuple[str, str, str], str]]:
+    """Split the contents of Cargo.lock into its header, workspace members, and other packages.
+
+    Workspace members are the packages without a `source`. They map their name to their entry
+    without its version line, so that comparing them ignores only their versions. Other packages
+    map their name, version, and source to their entry.
+    """
+    header, *entries = text.replace("\r\n", "\n").split("[[package]]")
+    members: dict[str, str] = {}
+    others: dict[tuple[str, str, str], str] = {}
+    for entry in entries:
+        fields = dict(
+            re.findall(r'^(name|version|source) = "([^"]*)"$', entry, re.MULTILINE)
+        )
+        if "source" in fields:
+            key = (fields.get("name", ""), fields.get("version", ""), fields["source"])
+            others[key] = entry
+        else:
+            versionless = re.sub(r'^version = "[^"]*"\n', "", entry, flags=re.MULTILINE)
+            members[fields.get("name", "")] = versionless
+    return header, members, others
+
+
+def refresh_workspace_lock(plat: PlatformInfo) -> bool:
+    """Refresh the versions of workspace members in Cargo.lock, if requested.
+
+    Every crate inherits the workspace version, which every merge to dev bumps, regenerating
+    Cargo.lock. A pull request that adds a crate records it in Cargo.lock at the workspace version
+    of its base, so its merge with a newer dev leaves a stale entry, and every `--locked` command
+    fails. When NANVIX_REFRESH_WORKSPACE_LOCK=1 (set by CI), refresh the versions of workspace
+    members with `cargo update --workspace`. Dependencies stay locked: if anything else would
+    change, restore Cargo.lock and fail.
+
+    Returns whether Make can run: Cargo.lock is unchanged or only had workspace versions refreshed.
+    """
+    if os.environ.get(REFRESH_WORKSPACE_LOCK_ENV) != "1":
+        return True
+
+    lock_file = plat.repo_root / "Cargo.lock"
+    before = lock_file.read_bytes()
+    cmd = [
+        _find_cargo(),
+        "update",
+        "--workspace",
+        "--manifest-path",
+        str(plat.repo_root / "Cargo.toml"),
+    ]
+    # Try offline first: online, Cargo also refreshes the registry index, which a fresh CI runner
+    # does not have yet.
+    result = subprocess.run(
+        [*cmd, "--offline"], cwd=str(plat.repo_root), capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        result = subprocess.run(
+            cmd, cwd=str(plat.repo_root), capture_output=True, text=True
+        )
+    if result.returncode != 0:
+        lock_file.write_bytes(before)
+        print_error(f"Failed to refresh Cargo.lock:\n{result.stderr.strip()}")
+        return False
+
+    after = lock_file.read_bytes()
+    if after == before:
+        return True
+
+    old_header, old_members, old_others = _split_cargo_lock(before.decode("utf-8"))
+    new_header, new_members, new_others = _split_cargo_lock(after.decode("utf-8"))
+    if (old_header, old_members, old_others) != (new_header, new_members, new_others):
+        lock_file.write_bytes(before)
+        print_error(
+            "Cargo.lock is out of date beyond the versions of workspace members. "
+            "Run 'cargo update' and commit Cargo.lock."
+        )
+        return False
+
+    print_info("Refreshed the versions of workspace members in Cargo.lock.")
+    return True
 
 
 # ==================================================================================================
