@@ -52,7 +52,7 @@ use ::sysapi::sys_types::{
 /// returns an error.
 ///
 pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<c_size_t, Error> {
-    ::syslog::trace!("pread(): fd={}, buffer={:?}, offset={}", fd, buffer, offset);
+    ::syslog::trace!("pread(): fd={}, buffer.len={}, offset={}", fd, buffer.len(), offset);
 
     // POSIX requires pread on a non-seekable fd (pipe/stdio) to return ESPIPE.
     let backend_fd: RawFileDescriptor = {
@@ -66,7 +66,8 @@ pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<
             // The console (stdin/stdout/stderr) is not seekable.
             Some(res) if matches!(res.route, Route::Console | Route::Terminal) => {
                 ::syslog::warn!(
-                    "pread(): illegal seek on stdio (fd={fd}, buffer={buffer:?}, offset={offset})",
+                    "pread(): illegal seek on stdio (fd={fd}, buffer.len={}, offset={offset})",
+                    buffer.len()
                 );
                 return Err(Error::new(ErrorCode::IllegalSeek, "illegal seek on stdio"));
             },

@@ -87,7 +87,7 @@ pub unsafe extern "C" fn pread(
         Ok(bytes_read) => bytes_read as c_ssize_t,
         Err(error) => {
             ::syslog::warn!(
-                "pread(): {error:?}, (fd={fd:?}, buffer={buffer:?}, count={count:?}, \
+                "pread(): {error:?}, (fd={fd:?}, buffer={buffer:p}, count={count:?}, \
                  offset={offset:?})"
             );
             *__errno_location() = error.code.get();

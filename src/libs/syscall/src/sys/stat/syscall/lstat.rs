@@ -37,7 +37,7 @@ use ::sysapi::{
 /// instead.
 ///
 pub fn lstat(pathname: &str, buf: &mut sys_stat::stat) -> Result<(), Error> {
-    ::syslog::trace!("lstat(): pathname = {:?}, statbuf = {:?}", pathname, buf);
+    ::syslog::trace!("lstat(): pathname = {:?}, statbuf = {:p}", pathname, buf);
 
     sys::stat::fstatat(AT_FDCWD, pathname, buf, AT_SYMLINK_NOFOLLOW)
 }

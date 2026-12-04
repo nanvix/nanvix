@@ -45,14 +45,19 @@ use sysapi::{
 /// Upon successful completion, `clock_getres()` returns empty. Otherwise, it returns an error.
 ///
 pub fn clock_getres(clock_id: clockid_t, res: &mut Option<&mut timespec>) -> Result<(), Error> {
-    ::syslog::trace!("clock_getres(): clock_id={:?}, res={:?}", clock_id, res);
+    ::syslog::trace!("clock_getres(): clock_id={:?}, has_res={}", clock_id, res.is_some());
 
     // Check if the clock ID is valid. CPU-time clocks are charged from the same time source.
     let is_valid: bool = matches!(clock_id, CLOCK_REALTIME | CLOCK_MONOTONIC)
         || cpu_clock::resolve(clock_id)?.is_some();
     if !is_valid {
         let reason: &str = "invalid clock id";
-        ::syslog::warn!("clock_getres(): {} (clock_id={:?}, res={:?})", reason, clock_id, res);
+        ::syslog::warn!(
+            "clock_getres(): {} (clock_id={:?}, has_res={})",
+            reason,
+            clock_id,
+            res.is_some()
+        );
         return Err(Error::new(ErrorCode::InvalidArgument, "clock_getres() failed"));
     }
 

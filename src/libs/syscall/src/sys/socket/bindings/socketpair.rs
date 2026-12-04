@@ -98,7 +98,7 @@ pub unsafe extern "C" fn socketpair(
         Err(error) => {
             ::syslog::warn!(
                 "socketpair(): {error:?} (domain={domain:?}, typ={typ:?}, protocol={protocol:?}, \
-                 socket_fds={socket_fds:?})"
+                 socket_fds={socket_fds:p})"
             );
             *__errno_location() = error.code.get();
             return -1;
@@ -111,7 +111,7 @@ pub unsafe extern "C" fn socketpair(
         Err(error) => {
             ::syslog::warn!(
                 "socketpair(): {error:?} (domain={domain:?}, typ={typ:?}, protocol={protocol:?}, \
-                 socket_fds={socket_fds:?})"
+                 socket_fds={socket_fds:p})"
             );
             *__errno_location() = error.code.get();
             return -1;
@@ -124,7 +124,7 @@ pub unsafe extern "C" fn socketpair(
         Err(error) => {
             ::syslog::warn!(
                 "socketpair(): {error:?} (domain={domain:?}, typ={typ:?}, flags={flags:?}, \
-                 protocol={protocol:?}, socket_fds={socket_fds:?})"
+                 protocol={protocol:?}, socket_fds={socket_fds:p})"
             );
             *__errno_location() = ErrorCode::InvalidArgument.get();
             return -1;
@@ -139,7 +139,7 @@ pub unsafe extern "C" fn socketpair(
         Err(error) => {
             ::syslog::warn!(
                 "socketpair(): {error:?} (domain={domain:?}, typ={typ:?}, flags={flags:?}, \
-                 protocol={protocol:?}, socket_fds={socket_fds:?})"
+                 protocol={protocol:?}, socket_fds={socket_fds:p})"
             );
             *__errno_location() = error.code.get();
             -1

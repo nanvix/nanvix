@@ -97,7 +97,7 @@ pub unsafe extern "C" fn readlinkat(
         Ok(pathname) => pathname,
         Err(_error) => {
             ::syslog::trace!(
-                "readlinkat(): invalid path (dirfd={dirfd:?}, path={path:?}, buf={buf:?}, \
+                "readlinkat(): invalid path (dirfd={dirfd:?}, path={path:?}, buf={buf:p}, \
                  bufsize={bufsize:?})"
             );
             *__errno_location() = ErrorCode::InvalidArgument.get();
@@ -110,7 +110,7 @@ pub unsafe extern "C" fn readlinkat(
         Ok(bytes_read) => bytes_read,
         Err(error) => {
             ::syslog::warn!(
-                "readlinkat(): {error:?}, (dirfd={dirfd:?}, path={path:?}, buf={buf:?}, \
+                "readlinkat(): {error:?}, (dirfd={dirfd:?}, path={path:?}, buf={buf:p}, \
                  bufsize={bufsize:?})"
             );
             *__errno_location() = error.code.get();

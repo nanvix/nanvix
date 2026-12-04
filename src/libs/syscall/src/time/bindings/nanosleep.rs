@@ -41,9 +41,9 @@ pub unsafe extern "C" fn nanosleep(req: *const timespec, rem: *mut timespec) -> 
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!(
-                "nanosleep(): failed (req={:?}, rem={:?}, error={:?})",
+                "nanosleep(): failed (req={:?}, has_rem={}, error={:?})",
                 req,
-                rem,
+                rem.is_some(),
                 error
             );
             *__errno_location() = error.code.get();

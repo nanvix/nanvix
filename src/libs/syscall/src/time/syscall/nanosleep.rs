@@ -35,7 +35,7 @@ use sysapi::time::timespec;
 /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
 ///
 pub fn nanosleep(req: &timespec, rem: &mut Option<&mut timespec>) -> Result<(), Error> {
-    ::syslog::trace!("nanosleep(): req={:?}, rem={:?}", req, rem);
+    ::syslog::trace!("nanosleep(): req={:?}, has_rem={}", req, rem.is_some());
 
     // Check if the requested time is valid.
     if req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1_000_000_000 {
