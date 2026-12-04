@@ -53,8 +53,12 @@ runs:
       if: steps.verify-merge.outputs.is_merge == 'true'
       shell: bash
       # This step runs the release script, which:
+      # - Syncs with the latest dev, which may have moved since the checkout.
+      # - Stops if dev already has a release of the merge commit (re-run job).
       # - Increments the version in Cargo.toml and regenerates Cargo.lock.
-      # - Commits the version bump with a standardized message.
+      # - Commits the version bump with a standardized message, recording the
+      #   merge commit in a "Release-For:" trailer.
+      # - Pushes it, starting over from the first step if dev moved again.
       # - Requires the following secret to be available in the workflow:
       #   - DEPLOY_PRIVATE_SSH_KEY: used in the checkout step for SSH-based operations.
       run: |
