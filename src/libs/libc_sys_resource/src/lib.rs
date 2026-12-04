@@ -130,6 +130,28 @@ fn resource_limit(resource: c_int) -> Result<rlim_t, Error> {
 ///
 /// # Description
 ///
+/// Truncates a CPU time to microsecond resolution, so that it never runs ahead of the clock that it
+/// was read from.
+///
+/// # Parameters
+///
+/// - `time`: CPU time to truncate.
+///
+/// # Returns
+///
+/// The CPU time, truncated to microseconds.
+///
+fn truncate_to_timeval(time: &timespec) -> timeval {
+    // CPU times have nanoseconds below one second, so the microseconds are below one second too.
+    timeval {
+        tv_sec: time.tv_sec,
+        tv_usec: time.tv_nsec / NANOSECONDS_PER_MICROSECOND,
+    }
+}
+
+///
+/// # Description
+///
 /// Reads the CPU time that the calling process consumed, including that of its terminated threads.
 ///
 /// The time is read from the `CLOCK_PROCESS_CPUTIME_ID` clock and truncated to microsecond
@@ -146,13 +168,29 @@ fn resource_limit(resource: c_int) -> Result<rlim_t, Error> {
 fn process_cpu_time() -> Result<timeval, Error> {
     let mut now: timespec = timespec::default();
     ::syscall::time::clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &mut Some(&mut now))?;
+    Ok(truncate_to_timeval(&now))
+}
 
-    // `clock_gettime()` reports nanoseconds below one second, so the microseconds are below one
-    // second too.
-    Ok(timeval {
-        tv_sec: now.tv_sec,
-        tv_usec: now.tv_nsec / NANOSECONDS_PER_MICROSECOND,
-    })
+///
+/// # Description
+///
+/// Reads the CPU time that the terminated children of the calling process consumed, counting only
+/// the children that it waited for, and including the terminated children that they waited for.
+///
+/// The time is truncated to microsecond resolution, like that of the calling process.
+///
+/// # Returns
+///
+/// On success, returns the CPU time that the terminated children of the calling process consumed.
+/// Otherwise, returns an error.
+///
+/// # Errors
+///
+/// Fails with the error that reading the CPU time of the terminated children fails with.
+///
+fn children_cpu_time() -> Result<timeval, Error> {
+    let time: timespec = ::syscall::sys::times::children_cpu_time()?;
+    Ok(truncate_to_timeval(&time))
 }
 
 ///
@@ -160,11 +198,10 @@ fn process_cpu_time() -> Result<timeval, Error> {
 ///
 /// Measures the resources that a set of processes used.
 ///
-/// Nanvix accounts the CPU time that each process consumes, but it does not split that time between
-/// user and system mode, it does not add the CPU time of terminated children to that of their
-/// parent, and it does not account any other resource that [`rusage`] describes. Thus, the CPU time
-/// of the calling process is reported as user CPU time, no CPU time is reported for its children,
-/// and every other field is zero.
+/// Nanvix accounts the CPU time that each process consumes and, when a process waits for a
+/// terminated child, the CPU time of that child. However, it does not split CPU time between user
+/// and system mode, and it does not account any other resource that [`rusage`] describes. Thus, CPU
+/// time is reported as user CPU time, and every other field is zero.
 ///
 /// # Parameters
 ///
@@ -177,13 +214,13 @@ fn process_cpu_time() -> Result<timeval, Error> {
 /// # Errors
 ///
 /// - [`ErrorCode::InvalidArgument`]: `who` is not a valid set of processes.
-/// - Any error that reading the CPU time of the calling process fails with.
+/// - Any error that reading the CPU time of the processes in `who` fails with.
 ///
 fn resource_usage(who: c_int) -> Result<rusage, Error> {
     let mut usage: rusage = rusage::default();
     match who {
         RUSAGE_SELF => usage.ru_utime = process_cpu_time()?,
-        RUSAGE_CHILDREN => {},
+        RUSAGE_CHILDREN => usage.ru_utime = children_cpu_time()?,
         _ => return Err(Error::new(ErrorCode::InvalidArgument, "invalid who")),
     }
 
@@ -315,13 +352,14 @@ pub unsafe extern "C" fn setpriority(which: c_int, _who: c_int, _prio: c_int) ->
 /// children used.
 ///
 /// Nanvix accounts the CPU time that each process consumes, including that of its terminated
-/// threads. However, it does not split that time between user and system mode, it does not add the
-/// CPU time of terminated children to that of their parent, and it does not account any other
-/// resource that [`rusage`] describes. Thus:
+/// threads, and, when a process waits for a terminated child, the CPU time of that child, including
+/// that of the terminated children that it waited for. However, it does not split CPU time between
+/// user and system mode, and it does not account any other resource that [`rusage`] describes. Thus:
 ///
 /// - [`RUSAGE_SELF`] reports the CPU time of the calling process as user CPU time (`ru_utime`),
 ///   truncated to microseconds.
-/// - [`RUSAGE_CHILDREN`] reports no CPU time.
+/// - [`RUSAGE_CHILDREN`] reports the CPU time of the terminated children that the calling process
+///   waited for as user CPU time (`ru_utime`), truncated to microseconds.
 ///
 /// Every other field is zero.
 ///

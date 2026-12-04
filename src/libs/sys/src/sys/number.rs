@@ -141,6 +141,10 @@ pub enum KcallNumber {
     GetProcessCpuTime = KcallNumber::NR_GET_PROCESS_CPU_TIME_SYSCALL,
     /// Gets the CPU time consumed by the calling thread.
     GetThreadCpuTime = KcallNumber::NR_GET_THREAD_CPU_TIME_SYSCALL,
+    /// Gets the CPU time consumed by the terminated children that the calling process waited for.
+    GetChildrenCpuTime = KcallNumber::NR_GET_CHILDREN_CPU_TIME_SYSCALL,
+    /// Adds the CPU time of a terminated child to the process that waited for it.
+    AddChildrenCpuTime = KcallNumber::NR_ADD_CHILDREN_CPU_TIME_SYSCALL,
     /// Invalid kernel call.
     Invalid = KcallNumber::NR_INVALID_SYSCALL,
 }
@@ -201,6 +205,8 @@ impl KcallNumber {
     const NR_GET_MONOTONIC_TIME_SYSCALL: u32 = 51;
     const NR_GET_PROCESS_CPU_TIME_SYSCALL: u32 = 52;
     const NR_GET_THREAD_CPU_TIME_SYSCALL: u32 = 53;
+    const NR_GET_CHILDREN_CPU_TIME_SYSCALL: u32 = 54;
+    const NR_ADD_CHILDREN_CPU_TIME_SYSCALL: u32 = 55;
     const NR_INVALID_SYSCALL: u32 = u32::MAX;
 }
 
@@ -262,6 +268,8 @@ impl From<u32> for KcallNumber {
             Self::NR_GET_MONOTONIC_TIME_SYSCALL => KcallNumber::GetMonotonicTime,
             Self::NR_GET_PROCESS_CPU_TIME_SYSCALL => KcallNumber::GetProcessCpuTime,
             Self::NR_GET_THREAD_CPU_TIME_SYSCALL => KcallNumber::GetThreadCpuTime,
+            Self::NR_GET_CHILDREN_CPU_TIME_SYSCALL => KcallNumber::GetChildrenCpuTime,
+            Self::NR_ADD_CHILDREN_CPU_TIME_SYSCALL => KcallNumber::AddChildrenCpuTime,
             _ => KcallNumber::Invalid,
         }
     }
@@ -325,6 +333,8 @@ impl From<KcallNumber> for u32 {
             KcallNumber::GetMonotonicTime => KcallNumber::NR_GET_MONOTONIC_TIME_SYSCALL,
             KcallNumber::GetProcessCpuTime => KcallNumber::NR_GET_PROCESS_CPU_TIME_SYSCALL,
             KcallNumber::GetThreadCpuTime => KcallNumber::NR_GET_THREAD_CPU_TIME_SYSCALL,
+            KcallNumber::GetChildrenCpuTime => KcallNumber::NR_GET_CHILDREN_CPU_TIME_SYSCALL,
+            KcallNumber::AddChildrenCpuTime => KcallNumber::NR_ADD_CHILDREN_CPU_TIME_SYSCALL,
             KcallNumber::Invalid => KcallNumber::NR_INVALID_SYSCALL,
         }
     }

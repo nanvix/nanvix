@@ -104,9 +104,12 @@ pub struct ProcessTerminationInfo {
     pub parent: ProcessIdentifier,
     /// Role of the process that terminated.
     pub role: ProcessRole,
+    /// CPU time consumed by the process that terminated, including that of the terminated children
+    /// that it waited for, in nanoseconds.
+    pub cpu_time_ns: u64,
 }
-::static_assert::assert_eq_size!(ProcessTerminationInfo, 16);
-::static_assert::assert_eq_align!(ProcessTerminationInfo, 4);
+::static_assert::assert_eq_size!(ProcessTerminationInfo, 24);
+::static_assert::assert_eq_align!(ProcessTerminationInfo, ::core::mem::align_of::<u64>());
 
 //==================================================================================================
 // Implementations
@@ -116,7 +119,7 @@ impl ProcessTerminationInfo {
     ///
     /// # Description
     ///
-    /// Creates a new [`ProcessTerminationInfo`] with the given information.
+    /// Creates a new [`ProcessTerminationInfo`] with the given information and no CPU time.
     ///
     /// # Parameters
     ///
@@ -140,7 +143,27 @@ impl ProcessTerminationInfo {
             status,
             parent,
             role,
+            cpu_time_ns: 0,
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Sets the CPU time of the process that terminated.
+    ///
+    /// # Parameters
+    ///
+    /// - `cpu_time_ns`: CPU time consumed by the process, including that of the terminated children
+    ///   that it waited for, in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// The target [`ProcessTerminationInfo`] with the given CPU time.
+    ///
+    pub fn with_cpu_time_ns(mut self, cpu_time_ns: u64) -> Self {
+        self.cpu_time_ns = cpu_time_ns;
+        self
     }
 
     ///
@@ -173,6 +196,10 @@ impl ProcessTerminationInfo {
 
         bytes[offset..offset + core::mem::size_of::<u32>()]
             .copy_from_slice(&self.role.to_u32().to_ne_bytes());
+        offset += core::mem::size_of::<u32>();
+
+        bytes[offset..offset + core::mem::size_of::<u64>()]
+            .copy_from_slice(&self.cpu_time_ns.to_ne_bytes());
 
         bytes
     }
@@ -222,12 +249,25 @@ impl ProcessTerminationInfo {
             bytes[offset + 2],
             bytes[offset + 3],
         ]));
+        offset += core::mem::size_of::<u32>();
+
+        let cpu_time_ns: u64 = u64::from_ne_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]);
 
         Self {
             pid,
             status,
             parent,
             role,
+            cpu_time_ns,
         }
     }
 }

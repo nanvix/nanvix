@@ -71,3 +71,19 @@ fn process_role_unknown_value_decodes_to_user() {
     assert_eq!(ProcessRole::from_u32(3), ProcessRole::User);
     assert_eq!(ProcessRole::from_u32(u32::MAX), ProcessRole::User);
 }
+
+#[test]
+fn termination_info_round_trip_preserves_cpu_time() {
+    // procd adds the CPU time carried in this event to the process that waits for the terminated
+    // one, so every bit of it must survive the native-endian round trip.
+    for cpu_time_ns in [1, 0x0102_0304_0506_0708, u64::MAX] {
+        let info: ProcessTerminationInfo = ProcessTerminationInfo::new(
+            ProcessIdentifier::from(5),
+            ExitStatus::ok(),
+            ProcessIdentifier::from(4),
+            ProcessRole::User,
+        )
+        .with_cpu_time_ns(cpu_time_ns);
+        assert_eq!(ProcessTerminationInfo::from_ne_bytes(info.to_ne_bytes()), info);
+    }
+}

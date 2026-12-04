@@ -5,6 +5,7 @@
 // Modules
 //==================================================================================================
 
+mod add_children_cputime;
 mod alarm;
 mod capctl;
 mod create_thread;
@@ -37,6 +38,7 @@ mod wait_cond;
 // Exports
 //==================================================================================================
 
+pub use add_children_cputime::add_children_cputime;
 pub use alarm::alarm;
 pub use capctl::capctl;
 pub use create_thread::create_thread;

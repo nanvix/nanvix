@@ -333,6 +333,9 @@ pub struct ProcessState {
     stopped: bool,
     /// CPU time charged to all threads of the process, including terminated ones, in nanoseconds.
     cpu_time_ns: u64,
+    /// CPU time of the terminated children that the process waited for, including that of the
+    /// terminated children that they waited for, in nanoseconds.
+    children_cpu_time_ns: u64,
 }
 
 impl ProcessState {
@@ -359,6 +362,7 @@ impl ProcessState {
             signals: SignalControl::default(),
             stopped: false,
             cpu_time_ns: 0,
+            children_cpu_time_ns: 0,
         }
     }
 
@@ -390,6 +394,49 @@ impl ProcessState {
     ///
     pub(super) fn add_cpu_time_ns(&mut self, elapsed_ns: u64) {
         self.cpu_time_ns = self.cpu_time_ns.saturating_add(elapsed_ns);
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the CPU time of the terminated children that the process waited for.
+    ///
+    /// # Returns
+    ///
+    /// The CPU time of the terminated children that the process waited for, including that of the
+    /// terminated children that they waited for, in nanoseconds.
+    ///
+    pub fn children_cpu_time_ns(&self) -> u64 {
+        self.children_cpu_time_ns
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Adds the CPU time of a terminated child that the process waited for.
+    ///
+    /// # Parameters
+    ///
+    /// - `cpu_time_ns`: CPU time of the child, including that of the terminated children that it
+    ///   waited for, in nanoseconds.
+    ///
+    pub(super) fn add_children_cpu_time_ns(&mut self, cpu_time_ns: u64) {
+        self.children_cpu_time_ns = self.children_cpu_time_ns.saturating_add(cpu_time_ns);
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the CPU time charged to the process and to the terminated children that it waited
+    /// for, which its parent accounts when it waits for the process.
+    ///
+    /// # Returns
+    ///
+    /// The CPU time of the process and of the terminated children that it waited for, in
+    /// nanoseconds.
+    ///
+    pub fn cpu_time_with_children_ns(&self) -> u64 {
+        self.cpu_time_ns.saturating_add(self.children_cpu_time_ns)
     }
 
     pub fn ppid(&self) -> ProcessIdentifier {

@@ -38,6 +38,8 @@ pub enum ClockSource {
     ProcessCpuTime,
     /// CPU time consumed by the calling thread.
     ThreadCpuTime,
+    /// CPU time consumed by the terminated children that the calling process waited for.
+    ChildrenCpuTime,
 }
 
 //==================================================================================================
@@ -59,6 +61,7 @@ fn do_gettime(
         ClockSource::Monotonic => clock::monotonic(),
         ClockSource::ProcessCpuTime => clock::from_nanoseconds(pm.get_cpu_times_ns().0),
         ClockSource::ThreadCpuTime => clock::from_nanoseconds(pm.get_cpu_times_ns().1),
+        ClockSource::ChildrenCpuTime => clock::from_nanoseconds(pm.get_children_cpu_time_ns()),
     };
 
     // Copy time to user space.

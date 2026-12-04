@@ -3213,6 +3213,137 @@ fn test_mmio_alloc_failure_revokes_user_access() -> bool {
 }
 
 //==================================================================================================
+// Children CPU Time Tests
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Verifies that only a process with the [`Capability::ProcessManagement`] capability can add the
+/// CPU time of a terminated child to a live process, that this time accumulates without wrapping
+/// around, and that it is what the process reads as the CPU time of its terminated children.
+///
+/// # Returns
+///
+/// `true` if the CPU time of terminated children is added as expected, otherwise `false`.
+///
+fn test_add_children_cpu_time() -> bool {
+    const CHILD_CPU_TIME_NS: u64 = 1_500_000_000;
+    let Some(mut pm) = new_user_process_manager() else {
+        return false;
+    };
+    let pid: ProcessIdentifier = pm.get_running().state().pid();
+
+    match pm.add_children_cpu_time(pid, pid, CHILD_CPU_TIME_NS) {
+        Err(error) if error.code == ErrorCode::PermissionDenied => {},
+        result => {
+            error!("unprivileged process added children CPU time (result={result:?})");
+            return false;
+        },
+    }
+    if pm.get_children_cpu_time_ns() != 0 {
+        error!("denied request changed the CPU time of children");
+        return false;
+    }
+
+    pm.get_running_mut()
+        .state_mut()
+        .set_capability(Capability::ProcessManagement);
+    for expected in [CHILD_CPU_TIME_NS, 2 * CHILD_CPU_TIME_NS] {
+        if let Err(error) = pm.add_children_cpu_time(pid, pid, CHILD_CPU_TIME_NS) {
+            error!("failed to add children CPU time (error={error:?})");
+            return false;
+        }
+        if pm.get_children_cpu_time_ns() != expected {
+            error!("children CPU time did not accumulate (expected={expected})");
+            return false;
+        }
+    }
+    if pm.add_children_cpu_time(pid, pid, u64::MAX).is_err()
+        || pm.get_children_cpu_time_ns() != u64::MAX
+    {
+        error!("children CPU time did not saturate");
+        return false;
+    }
+
+    match pm.add_children_cpu_time(pid, ProcessIdentifier::from(FORKED_PID_RAW), 1) {
+        Err(error) if error.code == ErrorCode::NoSuchProcess => {},
+        result => {
+            error!("children CPU time was added to a missing process (result={result:?})");
+            return false;
+        },
+    }
+
+    true
+}
+
+///
+/// # Description
+///
+/// Verifies that the termination record of a process carries its own CPU time together with that
+/// of the terminated children that it waited for, so that its parent accounts both when it waits
+/// for the process.
+///
+/// # Returns
+///
+/// `true` if the termination record carries the CPU time of the process and of its children,
+/// otherwise `false`.
+///
+fn test_termination_record_carries_children_cpu_time() -> bool {
+    const CHILDREN_CPU_TIME_NS: u64 = 2_500_000_000;
+    let Some(mut pm) = new_user_process_manager() else {
+        return false;
+    };
+    let mut running: RunningProcess = pm.take_running();
+    let pid: ProcessIdentifier = running.state().pid();
+    running
+        .state_mut()
+        .add_children_cpu_time_ns(CHILDREN_CPU_TIME_NS);
+
+    // The thread-termination record is dropped, so the process-termination record heads the queue.
+    let (transition, _ctx) = match running.exit(ExitStatus::ok(), &mut |_pending| {}) {
+        Err(transition) => transition,
+        Ok(_) => {
+            error!("single-threaded process did not transition to zombie state");
+            return false;
+        },
+    };
+    let zombie: ZombieProcess = pm.commit_zombie_process(transition);
+    let expected: u64 = zombie
+        .state()
+        .cpu_time_ns()
+        .saturating_add(CHILDREN_CPU_TIME_NS);
+    let (zombie_threads, _state, _status) = zombie.bury();
+    let (mut remaining, first) = zombie_threads.pop_front();
+    let _ = first.harvest();
+    while let Some(thread) = remaining.pop_front() {
+        let _ = thread.harvest();
+    }
+
+    let Some((_sequence, message)) = pm.delivery.peek_lifecycle(pid) else {
+        error!("process termination record was not queued");
+        return false;
+    };
+    const INFO_SIZE: usize = ::core::mem::size_of::<ProcessTerminationInfo>();
+    let mut bytes: [u8; INFO_SIZE] = [0; INFO_SIZE];
+    bytes.copy_from_slice(&message.payload[..INFO_SIZE]);
+    let info: ProcessTerminationInfo = ProcessTerminationInfo::from_ne_bytes(bytes);
+    if message.message_type != MessageType::ProcessTerminationEvent
+        || info.pid != pid
+        || info.cpu_time_ns != expected
+    {
+        error!(
+            "termination record does not carry the CPU time of children (cpu_time_ns={}, \
+             expected={expected})",
+            info.cpu_time_ns
+        );
+        return false;
+    }
+
+    true
+}
+
+//==================================================================================================
 // Test Runner
 //==================================================================================================
 
@@ -3268,6 +3399,8 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_capctl_allows_release_from_user_process);
     passed &= run_test!(test_mmio_detach_revokes_user_access);
     passed &= run_test!(test_mmio_alloc_failure_revokes_user_access);
+    passed &= run_test!(test_add_children_cpu_time);
+    passed &= run_test!(test_termination_record_carries_children_cpu_time);
     passed &= super::delivery::test();
     #[cfg(target_arch = "x86")]
     {
