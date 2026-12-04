@@ -33,7 +33,8 @@ use ::sys::{
 ///
 /// # Description
 ///
-/// Locks a mutex.
+/// Locks a mutex. A failed attempt releases its reference to the mutex-map entry, as an unlock does,
+/// so that the entry is freed once no thread holds or waits for the mutex.
 ///
 /// # Parameters
 ///
@@ -94,6 +95,21 @@ pub unsafe fn lock_mutex(
     };
 
     let mutex: Mutex = ProcessManager::get_mutex(mutex_addr).map_err(SleepError::Generic)?;
-    let guard: MutexGuard = mutex.lock(timeout)?;
+    let guard: MutexGuard = match mutex.lock(timeout) {
+        Ok(guard) => guard,
+        Err(error) => {
+            // Release this attempt's reference to the map entry, as an unlock does: the holder may
+            // have unlocked the mutex after the attempt timed out or was interrupted but before it
+            // resumed, in which case nothing else would free the entry.
+            if let Err(put_error) = ProcessManager::put_mutex(mutex_addr) {
+                warn!(
+                    "lock_mutex(): failed to release mutex (mutex_addr={mutex_addr:x?}, \
+                     error={put_error:?})"
+                );
+            }
+            drop(mutex);
+            return Err(error);
+        },
+    };
     ProcessManager::put_mutex_guard(mutex_addr, guard).map_err(SleepError::Generic)
 }

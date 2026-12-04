@@ -19,6 +19,7 @@ mod nowait;
 mod once;
 mod rwlocks;
 mod scheduler;
+mod sync_reclaim;
 mod tda;
 mod thread_local;
 mod threads;
@@ -39,6 +40,7 @@ pub fn run_all() -> Result<(), Error> {
     condvars::run()?;
     cond_timedwait::run()?;
     cond_reacquire::run()?;
+    sync_reclaim::run()?;
     rwlocks::run()?;
     thread_local::run()?;
     timers::run()?;
