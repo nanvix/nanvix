@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 # ======================================================================
 # Constants
@@ -29,6 +30,14 @@ _RED = "\033[31m"
 _GREEN = "\033[32m"
 _CYAN = "\033[36m"
 _RESET = "\033[0m"
+
+# Number of attempts to publish a release, and the delay before a retry (multiplied by the number
+# of failed attempts so far).
+_PUSH_ATTEMPTS = 3
+_PUSH_BACKOFF_SECONDS = 5
+
+# Trailer of the release commit of a merge commit, which records the merge commit.
+_RELEASE_FOR = "Release-For"
 
 # ======================================================================
 # Logging
@@ -49,19 +58,20 @@ def _c(code: str, text: str) -> str:
     return f"{code}{text}{_RESET}" if _COLOR else text
 
 
+# Messages are flushed right away so that they stay in order with the output of git and cargo.
 def print_error(msg: str) -> None:
     """Print error message to stderr."""
-    print(f"{_c(_RED, '[ERROR]')} {msg}", file=sys.stderr)
+    print(f"{_c(_RED, '[ERROR]')} {msg}", file=sys.stderr, flush=True)
 
 
 def print_success(msg: str) -> None:
     """Print success message to stdout."""
-    print(f"{_c(_GREEN, '[OK]')}    {msg}")
+    print(f"{_c(_GREEN, '[OK]')}    {msg}", flush=True)
 
 
 def print_info(msg: str) -> None:
     """Print info message to stdout."""
-    print(f"{_c(_CYAN, '[INFO]')}  {msg}")
+    print(f"{_c(_CYAN, '[INFO]')}  {msg}", flush=True)
 
 
 # ======================================================================
@@ -212,19 +222,64 @@ def get_default_branch() -> str:
     sys.exit(1)
 
 
+def get_current_branch() -> str:
+    """Get the name of the current branch."""
+    return _git("rev-parse", "--abbrev-ref", "HEAD", capture=True).stdout.strip()
+
+
 def is_default_branch() -> bool:
     """Check if the current branch is the default branch."""
-    current = _git("rev-parse", "--abbrev-ref", "HEAD", capture=True).stdout.strip()
+    current = get_current_branch()
     print_info(f"Current branch: {current}")
     default = get_default_branch()
     print_info(f"Default branch: {default}")
     return current == default
 
 
+def is_worktree_clean() -> bool:
+    """Check if there are no uncommitted changes nor untracked files (ignored files are fine)."""
+    # List untracked files explicitly: the status.showUntrackedFiles setting could hide them.
+    result = _git("status", "--porcelain", "--untracked-files=normal", capture=True)
+    return result.returncode == 0 and not result.stdout.strip()
+
+
+def sync_with_remote(branch: str, commit: str) -> None:
+    """Reset the current branch to its tip on the remote 'origin', which must contain `commit`."""
+    remote_ref = f"refs/remotes/origin/{branch}"
+    print_info(f"Syncing with 'origin/{branch}'...")
+    if _git("fetch", "origin", f"+refs/heads/{branch}:{remote_ref}").returncode != 0:
+        print_error(f"Failed to fetch '{branch}' from remote 'origin'.")
+        sys.exit(1)
+    if _git("merge-base", "--is-ancestor", commit, remote_ref).returncode != 0:
+        print_error(f"Commit {commit} is not on 'origin/{branch}'.")
+        sys.exit(1)
+    if _git("reset", "--hard", remote_ref).returncode != 0:
+        print_error(f"Failed to reset to 'origin/{branch}'.")
+        sys.exit(1)
+
+
+def is_released(merge: str) -> bool:
+    """Check if a commit after the merge commit `merge` in HEAD is a release of it."""
+    result = _git(
+        "log",
+        f"--format=%(trailers:key={_RELEASE_FOR},valueonly)",
+        f"{merge}..HEAD",
+        capture=True,
+    )
+    if result.returncode != 0:
+        print_error(f"Failed to look for a release of {merge}.")
+        sys.exit(1)
+    return merge in result.stdout.split()
+
+
 def git_commit(
-    cargo_toml: str, cargo_lock: str, new_version: str, skip_ci: bool
+    cargo_toml: str,
+    cargo_lock: str,
+    new_version: str,
+    skip_ci: bool,
+    merge: str | None,
 ) -> None:
-    """Commit the version bump if there are changes."""
+    """Commit the version bump if there are changes, recording the merge commit (if any)."""
     toml_changed = _git("diff", "--quiet", cargo_toml).returncode != 0
     lock_changed = _git("diff", "--quiet", cargo_lock).returncode != 0
 
@@ -237,7 +292,11 @@ def git_commit(
         commit_message = f"Nanvix {new_version}"
         if skip_ci:
             commit_message += " [skip ci]"
-        result = _git("commit", "--no-verify", "-m", commit_message)
+        args = ["commit", "--no-verify", "-m", commit_message]
+        # Record the merge commit in a trailer, so that the subject keeps its format.
+        if merge is not None:
+            args += ["-m", f"{_RELEASE_FOR}: {merge}"]
+        result = _git(*args)
         if result.returncode != 0:
             print_error("Failed to commit version bump.")
             sys.exit(1)
@@ -246,21 +305,77 @@ def git_commit(
         print_info("No changes to commit")
 
 
-def git_push() -> None:
-    """Push committed changes to the remote repository on the current branch."""
-    print_info("Pushing changes to remote...")
+def git_push(branch: str) -> bool:
+    """Push the given branch to the remote 'origin' and return whether it succeeded."""
+    print_info(f"Pushing to branch: {branch}")
+    return _git("push", "--no-verify", "-u", "origin", branch).returncode == 0
+
+
+# ======================================================================
+# Release Helpers
+# ======================================================================
+
+
+def create_release(repo_root: str, bump: str, skip_ci: bool, merge: str | None) -> None:
+    """Bump the version on top of HEAD and commit it, recording the merge commit (if any)."""
+    cargo_toml = os.path.join(repo_root, "Cargo.toml")
+    cargo_lock = os.path.join(repo_root, "Cargo.lock")
+
+    current_version = get_cargo_toml_version(cargo_toml)
+    print_info(f"Current version: {current_version}")
+
+    new_version = increment_version(current_version, bump)
+    print_info(f"Incrementing version: {current_version} -> {new_version}")
+
+    update_cargo_toml(cargo_toml, new_version)
+    update_cargo_lock(repo_root)
+    git_commit(cargo_toml, cargo_lock, new_version, skip_ci, merge)
+
+
+def create_and_push_release(
+    repo_root: str,
+    branch: str,
+    head: str,
+    bump: str,
+    skip_ci: bool,
+    merge: str | None,
+) -> None:
+    """Create a release on top of the remote branch, which must contain `head`, and push it.
+
+    The remote branch may have moved since `head` was checked out, or move while the release is
+    being created (another pull request lands, or a job pushes to it). Each attempt thus syncs with
+    the remote tip and bumps the version again on top of it: rebasing a bump instead could conflict
+    with another version bump.
+
+    The release of a merge commit (`merge`) records it, and nothing is done if the remote branch
+    already has a release of it, for example when the job that released it is re-run.
+    """
     if not git_is_configured():
         print_error("Git is not configured. Please set user.name and user.email.")
         sys.exit(1)
 
-    current_branch = _git(
-        "rev-parse", "--abbrev-ref", "HEAD", capture=True
-    ).stdout.strip()
-    print_info(f"Pushing to branch: {current_branch}")
-    result = _git("push", "--no-verify", "-u", "origin", current_branch)
-    if result.returncode != 0:
-        print_error("Failed to push changes to remote.")
+    # Syncing with the remote discards uncommitted changes, and deletes untracked files that are
+    # in the way of files of the remote branch.
+    if not is_worktree_clean():
+        print_error("The working tree has uncommitted changes or untracked files.")
         sys.exit(1)
+
+    for attempt in range(1, _PUSH_ATTEMPTS + 1):
+        sync_with_remote(branch, head)
+        if merge is not None and is_released(merge):
+            print_info(f"Merge commit {merge} is already released, nothing to do.")
+            return
+        create_release(repo_root, bump, skip_ci, merge)
+        print_info(f"Pushing changes to remote (attempt {attempt}/{_PUSH_ATTEMPTS})...")
+        if git_push(branch):
+            return
+        if attempt < _PUSH_ATTEMPTS:
+            delay = attempt * _PUSH_BACKOFF_SECONDS
+            print_info(f"Push failed, retrying in {delay} seconds...")
+            time.sleep(delay)
+
+    print_error(f"Failed to push changes to remote after {_PUSH_ATTEMPTS} attempts.")
+    sys.exit(1)
 
 
 # ======================================================================
@@ -298,7 +413,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--push",
         action="store_true",
-        help="Push the release commit to the remote origin.",
+        help=(
+            "Create the release on top of the branch on the remote origin, which must"
+            " contain HEAD, and push it there (retrying if the branch moves)."
+        ),
     )
     parser.add_argument(
         "--skip-merge-check",
@@ -321,32 +439,23 @@ def main() -> None:
         print_error("This script must be run on the default branch.")
         sys.exit(1)
 
-    # HEAD must be a merge commit (unless skipped for manual releases).
-    if not args.skip_merge_check:
-        head = _git("rev-parse", "HEAD", capture=True).stdout.strip()
-        if not is_merge_commit(head):
-            print_error("The HEAD commit is not a merge commit.")
-            sys.exit(1)
+    # HEAD must be a merge commit (unless skipped for manual releases). Check it before syncing
+    # with the remote, whose tip need not be a merge commit (e.g., a benchmark baseline commit).
+    head = _git("rev-parse", "HEAD", capture=True).stdout.strip()
+    if not args.skip_merge_check and not is_merge_commit(head):
+        print_error("The HEAD commit is not a merge commit.")
+        sys.exit(1)
+    merge = None if args.skip_merge_check else head
 
     repo_root = _git("rev-parse", "--show-toplevel", capture=True).stdout.strip()
-    cargo_toml = os.path.join(repo_root, "Cargo.toml")
-    cargo_lock = os.path.join(repo_root, "Cargo.lock")
 
     print_info(f"Creating {args.bump} release...")
 
-    current_version = get_cargo_toml_version(cargo_toml)
-    print_info(f"Current version: {current_version}")
-
-    new_version = increment_version(current_version, args.bump)
-    print_info(f"Incrementing version: {current_version} -> {new_version}")
-
-    update_cargo_toml(cargo_toml, new_version)
-    update_cargo_lock(repo_root)
-    git_commit(cargo_toml, cargo_lock, new_version, args.skip_ci)
-
     if args.push:
-        git_push()
+        branch = get_current_branch()
+        create_and_push_release(repo_root, branch, head, args.bump, args.skip_ci, merge)
     else:
+        create_release(repo_root, args.bump, args.skip_ci, merge)
         print_info("Changes committed locally.")
 
 

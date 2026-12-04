@@ -136,6 +136,16 @@ python3 scripts/create-release.py --major   # Linux / macOS
 python scripts/create-release.py --major    # Windows
 ```
 
+Without `--push`, the script commits the version bump on top of `HEAD`. The `Create Release` job
+of `ci.yml` (on every merge to `dev`) and the `Manual Release` workflow pass `--push`: the script
+then resets `dev` to its tip on `origin` (which must contain the checked out commit; the working
+tree must have no uncommitted changes nor untracked files), commits the bump there, and pushes it.
+If the push is rejected because `dev` moved again (another merge landed), it starts over on the
+new tip, up to three times. The release of a merge commit records it in a
+`Release-For: <merge commit>` trailer, and the script does nothing if `dev` already has a release
+of that merge commit (for example, when the `Create Release` job is re-run). Manual releases
+(`--skip-merge-check`) record no trailer.
+
 ## Pipeline Output
 
 The pipeline tracks and reports:

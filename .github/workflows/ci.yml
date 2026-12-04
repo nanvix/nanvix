@@ -2056,6 +2056,7 @@ jobs:
         windows-verify,
         windows-ci-build,
         windows-integration-test,
+        create-release,
       ]
     if: |
       always() &&
