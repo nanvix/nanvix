@@ -28,7 +28,8 @@ use ::sys::{
 ///
 /// # Description
 ///
-/// Detaches a memory-mapped I/O region identified by `tag` from a process.
+/// Detaches a memory-mapped I/O region identified by `tag` from a process, revoking user access to
+/// the region first.
 ///
 /// # Parameters
 ///

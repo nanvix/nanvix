@@ -335,6 +335,23 @@ impl Vmem {
         }
     }
 
+    /// Mirrors the revocation of a kernel-space MMIO mapping exposed by [`Self::hw_map_kernel_mmio`]
+    /// into the shared boot-PML4 low-memory page directory on x86_64, so that no address space can
+    /// reach the page from user mode anymore. No-op on other architectures.
+    #[inline]
+    fn hw_revoke_kernel_mmio(&self, vaddr: usize) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the hardware page table manager is initialized during boot, and `vaddr` is the
+        // page-aligned kernel address of a page that `hw_map_kernel_mmio()` exposed.
+        unsafe {
+            crate::hal::arch::x86::mem::mmu::hwpt::revoke_kernel_mmio(vaddr);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = vaddr;
+        }
+    }
+
     ///
     /// # Description
     ///
@@ -789,6 +806,56 @@ impl Vmem {
                 Err(Error::new(ErrorCode::NoSuchEntry, reason))
             },
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Finds the shared kernel page table that maps a kernel page.
+    ///
+    /// # Parameters
+    ///
+    /// - `vaddr`: Virtual address of the target kernel page.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, the kernel page table that maps `vaddr` is returned. Upon failure, an error is
+    /// returned instead.
+    ///
+    /// # Errors
+    ///
+    /// This function fails with the following error codes:
+    /// - [`ErrorCode::BadAddress`]: The provided address does not lie in kernel space.
+    /// - [`ErrorCode::TryAgain`]: Failed to read the page directory entry.
+    /// - [`ErrorCode::NoSuchEntry`]: The corresponding page table is not present.
+    ///
+    fn find_kernel_page_table(
+        &mut self,
+        vaddr: PageAligned<VirtualAddress>,
+    ) -> Result<Rc<RefCell<(PageTableAddress, PageTable<PageTableStorage>)>>, Error> {
+        // Check if the provided address lies outside the kernel space.
+        if !Self::is_kernel_addr(vaddr.into_inner()) {
+            let reason: &str = "address is not in kernel space";
+            error!("{reason}");
+            return Err(Error::new(ErrorCode::BadAddress, reason));
+        }
+
+        let pgtable_vaddr: PageTableAligned<VirtualAddress> = PageTableAligned::from_raw_value(
+            ::sys::mm::align_down(vaddr.into_raw_value(), PGTAB_ALIGNMENT),
+        )?;
+
+        // Get the corresponding page directory entry.
+        let pde: PageDirectoryEntry =
+            match self.pgdir.read_pde(PageTableAddress::new(pgtable_vaddr)) {
+                Some(pde) => pde,
+                None => {
+                    let reason: &str = "failed to read page directory entry";
+                    error!("{reason}");
+                    return Err(Error::new(ErrorCode::TryAgain, reason));
+                },
+            };
+
+        self.lookup_kernel_page_table(&pde)
     }
 
     ///
@@ -1967,37 +2034,9 @@ impl Vmem {
     ) -> Result<(), Error> {
         trace!("{vaddr:?}");
 
-        // Check if the provided address lies outside the kernel space.
-        if !Self::is_kernel_addr(vaddr.into_inner()) {
-            let reason: &str = "address is not in kernel space";
-            error!("{reason}");
-            return Err(Error::new(ErrorCode::BadAddress, reason));
-        }
-
         // Get corresponding page table.
-        let page_table = {
-            let vaddr: PageTableAligned<VirtualAddress> = PageTableAligned::from_raw_value(
-                ::sys::mm::align_down(vaddr.into_raw_value(), PGTAB_ALIGNMENT),
-            )?;
-            // Get the corresponding page directory entry.
-            let pde: PageDirectoryEntry = match self.pgdir.read_pde(PageTableAddress::new(vaddr)) {
-                Some(pde) => pde,
-                None => {
-                    let reason: &str = "failed to read page directory entry";
-                    error!("{reason}");
-                    return Err(Error::new(ErrorCode::TryAgain, reason));
-                },
-            };
-
-            // Check if corresponding page table does not exist.
-            if !pde.is_present() {
-                let reason: &str = "page table not present";
-                error!("{reason}");
-                return Err(Error::new(ErrorCode::NoSuchEntry, reason));
-            };
-
-            self.lookup_kernel_page_table(&pde)?
-        };
+        let page_table: Rc<RefCell<(PageTableAddress, PageTable<PageTableStorage>)>> =
+            self.find_kernel_page_table(vaddr)?;
 
         let page_address: PageAddress = PageAddress::new(vaddr);
 
@@ -2042,6 +2081,61 @@ impl Vmem {
                 access.is_writable(),
             );
         }
+
+        Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Revokes user access to a kernel page that [`Self::kctrl`] exposed, restoring supervisor-only
+    /// access permissions on it. The kernel keeps its own mapping of the page. Because kernel page
+    /// tables are shared by all virtual memory spaces, user access is revoked in all of them.
+    ///
+    /// # Parameters
+    ///
+    /// - `vaddr`: Virtual address of the target kernel page.
+    /// - `access`: Access permissions that the kernel keeps on the page.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, this function returns empty. Upon failure, this function returns
+    /// an error that indicates the reason for the failure.
+    ///
+    /// # Errors
+    ///
+    /// This function fails with the following error codes:
+    /// - [`ErrorCode::BadAddress`]: The provided address does not lie in kernel space.
+    /// - [`ErrorCode::TryAgain`]: Failed to read the page directory entry.
+    /// - [`ErrorCode::NoSuchEntry`]: The corresponding page table is not present.
+    ///
+    pub fn krevoke(
+        &mut self,
+        vaddr: PageAligned<VirtualAddress>,
+        access: AccessPermission,
+    ) -> Result<(), Error> {
+        trace!("{vaddr:?}");
+
+        // Get corresponding page table.
+        let page_table: Rc<RefCell<(PageTableAddress, PageTable<PageTableStorage>)>> =
+            self.find_kernel_page_table(vaddr)?;
+
+        let page_address: PageAddress = PageAddress::new(vaddr);
+
+        // A page that is not present cannot be reached from user space, so only a present page
+        // needs to be handed back to the supervisor. Changing its permissions also invalidates its
+        // TLB entry.
+        let present: bool = page_table.borrow().1.is_page_present(page_address)?;
+        if present {
+            page_table
+                .borrow_mut()
+                .1
+                .ctrl(true, page_address, access, None)?;
+        }
+
+        // Mirror the revocation into the shared boot-PML4 kernel page directory on x86_64 (no-op on
+        // other arches).
+        self.hw_revoke_kernel_mmio(vaddr.into_raw_value());
 
         Ok(())
     }

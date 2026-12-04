@@ -3627,6 +3627,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-rust-mmio-revoke"
+version = "0.24.193"
+dependencies = [
+ "libc_string",
+ "nvx",
+ "nvx-crt0",
+ "sys",
+ "sysalloc",
+ "sysapi",
+ "syscall",
+ "syslog",
+]
+
+[[package]]
 name = "test-rust-mount-multipart-test"
 version = "0.24.202"
 dependencies = [

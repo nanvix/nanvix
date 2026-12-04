@@ -497,3 +497,41 @@ pub fn test(root: &Vmem) -> bool {
     passed &= test_map_user_pages(root);
     passed
 }
+
+impl Vmem {
+    ///
+    /// # Description
+    ///
+    /// Reads the entry that maps a kernel page in the shared kernel page tables. In-kernel tests use
+    /// it to check the access permissions of kernel pages.
+    ///
+    /// # Parameters
+    ///
+    /// - `vaddr`: Virtual address of the target kernel page.
+    ///
+    /// # Returns
+    ///
+    /// A decoded copy of the page table entry, or [`None`] if no kernel page table covers `vaddr`.
+    ///
+    pub(crate) fn find_kernel_pte(
+        &self,
+        vaddr: PageAligned<VirtualAddress>,
+    ) -> Option<PageTableEntry> {
+        let pt_vaddr: PageTableAddress = PageTableAddress::new(
+            PageTableAligned::from_raw_value(::sys::mm::align_down(
+                vaddr.into_raw_value(),
+                PGTAB_ALIGNMENT,
+            ))
+            .ok()?,
+        );
+        let pde: PageDirectoryEntry = self.pgdir.read_pde(pt_vaddr)?;
+        if !pde.is_present() {
+            return None;
+        }
+        let pgtab_addr: FrameAddress = FrameAddress::from_frame_number(pde.frame_number()).ok()?;
+        self.kernel_page_tables
+            .iter()
+            .find(|entry| entry.borrow().1.physical_address().ok() == Some(pgtab_addr))
+            .and_then(|entry| entry.borrow().1.read_pte_at(PageAddress::new(vaddr)))
+    }
+}

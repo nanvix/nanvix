@@ -892,8 +892,8 @@ debug: image
 TEST_KERNEL_RAMFS_SEED := $(BINARIES_DIR)/test-kernel-ramfs-seed
 TEST_KERNEL_RAMFS_IMG  := $(BINARIES_DIR)/test-kernel-ramfs.img
 
-# Generates a FAT32 RAMFS image for the test-kernel and test-mmio-fault regression tests.
-# The image is created from a small seed directory using mkramfs.
+# Generates a FAT32 RAMFS image for the test-kernel, test-mmio-fault, and test-mmio-revoke regression
+# tests. The image is created from a small seed directory using mkramfs.
 .PHONY: all-test-kernel-ramfs clean-test-kernel-ramfs
 all-test-kernel-ramfs: $(TEST_KERNEL_RAMFS_IMG)
 

@@ -15,9 +15,18 @@ use crate::hal::arch::{
     split_kcall_result,
 };
 use crate::{
-    hal::arch::{
-        x86::cpu::FpuState,
-        ContextInformation,
+    hal::{
+        arch::{
+            x86::cpu::FpuState,
+            ContextInformation,
+        },
+        io::{
+            IoMemoryRegion,
+            MmioTag,
+        },
+        mem::PageAligned,
+        platform::region_tags::PVCLOCK_MMIO_TAG,
+        Hal,
     },
     ipc::Mailbox,
     mm::{
@@ -2838,6 +2847,153 @@ fn test_capctl_allows_release_from_user_process() -> bool {
 }
 
 //==================================================================================================
+// MMIO Tests
+//==================================================================================================
+
+/// Tag of the MMIO region that the MMIO tests attach to a process. The microvm always registers
+/// the pvclock page, which the kernel only reads.
+const TEST_MMIO_TAG: MmioTag = PVCLOCK_MMIO_TAG;
+
+///
+/// # Description
+///
+/// Reports whether user mode can access a kernel page, checking the shared kernel page table and,
+/// on x86_64, the hardware page table that the CPU walks.
+///
+/// # Parameters
+///
+/// - `vmem`: Virtual memory space to check.
+/// - `vaddr`: Virtual address of the target kernel page.
+///
+/// # Returns
+///
+/// `Some(true)` if user mode can access the page, `Some(false)` if only the kernel can access it,
+/// or [`None`] if the kernel does not map the page or the page tables disagree.
+///
+fn kernel_page_user_access(vmem: &Vmem, vaddr: PageAligned<VirtualAddress>) -> Option<bool> {
+    let user: bool = match vmem.find_kernel_pte(vaddr) {
+        Some(pte) if pte.is_present() => pte.flags().is_user(),
+        _ => {
+            error!("kernel page is not mapped (vaddr={vaddr:?})");
+            return None;
+        },
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::hal::mem::Address;
+
+        let root: usize = match vmem.cr3_value() {
+            Ok(root) => root,
+            Err(error) => {
+                error!("failed to read hardware page table root (error={error:?})");
+                return None;
+            },
+        };
+        // SAFETY: the address space remains alive and mapped, and tests run with interrupts
+        // disabled. The query only reads its identity-mapped hardware page tables.
+        let hardware_user: bool = unsafe {
+            crate::hal::arch::x86::mem::mmu::hwpt::query_user_page(
+                root as u64,
+                vaddr.into_raw_value(),
+            )
+        }
+        .is_some();
+        if hardware_user != user {
+            error!(
+                "hardware and kernel page tables disagree (vaddr={vaddr:?}, user={user}, \
+                 hardware_user={hardware_user})"
+            );
+            return None;
+        }
+    }
+
+    Some(user)
+}
+
+///
+/// # Description
+///
+/// Attaches an MMIO region to the running process of a process manager, detaches it, and checks
+/// that user mode can access the region while it is attached but not once it is detached. The
+/// kernel must keep its own mapping of the region, and the region must return to the allocator.
+///
+/// # Parameters
+///
+/// - `pm`: Process manager whose running process attaches the region.
+/// - `teardown`: Whether to detach the region as process teardown does, instead of through
+///   `mmio_free()`.
+///
+/// # Returns
+///
+/// `true` if detaching the region revokes user access to it, otherwise `false`.
+///
+fn check_mmio_detach_revokes_user_access(pm: &mut ProcessManager, teardown: bool) -> bool {
+    let pid: ProcessIdentifier = pm.get_running().state().pid();
+    // SAFETY: the HAL is initialized, and tests run on one core with interrupts disabled.
+    let region: IoMemoryRegion = match unsafe { Hal::get_mut() }
+        .ioaddresses()
+        .allocate(TEST_MMIO_TAG)
+    {
+        Ok(region) => region,
+        Err(error) => {
+            error!("failed to allocate test mmio region (error={error:?})");
+            return false;
+        },
+    };
+    let vaddr: PageAligned<VirtualAddress> = region.base();
+    if let Err(error) = pm.mmio_alloc(pid, region) {
+        error!("failed to attach test mmio region (error={error:?})");
+        return false;
+    }
+    if kernel_page_user_access(pm.get_running().state().vmem(), vaddr) != Some(true) {
+        error!("attached mmio region is not accessible from user mode (teardown={teardown})");
+        return false;
+    }
+
+    if teardown {
+        ProcessManager::release_mmio(pm.get_running_mut().state_mut());
+    } else if let Err(error) = pm.mmio_free(pid, TEST_MMIO_TAG) {
+        error!("failed to free test mmio region (error={error:?})");
+        return false;
+    }
+
+    if kernel_page_user_access(pm.get_running().state().vmem(), vaddr) != Some(false) {
+        error!("detached mmio region is still accessible from user mode (teardown={teardown})");
+        return false;
+    }
+    // SAFETY: the HAL is initialized, and tests run on one core with interrupts disabled.
+    if let Err(error) = unsafe { Hal::get_mut() }
+        .ioaddresses()
+        .allocate(TEST_MMIO_TAG)
+    {
+        error!("detached mmio region did not return to the allocator (error={error:?})");
+        return false;
+    }
+
+    true
+}
+
+///
+/// # Description
+///
+/// Verifies that detaching an MMIO region from a process revokes user access to the region, both
+/// when the process frees the region and when the process is torn down. Otherwise, the process
+/// could keep accessing the region after the allocator hands it out again.
+///
+/// # Returns
+///
+/// `true` if both ways of detaching the region revoke user access to it, otherwise `false`.
+///
+fn test_mmio_detach_revokes_user_access() -> bool {
+    let Some(mut pm) = new_user_process_manager() else {
+        return false;
+    };
+    check_mmio_detach_revokes_user_access(&mut pm, false)
+        && check_mmio_detach_revokes_user_access(&mut pm, true)
+}
+
+//==================================================================================================
 // Test Runner
 //==================================================================================================
 
@@ -2890,6 +3046,7 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_capctl_allows_acquire_from_daemon_process);
     passed &= run_test!(test_capctl_denies_acquire_from_user_process);
     passed &= run_test!(test_capctl_allows_release_from_user_process);
+    passed &= run_test!(test_mmio_detach_revokes_user_access);
     passed &= super::delivery::test();
     #[cfg(target_arch = "x86")]
     {
