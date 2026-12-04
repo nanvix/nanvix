@@ -61,8 +61,7 @@ pub extern "C" fn sleep(seconds: c_uint) -> c_uint {
     let measured: bool = pm::__kcall_gettime(&mut start).is_ok();
 
     // Suspend the calling thread for the requested interval.
-    let mut rem: Option<&mut timespec> = None;
-    match crate::time::nanosleep(&req, &mut rem) {
+    match crate::time::nanosleep(&req, None) {
         // The full interval elapsed.
         Ok(()) => return 0,
         // A signal interrupted the sleep; fall through to report the unslept amount.

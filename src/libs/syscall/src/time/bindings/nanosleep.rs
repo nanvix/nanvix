@@ -5,6 +5,7 @@
 // Imports
 //==================================================================================================
 
+use ::core::mem::MaybeUninit;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::c_int,
@@ -17,7 +18,41 @@ use sysapi::errno::__errno_location;
 // Standalone Functions
 //==================================================================================================
 
-#[allow(clippy::missing_safety_doc)]
+///
+/// # Description
+///
+/// Suspends the calling thread until the time interval `req` elapses, as measured by the real-time
+/// clock. A signal whose action is to invoke a handler cuts the sleep short, even if the handler
+/// was installed with `SA_RESTART`.
+///
+/// # Parameters
+///
+/// - `req`: Requested time interval.
+/// - `rem`: Storage for the unslept interval of a sleep that a signal interrupts, or null. It is
+///   written only in that case and never read, so it may be uninitialized or point to the same
+///   object as `req`. The unslept interval counts the time that the signal handler ran as slept.
+///
+/// # Return Value
+///
+/// On success, this function returns zero. Otherwise, it returns `-1` and sets `errno` to indicate
+/// the error.
+///
+/// # Errors
+///
+/// - [`ErrorCode::Interrupted`] if a caught signal interrupted the sleep.
+/// - [`ErrorCode::InvalidArgument`] if `req` is null, has a negative number of seconds, or has a
+///   number of nanoseconds outside `[0, 1_000_000_000)`.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences raw pointers. It is safe to call it if `req` is
+/// null or points to a valid `timespec`, and if `rem` is null or points to writable storage for a
+/// `timespec`.
+///
+/// # References
+///
+/// - <https://pubs.opengroup.org/onlinepubs/9799919799/functions/nanosleep.html>
+///
 #[trace_syscall]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nanosleep(req: *const timespec, rem: *mut timespec) -> c_int {
@@ -28,24 +63,20 @@ pub unsafe extern "C" fn nanosleep(req: *const timespec, rem: *mut timespec) -> 
         return -1;
     }
 
-    let req: &timespec = unsafe { &*req };
-
-    let mut rem: Option<&mut timespec> = if rem.is_null() {
-        None
-    } else {
-        Some(unsafe { &mut *rem })
-    };
+    // Copy the request before borrowing `rem`, because both may point to the same object.
+    // SAFETY: `req` is not null, and the caller guarantees that it points to a valid `timespec`.
+    let req: timespec = unsafe { *req };
+    // `rem` is borrowed as possibly uninitialized storage, because it is only ever written.
+    // SAFETY: The caller guarantees that `rem` is null or points to writable storage for a
+    // `timespec`.
+    let rem: Option<&mut MaybeUninit<timespec>> =
+        unsafe { rem.cast::<MaybeUninit<timespec>>().as_mut() };
 
     // Sleep for the requested time and check for errors.
-    match crate::time::nanosleep(req, &mut rem) {
+    match crate::time::nanosleep(&req, rem) {
         Ok(()) => 0,
         Err(error) => {
-            ::syslog::warn!(
-                "nanosleep(): failed (req={:?}, has_rem={}, error={:?})",
-                req,
-                rem.is_some(),
-                error
-            );
+            ::syslog::warn!("nanosleep(): failed (req={req:?}, error={error:?})");
             *__errno_location() = error.code.get();
             -1
         },
