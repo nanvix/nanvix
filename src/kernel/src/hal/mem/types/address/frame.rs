@@ -58,7 +58,10 @@ impl FrameAddress {
 impl FrameAddress {
     // Constructs a frame address from a frame number. The frame's base address is
     // `frame_number * PAGE_SIZE`, page-aligned by construction, so the call always succeeds and the
-    // result satisfies `inv()`.
+    // result satisfies `inv()`. Frame numbers come either from the physical frame allocator or from
+    // page-table and page-directory entries, which may map memory-mapped I/O frames that lie above
+    // physical memory (e.g., the local APIC page), so the base address is deliberately not
+    // validated against physical memory.
     #[verus_spec(result =>
         ensures
             result is Ok,
@@ -67,7 +70,11 @@ impl FrameAddress {
     )]
     pub fn from_frame_number(frame_number: FrameNumber) -> Result<Self, Error> {
         proof! { lemma_frame_base_aligned(frame_number); }
-        Ok(Self(PageAligned::from_address(PhysicalAddress::from(frame_number))?))
+        // SAFETY: frame numbers come from the physical frame allocator or from page-table and
+        // page-directory entries, so the frame is backed either by physical memory or by a
+        // memory-mapped I/O device.
+        let address: PhysicalAddress = unsafe { frame_number.into_physical_address_unchecked() };
+        Ok(Self(PageAligned::from_address(address)?))
     }
 
     // Recovers the frame number of a frame address (`self@ / PAGE_SIZE`). Requires only that the
