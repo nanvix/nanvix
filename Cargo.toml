@@ -328,7 +328,7 @@ vstd = { version = "=0.0.0-2026-09-20-0158", default-features = false, features 
         "alloc",
 ] }
 vmm-sys-util = { version = "0.15.0", default-features = false }
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
         "Win32_Foundation",
         "Win32_Security",
         "Win32_System_Hypervisor",
