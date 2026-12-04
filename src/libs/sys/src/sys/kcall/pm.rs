@@ -1238,9 +1238,16 @@ pub fn __kcall_alarm(seconds: u32) -> Result<u32, Error> {
 ///
 /// Puts the calling thread to sleep.
 ///
+/// A caught signal ends the sleep for good: the sleep is not restarted, even if the signal handler
+/// was installed with `SA_RESTART`. Before the handler runs, the kernel then stores in `remaining`
+/// the time that was left unslept when the signal arrived, so the time that the handler runs for
+/// does not count as slept.
+///
 /// # Parameters
 ///
 /// - `timeout`: Sleep duration.
+/// - `remaining`: Storage for the time left unslept if a caught signal interrupts the sleep, or
+///   `None`. It is written only in that case.
 ///
 /// # Returns
 ///
@@ -1248,23 +1255,38 @@ pub fn __kcall_alarm(seconds: u32) -> Result<u32, Error> {
 ///
 /// # Errors
 ///
-/// - [`ErrorCode::Interrupted`] if a caught signal interrupted the sleep. The sleep is not
-///   restarted, even if the signal handler was installed with `SA_RESTART`.
+/// - [`ErrorCode::Interrupted`] if a caught signal interrupted the sleep.
 /// - [`ErrorCode::InvalidArgument`] if `timeout` is too long.
 ///
 #[unsafe(no_mangle)]
-pub fn __kcall_sleep(timeout: Duration) -> Result<(), Error> {
+pub fn __kcall_sleep(timeout: Duration, remaining: Option<&mut Duration>) -> Result<(), Error> {
     let seconds: u32 = timeout
         .as_secs()
         .try_into()
         .map_err(|_| Error::new(ErrorCode::InvalidArgument, "timeout value is too large"))?;
     let nanoseconds: u32 = timeout.subsec_nanos();
 
-    let result: i64 = kcall2!(KcallNumber::Sleep.into(), seconds, nanoseconds);
+    // If asked to, the kernel stores the time left unslept here when a caught signal interrupts the
+    // sleep.
+    let mut unslept: SystemTime = SystemTime::default();
+    let unslept_addr: u32 = if remaining.is_some() {
+        &mut unslept as *mut SystemTime as usize as u32
+    } else {
+        0
+    };
+
+    let result: i64 = kcall3!(KcallNumber::Sleep.into(), seconds, nanoseconds, unslept_addr);
 
     // NOTE: errors are unlikely because sleep typically succeeds for a valid timeout.
     if unlikely(result != 0) {
-        Err(Error::new(ErrorCode::try_from(result)?, "failed to sleep"))
+        let code: ErrorCode = ErrorCode::try_from(result)?;
+        if code == ErrorCode::Interrupted {
+            if let Some(remaining) = remaining {
+                *remaining = Duration::from_secs(unslept.seconds())
+                    .saturating_add(Duration::from_nanos(u64::from(unslept.nanoseconds())));
+            }
+        }
+        Err(Error::new(code, "failed to sleep"))
     } else {
         Ok(())
     }

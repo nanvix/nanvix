@@ -212,7 +212,7 @@ fn scheduler_pressure_worker_impl(worker_id: usize) -> Result<usize, Error> {
 
         // Brief sleep to force a sleeping → wakeup → ready transition, exercising the scheduler's
         // thread-selection logic again from a different starting state.
-        __kcall_sleep(INTER_ROUND_SLEEP)?;
+        __kcall_sleep(INTER_ROUND_SLEEP, None)?;
     }
 
     Ok(PRESSURE_ROUNDS)

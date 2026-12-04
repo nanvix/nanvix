@@ -5,12 +5,8 @@
 // Imports
 //==================================================================================================
 
-use ::core::time::Duration;
-use ::sys::{
-    error::ErrorCode,
-    kcall::pm,
-    time::SystemTime,
-};
+use ::core::mem::MaybeUninit;
+use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::c_uint,
     sys_types::time_t,
@@ -39,7 +35,8 @@ use ::syslog::trace_libcall;
 /// Returns `0` if the requested time has elapsed. If the sleep was interrupted by a signal, returns
 /// the unslept amount (the requested time minus the time actually slept) in seconds, rounded up to
 /// whole seconds so that a caller re-sleeping the returned value never sleeps for less than the
-/// originally requested time.
+/// originally requested time. The unslept amount is measured when the signal interrupts the sleep,
+/// so the time that the signal handler runs for does not count as slept.
 ///
 #[trace_libcall]
 #[unsafe(no_mangle)]
@@ -49,46 +46,32 @@ pub extern "C" fn sleep(seconds: c_uint) -> c_uint {
         return 0;
     }
 
-    let duration: Duration = Duration::from_secs(seconds as u64);
     let req: timespec = timespec {
         tv_sec: seconds as time_t,
         tv_nsec: 0,
     };
 
-    // Record the start time so that the unslept interval can be reported if a signal interrupts the
-    // sleep before the full duration elapses.
-    let mut start: SystemTime = SystemTime::default();
-    let measured: bool = pm::__kcall_gettime(&mut start).is_ok();
-
-    // Suspend the calling thread for the requested interval.
-    match crate::time::nanosleep(&req, None) {
+    // Suspend the calling thread for the requested interval. If a signal interrupts the sleep,
+    // `nanosleep()` overwrites `rem` with the unslept interval.
+    let mut rem: MaybeUninit<timespec> = MaybeUninit::new(req);
+    match crate::time::nanosleep(&req, Some(&mut rem)) {
         // The full interval elapsed.
-        Ok(()) => return 0,
-        // A signal interrupted the sleep; fall through to report the unslept amount.
-        Err(e) if e.code == ErrorCode::Interrupted => {},
+        Ok(()) => 0,
+        // A signal interrupted the sleep.
+        Err(e) if e.code == ErrorCode::Interrupted => {
+            // SAFETY: `rem` was initialized with the request, and `nanosleep()` only ever
+            // overwrites it with a valid `timespec`.
+            let rem: timespec = unsafe { rem.assume_init() };
+
+            // Round the unslept interval up to whole seconds, so that a caller re-sleeping the
+            // returned amount never sleeps for less than the originally requested time.
+            let unslept: u64 = u64::try_from(rem.tv_sec).unwrap_or(0) + u64::from(rem.tv_nsec > 0);
+            unslept.min(u64::from(seconds)) as c_uint
+        },
         // Any other failure means that nothing was slept, so report the full interval as unslept.
         Err(e) => {
             ::syslog::warn!("sleep(): nanosleep() failed ({:?})", e.code);
-            return seconds;
+            seconds
         },
     }
-
-    // A signal interrupted the sleep. Report the unslept whole seconds when the elapsed time could
-    // be measured; otherwise report the full interval as unslept.
-    if !measured {
-        return seconds;
-    }
-
-    let mut now: SystemTime = SystemTime::default();
-    if pm::__kcall_gettime(&mut now).is_err() {
-        return seconds;
-    }
-
-    let elapsed: Duration = now.checked_sub(&start).unwrap_or(Duration::ZERO);
-
-    // Round the unslept interval up to whole seconds so that a caller re-sleeping the returned
-    // amount never sleeps for less than the originally requested time.
-    let remaining: Duration = duration.saturating_sub(elapsed);
-    let unslept: u64 = remaining.as_secs() + (remaining.subsec_nanos() > 0) as u64;
-    unslept as c_uint
 }

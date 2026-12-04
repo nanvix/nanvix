@@ -190,6 +190,6 @@ extern "C" fn zombie_join_worker(_arg: usize) -> usize {
 /// Worker body: sleeps for [`SLEEP_MICROS`] microseconds and returns [`RETURN_TAG`].
 ///
 fn zombie_join_worker_impl() -> Result<usize, Error> {
-    __kcall_sleep(Duration::from_micros(SLEEP_MICROS))?;
+    __kcall_sleep(Duration::from_micros(SLEEP_MICROS), None)?;
     Ok(RETURN_TAG)
 }

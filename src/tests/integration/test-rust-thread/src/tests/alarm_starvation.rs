@@ -105,7 +105,7 @@ fn test_timed_sleep_with_busy_sibling() -> Result<(), Error> {
 
     // Sleep for a short, fixed duration while the sibling keeps the process runnable.
     let before: SystemTime = monotonic_now()?;
-    __kcall_sleep(SLEEPER_TIMEOUT)?;
+    __kcall_sleep(SLEEPER_TIMEOUT, None)?;
     let after: SystemTime = monotonic_now()?;
 
     // Capture whether the sibling already finished. Its budget is far larger than our sleep, so it

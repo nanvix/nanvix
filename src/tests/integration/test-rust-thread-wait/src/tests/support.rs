@@ -388,7 +388,7 @@ fn run_signaller(signum: usize) -> ! {
         if post_signal(parent, signum).is_err() {
             exit_process(CHILD_FAIL);
         }
-        match pm::__kcall_sleep(SIGNAL_PERIOD) {
+        match pm::__kcall_sleep(SIGNAL_PERIOD, None) {
             Ok(()) => {},
             // The stop signal interrupts the sleep.
             Err(error) if error.code == ErrorCode::Interrupted => {},

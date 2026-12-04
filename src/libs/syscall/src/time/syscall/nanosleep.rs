@@ -23,8 +23,8 @@ use ::sysapi::time::{
 /// It behaves like a relative `clock_nanosleep()` on `CLOCK_REALTIME`.
 ///
 /// A signal whose action is to invoke a handler interrupts the sleep, even if the handler was
-/// installed with `SA_RESTART`, as on Linux. The unslept interval is measured after the handler
-/// returns, so it counts the time that the handler ran as slept.
+/// installed with `SA_RESTART`, as on Linux. The unslept interval is the time that was left when
+/// the signal interrupted the sleep, so the time that the handler runs for does not count as slept.
 ///
 /// # Parameters
 ///

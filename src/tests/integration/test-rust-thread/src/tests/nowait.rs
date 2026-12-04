@@ -47,6 +47,6 @@ fn test_exit_with_detached_blocked_thread() -> Result<(), Error> {
 
 extern "C" fn worker_sleep(_arg: usize) -> usize {
     // Block for a long time. The kernel will interrupt this sleep when the process exits.
-    let _ = __kcall_sleep(WORKER_SLEEP);
+    let _ = __kcall_sleep(WORKER_SLEEP, None);
     0
 }

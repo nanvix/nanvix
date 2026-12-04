@@ -33,7 +33,7 @@ fn test_monotonic_clock() -> Result<(), Error> {
 fn test_sleep_elapsed_time() -> Result<(), Error> {
     let before = monotonic_now()?;
     let target = Duration::from_millis(5);
-    __kcall_sleep(target)?;
+    __kcall_sleep(target, None)?;
     let after = monotonic_now()?;
 
     match after.checked_sub(&before) {

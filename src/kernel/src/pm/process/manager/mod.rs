@@ -3785,6 +3785,34 @@ impl ProcessManager {
     ///
     /// # Description
     ///
+    /// Asserts whether a memory region lies entirely in the user space of a process, and every page
+    /// that backs it is mapped and writable (see [`Vmem::is_user_region_writable`]).
+    ///
+    /// # Parameters
+    ///
+    /// - `pid`: Process identifier.
+    /// - `start`: Starting virtual address of the region.
+    /// - `size`: Size of the region in bytes.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the region is mapped and writable in the user space of the process, `false`
+    /// otherwise, including when the process does not exist.
+    ///
+    pub fn is_user_region_writable(
+        &self,
+        pid: ProcessIdentifier,
+        start: VirtualAddress,
+        size: usize,
+    ) -> bool {
+        self.find_process(pid)
+            .map(|process| process.state().vmem().is_user_region_writable(start, size))
+            .unwrap_or(false)
+    }
+
+    ///
+    /// # Description
+    ///
     /// Copies data directly between the user spaces of two processes.
     ///
     /// # Parameters

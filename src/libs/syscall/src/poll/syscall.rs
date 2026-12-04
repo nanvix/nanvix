@@ -186,19 +186,19 @@ pub fn poll(fds: &[PollFd], timeout: PollTimeout) -> Result<Vec<PollEvents>, Err
         const MAX_SLEEP: Duration = Duration::from_secs(u32::MAX as u64);
         if timeout < 0 {
             loop {
-                ::sys::kcall::pm::__kcall_sleep(MAX_SLEEP)?;
+                ::sys::kcall::pm::__kcall_sleep(MAX_SLEEP, None)?;
             }
         }
         if timeout > 0 {
             let mut remaining: Duration = Duration::from_millis(timeout as u64);
             while remaining > MAX_SLEEP {
-                ::sys::kcall::pm::__kcall_sleep(MAX_SLEEP)?;
+                ::sys::kcall::pm::__kcall_sleep(MAX_SLEEP, None)?;
                 remaining = remaining.checked_sub(MAX_SLEEP).ok_or_else(|| {
                     Error::new(ErrorCode::InvalidArgument, "poll timeout underflow")
                 })?;
             }
             if !remaining.is_zero() {
-                ::sys::kcall::pm::__kcall_sleep(remaining)?;
+                ::sys::kcall::pm::__kcall_sleep(remaining, None)?;
             }
         }
         return Ok(fds.iter().map(|_| PollEvents(0)).collect());
@@ -234,7 +234,7 @@ pub fn poll(fds: &[PollFd], timeout: PollTimeout) -> Result<Vec<PollEvents>, Err
             },
             None => probe_interval,
         };
-        ::sys::kcall::pm::__kcall_sleep(sleep)?;
+        ::sys::kcall::pm::__kcall_sleep(sleep, None)?;
         probe_interval = next_probe_interval(probe_interval);
     }
 }
