@@ -30,6 +30,12 @@ use windows::Win32::System::Hypervisor::{
 ///
 /// A wrapper around a Windows Hypervisor Platform partition handle.
 ///
+/// The handle points to an object that `WinHvPlatform.dll` allocates on the process heap and
+/// that `WHvDeletePartition` frees, so the handle must not be used after the partition is
+/// dropped. Every component that issues WHP calls on the partition (guest memory, virtual
+/// processors, timers, notifiers) therefore holds an `Arc<WhpPartition>`, and the partition is
+/// deleted only after its last user is gone.
+///
 pub struct WhpPartition {
     /// Handle to the WHP partition.
     handle: WHV_PARTITION_HANDLE,
