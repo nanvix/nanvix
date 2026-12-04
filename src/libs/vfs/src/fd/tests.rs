@@ -1283,6 +1283,107 @@ fn open_follows_ancestor_changes() {
     forget_processes(&[pid]);
 }
 
+/// Initializes the VFS unless another test already has.
+///
+/// Some tests initialize the VFS without taking [`FORK_TEST_GUARD`], so initializing it right
+/// after finding it uninitialized could race with them, and fail.
+fn init_vfs() {
+    let result: Result<(), Fat32Error> = crate::state::init();
+    assert!(matches!(result, Ok(()) | Err(Fat32Error::NotSupported)), "initialize VFS: {result:?}");
+}
+
+/// Tests that an open that requires a directory, or that executes a file, reports why the path
+/// cannot be opened instead of creating it, and that an exclusive creation fails once it exists.
+#[test]
+fn open_reports_lookup_errors_without_creating() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7424);
+    set_current_process(pid);
+    let mount: &str = "/open-lookup";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+
+    let file: &str = "/open-lookup/file";
+    let file_slash: &str = "/open-lookup/file/";
+    let create_flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let directory_flags: c_int = file_access_mode::O_RDONLY | file_creation_flags::O_DIRECTORY;
+    let directory_cases: [(&str, c_int); 4] = [
+        (file, directory_flags),
+        (file, create_flags | file_creation_flags::O_DIRECTORY),
+        (file_slash, file_access_mode::O_RDONLY),
+        (file_slash, create_flags),
+    ];
+    for (path, flags) in directory_cases {
+        assert_eq!(vfs_open(path, flags), Err(Fat32Error::NotFound), "{path} with {flags:#x}");
+    }
+    assert_eq!(vfs_open(file, file_access_mode::O_EXEC), Err(Fat32Error::NotFound));
+    assert_eq!(crate::file::stat(file), Err(Fat32Error::NotFound), "nothing should be created");
+    for (path, flags) in [
+        ("/dev/missing", file_access_mode::O_RDONLY),
+        ("/dev/missing", create_flags | file_creation_flags::O_DIRECTORY),
+        ("/dev/missing/", create_flags),
+    ] {
+        assert_eq!(vfs_open(path, flags), Err(Fat32Error::NotFound), "{path} with {flags:#x}");
+    }
+
+    let exclusive_flags: c_int = create_flags | file_creation_flags::O_EXCL;
+    let fd: c_int = vfs_open(file, exclusive_flags).expect("create file");
+    vfs_close(fd).expect("close file");
+    for (path, flags) in directory_cases {
+        assert_eq!(vfs_open(path, flags), Err(Fat32Error::NotADirectory), "{path} with {flags:#x}");
+    }
+    assert_eq!(vfs_open(file, exclusive_flags), Err(Fat32Error::AlreadyExists));
+
+    vfs_unlink(file).expect("unlink file");
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
+/// Tests that the VFS handles the paths of the device namespace, and the paths of local mounts that
+/// exist or whose parent, as spelled up to the last slash, exists, and no other path.
+#[test]
+fn is_vfs_path_follows_local_entries() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7425);
+    set_current_process(pid);
+    let mount: &str = "/vfs-path";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    vfs_mkdir("/vfs-path/dir").expect("create directory");
+
+    for path in [
+        "/dev/null",
+        "/dev/missing/child",
+        "/vfs-path",
+        "/vfs-path/dir",
+        "/vfs-path/dir/",
+        "/vfs-path/dir/new",
+        "/vfs-path/new",
+    ] {
+        assert!(is_vfs_path(path), "{path} should be handled by the VFS");
+    }
+    for path in [
+        "",
+        "/vfs-path/new/",
+        "/vfs-path/missing/new",
+        "/no-such-mount/new",
+    ] {
+        assert!(!is_vfs_path(path), "{path} should not be handled by the VFS");
+    }
+
+    // A relative path without a slash has the working directory as its parent. A top-level path has
+    // the root as its parent, which is not an entry, as no file system is mounted at `/`.
+    vfs_chdir("/vfs-path/dir").expect("change to directory");
+    assert!(is_vfs_path("new"), "new should be handled by the VFS");
+    assert!(!is_vfs_path("/new"), "/new should not be handled by the VFS");
+    assert!(!is_vfs_path("missing/new"), "missing/new should not be handled by the VFS");
+    vfs_chdir("/").expect("restore cwd");
+
+    vfs_rmdir("/vfs-path/dir").expect("remove directory");
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
 /// Tests opened terminal devices independently of the standard descriptor slots.
 #[test]
 fn terminal_device_open_modes() {
@@ -1374,6 +1475,28 @@ fn terminal_device_open_modes() {
         vfs_close(fd).expect("close terminal");
     }
     forget_processes(&[pid, child]);
+}
+
+/// Tests the error that each device reports for an open that both executes it and creates it
+/// exclusively: a terminal reports that it exists, while the null device reports that it cannot be
+/// executed.
+#[test]
+fn device_exclusive_execute_open_errors() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7427);
+    set_current_process(pid);
+
+    let flags: c_int =
+        file_access_mode::O_EXEC | file_creation_flags::O_CREAT | file_creation_flags::O_EXCL;
+    for (path, error) in [
+        ("/dev/tty", Fat32Error::AlreadyExists),
+        ("/dev/console", Fat32Error::AlreadyExists),
+        ("/dev/null", Fat32Error::PermissionDenied),
+    ] {
+        assert_eq!(vfs_open(path, flags), Err(error), "{path}");
+    }
+    forget_processes(&[pid]);
 }
 
 // -- DirectReadHandle tests --------------------------------------------------
@@ -1811,6 +1934,52 @@ fn descriptor_alias_follows_descriptor_access() {
     assert_eq!(vfs_stat("/dev/stderr", &mut metadata), Err(Fat32Error::NotFound));
     assert_eq!(vfs_access("/dev/stderr"), Err(Fat32Error::NotFound));
 
+    forget_processes(&[pid]);
+}
+
+/// Tests that an open that requires a directory through a standard-descriptor alias duplicates the
+/// descriptor that the alias names if it is a directory, whatever its handle is, although the alias
+/// itself is not a directory.
+#[test]
+fn descriptor_alias_meets_directory_requirement() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7426);
+    set_current_process(pid);
+    let mount: &str = "/alias-directory";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+
+    // A fresh process receives the lowest free descriptor, so the directory is the standard input.
+    let directory_flags: c_int = file_access_mode::O_RDONLY | file_creation_flags::O_DIRECTORY;
+    assert_eq!(vfs_open(mount, directory_flags), Ok(STDIN_FILENO));
+    let open_through_alias = || {
+        let input: OpenFile = entry_arc(STDIN_FILENO).expect("standard input should exist");
+        for (path, flags) in [
+            ("/dev/stdin", directory_flags),
+            ("/dev/stdin/", file_access_mode::O_RDONLY),
+        ] {
+            let fd: c_int = vfs_open(path, flags).expect("open directory through its alias");
+            let file: OpenFile = entry_arc(fd).expect("alias descriptor should exist");
+            assert!(
+                Arc::ptr_eq(&file, &input),
+                "{path} should share the open file description of the standard input"
+            );
+            vfs_close(fd).expect("close alias descriptor");
+        }
+    };
+    open_through_alias();
+
+    // Then the standard input names a directory of the host filesystem.
+    let host: c_int =
+        vfs_alloc_hostfs(77, true, Some(String::from("/host-alias")), file_access_mode::O_RDONLY)
+            .expect("open host directory");
+    assert_eq!(vfs_dup2(host, STDIN_FILENO), Ok(STDIN_FILENO));
+    open_through_alias();
+
+    for fd in [STDIN_FILENO, host] {
+        vfs_close(fd).expect("close directory");
+    }
+    crate::state::unmount(mount).expect("unmount filesystem");
     forget_processes(&[pid]);
 }
 
