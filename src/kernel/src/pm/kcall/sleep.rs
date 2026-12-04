@@ -12,16 +12,12 @@ use crate::pm::{
     ProcessManager,
     SleepError,
 };
-use ::core::{
-    mem,
-    time::Duration,
-};
+use ::core::time::Duration;
 use ::sys::{
     error::{
         Error,
         ErrorCode,
     },
-    mm::VirtualAddress,
     pm::ProcessIdentifier,
     time::SystemTime,
 };
@@ -135,17 +131,8 @@ fn store_unslept_time(
     // SAFETY: the process manager is initialized and access to it is synchronized.
     let pm: &mut ProcessManager = unsafe { ProcessManager::get_mut() };
 
-    // The address comes from user space. The copy writes through the physical alias of the
-    // destination, which neither honors read-only pages nor fails gracefully on unmapped ones, so
-    // check the destination first.
-    let destination: VirtualAddress = VirtualAddress::new(remaining);
-    let result: Result<(), Error> =
-        if pm.is_user_region_writable(pid, destination, mem::size_of::<SystemTime>()) {
-            pm::copy_to_user(pm, pid, remaining as *mut SystemTime, &unslept)
-        } else {
-            Err(Error::new(ErrorCode::BadAddress, "destination is not mapped and writable"))
-        };
-    if let Err(error) = result {
+    // The copy fails, without writing anything, unless the destination is mapped and writable.
+    if let Err(error) = pm::copy_to_user(pm, pid, remaining as *mut SystemTime, &unslept) {
         let reason: &str = "cannot store unslept time";
         error!("{reason} (remaining={remaining:#x}, error={error:?})");
         return Err(SleepError::Generic(Error::new(ErrorCode::BadAddress, reason)));

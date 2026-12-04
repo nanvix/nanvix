@@ -800,9 +800,9 @@ impl ProcessManager {
         // them would through the stack page-fault handler.
         self.map_missing_stack_pages(layout.frame_top, frame_size);
         // The target stack address derives from user-controlled state, so confirm the whole frame
-        // region is mapped and writable before writing it. An unmapped or read-only page escalates
-        // to the signal's default action instead of faulting the kernel's physical-alias write path
-        // while building the frame.
+        // region is mapped and writable before capturing any state or writing any part of the
+        // frame, which takes two copies. An unmapped or read-only page escalates to the signal's
+        // default action.
         let vmem: &Vmem = self.get_running().state().vmem();
         if !vmem.is_user_region_writable(VirtualAddress::new(layout.frame_top), frame_size) {
             return None;

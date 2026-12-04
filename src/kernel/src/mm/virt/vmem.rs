@@ -604,11 +604,12 @@ impl Vmem {
     /// mapped and writable, either directly or through a copy-on-write mapping that a kernel write
     /// would resolve to a private, writable copy.
     ///
-    /// This is the check a kernel-side writer performs before writing to a user region whose
-    /// address is under user control (for example, the signal-frame builder, which places a frame
-    /// at the interrupted thread's user stack pointer). It lets an unmapped or read-only page fail
-    /// gracefully up front instead of faulting the physical-alias write path that
-    /// [`Self::copy_to_user_unaligned`] takes.
+    /// [`Self::copy_to_user_unaligned`] performs this check before it writes to a user region
+    /// through the physical alias of its frames, which bypasses the page-table permissions, so that
+    /// an unmapped or read-only page fails the copy before anything is written. Kernel-side writers
+    /// that must not change any state when a user region cannot be written, or that write it in
+    /// several copies (for example, the signal-frame builder, which places a frame at the
+    /// interrupted thread's user stack pointer), check the whole region up front themselves.
     ///
     /// # Parameters
     ///
@@ -621,44 +622,60 @@ impl Vmem {
     /// otherwise.
     ///
     pub fn is_user_region_writable(&self, start: VirtualAddress, size: usize) -> bool {
+        self.check_user_region_writable(start, size).is_some()
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Checks whether a memory region is writable, as [`Self::is_user_region_writable`] does, and
+    /// whether any page of it is copy-on-write, in a single walk of the page tables.
+    ///
+    /// # Parameters
+    ///
+    /// - `start`: Starting virtual address of the region.
+    /// - `size`: Size of the region in bytes.
+    ///
+    /// # Returns
+    ///
+    /// `None` if the region is not writable. Otherwise, `Some(true)` if a page of it is
+    /// copy-on-write, and `Some(false)` if none is.
+    ///
+    fn check_user_region_writable(&self, start: VirtualAddress, size: usize) -> Option<bool> {
         // The region must first lie entirely in user space; this also rejects empty regions.
         if !Self::is_user_region(start, size) {
-            return false;
+            return None;
         }
 
         let first_page: usize = ::sys::mm::align_down(start.into_raw_value(), PAGE_ALIGNMENT);
         // `is_user_region` already rejected zero-length and overflowing regions, so the subtraction
         // and the inclusive end are well defined.
-        let last_page: usize = match start.into_raw_value().checked_add(size - 1) {
-            Some(end_inclusive) => ::sys::mm::align_down(end_inclusive, PAGE_ALIGNMENT),
-            None => return false,
-        };
+        let end_inclusive: usize = start.into_raw_value().checked_add(size - 1)?;
+        let last_page: usize = ::sys::mm::align_down(end_inclusive, PAGE_ALIGNMENT);
 
+        let mut cow: bool = false;
         let mut page: usize = first_page;
         loop {
-            let vaddr: PageAligned<VirtualAddress> = match PageAligned::from_raw_value(page) {
-                Ok(vaddr) => vaddr,
-                Err(_) => return false,
-            };
+            let vaddr: PageAligned<VirtualAddress> = PageAligned::from_raw_value(page).ok()?;
             match self.try_find_user_pte(vaddr) {
                 // Mapped and writable, either directly or via a copy-on-write mapping that the
                 // write path will resolve to a private, writable copy.
                 Ok(Some(pte))
-                    if pte.is_present() && (pte.flags().is_writable() || pte.is_cow()) => {},
+                    if pte.is_present() && (pte.flags().is_writable() || pte.is_cow()) =>
+                {
+                    cow |= pte.is_cow();
+                },
                 // Unmapped, read-only, or a lookup failure: not safe to write.
-                _ => return false,
+                _ => return None,
             }
 
             if page == last_page {
                 break;
             }
-            page = match page.checked_add(mem::PAGE_SIZE) {
-                Some(next) => next,
-                None => return false,
-            };
+            page = page.checked_add(mem::PAGE_SIZE)?;
         }
 
-        true
+        Some(cow)
     }
 
     /// Asserts whether an address lies in the kernel space.
@@ -1511,18 +1528,57 @@ impl Vmem {
     /// - [`ErrorCode::BadAddress`]: The destination memory region does not lie in user space.
     /// - [`ErrorCode::BadAddress`]: The source memory region does not lie within physical memory.
     /// - [`ErrorCode::BadAddress`]: The destination memory region does not lie within physical memory.
+    /// - [`ErrorCode::BadAddress`]: A page of the destination memory region is not mapped (not
+    ///   checked in dry-run mode).
     ///
     /// # Safety Notes
     ///
-    ///  When not running in dry-run mode, this function performs a physical memory copy. Any
-    ///  errors that occur while copying data will cause this function to panic.
+    /// When not running in dry-run mode, this function performs a physical memory copy, which
+    /// bypasses the page-table permissions of the destination: it writes read-only pages too. Use
+    /// [`Self::copy_to_user_unaligned`] unless the kernel mapped the destination pages itself (as
+    /// when it loads a program image). An unmapped destination page fails the copy, possibly after
+    /// the preceding pages were written. Any other error that occurs while copying data breaks a
+    /// kernel invariant and causes this function to panic.
     ///
     pub fn copy_to_user_unaligned_unchecked(
+        &mut self,
+        dst: VirtualAddress,
+        src: VirtualAddress,
+        size: usize,
+        dry_run: bool,
+    ) -> Result<(), Error> {
+        self.copy_to_user_unaligned_impl(dst, src, size, dry_run, true)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Copies data from kernel space to user space, as [`Self::copy_to_user_unaligned_unchecked`]
+    /// does, but resolves the copy-on-write pages of the destination only if `resolve_cow` is set.
+    /// [`Self::copy_to_user_unaligned`] clears it when its check of the destination found no
+    /// copy-on-write page, to save the walk of the page tables that resolving them takes.
+    ///
+    /// # Parameters
+    ///
+    /// - `dst`: Destination address in user space.
+    /// - `src`: Source address in kernel space.
+    /// - `size`: Number of bytes to copy.
+    /// - `dry_run`: If `true`, the function does not actually copy any data.
+    /// - `resolve_cow`: If `true`, the copy-on-write pages of the destination are resolved before
+    ///   the copy. If `false`, the destination must have none.
+    ///
+    /// # Return Value
+    ///
+    /// Upon successful completion, this function returns empty. Upon failure, this function returns
+    /// an error that indicates the reason for the failure.
+    ///
+    fn copy_to_user_unaligned_impl(
         &mut self,
         mut dst: VirtualAddress,
         mut src: VirtualAddress,
         mut size: usize,
         dry_run: bool,
+        resolve_cow: bool,
     ) -> Result<(), Error> {
         // Check if size is invalid.
         if size == 0 {
@@ -1562,7 +1618,7 @@ impl Vmem {
         // below target the destination frames via their physical alias, which bypasses the
         // page-table read-only/CoW bits, so resolution must happen up front rather than via
         // the page-fault path. The dry-run pass is skipped because it does not write.
-        if !dry_run {
+        if !dry_run && resolve_cow {
             self.resolve_cow_for_region(dst, size)?;
         }
 
@@ -1606,14 +1662,16 @@ impl Vmem {
 
             // Only perform the following operations if not in dry-run mode.
             if !dry_run {
+                // The dry run does not look up destination frames, and copy-on-write resolution
+                // skips unmapped pages, so this lookup is the first to find an unmapped page.
                 let dst_frame: FrameAddress = match self.find_user_frame(vaddr) {
                     Ok(frame) => frame,
                     Err(error) => {
-                        let reason: &str = "failed to find user frame";
-                        panic!(
-                            "copy_to_user_unaligned_unchecked(): {reason} (error={error:?}, \
-                             dst={dst:?}, src={src:?}, size={size:?})"
+                        let reason: &str = "destination page is not mapped";
+                        error!(
+                            "{reason} (error={error:?}, dst={dst:?}, src={src:?}, size={size:?})"
                         );
+                        return Err(Error::new(ErrorCode::BadAddress, reason));
                     },
                 };
 
@@ -1657,10 +1715,17 @@ impl Vmem {
     /// have to be aligned, but the destination address range must lie in user space, and the source
     /// address range must lie in kernel space.
     ///
-    /// Unlike [`Self::copy_to_user_unaligned_unchecked`], this function performs a dry run first to
-    /// check for errors before performing the actual copy. If any error occurs during the dry run,
-    /// it returns an error without performing the copy. If the dry run is successful, it proceeds
-    /// to perform the actual copy operation.
+    /// Unlike [`Self::copy_to_user_unaligned_unchecked`], this function writes only a destination
+    /// that user code could write too: every page of it must be mapped and writable, or
+    /// copy-on-write (see [`Self::is_user_region_writable`]). The copy writes through the physical
+    /// alias of the destination frames, which bypasses the page-table permissions, so this is
+    /// checked before anything is written. The walk of the page tables that checks it also finds
+    /// out whether the destination has copy-on-write pages, which the copy must resolve first, so
+    /// that the copy skips that resolution, and the walk that it takes, when there are none (the
+    /// common case). Unless performance optimizations are enabled, this function then performs a
+    /// dry run to check for errors before performing the actual copy. If any error occurs during
+    /// the dry run, it returns an error without performing the copy. If the dry run is successful,
+    /// it proceeds to perform the actual copy operation.
     ///
     /// # Parameters
     ///
@@ -1673,6 +1738,15 @@ impl Vmem {
     /// Upon successful completion, this function returns empty. Upon failure, this function returns
     /// an error that indicates the reason for the failure.
     ///
+    /// # Errors
+    ///
+    /// This function fails with the following error codes, before it writes anything:
+    /// - [`ErrorCode::InvalidArgument`]: The size of the copy is zero.
+    /// - [`ErrorCode::BadAddress`]: The destination memory region does not lie in user space, or a
+    ///   page of it is not mapped, or is mapped read-only.
+    /// - [`ErrorCode::BadAddress`]: The source memory region does not lie in kernel space.
+    /// - Any error of [`Self::resolve_cow_for_region`] (for example, when a copy-on-write page of
+    ///   the destination cannot be resolved for lack of memory).
     ///
     pub fn copy_to_user_unaligned(
         &mut self,
@@ -1680,12 +1754,26 @@ impl Vmem {
         src: VirtualAddress,
         size: usize,
     ) -> Result<(), Error> {
+        // A zero-length copy is left to the copy itself, which rejects it as an invalid argument.
+        let resolve_cow: bool = if size == 0 {
+            false
+        } else {
+            match self.check_user_region_writable(dst, size) {
+                Some(cow) => cow,
+                None => {
+                    let reason: &str = "destination memory region is not mapped and writable";
+                    error!("{reason} (dst={dst:?}, src={src:?}, size={size:?})");
+                    return Err(Error::new(ErrorCode::BadAddress, reason));
+                },
+            }
+        };
+
         if cfg!(feature = "nightly-performance-optimizations") {
-            self.copy_to_user_unaligned_unchecked(dst, src, size, false)
+            self.copy_to_user_unaligned_impl(dst, src, size, false, resolve_cow)
         } else {
             // Two-pass: first validate with a dry run, then copy.
-            self.copy_to_user_unaligned_unchecked(dst, src, size, true)?;
-            self.copy_to_user_unaligned_unchecked(dst, src, size, false)
+            self.copy_to_user_unaligned_impl(dst, src, size, true, false)?;
+            self.copy_to_user_unaligned_impl(dst, src, size, false, resolve_cow)
         }
     }
 

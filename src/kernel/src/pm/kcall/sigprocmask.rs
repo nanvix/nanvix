@@ -97,14 +97,20 @@ pub fn sigprocmask(
     let set_ptr: usize = arg1 as usize;
     let oldset_ptr: usize = arg2 as usize;
 
-    // Check if the old signal set buffer lies in user space, if provided. Do this before mutating
-    // the mask so an invalid output pointer cannot turn the call into a partial success.
+    // Check if the old signal set buffer lies in user space and can store the old set, if
+    // provided. Do this before mutating the mask so an invalid output pointer cannot turn the call
+    // into a partial success.
     if oldset_ptr != 0 {
         let oldset_addr: VirtualAddress = VirtualAddress::from_raw_value(oldset_ptr);
         if !Vmem::is_user_region(oldset_addr, size_of::<SigSet>()) {
             let reason: &str = "old signal set buffer does not lie in user space";
             error!("{reason} (oldset={oldset_addr:?})");
             return KcallResult::Error(ErrorCode::InvalidArgument.into());
+        }
+        if !pm.is_user_region_writable(caller_pid, oldset_addr, size_of::<SigSet>()) {
+            let reason: &str = "old signal set buffer is not mapped and writable";
+            error!("{reason} (oldset={oldset_addr:?})");
+            return KcallResult::Error(ErrorCode::BadAddress.into());
         }
     }
 

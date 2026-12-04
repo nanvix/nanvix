@@ -22,6 +22,7 @@ use ::sys::error::{
 // Modules
 //==================================================================================================
 
+mod copy_to_user;
 mod debug;
 mod demand_paging;
 mod detach;
@@ -77,6 +78,8 @@ pub fn main() -> Result<(), Error> {
     rendezvous::run()?;
 
     source_spoofing::run()?;
+
+    copy_to_user::run()?;
 
     debug::run()?;
 
