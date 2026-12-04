@@ -11,7 +11,29 @@
 // Imports
 //==================================================================================================
 
-use crate::sys_types::clock_t;
+use crate::{
+    ffi::c_int,
+    sys_types::clock_t,
+};
+use ::config::kernel::TIMER_FREQ;
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Number of clock ticks per second, which is the unit of the times that `times()` reports and the
+/// value of `sysconf(_SC_CLK_TCK)`.
+///
+/// A clock tick is one period of the kernel timer, which is also the resolution that
+/// `clock_getres()` reports.
+///
+pub const CLK_TCK: c_int = TIMER_FREQ as c_int;
+
+// The rate of the kernel timer must be a positive `c_int`.
+::static_assert::assert_eq!(TIMER_FREQ > 0 && TIMER_FREQ <= c_int::MAX as u32);
 
 //==================================================================================================
 // Structures

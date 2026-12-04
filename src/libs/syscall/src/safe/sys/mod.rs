@@ -28,6 +28,7 @@ use ::sys::error::{
     Error,
     ErrorCode,
 };
+use ::sysapi::sys_times::CLK_TCK;
 
 //===================================================================================================
 // System
@@ -97,6 +98,8 @@ impl System {
         match name {
             SysConfigName::PageSize => Ok(PAGE_SIZE.try_into()?),
             SysConfigName::NumProcessorsAvailable => Ok(NUM_PROCESSORS.try_into()?),
+            // Times that `times()` reports are measured in clock ticks.
+            SysConfigName::ClkTck => Ok(SysConfigValue::from(CLK_TCK)),
             // Process CPU-time clocks are supported (POSIX.1-2008 option value).
             SysConfigName::CpuTime => Ok(SysConfigValue::from(200809_i32)),
             _ => {

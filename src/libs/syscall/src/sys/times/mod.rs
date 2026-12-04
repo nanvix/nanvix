@@ -7,6 +7,14 @@
 
 #![allow(non_camel_case_types)]
 
+//==================================================================================================
+// Modules
+//==================================================================================================
+
+/// Conversion of times into clock ticks.
+#[cfg(any(feature = "syscall", test))]
+mod ticks;
+
 cfg_if::cfg_if! {
     if #[cfg(feature = "syscall")] {
         mod syscall;
