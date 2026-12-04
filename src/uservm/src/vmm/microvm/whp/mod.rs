@@ -42,10 +42,13 @@ use crate::{
         microvm::{
             ramfs,
             ramfs::RamFs,
-            whp::vcpu::{
-                VirtualProcessor,
-                VirtualProcessorExitContext,
-                VirtualProcessorExitReasonRef,
+            whp::{
+                partition::WhpPartition,
+                vcpu::{
+                    VirtualProcessor,
+                    VirtualProcessorExitContext,
+                    VirtualProcessorExitReasonRef,
+                },
             },
         },
     },
@@ -233,17 +236,13 @@ pub struct IkcNotifier {
     pending: Arc<AtomicBool>,
     /// Set to true after the VMM has shut down.
     shutdown: Arc<AtomicBool>,
-    /// WHP partition handle for `WHvRequestInterrupt`.
-    partition: windows::Win32::System::Hypervisor::WHV_PARTITION_HANDLE,
+    /// WHP partition for `WHvRequestInterrupt`. The memory thread may hold the notifier after
+    /// the VMM has finished, so the notifier keeps the partition alive.
+    partition: Arc<WhpPartition>,
 }
 
-// SAFETY: WHV_PARTITION_HANDLE is an opaque OS handle that can be used from
-// any thread. The IkcNotifier struct has no thread-affine state.
-unsafe impl Send for IkcNotifier {}
-unsafe impl Sync for IkcNotifier {}
-
 impl IkcNotifier {
-    fn new(partition: windows::Win32::System::Hypervisor::WHV_PARTITION_HANDLE) -> Self {
+    fn new(partition: Arc<WhpPartition>) -> Self {
         Self {
             pending: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -269,10 +268,10 @@ impl IkcNotifier {
             Destination: 0,
             Vector: IKC_VECTOR,
         };
-        // SAFETY: partition handle outlives the notifier.
+        // SAFETY: `self.partition` is a live WHP partition (held by the notifier).
         let hr = unsafe {
             windows::Win32::System::Hypervisor::WHvRequestInterrupt(
-                self.partition,
+                self.partition.handle(),
                 &interrupt,
                 ::std::mem::size_of::<windows::Win32::System::Hypervisor::WHV_INTERRUPT_CONTROL>()
                     as u32,
@@ -339,10 +338,12 @@ pub struct Vmm {
     vcpu: Arc<Mutex<VirtualProcessor>>,
     /// IKC notifier for waking the guest when credits are added.
     ikc_notifier: IkcNotifier,
-    /// Partition handle, used to cancel the running vCPU (pvclock and
-    /// guest-profiler timers). Also shared with [`IkcNotifier`] for interrupt
-    /// delivery via the WHP LAPIC emulator. Not used for PIT emulation.
-    partition_handle: windows::Win32::System::Hypervisor::WHV_PARTITION_HANDLE,
+    /// WHP partition, used to cancel the running vCPU from the guest-profiler thread and the
+    /// shutdown cancel worker. Every component that issues WHP calls on the partition (guest
+    /// memory, vCPU, pvclock timer, IKC notifier, and those threads) holds its own reference, so
+    /// `WHvDeletePartition` runs only after the last of them is dropped. Not used for PIT
+    /// emulation.
+    partition: Arc<WhpPartition>,
     /// Low-frequency host timer for pvclock updates. Calls
     /// `WHvCancelRunVirtualProcessor` at 100Hz while a vCPU run is pending to force VM exits so
     /// the VMM loop can update `system_time`. The LAPIC periodic timer
@@ -377,8 +378,6 @@ pub struct Vmm {
 /// the VMM to be clonable without wrapping each field in `Arc<Mutex<_>>`.
 ///
 struct InteriorWhpHandle {
-    /// WHP partition handle (must outlive vCPU and vmem).
-    _partition: partition::WhpPartition,
     /// Emulator of the virtual machine.
     emulator: Emulator,
     /// Channel to receive commands from the VMM.
@@ -517,7 +516,7 @@ impl Vmm {
         #[cfg(feature = "profile-time")]
         let partition_create_start: Instant = Instant::now();
 
-        let partition: partition::WhpPartition = partition::WhpPartition::new()?;
+        let partition: Arc<WhpPartition> = Arc::new(WhpPartition::new()?);
 
         #[cfg(feature = "profile-time")]
         perf_timings.set_partition_create(partition_create_start.elapsed().as_micros() as u64);
@@ -744,14 +743,14 @@ impl Vmm {
             Arc::new(Mutex::new(guest))
         };
 
-        let partition_handle = partition.handle();
         let run_state: Arc<RunState> = Arc::new(RunState::new());
-        let timer: Arc<std::sync::Mutex<timer::Timer>> =
-            Arc::new(std::sync::Mutex::new(timer::Timer::new(partition_handle, run_state.clone())));
+        let timer: Arc<std::sync::Mutex<timer::Timer>> = Arc::new(std::sync::Mutex::new(
+            timer::Timer::new(partition.clone(), run_state.clone()),
+        ));
         let vmem: Arc<Mutex<VirtualMemory>> = Arc::new(Mutex::new(vmem));
         let vcpu: Arc<Mutex<VirtualProcessor>> = Arc::new(Mutex::new(vcpu));
 
-        let ikc_notifier: IkcNotifier = IkcNotifier::new(partition_handle);
+        let ikc_notifier: IkcNotifier = IkcNotifier::new(partition.clone());
         let shutdown_flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
         let emulator: Emulator =
@@ -762,12 +761,11 @@ impl Vmm {
             vmem,
             vcpu,
             ikc_notifier,
-            partition_handle,
+            partition,
             timer,
             shutdown_flag,
             run_state,
             inner: Arc::new(Mutex::new(InteriorWhpHandle {
-                _partition: partition,
                 emulator,
                 control_rx: args.control_rx,
                 control_tx: args.control_tx,
@@ -938,7 +936,7 @@ impl Vmm {
             {
                 let stop = profiler_stop.clone();
                 let sample_pending = profiler_sample_pending.clone();
-                let partition = self.partition_handle;
+                let partition: Arc<WhpPartition> = self.partition.clone();
                 let run_state: Arc<RunState> = self.run_state.clone();
                 profiler_thread = Some(std::thread::spawn(move || {
                     unsafe { timer::timeBeginPeriod(1) };
@@ -954,7 +952,7 @@ impl Vmm {
                             sample_pending.store(true, Ordering::Release);
                             unsafe {
                                 let _ = windows::Win32::System::Hypervisor::WHvCancelRunVirtualProcessor(
-                                    partition, 0, 0,
+                                    partition.handle(), 0, 0,
                                 );
                             }
                         });
@@ -1538,19 +1536,18 @@ impl Vmm {
         self.shutdown_flag.store(true, Ordering::SeqCst);
 
         if self.run_state.is_pending() {
-            let inner: Arc<Mutex<InteriorWhpHandle>> = self.inner.clone();
-            let partition_handle = self.partition_handle;
+            let partition: Arc<WhpPartition> = self.partition.clone();
             let run_state: Arc<RunState> = self.run_state.clone();
             let vcpu: Arc<Mutex<VirtualProcessor>> = self.vcpu.clone();
             let _cancel_worker: std::thread::JoinHandle<()> = std::thread::spawn(move || {
                 let mut error_logged: bool = false;
                 cancel_while_run_pending(run_state.as_ref(), || {
-                    // SAFETY: `inner` and `vcpu` keep the WHP partition and virtual processor
+                    // SAFETY: `partition` and `vcpu` keep the WHP partition and virtual processor
                     // alive until this worker exits.
                     unsafe {
                         if let Err(error) =
                             windows::Win32::System::Hypervisor::WHvCancelRunVirtualProcessor(
-                                partition_handle,
+                                partition.handle(),
                                 0,
                                 0,
                             )
@@ -1562,7 +1559,6 @@ impl Vmm {
                     }
                 });
                 drop(vcpu);
-                drop(inner);
             });
         }
     }
@@ -1680,8 +1676,8 @@ impl Vmm {
     ///
     async fn handle_shutdown(&mut self, exit_status: u16) {
         // Mark the IKC notifier as shut down so that any pending or future notify() calls from
-        // the memory thread will skip the WHvRequestInterrupt API call. This prevents
-        // STATUS_ACCESS_VIOLATION crashes after the vCPU is no longer running.
+        // the memory thread will skip the WHvRequestInterrupt API call once the vCPU is no longer
+        // running.
         self.ikc_notifier.mark_shutdown();
 
         // Power-off vCPU.

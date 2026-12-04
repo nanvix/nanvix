@@ -23,11 +23,11 @@ use ::std::{
     path::Path,
     ptr,
     slice,
+    sync::Arc,
 };
 use ::windows::Win32::{
     Foundation::{
         CloseHandle,
-        E_HANDLE,
         HANDLE,
     },
     System::{
@@ -36,7 +36,6 @@ use ::windows::Win32::{
             WHV_ADVISE_GPA_RANGE_POPULATE_FLAGS,
             WHV_MAP_GPA_RANGE_FLAGS,
             WHV_MEMORY_RANGE_ENTRY,
-            WHV_PARTITION_HANDLE,
             WHvAdviseGpaRange,
             WHvAdviseGpaRangeCodePopulate,
             WHvMapGpaRange,
@@ -86,8 +85,9 @@ pub struct VirtualMemory {
     ptr: *mut u8,
     /// Size of the virtual memory.
     size: usize,
-    /// WHP partition handle for GPA (un)mapping operations.
-    partition_handle: WHV_PARTITION_HANDLE,
+    /// WHP partition for GPA (un)mapping operations. Holding it keeps the partition alive until
+    /// `Drop` has unmapped every GPA range.
+    partition: Arc<WhpPartition>,
     /// File-backed remap info for placeholder-split cleanup, or `None` when the region is a
     /// single committed block.
     file_remap: Option<FileRemap>,
@@ -158,8 +158,8 @@ struct SnapshotHeader {
 
 // SAFETY: `VirtualMemory` owns a contiguous region of virtual memory allocated with
 // `VirtualAlloc2` and released in `Drop` (via `VirtualFree` and, when a file remap is active,
-// `UnmapViewOfFileEx` + `CloseHandle`), a WHP partition handle (an opaque OS handle safe to use
-// from any thread), optional `FileRemap`/`MultiFileRemap` containing OS handles with no thread
+// `UnmapViewOfFileEx` + `CloseHandle`), a shared WHP partition (safe to use from any thread),
+// optional `FileRemap`/`MultiFileRemap` containing OS handles with no thread
 // affinity, and a `Vec<File>` of backing file handles. All operations that mutate or deallocate
 // the region require exclusive access (`&mut self`), and resources are released exactly once
 // during `Drop`. Synchronisation of concurrent access to the pointed-to memory is the
@@ -209,7 +209,8 @@ impl VirtualMemory {
     ///
     /// # Parameters
     ///
-    /// - `partition`: WHP partition that hosts the virtual machine.
+    /// - `partition`: WHP partition that hosts the virtual machine. The virtual memory keeps a
+    ///   reference to it, so the partition outlives every GPA mapping made through it.
     /// - `size`: Size of the virtual memory.
     ///
     /// # Returns
@@ -217,7 +218,7 @@ impl VirtualMemory {
     /// Upon successful completion, the function returns the new virtual memory. Otherwise, it
     /// returns an error.
     ///
-    pub fn new(partition: &WhpPartition, size: usize) -> Result<Self> {
+    pub fn new(partition: &Arc<WhpPartition>, size: usize) -> Result<Self> {
         trace!("VirtualMemory::new(): size={size}");
 
         // Reserve the entire address space as a placeholder so that sub-regions can later be
@@ -287,7 +288,7 @@ impl VirtualMemory {
         let vmem: Self = Self {
             ptr,
             size,
-            partition_handle: partition.handle(),
+            partition: partition.clone(),
             file_remap: None,
             multi_file_remap: None,
             backing_files: Vec::new(),
@@ -338,12 +339,12 @@ impl VirtualMemory {
             anyhow::bail!(reason);
         }
 
-        // SAFETY: `self.partition_handle` is a valid WHP handle from `new()`. `gpa` and `len`
+        // SAFETY: `self.partition` is a live WHP partition (held by `self`). `gpa` and `len`
         // lie within the guest memory region (callers bounds-check), so `self.ptr.add(gpa)`
         // points to `len` bytes of established host backing for the duration of the call.
         unsafe {
             WHvMapGpaRange(
-                self.partition_handle,
+                self.partition.handle(),
                 self.ptr.add(gpa as usize) as *const std::ffi::c_void,
                 gpa,
                 len,
@@ -1161,13 +1162,13 @@ impl VirtualMemory {
             AccessType: WHvMemoryAccessWrite,
         };
 
-        // SAFETY: `self.partition_handle` is a valid WHP handle from `new()`. Every GPA range
+        // SAFETY: `self.partition` is a live WHP partition (held by `self`). Every GPA range
         // in `ranges` lies within the mapped region (bounds checked above). `ranges` and
         // `populate` are stack-local data with the correct layout expected by the API.
         // The buffer pointer and size match `WHV_ADVISE_GPA_RANGE_POPULATE`.
         unsafe {
             WHvAdviseGpaRange(
-                self.partition_handle,
+                self.partition.handle(),
                 &ranges,
                 WHvAdviseGpaRangeCodePopulate,
                 (&populate as *const WHV_ADVISE_GPA_RANGE_POPULATE).cast::<std::ffi::c_void>(),
@@ -1232,7 +1233,7 @@ impl VirtualMemory {
         // SAFETY: Same preconditions as `populate_ept`.
         unsafe {
             WHvAdviseGpaRange(
-                self.partition_handle,
+                self.partition.handle(),
                 &ranges,
                 WHvAdviseGpaRangeCodePopulate,
                 (&populate as *const WHV_ADVISE_GPA_RANGE_POPULATE).cast::<std::ffi::c_void>(),
@@ -1764,10 +1765,10 @@ impl VirtualMemory {
         // path `new()` deferred all mapping, so `mapped_ranges` is typically empty here and this
         // is a no-op; the loop keeps the invariant correct if a mapping was ever established.
         for (gpa, len) in std::mem::take(&mut self.mapped_ranges) {
-            // SAFETY: `self.partition_handle` is a valid WHP handle; `(gpa, len)` was previously
-            // registered via `map_gpa_range` and has not been unmapped.
+            // SAFETY: `self.partition` is a live WHP partition (held by `self`); `(gpa, len)` was
+            // previously registered via `map_gpa_range` and has not been unmapped.
             unsafe {
-                WHvUnmapGpaRange(self.partition_handle, gpa, len).map_err(|e| {
+                WHvUnmapGpaRange(self.partition.handle(), gpa, len).map_err(|e| {
                     let reason: String = format!(
                         "failed to unmap GPA range [{gpa:#x}..{:#x}) (error={e:?})",
                         gpa.saturating_add(len)
@@ -1876,21 +1877,18 @@ impl Drop for VirtualMemory {
         // Unmap every GPA range registered with the partition before releasing the host memory
         // that backs it. Ranges are mapped piecewise (eager prefix, file views, lazy tail
         // chunks), so the whole [0..size) span cannot be unmapped in a single call; unmap each
-        // recorded range instead. If the partition was already destroyed (drop ordering between
-        // `Arc<VirtualMemory>` and `Arc<WhpPartition>`), `WHvUnmapGpaRange` returns `E_HANDLE`.
-        // That outcome is benign because `WHvDeletePartition` implicitly tears down all GPA
-        // mappings, so we silently ignore it. Any other failure is unexpected and is logged as an
-        // error so it remains visible without aborting teardown.
-        // SAFETY: `self.partition_handle` was a valid WHP handle when `new()` returned. By the
-        // time `drop` runs the partition may already have been destroyed, in which case the
-        // handle is stale; `WHvUnmapGpaRange` detects that and returns `E_HANDLE` without
-        // dereferencing host memory, so the call is sound either way. Each `(gpa, len)` in
-        // `mapped_ranges` was mapped during setup/run and has not been unmapped.
+        // recorded range instead. A failure is unexpected and is logged as an error so it remains
+        // visible without aborting teardown.
+        //
+        // The partition is still alive here because `self.partition` holds a reference to it. It
+        // must be: a `WHV_PARTITION_HANDLE` points to an object that `WHvDeletePartition` frees,
+        // and `WHvUnmapGpaRange` reads that object, so unmapping through the handle of a deleted
+        // partition is a use-after-free that can fault.
+        // SAFETY: `self.partition` is a live WHP partition. Each `(gpa, len)` in `mapped_ranges`
+        // was mapped during setup/run and has not been unmapped.
         for &(gpa, len) in &self.mapped_ranges {
             unsafe {
-                if let Err(e) = WHvUnmapGpaRange(self.partition_handle, gpa, len)
-                    && e.code() != E_HANDLE
-                {
+                if let Err(e) = WHvUnmapGpaRange(self.partition.handle(), gpa, len) {
                     error!(
                         "WHvUnmapGpaRange() failed in Drop (gpa={gpa:#x}, len={len:#x}, \
                          error={e:?})"

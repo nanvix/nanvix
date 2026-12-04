@@ -2,7 +2,90 @@
 // Licensed under the MIT License.
 
 use super::*;
-use ::std::sync::atomic::AtomicUsize;
+use ::std::sync::{
+    Weak,
+    atomic::AtomicUsize,
+};
+use ::windows::Win32::System::Hypervisor::{
+    WHV_CAPABILITY,
+    WHvCapabilityCodeHypervisorPresent,
+    WHvGetCapability,
+};
+
+/// Size of the guest memory created by the tests (one lazy-mapping chunk).
+const TEST_MEMORY_SIZE: usize = 2 * 1024 * 1024;
+
+/// Creates a WHP partition, or returns `None` (skipping the calling test) when the host does not
+/// run a hypervisor.
+fn create_test_partition() -> Option<Arc<WhpPartition>> {
+    // SAFETY: `WHV_CAPABILITY` is a plain C union, for which all-zero bytes are valid.
+    let mut capability: WHV_CAPABILITY = unsafe { ::std::mem::zeroed() };
+    let size: u32 = u32::try_from(::std::mem::size_of::<WHV_CAPABILITY>())
+        .expect("WHV_CAPABILITY size does not fit in u32");
+    // SAFETY: `capability` is a writable buffer of `size` bytes, and `HypervisorPresent` is the
+    // union member that `WHvCapabilityCodeHypervisorPresent` fills in.
+    let present: bool = unsafe {
+        WHvGetCapability(
+            WHvCapabilityCodeHypervisorPresent,
+            (&mut capability as *mut WHV_CAPABILITY).cast::<std::ffi::c_void>(),
+            size,
+            None,
+        )
+        .is_ok()
+            && capability.HypervisorPresent.as_bool()
+    };
+    if !present {
+        eprintln!("skipping: the Windows Hypervisor Platform is not available on this host");
+        return None;
+    }
+    Some(Arc::new(WhpPartition::new().expect("failed to create WHP partition")))
+}
+
+#[test]
+fn guest_memory_keeps_partition_alive() {
+    let Some(partition) = create_test_partition() else {
+        return;
+    };
+    let mut vmem: VirtualMemory =
+        VirtualMemory::new(&partition, TEST_MEMORY_SIZE).expect("failed to create guest memory");
+    let partition_ref: Weak<WhpPartition> = Arc::downgrade(&partition);
+
+    // VM teardown may release the creator's reference before the guest memory, which still maps
+    // GPA ranges through the partition and unmaps them when dropped.
+    drop(partition);
+
+    let mapped: bool = vmem
+        .ensure_ram_mapped(0)
+        .expect("failed to map guest RAM after the creator released the partition");
+    assert!(mapped, "guest RAM at GPA 0 should have been mapped on demand");
+
+    drop(vmem);
+    assert!(
+        partition_ref.upgrade().is_none(),
+        "the partition should be deleted once its last user is dropped"
+    );
+}
+
+#[test]
+fn virtual_processor_keeps_partition_alive() {
+    let Some(partition) = create_test_partition() else {
+        return;
+    };
+    let vcpu: VirtualProcessor =
+        VirtualProcessor::new(&partition, 0).expect("failed to create virtual processor");
+    let partition_ref: Weak<WhpPartition> = Arc::downgrade(&partition);
+
+    drop(partition);
+
+    vcpu.get_rip()
+        .expect("failed to read a vCPU register after the creator released the partition");
+
+    drop(vcpu);
+    assert!(
+        partition_ref.upgrade().is_none(),
+        "the partition should be deleted once its last user is dropped"
+    );
+}
 
 #[test]
 fn run_pending_guard_tracks_vcpu_entry() {

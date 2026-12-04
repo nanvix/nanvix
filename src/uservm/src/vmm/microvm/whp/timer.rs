@@ -8,7 +8,10 @@
 // Imports
 //==================================================================================================
 
-use super::RunState;
+use super::{
+    RunState,
+    partition::WhpPartition,
+};
 use ::log::trace;
 use ::std::{
     sync::{
@@ -24,10 +27,7 @@ use ::std::{
     },
     time::Duration,
 };
-use windows::Win32::System::Hypervisor::{
-    WHV_PARTITION_HANDLE,
-    WHvCancelRunVirtualProcessor,
-};
+use windows::Win32::System::Hypervisor::WHvCancelRunVirtualProcessor;
 
 // Windows Multimedia timer functions for high-resolution sleep.
 #[link(name = "winmm")]
@@ -61,8 +61,8 @@ unsafe extern "system" {
 /// inflating measured boot latency.
 ///
 pub struct Timer {
-    /// WHP partition handle (for `WHvCancelRunVirtualProcessor`).
-    partition: WHV_PARTITION_HANDLE,
+    /// WHP partition (for `WHvCancelRunVirtualProcessor`), shared with the timer thread.
+    partition: Arc<WhpPartition>,
     /// State that limits cancellation to an active or pending vCPU run.
     run_state: Arc<RunState>,
     /// Shared stop flag (`true` once the timer should exit) and the
@@ -72,18 +72,13 @@ pub struct Timer {
     thread: Option<JoinHandle<()>>,
 }
 
-// SAFETY: `WHV_PARTITION_HANDLE` is an opaque OS handle that can be used from
-// any thread. The `Timer` struct has no thread-affine state.
-unsafe impl Send for Timer {}
-unsafe impl Sync for Timer {}
-
 //==================================================================================================
 // Implementations
 //==================================================================================================
 
 impl Timer {
     /// Creates a new timer for the given WHP partition. The timer is initially stopped.
-    pub(super) fn new(partition: WHV_PARTITION_HANDLE, run_state: Arc<RunState>) -> Self {
+    pub(super) fn new(partition: Arc<WhpPartition>, run_state: Arc<RunState>) -> Self {
         Self {
             partition,
             run_state,
@@ -110,7 +105,7 @@ impl Timer {
         }
 
         let stop: Arc<(Mutex<bool>, Condvar)> = self.stop.clone();
-        let partition: WHV_PARTITION_HANDLE = self.partition;
+        let partition: Arc<WhpPartition> = self.partition.clone();
         let run_state: Arc<RunState> = self.run_state.clone();
         let period: Duration = Duration::from_micros(period_us);
 
@@ -137,11 +132,10 @@ impl Timer {
                 // Period elapsed: release the lock while cancelling so `stop()` can proceed.
                 drop(guard);
                 run_state.cancel_if_pending(|| {
-                    // SAFETY: `partition` is a valid WHP partition handle that outlives
-                    // the timer thread (the Vmm struct owns both).
+                    // SAFETY: `partition` is a live WHP partition, held by this thread.
                     unsafe {
                         let _: Result<(), windows::core::Error> =
-                            WHvCancelRunVirtualProcessor(partition, 0, 0);
+                            WHvCancelRunVirtualProcessor(partition.handle(), 0, 0);
                     }
                 });
                 stopped = lock.lock().unwrap();

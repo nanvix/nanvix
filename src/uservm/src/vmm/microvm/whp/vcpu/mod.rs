@@ -31,9 +31,11 @@ use ::serde::{
     Deserialize,
     Serialize,
 };
-use ::std::mem;
+use ::std::{
+    mem,
+    sync::Arc,
+};
 use windows::Win32::System::Hypervisor::{
-    WHV_PARTITION_HANDLE,
     WHV_REGISTER_NAME,
     WHV_REGISTER_VALUE,
     WHV_RUN_VP_EXIT_CONTEXT,
@@ -171,8 +173,9 @@ pub struct VcpuState {
 /// A structure that represents a virtual processor backed by WHP.
 ///
 pub struct VirtualProcessor {
-    /// Handle to the WHP partition.
-    partition: windows::Win32::System::Hypervisor::WHV_PARTITION_HANDLE,
+    /// WHP partition that hosts the virtual processor. Holding it keeps the partition alive until
+    /// `Drop` has deleted the virtual processor.
+    partition: Arc<WhpPartition>,
     /// Processor index.
     index: u32,
     /// Processor state.
@@ -182,13 +185,6 @@ pub struct VirtualProcessor {
     /// Deferred RIP value for PMIO reads (batched with RAX write).
     pending_new_rip: Option<u64>,
 }
-
-// SAFETY: `VirtualProcessor` only stores a `WHV_PARTITION_HANDLE` (an opaque OS handle) and
-// primitive scalar fields (`u32`, `bool`, `u16`). None of these contain thread-affine state or
-// Rust references. The WHP API synchronises concurrent access to the partition at the OS level.
-// Therefore it is sound to move or share `VirtualProcessor` across threads.
-unsafe impl Send for VirtualProcessor {}
-unsafe impl Sync for VirtualProcessor {}
 
 //==================================================================================================
 // Helper Functions
@@ -243,9 +239,10 @@ impl VirtualProcessor {
     ///
     /// # Description
     ///
-    /// Creates a new virtual processor inside the given WHP partition.
+    /// Creates a new virtual processor inside the given WHP partition. The virtual processor
+    /// keeps a reference to the partition, so the partition outlives it.
     ///
-    pub fn new(partition: &WhpPartition, index: u32) -> Result<Self> {
+    pub fn new(partition: &Arc<WhpPartition>, index: u32) -> Result<Self> {
         trace!("VirtualProcessor::new(): index={index}");
 
         unsafe {
@@ -257,7 +254,7 @@ impl VirtualProcessor {
         }
 
         Ok(Self {
-            partition: partition.handle(),
+            partition: partition.clone(),
             index,
             online: false,
             exit_status: 0,
@@ -277,13 +274,12 @@ impl VirtualProcessor {
         let cs_name: [WHV_REGISTER_NAME; 1] = [WHV_X64_REGISTER_CS];
         let mut cs_value: [WHV_REGISTER_VALUE; 1] = [unsafe { mem::zeroed() }];
         unsafe {
-            whp_get_registers(self.partition, self.index, &cs_name, &mut cs_value).map_err(
-                |e| {
+            whp_get_registers(self.partition.handle(), self.index, &cs_name, &mut cs_value)
+                .map_err(|e| {
                     let reason: String = format!("failed to get CS register (error={e:?})");
                     error!("reset(): {reason}");
                     anyhow::anyhow!(reason)
-                },
-            )?;
+                })?;
         }
 
         // Modify CS: set base = 0 and selector = 0.
@@ -292,11 +288,13 @@ impl VirtualProcessor {
 
         // Set the CS register.
         unsafe {
-            whp_set_registers(self.partition, self.index, &cs_name, &cs_value).map_err(|e| {
-                let reason: String = format!("failed to set CS register (error={e:?})");
-                error!("reset(): {reason}");
-                anyhow::anyhow!(reason)
-            })?;
+            whp_set_registers(self.partition.handle(), self.index, &cs_name, &cs_value).map_err(
+                |e| {
+                    let reason: String = format!("failed to set CS register (error={e:?})");
+                    error!("reset(): {reason}");
+                    anyhow::anyhow!(reason)
+                },
+            )?;
         }
 
         // Set RIP, RAX, RBX, RFLAGS.
@@ -314,14 +312,13 @@ impl VirtualProcessor {
         reg_values[3].Reg64 = RFLAGS_RESERVED_BIT1;
 
         unsafe {
-            whp_set_registers(self.partition, self.index, &reg_names, &reg_values).map_err(
-                |e| {
+            whp_set_registers(self.partition.handle(), self.index, &reg_names, &reg_values)
+                .map_err(|e| {
                     let reason: String =
                         format!("failed to set general purpose registers (error={e:?})");
                     error!("reset(): {reason}");
                     anyhow::anyhow!(reason)
-                },
-            )?;
+                })?;
         }
 
         self.online = true;
@@ -410,11 +407,13 @@ impl VirtualProcessor {
         // in a single set so the hypervisor never observes an inconsistent intermediate (e.g.
         // EFER.LMA=1 while CR0.PG=0).
         unsafe {
-            whp_set_registers(self.partition, self.index, &names, &values).map_err(|e| {
-                let reason: String = format!("failed to set long-mode registers (error={e:?})");
-                error!("reset_64bit(): {reason}");
-                anyhow::anyhow!(reason)
-            })?;
+            whp_set_registers(self.partition.handle(), self.index, &names, &values).map_err(
+                |e| {
+                    let reason: String = format!("failed to set long-mode registers (error={e:?})");
+                    error!("reset_64bit(): {reason}");
+                    anyhow::anyhow!(reason)
+                },
+            )?;
         }
 
         self.online = true;
@@ -438,11 +437,6 @@ impl VirtualProcessor {
         self.online
     }
 
-    /// Returns the raw WHP partition handle (for use by the timer thread).
-    pub fn partition_handle(&self) -> WHV_PARTITION_HANDLE {
-        self.partition
-    }
-
     /// Retrieves the LAPIC interrupt controller state as a raw byte vector.
     pub fn get_lapic_state(&self) -> Result<Vec<u8>> {
         // The WHP xAPIC state blob size is not publicly documented.
@@ -452,7 +446,7 @@ impl VirtualProcessor {
         let mut written: u32 = 0;
         unsafe {
             WHvGetVirtualProcessorInterruptControllerState2(
-                self.partition,
+                self.partition.handle(),
                 self.index,
                 state.as_mut_ptr().cast(),
                 state.len() as u32,
@@ -468,7 +462,7 @@ impl VirtualProcessor {
     pub fn set_lapic_state(&mut self, state: &[u8]) -> Result<()> {
         unsafe {
             WHvSetVirtualProcessorInterruptControllerState2(
-                self.partition,
+                self.partition.handle(),
                 self.index,
                 state.as_ptr().cast(),
                 state.len() as u32,
@@ -484,8 +478,13 @@ impl VirtualProcessor {
         let mut values: Vec<WHV_REGISTER_VALUE> = vec![unsafe { mem::zeroed() }; count];
 
         unsafe {
-            whp_get_registers(self.partition, self.index, &SNAPSHOT_REGISTER_NAMES, &mut values)
-                .map_err(|e| anyhow::anyhow!("save_state: failed to get registers ({e:?})"))?;
+            whp_get_registers(
+                self.partition.handle(),
+                self.index,
+                &SNAPSHOT_REGISTER_NAMES,
+                &mut values,
+            )
+            .map_err(|e| anyhow::anyhow!("save_state: failed to get registers ({e:?})"))?;
         }
 
         let register_values: Vec<[u8; 16]> = values
@@ -540,8 +539,13 @@ impl VirtualProcessor {
             .collect();
 
         unsafe {
-            whp_set_registers(self.partition, self.index, &SNAPSHOT_REGISTER_NAMES, &values)
-                .map_err(|e| anyhow::anyhow!("load_state: failed to set registers ({e:?})"))?;
+            whp_set_registers(
+                self.partition.handle(),
+                self.index,
+                &SNAPSHOT_REGISTER_NAMES,
+                &values,
+            )
+            .map_err(|e| anyhow::anyhow!("load_state: failed to set registers ({e:?})"))?;
         }
 
         self.set_lapic_state(&state.lapic_state)?;
@@ -560,12 +564,12 @@ impl VirtualProcessor {
         let isr_reg = WHV_REGISTER_NAME(12305); // WHvX64RegisterApicIsr1
         let mut values: [WHV_REGISTER_VALUE; 1] = [unsafe { mem::zeroed() }];
         unsafe {
-            whp_get_registers(self.partition, self.index, &[isr_reg], &mut values)
+            whp_get_registers(self.partition.handle(), self.index, &[isr_reg], &mut values)
                 .map_err(|e| anyhow::anyhow!("failed to read APIC ISR1 (error={e:?})"))?;
             // Clear bit 0 (vector 0x20 = 32, which maps to ISR1 bit 0).
             let isr_val = values[0].Reg64 & !1u64;
             values[0].Reg64 = isr_val;
-            whp_set_registers(self.partition, self.index, &[isr_reg], &values)
+            whp_set_registers(self.partition.handle(), self.index, &[isr_reg], &values)
                 .map_err(|e| anyhow::anyhow!("failed to write APIC ISR1 (error={e:?})"))?;
         }
         Ok(())
@@ -575,7 +579,7 @@ impl VirtualProcessor {
     /// return with the `Canceled` exit reason.
     pub fn cancel(&self) {
         unsafe {
-            if let Err(e) = WHvCancelRunVirtualProcessor(self.partition, self.index, 0) {
+            if let Err(e) = WHvCancelRunVirtualProcessor(self.partition.handle(), self.index, 0) {
                 warn!("cancel(): failed to cancel vCPU (error={e:?})");
             }
         }
@@ -586,7 +590,7 @@ impl VirtualProcessor {
         let names: [WHV_REGISTER_NAME; 1] = [WHV_X64_REGISTER_RFLAGS];
         let mut values: [WHV_REGISTER_VALUE; 1] = [unsafe { mem::zeroed() }];
         unsafe {
-            whp_get_registers(self.partition, self.index, &names, &mut values)
+            whp_get_registers(self.partition.handle(), self.index, &names, &mut values)
                 .map_err(|e| anyhow::anyhow!("failed to get RFLAGS (error={e:?})"))?;
         }
         Ok(unsafe { values[0].Reg64 })
@@ -598,7 +602,7 @@ impl VirtualProcessor {
         let mut values: [WHV_REGISTER_VALUE; 1] = [unsafe { mem::zeroed() }];
         values[0].Reg64 = rflags;
         unsafe {
-            whp_set_registers(self.partition, self.index, &names, &values)
+            whp_set_registers(self.partition.handle(), self.index, &names, &values)
                 .map_err(|e| anyhow::anyhow!("failed to set RFLAGS (error={e:?})"))?;
         }
         Ok(())
@@ -609,7 +613,7 @@ impl VirtualProcessor {
         let names: [WHV_REGISTER_NAME; 1] = [WHV_X64_REGISTER_TSC];
         let mut values: [WHV_REGISTER_VALUE; 1] = [unsafe { mem::zeroed() }];
         unsafe {
-            whp_get_registers(self.partition, self.index, &names, &mut values)
+            whp_get_registers(self.partition.handle(), self.index, &names, &mut values)
                 .map_err(|e| anyhow::anyhow!("failed to get TSC (error={e:?})"))?;
         }
         Ok(unsafe { values[0].Reg64 })
@@ -620,7 +624,7 @@ impl VirtualProcessor {
         let names: [WHV_REGISTER_NAME; 1] = [WHV_X64_REGISTER_RIP];
         let mut values: [WHV_REGISTER_VALUE; 1] = [unsafe { mem::zeroed() }];
         unsafe {
-            whp_get_registers(self.partition, self.index, &names, &mut values)
+            whp_get_registers(self.partition.handle(), self.index, &names, &mut values)
                 .map_err(|e| anyhow::anyhow!("failed to get RIP (error={e:?})"))?;
         }
         Ok(unsafe { values[0].Reg64 })
@@ -637,7 +641,7 @@ impl VirtualProcessor {
         ];
         let mut values: [WHV_REGISTER_VALUE; 3] = [unsafe { mem::zeroed() }; 3];
         unsafe {
-            whp_get_registers(self.partition, self.index, &names, &mut values)
+            whp_get_registers(self.partition.handle(), self.index, &names, &mut values)
                 .map_err(|e| anyhow::anyhow!("failed to get profile regs (error={e:?})"))?;
         }
         let eip = u32::try_from(unsafe { values[0].Reg64 })
@@ -655,7 +659,7 @@ impl VirtualProcessor {
         let mut values: [WHV_REGISTER_VALUE; 1] = [unsafe { mem::zeroed() }];
         values[0].Reg64 = rip;
         unsafe {
-            whp_set_registers(self.partition, self.index, &names, &values)
+            whp_set_registers(self.partition.handle(), self.index, &names, &values)
                 .map_err(|e| anyhow::anyhow!("failed to set RIP (error={e:?})"))?;
         }
         Ok(())
@@ -671,7 +675,8 @@ impl VirtualProcessor {
             values[0].Reg64 = 0x2;
         }
         unsafe {
-            if let Err(e) = whp_set_registers(self.partition, self.index, &names, &values) {
+            if let Err(e) = whp_set_registers(self.partition.handle(), self.index, &names, &values)
+            {
                 warn!("set_deliverability_notifications(): failed (error={e:?})");
             }
         }
@@ -691,7 +696,7 @@ impl VirtualProcessor {
         values[0].Reg64 = pending_val;
 
         unsafe {
-            whp_set_registers(self.partition, self.index, &names, &values)
+            whp_set_registers(self.partition.handle(), self.index, &names, &values)
                 .map_err(|e| anyhow::anyhow!("inject_pending_interruption: {e:?}"))?;
         }
 
@@ -710,7 +715,7 @@ impl VirtualProcessor {
 
         let result: windows::core::Result<()> = unsafe {
             WHvRunVirtualProcessor(
-                self.partition,
+                self.partition.handle(),
                 self.index,
                 (&mut exit_context as *mut WHV_RUN_VP_EXIT_CONTEXT).cast::<std::ffi::c_void>(),
                 exit_context_size,
@@ -805,7 +810,9 @@ impl VirtualProcessor {
         reg_values[0].Reg64 = new_rip;
 
         unsafe {
-            if let Err(e) = whp_set_registers(self.partition, self.index, &reg_names, &reg_values) {
+            if let Err(e) =
+                whp_set_registers(self.partition.handle(), self.index, &reg_names, &reg_values)
+            {
                 warn!("advance_rip(): failed to advance RIP (error={e:?})");
             }
         }
@@ -821,7 +828,7 @@ impl VirtualProcessor {
             reg_values[1].Reg64 = rax_value;
             unsafe {
                 if let Err(e) =
-                    whp_set_registers(self.partition, self.index, &reg_names, &reg_values)
+                    whp_set_registers(self.partition.handle(), self.index, &reg_names, &reg_values)
                 {
                     warn!("set_rip_and_rax(): failed (error={e:?})");
                 }
@@ -833,7 +840,7 @@ impl VirtualProcessor {
             reg_values[0].Reg64 = rax_value;
             unsafe {
                 if let Err(e) =
-                    whp_set_registers(self.partition, self.index, &reg_names, &reg_values)
+                    whp_set_registers(self.partition.handle(), self.index, &reg_names, &reg_values)
                 {
                     warn!("set_rip_and_rax(): failed to set RAX (error={e:?})");
                 }
@@ -849,7 +856,7 @@ impl VirtualProcessor {
             reg_values[0].Reg64 = new_rip;
             unsafe {
                 if let Err(e) =
-                    whp_set_registers(self.partition, self.index, &reg_names, &reg_values)
+                    whp_set_registers(self.partition.handle(), self.index, &reg_names, &reg_values)
                 {
                     warn!("flush_pending_rip(): failed (error={e:?})");
                 }
@@ -862,7 +869,7 @@ impl Drop for VirtualProcessor {
     fn drop(&mut self) {
         trace!("VirtualProcessor::drop()");
         unsafe {
-            if let Err(e) = WHvDeleteVirtualProcessor(self.partition, self.index) {
+            if let Err(e) = WHvDeleteVirtualProcessor(self.partition.handle(), self.index) {
                 error!("VirtualProcessor::drop(): failed to delete vCPU (error={e:?})");
             }
         }
