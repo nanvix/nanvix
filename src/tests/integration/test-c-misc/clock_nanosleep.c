@@ -215,6 +215,13 @@ void test_clock_nanosleep(void)
     check_interrupted_relative_sleep();
     check_interrupted_absolute_sleep();
 
+    // Sleeps are never restarted, even if the signal handler was installed with SA_RESTART.
+    action.sa_flags = SA_RESTART;
+    assert(sigaction(SIGALRM, &action, NULL) == 0);
+
+    check_interrupted_relative_sleep();
+    check_interrupted_absolute_sleep();
+
     assert(sigaction(SIGALRM, &previous, NULL) == 0);
 
     fprintf(stderr, "passed\n");

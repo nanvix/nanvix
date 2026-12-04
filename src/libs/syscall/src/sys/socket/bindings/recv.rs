@@ -118,7 +118,7 @@ pub unsafe extern "C" fn recv(
             Ok(bytes_received) => bytes_received,
             Err(_error) => {
                 ::syslog::warn!(
-                    "recv(): failed to convert bytes received (sockfd={sockfd:?}, buf={buf:?}, \
+                    "recv(): failed to convert bytes received (sockfd={sockfd:?}, buf={buf:p}, \
                      len={len:?}, flags={flags:?})"
                 );
                 *__errno_location() = ErrorCode::ValueOutOfRange.get();
@@ -127,7 +127,7 @@ pub unsafe extern "C" fn recv(
         },
         Err(error) => {
             ::syslog::warn!(
-                "recv(): {error:?} (sockfd={sockfd:?}, buf={buf:?}, len={len:?}, flags={flags:?})"
+                "recv(): {error:?} (sockfd={sockfd:?}, buf={buf:p}, len={len:?}, flags={flags:?})"
             );
             *__errno_location() = error.code.get();
             -1

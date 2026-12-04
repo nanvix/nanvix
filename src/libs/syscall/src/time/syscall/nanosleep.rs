@@ -2,19 +2,15 @@
 // Licensed under the MIT License.
 
 //==================================================================================================
-// Modules
+// Imports
 //==================================================================================================
 
-use ::core::time::Duration;
-use ::sys::{
-    error::{
-        Error,
-        ErrorCode,
-    },
-    time::SystemTime,
+use ::core::mem::MaybeUninit;
+use ::sys::error::Error;
+use ::sysapi::time::{
+    clock_ids::CLOCK_REALTIME,
+    timespec,
 };
-use ::sysapi::ffi::c_long;
-use sysapi::time::timespec;
 
 //==================================================================================================
 // Standalone Functions
@@ -23,85 +19,31 @@ use sysapi::time::timespec;
 ///
 /// # Description
 ///
-/// Puts the calling thread to sleep.
+/// Suspends the calling thread until a time interval elapses, as measured by the real-time clock.
+/// It behaves like a relative `clock_nanosleep()` on `CLOCK_REALTIME`.
+///
+/// A signal whose action is to invoke a handler interrupts the sleep, even if the handler was
+/// installed with `SA_RESTART`, as on Linux. The unslept interval is measured after the handler
+/// returns, so it counts the time that the handler ran as slept.
 ///
 /// # Parameters
 ///
-/// - `req`: The requested sleep time.
-/// - `rem`: The remaining time.
+/// - `req`: Requested time interval.
+/// - `rem`: Storage for the unslept interval of a sleep that a signal interrupts. It is written
+///   only in that case and never read, so it may be uninitialized.
 ///
 /// # Returns
 ///
 /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
 ///
-pub fn nanosleep(req: &timespec, rem: &mut Option<&mut timespec>) -> Result<(), Error> {
-    ::syslog::trace!("nanosleep(): req={:?}, rem={:?}", req, rem);
+/// # Errors
+///
+/// - `ErrorCode::Interrupted` if a caught signal interrupted the sleep.
+/// - `ErrorCode::InvalidArgument` if `req` has a negative number of seconds or a number of
+///   nanoseconds outside `[0, 1_000_000_000)`.
+///
+pub fn nanosleep(req: &timespec, rem: Option<&mut MaybeUninit<timespec>>) -> Result<(), Error> {
+    ::syslog::trace!("nanosleep(): req={req:?}, has_rem={}", rem.is_some());
 
-    // Check if the requested time is valid.
-    if req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1_000_000_000 {
-        let reason: &str = "invalid sleep time";
-        ::syslog::warn!("nanosleep(): {} (tv_sec={}, tv_nsec={})", reason, { req.tv_sec }, {
-            req.tv_nsec
-        });
-        return Err(Error::new(ErrorCode::InvalidArgument, reason));
-    }
-
-    let secs: u64 = match req.tv_sec.try_into() {
-        Ok(secs) => secs,
-        Err(_) => {
-            let reason: &str = "invalid sleep time";
-            ::syslog::warn!("nanosleep(): {} (tv_sec={}, tv_nsec={})", reason, { req.tv_sec }, {
-                req.tv_nsec
-            });
-            return Err(Error::new(ErrorCode::InvalidArgument, reason));
-        },
-    };
-    let nanos: u32 = match req.tv_nsec.try_into() {
-        Ok(nanos) => nanos,
-        Err(_) => {
-            let reason: &str = "invalid sleep time";
-            ::syslog::warn!("nanosleep(): {} (tv_sec={}, tv_nsec={})", reason, { req.tv_sec }, {
-                req.tv_nsec
-            });
-            return Err(Error::new(ErrorCode::InvalidArgument, reason));
-        },
-    };
-
-    let duration: Duration = Duration::new(secs, nanos);
-
-    let mut now: SystemTime = SystemTime::default();
-    ::sys::kcall::pm::__kcall_gettime(&mut now)?;
-
-    // Sleep for the requested time.
-    ::sys::kcall::pm::__kcall_sleep(duration)?;
-
-    // Store the remaining time in the provided timespec structure.
-    if let Some(rem) = rem {
-        let later: SystemTime = match now.checked_add_duration(&duration) {
-            Some(later) => later,
-            None => {
-                let reason: &str = "invalid sleep time";
-                ::syslog::warn!(
-                    "nanosleep(): {} (tv_sec={}, tv_nsec={})",
-                    reason,
-                    { req.tv_sec },
-                    { req.tv_nsec }
-                );
-                return Err(Error::new(ErrorCode::InvalidArgument, reason));
-            },
-        };
-
-        let mut now: SystemTime = SystemTime::default();
-        ::sys::kcall::pm::__kcall_gettime(&mut now)?;
-
-        if now > later {
-            rem.tv_sec = 0;
-            rem.tv_nsec = 0;
-        } else {
-            rem.tv_sec = (later.seconds() - now.seconds()) as i64;
-            rem.tv_nsec = (later.nanoseconds() - now.nanoseconds()) as c_long;
-        }
-    }
-
-    Ok(())
+    crate::time::clock_nanosleep(CLOCK_REALTIME, 0, req, rem)
 }

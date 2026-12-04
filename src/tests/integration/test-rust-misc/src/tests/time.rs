@@ -146,7 +146,7 @@ fn test_nanosleep() -> Result<(), Error> {
         tv_sec: 1,
         tv_nsec: 0,
     };
-    time::nanosleep(&req, &mut None)?;
+    time::nanosleep(&req, None)?;
     Ok(())
 }
 

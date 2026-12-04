@@ -45,7 +45,8 @@ use ::syslog::trace_libcall;
 ///
 /// # Errors
 ///
-/// - `EINTR`: A signal interrupted the sleep.
+/// - `EINTR`: A signal interrupted the sleep. The sleep is not restarted, even if the signal
+///   handler was installed with `SA_RESTART`.
 ///
 #[trace_libcall]
 #[unsafe(no_mangle)]
@@ -64,8 +65,7 @@ pub extern "C" fn usleep(usec: c_uint) -> c_int {
     };
 
     // Suspend the calling thread for the requested interval.
-    let mut rem: Option<&mut timespec> = None;
-    match crate::time::nanosleep(&req, &mut rem) {
+    match crate::time::nanosleep(&req, None) {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!("usleep(): failed (usec={}, error={:?})", usec, error);

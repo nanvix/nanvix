@@ -104,7 +104,7 @@ pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: c_size_t) -> *mut c_char
 
             // Check if the buffer is large enough.
             if buf.len() < cwd.len() {
-                ::syslog::warn!("getcwd(): buffer is too small (buf={buf:?}, size={size:?})");
+                ::syslog::warn!("getcwd(): buffer is too small (buf={buf:p}, size={size:?})");
                 *__errno_location() = ErrorCode::ValueOutOfRange.get();
                 return core::ptr::null_mut();
             }

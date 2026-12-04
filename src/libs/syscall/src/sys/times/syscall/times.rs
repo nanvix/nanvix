@@ -30,7 +30,7 @@ use sysapi::{
 /// past. Otherwise, an error code is returned.
 ///
 pub fn times(buffer: &mut Option<&mut tms>) -> Result<clock_t, Error> {
-    ::syslog::trace!("times(): {:?}", buffer);
+    ::syslog::trace!("times(): has_buffer={}", buffer.is_some());
     if let Some(buf) = buffer {
         buf.tms_utime = 0;
         buf.tms_stime = 0;

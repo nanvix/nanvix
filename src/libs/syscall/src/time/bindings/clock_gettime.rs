@@ -50,9 +50,9 @@ pub unsafe extern "C" fn clock_gettime(clock_id: clockid_t, tp: *mut timespec) -
         Ok(_) => 0,
         Err(error) => {
             ::syslog::warn!(
-                "clock_gettime(): failed (clock_id={:?}, tp={:?}, error={:?})",
+                "clock_gettime(): failed (clock_id={:?}, has_tp={}, error={:?})",
                 clock_id,
-                tp,
+                tp.is_some(),
                 error
             );
             // Set errno.

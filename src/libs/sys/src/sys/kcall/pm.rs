@@ -1246,6 +1246,12 @@ pub fn __kcall_alarm(seconds: u32) -> Result<u32, Error> {
 ///
 /// Upon successful completion, empty is returned. Otherwise, an error is returned instead.
 ///
+/// # Errors
+///
+/// - [`ErrorCode::Interrupted`] if a caught signal interrupted the sleep. The sleep is not
+///   restarted, even if the signal handler was installed with `SA_RESTART`.
+/// - [`ErrorCode::InvalidArgument`] if `timeout` is too long.
+///
 #[unsafe(no_mangle)]
 pub fn __kcall_sleep(timeout: Duration) -> Result<(), Error> {
     let seconds: u32 = timeout

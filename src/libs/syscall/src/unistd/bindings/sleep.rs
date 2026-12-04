@@ -27,7 +27,8 @@ use ::syslog::trace_libcall;
 ///
 /// Suspends the calling thread until either the number of real-time seconds specified by `seconds`
 /// has elapsed, or a signal whose action is to invoke a handler or to terminate the process is
-/// delivered to the calling thread.
+/// delivered to the calling thread. A signal handler ends the sleep even if it was installed with
+/// `SA_RESTART`.
 ///
 /// # Parameters
 ///
@@ -60,8 +61,7 @@ pub extern "C" fn sleep(seconds: c_uint) -> c_uint {
     let measured: bool = pm::__kcall_gettime(&mut start).is_ok();
 
     // Suspend the calling thread for the requested interval.
-    let mut rem: Option<&mut timespec> = None;
-    match crate::time::nanosleep(&req, &mut rem) {
+    match crate::time::nanosleep(&req, None) {
         // The full interval elapsed.
         Ok(()) => return 0,
         // A signal interrupted the sleep; fall through to report the unslept amount.

@@ -50,7 +50,7 @@ use ::sysapi::{
 /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
 ///
 pub fn clock_gettime(clock_id: clockid_t, tp: &mut Option<&mut timespec>) -> Result<(), Error> {
-    ::syslog::trace!("clock_gettime(): clock_id={:?}, tp={:?}", clock_id, tp);
+    ::syslog::trace!("clock_gettime(): clock_id={:?}, has_tp={}", clock_id, tp.is_some());
 
     // Read the clock.
     let mut now: SystemTime = SystemTime::default();
@@ -63,10 +63,10 @@ pub fn clock_gettime(clock_id: clockid_t, tp: &mut Option<&mut timespec>) -> Res
             None => {
                 let reason: &str = "invalid clock id";
                 ::syslog::warn!(
-                    "clock_gettime(): {} (clock_id={:?}, tp={:x?})",
+                    "clock_gettime(): {} (clock_id={:?}, has_tp={})",
                     reason,
                     clock_id,
-                    tp
+                    tp.is_some()
                 );
                 return Err(Error::new(ErrorCode::InvalidArgument, reason));
             },

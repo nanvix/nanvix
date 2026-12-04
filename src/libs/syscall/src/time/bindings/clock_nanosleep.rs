@@ -26,8 +26,8 @@ use ::syslog::trace_syscall;
 ///
 /// Suspends the calling thread until the time interval `req` elapses or, if `flags` contains
 /// `TIMER_ABSTIME`, until the clock `clock_id` reaches the absolute time `req`. A signal whose
-/// action is to invoke a handler cuts the sleep short, unless, as with `nanosleep()`, the handler
-/// was installed with `SA_RESTART`. Only `CLOCK_REALTIME` and `CLOCK_MONOTONIC` can be slept on.
+/// action is to invoke a handler cuts the sleep short, even if the handler was installed with
+/// `SA_RESTART`. Only `CLOCK_REALTIME` and `CLOCK_MONOTONIC` can be slept on.
 ///
 /// # Parameters
 ///
