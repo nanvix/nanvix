@@ -24,6 +24,9 @@ pub(crate) mod signal;
 #[cfg(feature = "test")]
 mod signal_test;
 mod sleeping;
+mod sync_entry;
+#[cfg(feature = "test")]
+mod sync_test;
 #[cfg(feature = "test")]
 mod test;
 #[cfg(feature = "test")]
@@ -50,12 +53,18 @@ use crate::{
     pm::{
         process::{
             capability::Capabilities,
-            state::signal::{
-                default_action,
-                DefaultAction,
-                SignalControl,
-                SignalDisposition,
-                UNBLOCKABLE,
+            state::{
+                signal::{
+                    default_action,
+                    DefaultAction,
+                    SignalControl,
+                    SignalDisposition,
+                    UNBLOCKABLE,
+                },
+                sync_entry::{
+                    CondEntry,
+                    MutexEntry,
+                },
             },
             LifecycleTerminationCredit,
         },
@@ -70,14 +79,12 @@ use crate::{
         DeliverySequence,
     },
 };
-use ::alloc::collections::{
-    btree_map::BTreeMap,
-    LinkedList,
-};
+use ::alloc::collections::LinkedList;
 use ::config::kernel::{
     COND_OPEN_MAX,
     MUTEX_OPEN_MAX,
 };
+use ::sorted_vec::SortedVec;
 use ::sys::{
     error::{
         Error,
@@ -316,10 +323,12 @@ pub struct ProcessState {
     mmio: LinkedList<IoMemoryRegion>,
     /// I/O ports.
     pmio: LinkedList<AnyIoPort>,
-    /// Mutexes.
-    mutexes: BTreeMap<MutexAddress, Mutex>,
-    /// Condition variables.
-    conditions: BTreeMap<ConditionAddress, Condvar>,
+    /// Mutexes, sorted by user address for binary search. The table holds at most
+    /// `MUTEX_OPEN_MAX` entries, so one compact buffer stores it.
+    mutexes: SortedVec<MutexEntry>,
+    /// Condition variables, sorted by user address for binary search. The table holds at most
+    /// `COND_OPEN_MAX` entries, so one compact buffer stores it.
+    conditions: SortedVec<CondEntry>,
     /// Pending exit status set when `exit()` is called with threads still running.
     pending_exit_status: Option<ExitStatus>,
     /// Per-process signal control block.
@@ -356,8 +365,8 @@ impl ProcessState {
             delivery_cursor: 0,
             mmio: LinkedList::new(),
             pmio: LinkedList::new(),
-            mutexes: BTreeMap::new(),
-            conditions: BTreeMap::new(),
+            mutexes: SortedVec::new(),
+            conditions: SortedVec::new(),
             pending_exit_status: None,
             signals: SignalControl::default(),
             stopped: false,
@@ -938,8 +947,14 @@ impl ProcessState {
     pub fn get_mutex(&mut self, mutex_addr: MutexAddress) -> Result<Mutex, Error> {
         // Check if maximum number of mutexes has been reached.
         // Only reject if the mutex is not already present, since accessing an
-        // existing entry does not grow the map.
-        if !self.mutexes.contains_key(&mutex_addr) && self.mutexes.len() >= MUTEX_OPEN_MAX {
+        // existing entry does not grow the table. Checking the size first spares
+        // the lookup unless the table is full.
+        if self.mutexes.len() >= MUTEX_OPEN_MAX
+            && self
+                .mutexes
+                .lookup_by(&mutex_addr, MutexEntry::address)
+                .is_none()
+        {
             let reason: &'static str = "maximum number of mutexes reached";
             error!("{:?} (addr={:#x?})", reason, mutex_addr);
             return Err(Error::new(ErrorCode::OutOfMemory, reason));
@@ -947,8 +962,10 @@ impl ProcessState {
 
         Ok(self
             .mutexes
-            .entry(mutex_addr)
-            .or_insert_with(Mutex::new)
+            .get_or_insert_with(&mutex_addr, MutexEntry::address, || {
+                MutexEntry::new(mutex_addr, Mutex::new())
+            })
+            .object()
             .clone())
     }
 
@@ -967,16 +984,18 @@ impl ProcessState {
     ///
     pub fn put_mutex(&mut self, mutex_addr: MutexAddress) -> Result<(), Error> {
         // Check if mutex exists.
-        if !self.mutexes.contains_key(&mutex_addr) {
+        let Some(entry): Option<&MutexEntry> =
+            self.mutexes.lookup_by(&mutex_addr, MutexEntry::address)
+        else {
             let reason: &'static str = "mutex not found";
             error!("{:?} (addr={:#x?})", reason, mutex_addr);
             return Err(Error::new(ErrorCode::NoSuchEntry, reason));
-        }
+        };
 
-        let _: BTreeMap<_, _> = self
-            .mutexes
-            .extract_if(.., |&addr, mutex| mutex_addr == addr && mutex.reference_count() <= 2)
-            .collect();
+        // Free the entry once only the table and the caller reference the mutex.
+        if entry.object().reference_count() <= 2 {
+            let _: Option<MutexEntry> = self.mutexes.remove_by(&mutex_addr, MutexEntry::address);
+        }
 
         Ok(())
     }
@@ -999,8 +1018,14 @@ impl ProcessState {
     pub fn get_cond(&mut self, cond_addr: ConditionAddress) -> Result<Condvar, Error> {
         // Check if maximum number of condition variables has been reached.
         // Only reject if the condvar is not already present, since accessing an
-        // existing entry does not grow the map.
-        if !self.conditions.contains_key(&cond_addr) && self.conditions.len() >= COND_OPEN_MAX {
+        // existing entry does not grow the table. Checking the size first spares
+        // the lookup unless the table is full.
+        if self.conditions.len() >= COND_OPEN_MAX
+            && self
+                .conditions
+                .lookup_by(&cond_addr, CondEntry::address)
+                .is_none()
+        {
             let reason: &'static str = "maximum number of condition variables reached";
             error!("{:?} (addr={:#x?})", reason, cond_addr);
             return Err(Error::new(ErrorCode::OutOfMemory, reason));
@@ -1008,8 +1033,10 @@ impl ProcessState {
 
         Ok(self
             .conditions
-            .entry(cond_addr)
-            .or_insert_with(Condvar::new)
+            .get_or_insert_with(&cond_addr, CondEntry::address, || {
+                CondEntry::new(cond_addr, Condvar::new())
+            })
+            .object()
             .clone())
     }
 
@@ -1028,16 +1055,18 @@ impl ProcessState {
     ///
     pub fn put_cond(&mut self, cond_addr: ConditionAddress) -> Result<(), Error> {
         // Check if condition variable exists.
-        if !self.conditions.contains_key(&cond_addr) {
+        let Some(entry): Option<&CondEntry> =
+            self.conditions.lookup_by(&cond_addr, CondEntry::address)
+        else {
             let reason: &'static str = "condition variable not found";
             error!("{:?} (addr={:#x?})", reason, cond_addr);
             return Err(Error::new(ErrorCode::NoSuchEntry, reason));
-        }
+        };
 
-        let _: BTreeMap<_, _> = self
-            .conditions
-            .extract_if(.., |&addr, cond| cond_addr == addr && cond.reference_count() <= 1)
-            .collect();
+        // Free the entry once only the table references the condition variable.
+        if entry.object().reference_count() <= 1 {
+            let _: Option<CondEntry> = self.conditions.remove_by(&cond_addr, CondEntry::address);
+        }
 
         Ok(())
     }
