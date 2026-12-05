@@ -29,6 +29,14 @@ tokio = { workspace = true, features = ["full"] }
 user-vm-api = { workspace = true }
 vfs-bench-common = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+        "Wdk_System_SystemInformation",
+        "Win32_System_Power",
+        "Win32_System_Registry",
+        "Win32_System_SystemServices",
+] }
+
 [features]
 default = ["microvm", "profile-time"]
 gdb = ["microvm", "nanvix/gdb"]

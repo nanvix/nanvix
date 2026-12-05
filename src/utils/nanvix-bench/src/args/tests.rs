@@ -122,3 +122,15 @@ fn parse_rejects_too_small_warm_start_vmm_payload_size() {
 
     assert!(error.to_string().contains(">= 4"), "unexpected error: {error}");
 }
+
+#[test]
+fn parse_makes_environment_warnings_fatal_only_with_strict() {
+    let args: Vec<String> = ["nanvix-bench", "-benchmark", "boot-time", "-strict"]
+        .map(String::from)
+        .to_vec();
+
+    let strict: Args = Args::parse(args.clone()).expect("expected -strict to parse");
+    let advisory: Args = Args::parse(args[..3].to_vec()).expect("expected boot-time to parse");
+
+    assert!(strict.strict() && !advisory.strict());
+}

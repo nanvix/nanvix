@@ -39,6 +39,28 @@ most importantly, if you are pinning cores, make sure to also pass the path to y
 > ℹ️ **Note:** All benchmarks require compiling Nanvix with `RELEASE=yes` and `LOG_LEVEL=panic`.
 > ℹ️ **Note:** If you are running the benchmarks with a high number of iterations, consider setting high system limits in the process spawning `nanvix-bench.elf` (i.e. `ulimit -u` and `ulimit -n`).
 
+## Environment Checks
+
+Before it runs a benchmark, `nanvix-bench` checks whether the host is configured for stable
+results, and prints a report to stderr (stdout carries only the results that
+`scripts/benchmark.py` parses). The checks need no administrator or root rights, and take about
+250 ms. Each check reports `ok`, `warning` (with a hint on how to fix the host), or `unknown`
+(the check could not read the configuration). A check warns when:
+
+- `cpu-frequency`: a CPU does not use the `performance` cpufreq governor (Linux), or the active
+  power plan lets the minimum processor state drop below 100% (Windows).
+- `timer-resolution` (Windows only): the system timer cannot provide the 1 ms resolution that the
+  WHP backend requests.
+- `cpu-affinity`: a thread of `nanvix-bench` may run on every online CPU or, if the kernel isolates
+  CPUs (`isolcpus=`), on CPUs that are not isolated. To pin every thread, launch `nanvix-bench`
+  with a CPU affinity (e.g., `taskset -c` on Linux, or `start /affinity` in `cmd` on Windows).
+- `hypervisor`: `/dev/kvm` is missing or not readable and writable (Linux), or the Windows
+  Hypervisor Platform is unavailable (Windows).
+- `background-load`: more than 10% of the CPU time of the host is busy during a 250 ms sample.
+
+Warnings are advisory: `nanvix-bench` reports them and runs the benchmark. With `-strict`, it stops
+with an error before the benchmark instead when any check warns (`unknown` never stops it).
+
 ## Known KVM Teardown Cost (Linux)
 
 `boot-time` stops its clock after the user VM task completes and its output and control channels
