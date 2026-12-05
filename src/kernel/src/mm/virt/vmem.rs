@@ -606,10 +606,13 @@ impl Vmem {
     ///
     /// [`Self::copy_to_user_unaligned`] performs this check before it writes to a user region
     /// through the physical alias of its frames, which bypasses the page-table permissions, so that
-    /// an unmapped or read-only page fails the copy before anything is written. Kernel-side writers
-    /// that must not change any state when a user region cannot be written, or that write it in
-    /// several copies (for example, the signal-frame builder, which places a frame at the
-    /// interrupted thread's user stack pointer), check the whole region up front themselves.
+    /// an unmapped or read-only page fails the copy before anything is written. So do the other
+    /// paths that write a user buffer through its frames: rendezvous transfers
+    /// ([`ProcessManager::vmcopy_user_to_user`](crate::pm::ProcessManager::vmcopy_user_to_user)),
+    /// and bulk pulls, whose reply the host I/O backend writes. Kernel-side writers that must not
+    /// change any state when a user region cannot be written, or that write it in several copies
+    /// (for example, the signal-frame builder, which places a frame at the interrupted thread's
+    /// user stack pointer), check the whole region up front themselves.
     ///
     /// # Parameters
     ///
@@ -641,7 +644,65 @@ impl Vmem {
     /// `None` if the region is not writable. Otherwise, `Some(true)` if a page of it is
     /// copy-on-write, and `Some(false)` if none is.
     ///
-    fn check_user_region_writable(&self, start: VirtualAddress, size: usize) -> Option<bool> {
+    pub(crate) fn check_user_region_writable(
+        &self,
+        start: VirtualAddress,
+        size: usize,
+    ) -> Option<bool> {
+        let mut cow: bool = false;
+        self.walk_user_region(start, size, |pte: &PageTableEntry| {
+            // Mapped and writable, either directly or via a copy-on-write mapping that the write
+            // path will resolve to a private, writable copy.
+            cow |= pte.is_cow();
+            pte.flags().is_writable() || pte.is_cow()
+        })?;
+        Some(cow)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Asserts whether a memory region lies entirely in user space and every page that backs it is
+    /// mapped, so that the kernel can read it through the physical alias of its frames.
+    ///
+    /// # Parameters
+    ///
+    /// - `start`: Starting virtual address of the region.
+    /// - `size`: Size of the region in bytes.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the entire region lies in user space and is mapped, `false` otherwise.
+    ///
+    pub fn is_user_region_mapped(&self, start: VirtualAddress, size: usize) -> bool {
+        self.walk_user_region(start, size, |_: &PageTableEntry| true)
+            .is_some()
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Walks the page-table entries of the pages that back a memory region, in order, as long as
+    /// they are mapped and `accept` accepts them.
+    ///
+    /// # Parameters
+    ///
+    /// - `start`: Starting virtual address of the region.
+    /// - `size`: Size of the region in bytes.
+    /// - `accept`: Called with the page-table entry of each mapped page. Returns whether the page is
+    ///   acceptable.
+    ///
+    /// # Returns
+    ///
+    /// `Some(())` if the region lies entirely in user space and every page of it is mapped and
+    /// accepted by `accept`, `None` otherwise.
+    ///
+    fn walk_user_region(
+        &self,
+        start: VirtualAddress,
+        size: usize,
+        mut accept: impl FnMut(&PageTableEntry) -> bool,
+    ) -> Option<()> {
         // The region must first lie entirely in user space; this also rejects empty regions.
         if !Self::is_user_region(start, size) {
             return None;
@@ -653,29 +714,20 @@ impl Vmem {
         let end_inclusive: usize = start.into_raw_value().checked_add(size - 1)?;
         let last_page: usize = ::sys::mm::align_down(end_inclusive, PAGE_ALIGNMENT);
 
-        let mut cow: bool = false;
         let mut page: usize = first_page;
         loop {
             let vaddr: PageAligned<VirtualAddress> = PageAligned::from_raw_value(page).ok()?;
             match self.try_find_user_pte(vaddr) {
-                // Mapped and writable, either directly or via a copy-on-write mapping that the
-                // write path will resolve to a private, writable copy.
-                Ok(Some(pte))
-                    if pte.is_present() && (pte.flags().is_writable() || pte.is_cow()) =>
-                {
-                    cow |= pte.is_cow();
-                },
-                // Unmapped, read-only, or a lookup failure: not safe to write.
+                Ok(Some(pte)) if pte.is_present() && accept(&pte) => {},
+                // Unmapped, not accepted, or a lookup failure.
                 _ => return None,
             }
 
             if page == last_page {
-                break;
+                return Some(());
             }
             page = page.checked_add(mem::PAGE_SIZE)?;
         }
-
-        Some(cow)
     }
 
     /// Asserts whether an address lies in the kernel space.
@@ -1784,6 +1836,13 @@ impl Vmem {
     /// resolved using `src_vmem` and the destination address is resolved using `dst_vmem`. Both
     /// addresses must lie in user space. The copy is performed page-by-page using physical frame
     /// addresses, bypassing kernel space entirely.
+    ///
+    /// Writing through the physical frames bypasses the page-table permissions of the destination:
+    /// this function writes read-only and copy-on-write pages too, because the ELF loader fills the
+    /// read-only segments of a new image through it. A destination that user code chooses must be
+    /// checked, and its copy-on-write pages resolved, first, as
+    /// [`ProcessManager::vmcopy_user_to_user`](crate::pm::ProcessManager::vmcopy_user_to_user)
+    /// does.
     ///
     /// # Parameters
     ///

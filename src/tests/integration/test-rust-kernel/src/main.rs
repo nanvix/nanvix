@@ -34,6 +34,7 @@ mod rendezvous;
 mod signal_epoch;
 mod source_spoofing;
 mod tls;
+mod transfer_buffers;
 
 //==================================================================================================
 // Constants
@@ -80,6 +81,8 @@ pub fn main() -> Result<(), Error> {
     source_spoofing::run()?;
 
     copy_to_user::run()?;
+
+    transfer_buffers::run()?;
 
     debug::run()?;
 

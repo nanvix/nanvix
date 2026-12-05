@@ -55,9 +55,10 @@ use ::sys::{
 ///
 /// # Errors
 ///
-/// This function returns an error if the transfer length is invalid, if a user virtual address
-/// cannot be translated, if a segment field does not fit the wire format, or if the segment chain
-/// would exceed the scatter/gather limits.
+/// This function returns an error if the transfer length is invalid, if a segment field does not
+/// fit the wire format, or if the segment chain would exceed the scatter/gather limits. It fails
+/// with [`ErrorCode::BadAddress`] if a page of the buffer is not mapped. It does not check that the
+/// buffer is writable: a caller that hands the segments over to be written must check that first.
 ///
 pub fn build_user_segments(
     pm: &ProcessManager,
@@ -103,12 +104,12 @@ pub fn build_user_segments(
         let vaddr: VirtualAddress = VirtualAddress::from_raw_value(current);
 
         // Translate the user virtual address and keep the result strongly typed so the contiguity
-        // check below operates on real physical addresses rather than raw integers.
-        let paddr_raw: usize = pm.user_vaddr_to_paddr(pid, vaddr).inspect_err(|error| {
-            error!(
-                "failed to translate scatter/gather segment (pid={pid:?}, vaddr={current:#x}, \
-                 error={error:?})"
-            );
+        // check below operates on real physical addresses rather than raw integers. A page that
+        // cannot be translated is not mapped, which makes the buffer a bad address.
+        let paddr_raw: usize = pm.user_vaddr_to_paddr(pid, vaddr).map_err(|error| {
+            let reason: &str = "failed to translate scatter/gather segment";
+            error!("{reason} (pid={pid:?}, vaddr={current:#x}, error={error:?})");
+            Error::new(ErrorCode::BadAddress, reason)
         })?;
         let paddr: PhysicalAddress =
             PhysicalAddress::from_raw_value(paddr_raw).inspect_err(|error| {

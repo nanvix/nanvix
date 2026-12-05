@@ -5,6 +5,10 @@
 // Imports
 //==================================================================================================
 
+use ::core::{
+    ptr,
+    slice,
+};
 use ::sys::error::Error;
 use ::sysapi::{
     ffi::c_int,
@@ -60,6 +64,16 @@ const CHILD_EXIT_SUCCESS: c_int = 0;
 
 /// Exit status used by a child that failed the socket reclaim setup.
 const CHILD_EXIT_FAILURE: c_int = 101;
+
+/// Value of the bytes of [`RECV_PAGE`] until [`test_recv_into_cow_page`] receives into it.
+const ORIGINAL_BYTE: u8 = 0x5a;
+
+/// A page of its own, so that nothing else writes it and resolves its copy-on-write sharing.
+#[repr(C, align(4096))]
+struct Page([u8; 4096]);
+
+/// Page that the parent and the child of [`test_recv_into_cow_page`] share copy-on-write.
+static mut RECV_PAGE: Page = Page([0; 4096]);
 
 //==================================================================================================
 // Helper Functions
@@ -335,6 +349,52 @@ fn test_process_exit_reclaims_duplicated_socket_endpoint() -> Result<(), Error> 
     Ok(())
 }
 
+/// Tests that a `recv()` into a page that is copy-on-write after `fork()` leaves the copy of the
+/// other process untouched. The host writes the received data straight into the frames of the
+/// buffer, so the kernel must give the copy-on-write pages of the buffer frames of their own first.
+fn test_recv_into_cow_page() -> Result<(), Error> {
+    let (server_fd, client_fd, accepted_fd) = new_connected_sockets()?;
+    let len: usize = SEND_RECV_MESSAGE.len();
+    assert_eq!(send(client_fd, SEND_RECV_MESSAGE, 0)?, len, "send must queue the whole message");
+
+    // Write the page before fork(), so that it is mapped and both processes share it copy-on-write.
+    // SAFETY: the page is a live static, longer than the message, and the slice is the only
+    // reference to it in this single-threaded process.
+    let page: &mut [u8] =
+        unsafe { slice::from_raw_parts_mut(ptr::addr_of_mut!(RECV_PAGE.0).cast::<u8>(), len) };
+    page.fill(ORIGINAL_BYTE);
+
+    let child_pid: pid_t = bindings::fork::fork();
+    if child_pid == 0 {
+        let exit_status: c_int = match recv(accepted_fd, page, 0) {
+            Ok(count) if count > 0 && page[..count] == SEND_RECV_MESSAGE[..count] => {
+                CHILD_EXIT_SUCCESS
+            },
+            _ => CHILD_EXIT_FAILURE,
+        };
+        unsafe { bindings::_exit::_exit(exit_status) };
+    }
+
+    assert!(child_pid > 0, "fork() failed in parent (ret={})", child_pid);
+
+    let mut status: c_int = 0;
+    let reaped: pid_t = unsafe { bindings::waitpid::waitpid(child_pid, &raw mut status, 0) };
+    assert_eq!(reaped, child_pid, "waitpid() must reap the child that received into the page");
+    assert!(wifexited(status), "child must exit normally (status={})", status);
+    assert_eq!(wexitstatus(status), CHILD_EXIT_SUCCESS, "child must receive into its page");
+
+    // SAFETY: the page is a live static, at least `len` bytes long. The volatile read keeps the
+    // compiler from assuming its contents.
+    let copy: [u8; SEND_RECV_MESSAGE.len()] =
+        unsafe { ptr::read_volatile(ptr::addr_of!(RECV_PAGE.0).cast()) };
+    assert!(
+        copy.iter().all(|byte| *byte == ORIGINAL_BYTE),
+        "the recv() of the child must not change the page of the parent"
+    );
+
+    close_connected_sockets(server_fd, client_fd, accepted_fd)
+}
+
 //==================================================================================================
 // Entry Point
 //==================================================================================================
@@ -353,6 +413,7 @@ pub fn run() -> Result<(), Error> {
     test_socket_fd_is_flat()?;
     test_dup2_socket_shares_endpoint()?;
     test_process_exit_reclaims_duplicated_socket_endpoint()?;
+    test_recv_into_cow_page()?;
 
     Ok(())
 }
