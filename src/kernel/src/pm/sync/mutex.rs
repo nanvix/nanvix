@@ -8,6 +8,7 @@
 use crate::pm::{
     process::SleepError,
     sync::condvar::Condvar,
+    ProcessManager,
 };
 use ::alloc::sync::Arc;
 use ::core::{
@@ -148,7 +149,8 @@ impl Mutex {
     ///
     /// # Description
     ///
-    /// Acquires the mutex.
+    /// Acquires the mutex. Each attempt first reaps the zombie threads whose reaping was deferred,
+    /// which releases the mutexes that they still hold.
     ///
     /// # Parameters
     ///
@@ -173,6 +175,12 @@ impl Mutex {
     ///
     pub unsafe fn lock(&self, timeout: Option<SystemTime>) -> Result<MutexGuard, SleepError> {
         loop {
+            // Reap before testing the mutex, because a zombie may still hold it. Otherwise, the
+            // sleep below would reap that zombie after this thread queued itself, and the release
+            // of the mutex would wake this thread while it is still running, which loses the wakeup
+            // and leaves this thread asleep on a free mutex.
+            ProcessManager::reap_deferred();
+
             // Attempt to acquire the mutex.
             match self.try_lock() {
                 // Success.
