@@ -3258,6 +3258,7 @@ dependencies = [
 name = "test-rust-execv-target"
 version = "0.24.210"
 dependencies = [
+ "config",
  "libc_string",
  "nvx",
  "nvx-crt0",
