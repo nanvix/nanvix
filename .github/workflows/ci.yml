@@ -1409,6 +1409,16 @@ jobs:
     if: ${{ !cancelled() && needs.benchmark-gate-windows.outputs.should-run == 'true' }}
 
     steps:
+      - name: "Enable Crash Diagnostics"
+        shell: pwsh
+        run: |
+          # nanvix-bench and nanvixd, which host the User VMs of the benchmarks, write a minidump to
+          # this directory if they crash. The runner empties it at the start and at the end of every
+          # job. If the job fails, the last steps of the job upload the dumps and print the crashes
+          # that Windows Error Reporting logged since the job started.
+          echo "NANVIX_CRASH_DUMP_DIR=$(Join-Path $env:RUNNER_TEMP 'crash-dumps')" >> $env:GITHUB_ENV
+          echo "JOB_START_TIME=$((Get-Date).ToUniversalTime().ToString('o'))" >> $env:GITHUB_ENV
+
       - uses: actions/checkout@v7
 
       - name: "Restore Directory Symlinks as Junctions"
@@ -1557,6 +1567,72 @@ jobs:
             **/*.out
             **/*.err
             bench_*.txt
+
+      - name: "Print Crashes"
+        if: failure()
+        shell: pwsh
+        run: |
+          # Application Error events (1000) name the faulting application and module, the exception
+          # code, and the fault offset. Windows Error Reporting events (1001) describe the reports.
+          $filter = @{
+            LogName      = 'Application'
+            ProviderName = 'Application Error', 'Windows Error Reporting'
+            Id           = 1000, 1001
+            StartTime    = [DateTime]::Parse($env:JOB_START_TIME)
+          }
+          try {
+            $entries = @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop)
+          }
+          catch {
+            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') {
+              Write-Warning "Cannot read the Application log: $_"
+            }
+            $entries = @()
+          }
+          if ($entries.Count -eq 0) {
+            Write-Host "No crashes were logged."
+          }
+          foreach ($entry in $entries | Sort-Object RecordId) {
+            $time = $entry.TimeCreated.ToUniversalTime().ToString('u')
+            if ($entry.Id -eq 1000) {
+              $p = $entry.Properties.Value
+              Write-Host ("{0} {1} (pid {2}) crashed: exception 0x{3} in {4} at offset 0x{5}" -f
+                $time, $p[10], $p[8], $p[6], $p[11], $p[7])
+            }
+            else {
+              Write-Host "$time Windows Error Reporting:"
+              $entry.Message -split "`r?`n" | Where-Object { $_ } |
+                ForEach-Object { Write-Host "  $_" }
+            }
+          }
+
+      - name: "Collect Crash Dumps"
+        if: failure()
+        shell: pwsh
+        run: |
+          $dumps = @(Get-ChildItem $env:NANVIX_CRASH_DUMP_DIR -Filter *.dmp -ErrorAction Ignore)
+          if ($dumps.Count -eq 0) {
+            Write-Host "No crash dumps were written."
+            exit 0
+          }
+          foreach ($dump in $dumps) {
+            Write-Host "Crash dump: $($dump.Name) ($($dump.Length) bytes)"
+          }
+          # Debuggers need the executables and their PDBs to symbolize the dumps. Take them from the
+          # Cargo output directory, because the build does not copy every PDB to bin/.
+          Get-ChildItem -Path target\*\nanvix-bench.exe, target\*\nanvix_bench.pdb,
+              target\*\nanvixd.exe, target\*\nanvixd.pdb |
+            Copy-Item -Destination $env:NANVIX_CRASH_DUMP_DIR
+
+      - name: "Upload Crash Dumps"
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: nanvix-benchmark-windows-baremetal-crash-dumps-${{ matrix.machine-type }}-${{
+            github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: ${{ env.NANVIX_CRASH_DUMP_DIR }}
 
   # Aggregate benchmark results, gate on regressions, and persist the updated
   # baselines on dev. Results are stored in www/bench/data/linux-baremetal/ so

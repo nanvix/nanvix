@@ -47,6 +47,8 @@ compile_error!("feature `gdb` requires feature `microvm`");
 pub mod args;
 pub mod backoff;
 pub mod counters;
+#[cfg(target_os = "windows")]
+pub mod crash_dump;
 /// Library module for manipulating ELF binaries.
 pub mod elf;
 pub mod guest_profiler;
