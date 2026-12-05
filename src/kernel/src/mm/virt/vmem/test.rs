@@ -486,6 +486,132 @@ fn test_unmap_user_pages(root: &Vmem) -> bool {
     true
 }
 
+/// Copies to writable and copy-on-write user pages, and fails without writing anything when the
+/// destination spans an unmapped or a read-only page.
+fn test_copy_to_user_checks_destination(root: &Vmem) -> bool {
+    const INITIAL_BYTE: u8 = 0x5a;
+    const COPIED_BYTE: u8 = 0xa5;
+    const COPY_SIZE: usize = 16;
+
+    // SAFETY: the memory managers are initialized and these tests run sequentially.
+    let pgdir_page: KernelPage = unsafe { VirtMemoryManager::get_mut() }
+        .alloc_kpage(true)
+        .expect("failed to allocate test page directory");
+    let mut vmem: Vmem = Vmem::clone(root, pgdir_page).expect("failed to clone root address space");
+    let base: usize = config::memory_layout::USER_BASE.into_raw_value();
+    let page = |index: usize| -> PageAligned<VirtualAddress> {
+        PageAligned::from_raw_value(base + index * mem::PAGE_SIZE).expect("invalid test address")
+    };
+    // Consecutive pages: writable, copy-on-write, read-only, and unmapped. A read-only alias of the
+    // copy-on-write frame stands in for the address space that shares it.
+    let (writable, cow, read_only, unmapped, alias): (
+        PageAligned<VirtualAddress>,
+        PageAligned<VirtualAddress>,
+        PageAligned<VirtualAddress>,
+        PageAligned<VirtualAddress>,
+        PageAligned<VirtualAddress>,
+    ) = (page(0), page(1), page(2), page(3), page(4));
+    let alloc = || -> UserFrame {
+        // SAFETY: the physical memory manager is initialized and access is exclusive.
+        unsafe { PhysMemoryManager::get_mut() }
+            .alloc_user_frame()
+            .expect("failed to allocate test user frame")
+    };
+    let shared: UserFrame = alloc();
+    for (vaddr, frame, access) in [
+        (writable, alloc(), AccessPermission::RDWR),
+        (cow, shared.share().expect("failed to share test frame"), AccessPermission::RDWR),
+        (read_only, alloc(), AccessPermission::RDONLY),
+        (alias, shared.share().expect("failed to share test frame"), AccessPermission::RDONLY),
+    ] {
+        vmem.map(frame, vaddr, access)
+            .expect("failed to map test user page");
+        vmem.memset(vaddr, u32::from(INITIAL_BYTE))
+            .expect("failed to fill test user page");
+    }
+    vmem.mark_user_page_cow(cow)
+        .expect("failed to mark test page copy-on-write");
+
+    let source: [u8; COPY_SIZE] = [COPIED_BYTE; COPY_SIZE];
+    let src: VirtualAddress = VirtualAddress::new(source.as_ptr() as usize);
+    let at = |vaddr: PageAligned<VirtualAddress>, offset: usize| -> VirtualAddress {
+        VirtualAddress::new(vaddr.into_raw_value() + offset)
+    };
+    // Address of a copy that spans the end of a page and the start of the next one.
+    let across = |vaddr: PageAligned<VirtualAddress>| -> VirtualAddress {
+        at(vaddr, mem::PAGE_SIZE - COPY_SIZE / 2)
+    };
+    let read = |vmem: &Vmem, address: VirtualAddress| -> [u8; COPY_SIZE] {
+        let mut bytes: [u8; COPY_SIZE] = [0; COPY_SIZE];
+        vmem.copy_from_user_unaligned(
+            VirtualAddress::new(bytes.as_mut_ptr() as usize),
+            address,
+            COPY_SIZE,
+        )
+        .expect("failed to read test user memory");
+        bytes
+    };
+
+    for (destination, dst) in [
+        ("a read-only page", at(read_only, 0)),
+        ("an unmapped page", at(unmapped, 0)),
+        ("a copy-on-write page and a read-only one", across(cow)),
+        ("a read-only page and an unmapped one", across(read_only)),
+    ] {
+        let error: Error = vmem
+            .copy_to_user_unaligned(dst, src, COPY_SIZE)
+            .expect_err("copy to an unwritable destination must fail");
+        assert_eq!(error.code, ErrorCode::BadAddress, "unexpected error for {destination}");
+    }
+    for address in [
+        across(cow),
+        at(read_only, 0),
+        at(read_only, mem::PAGE_SIZE - COPY_SIZE),
+    ] {
+        assert_eq!(read(&vmem, address), [INITIAL_BYTE; COPY_SIZE], "failed copy wrote memory");
+    }
+    let pte: PageTableEntry = vmem
+        .try_find_user_pte(cow)
+        .expect("failed to find copy-on-write PTE")
+        .expect("missing copy-on-write PTE");
+    assert!(pte.is_cow(), "failed copy resolved a copy-on-write page");
+
+    // The copy pass fails, instead of panicking, when it finds an unmapped page.
+    let error: Error = vmem
+        .copy_to_user_unaligned_unchecked(at(unmapped, 0), src, COPY_SIZE, false)
+        .expect_err("unchecked copy to an unmapped page must fail");
+    assert_eq!(error.code, ErrorCode::BadAddress, "unexpected unchecked copy error");
+
+    let error: Error = vmem
+        .copy_to_user_unaligned(at(writable, 0), src, 0)
+        .expect_err("zero-length copy must fail");
+    assert_eq!(error.code, ErrorCode::InvalidArgument, "unexpected zero-length copy error");
+
+    vmem.copy_to_user_unaligned(across(writable), src, COPY_SIZE)
+        .expect("copy to a writable page and a copy-on-write one failed");
+    assert_eq!(read(&vmem, across(writable)), source, "copy did not write its destination");
+    let pte: PageTableEntry = vmem
+        .try_find_user_pte(cow)
+        .expect("failed to find resolved PTE")
+        .expect("missing resolved PTE");
+    assert!(
+        pte.flags().is_writable()
+            && !pte.is_cow()
+            && pte.frame_address() != shared.address().into_raw_value(),
+        "copy did not resolve the copy-on-write page"
+    );
+    assert_eq!(
+        read(&vmem, at(alias, 0)),
+        [INITIAL_BYTE; COPY_SIZE],
+        "copy to a copy-on-write page wrote the shared frame"
+    );
+
+    vmem.clear_user_space()
+        .expect("failed to reclaim test user mappings");
+    info!("passed: test_copy_to_user_checks_destination");
+    true
+}
+
 /// Runs the virtual address space mapping regression tests.
 pub fn test(root: &Vmem) -> bool {
     let mut passed: bool = true;
@@ -495,6 +621,7 @@ pub fn test(root: &Vmem) -> bool {
     passed &= run_test!(test_map_kpage_bad_directory_existing_table);
     passed &= test_map_kpage_success(root);
     passed &= test_map_user_pages(root);
+    passed &= test_copy_to_user_checks_destination(root);
     passed
 }
 

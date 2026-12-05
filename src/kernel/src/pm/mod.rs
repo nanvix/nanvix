@@ -122,6 +122,29 @@ pub fn copy_from_user<T>(
     pm.vmcopy_from_user(pid, dst, src, size)
 }
 
+///
+/// # Description
+///
+/// Copies a value from kernel space to the user space of a process.
+///
+/// # Parameters
+///
+/// - `pm`: Process manager.
+/// - `pid`: Identifier of the target process.
+/// - `dst`: Destination address in the user space of the target process.
+/// - `src`: Value to copy.
+///
+/// # Returns
+///
+/// Upon successful completion, empty is returned. Otherwise, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::BadAddress`](sys::error::ErrorCode::BadAddress) if the destination does not lie
+///   entirely in mapped and writable pages of the user space of the target process. Nothing is
+///   written in this case.
+/// - Any other error of [`ProcessManager::vmcopy_to_user`].
+///
 pub fn copy_to_user<T>(
     pm: &mut ProcessManager,
     pid: ProcessIdentifier,

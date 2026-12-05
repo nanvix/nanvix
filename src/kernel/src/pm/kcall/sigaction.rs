@@ -72,14 +72,20 @@ pub fn sigaction(caller_pid: ProcessIdentifier, arg0: u32, arg1: u32, arg2: u32)
     let act_ptr: usize = arg1 as usize;
     let oldact_ptr: usize = arg2 as usize;
 
-    // Check if the old action buffer lies in user space, if provided. Do this before mutating the
-    // disposition so an invalid output pointer cannot turn the call into a partial success.
+    // Check if the old action buffer lies in user space and can store the old action, if
+    // provided. Do this before mutating the disposition so an invalid output pointer cannot turn
+    // the call into a partial success.
     if oldact_ptr != 0 {
         let oldact_addr: VirtualAddress = VirtualAddress::from_raw_value(oldact_ptr);
         if !Vmem::is_user_region(oldact_addr, size_of::<SigAction>()) {
             let reason: &str = "old action buffer does not lie in user space";
             error!("{reason} (oldact={oldact_addr:?})");
             return KcallResult::Error(ErrorCode::InvalidArgument.into());
+        }
+        if !pm.is_user_region_writable(caller_pid, oldact_addr, size_of::<SigAction>()) {
+            let reason: &str = "old action buffer is not mapped and writable";
+            error!("{reason} (oldact={oldact_addr:?})");
+            return KcallResult::Error(ErrorCode::BadAddress.into());
         }
     }
 
