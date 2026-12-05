@@ -274,6 +274,46 @@ impl<T: Ord> SortedVec<T> {
     ///
     /// # Description
     ///
+    /// Returns the element that matches a key, first inserting the element that a function builds
+    /// if no element matches. A single binary search serves both the lookup and the insertion.
+    ///
+    /// The key function must extract a value whose natural ordering is consistent with the
+    /// ascending [`Ord`] order of the underlying sorted vector, and the built element must have
+    /// the searched key. Building an element with another key is a logic error that breaks the
+    /// order of the sorted vector; debug builds panic on it.
+    ///
+    /// # Parameters
+    ///
+    /// - `key`: The key value to search for.
+    /// - `f`: A function that extracts a comparable key of type `K` from each element.
+    /// - `g`: A function that builds the element to insert. It is called only if no element
+    ///   matches `key`.
+    ///
+    /// # Returns
+    ///
+    /// A reference to the element that matches `key`: the existing one, or the inserted one.
+    ///
+    pub fn get_or_insert_with<K, F, G>(&mut self, key: &K, mut f: F, g: G) -> &T
+    where
+        K: Ord,
+        F: FnMut(&T) -> K,
+        G: FnOnce() -> T,
+    {
+        let index: usize = match self.inner.binary_search_by_key(key, &mut f) {
+            Ok(index) => index,
+            Err(index) => {
+                let value: T = g();
+                debug_assert!(f(&value) == *key, "built element does not have the searched key");
+                self.inner.insert(index, value);
+                index
+            },
+        };
+        &self.inner[index]
+    }
+
+    ///
+    /// # Description
+    ///
     /// Returns a reference to the smallest element.
     ///
     /// # Returns
