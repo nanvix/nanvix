@@ -13,6 +13,7 @@ mod cond_reacquire;
 mod cond_timedwait;
 mod condvars;
 mod identity;
+mod mutex_holder_exit;
 mod mutex_timedlock;
 mod mutexes;
 mod nowait;
@@ -36,6 +37,7 @@ pub fn run_all() -> Result<(), Error> {
     attributes::run()?;
     mutexes::run()?;
     mutex_timedlock::run()?;
+    mutex_holder_exit::run()?;
     once::run()?;
     condvars::run()?;
     cond_timedwait::run()?;

@@ -615,6 +615,11 @@ impl ProcessManager {
     /// switch. This must be called at PM entry points so that deferred zombies
     /// are cleaned up once the context switch that produced them has completed.
     ///
+    /// Reaping a zombie releases the mutexes that it still holds, which wakes their waiters. A
+    /// thread that waits for a mutex therefore reaps before it tests the mutex (see
+    /// [`Mutex::lock()`]), so that the reap in [`Self::sleep()`] cannot release that mutex after the
+    /// thread queued itself: the wakeup would find the thread still running and be lost.
+    ///
     /// # Safety
     ///
     /// This function is safe to call if and only if the following conditions are met:
@@ -623,7 +628,7 @@ impl ProcessManager {
     /// - The memory manager is initialized.
     /// - Access to the memory manager is synchronized.
     ///
-    unsafe fn reap_deferred() {
+    pub(crate) unsafe fn reap_deferred() {
         let deferred: Vec<(ProcessIdentifier, ZombieThread)> =
             core::mem::take(&mut Self::get_mut().deferred_reap);
         for (pid, zombie) in deferred {
@@ -860,7 +865,9 @@ impl ProcessManager {
     /// - The processor is running in privileged mode.
     ///
     pub unsafe fn sleep(alarm: Option<SystemTime>) -> Result<(), SleepError> {
-        // Reap any detached-thread zombies deferred from a previous context switch.
+        // Reap any detached-thread zombies deferred from a previous context switch. This releases
+        // no mutex on which the calling thread queued itself, because a thread that waits for a
+        // mutex reaps them before it tests the mutex.
         Self::reap_deferred();
 
         // Suspend the execution of the calling thread and select another thread to run next.
