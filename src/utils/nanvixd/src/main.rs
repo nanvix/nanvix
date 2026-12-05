@@ -82,6 +82,10 @@ pub fn main() -> Result<ExitCode> {
 
     ::nanvix::log::init_with_destination(log_destination(&args), DEFAULT_LOG_LEVEL);
 
+    // Write a minidump if the daemon crashes, when the environment asks for crash dumps.
+    #[cfg(target_os = "windows")]
+    ::uservm::crash_dump::install();
+
     print_startup_info(&args);
 
     // Pin the main thread before the runtime creates its threads, so that they inherit its CPU

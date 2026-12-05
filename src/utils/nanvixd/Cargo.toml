@@ -20,6 +20,9 @@ serde_json = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["full"] }
 toml = { workspace = true }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+uservm = { workspace = true }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 

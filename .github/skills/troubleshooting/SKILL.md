@@ -174,6 +174,17 @@ Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All
 # Restart the machine.
 ```
 
+### Crash Without Output
+
+**Symptom**: `nanvixd.exe` or `nanvix-bench.exe` exits with `0xC0000005` (access violation) and
+prints nothing.
+
+**Fix**: Set `NANVIX_CRASH_DUMP_DIR` to a directory and reproduce the crash: on an unhandled
+exception, the process writes a minidump of itself there (no administrator rights needed). The
+`Windows Benchmark` CI job sets it and, if it fails, uploads the dumps with the executables and
+their PDBs and prints the crash events of the Application log. See
+`doc/troubleshooting-windows.md`.
+
 ### Symlink Errors on Windows Clone
 
 **Symptom**: Build or tool errors because Git checked out symlinks as text files.

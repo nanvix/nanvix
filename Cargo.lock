@@ -2174,6 +2174,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "uservm",
 ]
 
 [[package]]

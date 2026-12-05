@@ -6,6 +6,7 @@ developing, building, or running Nanvix on Windows 11.
 ## Table of Contents
 
 - [Windows Hypervisor Platform Not Enabled](#windows-hypervisor-platform-not-enabled)
+- [Crash Dumps](#crash-dumps)
 - [Cleaning on Windows](#cleaning-on-windows)
 
 ---
@@ -29,6 +30,32 @@ Verify it is enabled:
 ```powershell
 Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
 ```
+
+## Crash Dumps
+
+**Description:** A process that hosts User VMs (`nanvixd.exe` or `nanvix-bench.exe`) crashes, for
+example with exit code `0xC0000005` (access violation), and leaves nothing to diagnose the crash
+with.
+
+**Fix:** Set `NANVIX_CRASH_DUMP_DIR` to a directory before starting the process. If the process
+crashes with an unhandled exception, it writes a minidump of itself to that directory, named after
+the executable, the process ID, and the start time of the process (UTC), for example
+`nanvixd-1234-20261204T170444Z.dmp`. The process still exits with the exception code. This needs no
+administrator rights. Fail-fast exceptions, such as panics in release builds, produce no dump.
+
+```powershell
+$env:NANVIX_CRASH_DUMP_DIR = "$env:TEMP\nanvix-crash-dumps"
+.\bin\nanvix-bench.exe -benchmark boot-time -iterations 100
+```
+
+To analyze a dump, open it in WinDbg with the executable and its PDB in the symbol and image paths.
+Cargo names the PDBs after the crates, so `nanvix-bench.exe` goes with `nanvix_bench.pdb`, which
+the build leaves in the Cargo output directory (for example, `target\release-profiling`).
+
+The `Windows Benchmark` CI job sets `NANVIX_CRASH_DUMP_DIR`. If the job fails, it prints the crashes
+that Windows Error Reporting logged in the Application event log during the job, and uploads the
+dumps, together with the executables and their PDBs, as the
+`nanvix-benchmark-windows-baremetal-crash-dumps-<machine>-<attempt>` artifact (kept for 7 days).
 
 ## Cleaning on Windows
 

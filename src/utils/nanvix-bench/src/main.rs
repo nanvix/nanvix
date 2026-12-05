@@ -58,6 +58,11 @@ const CARGO_PKG_NAME: &str = match option_env!("CARGO_PKG_NAME") {
 async fn main() -> Result<()> {
     ::nanvix::log::init(false, DEFAULT_LOG_LEVEL, String::new(), None);
 
+    // Write a minidump if this process crashes, when the environment asks for crash dumps. Some
+    // benchmarks host User VMs in this process.
+    #[cfg(target_os = "windows")]
+    ::nanvix::uservm::crash_dump::install();
+
     match option_env!("RELEASE") {
         Some("yes") => {},
         Some(_) | None => {
