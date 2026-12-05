@@ -4391,7 +4391,8 @@ impl ProcessManager {
     /// # Description
     ///
     /// Attaches a memory-mapped I/O region to a process. Before the region is attached, the access
-    /// permissions of the region are applied to every page in it.
+    /// permissions of the region are applied to every page in it. If this fails for some page, the
+    /// region is not attached, and user access to the pages processed before that page is revoked.
     ///
     /// # Parameters
     ///
@@ -4408,9 +4409,41 @@ impl ProcessManager {
         region: IoMemoryRegion,
     ) -> Result<(), Error> {
         let mut process: ProcessRefMut = self.find_process_mut(pid)?;
-        let state: &mut ProcessState = process.state_mut();
+        Self::attach_mmio(process.state_mut(), region, Vmem::kctrl)
+    }
 
-        // Map all pages in the MMIO region.
+    ///
+    /// # Description
+    ///
+    /// Attaches a memory-mapped I/O region to a process, exposing every page of the region to user
+    /// mode with the access permissions of the region. If a page cannot be exposed, the region is
+    /// not attached, and it is discarded with [`Self::discard_mmio`].
+    ///
+    /// # Parameters
+    ///
+    /// - `state`: State of the process to which to attach the region.
+    /// - `region`: Memory-mapped I/O region to attach.
+    /// - `kctrl`: Function that changes the access permissions of a kernel page, as
+    ///   [`Vmem::kctrl`] does. It is a parameter so that in-kernel tests can inject failures.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Upon failure, the error of the page that could not be
+    /// exposed is returned instead.
+    ///
+    fn attach_mmio<F>(
+        state: &mut ProcessState,
+        region: IoMemoryRegion,
+        mut kctrl: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(
+            &mut Vmem,
+            PageAligned<VirtualAddress>,
+            AccessPermission,
+            bool,
+        ) -> Result<(), Error>,
+    {
         let vmem: &mut Vmem = state.vmem_mut();
         // An MMIO region starts at a page-aligned address and spans a whole number of pages that
         // lie within the virtual address space. Check this once, before modifying any state, so
@@ -4418,26 +4451,53 @@ impl ProcessManager {
         let pages: PageRange = PageRange::new(region.base(), region.size())?;
         let perm: AccessPermission = region.perm();
 
-        if cfg!(feature = "nightly-performance-optimizations") {
-            // Single pass: apply permission changes directly.
-            for vaddr in pages {
-                vmem.kctrl(vaddr, perm, false)?;
-            }
-        } else {
+        if !cfg!(feature = "nightly-performance-optimizations") {
             // Two-pass: validate that every page can be mapped before modifying any state.
             for vaddr in pages.clone() {
-                vmem.kctrl(vaddr, perm, true)?;
+                kctrl(vmem, vaddr, perm, true)?;
             }
+        }
 
-            // All validations passed — apply the permission changes for real.
-            for vaddr in pages {
-                vmem.kctrl(vaddr, perm, false)?;
+        // Apply the permission changes, which is the only pass in single-pass mode.
+        for (nexposed, vaddr) in pages.enumerate() {
+            if let Err(error) = kctrl(vmem, vaddr, perm, false) {
+                // The pages before this one are user-accessible already.
+                Self::discard_mmio(state, region, nexposed);
+                return Err(error);
             }
         }
 
         state.add_mmio(region);
 
         Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Discards a memory-mapped I/O region that could not be attached to a process, revoking user
+    /// access to the pages of the region that were exposed before the failure, so that the failed
+    /// attach leaves no page of the region user-accessible. The region then returns to the
+    /// allocator, unless some of these pages cannot be revoked: the region is then leaked, so that
+    /// it is never handed out again while it is still accessible.
+    ///
+    /// # Parameters
+    ///
+    /// - `state`: State of the process to which the region could not be attached.
+    /// - `region`: Memory-mapped I/O region to discard.
+    /// - `nexposed`: Number of pages, from the start of the region, that were exposed.
+    ///
+    fn discard_mmio(state: &mut ProcessState, region: IoMemoryRegion, nexposed: usize) {
+        let revoked: Result<(), Error> = PageRange::new(region.base(), nexposed * PAGE_SIZE)
+            .and_then(|pages| Self::revoke_mmio(state.vmem_mut(), pages, region.perm()));
+        if let Err(error) = revoked {
+            error!(
+                "failed to revoke mmio region, leaking it (pid={:?}, region={region:?}, \
+                 error={error:?})",
+                state.pid()
+            );
+            ::core::mem::forget(region);
+        }
     }
 
     ///
