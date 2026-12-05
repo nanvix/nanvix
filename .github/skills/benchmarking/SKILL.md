@@ -48,6 +48,11 @@ Benchmarks require a release build with panic-level logging.
 ./bin/nanvix-bench.elf -help
 ```
 
+## Environment Checks
+
+Before each benchmark, `nanvix-bench` prints an environment report to stderr; `-strict` makes its
+warnings fatal. See the Environment Checks section of `doc/benchmark.md`.
+
 ## Core Pinning (Recommended)
 
 For best performance, pin components to different CPU dies.  Create a JSON config:

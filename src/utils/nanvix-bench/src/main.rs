@@ -14,6 +14,7 @@
 mod args;
 mod benchmark;
 mod benchmarks;
+mod environment;
 
 //==================================================================================================
 // Imports
@@ -25,6 +26,7 @@ use crate::{
         Benchmark,
         BenchmarkFlavour,
     },
+    environment::EnvironmentReport,
 };
 use ::anyhow::Result;
 use ::log::error;
@@ -105,6 +107,12 @@ async fn main() -> Result<()> {
         };
         hwloc::pin_main_thread(client_core_str.to_string())?;
     }
+
+    // Check the host after pinning, so that the CPU affinity check sees the pinned CPUs. The
+    // report goes to stderr, because scripts parse the benchmark results from stdout.
+    let environment: EnvironmentReport = EnvironmentReport::collect();
+    environment.print(&mut ::std::io::stderr())?;
+    environment.enforce(args.strict())?;
 
     let mut benchmark: Benchmark = Benchmark {
         iterations: args.iterations(),

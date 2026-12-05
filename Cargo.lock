@@ -1963,6 +1963,7 @@ dependencies = [
  "tokio",
  "user-vm-api",
  "vfs-bench-common",
+ "windows",
 ]
 
 [[package]]

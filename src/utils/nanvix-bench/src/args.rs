@@ -18,6 +18,7 @@ pub struct Args {
     hwloc_file: Option<String>,
     iterations: usize,
     payload_size_override: Option<usize>,
+    strict: bool,
 }
 
 //==================================================================================================
@@ -30,6 +31,7 @@ impl Args {
     const OPT_HWLOC: &'static str = "-hwloc";
     const OPT_ITERATIONS: &'static str = "-iterations";
     const OPT_PAYLOAD_SIZE: &'static str = "-payload-size";
+    pub const OPT_STRICT: &'static str = "-strict";
     const WARM_START_VMM_PAYLOAD_PREFIX_SIZE: usize = ::std::mem::size_of::<u32>();
 
     fn usage(program_name: &str) {
@@ -67,7 +69,11 @@ Options:
     {payload_size} <bytes>              Echo payload size for warm-start-gateway, warm-start-vmm, \
              and warm-start-socket benchmarks (warm-start-vmm counts its \
              {warm_start_vmm_prefix_size}-byte prefix; all sweep a range of sizes when omitted).
+  {strict}                            Fail if an environment check reports a warning (default: \
+             warn and run the benchmark).
 {help_option}
+
+Environment checks run before the benchmark and print their report to stderr.
 
 Examples:
   # Run the cold-start benchmark
@@ -84,6 +90,7 @@ Examples:
             hwloc = Self::OPT_HWLOC,
             iterations = Self::OPT_ITERATIONS,
             payload_size = Self::OPT_PAYLOAD_SIZE,
+            strict = Self::OPT_STRICT,
             warm_start_vmm_prefix_size = Self::WARM_START_VMM_PAYLOAD_PREFIX_SIZE,
             help_option = help_option,
         );
@@ -94,6 +101,7 @@ Examples:
         let mut hwloc_file: Option<String> = None;
         let mut iterations: usize = 100;
         let mut payload_size: Option<usize> = None;
+        let mut strict: bool = false;
 
         let mut i: usize = 1;
         while i < args.len() {
@@ -146,6 +154,7 @@ Examples:
                     }
                     payload_size = Some(parsed_payload_size);
                 },
+                Self::OPT_STRICT => strict = true,
                 arg => {
                     Self::usage(args[0].as_str());
                     return Err(anyhow::anyhow!("invalid argument: {arg}"));
@@ -191,6 +200,7 @@ Examples:
                     hwloc_file,
                     iterations,
                     payload_size_override: payload_size,
+                    strict,
                 })
             },
             Err(_) => {
@@ -214,6 +224,11 @@ Examples:
 
     pub fn payload_size_override(&self) -> Option<usize> {
         self.payload_size_override
+    }
+
+    /// Returns whether warnings of the environment checks are fatal.
+    pub fn strict(&self) -> bool {
+        self.strict
     }
 }
 
