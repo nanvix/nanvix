@@ -8,7 +8,9 @@
 // Host unit tests cannot cross the kernel-call boundary, so they supply stand-ins.
 #[cfg(test)]
 use self::tests::{
+    add_children_cpu_time,
     send_process_exit_notification,
+    send_response,
     send_terminal_detach_notification,
 };
 use crate::{
@@ -132,6 +134,10 @@ struct ProcessRecord {
     /// Termination status once the process has terminated and is awaiting reap by `waitpid()`.
     /// `Some(status)` marks a zombie; `None` marks a live (or not-yet-terminated) process.
     zombie: Option<i32>,
+    /// CPU time of a terminated process, including that of the terminated children that it waited
+    /// for, as reported by the kernel. It is added to the parent when the parent waits for the
+    /// process, and then cleared, so it is added at most once.
+    cpu_time_ns: u64,
     /// Session identifier: the process identifier of the leader of this process's session. A process
     /// born directly from the kernel (init and the daemons) starts in a session of its own; a forked
     /// child inherits its parent's session; `setsid()` starts a new one led by the caller.
@@ -173,7 +179,7 @@ impl ResponseContext {
     /// Sends a response to the exact requesting thread with the matching request identifier.
     fn send(self, mut response: Message) -> Result<(), Error> {
         self.prepare_response(&mut response);
-        ::sys::kcall::ipc::__kcall_send(&response)
+        send_response(&response)
     }
 }
 
@@ -252,6 +258,7 @@ impl ProcessRecord {
             fork_clone_failed: false,
             fork_clone_request_id: None,
             zombie: None,
+            cpu_time_ns: 0,
             sid: pid,
             pgid: pid,
         }
@@ -369,6 +376,19 @@ fn send_process_exit_notification(request: &Message) -> Result<(), Error> {
 #[cfg(not(test))]
 fn send_terminal_detach_notification(request: &Message) -> Result<(), Error> {
     ::sys::kcall::ipc::__kcall_send(request)
+}
+
+/// Sends a response to a request through the guest kernel-call boundary.
+#[cfg(not(test))]
+fn send_response(response: &Message) -> Result<(), Error> {
+    ::sys::kcall::ipc::__kcall_send(response)
+}
+
+/// Adds the CPU time of a terminated child to the process that waited for it, through the guest
+/// kernel-call boundary.
+#[cfg(not(test))]
+fn add_children_cpu_time(parent: ProcessIdentifier, cpu_time_ns: u64) -> Result<(), Error> {
+    ::sys::kcall::pm::__kcall_add_children_cputime(parent, cpu_time_ns)
 }
 
 pub struct ProcessDaemon {
@@ -745,6 +765,9 @@ impl ProcessDaemon {
             // child's filesystem snapshot is taken before it is reclaimed.
             ProcessRole::User => {
                 self.cleanup_terminated(pid);
+                if let Some(record) = self.processes.get_mut(&pid) {
+                    record.cpu_time_ns = info.cpu_time_ns;
+                }
                 self.finalize_forked_child_termination(pid, status)?;
                 Ok(None)
             },
@@ -1011,6 +1034,7 @@ impl ProcessDaemon {
 
         if let Some((child, status)) = zombies.first().copied() {
             // Reap the zombie and reply immediately.
+            self.add_child_cpu_time(caller, child);
             self.reap(caller, child);
             let reply: Message = message::wait_response(caller, child, status, 0)?;
             return Ok(Some(reply));
@@ -1080,6 +1104,8 @@ impl ProcessDaemon {
             let waiter_pid: ProcessIdentifier = self.blocked[index].waiter;
             let response_context: ResponseContext = self.blocked[index].response_context;
             let reply: Message = message::wait_response(waiter_pid, child, status, 0)?;
+            // Account the child before the waiter can observe its reap.
+            self.add_child_cpu_time(parent, child);
             match response_context.send(reply) {
                 Ok(()) => {},
                 Err(error) if error.code == ErrorCode::NoSuchEntry => {
@@ -1170,6 +1196,32 @@ impl ProcessDaemon {
         }
         self.processes.remove(&child);
         self.clear_foreground_pgrp_if_empty();
+    }
+
+    /// Adds the CPU time of a terminated `child` to the CPU time of the terminated children of
+    /// `parent`, which waited for it, as POSIX requires for `times()` and
+    /// `getrusage(RUSAGE_CHILDREN)`. The kernel keeps that time, so the parent reads it without
+    /// asking this daemon, and it survives `exec()`. The CPU time of the child is cleared, so that
+    /// it is added at most once. A failure is logged but never propagated: the wait must complete
+    /// even when the time cannot be added.
+    fn add_child_cpu_time(&mut self, parent: ProcessIdentifier, child: ProcessIdentifier) {
+        let cpu_time_ns: u64 = match self.processes.get_mut(&child) {
+            Some(record) => ::core::mem::take(&mut record.cpu_time_ns),
+            None => return,
+        };
+        if cpu_time_ns == 0 {
+            return;
+        }
+        if let Err(error) = add_children_cpu_time(parent, cpu_time_ns) {
+            ::syslog::warn!(
+                "add_child_cpu_time(): failed to add CPU time (parent={:?}, child={:?}, \
+                 cpu_time_ns={}, error={:?})",
+                parent,
+                child,
+                cpu_time_ns,
+                error
+            );
+        }
     }
 
     /// Returns `true` if `name` belongs to a guest system daemon that should not trigger shutdown.

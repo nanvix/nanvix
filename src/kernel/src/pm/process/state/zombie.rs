@@ -50,6 +50,7 @@ pub(crate) struct PendingProcessTermination {
     parent: ProcessIdentifier,
     status: ExitStatus,
     credit: LifecycleTerminationCredit,
+    cpu_time_ns: u64,
 }
 
 impl PendingProcessTermination {
@@ -67,6 +68,20 @@ impl PendingProcessTermination {
         self,
     ) -> (ProcessIdentifier, ProcessIdentifier, ExitStatus, LifecycleTerminationCredit) {
         (self.pid, self.parent, self.status, self.credit)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the final CPU time of the terminated process.
+    ///
+    /// # Returns
+    ///
+    /// The CPU time of the process and of the terminated children that it waited for, in
+    /// nanoseconds.
+    ///
+    pub(crate) fn cpu_time_ns(&self) -> u64 {
+        self.cpu_time_ns
     }
 }
 
@@ -104,6 +119,7 @@ impl ZombieProcessTransition {
     ) -> Self {
         let pid: ProcessIdentifier = process.pid();
         let parent: ProcessIdentifier = process.ppid();
+        let cpu_time_ns: u64 = process.cpu_time_with_children_ns();
         let credit: LifecycleTerminationCredit = match process.take_termination_credit() {
             Some(credit) => credit,
             None => unreachable!("zombie user process must own a termination credit"),
@@ -119,6 +135,7 @@ impl ZombieProcessTransition {
                 parent,
                 status,
                 credit,
+                cpu_time_ns,
             },
         }
     }

@@ -854,6 +854,70 @@ impl ProcessManager {
     ///
     /// # Description
     ///
+    /// Returns the CPU time of the terminated children that the running process waited for.
+    ///
+    /// # Returns
+    ///
+    /// The CPU time of the terminated children that the running process waited for, including that
+    /// of the terminated children that they waited for, in nanoseconds.
+    ///
+    pub fn get_children_cpu_time_ns(&self) -> u64 {
+        self.get_running().state().children_cpu_time_ns()
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Adds the CPU time of a terminated child to the CPU time of the terminated children of the
+    /// process that waited for it, on behalf of a calling process. The process-manager daemon, which
+    /// implements `waitpid()`, does so when it reaps the child.
+    ///
+    /// # Parameters
+    ///
+    /// - `caller`: Identifier of the calling process.
+    /// - `pid`: Identifier of the process that waited for the child.
+    /// - `cpu_time_ns`: CPU time of the child, including that of the terminated children that it
+    ///   waited for, in nanoseconds.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Upon failure, an error is returned instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::PermissionDenied`]: `caller` does not have the
+    ///   [`Capability::ProcessManagement`] capability.
+    /// - [`ErrorCode::NoSuchProcess`]: no live process has identifier `pid`.
+    ///
+    pub fn add_children_cpu_time(
+        &mut self,
+        caller: ProcessIdentifier,
+        pid: ProcessIdentifier,
+        cpu_time_ns: u64,
+    ) -> Result<(), Error> {
+        if !self.has_capability(caller, Capability::ProcessManagement)? {
+            let reason: &str = "process does not have process management capability";
+            error!("{reason} (caller={caller:?})");
+            return Err(Error::new(ErrorCode::PermissionDenied, reason));
+        }
+
+        match self.find_process_mut(pid)? {
+            // The termination record of a zombie already carries its final CPU time.
+            ProcessRefMut::Zombie(_) => {
+                let reason: &str = "process has terminated";
+                error!("{reason} (pid={pid:?})");
+                Err(Error::new(ErrorCode::NoSuchProcess, reason))
+            },
+            mut process => {
+                process.state_mut().add_children_cpu_time_ns(cpu_time_ns);
+                Ok(())
+            },
+        }
+    }
+
+    ///
+    /// # Description
+    ///
     /// Gets and/or sets the disposition of a signal for a target process.
     ///
     /// The previous disposition is always captured (for the `oldact` return) before the new
@@ -3918,10 +3982,13 @@ impl ProcessManager {
     ///
     fn commit_zombie_process(&mut self, transition: ZombieProcessTransition) -> ZombieProcess {
         let (zombie, pending): (ZombieProcess, PendingProcessTermination) = transition.into_parts();
+        let cpu_time_ns: u64 = pending.cpu_time_ns();
         let (pid, parent, status, credit) = pending.into_parts();
         let role: ProcessRole = self.classify_role(pid, parent);
-        self.delivery
-            .commit_termination(credit, ProcessTerminationInfo::new(pid, status, parent, role));
+        self.delivery.commit_termination(
+            credit,
+            ProcessTerminationInfo::new(pid, status, parent, role).with_cpu_time_ns(cpu_time_ns),
+        );
         zombie
     }
 
@@ -4257,7 +4324,8 @@ impl ProcessManager {
         let pid: ProcessIdentifier = state.pid();
         let parent: ProcessIdentifier = state.ppid();
         let role: ProcessRole = self.classify_role(pid, parent);
-        let info: ProcessTerminationInfo = ProcessTerminationInfo::new(pid, status, parent, role);
+        let info: ProcessTerminationInfo = ProcessTerminationInfo::new(pid, status, parent, role)
+            .with_cpu_time_ns(state.cpu_time_with_children_ns());
         Ok(Some(HarvestedProcess::new(info)))
     }
 

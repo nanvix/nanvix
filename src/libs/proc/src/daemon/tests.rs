@@ -3,8 +3,24 @@
 
 use super::*;
 use crate::WaitResponseMessage;
-use ::core::mem::ManuallyDrop;
+use ::core::{
+    cell::RefCell,
+    mem::ManuallyDrop,
+};
 use ::sys::ExitStatus;
+
+std::thread_local! {
+    /// CPU time that the daemon added to processes in the running test, as
+    /// `(process, cpu_time_ns)` pairs in call order.
+    static CHILDREN_CPU_TIME_ADDED: RefCell<Vec<(ProcessIdentifier, u64)>> =
+        const { RefCell::new(Vec::new()) };
+    /// Responses that the daemon sent in the running test, as `(receiver, additions)` pairs in
+    /// call order, where `additions` is the number of CPU time additions made before the send.
+    static SENT_RESPONSES: RefCell<Vec<(MessageReceiver, usize)>> =
+        const { RefCell::new(Vec::new()) };
+    /// Receivers whose thread is gone in the running test.
+    static GONE_RECEIVERS: RefCell<Vec<MessageReceiver>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Test stand-in for the process-exit notification: accepts and discards the message.
 pub(super) fn send_process_exit_notification(_request: &Message) -> Result<(), Error> {
@@ -14,6 +30,38 @@ pub(super) fn send_process_exit_notification(_request: &Message) -> Result<(), E
 /// Test stand-in for the terminal-detach notification: accepts and discards the message.
 pub(super) fn send_terminal_detach_notification(_request: &Message) -> Result<(), Error> {
     Ok(())
+}
+
+/// Test stand-in for sending a response: records it, and fails with `ENOENT`, as the kernel does,
+/// if the thread that should receive it is gone.
+pub(super) fn send_response(response: &Message) -> Result<(), Error> {
+    // `Message` is packed, so its fields are copied out rather than borrowed.
+    let destination: MessageReceiver = response.destination;
+    let additions: usize = CHILDREN_CPU_TIME_ADDED.with(|added| added.borrow().len());
+    SENT_RESPONSES.with(|sent| sent.borrow_mut().push((destination, additions)));
+    if GONE_RECEIVERS.with(|gone| gone.borrow().contains(&destination)) {
+        return Err(Error::new(ErrorCode::NoSuchEntry, "receiving thread is gone"));
+    }
+    Ok(())
+}
+
+/// Returns the responses that the daemon sent in the running test.
+fn sent_responses() -> Vec<(MessageReceiver, usize)> {
+    SENT_RESPONSES.with(|sent| sent.borrow().clone())
+}
+
+/// Test stand-in for adding the CPU time of a terminated child to a process: records it.
+pub(super) fn add_children_cpu_time(
+    parent: ProcessIdentifier,
+    cpu_time_ns: u64,
+) -> Result<(), Error> {
+    CHILDREN_CPU_TIME_ADDED.with(|added| added.borrow_mut().push((parent, cpu_time_ns)));
+    Ok(())
+}
+
+/// Returns the CPU time that the daemon added to processes in the running test.
+fn children_cpu_time_added() -> Vec<(ProcessIdentifier, u64)> {
+    CHILDREN_CPU_TIME_ADDED.with(|added| added.borrow().clone())
 }
 
 fn process_identity(uid: usize) -> ProcessIdentity {
@@ -30,6 +78,7 @@ fn process_record(pid: ProcessIdentifier, identity: Option<ProcessIdentity>) -> 
         fork_clone_failed: false,
         fork_clone_request_id: None,
         zombie: None,
+        cpu_time_ns: 0,
         sid: pid,
         pgid: pid,
     }
@@ -1277,4 +1326,132 @@ fn foreground_pgrp_stays_when_group_has_live_member() {
     daemon.clear_foreground_pgrp_if_empty();
 
     assert_eq!(terminal_foreground_pgrp(&daemon), Some(leader));
+}
+
+/// Builds a daemon in which `child` of `parent` terminated after consuming `cpu_time_ns` of CPU
+/// time, and has not been reaped yet.
+fn daemon_with_terminated_child(
+    parent: ProcessIdentifier,
+    child: ProcessIdentifier,
+    cpu_time_ns: u64,
+) -> ManuallyDrop<ProcessDaemon> {
+    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+        (parent, Some(process_identity(1000))),
+        (child, Some(process_identity(1000))),
+    ]);
+    daemon
+        .processes
+        .get_mut(&parent)
+        .expect("parent record should exist")
+        .children
+        .push(child);
+    let record: &mut ProcessRecord = daemon
+        .processes
+        .get_mut(&child)
+        .expect("child record should exist");
+    record.parent = Some(parent);
+    record.zombie = Some(0);
+    record.cpu_time_ns = cpu_time_ns;
+    daemon
+}
+
+#[test]
+fn waiting_for_terminated_child_adds_its_cpu_time_to_parent() {
+    let parent: ProcessIdentifier = ProcessIdentifier::from(10);
+    let child: ProcessIdentifier = ProcessIdentifier::from(11);
+    let cpu_time_ns: u64 = 1_500_000_000;
+    let mut daemon: ManuallyDrop<ProcessDaemon> =
+        daemon_with_terminated_child(parent, child, cpu_time_ns);
+
+    let reply: Option<Message> = daemon
+        .handle_wait(parent, response_context(parent), wait_for_child(child))
+        .expect("wait request should be handled");
+
+    assert!(reply.is_some(), "terminated child should be reaped immediately");
+    assert!(!daemon.processes.contains_key(&child), "reaped child should be dropped");
+    assert_eq!(
+        children_cpu_time_added(),
+        [(parent, cpu_time_ns)],
+        "CPU time of the reaped child should be added to its parent once"
+    );
+}
+
+#[test]
+fn auto_reaped_child_does_not_add_cpu_time_to_parent() {
+    // A terminating process never waits for its terminated children, so their CPU time is not
+    // accounted to it.
+    let parent: ProcessIdentifier = ProcessIdentifier::from(10);
+    let child: ProcessIdentifier = ProcessIdentifier::from(11);
+    let mut daemon: ManuallyDrop<ProcessDaemon> =
+        daemon_with_terminated_child(parent, child, 1_500_000_000);
+
+    daemon.reap_zombie_children(parent);
+
+    assert!(!daemon.processes.contains_key(&child), "terminated child should be reaped");
+    assert!(
+        children_cpu_time_added().is_empty(),
+        "CPU time of a child that was not waited for should not be added"
+    );
+}
+
+#[test]
+fn woken_waiter_gets_cpu_time_of_child_before_its_reply() {
+    let parent: ProcessIdentifier = ProcessIdentifier::from(10);
+    let child: ProcessIdentifier = ProcessIdentifier::from(11);
+    let cpu_time_ns: u64 = 1_500_000_000;
+    let mut daemon: ManuallyDrop<ProcessDaemon> =
+        daemon_with_terminated_child(parent, child, cpu_time_ns);
+    let waiter: MessageReceiver = MessageReceiver::new(parent, ThreadIdentifier::from(21));
+    daemon
+        .blocked
+        .push(blocked_waiter(parent, waiter.tid, RequestIdentifier::from_raw(1)));
+
+    daemon
+        .wake_waiter(parent, child, 0)
+        .expect("blocked waiter should be woken");
+
+    assert!(!daemon.processes.contains_key(&child), "woken waiter should reap the child");
+    assert_eq!(children_cpu_time_added(), [(parent, cpu_time_ns)]);
+    assert_eq!(
+        sent_responses(),
+        [(waiter, 1)],
+        "CPU time of the child should be added before the waiter can see its reply"
+    );
+}
+
+#[test]
+fn gone_waiter_and_later_wait_add_cpu_time_of_child_once() {
+    // A thread blocked in `waitpid()` may be gone when its child terminates. The CPU time of the
+    // child is added to the parent before the reply fails, and the child stays a zombie for a later
+    // wait, which must not add that time again.
+    let parent: ProcessIdentifier = ProcessIdentifier::from(10);
+    let child: ProcessIdentifier = ProcessIdentifier::from(11);
+    let cpu_time_ns: u64 = 1_500_000_000;
+    let mut daemon: ManuallyDrop<ProcessDaemon> =
+        daemon_with_terminated_child(parent, child, cpu_time_ns);
+    let gone: MessageReceiver = MessageReceiver::new(parent, ThreadIdentifier::from(21));
+    daemon
+        .blocked
+        .push(blocked_waiter(parent, gone.tid, RequestIdentifier::from_raw(1)));
+    GONE_RECEIVERS.with(|receivers| receivers.borrow_mut().push(gone));
+
+    daemon
+        .wake_waiter(parent, child, 0)
+        .expect("gone waiter should be dropped");
+
+    assert!(daemon.blocked.is_empty(), "gone waiter should be dropped");
+    assert!(daemon.processes.contains_key(&child), "child should stay a zombie for a later wait");
+    assert_eq!(sent_responses(), [(gone, 1)], "CPU time should be added before the reply");
+
+    let reply: Option<Message> = daemon
+        .handle_wait(parent, response_context(parent), wait_for_child(child))
+        .expect("later wait request should be handled");
+
+    assert!(reply.is_some(), "later wait should reap the child");
+    assert!(!daemon.processes.contains_key(&child), "reaped child should be dropped");
+    assert_eq!(
+        children_cpu_time_added(),
+        [(parent, cpu_time_ns)],
+        "CPU time of the child should be added to its parent once"
+    );
 }

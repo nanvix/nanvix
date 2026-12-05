@@ -119,6 +119,9 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
         KcallNumber::GetMonotonicTime => pm::gettime(pid, arg0, ClockSource::Monotonic),
         KcallNumber::GetProcessCpuTime => pm::gettime(pid, arg0, ClockSource::ProcessCpuTime),
         KcallNumber::GetThreadCpuTime => pm::gettime(pid, arg0, ClockSource::ThreadCpuTime),
+        KcallNumber::GetChildrenCpuTime => pm::gettime(pid, arg0, ClockSource::ChildrenCpuTime),
+        // Handle `add_children_cputime()` locally.
+        KcallNumber::AddChildrenCpuTime => pm::add_children_cputime(pid, arg0, arg1, arg2),
         // Handle `debug()` locally.
         KcallNumber::Debug => debug::debug(pid, arg0, arg1),
         // Handle `mmap()` locally.

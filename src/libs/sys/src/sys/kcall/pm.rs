@@ -1195,6 +1195,58 @@ pub fn __kcall_get_thread_cputime(buffer: &mut SystemTime) -> Result<(), Error> 
     gettime(buffer, KcallNumber::GetThreadCpuTime)
 }
 
+///
+/// # Description
+///
+/// Gets the CPU time consumed by the terminated children that the calling process waited for,
+/// including that of the terminated children that they waited for.
+///
+/// # Parameters
+///
+/// - `buffer`: Buffer receiving the consumed seconds and fractional nanoseconds.
+///
+/// # Returns
+///
+/// Returns empty on success, or an error if the kernel cannot write the buffer.
+///
+#[unsafe(no_mangle)]
+pub fn __kcall_get_children_cputime(buffer: &mut SystemTime) -> Result<(), Error> {
+    gettime(buffer, KcallNumber::GetChildrenCpuTime)
+}
+
+///
+/// # Description
+///
+/// Adds the CPU time of a terminated child to the CPU time of the terminated children of the
+/// process that waited for it. This requires the [`Capability::ProcessManagement`] capability, so
+/// that only the process-manager daemon, which implements `waitpid()`, can do it.
+///
+/// # Parameters
+///
+/// - `pid`: Process identifier of the process that waited for the child.
+/// - `cpu_time_ns`: CPU time consumed by the child, including that of the terminated children that
+///   it waited for, in nanoseconds.
+///
+/// # Returns
+///
+/// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+///
+#[unsafe(no_mangle)]
+pub fn __kcall_add_children_cputime(pid: ProcessIdentifier, cpu_time_ns: u64) -> Result<(), Error> {
+    let result: i64 = kcall3!(
+        KcallNumber::AddChildrenCpuTime.into(),
+        u32::try_from(pid)?,
+        cpu_time_ns as u32,
+        (cpu_time_ns >> 32) as u32
+    );
+
+    if unlikely(result != 0) {
+        Err(Error::new(ErrorCode::try_from(result)?, "failed to add children CPU time"))
+    } else {
+        Ok(())
+    }
+}
+
 fn gettime(buffer: &mut SystemTime, number: KcallNumber) -> Result<(), Error> {
     let result: i64 = kcall1!(number.into(), buffer as *mut SystemTime as usize as u32);
 
