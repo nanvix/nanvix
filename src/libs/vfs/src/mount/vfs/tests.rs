@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use super::*;
+use crate::tests::init_vfs;
 use ::sysapi::fcntl::atflags::AT_FDCWD;
 
 impl Vfs {
@@ -366,9 +367,7 @@ fn resolution_rejects_null_before_normalization() {
 
 #[test]
 fn current_directory_resolution_does_not_relock_vfs_state() {
-    if !crate::state::is_initialized() {
-        let _result: Result<(), Fat32Error> = crate::state::init();
-    }
+    init_vfs();
 
     crate::state::with_vfs_mut(|vfs: &mut Vfs| {
         let path: AnchoredPath =

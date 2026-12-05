@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 use super::*;
-use crate::process::CURRENT_PID;
+use crate::{
+    process::CURRENT_PID,
+    tests::init_vfs,
+};
 use ::sysapi::fcntl::{
     file_access_mode,
     file_descriptor_flags::{
@@ -16,9 +19,7 @@ use ::sysapi::fcntl::{
 #[test]
 fn sync_flags_survive_status_updates() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7411);
     set_current_process(pid);
     let flags: c_int = file_access_mode::O_RDWR | file_status_flags::O_SYNC;
@@ -44,9 +45,7 @@ fn sync_flags_survive_status_updates() {
 #[test]
 fn execute_search_access_modes() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7410);
     set_current_process(pid);
     crate::state::create_mount("/open-modes", crate::state::MIN_FAT_SIZE).expect("create mount");
@@ -99,9 +98,7 @@ fn execute_search_access_modes() {
 #[test]
 fn devfs_directory() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7402);
     set_current_process(pid);
 
@@ -194,9 +191,7 @@ fn devfs_directory() {
 #[test]
 fn null_device_io() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7403);
     set_current_process(pid);
 
@@ -227,9 +222,7 @@ fn null_device_io() {
 #[test]
 fn null_device_fstat() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7404);
     set_current_process(pid);
 
@@ -254,9 +247,7 @@ fn null_device_fstat() {
 #[test]
 fn null_device_open_modes() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7405);
     set_current_process(pid);
     let mut data: [u8; 8] = [0; 8];
@@ -291,9 +282,7 @@ fn null_device_open_modes() {
 #[test]
 fn null_device_poll_and_sync() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7406);
     set_current_process(pid);
 
@@ -312,9 +301,7 @@ fn null_device_poll_and_sync() {
 #[test]
 fn null_device_path_errors() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7407);
     set_current_process(pid);
 
@@ -328,9 +315,7 @@ fn null_device_path_errors() {
 #[test]
 fn typed_fat_consumers_preserve_open_semantics() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x740a);
     set_current_process(pid);
     let mount: &str = "/typed-consumers";
@@ -386,9 +371,7 @@ fn unmount_flushes_fat_before_freeing_image() {
     const UNMAPPED_IMAGE_SIZE: usize = 64 * 1024 * 1024;
 
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x740d);
     set_current_process(pid);
     let mount: &str = "/unmount-flush";
@@ -427,9 +410,7 @@ fn leak_image_with_data_file() -> (*mut u8, usize) {
 #[test]
 fn open_files_are_counted_only_on_removable_mounts() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7420);
     set_current_process(pid);
     let removable: &str = "/count-removable";
@@ -555,9 +536,7 @@ fn handle_kind(fd: c_int) -> &'static str {
 #[test]
 fn open_readonly_serves_only_permanent_read_only_mounts() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7421);
     set_current_process(pid);
     let read_only: &str = "/readonly-open-ro";
@@ -620,9 +599,7 @@ fn open_readonly_serves_only_permanent_read_only_mounts() {
 #[test]
 fn read_only_opens_pick_the_handle_by_mount() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7422);
     set_current_process(pid);
     mount_image_with_files("/pick-ro", true);
@@ -670,9 +647,7 @@ fn read_only_opens_pick_the_handle_by_mount() {
 #[test]
 fn read_only_handle_reads_and_rejects_writes() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7423);
     set_current_process(pid);
     let mount: &str = "/readonly-io";
@@ -736,9 +711,7 @@ fn hostfs_cwd_preserves_path_spelling() {
     const HOST_CWD: &str = "/mnt/link//.././";
 
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid = ProcessIdentifier::from(0x740c);
     set_current_process(pid);
     let path = vfs_resolve_path(-99, HOST_CWD).expect("absolute hostfs path");
@@ -760,9 +733,7 @@ fn hostfs_cwd_preserves_path_spelling() {
 #[test]
 fn at_paths_resolve_directory_descriptors() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7408);
     set_current_process(pid);
     let mount: &str = "/typed-at";
@@ -817,9 +788,7 @@ fn at_paths_resolve_directory_descriptors() {
 #[test]
 fn renameat_uses_separate_anchors() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7409);
     set_current_process(pid);
     let mount: &str = "/typed-renameat";
@@ -881,9 +850,7 @@ fn fat_descriptor_reads_fragmented_file() {
     const TAIL_SIZE: usize = 2048 + 7;
 
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x740e);
     set_current_process(pid);
     let mount: &str = "/fragmented-read";
@@ -926,9 +893,7 @@ fn fat_descriptor_reads_fragmented_file() {
 #[test]
 fn fat_descriptor_size_follows_writes() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x740f);
     set_current_process(pid);
     let mount: &str = "/size-follows-writes";
@@ -966,9 +931,7 @@ fn fat_descriptor_size_follows_writes() {
 #[test]
 fn fat_descriptor_writes_visible_to_new_descriptors() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7410);
     set_current_process(pid);
     let mount: &str = "/write-visibility";
@@ -1007,9 +970,7 @@ fn fat_descriptor_writes_visible_to_new_descriptors() {
 #[test]
 fn fat_descriptor_truncation_visible_to_new_descriptors() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7412);
     set_current_process(pid);
     let mount: &str = "/truncation-visibility";
@@ -1050,9 +1011,7 @@ fn fat_descriptor_truncation_visible_to_new_descriptors() {
 #[test]
 fn stat_follows_creation_and_removal() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7416);
     set_current_process(pid);
     let mount: &str = "/stat-creation";
@@ -1104,9 +1063,7 @@ fn stat_follows_rename_and_times() {
     const TIME: i64 = 1_718_454_600;
 
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7417);
     set_current_process(pid);
     let mount: &str = "/stat-rename";
@@ -1172,9 +1129,7 @@ fn stat_follows_rename_and_times() {
 #[test]
 fn direct_reads_follow_renames_and_removal() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7418);
     set_current_process(pid);
     let mount: &str = "/direct-follow";
@@ -1239,9 +1194,7 @@ fn direct_reads_follow_renames_and_removal() {
 #[test]
 fn open_follows_ancestor_changes() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7419);
     set_current_process(pid);
     let mount: &str = "/ancestor-follow";
@@ -1281,15 +1234,6 @@ fn open_follows_ancestor_changes() {
     vfs_unlink(node).expect("unlink file");
     crate::state::unmount(mount).expect("unmount filesystem");
     forget_processes(&[pid]);
-}
-
-/// Initializes the VFS unless another test already has.
-///
-/// Some tests initialize the VFS without taking [`FORK_TEST_GUARD`], so initializing it right
-/// after finding it uninitialized could race with them, and fail.
-fn init_vfs() {
-    let result: Result<(), Fat32Error> = crate::state::init();
-    assert!(matches!(result, Ok(()) | Err(Fat32Error::NotSupported)), "initialize VFS: {result:?}");
 }
 
 /// Tests that an open that requires a directory, or that executes a file, reports why the path
@@ -1388,9 +1332,7 @@ fn is_vfs_path_follows_local_entries() {
 #[test]
 fn terminal_device_open_modes() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = root_process_identifier();
     vfs_seed_root_console(pid);
     set_current_process(pid);
@@ -1807,9 +1749,7 @@ fn hostfs_descriptor_records_open_status_flags() {
 #[test]
 fn descriptor_alias_open_shares_description() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7414);
     set_current_process(pid);
     let mount: &str = "/stdio-alias";
@@ -1880,9 +1820,7 @@ fn descriptor_alias_open_shares_description() {
 #[test]
 fn descriptor_alias_follows_descriptor_access() {
     let _guard = FORK_TEST_GUARD.lock();
-    if !crate::state::is_initialized() {
-        crate::state::init().expect("initialize VFS");
-    }
+    init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7415);
     set_current_process(pid);
 
