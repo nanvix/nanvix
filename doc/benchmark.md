@@ -36,6 +36,11 @@ most importantly, if you are pinning cores, make sure to also pass the path to y
 ./bin/nanvix-bench.elf -benchmark <benchmark> -hwloc <path_to_file.json>
 ```
 
+`nanvix-bench` pins itself to the CPUs that `client_core_str` lists before it starts other threads,
+so all of its threads run on these CPUs, including those that run User VMs in-process (e.g., in
+`boot-time` and `warm-start-vmm`). CPU pinning is only supported on Linux: on Windows, `-hwloc`
+validates the file but does not pin `nanvix-bench`.
+
 > ℹ️ **Note:** All benchmarks require compiling Nanvix with `RELEASE=yes` and `LOG_LEVEL=panic`.
 > ℹ️ **Note:** If you are running the benchmarks with a high number of iterations, consider setting high system limits in the process spawning `nanvix-bench.elf` (i.e. `ulimit -u` and `ulimit -n`).
 
@@ -52,8 +57,9 @@ results, and prints a report to stderr (stdout carries only the results that
 - `timer-resolution` (Windows only): the system timer cannot provide the 1 ms resolution that the
   WHP backend requests.
 - `cpu-affinity`: a thread of `nanvix-bench` may run on every online CPU or, if the kernel isolates
-  CPUs (`isolcpus=`), on CPUs that are not isolated. To pin every thread, launch `nanvix-bench`
-  with a CPU affinity (e.g., `taskset -c` on Linux, or `start /affinity` in `cmd` on Windows).
+  CPUs (`isolcpus=`), on CPUs that are not isolated. To pin every thread, pass `-hwloc` (Linux
+  only), or launch `nanvix-bench` with a CPU affinity (e.g., `taskset -c` on Linux, or
+  `start /affinity` in `cmd` on Windows).
 - `hypervisor`: `/dev/kvm` is missing or not readable and writable (Linux), or the Windows
   Hypervisor Platform is unavailable (Windows).
 - `background-load`: more than 10% of the CPU time of the host is busy during a 250 ms sample.
