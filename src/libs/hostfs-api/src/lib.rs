@@ -35,8 +35,8 @@ use ::sys::ipc::Message;
 // Modules
 //==================================================================================================
 
-mod chown;
 mod chmod;
+mod chown;
 mod close;
 mod error;
 mod flush;
@@ -59,8 +59,8 @@ mod update_times;
 mod write;
 
 pub use self::{
-    chown::ChownRequest,
     chmod::ChmodRequest,
+    chown::ChownRequest,
     close::CloseRequest,
     flush::FlushRequest,
     lseek::{

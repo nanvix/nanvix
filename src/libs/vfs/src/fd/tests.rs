@@ -857,11 +857,12 @@ fn fat_descriptor_reads_fragmented_file() {
     crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
 
     // Interleave the clusters of two files, so that the first one is not contiguous.
-    let data: Vec<u8> = (0..HEAD_SIZE + TAIL_SIZE).map(|i| (i % 251) as u8).collect();
+    let data: Vec<u8> = (0..HEAD_SIZE + TAIL_SIZE)
+        .map(|i| (i % 251) as u8)
+        .collect();
     let create_flags: c_int = file_access_mode::O_WRONLY | file_creation_flags::O_CREAT;
     let file: c_int = vfs_open("/fragmented-read/file", create_flags).expect("create file");
-    let other: c_int =
-        vfs_open("/fragmented-read/other", create_flags).expect("create other file");
+    let other: c_int = vfs_open("/fragmented-read/other", create_flags).expect("create other file");
     write_all(file, &data[..HEAD_SIZE]);
     write_all(other, b"interleaved");
     write_all(file, &data[HEAD_SIZE..]);
@@ -1021,7 +1022,11 @@ fn stat_follows_creation_and_removal() {
     let dir: &str = "/stat-creation/dir";
     for path in [file, dir] {
         for _ in 0..2 {
-            assert_eq!(crate::file::stat(path), Err(Fat32Error::NotFound), "path should be missing");
+            assert_eq!(
+                crate::file::stat(path),
+                Err(Fat32Error::NotFound),
+                "path should be missing"
+            );
         }
     }
 
@@ -1041,7 +1046,9 @@ fn stat_follows_creation_and_removal() {
 
     vfs_mkdir(dir).expect("create directory");
     assert!(
-        crate::file::stat(dir).expect("stat created directory").is_dir(),
+        crate::file::stat(dir)
+            .expect("stat created directory")
+            .is_dir(),
         "created directory should be found"
     );
 
@@ -1087,9 +1094,13 @@ fn stat_follows_rename_and_times() {
     vfs_rename("/stat-rename/dir", "/stat-rename/moved").expect("rename directory");
     assert_eq!(crate::file::stat("/stat-rename/dir"), Err(Fat32Error::NotFound));
     assert_eq!(crate::file::stat("/stat-rename/dir/file"), Err(Fat32Error::NotFound));
-    assert!(crate::file::stat("/stat-rename/moved").expect("stat directory").is_dir());
+    assert!(crate::file::stat("/stat-rename/moved")
+        .expect("stat directory")
+        .is_dir());
     assert_eq!(
-        crate::file::stat("/stat-rename/moved/file").expect("stat moved file").size(),
+        crate::file::stat("/stat-rename/moved/file")
+            .expect("stat moved file")
+            .size(),
         5,
         "file should have moved with its directory"
     );
@@ -1113,7 +1124,9 @@ fn stat_follows_rename_and_times() {
     vfs_utimensat(::sysapi::fcntl::atflags::AT_FDCWD, "/stat-rename/file", &times, 0)
         .expect("set timestamps");
     assert_eq!(
-        crate::file::stat("/stat-rename/file").expect("stat file").mtime(),
+        crate::file::stat("/stat-rename/file")
+            .expect("stat file")
+            .mtime(),
         TIME,
         "stat should see the new modification time"
     );

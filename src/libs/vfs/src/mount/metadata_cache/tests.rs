@@ -188,8 +188,9 @@ fn paths_are_exact_keys() {
 fn cache_is_bounded() {
     let mut cache: MetadataCache = MetadataCache::new();
     let asked: Cell<usize> = Cell::new(0);
-    let paths: ::alloc::vec::Vec<String> =
-        (0..=STAT_CACHE_CAPACITY).map(|i| ::alloc::format!("path{i}")).collect();
+    let paths: ::alloc::vec::Vec<String> = (0..=STAT_CACHE_CAPACITY)
+        .map(|i| ::alloc::format!("path{i}"))
+        .collect();
 
     for path in &paths {
         query(&mut cache, 1, path, Ok(file(1)), &asked).expect("query should succeed");
@@ -220,8 +221,9 @@ fn cache_is_bounded() {
 fn hit_refreshes_recency() {
     let mut cache: MetadataCache = MetadataCache::new();
     let asked: Cell<usize> = Cell::new(0);
-    let paths: ::alloc::vec::Vec<String> =
-        (0..STAT_CACHE_CAPACITY).map(|i| ::alloc::format!("path{i}")).collect();
+    let paths: ::alloc::vec::Vec<String> = (0..STAT_CACHE_CAPACITY)
+        .map(|i| ::alloc::format!("path{i}"))
+        .collect();
     for path in &paths {
         query(&mut cache, 1, path, Ok(file(1)), &asked).expect("query should succeed");
     }
@@ -385,8 +387,9 @@ fn regions_and_metadata_are_independent() {
 fn region_cache_is_bounded() {
     let mut cache: MetadataCache = MetadataCache::new();
     let asked: Cell<usize> = Cell::new(0);
-    let paths: ::alloc::vec::Vec<String> =
-        (0..=REGION_CACHE_CAPACITY).map(|i| ::alloc::format!("path{i}")).collect();
+    let paths: ::alloc::vec::Vec<String> = (0..=REGION_CACHE_CAPACITY)
+        .map(|i| ::alloc::format!("path{i}"))
+        .collect();
 
     for (i, path) in paths.iter().enumerate() {
         query_region(&mut cache, 1, path, region(0x1000 * (i + 1), 1), &asked);
