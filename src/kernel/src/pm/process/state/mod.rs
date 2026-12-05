@@ -577,6 +577,22 @@ impl ProcessState {
     ///
     /// # Description
     ///
+    /// Discards the mutexes and condition variables of the process, as part of an `execv()` image
+    /// replacement. They are keyed by user addresses of the outgoing image, and the new image must
+    /// start without any synchronization object of the outgoing one.
+    ///
+    /// The caller must ensure that no thread waits on these objects, which holds for the
+    /// single-threaded process that `execv()` requires. A mutex that the calling thread holds stays
+    /// alive in its guard until that thread is reaped, but the new image no longer reaches it.
+    ///
+    fn discard_sync_objects(&mut self) {
+        self.mutexes.clear();
+        self.conditions.clear();
+    }
+
+    ///
+    /// # Description
+    ///
     /// Checks whether the process owns any "special" resources that prevent it from being
     /// safely duplicated. A process is considered to own special resources when it holds any
     /// of the following:

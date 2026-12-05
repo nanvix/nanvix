@@ -22,6 +22,7 @@ sys = { workspace = true, features = ["kcall"] }
 sysapi = { workspace = true }
 syscall = { workspace = true, features = ["syscall"] }
 syslog = { workspace = true, default-features = true }
+config = { workspace = true }
 
 [features]
 default = ["panic"]

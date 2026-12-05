@@ -75,8 +75,15 @@ use crate::{
     },
 };
 use ::alloc::boxed::Box;
-use ::config::kernel::SCHEDULER_FREQ;
-use ::core::iter::Take;
+use ::config::kernel::{
+    COND_OPEN_MAX,
+    MUTEX_OPEN_MAX,
+    SCHEDULER_FREQ,
+};
+use ::core::{
+    cell::Cell,
+    iter::Take,
+};
 use ::sys::{
     error::{
         Error,
@@ -97,6 +104,8 @@ use ::sys::{
     mm::VirtualAddress,
     pm::{
         Capability,
+        ConditionAddress,
+        MutexAddress,
         ProcessIdentifier,
         SigSet,
         ThreadCreateArgs,
@@ -2341,6 +2350,72 @@ fn test_exec_replacement_preserves_pending_signals() -> bool {
 ///
 /// # Description
 ///
+/// Verifies that `execv()` discards the mutexes and condition variables of the outgoing image, so
+/// that a mutex that the calling thread holds across the call is free in the new image and no entry
+/// of the outgoing image takes a slot of the new one.
+///
+/// # Returns
+///
+/// `true` if the new image finds every mutex and condition-variable slot free, otherwise `false`.
+///
+fn test_exec_replacement_discards_sync_objects() -> bool {
+    // First user address that keys a synchronization object. The kernel never dereferences it.
+    const BASE: usize = 0x1000;
+    let seeded: Cell<bool> = Cell::new(false);
+    check_exec_replacement(
+        |running| {
+            // Hold a mutex across the replacement, as the calling thread may, and leave a
+            // condition variable behind.
+            let Ok(mutex) = running.state_mut().get_mutex(MutexAddress::from(BASE)) else {
+                return;
+            };
+            let Ok(guard) = mutex.try_lock() else {
+                return;
+            };
+            running
+                .running_mut()
+                .put_mutex_guard(MutexAddress::from(BASE), guard);
+            seeded.set(
+                running
+                    .state_mut()
+                    .get_cond(ConditionAddress::from(BASE))
+                    .is_ok(),
+            );
+        },
+        |running| {
+            if !seeded.get() {
+                error!("failed to seed the synchronization objects of the outgoing image");
+                return false;
+            }
+            // Start with the address of the held mutex, which a surviving entry would keep locked.
+            for offset in 0..MUTEX_OPEN_MAX {
+                let address: MutexAddress = MutexAddress::from(BASE + offset);
+                let lockable: bool = running
+                    .state_mut()
+                    .get_mutex(address)
+                    .is_ok_and(|mutex| mutex.try_lock().is_ok());
+                if !lockable {
+                    error!("new image could not lock a mutex (address={address:?})");
+                    return false;
+                }
+            }
+            // Skip the address of the condition variable left behind, which a surviving entry would
+            // serve without taking a new slot.
+            for offset in 1..=COND_OPEN_MAX {
+                let address: ConditionAddress = ConditionAddress::from(BASE + offset);
+                if running.state_mut().get_cond(address).is_err() {
+                    error!("new image could not create a condition variable (address={address:?})");
+                    return false;
+                }
+            }
+            true
+        },
+    )
+}
+
+///
+/// # Description
+///
 /// Verifies that older IPC is selected before a newer lifecycle record.
 ///
 /// # Returns
@@ -3165,6 +3240,7 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_exec_replacement_produces_thread_termination_only);
     passed &= run_test!(test_exec_replacement_inherits_signal_mask);
     passed &= run_test!(test_exec_replacement_preserves_pending_signals);
+    passed &= run_test!(test_exec_replacement_discards_sync_objects);
     passed &= run_test!(test_retained_interruption_does_not_hide_signal_recipient);
     passed &= run_test!(test_caught_signal_finds_sleeping_recipient);
     passed &= run_test!(test_wakeup_searches_all_process_states);

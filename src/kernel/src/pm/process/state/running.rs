@@ -189,8 +189,9 @@ impl RunningProcess {
     /// # Description
     ///
     /// Replaces the running image of this process with a freshly built one, as part of `execv()`.
-    /// The process identity and capabilities are preserved; only the address space and the running
-    /// thread are swapped.
+    /// The process identity and capabilities are preserved, while the address space and the running
+    /// thread are swapped and the mutexes and condition variables of the outgoing image are
+    /// discarded.
     ///
     /// The newly built thread becomes the initial thread of the new image, so it inherits the
     /// blocked-signal mask of the outgoing (calling) thread and the signals pending against it, as
@@ -242,6 +243,12 @@ impl RunningProcess {
         // the restorer is dropped so the new image re-registers it at startup. Pending signals
         // survive, except those that the reset leaves ignored by default.
         let ignored: SigSet = self.state.signals_mut().reset_for_exec();
+
+        // Discard the mutexes and condition variables of the old image. They are keyed by its user
+        // addresses, so a lock at the same address in the new image would otherwise find a stale
+        // entry, possibly one that the calling thread still holds, and stale entries would take
+        // slots of the new image.
+        self.state.discard_sync_objects();
 
         // Carry the calling thread's blocked-signal mask and pending signals over to the initial
         // thread of the new image. A fresh thread starts with an empty mask and no pending signals,
