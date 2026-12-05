@@ -799,14 +799,35 @@ endif
 
 PYTHON_STAMP=$(PYTHON_VENV_DIRECTORY)/.requirements.stamp
 
+# Socket timeout of pip, in seconds. pip's default (15 s) fails a download from PyPI that stalls
+# for longer than that. Like pip itself, honor PIP_TIMEOUT from the environment.
+PIP_TIMEOUT ?= 60
+
+# Number of attempts to install the Python requirements. pip's --retries does not cover a read
+# timeout while pip streams a file, so retry the whole install, after 10 s, then 20 s, and so on.
+PIP_INSTALL_ATTEMPTS := 3
+
+PIP_INSTALL_CMD := $(PYTHON_VENV_PIP) install --timeout $(PIP_TIMEOUT) \
+	-r $(ROOT_DIR)/requirements.txt
+
 python-init: $(PYTHON_STAMP)
 
+# PY_VERBOSE applies to every attempt but the last, which always shows pip's output, so that a
+# persistent failure shows pip's error. The stamp is updated only after a successful install.
 $(PYTHON_STAMP): $(ROOT_DIR)/requirements.txt
 	@if [ ! -f "$(PYTHON_VENV_PIP)" ] && [ ! -f "$(PYTHON_VENV_PIP).exe" ]; then \
 		$(FORCE_RM_CMD) $(PYTHON_VENV_DIRECTORY); \
 		$(PYTHON) -m venv $(PYTHON_VENV_DIRECTORY); \
 	fi
-	@$(PYTHON_VENV_PIP) install -r $(ROOT_DIR)/requirements.txt $(PY_VERBOSE)
+	@attempt=1; max=$(PIP_INSTALL_ATTEMPTS); \
+	while [ $$attempt -lt $$max ]; do \
+		if $(PIP_INSTALL_CMD) $(PY_VERBOSE); then exit 0; fi; \
+		delay=$$((attempt * 10)); \
+		echo "WARNING: pip install failed (attempt $$attempt/$$max), retrying in $${delay}s." >&2; \
+		sleep $$delay; \
+		attempt=$$((attempt + 1)); \
+	done; \
+	$(PIP_INSTALL_CMD) || { echo "ERROR: pip install failed (attempt $$attempt/$$max)." >&2; exit 1; }
 	@touch $(PYTHON_STAMP)
 
 python-format: python-init
