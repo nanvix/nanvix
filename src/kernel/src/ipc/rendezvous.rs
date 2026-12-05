@@ -21,6 +21,7 @@ use ::alloc::{
 use ::core::{
     cell::UnsafeCell,
     sync::atomic::{
+        AtomicI32,
         AtomicUsize,
         Ordering,
     },
@@ -173,6 +174,44 @@ impl RendezvousOptions {
 ///
 /// # Description
 ///
+/// Outcome of a transfer that the counterpart of a sleeping thread performs on its behalf. The
+/// counterpart records it before it wakes the thread.
+///
+#[derive(Default)]
+struct TransferResult {
+    /// Number of bytes copied.
+    bytes_transferred: AtomicUsize,
+    /// Code of the error that failed the copy, or zero if the copy did not fail.
+    error: AtomicI32,
+}
+
+impl TransferResult {
+    /// Records that the transfer copied `bytes` bytes.
+    fn complete(&self, bytes: usize) {
+        self.bytes_transferred.store(bytes, ORDER);
+    }
+
+    /// Records that the copy failed with `code`, so that the sleeping thread fails too, instead of
+    /// reporting a transfer that did not take place.
+    fn fail(&self, code: ErrorCode) {
+        self.error.store(code.get(), ORDER);
+    }
+
+    /// Returns the number of bytes copied, or the error that failed the copy.
+    fn get(&self) -> Result<usize, Error> {
+        match self.error.load(ORDER) {
+            0 => Ok(self.bytes_transferred.load(ORDER)),
+            code => Err(Error::new(
+                ErrorCode::try_from(code).unwrap_or(ErrorCode::BadAddress),
+                "rendezvous copy failed",
+            )),
+        }
+    }
+}
+
+///
+/// # Description
+///
 /// A pending push request: a thread that is sleeping while waiting for a matching pull.
 ///
 struct PendingPush {
@@ -192,6 +231,8 @@ struct PendingPush {
     tag: u32,
     /// Whether the owner is sleeping and must be woken when this push is consumed.
     wake_owner: bool,
+    /// Outcome of the transfer, set by the matching pull before waking the owner.
+    result: Arc<TransferResult>,
 }
 
 ///
@@ -214,8 +255,8 @@ struct PendingPull {
     transfer_len: usize,
     /// Correlation tag supplied by both counterparts.
     tag: u32,
-    /// Actual bytes transferred, set by the matching push before waking.
-    bytes_transferred: Arc<AtomicUsize>,
+    /// Outcome of the transfer, set by the matching push before waking.
+    result: Arc<TransferResult>,
 }
 
 //==================================================================================================
@@ -287,6 +328,14 @@ static PENDING: PendingLists = PendingLists::new();
 /// Copies data directly between user spaces of two processes, without an intermediate kernel
 /// buffer.
 ///
+/// The copy checks both buffers before it writes anything (see
+/// [`ProcessManager::vmcopy_user_to_user`]): the source must be mapped, and the destination mapped
+/// and writable. A push or a pull is not checked when it is registered, but when it is matched,
+/// and a bad buffer on either side then fails the transfer on both sides. Failing a pull before it
+/// is registered would hide it from its counterpart: vfsd serves waiting readers with non-blocking
+/// pushes, and takes a push that times out for a reader that has not registered its pull yet, so
+/// it would keep a reader that is gone queued, and retry it.
+///
 /// # Parameters
 ///
 /// - `pm`: Reference to the process manager.
@@ -337,6 +386,16 @@ fn cross_process_copy(
 /// # Returns
 ///
 /// Upon successful completion, empty is returned. On failure, a sleep error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::BadAddress`]: The buffer of the caller does not lie entirely in mapped pages, or
+///   the buffer of the puller does not lie entirely in mapped and writable pages. The buffers are
+///   checked when the push is matched, before anything is written (see [`cross_process_copy`]), so
+///   a push from a bad buffer still waits for its puller.
+///
+/// A copy that fails, for this or any other reason, fails the pull with the same error, so that
+/// neither side reports a transfer that did not take place.
 ///
 pub fn do_push(
     caller_pid: ProcessIdentifier,
@@ -407,12 +466,14 @@ pub fn do_push(
                 pull_req.buffer,
                 actual_len,
             ) {
-                // Copy failed. Wake up the sleeping puller to prevent deadlock.
+                // Nothing was copied. Fail the sleeping puller with the same error, rather than
+                // let it report an empty transfer, and wake it to prevent a deadlock.
                 warn!(
-                    "cross-process copy failed, waking sleeping puller (puller_tid={:?}, \
+                    "cross-process copy failed, failing sleeping puller (puller_tid={:?}, \
                      error={copy_error:?})",
                     pull_req.tid
                 );
+                pull_req.result.fail(copy_error.code);
                 if let Err(wakeup_error) = unsafe { ProcessManager::wakeup(pull_req.tid) } {
                     error!(
                         "failed to wake up sleeping puller (tid={:?}, error={wakeup_error:?})",
@@ -424,7 +485,7 @@ pub fn do_push(
         }
 
         // Store actual bytes transferred for the puller to read.
-        pull_req.bytes_transferred.store(actual_len, ORDER);
+        pull_req.result.complete(actual_len);
 
         // Wake up the pulling thread.
         // SAFETY: the calling process does not hold a reference to the process manager.
@@ -488,6 +549,7 @@ pub fn do_push(
                 )));
             }
         }
+        let result: Arc<TransferResult> = Arc::new(TransferResult::default());
         pending_pushes.push(PendingPush {
             pid: caller_pid,
             tid: caller_tid,
@@ -497,6 +559,7 @@ pub fn do_push(
             transfer_len,
             tag,
             wake_owner: !deferred,
+            result: result.clone(),
         });
 
         if deferred {
@@ -550,7 +613,8 @@ pub fn do_push(
         // thread is interrupted.
         // SAFETY: no global resources are held, the calling thread is not the kernel.
         match unsafe { ProcessManager::sleep(alarm) } {
-            Ok(()) => Ok(()),
+            // The matching pull consumed the push: report whether its copy succeeded.
+            Ok(()) => result.get().map(|_| ()).map_err(SleepError::Generic),
             Err(error) => {
                 // Remove the pending push if the thread was interrupted or timed out.
                 // NOTE: if a matching pull arrived between `sleep()` returning and this
@@ -595,6 +659,16 @@ pub fn do_push(
 ///
 /// On successful completion, the number of bytes actually transferred is returned. On failure,
 /// a sleep error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::BadAddress`]: The buffer of the caller does not lie entirely in mapped and
+///   writable pages, or the buffer of the pusher does not lie entirely in mapped pages. The buffers
+///   are checked when the pull is matched, before anything is written (see [`cross_process_copy`]),
+///   so a pull into a bad buffer still waits for its pusher.
+///
+/// A copy that fails, for this or any other reason, fails the push with the same error, so that
+/// neither side reports a transfer that did not take place.
 ///
 pub fn do_pull(
     caller_pid: ProcessIdentifier,
@@ -665,23 +739,29 @@ pub fn do_pull(
                 buffer,
                 actual_len,
             ) {
-                // Copy failed. Wake up the sleeping pusher to prevent deadlock.
+                // Nothing was copied. Fail the sleeping pusher with the same error, rather than
+                // let it report a transfer that did not take place, and wake it to prevent a
+                // deadlock.
                 warn!(
-                    "cross-process copy failed, waking sleeping pusher (pusher_tid={:?}, \
+                    "cross-process copy failed, failing sleeping pusher (pusher_tid={:?}, \
                      error={copy_error:?})",
                     push_req.tid
                 );
-                if let Err(wakeup_error) = unsafe { ProcessManager::wakeup(push_req.tid) } {
-                    error!(
-                        "failed to wake up sleeping pusher (tid={:?}, error={wakeup_error:?})",
-                        push_req.tid
-                    );
+                if push_req.wake_owner {
+                    push_req.result.fail(copy_error.code);
+                    if let Err(wakeup_error) = unsafe { ProcessManager::wakeup(push_req.tid) } {
+                        error!(
+                            "failed to wake up sleeping pusher (tid={:?}, error={wakeup_error:?})",
+                            push_req.tid
+                        );
+                    }
                 }
                 return Err(SleepError::Generic(copy_error));
             }
         }
 
         if push_req.wake_owner {
+            push_req.result.complete(actual_len);
             // Wake up the pushing thread.
             // SAFETY: the calling process does not hold a reference to the process manager.
             unsafe { ProcessManager::wakeup(push_req.tid) }.map_err(SleepError::Generic)?;
@@ -708,8 +788,7 @@ pub fn do_pull(
         }
 
         // Register this pull and sleep until a matching push arrives or the deadline expires.
-        let bytes_transferred: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
-        let bytes_transferred_clone: Arc<AtomicUsize> = bytes_transferred.clone();
+        let result: Arc<TransferResult> = Arc::new(TransferResult::default());
 
         // SAFETY: single-core system with interrupts disabled.
         let pending_pulls: &mut Vec<PendingPull> = unsafe { PENDING.pulls() };
@@ -721,7 +800,7 @@ pub fn do_pull(
             buffer,
             transfer_len,
             tag,
-            bytes_transferred: bytes_transferred_clone,
+            result: result.clone(),
         });
 
         if let Some(mask) = signal_mask_restore {
@@ -769,10 +848,8 @@ pub fn do_pull(
         // thread is interrupted.
         // SAFETY: no global resources are held, the calling thread is not the kernel.
         match unsafe { ProcessManager::sleep(alarm) } {
-            Ok(()) => {
-                let actual: usize = bytes_transferred.load(ORDER);
-                Ok(actual)
-            },
+            // The matching push consumed the pull: report how much it copied, or why it failed.
+            Ok(()) => result.get().map_err(SleepError::Generic),
             Err(error) => {
                 // Remove the pending pull if the thread was interrupted or timed out.
                 // NOTE: if a matching push arrived between `sleep()` returning and this

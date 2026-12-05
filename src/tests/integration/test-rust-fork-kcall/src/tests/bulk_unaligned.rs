@@ -12,7 +12,9 @@
 //!    are un-aligned and cross page boundaries at *different* intra-page offsets, because the copy
 //!    is split at the nearest page boundary on each side and resolved through physical frames.
 //!    [`test_rendezvous_unaligned_roundtrip`] forks a child, hands the two halves of a rendezvous
-//!    to the parent and child, and verifies the received bytes against a known pattern.
+//!    to the parent and child, and verifies the received bytes against a known pattern. The parent
+//!    writes its destination buffer before `fork()`, so that the two pages of the buffer are
+//!    copy-on-write when it pulls, and the child checks that its own copy of them is untouched.
 //!
 //! 2. **Kernel-peer bulk transfer** (`push()`/`pull()` with [`ProcessIdentifier::KERNEL`]). This
 //!    path hands the buffer to the VMM as a scatter/gather list of guest-physical segments.
@@ -38,7 +40,10 @@ use ::core::{
     },
 };
 use ::sys::{
-    error::Error,
+    error::{
+        Error,
+        ErrorCode,
+    },
     ipc::{
         Message,
         MessageReceiver,
@@ -55,6 +60,15 @@ use ::sys::{
         ThreadIdentifier,
     },
 };
+use ::sysapi::{
+    ffi::c_int,
+    sys_types::pid_t,
+    sys_wait::{
+        wexitstatus,
+        wifexited,
+    },
+};
+use ::syscall::unistd::bindings;
 
 //==================================================================================================
 // Constants
@@ -254,6 +268,17 @@ fn run_child_push() -> Result<(), Error> {
     // matching pull() arrives, at which point the kernel performs the cross-process copy.
     ipc::__kcall_push(parent_pid, parent_tid, source)?;
 
+    // The parent pulled into pages that it shared copy-on-write with this process, so the kernel
+    // had to give them frames of their own: the copy of this process must still hold zeros.
+    // SAFETY: single-threaded; the slice is the only live reference to the destination region.
+    let destination: &mut [u8] = unsafe { arena_region(ptr::addr_of_mut!(DST_ARENA), DST_OFFSET) };
+    if destination.iter().any(|byte| *byte != 0) {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            "the pull of the parent wrote our copy",
+        ));
+    }
+
     Ok(())
 }
 
@@ -318,6 +343,17 @@ fn test_rendezvous_unaligned_roundtrip() -> Result<(), Error> {
             "byte {i} mismatch after un-aligned rendezvous: got {byte:#x}, expected {expected:#x}"
         );
     }
+
+    // The child exits successfully only if its copy of the destination buffer is untouched.
+    let mut status: c_int = 0;
+    // SAFETY: `status` is a valid `c_int`.
+    let reaped: pid_t =
+        unsafe { bindings::waitpid::waitpid(i32::from(child_pid), &raw mut status, 0) };
+    assert!(reaped == i32::from(child_pid), "waitpid() must reap the child (ret={reaped})");
+    assert!(
+        wifexited(status) && wexitstatus(status) == CHILD_EXIT_OK,
+        "the child failed, or the pull() wrote its copy-on-write copy (status={status:#x})"
+    );
 
     Ok(())
 }

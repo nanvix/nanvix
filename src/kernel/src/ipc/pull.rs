@@ -53,6 +53,13 @@ use ::sys::{
 /// On successful completion, this function returns the number of bytes pulled from the sender
 /// process.  On failure, an error code is returned instead.
 ///
+/// # Errors
+///
+/// Among others, the pull fails with [`ErrorCode::BadAddress`](sys::error::ErrorCode::BadAddress)
+/// if the buffer does not lie entirely in mapped and writable pages of the caller, before anything
+/// is written to it: at once for a bulk pull from the host I/O backend, and when the sender pushes
+/// for a pull from a thread (see [`super::rendezvous::do_pull`]).
+///
 pub fn pull(
     caller_pid: ProcessIdentifier,
     caller_tid: ThreadIdentifier,
@@ -132,9 +139,20 @@ pub fn pull(
              caller_tid={caller_tid:?}, len={transfer_len})"
         );
 
-        // SAFETY: IPC runs after the process manager is initialized, and the process manager
-        // provides the synchronization needed for address translation.
-        let pm: &ProcessManager = unsafe { ProcessManager::get() };
+        // SAFETY: IPC runs after the process manager is initialized, and kernel calls run with
+        // interrupts disabled on a single core, so access to the process manager is exclusive.
+        let pm: &mut ProcessManager = unsafe { ProcessManager::get_mut() };
+
+        // The VMM writes the reply through the guest physical frames of the buffer, which bypasses
+        // the page-table permissions, so the buffer must be writable by the caller, and its
+        // copy-on-write pages must get frames of their own before the frames are handed over.
+        pm.prepare_user_region_for_write(
+            caller_pid,
+            VirtualAddress::from_raw_value(buffer_raw),
+            transfer_len,
+        )
+        .map_err(SleepError::Generic)?;
+
         let segments: ::alloc::vec::Vec<GuestSgSegment> = super::sg::build_user_segments(
             pm,
             caller_pid,

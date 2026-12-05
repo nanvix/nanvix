@@ -116,6 +116,9 @@ pub fn __kcall_recv_restoring_signals(mask: SigSet) -> Result<Message, Error> {
 ///
 /// - [`ErrorCode::InvalidArgument`]: Invalid destination identifiers, self-push, or transfer
 ///   length exceeds `u32::MAX`.
+/// - [`ErrorCode::BadAddress`]: `buffer` does not lie in mapped memory, or the buffer of the
+///   destination does not lie in mapped and writable memory. The transfer then fails on both sides
+///   when it is matched, before anything is written.
 ///
 #[unsafe(no_mangle)]
 pub fn __kcall_push(
@@ -247,6 +250,9 @@ pub fn __kcall_cancel_tagged_deferred_push(
 ///
 /// - [`ErrorCode::InvalidArgument`]: Invalid destination identifiers, self-push, or transfer
 ///   length exceeds `u32::MAX`.
+/// - [`ErrorCode::BadAddress`]: `buffer` does not lie in mapped memory, or the buffer of the
+///   destination does not lie in mapped and writable memory. The transfer then fails on both sides
+///   when it is matched, before anything is written.
 /// - [`ErrorCode::OperationTimedOut`]: The destination did not pull before the timeout elapsed
 ///   (or, for a zero timeout, was not already waiting).
 ///
@@ -352,6 +358,9 @@ fn push_with_timeout(
 ///
 /// - [`ErrorCode::InvalidArgument`]: Invalid sender identifiers, self-pull, or transfer length
 ///   exceeds `u32::MAX`.
+/// - [`ErrorCode::BadAddress`]: `buffer` does not lie in mapped and writable memory, or the buffer
+///   of the sender does not lie in mapped memory. The transfer then fails on both sides when it is
+///   matched, before anything is written, or at once when the sender is the host I/O backend.
 ///
 #[unsafe(no_mangle)]
 pub fn __kcall_pull(
@@ -427,6 +436,9 @@ pub fn __kcall_pull_tagged_restoring_signals(
 ///
 /// - [`ErrorCode::InvalidArgument`]: Invalid sender identifiers, self-pull, or transfer length
 ///   exceeds `u32::MAX`.
+/// - [`ErrorCode::BadAddress`]: `buffer` does not lie in mapped and writable memory, or the buffer
+///   of the sender does not lie in mapped memory. The transfer then fails on both sides when it is
+///   matched, before anything is written, or at once when the sender is the host I/O backend.
 /// - [`ErrorCode::OperationTimedOut`]: The source did not push before the timeout elapsed (or, for
 ///   a zero timeout, was not already waiting).
 ///

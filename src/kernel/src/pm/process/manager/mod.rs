@@ -3877,7 +3877,61 @@ impl ProcessManager {
     ///
     /// # Description
     ///
+    /// Prepares a memory region in the user space of a process to be written through the physical
+    /// frames that back it, as the host I/O backend writes the reply of a bulk pull: checks that
+    /// the region is mapped and writable (see [`Vmem::is_user_region_writable`]), and gives its
+    /// copy-on-write pages frames of their own, so that the write changes neither a read-only page
+    /// nor a page that the process shares with another one.
+    ///
+    /// # Parameters
+    ///
+    /// - `pid`: Process identifier.
+    /// - `start`: Starting virtual address of the region.
+    /// - `size`: Size of the region in bytes.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::BadAddress`]: The region does not lie entirely in mapped and writable pages
+    ///   of the user space of the process. Nothing is changed in this case.
+    /// - [`ErrorCode::NoSuchProcess`]: The process does not exist.
+    /// - Any error of [`Vmem::resolve_cow_for_region`] (for example, when a copy-on-write page of
+    ///   the region cannot be resolved for lack of memory).
+    ///
+    #[cfg(feature = "stdio")]
+    pub fn prepare_user_region_for_write(
+        &mut self,
+        pid: ProcessIdentifier,
+        start: VirtualAddress,
+        size: usize,
+    ) -> Result<(), Error> {
+        let mut process: ProcessRefMut<'_> = self.find_process_mut(pid)?;
+        let vmem: &mut Vmem = process.state_mut().vmem_mut();
+        match vmem.check_user_region_writable(start, size) {
+            Some(true) => vmem.resolve_cow_for_region(start, size),
+            Some(false) => Ok(()),
+            None => {
+                let reason: &str = "memory region is not mapped and writable";
+                error!("{reason} (pid={pid:?}, start={start:?}, size={size:?})");
+                Err(Error::new(ErrorCode::BadAddress, reason))
+            },
+        }
+    }
+
+    ///
+    /// # Description
+    ///
     /// Copies data directly between the user spaces of two processes.
+    ///
+    /// The copy writes the destination through the physical alias of its frames, which bypasses
+    /// the page-table permissions, so it writes only a destination that its process could write
+    /// too: every page of it must be mapped and writable, or copy-on-write (see
+    /// [`Vmem::is_user_region_writable`]), and every page of the source must be mapped. Both are
+    /// checked before anything is written. The copy-on-write pages of the destination then get
+    /// frames of their own, so that the copy does not change the process that shares them.
     ///
     /// # Parameters
     ///
@@ -3891,6 +3945,18 @@ impl ProcessManager {
     ///
     /// Upon successful completion, empty is returned. On failure, an error is returned instead.
     ///
+    /// # Errors
+    ///
+    /// This function fails with the following error codes, before it writes anything:
+    /// - [`ErrorCode::InvalidArgument`]: The size of the copy is zero.
+    /// - [`ErrorCode::BadAddress`]: The source region does not lie entirely in mapped pages of the
+    ///   user space of its process.
+    /// - [`ErrorCode::BadAddress`]: The destination region does not lie entirely in mapped and
+    ///   writable pages of the user space of its process.
+    /// - [`ErrorCode::NoSuchProcess`]: A process does not exist.
+    /// - Any error of [`Vmem::resolve_cow_for_region`] (for example, when a copy-on-write page of
+    ///   the destination cannot be resolved for lack of memory).
+    ///
     pub fn vmcopy_user_to_user(
         &mut self,
         src_pid: ProcessIdentifier,
@@ -3899,12 +3965,54 @@ impl ProcessManager {
         dst: VirtualAddress,
         size: usize,
     ) -> Result<(), Error> {
-        // Eagerly resolve any copy-on-write mappings in the destination region before the
-        // copy. The byte-copy path below targets the destination frames via their physical
-        // alias, which bypasses the page-table read-only/CoW bits, so the resolution must
-        // happen here rather than on the page-fault path.
-        if size > 0 {
-            let mut dst_proc = self.find_process_mut(dst_pid)?;
+        {
+            let src_proc: ProcessRef<'_> = self.find_process(src_pid)?;
+            let dst_proc: ProcessRef<'_> = self.find_process(dst_pid)?;
+            let src_vmem: &Vmem = src_proc.state().vmem();
+            let dst_vmem: &Vmem = dst_proc.state().vmem();
+
+            // A zero-length copy is left to the copy itself, which rejects it as an invalid
+            // argument.
+            if size == 0 {
+                return Vmem::copy_user_to_user(src_vmem, src, dst_vmem, dst, size);
+            }
+
+            // The copy looks up the page of a source that lies in a single page before it writes
+            // anything, so only a source that spans pages needs a walk of its own. Skipping it
+            // keeps small transfers as cheap as they were.
+            let src_offset: usize = src.into_raw_value() % PAGE_SIZE;
+            if size > PAGE_SIZE - src_offset && !src_vmem.is_user_region_mapped(src, size) {
+                let reason: &str = "source memory region is not mapped";
+                error!(
+                    "{reason} (src_pid={src_pid:?}, src={src:?}, dst_pid={dst_pid:?}, \
+                     dst={dst:?}, size={size:?})"
+                );
+                return Err(Error::new(ErrorCode::BadAddress, reason));
+            }
+
+            // The walk of the page tables that checks the destination also finds out whether it
+            // has copy-on-write pages, so that the copy skips the walk that resolves them when
+            // there are none (the common case).
+            match dst_vmem.check_user_region_writable(dst, size) {
+                Some(false) => {
+                    return Self::copy_to_checked_destination(src_vmem, src, dst_vmem, dst, size)
+                },
+                Some(true) => {},
+                None => {
+                    let reason: &str = "destination memory region is not mapped and writable";
+                    error!(
+                        "{reason} (src_pid={src_pid:?}, src={src:?}, dst_pid={dst_pid:?}, \
+                         dst={dst:?}, size={size:?})"
+                    );
+                    return Err(Error::new(ErrorCode::BadAddress, reason));
+                },
+            }
+        }
+
+        // The copy also bypasses the copy-on-write bits, so the copy-on-write pages of the
+        // destination must get frames of their own here rather than on the page-fault path.
+        {
+            let mut dst_proc: ProcessRefMut<'_> = self.find_process_mut(dst_pid)?;
             dst_proc
                 .state_mut()
                 .vmem_mut()
@@ -3915,7 +4023,30 @@ impl ProcessManager {
         let dst_proc: ProcessRef<'_> = self.find_process(dst_pid)?;
         let src_vmem: &Vmem = src_proc.state().vmem();
         let dst_vmem: &Vmem = dst_proc.state().vmem();
-        Vmem::copy_user_to_user(src_vmem, src, dst_vmem, dst, size)
+        Self::copy_to_checked_destination(src_vmem, src, dst_vmem, dst, size)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Copies data between the user spaces of two processes, once [`Self::vmcopy_user_to_user`]
+    /// has checked the destination: a page that the copy does not find then belongs to the source,
+    /// and fails the copy with [`ErrorCode::BadAddress`] rather than [`ErrorCode::NoSuchEntry`].
+    ///
+    fn copy_to_checked_destination(
+        src_vmem: &Vmem,
+        src: VirtualAddress,
+        dst_vmem: &Vmem,
+        dst: VirtualAddress,
+        size: usize,
+    ) -> Result<(), Error> {
+        Vmem::copy_user_to_user(src_vmem, src, dst_vmem, dst, size).map_err(|error: Error| {
+            if error.code == ErrorCode::NoSuchEntry {
+                Error::new(ErrorCode::BadAddress, "source memory region is not mapped")
+            } else {
+                error
+            }
+        })
     }
 
     ///
