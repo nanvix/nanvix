@@ -14,19 +14,13 @@
 //! backends. To add a new backend:
 //! 1. Add a variant to [`VfsFileHandle`].
 //! 2. Implement `read`, `write`, `seek`, and `size` for the new variant.
-//! 3. Update the descriptor open adapter (or create a new backend module).
-
-//==================================================================================================
-// Modules
-//==================================================================================================
-
-mod open;
+//! 3. Create the new variant where `vfs_open_anchored()` opens the files of the backend:
+//!    [`vfs_open()`], [`vfs_openat()`], and [`vfs_open_resolved()`] all open through it.
 
 //==================================================================================================
 // Imports
 //==================================================================================================
 
-use self::open as open_adapter;
 use crate::{
     devfs::{
         self,
@@ -970,13 +964,34 @@ pub fn vfs_current_generation() -> u64 {
 //==================================================================================================
 
 /// Returns `true` if the given path is handled by the VFS.
+///
+/// An empty path, or one that contains a NUL byte, is never handled. Otherwise, the VFS handles
+/// every path of the synthetic device namespace, and every path that names an existing VFS entry or
+/// whose parent does. An entry exists if the VFS can get its metadata, including the synthetic
+/// metadata of device paths and of mount points. The parent is taken from the path as spelled,
+/// before it is resolved: it is the prefix up to the last slash (`/` for a top-level path), or the
+/// working directory if there is no slash. Hence `/mnt/new/` is handled only if `/mnt/new` exists,
+/// and a missing top-level path such as `/new` only if a file system is mounted at `/`.
 pub fn is_vfs_path(path: &str) -> bool {
     let path = match AnchoredPath::new(AT_FDCWD, String::from(path)) {
         Ok(path) => path,
         Err(_) => return false,
     };
-    let is_devfs: bool = devfs::owns(path.clone()).unwrap_or(false);
-    is_devfs || open_adapter::exists(path)
+    if devfs::owns(path.clone()).unwrap_or(false) || path_exists(path.clone()) {
+        return true;
+    }
+    let parent: &str = match path.path().rfind('/') {
+        Some(0) => "/",
+        Some(pos) => &path.path()[..pos],
+        None => ".",
+    };
+    AnchoredPath::new(path.dirfd(), String::from(parent)).is_ok_and(path_exists)
+}
+
+/// Returns whether an anchored path names an existing VFS entry, that is, whether the VFS can get
+/// its metadata.
+fn path_exists(path: AnchoredPath) -> bool {
+    filesystem::VfsResolvedPath::new(path).is_ok_and(|path| filesystem::stat(&path).is_ok())
 }
 
 /// Resolves a flat descriptor to its backend route and the descriptor that backend expects.
@@ -1210,8 +1225,24 @@ pub fn vfs_open(path: &str, flags: c_int) -> Result<c_int, Fat32Error> {
 }
 
 /// Opens a path whose descriptor provenance has already been captured.
+///
+/// Translates the POSIX `open()` flags for the kind of file that the path names. `O_DIRECTORY` and
+/// a trailing slash require that file to be a directory. A standard-descriptor alias duplicates the
+/// descriptor that it names; if the open requires a directory, that descriptor must refer to one,
+/// whatever its handle is. A successful open of any other directory gets a
+/// [`VfsFileHandle::Directory`] handle; `/dev` cannot be opened for writing, truncated, or created
+/// exclusively. A file of a local mount that is opened with `O_RDONLY`, and without `O_CREAT`,
+/// `O_EXCL`, or `O_TRUNC`, gets a zero-copy [`VfsFileHandle::DirectRead`] handle if it is not empty
+/// and its data is contiguous, and otherwise a [`VfsFileHandle::Fat32ReadOnly`] handle if it is a
+/// file of a permanent read-only mount.
+///
+/// # References
+///
+/// - [POSIX open()](https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html)
+/// - [POSIX pathname resolution (trailing slash rule)](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap04.html)
 fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Error> {
-    match flags & file_access_mode::O_ACCMODE {
+    let access_mode: c_int = flags & file_access_mode::O_ACCMODE;
+    match access_mode {
         file_access_mode::O_RDONLY
         | file_access_mode::O_WRONLY
         | file_access_mode::O_RDWR
@@ -1221,72 +1252,145 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
     if flags & file_access_mode::O_EXEC != 0 && flags & file_creation_flags::O_TRUNC != 0 {
         return Err(Fat32Error::InvalidArgument);
     }
+    // Whether the open may create the file, and whether it must create it (`O_CREAT | O_EXCL`).
+    let create_requested: bool = flags & file_creation_flags::O_CREAT != 0;
+    let create_new: bool = create_requested && flags & file_creation_flags::O_EXCL != 0;
     let path = filesystem::VfsResolvedPath::new(path)?;
+    // O_DIRECTORY and trailing slashes require a directory.
+    let require_directory: bool =
+        flags & file_creation_flags::O_DIRECTORY != 0 || path.has_trailing_separator();
     if let Some(target) = descriptor_alias(&path) {
-        let require_directory: bool =
-            flags & file_creation_flags::O_DIRECTORY != 0 || path.has_trailing_separator();
         return open_descriptor_alias(target, flags, require_directory);
     }
     if matches!(path.device(), Some(DevicePath::Directory)) {
-        if flags & file_creation_flags::O_CREAT != 0 && flags & file_creation_flags::O_EXCL != 0 {
+        if create_new {
             return Err(Fat32Error::AlreadyExists);
         }
-        let access_mode: c_int = flags & file_access_mode::O_ACCMODE;
         if !matches!(access_mode, file_access_mode::O_RDONLY | file_access_mode::O_SEARCH)
             || flags & file_creation_flags::O_TRUNC != 0
         {
             return Err(Fat32Error::NotAFile);
         }
     }
-    // O_DIRECTORY and trailing slashes require a directory.
-    if flags & file_creation_flags::O_DIRECTORY != 0 || path.has_trailing_separator() {
-        let info = filesystem::stat(&path)?;
-        if !info.is_dir() {
-            return Err(Fat32Error::NotADirectory);
-        }
-        let normalized = String::from(path.normalized()?);
-        let handle = VfsFileHandle::Directory(DirectoryHandle::new(normalized));
-        let status_flags: c_int = flags & OPEN_STATUS_FLAGS;
-        return alloc_fd_with_status(handle, status_flags);
-    }
-
-    if let Some(device) = match path.device() {
-        Some(DevicePath::Tty) => Some(TerminalDevice::Tty),
-        Some(DevicePath::Console) => Some(TerminalDevice::Console),
-        _ => None,
-    } {
-        if flags & file_creation_flags::O_CREAT != 0 && flags & file_creation_flags::O_EXCL != 0 {
-            return Err(Fat32Error::AlreadyExists);
-        }
-        if flags & file_access_mode::O_EXEC != 0 {
-            return Err(Fat32Error::PermissionDenied);
-        }
-        if device == TerminalDevice::Tty {
-            let processes: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
-                PROCESSES.lock();
-            if !processes
-                .get(&current_pid())
-                .map(|state| state.has_controlling_terminal)
-                .unwrap_or(false)
-            {
-                return Err(Fat32Error::NoDevice);
-            }
-        }
-        let access_mode: AccessMode = match flags & file_access_mode::O_ACCMODE {
-            file_access_mode::O_RDONLY => AccessMode::ReadOnly,
-            file_access_mode::O_WRONLY => AccessMode::WriteOnly,
-            file_access_mode::O_RDWR => AccessMode::ReadWrite,
-            _ => return Err(Fat32Error::InvalidArgument),
-        };
-        let handle: VfsFileHandle =
-            VfsFileHandle::Terminal(TerminalHandle::new(device, access_mode, console_device()));
-        let status_flags: c_int = flags & OPEN_STATUS_FLAGS;
-        return alloc_fd_with_status(handle, status_flags);
-    }
-
-    let handle: VfsFileHandle = open_adapter::open(&path, flags)?;
     let status_flags: c_int = flags & OPEN_STATUS_FLAGS;
-    alloc_fd_with_status(handle, status_flags)
+
+    // This is the only place that tells a directory from the other kinds of files.
+    let metadata: Result<filesystem::Stat, Fat32Error> = filesystem::stat(&path);
+    if metadata.is_ok_and(|info| info.is_dir()) {
+        let normalized: String = String::from(path.normalized()?);
+        let handle: VfsFileHandle = VfsFileHandle::Directory(DirectoryHandle::new(normalized));
+        return alloc_fd_with_status(handle, status_flags);
+    }
+    if require_directory {
+        metadata?;
+        return Err(Fat32Error::NotADirectory);
+    }
+
+    match path.device() {
+        Some(terminal @ (DevicePath::Tty | DevicePath::Console)) => {
+            if create_new {
+                return Err(Fat32Error::AlreadyExists);
+            }
+            if flags & file_access_mode::O_EXEC != 0 {
+                return Err(Fat32Error::PermissionDenied);
+            }
+            let device: TerminalDevice = if terminal == DevicePath::Tty {
+                let processes: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
+                    PROCESSES.lock();
+                if !processes
+                    .get(&current_pid())
+                    .map(|state| state.has_controlling_terminal)
+                    .unwrap_or(false)
+                {
+                    return Err(Fat32Error::NoDevice);
+                }
+                TerminalDevice::Tty
+            } else {
+                TerminalDevice::Console
+            };
+            let access_mode: AccessMode = device_access_mode(access_mode)?;
+            let handle: VfsFileHandle =
+                VfsFileHandle::Terminal(TerminalHandle::new(device, access_mode, console_device()));
+            return alloc_fd_with_status(handle, status_flags);
+        },
+        Some(DevicePath::Null) => {
+            if flags & file_access_mode::O_EXEC != 0 {
+                return Err(Fat32Error::PermissionDenied);
+            }
+            if create_new {
+                return Err(Fat32Error::AlreadyExists);
+            }
+            let access_mode: AccessMode = device_access_mode(access_mode)?;
+            let handle: VfsFileHandle = VfsFileHandle::Null(NullHandle::new(access_mode));
+            return alloc_fd_with_status(handle, status_flags);
+        },
+        Some(DevicePath::Missing) => {
+            if create_requested {
+                return Err(Fat32Error::PermissionDenied);
+            }
+            return Err(Fat32Error::NotFound);
+        },
+        // `/dev` is a directory, and descriptor aliases are opened above.
+        Some(DevicePath::Directory | DevicePath::Alias(_)) => return Err(Fat32Error::NotAFile),
+        None => {},
+    }
+
+    // The path names a file of a local mount.
+    if access_mode == file_access_mode::O_EXEC {
+        if create_requested {
+            let file: filesystem::File =
+                match filesystem::open(&path, true, false, false, true, false) {
+                    Ok(file) => file,
+                    Err(Fat32Error::AlreadyExists) if !create_new => {
+                        return Err(Fat32Error::PermissionDenied);
+                    },
+                    Err(error) => return Err(error),
+                };
+            return alloc_fd_with_status(VfsFileHandle::Fat32(file), status_flags);
+        }
+        metadata?;
+        // FAT regular files expose no execute permission bits.
+        return Err(Fat32Error::PermissionDenied);
+    }
+
+    let creation_flags: c_int =
+        file_creation_flags::O_CREAT | file_creation_flags::O_TRUNC | file_creation_flags::O_EXCL;
+    if access_mode == file_access_mode::O_RDONLY && (flags & creation_flags) == 0 {
+        if let Some((data_ptr, size)) = filesystem::file_raw_region(&path) {
+            let handle: VfsFileHandle =
+                VfsFileHandle::DirectRead(DirectReadHandle::new(data_ptr, size));
+            return alloc_fd_with_status(handle, status_flags);
+        }
+
+        // A file that cannot be read in place, such as an empty or a fragmented one, still does not
+        // need a handle that can write, nor one that is counted as open, if its mount allows it.
+        if let Some(file) = filesystem::open_readonly(&path) {
+            return alloc_fd_with_status(VfsFileHandle::Fat32ReadOnly(file), status_flags);
+        }
+    }
+
+    let read: bool = access_mode != file_access_mode::O_WRONLY;
+    let write: bool =
+        access_mode == file_access_mode::O_WRONLY || access_mode == file_access_mode::O_RDWR;
+    let create: bool = create_requested && !create_new;
+    let truncate: bool = flags & file_creation_flags::O_TRUNC != 0;
+    let file: filesystem::File =
+        filesystem::open(&path, read, write, create, create_new, truncate)?;
+    alloc_fd_with_status(VfsFileHandle::Fat32(file), status_flags)
+}
+
+/// Returns the access that a POSIX access mode grants to the handle of a device.
+///
+/// # Errors
+///
+/// Returns [`Fat32Error::InvalidArgument`] for an access mode that neither reads nor writes.
+fn device_access_mode(access_mode: c_int) -> Result<AccessMode, Fat32Error> {
+    match access_mode {
+        file_access_mode::O_RDONLY => Ok(AccessMode::ReadOnly),
+        file_access_mode::O_WRONLY => Ok(AccessMode::WriteOnly),
+        file_access_mode::O_RDWR => Ok(AccessMode::ReadWrite),
+        _ => Err(Fat32Error::InvalidArgument),
+    }
 }
 
 /// Opens a file relative to a directory file descriptor through the VFS.
