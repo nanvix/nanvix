@@ -252,6 +252,47 @@ fn test_lookup_by_key_not_found() {
 }
 
 //==================================================================================================
+// Get-or-Insert Tests
+//==================================================================================================
+
+#[test]
+fn test_get_or_insert_with_missing() {
+    let mut sv: SortedVec<(i32, &str)> = SortedVec::new();
+    // Insert into an empty vector, then at the front, in the middle, and at the end.
+    for key in [30, 10, 20, 40] {
+        let element: &(i32, &str) = sv.get_or_insert_with(&key, |&(k, _)| k, || (key, "new"));
+        assert_eq!(element, &(key, "new"), "the inserted element was not returned");
+    }
+    assert_eq!(sv.as_slice(), &[(10, "new"), (20, "new"), (30, "new"), (40, "new")]);
+}
+
+#[test]
+fn test_get_or_insert_with_existing() {
+    let mut sv: SortedVec<KeyValue> = SortedVec::new();
+    assert!(sv
+        .insert(KeyValue {
+            key: 10,
+            payload: "first",
+        })
+        .is_none());
+    let mut built: bool = false;
+    let element: &KeyValue = sv.get_or_insert_with(
+        &10,
+        |kv| kv.key,
+        || {
+            built = true;
+            KeyValue {
+                key: 10,
+                payload: "second",
+            }
+        },
+    );
+    assert_eq!(element.payload, "first", "the existing element was not returned");
+    assert!(!built, "an element was built although the key exists");
+    assert_eq!(sv.len(), 1);
+}
+
+//==================================================================================================
 // First/Last Tests
 //==================================================================================================
 

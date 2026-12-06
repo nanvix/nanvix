@@ -124,11 +124,18 @@ max_processes = 255
 #==================================================================================================
 
 # Maximum number of mutexes a process may hold at the same time.
+# Constraints:
+# - Twice this number of mutex-table entries must fit in the largest slab of the kernel heap (see
+#   max_slab_size), because a process keeps its mutex table in one buffer that grows by doubling.
+#   The kernel fails to compile otherwise.
 # Notes:
 # - This number was arbitrarily chosen.
 mutex_open_max = 32
 
 # Maximum number of condition variables a process may hold at the same time.
+# Constraints:
+# - Twice this number of condition-variable-table entries must fit in the largest slab of the kernel
+#   heap, as for mutex_open_max.
 # Notes:
 # - This number was arbitrarily chosen.
 cond_open_max = 32
