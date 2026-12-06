@@ -16,9 +16,10 @@
 //! only wakes that thread up and waits for it, so the faulting thread, which may have exhausted its
 //! stack in a process that may be corrupted, does almost no work. The dump thread then loads
 //! `dbghelp.dll`, which [`install()`] leaves out because loading it would slow down the start of
-//! the process, and writes the dump. Finally, the filter hands the exception over to the default
-//! handler, so the process still terminates with the exception code, and Windows Error Reporting
-//! still records the crash in the Application event log.
+//! the process, and writes the dump, trying again if other threads change the memory that it reads
+//! meanwhile. Finally, the filter hands the exception over to the default handler, so the process
+//! still terminates with the exception code, and Windows Error Reporting still records the crash
+//! in the Application event log.
 //!
 //! Fail-fast exceptions bypass unhandled exception filters, so they produce no dump. For example,
 //! a panic in a release build aborts the process with a fail-fast exception, after it prints the
@@ -33,6 +34,7 @@ use ::anyhow::Result;
 use ::log::{
     error,
     info,
+    warn,
 };
 use ::std::{
     borrow::Cow,
@@ -47,6 +49,7 @@ use ::std::{
         File,
         OpenOptions,
     },
+    io::Seek,
     mem,
     os::windows::io::AsRawHandle,
     path::{
@@ -73,6 +76,7 @@ use ::windows::{
     Win32::{
         Foundation::{
             CloseHandle,
+            ERROR_PARTIAL_COPY,
             HANDLE,
             HMODULE,
             SYSTEMTIME,
@@ -135,6 +139,12 @@ const DUMP_THREAD_NAME: &str = "crash-dump";
 /// a dump thread that blocks (for instance, on a lock that the crashing thread holds) cannot keep
 /// the process alive.
 const DUMP_TIMEOUT_MS: u32 = 30_000;
+
+/// Maximum number of times that `MiniDumpWriteDump()` is called to write a dump. It reads the
+/// memory of the process while other threads of the process may run, and it fails with
+/// `ERROR_PARTIAL_COPY` if they change that memory meanwhile, in which case it is called again.
+/// Attempts are few, since a crashing thread waits for the dump for [`DUMP_TIMEOUT_MS`] at most.
+const DUMP_ATTEMPTS: u32 = 3;
 
 /// Contents of a dump, in addition to the exception, the threads, and the loaded modules: data
 /// segments of the modules, handles, unloaded modules, memory referenced from the stacks, process
@@ -228,16 +238,26 @@ impl MiniDumpWriter {
 
     /// Writes a minidump of the calling process to the dump file, which must not exist, creating
     /// the directory of the file if needed. The dump records the exception that `exception` points
-    /// to, which the thread `thread_id` raised, unless `exception` is null.
+    /// to, which the thread `thread_id` raised, unless `exception` is null. If
+    /// `MiniDumpWriteDump()` fails with `ERROR_PARTIAL_COPY`, the dump is written again, up to
+    /// [`DUMP_ATTEMPTS`] times in all, each time to the emptied file.
     fn write(&self, thread_id: u32, exception: *mut EXCEPTION_POINTERS) -> Result<()> {
-        let write_dump: MiniDumpWriteDumpFn = load_minidump_write_dump()?;
+        self.write_with(load_minidump_write_dump()?, thread_id, exception)
+    }
 
+    /// Writes the dump like [`Self::write()`], with `write_dump` in place of `MiniDumpWriteDump()`.
+    fn write_with(
+        &self,
+        write_dump: MiniDumpWriteDumpFn,
+        thread_id: u32,
+        exception: *mut EXCEPTION_POINTERS,
+    ) -> Result<()> {
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory).map_err(|error| {
                 anyhow::anyhow!("failed to create {} (error={error})", directory.display())
             })?;
         }
-        let file: File = OpenOptions::new()
+        let mut file: File = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&self.path)
@@ -257,21 +277,45 @@ impl MiniDumpWriter {
             &exception_info
         };
 
-        // SAFETY: the process and file handles are valid, and `exception_info` is either null or
-        // points to exception information that is valid for the duration of the call.
-        unsafe {
-            write_dump(
-                GetCurrentProcess(),
-                GetCurrentProcessId(),
-                HANDLE(file.as_raw_handle()),
-                DUMP_TYPE,
-                exception_info,
-                ptr::null(),
-                ptr::null(),
-            )
+        let mut attempt: u32 = 1;
+        loop {
+            // SAFETY: the process and file handles are valid, and `exception_info` is either null
+            // or points to exception information that is valid for the duration of the call.
+            let result: ::windows::core::Result<()> = unsafe {
+                write_dump(
+                    GetCurrentProcess(),
+                    GetCurrentProcessId(),
+                    HANDLE(file.as_raw_handle()),
+                    DUMP_TYPE,
+                    exception_info,
+                    ptr::null(),
+                    ptr::null(),
+                )
+            }
+            .ok();
+            let Err(error) = result else {
+                return Ok(());
+            };
+            if error.code() != ERROR_PARTIAL_COPY.to_hresult() || attempt >= DUMP_ATTEMPTS {
+                anyhow::bail!(
+                    "failed to write {} (attempts={attempt}, error={error})",
+                    self.path.display()
+                );
+            }
+
+            attempt += 1;
+            warn!(
+                "write_with(): retrying dump (path={}, attempt={attempt}, error={error})",
+                self.path.display()
+            );
+            // `MiniDumpWriteDump()` does not truncate the file, so data that the failed attempt
+            // wrote past the end of the next dump would remain.
+            file.set_len(0)
+                .and_then(|()| file.rewind())
+                .map_err(|error| {
+                    anyhow::anyhow!("failed to empty {} (error={error})", self.path.display())
+                })?;
         }
-        .ok()
-        .map_err(|error| anyhow::anyhow!("failed to write {} (error={error})", self.path.display()))
     }
 }
 
