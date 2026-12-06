@@ -79,7 +79,11 @@ fn assert_coherent(mount: &mut Mount, paths: &[&str]) {
     for name in paths {
         let checked: FatResolvedPath = path(name);
         let expected: Result<Stat, Fat32Error> = uncached(mount, &checked);
-        assert_eq!(mount.stat(&checked), expected, "{name:?} should be answered like the filesystem");
+        assert_eq!(
+            mount.stat(&checked),
+            expected,
+            "{name:?} should be answered like the filesystem"
+        );
     }
 }
 
@@ -95,10 +99,16 @@ fn stat_reports_metadata_and_absence() {
     let mut test: TestMount = TestMount::new(false);
 
     for _ in 0..2 {
-        let file: Stat = test.mount.stat(&path("file.txt")).expect("file should exist");
+        let file: Stat = test
+            .mount
+            .stat(&path("file.txt"))
+            .expect("file should exist");
         assert_eq!(file.size(), 5, "file size should be reported");
         assert!(!file.is_dir(), "file should not be a directory");
-        let dir: Stat = test.mount.stat(&path("dir")).expect("directory should exist");
+        let dir: Stat = test
+            .mount
+            .stat(&path("dir"))
+            .expect("directory should exist");
         assert!(dir.is_dir(), "directory should be reported as such");
         assert_eq!(
             test.mount.stat(&path("missing")),
@@ -112,7 +122,13 @@ fn stat_reports_metadata_and_absence() {
         );
         assert_coherent(
             &mut test.mount,
-            &["file.txt", "dir", "missing", "dir/missing", "file.txt/child"],
+            &[
+                "file.txt",
+                "dir",
+                "missing",
+                "dir/missing",
+                "file.txt/child",
+            ],
         );
     }
 }
@@ -245,7 +261,11 @@ fn stat_follows_unlink() {
 fn stat_follows_directory_changes() {
     let mut test: TestMount = TestMount::new(false);
     assert_eq!(size(&mut test.mount, "made"), Err(Fat32Error::NotFound));
-    assert!(test.mount.stat(&path("dir")).expect("directory should exist").is_dir());
+    assert!(test
+        .mount
+        .stat(&path("dir"))
+        .expect("directory should exist")
+        .is_dir());
 
     test.mount
         .fat()
@@ -256,7 +276,11 @@ fn stat_follows_directory_changes() {
         .rmdir(&path("dir"))
         .expect("rmdir should succeed");
 
-    assert!(test.mount.stat(&path("made")).expect("created directory should exist").is_dir());
+    assert!(test
+        .mount
+        .stat(&path("made"))
+        .expect("created directory should exist")
+        .is_dir());
     assert_eq!(size(&mut test.mount, "dir"), Err(Fat32Error::NotFound));
     assert_coherent(&mut test.mount, &["made", "dir"]);
 }
@@ -265,7 +289,10 @@ fn stat_follows_directory_changes() {
 #[test]
 fn stat_follows_set_times() {
     let mut test: TestMount = TestMount::new(false);
-    let before: Stat = test.mount.stat(&path("file.txt")).expect("file should exist");
+    let before: Stat = test
+        .mount
+        .stat(&path("file.txt"))
+        .expect("file should exist");
     assert_ne!(before.mtime(), FILE_TIME, "file should not already have the time to set");
 
     test.mount
@@ -273,7 +300,10 @@ fn stat_follows_set_times() {
         .set_times(&path("file.txt"), Some(FILE_TIME), Some(FILE_TIME))
         .expect("set_times should succeed");
 
-    let after: Stat = test.mount.stat(&path("file.txt")).expect("file should exist");
+    let after: Stat = test
+        .mount
+        .stat(&path("file.txt"))
+        .expect("file should exist");
     assert_eq!(after.mtime(), FILE_TIME, "the new modification time should be reported");
     assert_coherent(&mut test.mount, &["file.txt"]);
 }
@@ -286,7 +316,11 @@ fn readonly_stat_reports_metadata_and_absence() {
 
     for _ in 0..2 {
         assert_eq!(size(&mut test.mount, "file.txt"), Ok(5));
-        assert!(test.mount.stat(&path("dir")).expect("directory should exist").is_dir());
+        assert!(test
+            .mount
+            .stat(&path("dir"))
+            .expect("directory should exist")
+            .is_dir());
         assert_eq!(size(&mut test.mount, "missing"), Err(Fat32Error::NotFound));
         assert_coherent(&mut test.mount, &["file.txt", "dir", "missing"]);
     }
@@ -551,11 +585,17 @@ fn has_non_directory_ancestor_follows_changes() {
 
     let mut test: TestMount = TestMount::new(false);
     for _ in 0..2 {
-        assert!(test.mount.has_non_directory_ancestor(&path("file.txt/child")));
-        assert!(test.mount.has_non_directory_ancestor(&path("file.txt/child/grandchild")));
+        assert!(test
+            .mount
+            .has_non_directory_ancestor(&path("file.txt/child")));
+        assert!(test
+            .mount
+            .has_non_directory_ancestor(&path("file.txt/child/grandchild")));
         assert!(!test.mount.has_non_directory_ancestor(&path("file.txt")));
         assert!(!test.mount.has_non_directory_ancestor(&path("dir/child")));
-        assert!(!test.mount.has_non_directory_ancestor(&path("missing/child")));
+        assert!(!test
+            .mount
+            .has_non_directory_ancestor(&path("missing/child")));
         assert_ancestors_coherent(&mut test.mount, &PATHS);
     }
 
@@ -569,7 +609,9 @@ fn has_non_directory_ancestor_follows_changes() {
         .mkdir(&path("file.txt"))
         .expect("mkdir should succeed");
     assert!(
-        !test.mount.has_non_directory_ancestor(&path("file.txt/child")),
+        !test
+            .mount
+            .has_non_directory_ancestor(&path("file.txt/child")),
         "a directory should not be reported"
     );
     assert_ancestors_coherent(&mut test.mount, &PATHS);
@@ -584,7 +626,8 @@ fn has_non_directory_ancestor_follows_changes() {
         .create_new(&path("file.txt"), false, true)
         .expect("create should succeed");
     assert!(
-        test.mount.has_non_directory_ancestor(&path("file.txt/child")),
+        test.mount
+            .has_non_directory_ancestor(&path("file.txt/child")),
         "a file should be reported"
     );
     assert_ancestors_coherent(&mut test.mount, &PATHS);

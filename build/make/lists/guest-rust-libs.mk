@@ -15,6 +15,7 @@ ALL_GUEST_RUST_LIBS := \
 	error \
 	fat32 \
 	fs-core \
+	hostfs-api \
 	type-safe \
 	koptions \
 	nvx \
@@ -73,4 +74,5 @@ ALL_GUEST_RUST_LIBS := \
 	mmio-tag \
 	multiimage \
 	syscall-bench-common \
+	vfs \
 	vfs-bench-common

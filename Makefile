@@ -740,41 +740,15 @@ format-check: \
 	rust-format-check \
 	python-format-check
 
-# Formats Rust code.
-rust-format: \
-	format-guest-binaries \
-	format-guest-rlibs \
-	format-guest-staticlibs \
-	format-kernel
+# Formats Rust code. rustfmt compiles nothing, so a single run covers every workspace package
+# (guest, host, and kernel crates alike) on every host and machine, and a new crate needs no list
+# entry. The per-component format targets in build/make/ remain available for direct invocation.
+rust-format:
+	$(CARGO) fmt --all
 
-ifneq ($(strip $(filter $(MACHINE),microvm)),)
-rust-format: format-host-binaries format-host-rlibs format-nanvixd format-uservm format-nanvix-test
-ifneq ($(IS_WINDOWS),yes)
-rust-format: format-nanvix-shim
-endif
-endif
-
-ifneq ($(strip $(filter $(MACHINE),microvm)),)
-rust-format: format-nanvix-bench
-endif
-
-# Checks Rust code formatting.
-rust-format-check: \
-	format-check-guest-binaries \
-	format-check-guest-rlibs \
-	format-check-guest-staticlibs \
-	format-check-kernel
-
-ifneq ($(strip $(filter $(MACHINE),microvm)),)
-rust-format-check: format-check-host-binaries format-check-host-rlibs format-check-nanvixd format-check-uservm format-check-nanvix-test
-ifneq ($(IS_WINDOWS),yes)
-rust-format-check: format-check-nanvix-shim
-endif
-endif
-
-ifneq ($(strip $(filter $(MACHINE),microvm)),)
-rust-format-check: format-check-nanvix-bench
-endif
+# Checks Rust code formatting of every workspace package (see rust-format).
+rust-format-check:
+	$(CARGO) fmt --all --check
 
 # Python lint variables
 PYTHON_VENV_DIRECTORY=$(ROOT_DIR)/.venv
