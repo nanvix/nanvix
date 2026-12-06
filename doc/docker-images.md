@@ -140,8 +140,8 @@ sudo ctr run --rm --runtime io.containerd.nanvix.v1 \
 [`scripts/docker-smoke-test.sh`](../scripts/docker-smoke-test.sh) runs these steps end to end on a
 Linux host with KVM: it builds [`docker/nanvix-hello/Dockerfile`](../docker/nanvix-hello/Dockerfile)
 with `bin/hello-rust-nostd.elf`, imports the image into containerd, runs it with the Nanvix runtime,
-and checks the output of the guest. Pass `--install` to install Docker, containerd, and the shim
-first. CI runs it nightly.
+checks the output of the guest, and checks that the shim exits once the container is removed. Pass
+`--install` to install Docker, containerd, and the shim first. CI runs it nightly.
 
 ```bash
 ./scripts/docker-smoke-test.sh --install

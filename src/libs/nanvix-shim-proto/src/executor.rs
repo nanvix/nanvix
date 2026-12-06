@@ -32,6 +32,7 @@ use containerd_shim_protos::{
     ttrpc,
 };
 use nanvix_shim_core::runtime::WorkloadRuntime;
+use tokio::sync::Notify;
 
 //==================================================================================================
 // Types
@@ -145,14 +146,23 @@ impl ShimExecutor {
         Ok(())
     }
 
-    /// Handle the `run` command: start ttrpc server with Task + Sandbox services.
+    /// Handle the `run` command: serve the Task and Sandbox services over ttrpc until a `Shutdown`
+    /// request finds no task left, or until SIGINT or SIGTERM (Ctrl+C on Windows). Then shut the
+    /// server down and remove its socket.
     pub async fn run(&mut self) -> anyhow::Result<()> {
         log::info!("[{}] shim run — starting ttrpc server", self.args.id);
+
+        // Listen for signals before serving, so that a signal cannot kill the shim before it
+        // removes its socket.
+        let mut signals: sys::ExitSignals = sys::ExitSignals::new()?;
+        let exit: Arc<Notify> = Arc::new(Notify::new());
 
         let runtime: Arc<dyn WorkloadRuntime> = self.runtime.clone();
 
         // Set up ttrpc server.
-        let mut server = self.create_ttrpc_server(runtime.clone()).await?;
+        let mut server = self
+            .create_ttrpc_server(runtime.clone(), exit.clone())
+            .await?;
 
         server.start().await?;
 
@@ -163,8 +173,10 @@ impl ShimExecutor {
 
         log::info!("[{}] waiting for shutdown signal", self.args.id);
 
-        // Wait for SIGTERM/SIGINT (Ctrl+C on Windows).
-        tokio::signal::ctrl_c().await?;
+        tokio::select! {
+            _ = exit.notified() => log::info!("[{}] shutdown requested", self.args.id),
+            signal = signals.recv() => log::info!("[{}] received {}", self.args.id, signal),
+        }
 
         log::info!("[{}] shutting down", self.args.id);
         server.shutdown().await?;
@@ -181,9 +193,12 @@ impl ShimExecutor {
     }
 
     /// Create the ttrpc server with Task and Sandbox services registered.
+    ///
+    /// The Task service notifies `exit` when the server should shut down.
     async fn create_ttrpc_server(
         &self,
         runtime: Arc<dyn WorkloadRuntime>,
+        exit: Arc<Notify>,
     ) -> anyhow::Result<ttrpc::asynchronous::Server> {
         if self.args.socket.is_empty() {
             anyhow::bail!("no socket address provided");
@@ -204,7 +219,7 @@ impl ShimExecutor {
 
         // Register Task service.
         let task_svc: Arc<dyn shim_async::Task + Send + Sync> =
-            Arc::new(NanvixTaskService::new(runtime.clone()));
+            Arc::new(NanvixTaskService::new(runtime.clone(), exit));
         let server = server.register_service(shim_async::create_task(task_svc));
 
         // Register Sandbox service.
