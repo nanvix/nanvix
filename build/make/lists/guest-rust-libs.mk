@@ -18,6 +18,7 @@ ALL_GUEST_RUST_LIBS := \
 	hostfs-api \
 	type-safe \
 	koptions \
+	no_fail \
 	nvx \
 	proc \
 	raw-array \

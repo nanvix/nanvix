@@ -13,7 +13,7 @@ homepage.workspace = true
 [dependencies]
 
 [features]
-default = ["std"]
+default = []
 std = []
 
 [lints]
