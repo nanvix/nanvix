@@ -12,6 +12,13 @@ extern void test_mmap_munmap(void);
 // Tests whether `munmap()` releases memory, so that later calls to `mmap()` can reuse it.
 extern void test_mmap_munmap_reclaim(void);
 
+// Tests whether `munmap()` unmaps part of a mapping, or several mappings, and nothing else.
+extern void test_munmap_partial(void);
+
+// Tests whether `mprotect()` changes the protection of part of a mapping, or of several mappings,
+// and of nothing else.
+extern void test_mprotect_partial(void);
+
 // Tests whether we can advise the system about the use of mapped memory with `madvise()`.
 extern void test_madvise(void);
 

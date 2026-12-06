@@ -8,6 +8,8 @@
 use crate::{
     safe::mem::segment::MemorySegment,
     sys::mman::{
+        bindings::is_lock_range_mapped,
+        segments::split_range,
         syscalls::MMAP_SEGMENTS,
         MemoryMapProtectionFlags,
     },
@@ -38,23 +40,19 @@ use ::sys::{
 ///
 /// # Description
 ///
-/// Changes the protection of a memory segment.
+/// Changes the protection of the pages of a range of memory. Mappings that lie partly in the range
+/// keep the protection of their pages outside of it.
 ///
 /// # Parameters
 ///
-/// - `base`: Base address of the memory segment.
-/// - `len`: Length of the memory segment.
+/// - `base`: Base address of the range.
+/// - `len`: Length of the range, which is rounded up to a multiple of the page size.
 /// - `prot`: New protection flags.
 ///
 /// # Returns
 ///
 /// On success, this function returns empty. On failure, it returns an `Error` indicating the reason
-/// for the failure.
-///
-/// # Known Limitations
-///
-/// - Partial protection changes are not supported. If the requested length is less than the
-///   segment's capacity, the entire segment's protection will be changed.
+/// for the failure. If a page of the range is not mapped, no protection is changed.
 ///
 pub fn mprotect(
     base: VirtualAddress,
@@ -77,8 +75,15 @@ pub fn mprotect(
         return Err(Error::new(ErrorCode::InvalidArgument, reason));
     }
 
-    // Check if end address is invalid.
-    let end: VirtualAddress = match base.into_raw_value().checked_add(len) {
+    // Check if length is zero, so that the range has no pages.
+    if len == 0 {
+        return Ok(());
+    }
+
+    // Check if end address is invalid. The protection of every page that the range touches changes.
+    let end: VirtualAddress = match ::sys::mm::align_up(len, PAGE_ALIGNMENT)
+        .and_then(|len| base.into_raw_value().checked_add(len))
+    {
         Some(end) if end > USER_MMAP_END_RAW => {
             let reason: &'static str = "invalid end address";
             ::syslog::warn!("mprotect(): {reason} (base={base:?}, len={len}, prot={prot:?})");
@@ -92,67 +97,43 @@ pub fn mprotect(
         Some(end) => VirtualAddress::from_raw_value(end),
     };
 
-    // Check if length is page-aligned.
-    if !len.is_multiple_of(usize::from(PAGE_ALIGNMENT)) {
-        let reason: &'static str = "length is not page-aligned";
-        ::syslog::warn!("mprotect(): {reason} (base={base:?}, len={len}, prot={prot:?})");
-        return Err(Error::new(ErrorCode::InvalidArgument, reason));
-    }
-
     // Lock the segments map.
     let mut segments: MutexGuard<'_, BTreeMap<VirtualAddress, MemorySegment>> =
         MMAP_SEGMENTS.lock();
 
-    // Find the segment that contains the base address.
-    let segment_base: Option<VirtualAddress> =
+    // Check if every page of the range is mapped, before changing the protection of any of them.
+    // Only the segment that contains `base`, if any, and the segments that start in the range can
+    // cover it.
+    let first: VirtualAddress = segments
+        .range(..=base)
+        .next_back()
+        .map_or(base, |(segment_base, _)| *segment_base);
+    let mapped: bool = is_lock_range_mapped(
+        base.into_raw_value(),
+        end.into_raw_value() - base.into_raw_value(),
         segments
-            .range(..=base)
-            .next_back()
-            .and_then(|(seg_base, segment)| {
-                let seg_end: Option<VirtualAddress> = seg_base
-                    .into_raw_value()
-                    .checked_add(segment.capacity())
-                    .map(VirtualAddress::from_raw_value);
-                match seg_end {
-                    Some(seg_end_addr) => {
-                        if base >= *seg_base && end <= seg_end_addr {
-                            Some(*seg_base)
-                        } else {
-                            None
-                        }
-                    },
-                    // Overflow occurred, treat as not found.
-                    None => None,
-                }
-            });
-
-    match segment_base {
-        Some(segment_base) => {
-            let segment: &mut MemorySegment = if let Some(segment) = segments.get_mut(&segment_base)
-            {
-                segment
-            } else {
-                let reason: &'static str = "memory segment not found";
-                ::syslog::warn!("mprotect(): {reason} (base={base:?}, len={len}, prot={prot:?})");
-                return Err(Error::new(ErrorCode::OutOfMemory, reason));
-            };
-
-            // Check for partial mapping.
-            if segment.capacity() != len || segment.base() != base {
-                ::syslog::warn!(
-                    "mprotect(): partial mapping of segment (base={base:?}, len={len}, \
-                     prot={prot:?})"
-                );
-
-                // TODO (#992): split the segment and change protection only for the requested part.
-            }
-
-            segment.set_protection(prot.into())
-        },
-        None => {
-            let reason: &'static str = "memory segment not found";
-            ::syslog::warn!("mprotect(): {reason} (base={base:?}, len={len}, prot={prot:?})");
-            Err(Error::new(ErrorCode::OutOfMemory, reason))
-        },
+            .range(first..end)
+            .map(|(segment_base, segment)| (segment_base.into_raw_value(), segment.capacity())),
+    );
+    if !mapped {
+        let reason: &'static str = "memory range is not mapped";
+        ::syslog::warn!("mprotect(): {reason} (base={base:?}, len={len}, prot={prot:?})");
+        return Err(Error::new(ErrorCode::OutOfMemory, reason));
     }
+
+    // Split the segments that lie partly in the range, so that the protection of whole segments
+    // changes.
+    if let Err(error) = split_range(&mut segments, base, end) {
+        ::syslog::warn!(
+            "mprotect(): failed to split range (base={base:?}, len={len}, prot={prot:?}, \
+             error={error:?})"
+        );
+        return Err(error);
+    }
+
+    for (_, segment) in segments.range_mut(base..end) {
+        segment.set_protection(prot.into())?;
+    }
+
+    Ok(())
 }

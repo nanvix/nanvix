@@ -5,7 +5,10 @@
 // Imports
 //==================================================================================================
 
-use crate::safe::mem::segment::MemorySegment;
+use crate::{
+    safe::mem::segment::MemorySegment,
+    sys::mman::segments::Segment,
+};
 use ::alloc::collections::BTreeMap;
 use ::spin::{
     Lazy,
@@ -46,9 +49,29 @@ pub use ::sysalloc::vaddr::reserve as mmap_reserve;
 // Global Variables
 //==================================================================================================
 
-/// Map of memory segments that are currently mapped, keyed by base address.
+/// Map of memory segments that are currently mapped, keyed by base address. Segments do not
+/// overlap, and each page that `mmap()` mapped and that is not unmapped yet is owned by exactly one
+/// segment.
 static MMAP_SEGMENTS: Lazy<Mutex<BTreeMap<VirtualAddress, MemorySegment>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
+
+//==================================================================================================
+// Trait Implementations
+//==================================================================================================
+
+impl Segment for MemorySegment {
+    fn base(&self) -> VirtualAddress {
+        MemorySegment::base(self)
+    }
+
+    fn capacity(&self) -> usize {
+        MemorySegment::capacity(self)
+    }
+
+    fn split_off(&mut self, at: VirtualAddress) -> Result<Self, Error> {
+        MemorySegment::split_off(self, at)
+    }
+}
 
 //==================================================================================================
 // Standalone Functions
