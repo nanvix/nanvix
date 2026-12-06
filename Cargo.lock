@@ -3713,6 +3713,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-rust-pipe-write-drop"
+version = "0.24.234"
+dependencies = [
+ "config",
+ "libc_string",
+ "nvx",
+ "nvx-crt0",
+ "sys",
+ "sysalloc",
+ "sysapi",
+ "syscall",
+ "syslog",
+]
+
+[[package]]
 name = "test-rust-setenv"
 version = "0.24.235"
 dependencies = [

@@ -50,6 +50,17 @@ use ::sysapi::{
 /// Maximum time a VFS write waits for its server-side bulk pull.
 const BULK_PUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Maximum number of times a write request that vfsd dropped is submitted again.
+///
+/// vfsd waits a bounded time for the payload of a write request, and drops the request without a
+/// response when that pull times out: the caller was preempted for longer than that wait between
+/// sending the request and registering its push, or the request waited behind other work in vfsd
+/// for longer than [`BULK_PUSH_TIMEOUT`]. Either way, the push of the caller times out. Each
+/// dropped attempt costs the caller [`BULK_PUSH_TIMEOUT`] and vfsd a pull timeout, so a write that
+/// vfsd keeps dropping fails with [`ErrorCode::OperationTimedOut`] after four attempts, about four
+/// seconds.
+const MAX_DROPPED_WRITE_RETRIES: usize = 3;
+
 /// Backend routing and interruption policy for one write operation.
 #[derive(Clone, Copy)]
 struct WriteBackend {
@@ -58,13 +69,15 @@ struct WriteBackend {
     push_pid: ProcessIdentifier,
     push_tid: ThreadIdentifier,
     cancel_pipe_on_interrupt: bool,
+    /// Whether a push that times out means that vfsd dropped the request without accepting any
+    /// byte, so that the request may be submitted again.
+    resubmit_dropped: bool,
 }
 
 ///
 /// # Description
 ///
-/// Writes a single scatter/gather chunk to a file descriptor via IKC. Sends a WriteRequest,
-/// pushes the chunk data, and receives the WriteResponse.
+/// Sends a write request for `chunk` and pushes the chunk as its payload.
 ///
 /// # Parameters
 ///
@@ -76,16 +89,16 @@ struct WriteBackend {
 ///
 /// # Returns
 ///
-/// Returns the number of bytes written and whether a signal interrupted the operation. An
-/// interruption with no progress returns an error instead.
+/// Returns the token of the request and the outcome of the push. A caught signal delivered since
+/// the operation began fails the call with `Interrupted` before any request is sent.
 ///
-fn write_chunk(
+fn submit_chunk(
     tid: ThreadIdentifier,
     fd: RawFileDescriptor,
     chunk: &[u8],
     backend: WriteBackend,
     initial_epoch: &mut Option<u32>,
-) -> Result<(c_size_t, bool), Error> {
+) -> Result<(RequestToken, Result<(), Error>), Error> {
     let signal_mask: Option<crate::rpc::SignalMaskGuard> =
         if backend.push_pid == ProcessIdentifier::KERNEL {
             None
@@ -123,6 +136,75 @@ fn write_chunk(
         ),
     };
     drop(signal_mask);
+    Ok((token, push_result))
+}
+
+///
+/// # Description
+///
+/// Writes a single scatter/gather chunk to a file descriptor via IKC. Sends a WriteRequest,
+/// pushes the chunk data, and receives the WriteResponse. A request that vfsd dropped without
+/// accepting any byte is submitted again, at most [`MAX_DROPPED_WRITE_RETRIES`] times.
+///
+/// # Parameters
+///
+/// - `tid`: Thread identifier of the calling thread.
+/// - `fd`: File descriptor.
+/// - `chunk`: Byte slice to write.
+/// - `backend`: Destination and cancellation policy.
+/// - `initial_epoch`: Signal epoch retained across requests in this operation.
+///
+/// # Returns
+///
+/// Returns the number of bytes written and whether a signal interrupted the operation. An
+/// interruption with no progress returns an error instead.
+///
+fn write_chunk(
+    tid: ThreadIdentifier,
+    fd: RawFileDescriptor,
+    chunk: &[u8],
+    backend: WriteBackend,
+    initial_epoch: &mut Option<u32>,
+) -> Result<(c_size_t, bool), Error> {
+    let mut retries: usize = 0;
+    let (token, push_result): (RequestToken, Result<(), Error>) = loop {
+        let (token, push_result): (RequestToken, Result<(), Error>) =
+            submit_chunk(tid, fd, chunk, backend, initial_epoch)?;
+        match push_result {
+            // The push timed out, so no pull took the payload: the kernel withdraws a push whose
+            // wait expires, and a pull matches only a push whose owner still waits. Every write
+            // handler of vfsd takes the payload through such a pull, before it touches the
+            // descriptor, and drops the request without a response when the pull times out. The
+            // pull is tagged with the identifier of this request, and the next attempt pushes with
+            // a new one, so vfsd never accepts any byte of this attempt, and submitting the request
+            // again cannot duplicate bytes. The next attempt blocks signals again, so a caught
+            // signal delivered meanwhile ends the operation instead, as it does between chunks.
+            // Non-blocking descriptors are no exception: the dropped attempt never reached the
+            // descriptor, and vfsd answers the next one with `TryAgain`, without parking it, if it
+            // would block. Only the wait for vfsd to serve the request repeats.
+            Err(error)
+                if error.code == ErrorCode::OperationTimedOut && backend.resubmit_dropped =>
+            {
+                if retries == MAX_DROPPED_WRITE_RETRIES {
+                    // As before a resubmission, a caught signal delivered while the attempt waited
+                    // ends the operation with `Interrupted` instead.
+                    drop(crate::rpc::SignalMaskGuard::block_all_since(initial_epoch)?);
+                    ::syslog::warn!(
+                        "write_chunk(): vfsd dropped every attempt (fd={fd}, attempts={})",
+                        retries + 1
+                    );
+                    return Err(error);
+                }
+                retries += 1;
+                ::syslog::warn!(
+                    "write_chunk(): vfsd dropped the request, submitting it again (fd={fd}, \
+                     request_id={}, retry={retries})",
+                    token.identifier().raw()
+                );
+            },
+            push_result => break (token, push_result),
+        }
+    };
     match push_result {
         Ok(()) => {},
         Err(error) if error.code == ErrorCode::Interrupted && backend.cancel_pipe_on_interrupt => {
@@ -270,7 +352,9 @@ fn cancelled_write_result(
 ///
 /// Upon successful completion, the `write()` system call returns the number of bytes written.
 /// A caught signal ends the write with the count already accepted, or `Interrupted` if no bytes
-/// were accepted. Otherwise, it returns an error.
+/// were accepted. A request that vfsd dropped without accepting any byte is submitted again, a
+/// bounded number of times, before the write fails with `OperationTimedOut`. Otherwise, it returns
+/// an error.
 ///
 pub fn write(fd: RawFileDescriptor, buffer: &[u8]) -> Result<c_size_t, Error> {
     // Skip logging for stdout and stderr to avoid spamming the output.
@@ -302,6 +386,7 @@ pub fn write(fd: RawFileDescriptor, buffer: &[u8]) -> Result<c_size_t, Error> {
                     push_pid: ProcessIdentifier::KERNEL,
                     push_tid: ThreadIdentifier::KERNEL,
                     cancel_pipe_on_interrupt: false,
+                    resubmit_dropped: false,
                 },
             )
         },
@@ -315,6 +400,7 @@ pub fn write(fd: RawFileDescriptor, buffer: &[u8]) -> Result<c_size_t, Error> {
                 push_pid: crate::VFS_PUSH_PULL_PID,
                 push_tid: crate::VFS_PUSH_PULL_TID,
                 cancel_pipe_on_interrupt: true,
+                resubmit_dropped: true,
             },
         ),
         // stdin, sockets, and unroutable descriptors are not writable here.

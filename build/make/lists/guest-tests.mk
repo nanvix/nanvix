@@ -38,6 +38,7 @@ ALL_GUEST_TESTS := \
 	test-rust-execv-target \
 	test-rust-execv-big-target \
 	test-rust-pipe-dup2 \
+	test-rust-pipe-write-drop \
 	test-rust-fork-exec-vfsd-test \
 	test-rust-fork-exec-vfsd-target \
 	test-rust-fork-exec-write-test \

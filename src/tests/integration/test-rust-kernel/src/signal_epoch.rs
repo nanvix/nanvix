@@ -80,7 +80,7 @@ extern "C" fn worker(_arg: usize) -> usize {
     }
 }
 
-fn with_worker(
+pub(crate) fn with_worker(
     entry: extern "C" fn(usize) -> usize,
     arg: usize,
     operation: impl FnOnce(ThreadIdentifier) -> Result<(), Error>,
