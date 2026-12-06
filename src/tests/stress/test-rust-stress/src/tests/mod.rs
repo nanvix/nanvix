@@ -13,6 +13,7 @@ mod heap_max_capacity;
 mod heap_reclaim;
 mod heap_shrink;
 mod kcall_hammer;
+mod large_thread_stacks;
 mod memory_mapping_storm;
 mod mmap_rapid_cycle;
 mod mutex_churn;
@@ -55,6 +56,7 @@ pub fn run_all() -> Result<(), Error> {
     kcall_hammer::run()?;
     scheduler_pressure::run()?;
     scoreboard_backpressure::run()?;
+    large_thread_stacks::run()?;
     heap_reclaim::run()?;
     // Runs before heap_max_capacity, which leaves the heap committed close to its capacity, so that
     // the heap still grows by chunks before it gets close to its capacity here.
