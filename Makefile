@@ -1071,7 +1071,7 @@ run-unit-tests: test-nanvix-bench test-nanvixd
 ifeq ($(IS_WINDOWS),yes)
 run-unit-tests: test-uservm test-nanvix-test test-host-rlib-build-utils test-host-rlib-networkd
 else
-run-unit-tests: test-host-rlibs
+run-unit-tests: test-host-rlibs test-nanvix-shim
 endif
 endif
 
