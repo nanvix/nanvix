@@ -1,7 +1,15 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-use super::start_response;
+use super::{
+    info,
+    start_response,
+};
+use containerd_shim_protos::types::introspection::RuntimeInfo;
+use protobuf::{
+    well_known_types::any::Any,
+    Message,
+};
 
 #[cfg(unix)]
 use super::ShimExecutor;
@@ -49,6 +57,36 @@ fn start_response_announces_task_api_version() {
         assert_eq!(response["address"], address);
         assert_eq!(response["protocol"], "ttrpc");
     }
+}
+
+/// `-info` writes a `RuntimeInfo` that names the runtime as containerd does, and echoes the
+/// runtime options that containerd passes, if any.
+#[test]
+fn info_writes_runtime_info() {
+    let mut options: Any = Any::new();
+    options.type_url = "containerd.runc.v1.Options".to_string();
+    options.value = b"options".to_vec();
+    let encoded: Vec<u8> = options
+        .write_to_bytes()
+        .expect("failed to encode the options");
+
+    for (input, expected) in [(Vec::new(), None), (encoded, Some(options))] {
+        let mut output: Vec<u8> = Vec::new();
+        info(&mut input.as_slice(), &mut output).expect("info failed");
+
+        let runtime_info: RuntimeInfo =
+            RuntimeInfo::parse_from_bytes(&output).expect("output is not a RuntimeInfo");
+        assert_eq!(runtime_info.name, "io.containerd.nanvix.v1");
+        assert_eq!(runtime_info.version.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(runtime_info.options.into_option(), expected);
+    }
+}
+
+/// `-info` fails on runtime options that are not a protobuf `Any`.
+#[test]
+fn info_rejects_malformed_options() {
+    let mut output: Vec<u8> = Vec::new();
+    assert!(info(&mut [0xff_u8].as_slice(), &mut output).is_err());
 }
 
 /// Exit status of the workload of [`ExitedRuntime`].

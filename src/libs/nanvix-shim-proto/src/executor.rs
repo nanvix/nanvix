@@ -12,7 +12,10 @@
 //==================================================================================================
 
 use std::{
-    io::Write,
+    io::{
+        Read,
+        Write,
+    },
     path::{
         Path,
         PathBuf,
@@ -30,9 +33,24 @@ use containerd_shim_protos::{
     sandbox_async,
     shim_async,
     ttrpc,
+    types::introspection::{
+        RuntimeInfo,
+        RuntimeVersion,
+    },
 };
 use nanvix_shim_core::runtime::WorkloadRuntime;
+use protobuf::{
+    well_known_types::any::Any,
+    Message,
+};
 use tokio::sync::Notify;
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Name under which containerd knows the runtime of the shim (`ctr run --runtime`).
+const RUNTIME_NAME: &str = "io.containerd.nanvix.v1";
 
 //==================================================================================================
 // Types
@@ -132,7 +150,6 @@ impl ShimExecutor {
         }
 
         // Build and write a DeleteResponse protobuf to stdout.
-        use protobuf::Message;
         let mut resp = containerd_shim_protos::api::DeleteResponse::new();
         resp.exit_status = 128 + 9; // SIGKILL
         let mut ts = protobuf::well_known_types::timestamp::Timestamp::new();
@@ -234,6 +251,38 @@ impl ShimExecutor {
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+/// Handle the `-info` command: read the runtime options that containerd passes (a protobuf `Any`,
+/// or nothing) from `input`, and write the information of the runtime (a protobuf
+/// `containerd.types.RuntimeInfo`) to `output`.
+///
+/// The information names the runtime and its version, and echoes the runtime options back, as the
+/// runc shim does.
+///
+/// # Errors
+///
+/// Fails if the runtime options cannot be read or decoded, or if the information cannot be written.
+pub fn info(input: &mut impl Read, output: &mut impl Write) -> anyhow::Result<()> {
+    let mut options: Vec<u8> = Vec::new();
+    input.read_to_end(&mut options)?;
+
+    let mut version: RuntimeVersion = RuntimeVersion::new();
+    version.version = env!("CARGO_PKG_VERSION").to_string();
+
+    let mut info: RuntimeInfo = RuntimeInfo::new();
+    info.name = RUNTIME_NAME.to_string();
+    info.version = Some(version).into();
+    if !options.is_empty() {
+        let options: Any = Any::parse_from_bytes(&options)
+            .map_err(|e| anyhow::anyhow!("failed to decode runtime options: {e}"))?;
+        info.options = Some(options).into();
+    }
+
+    output.write_all(&info.write_to_bytes()?)?;
+    output.flush()?;
+
+    Ok(())
+}
 
 /// Build the reply to the `start` command: the bootstrap parameters (in JSON) with which containerd
 /// connects to the shim.
