@@ -8,6 +8,8 @@ This guide shows how to build and run OCI container images for Nanvix workloads.
 ## Prerequisites
 
 - Docker installed (see [setup](setup.md))
+- containerd 2.0 or later, whose task API the shim serves (`scripts/install-containerd.sh` installs
+  it along with Docker)
 - Nanvix built — application binaries (`.elf`) available (see [build](build-linux.md))
 - The shim installed and configured (see [run-linux.md](run-linux.md))
 
@@ -129,6 +131,18 @@ sudo ctr run --rm --runtime io.containerd.nanvix.v1 \
 
 > **Note:** `ctr run` does not propagate Docker `LABEL` directives into the OCI runtime spec
 > automatically. You must pass `com.nanvix.*` annotations via `--label` flags.
+
+## Smoke Test
+
+[`scripts/docker-smoke-test.sh`](../scripts/docker-smoke-test.sh) runs these steps end to end on a
+Linux host with KVM: it builds [`docker/nanvix-hello/Dockerfile`](../docker/nanvix-hello/Dockerfile)
+with `bin/hello-rust-nostd.elf`, imports the image into containerd, runs it with the Nanvix runtime,
+and checks the output of the guest. Pass `--install` to install Docker, containerd, and the shim
+first. CI runs it nightly.
+
+```bash
+./scripts/docker-smoke-test.sh --install
+```
 
 ## Further Reading
 
