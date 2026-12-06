@@ -372,11 +372,13 @@ ALL_GUEST_BINARIES += $(ALL_GUEST_TESTS)
 ALL_WASM_BINARIES := echo-wasm-rust hello-wasm noop-wasm-rust
 
 ALL_HOST_RUST_LIBS := \
-	hostfsd hwloc multibin multiimage net-backend profiler \
+	build-utils hostfsd hwloc multibin multiimage net-backend networkd profiler \
 	nanvix nanvix-http nanvix-sandbox-config \
 	nanvix-terminal syscomm user-vm-api
 # Host rlibs excluded on Windows:
 #  - syscomm: test code references cfg(unix)-gated SocketAddr::Unix variant.
+# networkd stays: its Linux-only modules (framing, epoll), their tests, and their dependencies are
+# gated on target_os = "linux", so the rest of the crate is checked, linted, and tested on Windows.
 ifeq ($(IS_WINDOWS),yes)
 WINDOWS_EXCLUDED_HOST_RLIBS := syscomm
 ALL_HOST_RUST_LIBS := $(filter-out $(WINDOWS_EXCLUDED_HOST_RLIBS),$(ALL_HOST_RUST_LIBS))
@@ -1067,7 +1069,7 @@ run-unit-tests: test-nanvix-bench test-nanvixd
 
 # On Windows, test selected host components (other host rlibs have Unix-only test dependencies).
 ifeq ($(IS_WINDOWS),yes)
-run-unit-tests: test-uservm test-nanvix-test
+run-unit-tests: test-uservm test-nanvix-test test-host-rlib-build-utils test-host-rlib-networkd
 else
 run-unit-tests: test-host-rlibs
 endif

@@ -97,10 +97,13 @@ These run on the host system and are compiled with the host Rust build command
 4. Add the crate to the workspace `[workspace.dependencies]` section once another workspace crate
    depends on it. Cargo warns about `[workspace.dependencies]` entries that no member inherits.
 
-5. Add the library name to the appropriate list in the
-   `Makefile`:
-   - Guest: `ALL_GUEST_RUST_LIBS` (and optionally `ALL_GUEST_RUST_LIBS_TEST_LIST`).
-   - Host: `ALL_HOST_RUST_LIBS`.
+5. Add the library name to the list that matches how it is built. `check`, `lint-check`, and
+   `run-unit-tests` cover only listed crates: a crate that is only a dependency of a listed one
+   is checked and linted only indirectly, and its unit tests never run.
+   - Guest: `ALL_GUEST_RUST_LIBS` (`build/make/lists/guest-rust-libs.mk`). If the library has
+     unit tests, or host crates use it with the `std` feature, also add it to
+     `ALL_GUEST_RUST_LIBS_TEST_LIST` (`build/make/lists/guest-rust-libs-test-list.mk`).
+   - Host: `ALL_HOST_RUST_LIBS` (`Makefile`).
 
 6. Add the copyright header to all source files.
 

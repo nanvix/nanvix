@@ -44,6 +44,10 @@ events/messages.
 # Guest daemons: GUEST_CARGO_BUILD_CMD.
 ```
 
+Host-side daemons that the UserVM links in-process (`hostfsd`, `networkd`) are host libraries:
+list them in `ALL_HOST_RUST_LIBS` (`Makefile`), so that `check`, `lint-check`, and
+`run-unit-tests` cover them.
+
 ## Creating a New Guest Daemon
 
 1. Create directory at `src/daemons/<name>/`.
