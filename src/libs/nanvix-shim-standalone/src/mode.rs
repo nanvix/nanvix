@@ -43,7 +43,10 @@ use chrono::{
     DateTime,
     Utc,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{
+    watch,
+    Mutex,
+};
 
 use nanvix_shim_core::{
     config::NanvixRuntimeConfig,
@@ -70,6 +73,11 @@ const HTTP_TIMEOUT_SECS: u64 = 60;
 /// Timeout for waiting for nanvixd HTTP server to become ready (in seconds).
 const SERVER_READY_TIMEOUT_SECS: u64 = 30;
 
+/// Exit status reported for a workload whose exit status is unknown: the VM failed, or the exit
+/// status of the guest is lost (see [`ExitState`]). containerd reports the same value for a process
+/// whose exit status it cannot determine (`UnknownExitStatus`).
+const UNKNOWN_EXIT_STATUS: u32 = 255;
+
 //==================================================================================================
 // Types
 //==================================================================================================
@@ -95,8 +103,8 @@ pub struct StandaloneRuntime {
     /// The user_vm_id returned by nanvixd's NEW response.
     user_vm_id: Mutex<Option<u64>>,
     ramfs_image: Mutex<Option<PathBuf>>,
-    exit_result: tokio::sync::watch::Sender<Option<u32>>,
-    exit_rx: Mutex<tokio::sync::watch::Receiver<Option<u32>>>,
+    exit_result: tokio::sync::watch::Sender<ExitState>,
+    exit_rx: Mutex<tokio::sync::watch::Receiver<ExitState>>,
 }
 
 /// Internal state after prepare() — everything needed to launch an application.
@@ -107,6 +115,35 @@ struct PreparedSandbox {
     _ramfs_image: Option<PathBuf>,
 }
 
+/// Exit status of the workload, as the shim collects it from nanvixd.
+///
+/// nanvixd replies with the exit status of the guest only to the KILL request that takes the VM, and
+/// rejects the other ones. The exit status of the workload is thus known once nanvixd replies with
+/// the exit status of the guest, or once that one is lost: a KILL request was rejected or failed, or
+/// nanvixd exited, and no KILL request is in flight that could still take the VM. It is then
+/// [`UNKNOWN_EXIT_STATUS`]. A KILL request that nanvixd rejects while another one waits for the VM
+/// thus leaves the exit status unknown. KILL requests end once the VM or nanvixd exits, so the exit
+/// status is then known, and it never changes afterwards.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ExitState {
+    /// Exit status of the workload, once known.
+    exit_status: Option<u32>,
+    /// Number of KILL requests in flight (see [`KillRequest`]).
+    pending: usize,
+    /// Whether a KILL request was rejected or failed, or nanvixd exited.
+    failed: bool,
+}
+
+/// KILL request in flight, which may take the VM (see [`ExitState`]).
+///
+/// It is in flight from its creation until it is dropped: once it gets the reply of nanvixd, or once
+/// the task that sends it is cancelled, which counts as a failure.
+struct KillRequest {
+    exit_state: watch::Sender<ExitState>,
+    /// Exit status of the guest, once nanvixd replies with it.
+    guest_exit_status: Option<u32>,
+}
+
 //==================================================================================================
 // Implementations
 //==================================================================================================
@@ -114,7 +151,7 @@ struct PreparedSandbox {
 impl StandaloneRuntime {
     /// Create a new standalone workload runtime.
     pub fn new(id: String, config: NanvixRuntimeConfig) -> Self {
-        let (exit_tx, exit_rx) = tokio::sync::watch::channel(None);
+        let (exit_tx, exit_rx) = tokio::sync::watch::channel(ExitState::default());
         Self {
             id,
             config,
@@ -153,52 +190,23 @@ impl StandaloneRuntime {
         Ok(())
     }
 
-    /// Send an HTTP POST request to nanvixd.
+    /// Send an HTTP POST request to nanvixd and return the body of its reply.
+    ///
+    /// # Errors
+    ///
+    /// Fails if nanvixd cannot be reached, or if it replies with an error status.
     async fn http_post(
         &self,
         addr: &str,
         message_type: &str,
         body: &str,
     ) -> anyhow::Result<String> {
-        use tokio::{
-            io::{
-                AsyncReadExt,
-                AsyncWriteExt,
-            },
-            net::TcpStream,
-        };
-
-        let mut stream = tokio::time::timeout(
-            std::time::Duration::from_secs(HTTP_TIMEOUT_SECS),
-            TcpStream::connect(addr),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("timeout connecting to nanvixd at {}", addr))?
-        .map_err(|e| anyhow::anyhow!("failed to connect to nanvixd at {}: {}", addr, e))?;
-
-        let request: String = format!(
-            "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-NVX-Message-Type: \
-             {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            addr,
-            message_type,
-            body.len(),
-            body
-        );
-
-        stream.write_all(request.as_bytes()).await?;
-
-        let mut response: Vec<u8> = Vec::new();
-        stream.read_to_end(&mut response).await?;
-
-        let response_str: String = String::from_utf8_lossy(&response).to_string();
-
-        // Extract the body (after the blank line separating headers from body).
-        let body_start: usize = response_str.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
-        let response_body: &str = &response_str[body_start..];
+        let response: String = http_request(addr, message_type, body).await?;
+        let (ok, response_body) = parse_http_response(&response);
 
         // Check for HTTP error status.
-        if !response_str.starts_with("HTTP/1.1 200") && !response_str.starts_with("HTTP/1.0 200") {
-            let status_line: &str = response_str.lines().next().unwrap_or("unknown");
+        if !ok {
+            let status_line: &str = response.lines().next().unwrap_or("unknown");
             anyhow::bail!("nanvixd HTTP error: {} body: {}", status_line, response_body.trim());
         }
 
@@ -239,10 +247,10 @@ impl StandaloneRuntime {
                 },
                 changed = exit_rx.changed() => {
                     if changed.is_ok() {
-                        if let Some(code) = *exit_rx.borrow() {
+                        // The watcher of nanvixd recorded its exit.
+                        if exit_rx.borrow().exit_status().is_some() {
                             anyhow::bail!(
-                                "nanvixd daemon exited (code={}) before HTTP server became ready at {}",
-                                code,
+                                "nanvixd daemon exited before HTTP server became ready at {}",
                                 addr
                             );
                         }
@@ -397,26 +405,26 @@ impl WorkloadRuntime for StandaloneRuntime {
         let exit_tx = self.exit_result.clone();
         let id_clone = self.id.clone();
         tokio::spawn(async move {
-            let exit_code: u32 = match child.wait_with_output().await {
+            match child.wait_with_output().await {
+                Ok(output) if output.status.success() => {
+                    log::info!("[{}] nanvixd daemon exited", id_clone);
+                },
                 Ok(output) => {
-                    let code: u32 = output.status.code().unwrap_or(1) as u32;
-                    if code != 0 {
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        log::error!(
-                            "[{}] nanvixd daemon exited unexpectedly (code={}): {}",
-                            id_clone,
-                            code,
-                            stderr.trim()
-                        );
-                    }
-                    code
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    log::error!(
+                        "[{}] nanvixd daemon exited unexpectedly ({}): {}",
+                        id_clone,
+                        output.status,
+                        stderr.trim()
+                    );
                 },
                 Err(e) => {
                     log::error!("[{}] failed to wait for nanvixd daemon: {}", id_clone, e);
-                    1
                 },
-            };
-            let _ = exit_tx.send(Some(exit_code));
+            }
+            // The exit status of nanvixd is not the one of the guest: for example, nanvixd exits 0
+            // when a signal shuts it down.
+            exit_tx.send_modify(ExitState::daemon_exited);
         });
 
         // Wait for the HTTP server to be ready.
@@ -477,65 +485,23 @@ impl WorkloadRuntime for StandaloneRuntime {
 
         log::info!("[{}] application spawned: user_vm_id={}", self.id, vm_id);
 
-        *self.user_vm_id.lock().await = Some(vm_id);
-
         // Spawn a background task that waits for the application to exit.
         //
         // The nanvixd HTTP API's KILL request blocks until the application exits and
         // returns its exit code. We send KILL in the background; when the app finishes
-        // naturally, KILL returns immediately with the exit code. If kill() is called
-        // explicitly first, it will set exit_result and this task becomes a no-op.
-        let exit_tx = self.exit_result.clone();
+        // naturally, KILL returns immediately with the exit code. If kill() sends its KILL
+        // request first, nanvixd rejects this one, and kill() gets the exit code. This KILL
+        // request is in flight before kill() can send one, so that the rejection of either
+        // leaves the exit status unknown while the other waits for the VM (see ExitState).
+        let collector: KillRequest = KillRequest::new(&self.exit_result);
+        *self.user_vm_id.lock().await = Some(vm_id);
+
         let id_clone = self.id.clone();
         let addr_clone = http_addr.clone();
         tokio::spawn(async move {
             // Give the app a moment to start before sending KILL.
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-
-            let kill_body: String = format!(r#"{{"user_vm_id":{{"value":{}}}}}"#, vm_id);
-
-            // Use a simple TCP request to send KILL (replicating http_post logic).
-            use tokio::io::{
-                AsyncReadExt,
-                AsyncWriteExt,
-            };
-            let request: String = format!(
-                "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: \
-                 application/json\r\nX-NVX-Message-Type: KILL\r\nContent-Length: \
-                 {}\r\nConnection: close\r\n\r\n{}",
-                addr_clone,
-                kill_body.len(),
-                kill_body
-            );
-
-            match tokio::net::TcpStream::connect(&addr_clone).await {
-                Ok(mut stream) => {
-                    let _ = stream.write_all(request.as_bytes()).await;
-                    let mut response: Vec<u8> = Vec::new();
-                    let _ = stream.read_to_end(&mut response).await;
-                    let response_str: String = String::from_utf8_lossy(&response).to_string();
-
-                    let body_start: usize =
-                        response_str.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
-                    let body: &str = &response_str[body_start..];
-
-                    let exit_code: u32 = serde_json::from_str::<serde_json::Value>(body)
-                        .ok()
-                        .and_then(|v| v["exit_code"].as_u64())
-                        .unwrap_or(0) as u32;
-
-                    log::info!("[{}] application exited (exit_code={})", id_clone, exit_code);
-                    let _ = exit_tx.send(Some(exit_code));
-                },
-                Err(e) => {
-                    log::warn!(
-                        "[{}] could not send KILL (daemon may have crashed): {}",
-                        id_clone,
-                        e
-                    );
-                    // Don't signal exit here — the daemon crash watcher will do it.
-                },
-            }
+            collector.send(&id_clone, &addr_clone, vm_id).await;
         });
 
         // Return the daemon PID as the task PID.
@@ -557,26 +523,9 @@ impl WorkloadRuntime for StandaloneRuntime {
         let vm_id = *self.user_vm_id.lock().await;
 
         if let (Some(addr), Some(id)) = (http_addr, vm_id) {
-            let kill_body: String = format!(r#"{{"user_vm_id":{{"value":{}}}}}"#, id);
-
-            match self.http_post(&addr, "KILL", &kill_body).await {
-                Ok(response) => {
-                    log::info!("[{}] KILL response: {}", self.id, response.trim());
-                    // Parse exit code from response.
-                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&response) {
-                        let exit_code: u32 = parsed["exit_code"].as_u64().unwrap_or(0) as u32;
-                        let _ = self.exit_result.send(Some(exit_code));
-                    } else {
-                        // Response wasn't valid JSON — still signal exit.
-                        let _ = self.exit_result.send(Some(0));
-                    }
-                },
-                Err(e) => {
-                    log::warn!("[{}] KILL request failed (app may have exited): {}", self.id, e);
-                    // Signal exit so wait() doesn't hang.
-                    let _ = self.exit_result.send(Some(137));
-                },
-            }
+            KillRequest::new(&self.exit_result)
+                .send(&self.id, &addr, id)
+                .await;
         } else {
             // Fall back to killing the daemon process directly.
             let mut proc_guard = self.daemon.lock().await;
@@ -593,7 +542,7 @@ impl WorkloadRuntime for StandaloneRuntime {
 
         let mut rx = self.exit_rx.lock().await.clone();
         loop {
-            if let Some(exit_code) = *rx.borrow() {
+            if let Some(exit_code) = rx.borrow().exit_status() {
                 return (exit_code, Utc::now());
             }
             if rx.changed().await.is_err() {
@@ -631,8 +580,8 @@ impl WorkloadRuntime for StandaloneRuntime {
     }
 
     async fn state(&self) -> anyhow::Result<WorkloadState> {
-        // Check if the daemon has exited (via the background wait task).
-        let exit_code = *self.exit_rx.lock().await.borrow();
+        // Check if the exit status of the workload is known (see ExitState).
+        let exit_code: Option<u32> = self.exit_rx.lock().await.borrow().exit_status();
         if let Some(code) = exit_code {
             return Ok(WorkloadState::Stopped {
                 exit_code: code,
@@ -661,3 +610,169 @@ impl WorkloadRuntime for StandaloneRuntime {
         }
     }
 }
+
+impl ExitState {
+    /// Return the exit status of the workload, once known.
+    fn exit_status(&self) -> Option<u32> {
+        self.exit_status
+    }
+
+    /// Record that a KILL request is in flight.
+    fn kill_started(&mut self) {
+        self.pending += 1;
+    }
+
+    /// Record that a KILL request ended, with the exit status of the guest if nanvixd replied with
+    /// it, or with `None` if nanvixd rejected it or could not be reached.
+    fn kill_ended(&mut self, guest_exit_status: Option<u32>) {
+        self.pending = self.pending.saturating_sub(1);
+        match guest_exit_status {
+            Some(exit_status) => self.exit_status = self.exit_status.or(Some(exit_status)),
+            None => self.failed = true,
+        }
+        self.settle();
+    }
+
+    /// Record that nanvixd exited.
+    fn daemon_exited(&mut self) {
+        self.failed = true;
+        self.settle();
+    }
+
+    /// Make the exit status [`UNKNOWN_EXIT_STATUS`] if the exit status of the guest is lost.
+    fn settle(&mut self) {
+        if self.failed && self.pending == 0 {
+            self.exit_status = self.exit_status.or(Some(UNKNOWN_EXIT_STATUS));
+        }
+    }
+}
+
+impl KillRequest {
+    /// Record a KILL request in flight.
+    fn new(exit_state: &watch::Sender<ExitState>) -> Self {
+        exit_state.send_modify(ExitState::kill_started);
+        Self {
+            exit_state: exit_state.clone(),
+            guest_exit_status: None,
+        }
+    }
+
+    /// Send the KILL request for a User VM to nanvixd. Dropping the request then records how it
+    /// ended.
+    async fn send(mut self, id: &str, addr: &str, vm_id: u64) {
+        self.guest_exit_status = kill_vm(id, addr, vm_id).await;
+    }
+}
+
+impl Drop for KillRequest {
+    fn drop(&mut self) {
+        let guest_exit_status: Option<u32> = self.guest_exit_status;
+        self.exit_state
+            .send_modify(|state: &mut ExitState| state.kill_ended(guest_exit_status));
+    }
+}
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+/// Send an HTTP POST request to nanvixd and return its raw reply: status line, headers, and body.
+async fn http_request(addr: &str, message_type: &str, body: &str) -> anyhow::Result<String> {
+    use tokio::{
+        io::{
+            AsyncReadExt,
+            AsyncWriteExt,
+        },
+        net::TcpStream,
+    };
+
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(HTTP_TIMEOUT_SECS),
+        TcpStream::connect(addr),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timeout connecting to nanvixd at {}", addr))?
+    .map_err(|e| anyhow::anyhow!("failed to connect to nanvixd at {}: {}", addr, e))?;
+
+    let request: String = format!(
+        "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-NVX-Message-Type: \
+         {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        addr,
+        message_type,
+        body.len(),
+        body
+    );
+
+    stream.write_all(request.as_bytes()).await?;
+
+    let mut response: Vec<u8> = Vec::new();
+    stream.read_to_end(&mut response).await?;
+
+    Ok(String::from_utf8_lossy(&response).to_string())
+}
+
+/// Split the raw reply of nanvixd to an HTTP request into whether its status is 200 (OK) and its
+/// body.
+fn parse_http_response(response: &str) -> (bool, &str) {
+    let ok: bool = response.starts_with("HTTP/1.1 200") || response.starts_with("HTTP/1.0 200");
+
+    // Extract the body (after the blank line separating headers from body).
+    let body_start: usize = response.find("\r\n\r\n").map(|i| i + 4).unwrap_or(0);
+
+    (ok, &response[body_start..])
+}
+
+/// Send a KILL request for a User VM to nanvixd, which replies once the VM exits, and return the
+/// exit status of the guest from its reply (see [`kill_exit_status`]), or `None` if nanvixd cannot
+/// be reached.
+async fn kill_vm(id: &str, addr: &str, vm_id: u64) -> Option<u32> {
+    let kill_body: String = format!(r#"{{"user_vm_id":{{"value":{}}}}}"#, vm_id);
+    let response: String = match http_request(addr, "KILL", &kill_body).await {
+        Ok(response) => response,
+        Err(e) => {
+            log::warn!("[{}] KILL request failed: {}", id, e);
+            return None;
+        },
+    };
+
+    let guest_exit_status: Option<u32> = kill_exit_status(&response);
+    let (_, response_body) = parse_http_response(&response);
+    log::info!(
+        "[{}] KILL response: {} (exit status of the guest: {:?})",
+        id,
+        response_body.trim(),
+        guest_exit_status
+    );
+
+    guest_exit_status
+}
+
+/// Return the exit status of the guest from the raw reply of nanvixd to a KILL request, or `None` if
+/// nanvixd rejected the request or did not reply.
+///
+/// nanvixd replies to the KILL request that takes the VM with the exit status of the guest, or with
+/// a negative exit code if the VM failed, and rejects the other KILL requests with an error status.
+/// A failed VM, a body that is not JSON, and a body without an exit code leave the exit status of
+/// the guest unknown: they yield [`UNKNOWN_EXIT_STATUS`], so that a failure is never reported as a
+/// success.
+fn kill_exit_status(response: &str) -> Option<u32> {
+    let (ok, body) = parse_http_response(response);
+    if !ok {
+        return None;
+    }
+
+    Some(
+        serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|reply| reply.get("exit_code")?.as_i64())
+            .and_then(|exit_code| u32::try_from(exit_code).ok())
+            .unwrap_or(UNKNOWN_EXIT_STATUS),
+    )
+}
+
+//==================================================================================================
+// Unit Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

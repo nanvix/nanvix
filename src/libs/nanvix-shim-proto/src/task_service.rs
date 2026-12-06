@@ -14,7 +14,10 @@ use containerd_shim_protos::{
     ttrpc,
 };
 
-use nanvix_shim_core::runtime::WorkloadRuntime;
+use nanvix_shim_core::{
+    runtime::WorkloadRuntime,
+    state::WorkloadState,
+};
 
 pub struct NanvixTaskService {
     runtime: Arc<dyn WorkloadRuntime>,
@@ -154,11 +157,21 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
     ) -> ttrpc::Result<api::DeleteResponse> {
         log::info!("[{}] Task.Delete", req.id);
 
+        // Report the exit status of the workload, which clients of containerd get back (for
+        // example, `ctr task delete` exits with it).
+        let (exit_status, exited_at) = match self.runtime.state().await.map_err(ttrpc_err)? {
+            WorkloadState::Stopped {
+                exit_code,
+                exited_at,
+            } => (exit_code, exited_at),
+            WorkloadState::Created | WorkloadState::Running { .. } => (0, Utc::now()),
+        };
+
         self.runtime.cleanup().await.map_err(ttrpc_err)?;
 
         let mut resp = api::DeleteResponse::new();
-        resp.exit_status = 0;
-        resp.exited_at = Some(to_proto_timestamp(Utc::now())).into();
+        resp.exit_status = exit_status;
+        resp.exited_at = Some(to_proto_timestamp(exited_at)).into();
         Ok(resp)
     }
 
