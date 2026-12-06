@@ -369,11 +369,11 @@ fn resolution_rejects_null_before_normalization() {
 fn current_directory_resolution_does_not_relock_vfs_state() {
     init_vfs();
 
-    crate::state::with_vfs_mut(|vfs: &mut Vfs| {
+    crate::state::with_state(|state: &mut crate::state::VfsState| {
         let path: AnchoredPath =
             AnchoredPath::new(AT_FDCWD, String::from("typed-resolution-lock-check"))
                 .expect("valid raw path should be accepted");
-        let _resolution: Result<FatResolvedPath, Fat32Error> = vfs.resolve(path);
+        let _resolution: Result<FatResolvedPath, Fat32Error> = state.vfs_mut().resolve(path);
         Ok(())
     })
     .expect("typed resolution should not recursively lock VFS state");

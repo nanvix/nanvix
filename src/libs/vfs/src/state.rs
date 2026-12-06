@@ -17,9 +17,30 @@
 //!
 //! # Thread Safety
 //!
-//! All FAT filesystem and open-file-handle access is serialized by [`VFS_STATE`]. Nanvix guests
-//! may create kernel threads, so [`crate::filesystem::File`] operations use this same lock after a
-//! handle escapes the mount table.
+//! A single lock, [`VFS_STATE`], guards the whole [`VfsState`]: the mount table, the memory of the
+//! mounts that [`create_mount()`] adds, and the number of open files of each of those mounts. Each
+//! change that involves more than one of them is made in one critical section:
+//!
+//! - Opening a file counts it as open, see [`crate::filesystem::File`], and closing it stops
+//!   counting it, see [`close_file()`].
+//! - [`create_mount()`] adds a mount and records its memory.
+//! - [`unmount()`] checks that a mount has no open files, removes it, and takes back its memory.
+//!
+//! So [`unmount()`] can never remove a mount while a file is being opened from it.
+//!
+//! The same lock serializes all FAT filesystem and open-file-handle access. Nanvix guests may
+//! create kernel threads, so [`crate::filesystem::File`] operations use this same lock after a
+//! handle escapes the mount table. The FAT filesystems live in memory, so the lock is never held
+//! across blocking I/O, and this crate never holds it across IPC: the VFS daemon forwards the
+//! operations of the host filesystem itself.
+//!
+//! # Lock Ordering
+//!
+//! [`VFS_STATE`] is the innermost lock of the crate: no other lock of the crate is taken while it is
+//! held. A thread may take it while it holds the lock of an open file description, as descriptor
+//! I/O does, but never while it holds the process registry lock, as the descriptor table only drops
+//! the files that it closes after releasing that lock. Paths are anchored, which may read the
+//! process registry and the descriptor table, before the lock is taken.
 
 //==================================================================================================
 // Imports
@@ -55,20 +76,25 @@ pub const MAX_FAT_SIZE: usize = 128 * 1024 * 1024;
 // Global State
 //==================================================================================================
 
-/// Global VFS state and serialization lock for FAT filesystem access.
-static VFS_STATE: Mutex<Option<Vfs>> = Mutex::new(None);
-
-/// Tracks guest-created mounts for unmount permission checks and
-/// memory deallocation. Protected by a spin mutex.
-static GUEST_MOUNTS: Mutex<Vec<GuestMountInfo>> = Mutex::new(Vec::new());
-
-/// Tracks the number of open files per mount path, for the mounts that can be unmounted. Protected
-/// by a spin mutex.
-static OPEN_FILE_COUNTS: Mutex<Vec<OpenFileCount>> = Mutex::new(Vec::new());
+/// Global VFS state, and the lock that serializes FAT filesystem access.
+///
+/// See the module documentation for what the lock guards, and for the lock ordering.
+static VFS_STATE: Mutex<Option<VfsState>> = Mutex::new(None);
 
 //==================================================================================================
 // Supporting Types
 //==================================================================================================
+
+/// Global VFS state, guarded by [`VFS_STATE`].
+pub(crate) struct VfsState {
+    /// Mount table and path resolution.
+    vfs: Vfs,
+    /// Mounts that [`create_mount()`] added, for unmount permission checks and memory
+    /// deallocation.
+    guest_mounts: Vec<GuestMountInfo>,
+    /// Number of open files of each mount that can be unmounted.
+    open_file_counts: Vec<OpenFileCount>,
+}
 
 /// Information about a guest-created mount.
 struct GuestMountInfo {
@@ -80,8 +106,9 @@ struct GuestMountInfo {
     memory_size: usize,
 }
 
-// SAFETY: GuestMountInfo is only accessed through the GUEST_MOUNTS Mutex,
-// which ensures exclusive access. The raw pointer represents owned heap
+// SAFETY: GuestMountInfo is only accessed through the VFS_STATE Mutex,
+// which ensures exclusive access, until unmount() takes it out of the
+// state to free its memory. The raw pointer represents owned heap
 // memory that is only accessed by this module.
 unsafe impl Send for GuestMountInfo {}
 
@@ -134,6 +161,127 @@ impl Drop for MemoryGuard {
     }
 }
 
+impl VfsState {
+    /// Creates the state of a VFS that has no mounts.
+    fn new() -> Self {
+        Self {
+            vfs: Vfs::new(),
+            guest_mounts: Vec::new(),
+            open_file_counts: Vec::new(),
+        }
+    }
+
+    /// Returns the mount table.
+    pub(crate) fn vfs(&self) -> &Vfs {
+        &self.vfs
+    }
+
+    /// Returns the mount table, for an operation that may change it or the caches that it keeps.
+    pub(crate) fn vfs_mut(&mut self) -> &mut Vfs {
+        &mut self.vfs
+    }
+
+    /// Counts a file as open on a mount that can be unmounted.
+    ///
+    /// Called in the critical section that opens the file, see [`crate::filesystem::File`], so that
+    /// [`unmount()`] never finds the file open but not counted.
+    ///
+    /// # Parameters
+    ///
+    /// - `mount_path`: The path of the mount that the file is opened from.
+    pub(crate) fn increment_open_count(&mut self, mount_path: &str) {
+        for entry in self.open_file_counts.iter_mut() {
+            if entry.mount_path == mount_path {
+                entry.count += 1;
+                return;
+            }
+        }
+        self.open_file_counts.push(OpenFileCount {
+            mount_path: String::from(mount_path),
+            count: 1,
+        });
+    }
+
+    /// Stops counting a file that [`VfsState::increment_open_count()`] counted as open.
+    ///
+    /// Called in the critical section that closes the file, see [`close_file()`].
+    ///
+    /// # Parameters
+    ///
+    /// - `mount_path`: The path of the mount that the file was opened from.
+    fn decrement_open_count(&mut self, mount_path: &str) {
+        for entry in self.open_file_counts.iter_mut() {
+            if entry.mount_path == mount_path {
+                entry.count = entry.count.saturating_sub(1);
+                return;
+            }
+        }
+    }
+
+    /// Returns the number of open files that are counted for the given mount.
+    pub(crate) fn open_file_count(&self, mount_path: &str) -> usize {
+        self.open_file_counts
+            .iter()
+            .find(|entry| entry.mount_path == mount_path)
+            .map_or(0, |entry| entry.count)
+    }
+
+    /// Adds a mount that [`create_mount()`] created, and records its memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Fat32Error::AlreadyExists`] if a mount already exists at the same path. The mount
+    /// is then dropped, and its memory is not recorded.
+    fn add_guest_mount(&mut self, mount: Mount, info: GuestMountInfo) -> Result<(), Fat32Error> {
+        self.vfs.add_mount(mount)?;
+        self.guest_mounts.push(info);
+        Ok(())
+    }
+
+    /// Removes a mount that [`create_mount()`] added, unless files that were opened from it are
+    /// still open.
+    ///
+    /// A file is counted as open in the critical section that opens it, so checking the count and
+    /// removing the mount in this one keeps a file from being opened from the mount while it is
+    /// removed. The removed mount is dropped before this returns, while its memory is still
+    /// allocated, because unmounting a FAT filesystem writes its clean-shutdown flag back to the
+    /// image.
+    ///
+    /// # Parameters
+    ///
+    /// - `mount_path`: The path of the mount to remove.
+    ///
+    /// # Returns
+    ///
+    /// The information about the removed mount, whose memory the caller must free.
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::NotFound`] if no mount exists at this path.
+    /// - [`Fat32Error::PermissionDenied`] if the mount was not created by [`create_mount()`].
+    /// - [`Fat32Error::FileLocked`] if files are still open on this mount.
+    fn remove_guest_mount(&mut self, mount_path: &str) -> Result<GuestMountInfo, Fat32Error> {
+        let Some(index) = self.guest_mounts.iter().position(|m| m.path == mount_path) else {
+            let mount_exists: bool = self.vfs.mounts().any(|m| m.path() == mount_path);
+            return Err(if mount_exists {
+                Fat32Error::PermissionDenied
+            } else {
+                Fat32Error::NotFound
+            });
+        };
+        if self.open_file_count(mount_path) > 0 {
+            return Err(Fat32Error::FileLocked);
+        }
+
+        self.vfs.remove_mount(mount_path).map(drop)?;
+        // No file of the removed mount is open, so a mount that is later created at the same path
+        // starts with a fresh count.
+        self.open_file_counts
+            .retain(|entry| entry.mount_path != mount_path);
+        Ok(self.guest_mounts.remove(index))
+    }
+}
+
 //==================================================================================================
 // Public Functions
 //==================================================================================================
@@ -152,7 +300,7 @@ pub fn init() -> Result<(), Fat32Error> {
         return Err(Fat32Error::NotSupported);
     }
 
-    *state = Some(Vfs::new());
+    *state = Some(VfsState::new());
     Ok(())
 }
 
@@ -214,11 +362,7 @@ pub unsafe fn mount_image(
     };
     let mount: Mount = Mount::new(String::from(mount_path), fat, readonly)?.into_permanent();
 
-    let mut state = VFS_STATE.lock();
-    let vfs: &mut Vfs = state.as_mut().ok_or(Fat32Error::NotInitialized)?;
-    vfs.add_mount(mount)?;
-
-    Ok(())
+    with_state(|state| state.vfs_mut().add_mount(mount))
 }
 
 /// Creates a new in-memory FAT filesystem and mounts it.
@@ -277,23 +421,18 @@ pub fn create_mount(mount_path: &str, size: usize) -> Result<(), Fat32Error> {
     let fat: Fat = unsafe { Fat::from_memory(memory_ptr, size)? };
 
     let mount: Mount = Mount::new(String::from(mount_path), fat, false)?;
-
-    // Add to VFS (lock held).
-    {
-        let mut state = VFS_STATE.lock();
-        let vfs: &mut Vfs = state.as_mut().ok_or(Fat32Error::NotInitialized)?;
-        vfs.add_mount(mount)?;
-    }
-
-    // Mount succeeded — disarm the guard so memory is not freed.
-    guard.disarm();
-
-    // Track this as a guest-created mount (separate lock).
-    GUEST_MOUNTS.lock().push(GuestMountInfo {
+    let info: GuestMountInfo = GuestMountInfo {
         path: String::from(mount_path),
         memory_ptr,
         memory_size: size,
-    });
+    };
+
+    // Add the mount to the VFS and track it as a guest-created mount in one critical section, so
+    // that `unmount()` finds the memory of every mount that it can remove.
+    with_state(|state| state.add_guest_mount(mount, info))?;
+
+    // Mount succeeded — disarm the guard so memory is not freed.
+    guard.disarm();
 
     Ok(())
 }
@@ -315,65 +454,10 @@ pub fn create_mount(mount_path: &str, size: usize) -> Result<(), Fat32Error> {
 ///   [`create_mount()`].
 /// - [`Fat32Error::FileLocked`] if files are still open on this mount.
 pub fn unmount(mount_path: &str) -> Result<(), Fat32Error> {
-    // Lock ordering: each step acquires and releases a single lock before
-    // proceeding to the next. The sequence is:
-    //   1. GUEST_MOUNTS  (check ownership)
-    //   2. OPEN_FILE_COUNTS  (via open_file_count — check for busy mount)
-    //   3. GUEST_MOUNTS  (remove tracking entry)
-    //   4. VFS_STATE  (remove mount)
-    //   5. GUEST_MOUNTS  (rollback on error, if needed)
-    // No two locks are held simultaneously, so deadlock is not possible.
-
-    // Check if it's a guest-created mount.
-    let is_guest: bool = GUEST_MOUNTS.lock().iter().any(|m| m.path == mount_path);
-
-    if !is_guest {
-        let state = VFS_STATE.lock();
-        let vfs: &Vfs = state.as_ref().ok_or(Fat32Error::NotInitialized)?;
-        let mount_exists: bool = vfs.mounts().any(|m| m.path() == mount_path);
-        if mount_exists {
-            return Err(Fat32Error::PermissionDenied);
-        } else {
-            return Err(Fat32Error::NotFound);
-        }
-    }
-
-    // Check for open files before modifying any state.
-    // FIXME: There is a TOCTOU race between this check and the
-    // mount removal below. A concurrent `open()` call could create a
-    // new file handle after this check passes. A single-lock design
-    // or a mount-level lock would eliminate this window.
-    if open_file_count(mount_path) > 0 {
-        return Err(Fat32Error::FileLocked);
-    }
-
-    // Remove from tracking first.
-    let info: GuestMountInfo = {
-        let mut mounts = GUEST_MOUNTS.lock();
-        let pos: usize = mounts
-            .iter()
-            .position(|m| m.path == mount_path)
-            .ok_or(Fat32Error::NotFound)?;
-        mounts.remove(pos)
-    };
-
-    // Remove from VFS. The removed mount must be dropped before its backing memory is freed below,
-    // because unmounting a FAT filesystem writes its clean-shutdown flag back to the image.
-    let remove_result: Result<(), Fat32Error> = {
-        let mut state = VFS_STATE.lock();
-        let vfs: &mut Vfs = state.as_mut().ok_or(Fat32Error::NotInitialized)?;
-        vfs.remove_mount(mount_path).map(drop)
-    };
-
-    if let Err(e) = remove_result {
-        // Rollback: put the tracking info back.
-        GUEST_MOUNTS.lock().push(GuestMountInfo {
-            path: info.path.clone(),
-            memory_ptr: info.memory_ptr,
-            memory_size: info.memory_size,
-        });
-        return Err(e);
-    }
+    // Check that the mount can be unmounted and remove it in one critical section, so that no file
+    // can be opened from the mount in between. The removed mount is dropped before its memory is
+    // freed below.
+    let info: GuestMountInfo = with_state(|state| state.remove_guest_mount(mount_path))?;
 
     // Free the memory.
     // SAFETY: info.memory_ptr was created from Box::into_raw in
@@ -392,9 +476,9 @@ pub fn unmount(mount_path: &str) -> Result<(), Fat32Error> {
 
 /// Executes a closure while holding the lock that serializes access to FAT storage.
 ///
-/// Unlike [`with_vfs`] and [`with_vfs_mut`], this helper does not require the VFS to be initialized
-/// because an open file handle already proves that its backing filesystem was initialized. It is
-/// used when the handle itself, rather than the mount table, is sufficient to perform an operation.
+/// Unlike [`with_state()`], this helper does not require the VFS to be initialized because an open
+/// file handle already proves that its backing filesystem was initialized. It is used when the
+/// handle itself, rather than the mount table, is sufficient to perform an operation.
 pub(crate) fn with_storage_lock<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
@@ -403,80 +487,46 @@ where
     f()
 }
 
-/// Executes a closure with a shared reference to the VFS.
+/// Executes a closure with exclusive access to the VFS state.
 ///
-/// Locks the global VFS state, verifies it is initialized, and passes
-/// a shared reference to the closure. The lock is released when the
-/// closure returns.
-///
-/// # Errors
-///
-/// Returns [`Fat32Error::NotInitialized`] if `init()` has not been called.
-pub(crate) fn with_vfs<F, R>(f: F) -> Result<R, Fat32Error>
-where
-    F: FnOnce(&Vfs) -> Result<R, Fat32Error>,
-{
-    let state = VFS_STATE.lock();
-    let vfs: &Vfs = state.as_ref().ok_or(Fat32Error::NotInitialized)?;
-    f(vfs)
-}
-
-/// Executes a closure with a mutable reference to the VFS.
-///
-/// Locks the global VFS state, verifies it is initialized, and passes
-/// a mutable reference to the closure. The lock is released when the
-/// closure returns.
+/// Locks the global VFS state, verifies it is initialized, and passes it to the closure. The lock
+/// is released when the closure returns, so everything that the closure does happens in one
+/// critical section.
 ///
 /// # Errors
 ///
 /// Returns [`Fat32Error::NotInitialized`] if `init()` has not been called.
-pub(crate) fn with_vfs_mut<F, R>(f: F) -> Result<R, Fat32Error>
+pub(crate) fn with_state<F, R>(f: F) -> Result<R, Fat32Error>
 where
-    F: FnOnce(&mut Vfs) -> Result<R, Fat32Error>,
+    F: FnOnce(&mut VfsState) -> Result<R, Fat32Error>,
 {
     let mut state = VFS_STATE.lock();
-    let vfs: &mut Vfs = state.as_mut().ok_or(Fat32Error::NotInitialized)?;
-    f(vfs)
+    let state: &mut VfsState = state.as_mut().ok_or(Fat32Error::NotInitialized)?;
+    f(state)
 }
 
-/// Increments the open file count for a mount path.
+/// Closes a file that was opened from a mount.
 ///
-/// Called when a file is successfully opened from a mount that can be unmounted. The files of a
-/// permanent mount are not counted.
-pub(crate) fn increment_open_count(mount_path: &str) {
-    let mut counts = OPEN_FILE_COUNTS.lock();
-    for entry in counts.iter_mut() {
-        if entry.mount_path == mount_path {
-            entry.count += 1;
-            return;
-        }
-    }
-    counts.push(OpenFileCount {
-        mount_path: String::from(mount_path),
-        count: 1,
-    });
-}
-
-/// Decrements the open file count for a mount path.
+/// Runs `close`, which drops the FAT file, and stops counting the file as open on `tracked_mount`
+/// in one critical section, so that [`unmount()`] never finds the file counted once it is closed.
 ///
-/// Called when a file that [`increment_open_count()`] counted is closed (dropped).
-pub(crate) fn decrement_open_count(mount_path: &str) {
-    let mut counts = OPEN_FILE_COUNTS.lock();
-    for entry in counts.iter_mut() {
-        if entry.mount_path == mount_path {
-            entry.count = entry.count.saturating_sub(1);
-            return;
-        }
+/// Like [`with_storage_lock()`], this helper does not require the VFS to be initialized, because an
+/// open file handle already proves that its backing filesystem was initialized.
+///
+/// # Parameters
+///
+/// - `tracked_mount`: The path of the mount that counts the file as open, if the mount can be
+///   unmounted.
+/// - `close`: Drops the FAT file.
+pub(crate) fn close_file<F>(tracked_mount: Option<&str>, close: F)
+where
+    F: FnOnce(),
+{
+    let mut guard = VFS_STATE.lock();
+    close();
+    if let (Some(state), Some(mount_path)) = (guard.as_mut(), tracked_mount) {
+        state.decrement_open_count(mount_path);
     }
-}
-
-/// Returns the number of open files that are counted for the given mount.
-pub(crate) fn open_file_count(mount_path: &str) -> usize {
-    let counts = OPEN_FILE_COUNTS.lock();
-    counts
-        .iter()
-        .find(|entry| entry.mount_path == mount_path)
-        .map_or(0, |entry| entry.count)
 }
 
 /// Formats a memory region as a FAT filesystem.
@@ -495,3 +545,11 @@ unsafe fn format_fat_in_memory(ptr: *mut u8, size: usize) -> Result<(), Fat32Err
 
     Ok(())
 }
+
+//==================================================================================================
+// Unit Tests
+//==================================================================================================
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests;
