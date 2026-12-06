@@ -60,7 +60,7 @@ impl ShimExecutor {
         sys::socket_address(&self.args.address, &self.args.namespace, id)
     }
 
-    /// Handle the `start` command: fork a child shim process, return socket address.
+    /// Handle the `start` command: fork a child shim process, reply with its bootstrap parameters.
     pub fn start(&mut self) -> anyhow::Result<()> {
         log::info!("[{}] shim start", self.args.id);
 
@@ -112,8 +112,8 @@ impl ShimExecutor {
         std::fs::write(bundle.join("shim.pid"), pid.to_string())?;
         std::fs::write(bundle.join("address"), &address)?;
 
-        // Write address to stdout for containerd.
-        std::io::stdout().write_all(address.as_bytes())?;
+        // Reply to containerd with the bootstrap parameters.
+        std::io::stdout().write_all(start_response(&address).as_bytes())?;
         std::io::stdout().flush()?;
 
         Ok(())
@@ -215,3 +215,29 @@ impl ShimExecutor {
         Ok(server)
     }
 }
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+/// Build the reply to the `start` command: the bootstrap parameters (in JSON) with which containerd
+/// connects to the shim.
+///
+/// The version tells containerd which task API the ttrpc server serves: the one that
+/// `containerd-shim-protos` generates (`containerd.task.v3.Task`, introduced by containerd 2.0).
+/// containerd takes a bare address for a shim that serves `containerd.task.v2.Task` instead.
+fn start_response(address: &str) -> String {
+    serde_json::json!({
+        "version": containerd_shim_protos::TASK_API_VERSION,
+        "address": address,
+        "protocol": "ttrpc",
+    })
+    .to_string()
+}
+
+//==================================================================================================
+// Unit tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

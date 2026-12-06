@@ -2034,6 +2034,7 @@ dependencies = [
  "nix 0.32.0",
  "oci-spec",
  "protobuf",
+ "serde_json",
  "sha2",
  "tokio",
 ]

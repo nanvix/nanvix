@@ -21,6 +21,7 @@ log = { workspace = true }
 env_logger = { workspace = true }
 oci-spec = { workspace = true }
 protobuf = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 
