@@ -21,6 +21,7 @@ ALL_GUEST_RUST_LIBS := \
 	no_fail \
 	nvx \
 	proc \
+	range-allocator \
 	raw-array \
 	nanvix-slab \
 	sorted-vec \

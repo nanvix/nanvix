@@ -112,8 +112,8 @@ pub fn munmap(base: VirtualAddress, length: usize) -> Result<(), Error> {
     };
 
     // Release the lock before dropping the removed segments, which unmap their pages one at a time.
-    // Addresses of the mmap region are never reused, so no other mapping can overlap the removed
-    // segments while they are unmapped.
+    // Their range stays reserved, because munmap() does not release it to the virtual address
+    // allocator, so no other mapping can overlap them while they are unmapped.
     drop(segments);
     drop(removed);
 

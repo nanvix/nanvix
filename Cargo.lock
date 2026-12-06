@@ -2604,6 +2604,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
+name = "range-allocator"
+version = "0.24.228"
+dependencies = [
+ "compiler_builtins",
+ "rustc-std-workspace-core",
+]
+
+[[package]]
 name = "raw-array"
 version = "0.24.230"
 dependencies = [
@@ -3018,6 +3026,7 @@ dependencies = [
  "arch",
  "compiler_builtins",
  "config",
+ "range-allocator",
  "rustc-std-workspace-alloc",
  "rustc-std-workspace-core",
  "spin",
