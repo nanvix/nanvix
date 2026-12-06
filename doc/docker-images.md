@@ -132,6 +132,18 @@ sudo ctr run --rm --runtime io.containerd.nanvix.v1 \
 > **Note:** `ctr run` does not propagate Docker `LABEL` directives into the OCI runtime spec
 > automatically. You must pass `com.nanvix.*` annotations via `--label` flags.
 
+## Smoke Test
+
+[`scripts/docker-smoke-test.sh`](../scripts/docker-smoke-test.sh) runs these steps end to end on a
+Linux host with KVM: it builds [`docker/nanvix-hello/Dockerfile`](../docker/nanvix-hello/Dockerfile)
+with `bin/hello-rust-nostd.elf`, imports the image into containerd, runs it with the Nanvix runtime,
+and checks the output of the guest. Pass `--install` to install Docker, containerd, and the shim
+first. CI runs it nightly.
+
+```bash
+./scripts/docker-smoke-test.sh --install
+```
+
 ## Further Reading
 
 - [Nanvix OCI Image Specification](nanvix-oci-image-spec.md) — Layer structure, annotation

@@ -702,9 +702,10 @@ jobs:
             **/*.err
 
   # Non-sharded integration checks that should run once per configuration rather
-  # than per shard: in-kernel unit tests, the boot smoke test, and the shim
-  # integration test. Kept in a dedicated job so the sharded ci-test runners
-  # execute only disjoint slices of the TOML suites.
+  # than per shard: in-kernel unit tests, the boot smoke test, the shim
+  # integration test, and (nightly) the Docker smoke test. Kept in a dedicated
+  # job so the sharded ci-test runners execute only disjoint slices of the TOML
+  # suites.
   ci-test-extras:
     name: "Test Extras (${{ matrix.build-type }}, ${{ matrix.target-arch }}, ${{
       matrix.machine-type }})"
@@ -767,6 +768,18 @@ jobs:
           echo "Running shim integration tests with NANVIX_DIR=${NANVIX_DIR}"
           cargo test --locked --no-default-features \
             -p containerd-shim-nanvix-v1 --test integration -- --nocapture --test-threads=1
+
+      - name: "Docker Smoke Test"
+        # Builds a Nanvix image with Docker and runs it through containerd and the shim. Docker and
+        # containerd are downloaded, so this runs only nightly and on manual dispatch, and only once
+        # (x86, release). Docker commands reach the daemon of the runner, whose socket GitHub mounts
+        # in job containers; containerd runs in the job container, which has KVM.
+        if: matrix.target-arch == 'x86' && matrix.build-type == 'release' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        shell: bash
+        env:
+          NANVIX_DIR: ${{ github.workspace }}
+        run: ./scripts/docker-smoke-test.sh --install
 
       - name: "Upload logs in case of failures"
         if: failure() || cancelled()
