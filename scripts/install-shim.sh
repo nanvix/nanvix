@@ -13,6 +13,12 @@
 
 set -euo pipefail
 
+# Run the commands that need root with sudo, unless already root (e.g., in a
+# container without sudo).
+if [[ "${EUID}" -eq 0 ]]; then
+    sudo() { "$@"; }
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
