@@ -14,6 +14,7 @@ cfg_if::cfg_if! {
         pub use syscall::pthread_cleanup_pop;
         pub use syscall::pthread_cleanup_push;
         pub use syscall::pthread_create;
+        pub use syscall::pthread_detach;
         pub use syscall::pthread_exit;
         pub use syscall::pthread_getattr_np;
         pub use syscall::pthread_getschedparam;

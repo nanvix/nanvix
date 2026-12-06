@@ -7,6 +7,7 @@
 
 mod common;
 mod debug_console_spam;
+mod detached_thread_stacks;
 mod event_registration;
 mod heap_growth;
 mod heap_max_capacity;
@@ -57,6 +58,7 @@ pub fn run_all() -> Result<(), Error> {
     scheduler_pressure::run()?;
     scoreboard_backpressure::run()?;
     large_thread_stacks::run()?;
+    detached_thread_stacks::run()?;
     heap_reclaim::run()?;
     // Runs before heap_max_capacity, which leaves the heap committed close to its capacity, so that
     // the heap still grows by chunks before it gets close to its capacity here.

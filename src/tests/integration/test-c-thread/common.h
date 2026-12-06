@@ -114,6 +114,12 @@ extern void test_pthread_attr_setstack(void);
 // Tests if pthread_attr_setstacksize() validates, stores, and applies the stack size attribute.
 extern void test_pthread_attr_setstacksize(void);
 
+// Tests if the stacks of detached threads are released once the threads exit.
+extern void test_pthread_detach_stack(void);
+
+// Tests if a child that fork() created releases the stacks of the other threads of its parent.
+extern void test_pthread_fork_stack(void);
+
 // Tests if statically initialized read-write locks can synchronize multiple readers.
 extern void test_pthread_rwlock_static_init(void);
 
