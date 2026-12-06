@@ -41,30 +41,35 @@ mod pthread_getattr_np;
 /// Implementation of `pthread_getschedparam()` system call.
 mod pthread_getschedparam;
 
+/// Registry of the threads that `pthread_create()` created.
+mod threads;
+
 //==================================================================================================
 // Imports
 //==================================================================================================
 
 use crate::safe::mem::stack::Stack;
-use ::alloc::{
-    boxed::Box,
-    collections::btree_map::BTreeMap,
-};
-use ::spin::{
-    Lazy,
-    Mutex,
+use ::alloc::boxed::Box;
+use ::core::sync::atomic::{
+    AtomicBool,
+    Ordering,
 };
 use ::sys::{
-    error::Error,
+    error::{
+        Error,
+        ErrorCode,
+    },
     kcall::{
         arch,
         pm::{
             __kcall_create_thread,
+            __kcall_detach_thread,
             __kcall_exit_thread,
             __kcall_get_thread_data_area,
             __kcall_gettid,
             __kcall_join_thread,
         },
+        sched::__kcall_sched_yield,
     },
     mm::VirtualAddress,
     pm::{
@@ -99,15 +104,17 @@ pub use sem::*;
 pub use tda::*;
 
 //==================================================================================================
-// Global Variables
+// Structures
 //==================================================================================================
 
-/// Map of stacks for threads.
-static STACKS: Lazy<Mutex<BTreeMap<pthread_t, Stack>>> = Lazy::new(|| Mutex::new(BTreeMap::new()));
-
+/// Arguments of [`pthread_start()`].
 struct ThreadStartArgs {
+    /// Start routine of the thread.
     func: extern "C" fn(usize) -> usize,
+    /// Argument of the start routine.
     arg: usize,
+    /// Whether the creator of the thread registered it, which the thread waits for before running.
+    registered: AtomicBool,
 }
 
 //==================================================================================================
@@ -115,18 +122,49 @@ struct ThreadStartArgs {
 //==================================================================================================
 
 extern "C" fn pthread_start(arg: usize) -> usize {
-    let start_args: Box<ThreadStartArgs> = unsafe { Box::from_raw(arg as *mut ThreadStartArgs) };
+    let start_args: *mut ThreadStartArgs = arg as *mut ThreadStartArgs;
+
+    // Wait until the creator registers this thread, so that the thread finds itself in the
+    // registry, for instance when it detaches itself or finishes.
+    // SAFETY: `start_args` stays valid until this thread takes ownership of it below.
+    while !unsafe { &(*start_args).registered }.load(Ordering::Acquire) {
+        if let Err(_error) = __kcall_sched_yield() {
+            ::syslog::warn!("pthread_start(): failed to yield ({_error:?})");
+        }
+    }
+
+    // SAFETY: the creator no longer accesses `start_args` once it registered this thread.
+    let start_args: Box<ThreadStartArgs> = unsafe { Box::from_raw(start_args) };
     let retval: usize = (start_args.func)(start_args.arg);
 
     // Handlers left pending on a normal return are discarded rather than run, because their
     // arguments commonly point into the start routine's stack frame, which is already gone.
     cleanup::discard();
 
+    finish_thread();
+
     if let Err(error) = ::sysalloc::tda::cleanup() {
         ::syslog::warn!("pthread_start(): failed to cleanup thread data area ({error:?})");
     }
 
     retval
+}
+
+///
+/// # Description
+///
+/// Records that the calling thread finished, so that its stack is released once it terminated.
+///
+fn finish_thread() {
+    // Release the stacks of detached threads that finished before, so that they do not pile up.
+    threads::reap();
+
+    match try_pthread_self() {
+        Ok(thread) => threads::finish(thread),
+        Err(_error) => {
+            ::syslog::warn!("finish_thread(): failed to resolve thread identifier ({_error:?})");
+        },
+    }
 }
 
 ///
@@ -155,13 +193,16 @@ pub fn pthread_create(
         ::core::ptr::addr_of!(func)
     );
 
+    // Release the stacks of detached threads that finished, before allocating a new one.
+    threads::reap();
+
     // Reject undersized stacks, consistent with pthread_attr_setstacksize(). Otherwise
     // `Stack::new()` could succeed with a zero-sized (or too small) stack and the kernel
     // thread-create path would receive an invalid `user_stack_size`.
     if stack_size < ::config::memory_layout::USER_STACK_MIN_SIZE {
         let reason: &'static str = "stack size is smaller than the minimum thread stack size";
         ::syslog::warn!("pthread_create(): {reason} (stack_size={stack_size})");
-        return Err(Error::new(::sys::error::ErrorCode::InvalidArgument, reason));
+        return Err(Error::new(ErrorCode::InvalidArgument, reason));
     }
 
     // Create a new stack.
@@ -172,7 +213,11 @@ pub fn pthread_create(
     let user_tda: Option<VirtualAddress> =
         user_tda_ptr.map(|tda_ptr| VirtualAddress::new(tda_ptr as usize));
 
-    let start_args: *mut ThreadStartArgs = Box::into_raw(Box::new(ThreadStartArgs { func, arg }));
+    let start_args: *mut ThreadStartArgs = Box::into_raw(Box::new(ThreadStartArgs {
+        func,
+        arg,
+        registered: AtomicBool::new(false),
+    }));
     let mut args: ThreadCreateArgs = ThreadCreateArgs {
         // Placeholder for user wrapper function, it will be overridden by the kernel call interface.
         user_fn: ThreadCreateArgs::NULL_USER_FN,
@@ -209,10 +254,10 @@ pub fn pthread_create(
         },
     };
 
-    // Store the stack in the global map.
-    // NOTE: The stack will be dropped either when the thread is joined or the process exits.
-    let previous_stack: Option<Stack> = STACKS.lock().insert(thread, stack);
-    debug_assert!(previous_stack.is_none(), "there should be no previous stack for this thread");
+    // Register the thread, which takes over its stack, and let the thread run.
+    threads::register(thread, stack);
+    // SAFETY: the thread does not free `start_args` before it observes this store.
+    unsafe { &(*start_args).registered }.store(true, Ordering::Release);
 
     Ok(thread)
 }
@@ -243,15 +288,62 @@ pub fn pthread_join(thread: pthread_t) -> Result<usize, Error> {
         },
     };
 
+    threads::reap();
+
+    // Threads that are detached in user space are still joinable in the kernel.
+    if threads::is_detached(thread) {
+        let reason: &'static str = "cannot join a detached thread";
+        ::syslog::warn!("pthread_join(): {reason} (thread={thread:?})");
+        return Err(Error::new(ErrorCode::InvalidArgument, reason));
+    }
+
     let mut retval: usize = 0;
     __kcall_join_thread(tid, &mut retval)?;
 
-    // Remove the stack from the global map.
-    // NOTE: The stack will be dropped when this function returns.
-    let stack: Option<Stack> = STACKS.lock().remove(&thread);
-    debug_assert!(stack.is_some(), "there should be a stack for this thread");
+    // Release the stack of the thread, which terminated.
+    threads::unregister(thread);
 
     Ok(retval)
+}
+
+///
+/// # Description
+///
+/// Detaches a thread, so that its resources are released once it terminates, without joining it.
+///
+/// # Parameters
+///
+/// - `thread`: Thread identifier.
+///
+/// # Return Value
+///
+/// On successful completion, this function returns empty. On failure, this function returns an
+/// error that contains the reason for the failure.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: The thread is already detached.
+/// - [`ErrorCode::NoSuchProcess`]: No thread with the identifier `thread` exists.
+///
+pub fn pthread_detach(thread: pthread_t) -> Result<(), Error> {
+    ::syslog::trace!("pthread_detach(): thread={thread:?}");
+
+    // A thread that pthread_create() created is detached in user space, which joins it once it
+    // finished, to release its stack.
+    if threads::detach(thread)? {
+        threads::reap();
+        return Ok(());
+    }
+
+    // Let the kernel reap other threads, whose stacks it manages.
+    let tid: ThreadIdentifier = match thread.try_into() {
+        Ok(tid) => tid,
+        Err(error) => {
+            ::syslog::warn!("pthread_detach(): {error:?} (thread={thread:?})");
+            return Err(error);
+        },
+    };
+    __kcall_detach_thread(tid)
 }
 
 ///
@@ -272,6 +364,8 @@ pub fn pthread_exit(retval: usize) -> Result<!, Error> {
     ::syslog::trace!("pthread_exit(): retval={:?}", retval);
 
     cleanup::run();
+
+    finish_thread();
 
     // Attempt to clean up thread data area and check for errors.
     if let Err(error) = ::sysalloc::tda::cleanup() {
