@@ -5,9 +5,15 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT / "scripts"))
@@ -31,6 +37,26 @@ getpgrp                      20      14306      18498      18498
 open+close                   20      96062     130889     130889
 """
 
+# Output of `nanvix-bench -benchmark boot-time`.
+BOOT_TIME_STDOUT = """
+p50: 1500 us
+p95: 1800 us
+p99: 2100 us
+"""
+
+# Environment report that `nanvix-bench` prints to stderr before it runs a benchmark.
+ENVIRONMENT_REPORT = """\
+Environment check  Status   Details
+--------------------------------------------------------------
+cpu-frequency      ok       power plan keeps processors at 100%
+background-load    warning  42.0% CPU utilization exceeds 10%
+                            hint: stop other workloads before benchmarking
+1 warning(s): benchmark results may be noisy
+"""
+
+# Timings of one iteration that `nanvix-bench` prints to stderr when built with PROFILER=yes.
+PERF_TIMINGS_RECORD = 'PERF_TIMINGS:{"total_us":1500}'
+
 
 class FilterBenchmarkStdoutTest(unittest.TestCase):
     """Tests for the conversion of benchmark output into CSV results."""
@@ -49,6 +75,65 @@ class FilterBenchmarkStdoutTest(unittest.TestCase):
                 "abc123,Daemons,open+close,20,96062,130889,130889",
             ],
         )
+
+
+class RunBenchmarkTest(unittest.TestCase):
+    """Tests for running nanvix-bench and processing its output."""
+
+    def run_boot_time(self, strict: bool, stderr: str) -> tuple[str, str, str]:
+        """
+        Run the boot-time benchmark with a fake nanvix-bench that succeeds.
+
+        # Returns
+
+        The command line of nanvix-bench, the output of the benchmark runner, and the
+        PERF_TIMINGS records that the runner saved.
+        """
+        result = subprocess.CompletedProcess(
+            args="",
+            returncode=0,
+            stdout=BOOT_TIME_STDOUT.encode(),
+            stderr=stderr.encode(),
+        )
+        output = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            output_dir = stack.enter_context(tempfile.TemporaryDirectory())
+            run = stack.enter_context(
+                mock.patch.object(benchmark, "_run_with_timeout", return_value=result)
+            )
+            stack.enter_context(contextlib.redirect_stdout(output))
+            args = argparse.Namespace(
+                benchmark="boot-time",
+                machine_type="microvm",
+                hwloc=None,
+                bin_dir="bin",
+                iterations=100,
+                payload_size=None,
+                output_dir=output_dir,
+                commit="abc123",
+                strict=strict,
+            )
+            benchmark.run_benchmark(args)
+            records = "".join(
+                path.read_text() for path in Path(output_dir).glob("*-stderr.txt")
+            )
+        return run.call_args.args[0], output.getvalue(), records
+
+    def test_strict_is_forwarded_to_nanvix_bench(self) -> None:
+        for strict in (False, True):
+            with self.subTest(strict=strict):
+                command, _, _ = self.run_boot_time(strict, ENVIRONMENT_REPORT)
+
+                self.assertEqual("-strict" in command.split(), strict)
+
+    def test_environment_report_is_printed_without_perf_timings_records(self) -> None:
+        stderr = ENVIRONMENT_REPORT + PERF_TIMINGS_RECORD + "\n"
+
+        _, output, records = self.run_boot_time(False, stderr)
+
+        self.assertIn(ENVIRONMENT_REPORT, output)
+        self.assertNotIn(PERF_TIMINGS_RECORD, output)
+        self.assertEqual(records, PERF_TIMINGS_RECORD + "\n")
 
 
 if __name__ == "__main__":

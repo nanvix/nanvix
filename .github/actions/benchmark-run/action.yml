@@ -20,6 +20,10 @@ inputs:
     description: "Optional echo payload size (warm-start-vmm minimum: 4)"
     required: false
     default: ""
+  strict:
+    description: "'true' to fail each benchmark before it runs if an environment check warns"
+    required: false
+    default: "false"
 
 runs:
   using: "composite"
@@ -31,7 +35,13 @@ runs:
         MACHINE_TYPE: ${{ inputs.machine-type }}
         ITERATIONS: ${{ inputs.iterations }}
         PAYLOAD_SIZE: ${{ inputs.payload-size }}
+        STRICT: ${{ inputs.strict }}
       run: |
+        strict_args=()
+        if [[ "${STRICT}" == "true" ]]; then
+          strict_args=(--strict)
+        fi
+
         for bench in ${BENCHMARKS}; do
           payload_args=()
           case "${bench}" in
@@ -49,6 +59,7 @@ runs:
             --hwloc "$HOME/hwloc.json" \
             --iterations "${ITERATIONS}" \
             "${payload_args[@]}" \
+            "${strict_args[@]}" \
             --output-dir "$(pwd)" \
             --commit "${{ github.sha }}"
         done
