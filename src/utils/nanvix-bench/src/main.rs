@@ -38,6 +38,7 @@ use ::std::{
     fs::File,
     io::BufReader,
 };
+use ::tokio::runtime::Runtime;
 
 //==================================================================================================
 // Constants
@@ -56,8 +57,20 @@ const CARGO_PKG_NAME: &str = match option_env!("CARGO_PKG_NAME") {
 // Standalone Functions
 //==================================================================================================
 
-#[tokio::main]
-async fn main() -> Result<()> {
+///
+/// # Description
+///
+/// Entry point for the benchmark client.
+///
+/// This function is synchronous, because the benchmark client must pin itself before it builds the
+/// Tokio runtime (see [`start_runtime()`]).
+///
+/// # Returns
+///
+/// On success, returns empty. On failure, returns an error that describes why the benchmark could
+/// not run.
+///
+fn main() -> Result<()> {
     ::nanvix::log::init(false, DEFAULT_LOG_LEVEL, String::new(), None);
 
     // Write a minidump if this process crashes, when the environment asks for crash dumps. Some
@@ -92,24 +105,91 @@ async fn main() -> Result<()> {
         anyhow::bail!(reason);
     }
 
-    let hwloc: Option<HwLoc> = if let Some(hwloc_file_path) = args.hwloc_file() {
-        let hwloc_file: File = File::open(hwloc_file_path)?;
-        let hwloc_reader: BufReader<File> = BufReader::new(hwloc_file);
-        Some(serde_json::from_reader(hwloc_reader)?)
-    } else {
-        None
-    };
-    if let Some(hwloc) = hwloc {
-        let Some(client_core_str) = hwloc.get_client_core_str() else {
-            let reason: String = "hwloc file has no client_core_str entry".to_string();
-            error!("{reason}");
-            anyhow::bail!(reason);
-        };
-        hwloc::pin_main_thread(client_core_str.to_string())?;
+    let runtime: Runtime = start_runtime(&args)?;
+    runtime.block_on(run(args))
+}
+
+///
+/// # Description
+///
+/// Starts the Tokio runtime that runs the benchmarks.
+///
+/// If a hardware locality file is given, this function first pins the calling thread to the CPUs
+/// of the benchmark client (on Unix hosts only, see [`hwloc::pin_main_thread()`]). Every thread of
+/// the runtime, such as a worker thread or a blocking thread that runs the vCPU of an in-process
+/// User VM, is created by the calling thread or by another thread of the runtime, so it inherits
+/// this CPU affinity. Tokio also sizes its worker pool to the CPUs on which the calling thread may
+/// run, so by default, it starts one worker thread per pinned CPU.
+///
+/// # Parameters
+///
+/// - `args`: Parsed command-line arguments.
+///
+/// # Returns
+///
+/// On success, returns the runtime. On failure, returns an error: the benchmark client could not
+/// be pinned, or the runtime could not be built.
+///
+fn start_runtime(args: &Args) -> Result<Runtime> {
+    if let Some(hwloc_file_path) = args.hwloc_file() {
+        pin_to_client_cpus(&hwloc_file_path)?;
     }
 
-    // Check the host after pinning, so that the CPU affinity check sees the pinned CPUs. The
-    // report goes to stderr, because scripts parse the benchmark results from stdout.
+    ::tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            let reason: String = format!("failed to build tokio runtime: {error}");
+            error!("{reason}");
+            ::anyhow::anyhow!(reason)
+        })
+}
+
+///
+/// # Description
+///
+/// Pins the calling thread to the CPUs of the benchmark client, which the `client_core_str` entry
+/// of a hardware locality file lists.
+///
+/// # Parameters
+///
+/// - `hwloc_file_path`: Path to the hardware locality file.
+///
+/// # Returns
+///
+/// On success, returns empty. On failure, returns an error: the hardware locality file could not
+/// be read or parsed, it has no `client_core_str` entry, or the calling thread could not be pinned.
+///
+fn pin_to_client_cpus(hwloc_file_path: &str) -> Result<()> {
+    let hwloc_file: File = File::open(hwloc_file_path)?;
+    let hwloc_reader: BufReader<File> = BufReader::new(hwloc_file);
+    let hwloc: HwLoc = serde_json::from_reader(hwloc_reader)?;
+    let Some(client_core_str) = hwloc.get_client_core_str() else {
+        let reason: String = "hwloc file has no client_core_str entry".to_string();
+        error!("{reason}");
+        anyhow::bail!(reason);
+    };
+    hwloc::pin_main_thread(client_core_str.to_string())
+}
+
+///
+/// # Description
+///
+/// Checks the host and runs the selected benchmark.
+///
+/// # Parameters
+///
+/// - `args`: Parsed command-line arguments.
+///
+/// # Returns
+///
+/// On success, returns empty. On failure, returns an error: the environment report could not be
+/// printed, an environment check reported a warning and `-strict` is set, or the benchmark failed.
+///
+async fn run(args: Args) -> Result<()> {
+    // Check the host once the runtime has started its threads, so that the CPU affinity check
+    // sees them. The report goes to stderr, because scripts parse the benchmark results from
+    // stdout.
     let environment: EnvironmentReport = EnvironmentReport::collect();
     environment.print(&mut ::std::io::stderr())?;
     environment.enforce(args.strict())?;
@@ -138,3 +218,10 @@ async fn main() -> Result<()> {
         ::anyhow::anyhow!("error running benchmark {}: {error:?}", args.benchmark())
     })
 }
+
+//==================================================================================================
+// Unit Tests
+//==================================================================================================
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;

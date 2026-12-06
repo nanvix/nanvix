@@ -28,10 +28,9 @@ use ::std::{
 /// Frequency governor that keeps CPUs at their highest frequency.
 const PERFORMANCE_GOVERNOR: &str = "performance";
 
-/// Remediation hint for nanvix-bench running on every CPU. `-hwloc` pins only the main thread, so
-/// it does not restrict the threads that already exist.
+/// Remediation hint for nanvix-bench running on every CPU.
 const PIN_HINT: &str =
-    "launch nanvix-bench with taskset -c, ideally on CPUs isolated with isolcpus=";
+    "pin nanvix-bench with -hwloc or taskset -c, ideally to CPUs isolated with isolcpus=";
 
 /// Runs the environment checks of the Linux host whose procfs, sysfs, and `/dev/kvm` lie below
 /// `root` (`/` except in tests), sampling the background load for `interval`.
