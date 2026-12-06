@@ -237,6 +237,26 @@ pub(crate) fn handle_console_read(
     None
 }
 
+/// Logs a write request dropped because its caller did not push the payload within `timeout`.
+///
+/// The caller either abandoned the request, when a signal interrupted its push, or registered its
+/// push too late, in which case its push times out and the syscall library submits the request
+/// again. Either way, the dropped request has no effect.
+pub(crate) fn log_dropped_write(
+    handler: &str,
+    response_context: ResponseContext,
+    fd: i32,
+    timeout: Duration,
+) {
+    ::syslog::warn!(
+        "{handler}: dropped request, payload not pushed in time (pid={:?}, tid={:?}, fd={fd}, \
+         request_id={}, timeout={timeout:?})",
+        response_context.source_pid(),
+        response_context.source_tid(),
+        response_context.request_id().raw()
+    );
+}
+
 /// Handles a write to an opened terminal device.
 pub(crate) fn handle_terminal_write(
     response_context: ResponseContext,
@@ -277,7 +297,10 @@ pub(crate) fn handle_terminal_write(
                 MessageType::Ipc,
             ))
         },
-        Err(error) if error.code == ErrorCode::OperationTimedOut => None,
+        Err(error) if error.code == ErrorCode::OperationTimedOut => {
+            log_dropped_write("terminal write", response_context, req.fd, BULK_REQUEST_TIMEOUT);
+            None
+        },
         Err(error) => {
             ::syslog::error!("terminal write pull failed (error={:?})", error);
             Some(build_error(source_tid, ErrorCode::IoErr))
@@ -326,7 +349,10 @@ pub(crate) fn handle_write(
                 Err(e) => build_error(source_tid, fat32_to_error_code(&e)),
             })
         },
-        Err(e) if e.code == ErrorCode::OperationTimedOut => None,
+        Err(e) if e.code == ErrorCode::OperationTimedOut => {
+            log_dropped_write("handle_write()", response_context, fd, BULK_REQUEST_TIMEOUT);
+            None
+        },
         Err(e) => {
             ::syslog::error!("handle_write(): pull failed (error={:?})", e);
             Some(build_error(source_tid, ErrorCode::IoErr))

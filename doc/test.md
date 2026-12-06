@@ -81,6 +81,16 @@ independent per-thread epochs without requiring user-space TLS. They also verify
 restoring a mask while receiving lets a pending caught signal interrupt an empty-mailbox wait.
 A competing-receiver case checks that a message wakeup followed by a signal cannot leave a
 receiver sleeping again after its masked sibling consumes the message.
+A push-interruption case gives a thread a pending caught signal and lets the kernel restore its
+mask while registering a tagged push: the push must fail with `EINTR`, and a pull with the same tag,
+made while the pusher sleeps, must time out without data.
+The `test-rust-pipe-write-drop` suite sends vfsd `WriteRequest` messages whose payload it never
+pushes, each of which vfsd drops after a 100 ms pull timeout. It checks that such a request delays
+the next one only by that timeout, that a `write()` queued behind enough of them for its first
+attempt to expire is submitted again and writes its bytes exactly once, and that a `write()` whose
+every attempt expires fails with `ETIMEDOUT` after four attempts. A caught signal that interrupts a
+resubmitted attempt, or the last attempt under `SA_RESTART`, ends the `write()` with `EINTR`. Failed
+writes leave no byte in the pipe, and a final `fork()` checks that no request is left outstanding.
 The `test-rust-kill` suite verifies that a signal queued while caught and blocked, then changed
 to a terminate/core default, prevents that receive from sleeping. A parent-side alarm bounds
 both child-termination regressions.

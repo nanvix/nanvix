@@ -30,6 +30,7 @@ mod direction_flag;
 mod duplicate;
 mod getppid;
 mod mmio_ramfs;
+mod push_interrupt;
 mod rendezvous;
 mod signal_epoch;
 mod source_spoofing;
@@ -77,6 +78,8 @@ pub fn main() -> Result<(), Error> {
     demand_paging::run()?;
 
     rendezvous::run()?;
+
+    push_interrupt::run()?;
 
     source_spoofing::run()?;
 
