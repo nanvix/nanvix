@@ -91,9 +91,9 @@ impl VfsResolvedPath {
         let device: Option<DevicePath> = devfs::resolve_joined(&joined, &normalized)?;
         let fat: Result<FatPath, Fat32Error> = match device {
             Some(_) => Err(Fat32Error::NotFound),
-            None => state::with_vfs_mut(|vfs| {
+            None => state::with_state(|state| {
                 let (mount_index, path): (usize, FatResolvedPath) =
-                    vfs.resolve_normalized(&normalized)?;
+                    state.vfs_mut().resolve_normalized(&normalized)?;
                 Ok(FatPath { mount_index, path })
             }),
         };
@@ -174,8 +174,9 @@ pub(crate) fn file_raw_region(path: &VfsResolvedPath) -> Option<(*const u8, usiz
         return None;
     }
     let fat_path: &FatPath = path.fat().ok()?;
-    state::with_vfs_mut(|vfs| {
-        let mount: &mut crate::mount::Mount = vfs
+    state::with_state(|state| {
+        let mount: &mut crate::mount::Mount = state
+            .vfs_mut()
             .get_mount_mut(fat_path.mount_index)
             .ok_or(Fat32Error::NotFound)?;
         mount
@@ -213,8 +214,9 @@ pub(crate) fn open_readonly(path: &VfsResolvedPath) -> Option<ReadOnlyFile> {
         return None;
     }
     let fat_path: &FatPath = path.fat().ok()?;
-    state::with_vfs_mut(|vfs| {
-        let mount: &mut crate::mount::Mount = vfs
+    state::with_state(|state| {
+        let mount: &mut crate::mount::Mount = state
+            .vfs_mut()
             .get_mount_mut(fat_path.mount_index)
             .ok_or(Fat32Error::NotFound)?;
         if !mount.is_permanent() {
@@ -268,8 +270,9 @@ pub(crate) fn stat(path: &VfsResolvedPath) -> Result<Stat, Fat32Error> {
         return Ok(Stat::new(0, true, FAT_EPOCH_SECS, FAT_EPOCH_SECS, FAT_EPOCH_SECS));
     }
 
-    state::with_vfs_mut(|vfs| {
-        let mount = vfs
+    state::with_state(|state| {
+        let mount = state
+            .vfs_mut()
             .get_mount_mut(fat_path.mount_index)
             .ok_or(Fat32Error::NotFound)?;
         let stat: Stat = mount.stat(&fat_path.path)?;
@@ -314,8 +317,9 @@ pub(crate) fn set_times(
 
     check_writable(fat_path.mount_index)?;
 
-    state::with_vfs(|vfs| {
-        let mount = vfs
+    state::with_state(|state| {
+        let mount = state
+            .vfs()
             .get_mount(fat_path.mount_index)
             .ok_or(Fat32Error::NotFound)?;
         mount.fat().set_times(&fat_path.path, atime, mtime)
@@ -365,8 +369,9 @@ pub(crate) fn mkdir(path: AnchoredPath) -> Result<(), Fat32Error> {
 
     check_writable(fat_path.mount_index)?;
 
-    state::with_vfs_mut(|vfs| {
-        let mount = vfs
+    state::with_state(|state| {
+        let mount = state
+            .vfs_mut()
             .get_mount_mut(fat_path.mount_index)
             .ok_or(Fat32Error::NotFound)?;
         let fat = mount.fat();
@@ -406,8 +411,9 @@ pub(crate) fn rmdir(path: AnchoredPath) -> Result<(), Fat32Error> {
 
     check_writable(fat_path.mount_index)?;
 
-    state::with_vfs_mut(|vfs| {
-        let mount = vfs
+    state::with_state(|state| {
+        let mount = state
+            .vfs_mut()
             .get_mount_mut(fat_path.mount_index)
             .ok_or(Fat32Error::NotFound)?;
         mount.fat().rmdir(&fat_path.path)
@@ -439,8 +445,9 @@ pub(crate) fn unlink(path: AnchoredPath) -> Result<(), Fat32Error> {
 
     check_writable(fat_path.mount_index)?;
 
-    state::with_vfs_mut(|vfs| {
-        let mount = vfs
+    state::with_state(|state| {
+        let mount = state
+            .vfs_mut()
             .get_mount_mut(fat_path.mount_index)
             .ok_or(Fat32Error::NotFound)?;
         mount.fat().unlink(&fat_path.path)
@@ -470,8 +477,9 @@ pub(crate) fn read_dir(path: AnchoredPath) -> Result<Vec<DirEntry>, Fat32Error> 
 
     let normalized: &str = path.normalized()?;
     let mut entries: Vec<DirEntry> = match path.fat() {
-        Ok(fat_path) => state::with_vfs(|vfs| {
-            let mount = vfs
+        Ok(fat_path) => state::with_state(|state| {
+            let mount = state
+                .vfs()
                 .get_mount(fat_path.mount_index)
                 .ok_or(Fat32Error::NotFound)?;
             let fat_entries = mount.fat().read_dir(&fat_path.path)?;
@@ -549,8 +557,9 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
 
     check_writable(old_fat_path.mount_index)?;
 
-    state::with_vfs(|vfs| {
-        let mount = vfs
+    state::with_state(|state| {
+        let mount = state
+            .vfs()
             .get_mount(old_fat_path.mount_index)
             .ok_or(Fat32Error::NotFound)?;
         let fat = mount.fat();
@@ -629,7 +638,7 @@ pub(crate) fn change_directory(path: AnchoredPath) -> Result<String, Fat32Error>
 /// - [`Fat32Error::InvalidPath`] if the path is malformed.
 pub(crate) fn normalize(path: AnchoredPath) -> Result<String, Fat32Error> {
     let joined: String = path.into_absolute()?;
-    state::with_vfs(|_| Ok(normalize_anchored(&joined)))
+    state::with_state(|_| Ok(normalize_anchored(&joined)))
 }
 
 //==================================================================================================
@@ -678,8 +687,11 @@ fn ends_with_dot(path: &str) -> bool {
 /// Returns [`Fat32Error::ReadOnly`] if the mount at `mount_idx` is read-only.
 /// Used to gate mutating operations.
 fn check_writable(mount_idx: usize) -> Result<(), Fat32Error> {
-    let readonly: bool = state::with_vfs(|vfs| {
-        let mount = vfs.get_mount(mount_idx).ok_or(Fat32Error::NotFound)?;
+    let readonly: bool = state::with_state(|state| {
+        let mount = state
+            .vfs()
+            .get_mount(mount_idx)
+            .ok_or(Fat32Error::NotFound)?;
         Ok(mount.readonly())
     })?;
     if readonly {
@@ -742,11 +754,12 @@ pub(crate) fn open(
         check_writable(fat_path.mount_index)?;
     }
 
-    // Open the file under a single VFS lock scope, resolving both the
-    // mount path and file handle together. This avoids aliased &/&mut
-    // references that the previous implementation created.
-    let (fat_file, tracked_mount) = state::with_vfs_mut(|vfs| {
-        let mount = vfs
+    // Open the file and count it as open in one critical section, so that `state::unmount()`, which
+    // checks that a mount has no open files in the critical section that removes the mount, cannot
+    // remove the mount of a file that is being opened.
+    state::with_state(|state| {
+        let mount = state
+            .vfs_mut()
             .get_mount_mut(fat_path.mount_index)
             .ok_or(Fat32Error::NotFound)?;
 
@@ -773,24 +786,17 @@ pub(crate) fn open(
         // 2. The mount that the file is opened from cannot be removed while
         //    the file is open. A permanent mount is never removed, since
         //    `Vfs::remove_mount()` rejects it. Any other mount is only
-        //    removed by `state::unmount()`, which checks `open_file_count()`
-        //    and returns `FileLocked` if any `File` handles (which call
-        //    `increment_open_count` here and `decrement_open_count` on `Drop`)
-        //    are still alive.
+        //    removed by `state::unmount()`, which returns `FileLocked` if
+        //    the mount has open files. `File::new()` counts the file below,
+        //    before the lock is released, and the `File` stops counting it
+        //    when it is dropped, after it drops the FatFile under the lock.
         // 3. The Mutex ensures exclusive access during file handle creation.
         //
         // IMPORTANT: Any change to `Vfs::remove_mount()`, to `state::unmount()`
         // or to the open-file counting must preserve this invariant; otherwise
-        // this is unsound. See also the TOCTOU note in `state::unmount()`.
+        // this is unsound.
         let fat_file: FatFile<'static> = unsafe { core::mem::transmute(fat_file) };
 
-        Ok((fat_file, tracked_mount))
-    })?;
-
-    // Track the open file (outside VFS lock to avoid nested locking).
-    if let Some(mount_path) = &tracked_mount {
-        state::increment_open_count(mount_path);
-    }
-
-    Ok(File::new(fat_file, tracked_mount))
+        Ok(File::new(state, fat_file, tracked_mount))
+    })
 }
