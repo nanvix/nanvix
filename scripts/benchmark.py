@@ -32,6 +32,7 @@ DEFAULT_RUNNER_LABEL = "windows-baremetal" if IS_WINDOWS else "linux-baremetal"
 NA = "NA"
 NANVIX_BENCH_BINARY = "nanvix-bench.exe" if IS_WINDOWS else "nanvix-bench.elf"
 PERCENTILES = ["p50", "p95", "p99"]
+PERF_TIMINGS_MARKER = "PERF_TIMINGS:"
 WARM_START_VMM_SIZES = ["32B", "1KiB", "4KiB", "8KiB", "16KiB", "32KiB", "64KiB"]
 WARM_START_SOCKET_SIZES = ["32B", "1KiB", "4KiB", "8KiB", "16KiB"]
 WARM_START_GATEWAY_SIZES = ["32B", "64B", "128B", "256B", "512B", "1KiB", "4KiB"]
@@ -665,7 +666,7 @@ def run_benchmark(args):
     payload_size = args.payload_size
     print(
         f"[BENCHMARK] Configuration: iterations={args.iterations}, "
-        f"hwloc={args.hwloc}, payload_size={payload_size}"
+        f"hwloc={args.hwloc}, payload_size={payload_size}, strict={args.strict}"
     )
     if payload_size is not None and args.benchmark not in PAYLOAD_SIZE_BENCHMARKS:
         print(
@@ -694,6 +695,7 @@ def run_benchmark(args):
             if payload_size is not None and args.benchmark in PAYLOAD_SIZE_BENCHMARKS
             else ""
         ),
+        "-strict" if args.strict else "",
     ]
     nanvix_bench_cmd = " ".join(nanvix_bench_cmd)
     print(f"[BENCHMARK] Executing command: {nanvix_bench_cmd}")
@@ -745,9 +747,19 @@ def run_benchmark(args):
                 f"Benchmark '{args.benchmark}' failed with exit code {result.returncode}"
             )
 
+        # Show the environment report that nanvix-bench prints to stderr before the benchmark,
+        # and any other diagnostics, but not the PERF_TIMINGS records (one per iteration), which
+        # are saved to a file below.
+        raw_stderr: str = result.stderr.decode("utf-8", errors="replace")
+        diagnostics: str = "\n".join(
+            line for line in raw_stderr.splitlines() if PERF_TIMINGS_MARKER not in line
+        ).strip("\n")
+        if diagnostics:
+            print("[BENCHMARK] STDERR (without PERF_TIMINGS records):")
+            print(diagnostics)
+
         print("[BENCHMARK] Processing benchmark output...")
         raw_stdout = result.stdout.decode("utf-8")
-        raw_stderr = result.stderr.decode("utf-8", errors="replace")
         print(f"[BENCHMARK] Raw stdout length: {len(raw_stdout)} bytes")
         expected_sizes = None
         if args.benchmark in SIZE_AWARE_BENCHMARKS and payload_size is not None:
@@ -771,11 +783,11 @@ def run_benchmark(args):
             perf_lines = []
             for line in raw_stderr.splitlines():
                 stripped = line.lstrip()
-                if stripped.startswith("PERF_TIMINGS:"):
+                if stripped.startswith(PERF_TIMINGS_MARKER):
                     perf_lines.append(stripped)
                     continue
                 # Handle lines where PERF_TIMINGS is embedded after other output.
-                marker_index = line.find("PERF_TIMINGS:")
+                marker_index = line.find(PERF_TIMINGS_MARKER)
                 if marker_index != -1:
                     perf_lines.append(line[marker_index:])
             if perf_lines:
@@ -1115,6 +1127,14 @@ if __name__ == "__main__":
         "--commit",
         default=None,
         help="Commit SHA to tag this benchmark result. Defaults to HEAD.",
+    )
+    run_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help=(
+            "Pass -strict to nanvix-bench, which then fails before the benchmark "
+            "if an environment check reports a warning"
+        ),
     )
     run_parser.set_defaults(func=run_benchmark)
 
