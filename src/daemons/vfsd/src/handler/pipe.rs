@@ -445,7 +445,15 @@ pub(crate) fn handle_pipe_write(
             Some(PIPE_REQUEST_PULL_TIMEOUT),
         ) {
             Ok(p) => p.min(cap),
-            Err(e) if e.code == ErrorCode::OperationTimedOut => return None,
+            Err(e) if e.code == ErrorCode::OperationTimedOut => {
+                super::log_dropped_write(
+                    "pipe write",
+                    response_context,
+                    fd,
+                    PIPE_REQUEST_PULL_TIMEOUT,
+                );
+                return None;
+            },
             Err(e) => {
                 ::syslog::error!("pipe write: pull failed (error={:?})", e);
                 return Some(build_error(source_tid, ErrorCode::IoErr));

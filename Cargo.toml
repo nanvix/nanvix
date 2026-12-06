@@ -128,6 +128,7 @@ members = [
         "src/tests/integration/test-rust-mount-multipart-test",
         "src/tests/integration/test-rust-network",
         "src/tests/integration/test-rust-pipe-dup2",
+        "src/tests/integration/test-rust-pipe-write-drop",
         "src/tests/integration/test-rust-fork-exec-vfsd-test",
         "src/tests/integration/test-rust-fork-exec-vfsd-target",
         "src/tests/integration/test-rust-fork-exec-write-test",
