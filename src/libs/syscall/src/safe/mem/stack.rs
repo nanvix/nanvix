@@ -5,23 +5,19 @@
 // Imports
 //==================================================================================================
 
-use ::alloc::alloc::{
-    alloc,
-    dealloc,
-};
-use ::core::{
-    alloc::Layout,
-    mem::align_of,
-};
+use ::arch::mem::PAGE_ALIGNMENT;
 use ::sys::{
     error::{
         Error,
         ErrorCode,
     },
+    kcall,
     mm::{
+        self,
         Address,
         VirtualAddress,
     },
+    pm::ProcessIdentifier,
 };
 
 //==================================================================================================
@@ -29,6 +25,10 @@ use ::sys::{
 //==================================================================================================
 
 /// Represents a user stack.
+///
+/// The stack occupies a range of the unified mmap region of its own, outside of the heap, so that
+/// dropping it returns its pages to the kernel and its range to the virtual address allocator,
+/// regardless of how long-lived heap allocations are laid out.
 pub struct Stack {
     /// Base address of the stack.
     base: VirtualAddress,
@@ -44,12 +44,12 @@ impl Stack {
     ///
     /// # Description
     ///
-    /// Creates a new user stack with the specified size. The stack is allocated in the user space
-    /// and it is aligned to the size of a pointer.
+    /// Creates a new user stack of at least the specified size. The size is rounded up to a whole
+    /// number of pages, and the stack is page-aligned. All pages of the stack are mapped upfront.
     ///
     /// # Parameters
     ///
-    /// - `size`: Size of the stack to be created.
+    /// - `size`: Minimum size of the stack to be created.
     ///
     /// # Return Value
     ///
@@ -59,31 +59,36 @@ impl Stack {
     /// # Errors
     ///
     /// This function fails with the following errors codes:
-    /// - [`ErrorCode::OutOfMemory`]: The stack cannot be allocated due to insufficient memory.
+    /// - [`ErrorCode::InvalidArgument`]: `size` is zero, or too large to be rounded up to pages.
+    /// - [`ErrorCode::OutOfMemory`]: The stack cannot be allocated due to insufficient memory or
+    ///   virtual address space.
     ///
     pub fn new(size: usize) -> Result<Self, Error> {
         ::syslog::trace!("new(): size={size:?}");
 
-        // Compute allocation layout.
-        // Align to pointer size to ensure the stack is properly aligned for any value stored.
-        let layout: Layout = match Layout::from_size_align(size, align_of::<usize>()) {
-            Ok(layout) => layout,
-            Err(error) => {
-                let reason: &str = "failed to create user stack layout";
-                ::syslog::warn!("new(): {reason:?} (error={error:?}, size={size:?})");
-                return Err(Error::new(ErrorCode::OutOfMemory, reason));
+        // Round the size up to whole pages, which is the granularity of mappings.
+        let size: usize = match mm::align_up(size, PAGE_ALIGNMENT) {
+            Some(size) if size != 0 => size,
+            _ => {
+                let reason: &str = "invalid user stack size";
+                ::syslog::warn!("new(): {reason:?} (size={size:?})");
+                return Err(Error::new(ErrorCode::InvalidArgument, reason));
             },
         };
 
-        // Allocate memory for the stack and check for errors.
-        let base: VirtualAddress = match unsafe { alloc(layout) } {
-            ptr if !ptr.is_null() => VirtualAddress::from_raw_value(ptr as usize),
-            _ => {
-                let reason: &str = "failed to allocate user stack";
-                ::syslog::warn!("new(): {reason:?} (size={size:?})");
-                return Err(Error::new(ErrorCode::OutOfMemory, reason));
-            },
-        };
+        // TODO (#2932): Reserve an inaccessible guard area below the stack, so that a stack overflow
+        // faults instead of corrupting the range below.
+        let base: VirtualAddress = ::sysalloc::vaddr::reserve(size)?;
+
+        // TODO (#1699): Map the pages of the stack on demand, instead of committing them upfront.
+        if let Err(error) = map(base, size) {
+            ::syslog::warn!("new(): failed to map user stack (base={base:?}, size={size:?})");
+            // Nothing is mapped, because the kernel rolls back a mapping that fails part-way.
+            if let Err(_error) = ::sysalloc::vaddr::release(base, size) {
+                ::syslog::warn!("new(): failed to release user stack range (error={_error:?})");
+            }
+            return Err(error);
+        }
 
         Ok(Self { base, size })
     }
@@ -119,20 +124,63 @@ impl Drop for Stack {
     fn drop(&mut self) {
         ::syslog::trace!("drop(): base={:#x}, size={:?}", self.base.into_raw_value(), self.size);
 
-        // Compute allocation layout.
-        let layout: Layout = match Layout::from_size_align(self.size, align_of::<usize>()) {
-            Ok(layout) => layout,
-            Err(error) => {
-                ::syslog::warn!("drop(): failed to create stack layout for drop (error={error:?})");
-                return;
+        // Unmap the pages of the stack, and release its range only if all of them were unmapped: a
+        // page that is still mapped must not be handed out again.
+        match unmap(self.base, self.size) {
+            Ok(()) => {
+                if let Err(_error) = ::sysalloc::vaddr::release(self.base, self.size) {
+                    ::syslog::warn!("drop(): failed to release user stack range ({_error:?})");
+                }
             },
-        };
-
-        // Deallocate memory for the stack.
-        // SAFETY: `self.base.into_raw_value()` returns the original pointer allocated by `alloc()`,
-        // and thus is safe to cast to `*mut u8` for deallocation.
-        unsafe {
-            dealloc(self.base.into_raw_value() as *mut u8, layout);
+            Err(_error) => {
+                ::syslog::warn!("drop(): failed to unmap user stack, leaking it ({_error:?})");
+            },
         }
     }
+}
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Maps the pages of a range of the calling process.
+///
+/// # Parameters
+///
+/// - `base`: Base address of the range.
+/// - `size`: Size of the range in bytes.
+///
+/// # Return Value
+///
+/// On success, empty is returned. On failure, an error that contains the reason for the failure is
+/// returned instead.
+///
+fn map(base: VirtualAddress, size: usize) -> Result<(), Error> {
+    // The kernel only maps pages for the calling process. The cached getpid() is correct in a forked
+    // child too, because every fork path invalidates it.
+    let pid: ProcessIdentifier = kcall::pm::getpid()?;
+    ::sysalloc::map_range(pid, base, VirtualAddress::new(base.into_raw_value() + size))
+}
+
+///
+/// # Description
+///
+/// Unmaps the pages of a range of the calling process.
+///
+/// # Parameters
+///
+/// - `base`: Base address of the range.
+/// - `size`: Size of the range in bytes.
+///
+/// # Return Value
+///
+/// On success, empty is returned. On failure, an error that contains the reason for the failure is
+/// returned instead, and some pages of the range may still be mapped.
+///
+fn unmap(base: VirtualAddress, size: usize) -> Result<(), Error> {
+    let pid: ProcessIdentifier = kcall::pm::getpid()?;
+    ::sysalloc::unmap_range(pid, base, VirtualAddress::new(base.into_raw_value() + size))
 }

@@ -203,7 +203,8 @@ pub mod memory_layout {
     /// Default stack size for spawned threads.
     ///
     /// Unlike the main thread whose stack is demand-paged within the [`USER_STACK_SIZE`] virtual
-    /// region, additional threads have their stacks heap-allocated at this fixed size.
+    /// region, additional threads have their stacks mapped upfront in the unified mmap region, so
+    /// this default is kept small.
     ///
     /// # Notes:
     ///
