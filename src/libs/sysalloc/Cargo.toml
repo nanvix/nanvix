@@ -16,6 +16,7 @@ arch = { workspace = true }
 compiler_builtins = { workspace = true, optional = true }
 config = { workspace = true }
 core = { version = "1.0.1", optional = true, package = "rustc-std-workspace-core" }
+range-allocator = { workspace = true }
 spin = { workspace = true, features = ["lazy", "spin_mutex"] }
 static_assert = { workspace = true }
 sys = { workspace = true, features = ["kcall"] }
@@ -32,6 +33,7 @@ rustc-dep-of-std = [
     "talc/rustc-dep-of-std",
     "config/rustc-dep-of-std",
     "compiler_builtins/rustc-dep-of-std",
+    "range-allocator/rustc-dep-of-std",
     "sys/rustc-dep-of-std",
     "syslog/rustc-dep-of-std",
     "spin/rustc-dep-of-std",

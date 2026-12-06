@@ -6,11 +6,11 @@
 //==================================================================================================
 
 use ::arch::mem::PAGE_ALIGNMENT;
-use ::spin::{
-    Lazy,
-    Mutex,
-    MutexGuard,
+use ::range_allocator::{
+    RangeAllocator,
+    RangeAllocatorError,
 };
+use ::spin::Mutex;
 use ::sys::{
     error::{
         Error,
@@ -27,23 +27,24 @@ use ::sys::{
 // Constants
 //==================================================================================================
 
-/// Base virtual address for the unified mmap region.
-const MMAP_BASE: VirtualAddress = VirtualAddress::new(::config::memory_layout::USER_MMAP_BASE_RAW);
-
-/// End of the unified mmap region.
-const MMAP_END_RAW: usize = ::config::memory_layout::USER_MMAP_END_RAW;
+/// Maximum number of disjoint free ranges that the allocator keeps track of. A released range that
+/// would need more stays reserved.
+const MAX_FREE_RANGES: usize = 128;
 
 //==================================================================================================
 // Global Variables
 //==================================================================================================
 
-/// Bump allocator for the unified virtual address region.
+/// Allocator of the unified virtual address region.
 ///
-/// TODO: This is a bump-only allocator that never reclaims virtual address space.
-/// Long-running processes that load/unload many shared libraries or perform many mmap/munmap
-/// cycles will eventually exhaust the region even though physical pages were returned.
-/// Replace with a proper free-list or bitmap allocator to support VA reuse.
-static VADDR_NEXT: Lazy<Mutex<VirtualAddress>> = Lazy::new(|| Mutex::new(MMAP_BASE));
+/// Released ranges are reused before the never-reserved part of the region, so that reserving and
+/// releasing ranges over and over (e.g., for the stacks of threads that come and go) does not
+/// exhaust the region. Holders of this lock only do arithmetic: they neither allocate memory nor
+/// issue kernel calls.
+static VADDR_NEXT: Mutex<RangeAllocator<MAX_FREE_RANGES>> = Mutex::new(RangeAllocator::new(
+    ::config::memory_layout::USER_MMAP_BASE_RAW,
+    ::config::memory_layout::USER_MMAP_END_RAW,
+));
 
 //==================================================================================================
 // Standalone Functions
@@ -80,27 +81,68 @@ pub fn reserve(length: usize) -> Result<VirtualAddress, Error> {
         Error::new(ErrorCode::InvalidArgument, reason)
     })?;
 
-    let mut locked_next: MutexGuard<'_, VirtualAddress> = VADDR_NEXT.lock();
+    let result: Result<usize, RangeAllocatorError> = VADDR_NEXT.lock().allocate(length);
+    match result {
+        Ok(base) => Ok(VirtualAddress::new(base)),
+        Err(error) => {
+            let reason: &str = "not enough virtual address space for reservation";
+            ::syslog::warn!("vaddr::reserve(): {reason} (length={length}, error={error:?})");
+            Err(Error::new(ErrorCode::OutOfMemory, reason))
+        },
+    }
+}
 
-    // Compute the new base address.
-    let base_raw: usize = locked_next.into_raw_value();
-    let new_base_raw: usize = base_raw.checked_add(length).ok_or_else(|| {
-        let reason: &str = "address overflow when reserving virtual address space";
-        ::syslog::warn!("vaddr::reserve(): {reason} (length={length})");
-        Error::new(ErrorCode::OutOfMemory, reason)
-    })?;
-
-    // Check if we have enough space.
-    if new_base_raw > MMAP_END_RAW {
-        let reason: &str = "not enough virtual address space for reservation";
-        ::syslog::warn!("vaddr::reserve(): {reason} (length={length})");
-        return Err(Error::new(ErrorCode::OutOfMemory, reason));
+///
+/// # Description
+///
+/// Releases a block of virtual address space that [`reserve()`] returned, so that later
+/// reservations can reuse it. The block may span several reservations, or part of one. None of its
+/// pages may be mapped, because the next owner of the block expects to map them.
+///
+/// # Parameters
+///
+/// - `base`: Base address of the virtual address range to release. Must be page-aligned.
+/// - `length`: Size of the virtual address range to release in bytes (will be page-aligned upward).
+///
+/// # Returns
+///
+/// On success, this function returns empty. On failure, it returns an [`Error`] indicating the
+/// reason for the failure, and the range stays reserved.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: `base` is not page-aligned, `length` is zero, or part of the
+///   range is not reserved.
+/// - [`ErrorCode::OutOfMemory`]: too many disjoint ranges are free to keep track of this one.
+///
+pub fn release(base: VirtualAddress, length: usize) -> Result<(), Error> {
+    // Check if the base address is page-aligned.
+    if !base.is_aligned(PAGE_ALIGNMENT) {
+        let reason: &str = "unaligned base address";
+        ::syslog::warn!("vaddr::release(): {reason} (base={base:?}, length={length})");
+        return Err(Error::new(ErrorCode::InvalidArgument, reason));
     }
 
-    let reserved_base: VirtualAddress = *locked_next;
+    // Align up length to page size, as reserve() does.
+    let length: usize = match mm::align_up(length, PAGE_ALIGNMENT) {
+        Some(length) if length != 0 => length,
+        _ => {
+            let reason: &str = "invalid length";
+            ::syslog::warn!("vaddr::release(): {reason} (base={base:?}, length={length})");
+            return Err(Error::new(ErrorCode::InvalidArgument, reason));
+        },
+    };
 
-    // Bump the allocator.
-    *locked_next = VirtualAddress::new(new_base_raw);
-
-    Ok(reserved_base)
+    let result: Result<(), RangeAllocatorError> =
+        VADDR_NEXT.lock().release(base.into_raw_value(), length);
+    result.map_err(|error| {
+        let (code, reason): (ErrorCode, &str) = match error {
+            RangeAllocatorError::FreeListFull => {
+                (ErrorCode::OutOfMemory, "too many free ranges to track the range")
+            },
+            _ => (ErrorCode::InvalidArgument, "range is not reserved"),
+        };
+        ::syslog::warn!("vaddr::release(): {reason} (base={base:?}, length={length})");
+        Error::new(code, reason)
+    })
 }
