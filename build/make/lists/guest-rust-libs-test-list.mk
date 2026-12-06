@@ -21,6 +21,7 @@ ALL_GUEST_RUST_LIBS_TEST_LIST := \
 	koptions \
 	no_fail \
 	proc \
+	range-allocator \
 	raw-array \
 	nanvix-slab \
 	sorted-vec \
