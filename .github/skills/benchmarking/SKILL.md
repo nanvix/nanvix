@@ -51,7 +51,9 @@ Benchmarks require a release build with panic-level logging.
 ## Environment Checks
 
 Before each benchmark, `nanvix-bench` prints an environment report to stderr; `-strict` makes its
-warnings fatal. See the Environment Checks section of `doc/benchmark.md`.
+warnings fatal. `scripts/benchmark.py run` prints the report and forwards `--strict`; CI passes it
+only if the repository variable `NANVIX_BENCH_STRICT` is `true`. See the Environment Checks section
+of `doc/benchmark.md`.
 
 ## Core Pinning (Recommended)
 

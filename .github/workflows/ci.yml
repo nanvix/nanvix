@@ -1324,6 +1324,8 @@ jobs:
         with:
           machine-type: "${{ matrix.machine-type }}"
 
+      # Environment check warnings fail the benchmarks only if the repository variable
+      # NANVIX_BENCH_STRICT is 'true' (see the Environment Checks section of doc/benchmark.md).
       - name: "Run Micro-Benchmarks (Standard)"
         uses: ./.github/actions/benchmark-run
         with:
@@ -1331,6 +1333,7 @@ jobs:
           machine-type: "${{ matrix.machine-type }}"
           iterations: "${{ matrix.standard-iterations }}"
           payload-size: "${{ matrix.payload-size }}"
+          strict: "${{ vars.NANVIX_BENCH_STRICT == 'true' }}"
 
       - name: "Run VFS Benchmarks"
         if: matrix.vfs-benchmarks != ''
@@ -1339,6 +1342,7 @@ jobs:
           benchmarks: "${{ matrix.vfs-benchmarks }}"
           machine-type: "${{ matrix.machine-type }}"
           iterations: "${{ matrix.vfs-iterations }}"
+          strict: "${{ vars.NANVIX_BENCH_STRICT == 'true' }}"
 
       - name: "Run Standalone Socket Benchmarks"
         if: matrix.standalone-socket-benchmarks != ''
@@ -1347,6 +1351,7 @@ jobs:
           benchmarks: "${{ matrix.standalone-socket-benchmarks }}"
           machine-type: "${{ matrix.machine-type }}"
           iterations: "${{ matrix.standalone-socket-iterations }}"
+          strict: "${{ vars.NANVIX_BENCH_STRICT == 'true' }}"
 
       - name: "Upload Benchmark Results"
         if: always() && !cancelled()
@@ -1533,6 +1538,9 @@ jobs:
           MACHINE_TYPE: ${{ matrix.machine-type }}
           ITERATIONS: ${{ matrix.standard-iterations }}
           PAYLOAD_SIZE: ${{ matrix.payload-size }}
+          # Environment check warnings fail the benchmarks only if the repository variable
+          # NANVIX_BENCH_STRICT is 'true' (see the Environment Checks section of doc/benchmark.md).
+          STRICT: ${{ vars.NANVIX_BENCH_STRICT == 'true' }}
         run: |
           foreach ($bench in $env:BENCHMARKS -split ' ') {
             Write-Host "[INFO] Running benchmark '${bench}'..."
@@ -1545,6 +1553,9 @@ jobs:
             if (($bench -in @("warm-start-gateway", "warm-start-vmm", "warm-start-socket")) -and
                 -not [string]::IsNullOrWhiteSpace($env:PAYLOAD_SIZE)) {
               $benchmarkArgs += @("--payload-size", $env:PAYLOAD_SIZE)
+            }
+            if ($env:STRICT -eq "true") {
+              $benchmarkArgs += "--strict"
             }
             $benchmarkArgs += @(
               "--output-dir", ".",
