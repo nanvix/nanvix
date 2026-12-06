@@ -10,7 +10,10 @@
 // Imports
 //==================================================================================================
 
-use crate::state;
+use crate::state::{
+    self,
+    VfsState,
+};
 use ::alloc::{
     string::String,
     vec::Vec,
@@ -34,8 +37,10 @@ use ::sysapi::unistd::file_seek;
 /// # Lifetime
 ///
 /// The `'static` lifetime on the inner `FatFile` is safe because the
-/// FAT filesystem backing memory is mapped before guest execution and
-/// lives for the program's entire lifetime.
+/// FAT filesystem outlives the handle: a permanent mount is never
+/// removed, and any other mount is not removed while it counts the
+/// file as open, which it does from the moment that the file is
+/// opened until the handle is dropped.
 ///
 /// # Description
 ///
@@ -79,14 +84,26 @@ pub struct ReadOnlyFile {
 //==================================================================================================
 
 impl File {
-    /// Creates a file handle.
+    /// Creates a file handle, and counts the file as open if its mount can be unmounted.
+    ///
+    /// Taking the VFS state requires the caller to hold the VFS lock, so the file is counted in
+    /// the critical section that opens it, before `unmount()` can check whether its mount has open
+    /// files.
     ///
     /// # Parameters
     ///
+    /// - `state`: The VFS state, whose lock the caller holds.
     /// - `inner`: The underlying FAT file handle.
     /// - `tracked_mount`: The path of the mount that counts this file as open, if the mount can be
     ///   unmounted. The handle uncounts the file when it is dropped.
-    pub(super) fn new(inner: FatFile<'static>, tracked_mount: Option<String>) -> Self {
+    pub(super) fn new(
+        state: &mut VfsState,
+        inner: FatFile<'static>,
+        tracked_mount: Option<String>,
+    ) -> Self {
+        if let Some(mount_path) = &tracked_mount {
+            state.increment_open_count(mount_path);
+        }
         Self {
             inner: ManuallyDrop::new(inner),
             tracked_mount,
@@ -244,14 +261,13 @@ impl core::fmt::Debug for File {
 
 impl Drop for File {
     fn drop(&mut self) {
-        state::with_storage_lock(|| {
+        let inner: &mut ManuallyDrop<FatFile<'static>> = &mut self.inner;
+        // The file stops being counted as open in the critical section that closes it.
+        state::close_file(self.tracked_mount.as_deref(), || {
             // SAFETY: `inner` is wrapped in `ManuallyDrop` and is dropped exactly once here while
             // holding the same lock that serializes every other FAT filesystem operation.
-            unsafe { ManuallyDrop::drop(&mut self.inner) };
+            unsafe { ManuallyDrop::drop(inner) };
         });
-        if let Some(mount_path) = &self.tracked_mount {
-            state::decrement_open_count(mount_path);
-        }
     }
 }
 

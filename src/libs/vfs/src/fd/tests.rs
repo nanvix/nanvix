@@ -4,7 +4,11 @@
 use super::*;
 use crate::{
     process::CURRENT_PID,
-    tests::init_vfs,
+    tests::{
+        init_vfs,
+        open_file_count,
+        FORK_TEST_GUARD,
+    },
 };
 use ::sysapi::fcntl::{
     file_access_mode,
@@ -344,11 +348,11 @@ fn typed_fat_consumers_preserve_open_semantics() {
     crate::state::create_mount(cache_flush_mount, crate::state::MIN_FAT_SIZE)
         .expect("create cache-flush mount");
     let first = crate::file::stat("/typed-consumers/file").expect("stat cache miss");
-    let after_miss: usize =
-        crate::state::with_vfs(|vfs| Ok(vfs.resolve_cache_len())).expect("read cache size");
+    let after_miss: usize = crate::state::with_state(|state| Ok(state.vfs().resolve_cache_len()))
+        .expect("read cache size");
     let second = crate::file::stat("/typed-consumers//./file").expect("stat cache hit");
-    let after_hit: usize =
-        crate::state::with_vfs(|vfs| Ok(vfs.resolve_cache_len())).expect("read cache size");
+    let after_hit: usize = crate::state::with_state(|state| Ok(state.vfs().resolve_cache_len()))
+        .expect("read cache size");
     assert_eq!(first, second, "cache hit must preserve metadata");
     assert_eq!(after_miss, 1, "first resolution should populate one cache entry");
     assert_eq!(after_hit, after_miss, "equivalent path should reuse the cache entry");
@@ -420,9 +424,9 @@ fn open_files_are_counted_only_on_removable_mounts() {
     crate::state::create_mount(removable, crate::state::MIN_FAT_SIZE).expect("create mount");
     let create_flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
     let fd: c_int = vfs_open("/count-removable/file", create_flags).expect("open file");
-    assert_eq!(crate::state::open_file_count(removable), 1);
+    assert_eq!(open_file_count(removable), 1);
     vfs_close(fd).expect("close file");
-    assert_eq!(crate::state::open_file_count(removable), 0);
+    assert_eq!(open_file_count(removable), 0);
     crate::state::unmount(removable).expect("unmount filesystem");
 
     let (ptr, size): (*mut u8, usize) = leak_image_with_data_file();
@@ -431,7 +435,7 @@ fn open_files_are_counted_only_on_removable_mounts() {
         .expect("mount read-write image");
     let fd: c_int = vfs_open("/count-permanent-rw/data.txt", file_access_mode::O_RDWR)
         .expect("open file of read-write mount");
-    assert_eq!(crate::state::open_file_count(permanent_rw), 0);
+    assert_eq!(open_file_count(permanent_rw), 0);
     let mut data: [u8; 9] = [0; 9];
     assert_eq!(vfs_read(fd, &mut data), Ok(9));
     assert_eq!(&data, b"permanent");
@@ -446,13 +450,14 @@ fn open_files_are_counted_only_on_removable_mounts() {
             .expect("anchor path"),
     )
     .expect("open file of read-only mount");
-    assert_eq!(crate::state::open_file_count(permanent_ro), 0);
+    assert_eq!(open_file_count(permanent_ro), 0);
     assert_eq!(file.read_to_vec().expect("read file"), b"permanent");
     drop(file);
 
     for mount in [permanent_rw, permanent_ro] {
         assert_eq!(crate::state::unmount(mount), Err(Fat32Error::PermissionDenied));
-        let removal = crate::state::with_vfs_mut(|vfs| vfs.remove_mount(mount).map(drop));
+        let removal =
+            crate::state::with_state(|state| state.vfs_mut().remove_mount(mount).map(drop));
         assert_eq!(removal, Err(Fat32Error::PermissionDenied), "{mount} must not be removable");
     }
     forget_processes(&[pid]);
@@ -556,7 +561,7 @@ fn open_readonly_serves_only_permanent_read_only_mounts() {
         open("/readonly-open-ro/empty.txt").expect("open empty file");
     let mut fragmented: filesystem::ReadOnlyFile =
         open("/readonly-open-ro/fragmented.bin").expect("open fragmented file");
-    assert_eq!(crate::state::open_file_count(read_only), 0);
+    assert_eq!(open_file_count(read_only), 0);
 
     let contents: Vec<u8> = fragmented_contents();
     assert_eq!(data.size(), Ok(9));
@@ -690,7 +695,7 @@ fn read_only_handle_reads_and_rejects_writes() {
     // The file is as it was, and was not counted as open.
     assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_SET), Ok(0));
     assert_eq!(read_to_end(fd), data, "the file should be unchanged");
-    assert_eq!(crate::state::open_file_count(mount), 0);
+    assert_eq!(open_file_count(mount), 0);
     vfs_close(fd).expect("close file");
 
     // A file that is read in place has no way of writing either, wherever it would write.
@@ -1935,10 +1940,6 @@ fn descriptor_alias_meets_directory_requirement() {
 }
 
 // -- fork() per-process descriptor table tests -------------------------------
-
-/// Serializes the fork tests below. They mutate the process-global `CURRENT_PID` and the shared
-/// `PROCESSES` registry, so they must not run concurrently with one another.
-static FORK_TEST_GUARD: Mutex<()> = Mutex::new(());
 
 /// Returns the recorded working directory of a process, or `None` if it has no state.
 fn registry_cwd(pid: ProcessIdentifier) -> Option<String> {
