@@ -5,6 +5,7 @@
 // Imports
 //===================================================================================================
 
+use crate::sys::mman::segments::split_capacities;
 use ::arch::mem::{
     PAGE_ALIGNMENT,
     PAGE_SIZE,
@@ -139,6 +140,52 @@ impl MemorySegment {
     ///
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Splits the memory segment in two at a page boundary. The segment keeps its pages below `at`,
+    /// and the ownership of its other pages moves to the returned segment. No page is remapped: the
+    /// pages keep their contents and protection, and each segment unmaps only its own pages when it
+    /// is dropped.
+    ///
+    /// # Parameters
+    ///
+    /// - `at`: Page-aligned address that lies strictly inside the segment.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns the memory segment that owns the pages at and above `at`.
+    /// On failure, it returns an `Error` indicating the reason for the failure, and the segment is
+    /// left unchanged.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::InvalidArgument`]: `at` is not page-aligned, or it does not lie strictly inside
+    ///   the segment.
+    ///
+    pub fn split_off(&mut self, at: VirtualAddress) -> Result<MemorySegment, Error> {
+        ::syslog::trace!(
+            "split_off(): base={:#x?}, capacity={:?}, at={:#x?}",
+            self.base.into_raw_value(),
+            self.capacity,
+            at.into_raw_value()
+        );
+
+        let (head, tail): (usize, usize) = match split_capacities(self.base, self.capacity, at) {
+            Ok(capacities) => capacities,
+            Err(error) => {
+                ::syslog::warn!("split_off(): {} (at={:#x?})", error.reason, at.into_raw_value());
+                return Err(error);
+            },
+        };
+
+        self.capacity = head;
+        Ok(MemorySegment {
+            base: at,
+            capacity: tail,
+        })
     }
 
     ///

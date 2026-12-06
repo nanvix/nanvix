@@ -89,8 +89,8 @@ fn map_executable(path: &str) -> Result<(VirtualAddress, usize, usize), Error> {
     }
 
     // `mmap` rounds the request up to a whole number of pages; compute that same page-aligned
-    // length here so it can be handed back for the eventual `munmap`, which only accepts a
-    // page-aligned length that matches the mapped region's capacity.
+    // length here so it can be handed back for the eventual `munmap`, which must cover the whole
+    // mapping to release it.
     let map_len: usize =
         ::sys::mm::align_up(size, ::arch::mem::PAGE_ALIGNMENT).ok_or_else(|| {
             Error::new(ErrorCode::InvalidExecutableFormat, "executable size is invalid")

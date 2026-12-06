@@ -46,8 +46,8 @@ use ::syslog::trace_syscall;
 ///
 /// # Known Limitations (Nanvix)
 ///
-/// - The `addr` must match the base address previously returned by `mmap()`.
-/// - Partial unmapping is not supported.
+/// - Only pages that `mmap()` mapped are unmapped, and the range must lie in the region where
+///   `mmap()` places mappings.
 ///
 #[unsafe(no_mangle)]
 #[trace_syscall]

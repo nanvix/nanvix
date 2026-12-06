@@ -49,6 +49,10 @@ cfg_if::cfg_if! {
 #[cfg(any(feature = "syscall", feature = "std", test))]
 pub mod bindings;
 
+// The bookkeeping of mapped segments issues no kernel calls, so it is host-testable.
+#[cfg(any(feature = "syscall", test))]
+pub(crate) mod segments;
+
 //==================================================================================================
 // Imports
 //==================================================================================================
