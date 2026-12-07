@@ -165,8 +165,7 @@ pub fn pthread_create(
     }
 
     // Create a new stack.
-    // NOTE: The stack is automatically deallocated if this object is dropped.
-    // TODO: Allocate thread stack on-demand via kernel mmap support (https://github.com/nanvix/nanvix/issues/1699).
+    // NOTE: The stack is automatically released if this object is dropped.
     let stack: Stack = Stack::new(stack_size)?;
 
     let user_tda_ptr: Option<*mut u8> = ::sysalloc::tda::alloc()?;
