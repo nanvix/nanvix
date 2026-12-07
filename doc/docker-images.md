@@ -132,6 +132,9 @@ sudo ctr run --rm --runtime io.containerd.nanvix.v1 \
 > **Note:** `ctr run` does not propagate Docker `LABEL` directives into the OCI runtime spec
 > automatically. You must pass `com.nanvix.*` annotations via `--label` flags.
 
+`ctr run` exits with the exit status of the guest. If the VM fails, the shim reports exit status
+255, which containerd also reports for a process whose exit status it cannot determine.
+
 ## Smoke Test
 
 [`scripts/docker-smoke-test.sh`](../scripts/docker-smoke-test.sh) runs these steps end to end on a

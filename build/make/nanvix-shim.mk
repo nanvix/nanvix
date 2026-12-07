@@ -41,8 +41,9 @@ rust-lint-nanvix-shim:
 rust-lint-check-nanvix-shim:
 	$(HOST_CARGO_CLIPPY_CMD) --tests $(SHIM_CARGO_PACKAGES) -- -D warnings
 
+# Unit tests only: the integration tests boot guests (see test-integration-nanvix-shim).
 test-nanvix-shim:
-	$(HOST_CARGO_TEST_CMD) $(SHIM_CARGO_PACKAGES)
+	$(HOST_CARGO_TEST_CMD) $(SHIM_CARGO_PACKAGES) --lib --bins
 
 test-integration-nanvix-shim:
 	$(HOST_CARGO_TEST_CMD) -p containerd-shim-nanvix-v1 --test integration -- --nocapture
