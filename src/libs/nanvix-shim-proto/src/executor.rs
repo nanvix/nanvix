@@ -12,7 +12,10 @@
 //==================================================================================================
 
 use std::{
-    io::Write,
+    io::{
+        Read,
+        Write,
+    },
     path::{
         Path,
         PathBuf,
@@ -30,8 +33,24 @@ use containerd_shim_protos::{
     sandbox_async,
     shim_async,
     ttrpc,
+    types::introspection::{
+        RuntimeInfo,
+        RuntimeVersion,
+    },
 };
 use nanvix_shim_core::runtime::WorkloadRuntime;
+use protobuf::{
+    well_known_types::any::Any,
+    Message,
+};
+use tokio::sync::Notify;
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Name under which containerd knows the runtime of the shim (`ctr run --runtime`).
+const RUNTIME_NAME: &str = "io.containerd.nanvix.v1";
 
 //==================================================================================================
 // Types
@@ -131,7 +150,6 @@ impl ShimExecutor {
         }
 
         // Build and write a DeleteResponse protobuf to stdout.
-        use protobuf::Message;
         let mut resp = containerd_shim_protos::api::DeleteResponse::new();
         resp.exit_status = 128 + 9; // SIGKILL
         let mut ts = protobuf::well_known_types::timestamp::Timestamp::new();
@@ -145,14 +163,23 @@ impl ShimExecutor {
         Ok(())
     }
 
-    /// Handle the `run` command: start ttrpc server with Task + Sandbox services.
+    /// Handle the `run` command: serve the Task and Sandbox services over ttrpc until a `Shutdown`
+    /// request finds no task left, or until SIGINT or SIGTERM (Ctrl+C on Windows). Then shut the
+    /// server down and remove its socket.
     pub async fn run(&mut self) -> anyhow::Result<()> {
         log::info!("[{}] shim run — starting ttrpc server", self.args.id);
+
+        // Listen for signals before serving, so that a signal cannot kill the shim before it
+        // removes its socket.
+        let mut signals: sys::ExitSignals = sys::ExitSignals::new()?;
+        let exit: Arc<Notify> = Arc::new(Notify::new());
 
         let runtime: Arc<dyn WorkloadRuntime> = self.runtime.clone();
 
         // Set up ttrpc server.
-        let mut server = self.create_ttrpc_server(runtime.clone()).await?;
+        let mut server = self
+            .create_ttrpc_server(runtime.clone(), exit.clone())
+            .await?;
 
         server.start().await?;
 
@@ -163,8 +190,10 @@ impl ShimExecutor {
 
         log::info!("[{}] waiting for shutdown signal", self.args.id);
 
-        // Wait for SIGTERM/SIGINT (Ctrl+C on Windows).
-        tokio::signal::ctrl_c().await?;
+        tokio::select! {
+            _ = exit.notified() => log::info!("[{}] shutdown requested", self.args.id),
+            signal = signals.recv() => log::info!("[{}] received {}", self.args.id, signal),
+        }
 
         log::info!("[{}] shutting down", self.args.id);
         server.shutdown().await?;
@@ -181,9 +210,12 @@ impl ShimExecutor {
     }
 
     /// Create the ttrpc server with Task and Sandbox services registered.
+    ///
+    /// The Task service notifies `exit` when the server should shut down.
     async fn create_ttrpc_server(
         &self,
         runtime: Arc<dyn WorkloadRuntime>,
+        exit: Arc<Notify>,
     ) -> anyhow::Result<ttrpc::asynchronous::Server> {
         if self.args.socket.is_empty() {
             anyhow::bail!("no socket address provided");
@@ -204,7 +236,7 @@ impl ShimExecutor {
 
         // Register Task service.
         let task_svc: Arc<dyn shim_async::Task + Send + Sync> =
-            Arc::new(NanvixTaskService::new(runtime.clone()));
+            Arc::new(NanvixTaskService::new(runtime.clone(), exit));
         let server = server.register_service(shim_async::create_task(task_svc));
 
         // Register Sandbox service.
@@ -219,6 +251,38 @@ impl ShimExecutor {
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+/// Handle the `-info` command: read the runtime options that containerd passes (a protobuf `Any`,
+/// or nothing) from `input`, and write the information of the runtime (a protobuf
+/// `containerd.types.RuntimeInfo`) to `output`.
+///
+/// The information names the runtime and its version, and echoes the runtime options back, as the
+/// runc shim does.
+///
+/// # Errors
+///
+/// Fails if the runtime options cannot be read or decoded, or if the information cannot be written.
+pub fn info(input: &mut impl Read, output: &mut impl Write) -> anyhow::Result<()> {
+    let mut options: Vec<u8> = Vec::new();
+    input.read_to_end(&mut options)?;
+
+    let mut version: RuntimeVersion = RuntimeVersion::new();
+    version.version = env!("CARGO_PKG_VERSION").to_string();
+
+    let mut info: RuntimeInfo = RuntimeInfo::new();
+    info.name = RUNTIME_NAME.to_string();
+    info.version = Some(version).into();
+    if !options.is_empty() {
+        let options: Any = Any::parse_from_bytes(&options)
+            .map_err(|e| anyhow::anyhow!("failed to decode runtime options: {e}"))?;
+        info.options = Some(options).into();
+    }
+
+    output.write_all(&info.write_to_bytes()?)?;
+    output.flush()?;
+
+    Ok(())
+}
 
 /// Build the reply to the `start` command: the bootstrap parameters (in JSON) with which containerd
 /// connects to the shim.

@@ -64,6 +64,16 @@ fn main() {
         Action::Version => {
             println!("containerd-shim-nanvix-v1 v{}", env!("CARGO_PKG_VERSION"));
         },
+        Action::Info => {
+            let result: anyhow::Result<()> = nanvix_shim_proto::executor::info(
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout().lock(),
+            );
+            if let Err(e) = result {
+                eprintln!("info failed: {e:?}");
+                std::process::exit(1);
+            }
+        },
         Action::Help => {
             println!("Usage: containerd-shim-nanvix-v1 [flags] [start|delete]");
             println!("  -namespace  Namespace that owns the shim");
@@ -73,6 +83,7 @@ fn main() {
             println!("  -bundle     Path to the bundle");
             println!("  -debug      Enable debug output");
             println!("  -version    Show version");
+            println!("  -info       Write the runtime information to stdout");
         },
     }
 }

@@ -10,6 +10,10 @@ use sha2::{
     Digest,
     Sha256,
 };
+use tokio::signal::windows::{
+    ctrl_c,
+    CtrlC,
+};
 
 /// Named pipe prefix for containerd shim communication on Windows.
 pub const SOCKET_ROOT: &str = r"\\.\pipe\containerd-containerd";
@@ -68,5 +72,23 @@ pub fn signal_server_started() {
             },
         };
         SetStdHandle(STD_OUTPUT_HANDLE, INVALID_HANDLE_VALUE);
+    }
+}
+
+/// Signals that ask the shim to exit: Ctrl+C.
+pub struct ExitSignals {
+    ctrl_c: CtrlC,
+}
+
+impl ExitSignals {
+    /// Start listening for the signals, which no longer terminate the process.
+    pub fn new() -> std::io::Result<Self> {
+        Ok(Self { ctrl_c: ctrl_c()? })
+    }
+
+    /// Wait for one of the signals and return its name.
+    pub async fn recv(&mut self) -> &'static str {
+        self.ctrl_c.recv().await;
+        "Ctrl+C"
     }
 }

@@ -15,4 +15,5 @@ pub use platform::{
     parse_sockaddr,
     signal_server_started,
     socket_address,
+    ExitSignals,
 };

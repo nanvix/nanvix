@@ -15,6 +15,11 @@ use sha2::{
     Digest,
     Sha256,
 };
+use tokio::signal::unix::{
+    signal,
+    Signal,
+    SignalKind,
+};
 
 /// Root directory for containerd shim sockets on Linux.
 pub const SOCKET_ROOT: &str = "/run/containerd";
@@ -65,5 +70,29 @@ pub fn create_listener(address: &str) -> anyhow::Result<i32> {
 pub fn signal_server_started() {
     unsafe {
         libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO);
+    }
+}
+
+/// Signals that ask the shim to exit: SIGINT and SIGTERM.
+pub struct ExitSignals {
+    interrupt: Signal,
+    terminate: Signal,
+}
+
+impl ExitSignals {
+    /// Start listening for the signals, which no longer terminate the process.
+    pub fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    /// Wait for one of the signals and return its name.
+    pub async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.interrupt.recv() => "SIGINT",
+            _ = self.terminate.recv() => "SIGTERM",
+        }
     }
 }

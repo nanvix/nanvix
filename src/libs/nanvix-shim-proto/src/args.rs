@@ -95,9 +95,10 @@ pub struct ShimArgs {
 
 /// The action the shim was invoked with.
 ///
-/// containerd invokes the shim binary with a positional subcommand:
+/// containerd invokes the shim binary with a positional subcommand or a command-like flag:
 /// - `start`  — launch a new shim process and return its ttrpc address
 /// - `delete` — clean up after a container has exited
+/// - `-info`  — describe the runtime
 /// - (none)   — run the ttrpc server (internal; invoked by the `start` child process)
 #[derive(Debug)]
 pub enum Action {
@@ -109,7 +110,10 @@ pub enum Action {
     Run(ShimArgs),
     /// Print version information and exit (`-v` / `-version`).
     Version,
-    /// Print usage information and exit.
+    /// Read the runtime options from stdin, write a RuntimeInfo protobuf to stdout, and exit
+    /// (`-info`).
+    Info,
+    /// Print usage information and exit (`-h` / `-help`).
     Help,
 }
 
@@ -121,53 +125,69 @@ pub enum Action {
 ///
 /// Follows Go-flag conventions (single dash, space-separated values) to match
 /// containerd's invocation style.
+///
+/// # Errors
+///
+/// Fails on an unknown flag, a flag without its value, an unknown action, or more than one action,
+/// so that a malformed invocation does not start the ttrpc server.
 pub fn parse_args(args: &[String]) -> anyhow::Result<Action> {
     let mut shim_args: ShimArgs = ShimArgs::default();
     let mut i: usize = 1; // skip argv[0]
     let mut positional: Vec<String> = Vec::new();
     let mut version: bool = false;
+    let mut info: bool = false;
+    let mut help: bool = false;
 
     while i < args.len() {
         match args[i].as_str() {
             "-debug" => shim_args.debug = true,
-            "-namespace" => {
-                i += 1;
-                shim_args.namespace = args.get(i).cloned().unwrap_or_default();
-            },
-            "-id" => {
-                i += 1;
-                shim_args.id = args.get(i).cloned().unwrap_or_default();
-            },
-            "-socket" => {
-                i += 1;
-                shim_args.socket = args.get(i).cloned().unwrap_or_default();
-            },
-            "-bundle" => {
-                i += 1;
-                shim_args.bundle = args.get(i).cloned().unwrap_or_default();
-            },
-            "-address" => {
-                i += 1;
-                shim_args.address = args.get(i).cloned().unwrap_or_default();
-            },
-            "-publish-binary" => {
-                i += 1;
-                shim_args.publish_binary = args.get(i).cloned().unwrap_or_default();
-            },
+            "-namespace" => shim_args.namespace = flag_value(args, &mut i)?,
+            "-id" => shim_args.id = flag_value(args, &mut i)?,
+            "-socket" => shim_args.socket = flag_value(args, &mut i)?,
+            "-bundle" => shim_args.bundle = flag_value(args, &mut i)?,
+            "-address" => shim_args.address = flag_value(args, &mut i)?,
+            "-publish-binary" => shim_args.publish_binary = flag_value(args, &mut i)?,
             "-v" | "-version" | "--version" => version = true,
+            "-info" => info = true,
+            "-h" | "-help" | "--help" => help = true,
+            flag if flag.starts_with('-') => anyhow::bail!("unknown flag: {flag}"),
             other => positional.push(other.to_string()),
         }
         i += 1;
     }
 
+    if help {
+        return Ok(Action::Help);
+    }
     if version {
         return Ok(Action::Version);
     }
+    if info {
+        return Ok(Action::Info);
+    }
 
-    match positional.first().map(|s| s.as_str()) {
-        Some("start") => Ok(Action::Start(shim_args)),
-        Some("delete") => Ok(Action::Delete(shim_args)),
-        None => Ok(Action::Run(shim_args)),
-        Some(_) => Ok(Action::Run(shim_args)),
+    match positional.as_slice() {
+        [] => Ok(Action::Run(shim_args)),
+        [action] if action == "start" => Ok(Action::Start(shim_args)),
+        [action] if action == "delete" => Ok(Action::Delete(shim_args)),
+        [action] => anyhow::bail!("unknown action: {action}"),
+        [_, extra, ..] => anyhow::bail!("unexpected argument: {extra}"),
     }
 }
+
+/// Return the value of the flag at `args[*i]`, which is the argument that follows it, and move `i`
+/// to that value.
+fn flag_value(args: &[String], i: &mut usize) -> anyhow::Result<String> {
+    let flag: &str = &args[*i];
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("flag needs an argument: {flag}"))
+}
+
+//==================================================================================================
+// Unit Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

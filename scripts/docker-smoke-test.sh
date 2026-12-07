@@ -6,7 +6,8 @@
 #
 # Builds the image in docker/nanvix-hello with Docker, imports it into
 # containerd, runs it with the Nanvix containerd shim, and checks that the
-# output of the guest reaches the standard output of the container.
+# output of the guest reaches the standard output of the container, and that
+# the shim exits once containerd removed the container.
 #
 # Prerequisites:
 #   - Linux host with KVM, and sudo unless running as root
@@ -72,6 +73,18 @@ cleanup() {
     sudo docker image rm "${DOCKER_IMAGE}" &>/dev/null || true
 }
 
+# Returns whether the shim process of the container is running.
+shim_running() {
+    local cmdline
+    for cmdline in /proc/[0-9]*/cmdline; do
+        if [[ "$(tr '\0' ' ' 2>/dev/null <"${cmdline}")" == \
+            *"containerd-shim-nanvix-v1 "*"-id ${CONTAINER_ID} "* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 if [[ "${1:-}" == "--install" ]]; then
     "${SCRIPT_DIR}/install-containerd.sh"
     NANVIX_DIR="${NANVIX_DIR}" "${SCRIPT_DIR}/install-shim.sh"
@@ -121,5 +134,12 @@ case "${status}" in
 esac
 grep -qF "${EXPECTED_OUTPUT}" <<<"${output}" ||
     fail "'${EXPECTED_OUTPUT}' not found in the output of ${CONTAINER_ID}."
+
+# ctr run --rm deletes the task, after which containerd asks the shim to exit.
+for _ in $(seq 10); do
+    shim_running || break
+    sleep 1
+done
+! shim_running || fail "the shim of ${CONTAINER_ID} did not exit."
 
 echo "=== Docker smoke test passed ==="

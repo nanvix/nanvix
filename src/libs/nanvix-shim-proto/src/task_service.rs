@@ -13,19 +13,44 @@ use containerd_shim_protos::{
     api,
     ttrpc,
 };
+use tokio::sync::{
+    Mutex,
+    MutexGuard,
+    Notify,
+};
 
 use nanvix_shim_core::{
     runtime::WorkloadRuntime,
     state::WorkloadState,
 };
 
+/// Lifecycle of the task of the shim.
+#[derive(Default)]
+struct Lifecycle {
+    /// Whether a task is left: the runtime started to prepare it, and it was not deleted yet.
+    has_task: bool,
+    /// Whether `Shutdown` committed the shim to exiting.
+    shutting_down: bool,
+}
+
 pub struct NanvixTaskService {
     runtime: Arc<dyn WorkloadRuntime>,
+    /// Lifecycle of the task. `Create`, `Delete`, and `Shutdown` hold it until they complete, so
+    /// that they never overlap, as in the runc shim of containerd.
+    lifecycle: Mutex<Lifecycle>,
+    /// Notified when the ttrpc server of the shim should shut down.
+    exit: Arc<Notify>,
 }
 
 impl NanvixTaskService {
-    pub fn new(runtime: Arc<dyn WorkloadRuntime>) -> Self {
-        Self { runtime }
+    /// Create a task service that notifies `exit` when the ttrpc server of the shim should shut
+    /// down.
+    pub fn new(runtime: Arc<dyn WorkloadRuntime>, exit: Arc<Notify>) -> Self {
+        Self {
+            runtime,
+            lifecycle: Mutex::new(Lifecycle::default()),
+            exit,
+        }
     }
 }
 
@@ -70,6 +95,15 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
         req: api::CreateTaskRequest,
     ) -> ttrpc::Result<api::CreateTaskResponse> {
         log::info!("[{}] Task.Create bundle={}", req.id, req.bundle);
+
+        let mut lifecycle: MutexGuard<'_, Lifecycle> = self.lifecycle.lock().await;
+        if lifecycle.shutting_down {
+            log::warn!("[{}] Task.Create: the shim is shutting down", req.id);
+            return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
+                ttrpc::Code::FAILED_PRECONDITION,
+                "the shim is shutting down",
+            )));
+        }
 
         // Parse OCI spec from bundle
         let bundle_path = std::path::PathBuf::from(&req.bundle);
@@ -126,6 +160,10 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
             rootfs_mounts,
         };
 
+        // Preparing the task can leave resources behind (such as nanvixd) even if it fails or this
+        // request is cancelled, and only `Delete` releases them. So the task counts from now on,
+        // and keeps the shim serving until containerd deletes it.
+        lifecycle.has_task = true;
         self.runtime
             .prepare(&sandbox_config)
             .await
@@ -157,6 +195,8 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
     ) -> ttrpc::Result<api::DeleteResponse> {
         log::info!("[{}] Task.Delete", req.id);
 
+        let mut lifecycle: MutexGuard<'_, Lifecycle> = self.lifecycle.lock().await;
+
         // Report the exit status of the workload, which clients of containerd get back (for
         // example, `ctr task delete` exits with it).
         let (exit_status, exited_at) = match self.runtime.state().await.map_err(ttrpc_err)? {
@@ -168,6 +208,7 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
         };
 
         self.runtime.cleanup().await.map_err(ttrpc_err)?;
+        lifecycle.has_task = false;
 
         let mut resp = api::DeleteResponse::new();
         resp.exit_status = exit_status;
@@ -281,7 +322,19 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
         _ctx: &ttrpc::r#async::TtrpcContext,
         _req: api::ShutdownRequest,
     ) -> ttrpc::Result<api::Empty> {
+        let mut lifecycle: MutexGuard<'_, Lifecycle> = self.lifecycle.lock().await;
+
+        // containerd asks the shim to exit after it deletes the task. As the runc shim does, keep
+        // serving while a task is left.
+        if lifecycle.has_task {
+            log::info!("Task.Shutdown: a task is left, not shutting down");
+            return Ok(api::Empty::new());
+        }
+
         log::info!("Task.Shutdown");
+        // From now on, reject the creation of a task, which the shim would leave behind.
+        lifecycle.shutting_down = true;
+        self.exit.notify_one();
         Ok(api::Empty::new())
     }
 
@@ -307,3 +360,6 @@ fn to_proto_timestamp(
     ts.nanos = dt.timestamp_subsec_nanos() as i32;
     ts
 }
+
+#[cfg(test)]
+mod tests;
