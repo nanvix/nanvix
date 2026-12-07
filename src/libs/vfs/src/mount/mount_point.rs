@@ -139,6 +139,8 @@ impl Mount {
     /// for it at the time of the lookup and does not track the pointer after that, so whoever keeps
     /// it, such as a descriptor that reads the file in place, is not told when the file is modified
     /// or when this mount is removed, which is no different from when the lookup is not cached.
+    /// This is why the VFS only reads the files of permanent mounts in place, see
+    /// [`crate::filesystem::file_raw_region()`].
     ///
     /// # Parameters
     ///

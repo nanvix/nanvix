@@ -156,12 +156,20 @@ pub(crate) fn open_anchored(path: AnchoredPath) -> Result<File, Fat32Error> {
 }
 
 /// Returns a pointer and size for zero-copy access to a file's data in
-/// the in-memory FAT image.
+/// the in-memory FAT image of a permanent mount.
 ///
 /// If the file is stored contiguously, returns `Some((data_ptr, file_size))`
 /// where `data_ptr` points directly into the FAT image buffer. Returns
 /// `None` if the file is empty, not found, fragmented, or no mount handles
-/// the path.
+/// the path, or if the mount that handles it is not permanent.
+///
+/// Whoever reads the data in place, such as a
+/// [`DirectReadHandle`](crate::descriptor::DirectReadHandle), is not counted as an open file of the
+/// mount, so nothing would keep the mount from being unmounted, and its image from being freed,
+/// while the data is still read. Only a permanent mount therefore serves the data, as for
+/// [`open_readonly()`]: a permanent mount is never removed, see
+/// [`Mount::into_permanent()`](crate::mount::Mount::into_permanent), so its image outlives every
+/// reader. A file of any other mount is read through a [`File`], which is counted as open.
 ///
 /// The mount that serves the path answers from its metadata cache when it
 /// can, including for paths that have no data to read in place.
@@ -179,6 +187,12 @@ pub(crate) fn file_raw_region(path: &VfsResolvedPath) -> Option<(*const u8, usiz
             .vfs_mut()
             .get_mount_mut(fat_path.mount_index)
             .ok_or(Fat32Error::NotFound)?;
+        // IMPORTANT: Any change that allows a permanent mount to be removed, or that serves the
+        // data of any other mount, must count whoever reads the data as open files of the mount;
+        // otherwise reading it is unsound. See also `open_readonly()`.
+        if !mount.is_permanent() {
+            return Err(Fat32Error::NotSupported);
+        }
         mount
             .file_raw_region(&fat_path.path)
             .ok_or(Fat32Error::NotFound)

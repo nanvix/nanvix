@@ -23,6 +23,10 @@ use ::sysapi::{
 /// When a file's data is stored contiguously in an in-memory filesystem
 /// image, reads can be served directly from the image buffer via memcpy,
 /// bypassing all cluster chain traversal.
+///
+/// The handle is not counted as an open file of the mount whose image it reads, so the VFS only
+/// creates one for a file of a permanent mount, whose image is never freed, see
+/// [`file_raw_region()`](crate::file::file_raw_region).
 pub struct DirectReadHandle {
     /// Pointer to the file's data within the filesystem image.
     data: *const u8,
@@ -37,8 +41,25 @@ pub struct DirectReadHandle {
 //==================================================================================================
 
 impl DirectReadHandle {
-    /// Creates a new direct read handle.
-    pub fn new(data: *const u8, size: usize) -> Self {
+    /// Creates a handle that reads `size` bytes at `data` in place.
+    ///
+    /// # Parameters
+    ///
+    /// - `data`: Pointer to the data of the file.
+    /// - `size`: Size of the file in bytes.
+    ///
+    /// # Returns
+    ///
+    /// A handle positioned at the start of the data.
+    ///
+    /// # Safety
+    ///
+    /// Nothing tells the handle when the memory that it reads is freed or modified, so the caller
+    /// must ensure that:
+    ///
+    /// - `data` is valid for reads of `size` bytes for as long as the handle exists.
+    /// - Nothing writes to these bytes while [`DirectReadHandle::read()`] copies them.
+    pub unsafe fn new(data: *const u8, size: usize) -> Self {
         Self {
             data,
             size,
@@ -53,8 +74,9 @@ impl DirectReadHandle {
         if to_read == 0 {
             return 0;
         }
-        // SAFETY: data pointer is valid for the lifetime of the filesystem
-        // image, and position + to_read <= size (guaranteed by min above).
+        // SAFETY: The caller of `new()` guarantees that `data` is valid for reads of `size` bytes
+        // while the handle exists, and that nothing writes to them during the copy. Also,
+        // position + to_read <= size (guaranteed by min above).
         unsafe {
             let src: *const u8 = self.data.add(self.position);
             core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), to_read);

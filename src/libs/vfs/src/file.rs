@@ -51,6 +51,27 @@ pub fn open(path: &str) -> Result<File, Fat32Error> {
 }
 
 /// Returns a pointer and size for zero-copy access to a file's data.
+///
+/// Only the files of permanent mounts, which [`mount_image()`](crate::state::mount_image) adds, are
+/// served. The pointer points into the image of the mount, which is never unmounted, so the `size`
+/// bytes at the pointer stay valid for reads for as long as the program runs. The files of a mount
+/// that [`create_mount()`](crate::state::create_mount) adds, whose image
+/// [`unmount()`](crate::state::unmount) frees, are only read through a [`File`], see [`open()`],
+/// which keeps the mount mounted while it is open.
+///
+/// The bytes hold the data of the file at the time of the call, and the caller is not told when the
+/// file changes. On a read-write mount, writing, truncating or removing the file, or creating
+/// another one, may overwrite them, which the VFS does under a lock of its own, so the caller must
+/// not read them while the filesystem may be modified.
+///
+/// # Parameters
+///
+/// - `path`: The path to the file.
+///
+/// # Returns
+///
+/// A pointer to the data of the file and the size of the file, if the file belongs to a permanent
+/// mount, is not empty, and has contiguous data. `None` otherwise.
 #[must_use]
 pub fn file_raw_region(path: &str) -> Option<(*const u8, usize)> {
     let path = filesystem::VfsResolvedPath::new(anchored(path).ok()?).ok()?;

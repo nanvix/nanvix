@@ -13,7 +13,10 @@
 //! A mount that [`mount_image()`] adds is permanent: it can never be unmounted. A mount that
 //! [`create_mount()`] adds can be unmounted by [`unmount()`], which refuses to do it while files
 //! that were opened from the mount are still open. Only the files of the latter are counted, as
-//! the files of a permanent mount cannot outlive it.
+//! the files of a permanent mount cannot outlive it. Conversely, the handles that are never
+//! counted, which read a file in place or cannot write, are only handed out for the files of
+//! permanent mounts, see [`crate::filesystem::file_raw_region()`] and
+//! [`crate::filesystem::open_readonly()`].
 //!
 //! # Thread Safety
 //!
