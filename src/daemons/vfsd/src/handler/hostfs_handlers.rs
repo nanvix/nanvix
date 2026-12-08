@@ -899,7 +899,15 @@ pub(crate) fn handle_write_with_hostfs(
                 }
                 return None;
             },
-            Err(e) if e.code == ErrorCode::OperationTimedOut => return None,
+            Err(e) if e.code == ErrorCode::OperationTimedOut => {
+                super::log_dropped_write(
+                    "hostfs write",
+                    response_context,
+                    fd,
+                    BULK_REQUEST_TIMEOUT,
+                );
+                return None;
+            },
             Err(e) => {
                 ::syslog::error!("hostfs write: pull failed (error={:?})", e);
                 return Some(build_error(source_tid, ErrorCode::IoErr));

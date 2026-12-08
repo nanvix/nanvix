@@ -480,6 +480,13 @@ executor = "http"
 program = "./bin/test-rust-pipe-dup2.initrd"
 expected_output = "ok"
 
+# Pipe writes whose payload vfsd never receives (abandoned and dropped requests).
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "http"
+program = "./bin/test-rust-pipe-write-drop.initrd"
+expected_output = "ok"
+
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "http"
@@ -594,6 +601,12 @@ expected_output = "ok"
 build_modes = ["debug", "release"]
 executor = "terminal"
 program = "./bin/test-rust-pipe-dup2.initrd"
+expected_output = "ok"
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
+program = "./bin/test-rust-pipe-write-drop.initrd"
 expected_output = "ok"
 
 [[tests]]

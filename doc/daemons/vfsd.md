@@ -257,6 +257,16 @@ A write exchange reverses the bulk direction:
 3. `vfsd` writes or parks the operation.
 4. Client receives `WriteResponse`.
 
+`vfsd` waits at most 100 ms for the payload of a write. When that pull times out, because the
+client abandoned the request, registered its push too late, or stopped pushing before `vfsd` reached
+the request, `vfsd` logs the request (PID, TID, descriptor, and request ID) and drops it without a
+response, so a missing payload cannot stall the event loop. A push that no pull consumes times out
+after one second. Every write handler pulls the payload before it touches the descriptor, and the
+pull is tagged with the request ID, so a timed-out push means that `vfsd` accepted none of its
+bytes, and never will. The client therefore submits the chunk again with a new request ID, up to
+three times, before `write()` fails with `ETIMEDOUT`. As between chunks, a caught signal delivered
+meanwhile ends the operation instead.
+
 For an accepted exchange, the data transfer precedes the metadata response. In particular, every
 read error must first push an empty buffer; otherwise the client would remain blocked in
 `__kcall_pull()` and never see the error response.
@@ -460,6 +470,7 @@ stateDiagram-v2
     SendingRequest --> BulkTransfer: read, write, or tty data
     SendingRequest --> WaitingReply: request is complete
     BulkTransfer --> WaitingReply: bulk handshake completes
+    BulkTransfer --> SendingRequest: vfsd dropped the write; bounded resubmission
     WaitingReply --> ReceivingParts: first response part
     ReceivingParts --> ReceivingParts: receive another part
     ReceivingParts --> Complete: final part
