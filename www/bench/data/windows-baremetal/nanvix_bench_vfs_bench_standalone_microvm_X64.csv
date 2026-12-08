@@ -7466,3 +7466,19 @@ bc31195838e0e6d915944b25ae311d34753df3ba,Read-only mount,open+close,100,311,395,
 bc31195838e0e6d915944b25ae311d34753df3ba,Read-only mount,readdir,100,477,622,2613
 bc31195838e0e6d915944b25ae311d34753df3ba,Read-only mount,seq_read,100,99,201,14803
 >>>>>>> Stashed changes
+9b5746442cc83a1527dd83eeeeccf343db39feb3,VM setup,ramfs_load,9,15481,15565,15565
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Writable mount,protocol,100,268,284,303
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Writable mount,stat,100,254,332,377
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Writable mount,open+close,100,318,387,430
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Writable mount,readdir,100,499,623,2544
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Writable mount,create+close+unlink,100,180,218,316
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Writable mount,mkdir+rmdir,100,198,233,1935
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Writable mount,seq_read,100,102,207,15089
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Writable mount,rename,100,124,155,879
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Writable mount,write+flush,100,95,125,1462
+9b5746442cc83a1527dd83eeeeccf343db39feb3,VM setup,ramfs_load,5,15485,15532,15532
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Read-only mount,protocol,100,250,267,282
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Read-only mount,stat,100,262,347,489
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Read-only mount,open+close,100,314,444,496
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Read-only mount,readdir,100,481,619,2772
+9b5746442cc83a1527dd83eeeeccf343db39feb3,Read-only mount,seq_read,100,108,197,15162
