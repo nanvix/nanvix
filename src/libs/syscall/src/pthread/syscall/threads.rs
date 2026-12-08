@@ -5,8 +5,15 @@
 // Imports
 //==================================================================================================
 
-use crate::safe::mem::stack::Stack;
+use crate::{
+    rpc::SignalMaskGuard,
+    safe::mem::stack::Stack,
+};
 use ::alloc::collections::btree_map::BTreeMap;
+use ::core::ops::{
+    Deref,
+    DerefMut,
+};
 use ::spin::{
     Mutex,
     MutexGuard,
@@ -82,11 +89,27 @@ struct Threads {
     records: BTreeMap<pthread_t, ThreadRecord>,
 }
 
+/// Registry that the calling thread locked, which keeps the signals that the thread could catch
+/// blocked until the registry is unlocked.
+struct LockedThreads {
+    /// Guard of the registry. It is declared first so that it is dropped first: the registry is
+    /// unlocked before the signal mask is restored.
+    threads: MutexGuard<'static, Threads>,
+    /// Guard of the signal mask of the calling thread, or `None` if the signals could not be
+    /// blocked.
+    _signal_mask: Option<SignalMaskGuard>,
+}
+
+/// Holds the lock of the registry across a process duplication.
+pub(crate) struct ThreadsForkGuard {
+    _private: (),
+}
+
 //==================================================================================================
 // Global Variables
 //==================================================================================================
 
-/// Registry of the threads of the calling process.
+/// Registry of the threads of the calling process. Lock it with [`lock()`].
 static THREADS: Mutex<Threads> = Mutex::new(Threads::new());
 
 //==================================================================================================
@@ -152,6 +175,50 @@ impl Threads {
     }
 }
 
+impl ThreadsForkGuard {
+    /// Locks the registry before duplicating the calling process. The lock is taken directly,
+    /// rather than through [`lock()`]: the child takes the registry over on its next [`lock()`],
+    /// because the parent owns it.
+    ///
+    /// # Safety
+    ///
+    /// Signal delivery must be blocked, and the caller must not create, join, detach, or exit
+    /// threads until this guard is dropped in both the parent and child.
+    pub(crate) unsafe fn acquire() -> Self {
+        let guard: MutexGuard<'static, Threads> = THREADS.lock();
+        ::core::mem::forget(guard);
+        Self { _private: () }
+    }
+}
+
+//==================================================================================================
+// Trait Implementations
+//==================================================================================================
+
+impl Deref for LockedThreads {
+    type Target = Threads;
+
+    fn deref(&self) -> &Self::Target {
+        &self.threads
+    }
+}
+
+impl DerefMut for LockedThreads {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.threads
+    }
+}
+
+impl Drop for ThreadsForkGuard {
+    fn drop(&mut self) {
+        // SAFETY: `acquire()` forgot the unique guard that locked this process's copy. After fork,
+        // the parent and child each unlock their own private copy exactly once.
+        unsafe {
+            THREADS.force_unlock();
+        }
+    }
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
@@ -161,18 +228,36 @@ impl Threads {
 ///
 /// Locks the registry, after taking it over for the calling process.
 ///
+/// The lock is held across kernel calls, which release the stacks of threads page by page, so the
+/// signals that the calling thread could catch stay blocked until the registry is unlocked: a
+/// handler may call `fork()`, which takes the lock. The calling thread also waits for pending
+/// forks before it takes the lock, so that a fork does not starve behind threads that take the
+/// lock back to back.
+///
 /// # Return Value
 ///
 /// A guard of the registry.
 ///
-fn lock() -> MutexGuard<'static, Threads> {
+fn lock() -> LockedThreads {
+    // The calling thread holds none of the locks that the fork guards take.
+    crate::fork_gate::wait();
     let pid: Result<ProcessIdentifier, Error> = getpid();
+    let signal_mask: Option<SignalMaskGuard> = match SignalMaskGuard::block_all() {
+        Ok(signal_mask) => Some(signal_mask),
+        Err(_error) => {
+            ::syslog::warn!("lock(): failed to block signals ({_error:?})");
+            None
+        },
+    };
     let mut threads: MutexGuard<'static, Threads> = THREADS.lock();
     match pid {
         Ok(pid) => threads.adopt(pid),
         Err(_error) => ::syslog::warn!("lock(): failed to get process identifier ({_error:?})"),
     }
-    threads
+    LockedThreads {
+        threads,
+        _signal_mask: signal_mask,
+    }
 }
 
 ///
@@ -236,7 +321,7 @@ pub(super) fn stack_of(thread: pthread_t) -> Option<(VirtualAddress, usize)> {
 /// - [`ErrorCode::InvalidArgument`]: The thread is detached.
 ///
 pub(super) fn joinable(thread: pthread_t) -> Result<Option<ThreadIdentifier>, Error> {
-    let threads: MutexGuard<'static, Threads> = lock();
+    let threads: LockedThreads = lock();
     let Some(record) = threads.records.get(&thread) else {
         return Ok(None);
     };
@@ -258,7 +343,7 @@ pub(super) fn joinable(thread: pthread_t) -> Result<Option<ThreadIdentifier>, Er
 /// - `thread`: Identifier of the thread.
 ///
 pub(super) fn unregister(thread: pthread_t) {
-    let mut threads: MutexGuard<'static, Threads> = lock();
+    let mut threads: LockedThreads = lock();
     // Release the stack before unlocking, so that the stack stays registered until it is released.
     drop(threads.records.remove(&thread));
 }
@@ -282,7 +367,7 @@ pub(super) fn unregister(thread: pthread_t) {
 /// - [`ErrorCode::InvalidArgument`]: The thread is already detached.
 ///
 pub(super) fn detach(thread: pthread_t) -> Result<bool, Error> {
-    let mut threads: MutexGuard<'static, Threads> = lock();
+    let mut threads: LockedThreads = lock();
     let Some(record) = threads.records.get_mut(&thread) else {
         return Ok(false);
     };
@@ -327,7 +412,7 @@ pub(super) fn reap() {
     loop {
         // Claim a detached thread that finished, so that no other thread reaps it.
         let (thread, tid): (pthread_t, ThreadIdentifier) = {
-            let mut threads: MutexGuard<'static, Threads> = lock();
+            let mut threads: LockedThreads = lock();
             let reapable: Option<(&pthread_t, &mut ThreadRecord)> = threads
                 .records
                 .iter_mut()

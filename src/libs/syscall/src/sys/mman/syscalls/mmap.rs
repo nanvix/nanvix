@@ -9,8 +9,8 @@ use crate::{
     safe::mem::segment::MemorySegment,
     sys::mman::{
         syscalls::{
+            lock_segments,
             mmap_reserve,
-            MMAP_SEGMENTS,
         },
         MemoryMapProtectionFlags,
     },
@@ -61,7 +61,7 @@ pub fn mmap(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddr
     let segment: MemorySegment = MemorySegment::new(segment_base, aligned_length, prot.into())?;
 
     // Add new segment to the map of memory segments.
-    MMAP_SEGMENTS.lock().insert(segment.base(), segment);
+    lock_segments()?.insert(segment.base(), segment);
 
     Ok(segment_base)
 }

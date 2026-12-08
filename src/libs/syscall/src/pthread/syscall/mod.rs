@@ -105,6 +105,7 @@ pub use pthread_getschedparam::*;
 pub use rwlock::*;
 pub use sem::*;
 pub use tda::*;
+pub(crate) use threads::ThreadsForkGuard;
 
 //==================================================================================================
 // Structures

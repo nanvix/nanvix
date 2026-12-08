@@ -25,7 +25,9 @@ use ::sys::{
 // Structures
 //==================================================================================================
 
-/// Keeps signals blocked until a tagged bulk rendezvous is registered in the kernel.
+/// Keeps the signals that the calling thread could catch blocked until it is dropped, for example
+/// until a tagged bulk rendezvous is registered in the kernel, or while the thread holds a lock that
+/// `fork()` takes.
 pub(crate) struct SignalMaskGuard {
     previous: SigSet,
     epoch: u32,

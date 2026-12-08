@@ -106,6 +106,10 @@ pub(crate) mod close_route;
 #[cfg(feature = "syscall")]
 pub(crate) mod rpc;
 
+/// Gate that lets `fork()` take the locks of its fork guards ahead of the other threads.
+#[cfg(feature = "syscall")]
+pub(crate) mod fork_gate;
+
 // Safe wrappers.
 #[cfg(feature = "syscall")]
 pub mod safe;

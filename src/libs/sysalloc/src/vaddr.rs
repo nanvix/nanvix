@@ -5,12 +5,16 @@
 // Imports
 //==================================================================================================
 
+use crate::allocator::SignalMaskGuard;
 use ::arch::mem::PAGE_ALIGNMENT;
 use ::range_allocator::{
     RangeAllocator,
     RangeAllocatorError,
 };
-use ::spin::Mutex;
+use ::spin::{
+    Mutex,
+    MutexGuard,
+};
 use ::sys::{
     error::{
         Error,
@@ -40,15 +44,83 @@ const MAX_FREE_RANGES: usize = 128;
 /// Released ranges are reused before the never-reserved part of the region, so that reserving and
 /// releasing ranges over and over (e.g., for the stacks of threads that come and go) does not
 /// exhaust the region. Holders of this lock only do arithmetic: they neither allocate memory nor
-/// issue kernel calls.
+/// issue kernel calls. They block the signals that they could catch, because a handler may call
+/// `fork()`, which takes the lock.
 static VADDR_NEXT: Mutex<RangeAllocator<MAX_FREE_RANGES>> = Mutex::new(RangeAllocator::new(
     ::config::memory_layout::USER_MMAP_BASE_RAW,
     ::config::memory_layout::USER_MMAP_END_RAW,
 ));
 
 //==================================================================================================
+// Structures
+//==================================================================================================
+
+/// Holds the lock of the virtual address allocator across a process duplication.
+pub struct VaddrForkGuard {
+    _private: (),
+}
+
+//==================================================================================================
+// Implementations
+//==================================================================================================
+
+impl VaddrForkGuard {
+    /// Locks the virtual address allocator before duplicating the calling process.
+    ///
+    /// # Safety
+    ///
+    /// Signal delivery must be blocked, and the caller must not reserve or release virtual address
+    /// space until this guard is dropped in both the parent and child.
+    pub unsafe fn acquire() -> Self {
+        let guard: MutexGuard<'_, RangeAllocator<MAX_FREE_RANGES>> = VADDR_NEXT.lock();
+        ::core::mem::forget(guard);
+        Self { _private: () }
+    }
+}
+
+impl Drop for VaddrForkGuard {
+    fn drop(&mut self) {
+        // SAFETY: `acquire()` forgot the unique guard that locked this process's copy. After fork,
+        // the parent and child each unlock their own private copy exactly once.
+        unsafe {
+            VADDR_NEXT.force_unlock();
+        }
+    }
+}
+
+//==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Runs an operation on the locked allocator. The signals that the calling thread could catch are
+/// blocked from before the lock is taken until after it is released, because a handler may call
+/// `fork()`, which takes the lock, and handlers may run whenever an interrupt returns to user mode.
+///
+/// # Parameters
+///
+/// - `operation`: Operation to run on the allocator.
+///
+/// # Returns
+///
+/// On success, the result of the operation is returned. On failure to block signals, an [`Error`]
+/// is returned instead.
+///
+fn with_allocator<T>(
+    operation: impl FnOnce(&mut RangeAllocator<MAX_FREE_RANGES>) -> T,
+) -> Result<T, Error> {
+    let signal_mask: SignalMaskGuard = SignalMaskGuard::acquire().map_err(|error| {
+        ::syslog::warn!("vaddr::with_allocator(): failed to block signals (error={error:?})");
+        error
+    })?;
+    let mut allocator: MutexGuard<'_, RangeAllocator<MAX_FREE_RANGES>> = VADDR_NEXT.lock();
+    let result: T = operation(&mut allocator);
+    drop(allocator);
+    drop(signal_mask);
+    Ok(result)
+}
 
 ///
 /// # Description
@@ -81,7 +153,8 @@ pub fn reserve(length: usize) -> Result<VirtualAddress, Error> {
         Error::new(ErrorCode::InvalidArgument, reason)
     })?;
 
-    let result: Result<usize, RangeAllocatorError> = VADDR_NEXT.lock().allocate(length);
+    let result: Result<usize, RangeAllocatorError> =
+        with_allocator(|allocator| allocator.allocate(length))?;
     match result {
         Ok(base) => Ok(VirtualAddress::new(base)),
         Err(error) => {
@@ -114,6 +187,7 @@ pub fn reserve(length: usize) -> Result<VirtualAddress, Error> {
 /// - [`ErrorCode::InvalidArgument`]: `base` is not page-aligned, `length` is zero, or part of the
 ///   range is not reserved.
 /// - [`ErrorCode::OutOfMemory`]: too many disjoint ranges are free to keep track of this one.
+/// - Any error of the kernel call that blocks signals while the allocator is locked.
 ///
 pub fn release(base: VirtualAddress, length: usize) -> Result<(), Error> {
     // Check if the base address is page-aligned.
@@ -134,7 +208,7 @@ pub fn release(base: VirtualAddress, length: usize) -> Result<(), Error> {
     };
 
     let result: Result<(), RangeAllocatorError> =
-        VADDR_NEXT.lock().release(base.into_raw_value(), length);
+        with_allocator(|allocator| allocator.release(base.into_raw_value(), length))?;
     result.map_err(|error| {
         let (code, reason): (ErrorCode, &str) = match error {
             RangeAllocatorError::FreeListFull => {

@@ -5,19 +5,17 @@
 // Imports
 //==================================================================================================
 
-use crate::{
-    safe::mem::segment::MemorySegment,
-    sys::mman::{
-        bindings::is_lock_range_mapped,
-        segments::split_range,
-        syscalls::MMAP_SEGMENTS,
-        MemoryMapProtectionFlags,
+use crate::sys::mman::{
+    bindings::is_lock_range_mapped,
+    segments::split_range,
+    syscalls::{
+        lock_segments,
+        LockedSegments,
     },
+    MemoryMapProtectionFlags,
 };
-use ::alloc::collections::BTreeMap;
 use ::arch::mem::PAGE_ALIGNMENT;
 use ::config::memory_layout::USER_MMAP_END_RAW;
-use ::spin::MutexGuard;
 use ::sys::{
     config::memory_layout::{
         USER_MMAP_BASE,
@@ -98,8 +96,7 @@ pub fn mprotect(
     };
 
     // Lock the segments map.
-    let mut segments: MutexGuard<'_, BTreeMap<VirtualAddress, MemorySegment>> =
-        MMAP_SEGMENTS.lock();
+    let mut segments: LockedSegments = lock_segments()?;
 
     // Check if every page of the range is mapped, before changing the protection of any of them.
     // Only the segment that contains `base`, if any, and the segments that start in the range can

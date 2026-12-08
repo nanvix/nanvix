@@ -94,13 +94,15 @@ impl Drop for HeapForkGuard {
     }
 }
 
-/// Blocks signal delivery while the heap mutex is held across kernel calls.
-struct SignalMaskGuard {
+/// Blocks the signals that the calling thread could catch until it is dropped, while the thread
+/// holds a lock that `fork()` takes, such as the heap mutex across kernel calls: a handler may call
+/// `fork()`, which would wait forever for the interrupted thread to release the lock.
+pub(crate) struct SignalMaskGuard {
     previous: SigSet,
 }
 
 impl SignalMaskGuard {
-    fn acquire() -> Result<Self, Error> {
+    pub(crate) fn acquire() -> Result<Self, Error> {
         let blocked: SigSet = !0;
         let mut previous: SigSet = 0;
         unsafe {
