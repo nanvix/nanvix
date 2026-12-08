@@ -157,6 +157,11 @@ python scripts\bench\analyze-etl.py .\traces\cold-start-YYYYMMDD-HHMMSS.etl --js
 wpa .\traces\cold-start-YYYYMMDD-HHMMSS.etl
 ```
 
+> **Note:** Leave `NANVIX_CRASH_DUMP_DIR` unset while you capture traces. With crash dumps enabled,
+> each `nanvix-bench.exe` and `nanvixd.exe` starts an idle crash dumper, a child process with the
+> same image name (see [Crash Dumps](troubleshooting-windows.md#crash-dumps)), which
+> `analyze-etl.py` counts as part of the processes that it analyzes, since it selects them by name.
+
 ### Flamegraph Generation
 
 Interactive flamegraphs visualize CPU call stacks as zoomable SVGs using

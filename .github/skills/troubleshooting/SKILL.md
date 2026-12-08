@@ -180,7 +180,8 @@ Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All
 prints nothing.
 
 **Fix**: Set `NANVIX_CRASH_DUMP_DIR` to a directory and reproduce the crash: on an unhandled
-exception, the process writes a minidump of itself there (no administrator rights needed). The
+exception, a crash dumper (an idle child process of the same executable) writes a minidump of the
+process there (no administrator rights needed). The
 `Windows Benchmark` CI job sets it and, if it fails, uploads the dumps with the executables and
 their PDBs and prints the crash events of the Application log. See
 `doc/troubleshooting-windows.md`.

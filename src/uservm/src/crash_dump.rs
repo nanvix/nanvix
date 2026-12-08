@@ -12,15 +12,18 @@
 //! administrator rights.
 //!
 //! [`install()`] prepares the dump while the process is still healthy: it chooses the path of the
-//! dump file and starts a thread that waits to write the dump. On a crash, the exception filter
-//! only wakes that thread up and waits for it, so the faulting thread, which may have exhausted its
-//! stack in a process that may be corrupted, does almost no work. The dump thread then takes a
-//! snapshot of the process, a copy-on-write clone of its address space for which the kernel
-//! suspends the threads of the process for some milliseconds. It loads `dbghelp.dll`, which
-//! [`install()`] leaves out because loading it would slow down the start of the process, and
-//! writes the dump from the snapshot while the threads of the process run again: unlike a process,
-//! a snapshot can be dumped without suspending them, so the faulting thread stops waiting after
-//! [`DUMP_TIMEOUT_MS`] even if the dump thread blocks. Finally, the filter hands the exception
+//! dump file and starts the dumper, a process that runs the same executable with [`DUMPER_VAR`]
+//! set, which makes [`run_dumper_if_requested()`] run the dumper. Since another process writes the
+//! dump, the dump does not depend on locks that crashed threads may hold, such as the loader lock.
+//! The dumper inherits no handle, so it keeps no pipe of the process open, and it exits with the
+//! process. On a crash, the exception filter only records the exception, wakes the dumper up, and
+//! waits for it, so the faulting thread, which may have exhausted its stack in a process that may
+//! be corrupted, does almost no work. The dumper then takes a snapshot of the process, a
+//! copy-on-write clone of its address space for which the kernel suspends the threads of the
+//! process for some milliseconds, and writes the dump from the snapshot while the threads run
+//! again. So the faulting thread stops waiting after [`DUMP_TIMEOUT_MS`] even if the dumper blocks,
+//! and the dumper gives the dump up at the same deadline, terminating the process with the
+//! exception code if the snapshot is not taken by then. Finally, the filter hands the exception
 //! over to the default handler, so the process still terminates with the exception code, and
 //! Windows Error Reporting still records the crash in the Application event log.
 //!
@@ -54,7 +57,14 @@ use ::std::{
     },
     io::Seek,
     mem,
-    os::windows::io::AsRawHandle,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{
+            AsRawHandle,
+            FromRawHandle,
+            OwnedHandle,
+        },
+    },
     path::{
         Path,
         PathBuf,
@@ -62,11 +72,13 @@ use ::std::{
     process,
     ptr,
     sync::{
+        Arc,
         OnceLock,
         atomic::{
             AtomicBool,
-            AtomicPtr,
             AtomicU32,
+            AtomicU64,
+            AtomicUsize,
             Ordering,
         },
     },
@@ -79,8 +91,11 @@ use ::windows::{
     Win32::{
         Foundation::{
             CloseHandle,
+            DUPLICATE_SAME_ACCESS,
+            DuplicateHandle,
             ERROR_PARTIAL_COPY,
             ERROR_SUCCESS,
+            FILETIME,
             HANDLE,
             HMODULE,
             S_FALSE,
@@ -94,6 +109,7 @@ use ::windows::{
                     CONTEXT_ALL_AMD64,
                     EXCEPTION_CONTINUE_SEARCH,
                     EXCEPTION_POINTERS,
+                    EXCEPTION_RECORD,
                     IsProcessSnapshotCallback,
                     LPTOP_LEVEL_EXCEPTION_FILTER,
                     MINIDUMP_CALLBACK_INFORMATION,
@@ -109,6 +125,7 @@ use ::windows::{
                     MiniDumpWithProcessThreadData,
                     MiniDumpWithThreadInfo,
                     MiniDumpWithUnloadedModules,
+                    ReadProcessMemory,
                     SetUnhandledExceptionFilter,
                 },
                 ProcessSnapshotting::{
@@ -131,14 +148,31 @@ use ::windows::{
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
                 LoadLibraryExW,
             },
-            SystemInformation::GetSystemTime,
+            SystemInformation::{
+                GetSystemTime,
+                GetTickCount64,
+            },
             Threading::{
+                CREATE_UNICODE_ENVIRONMENT,
                 CreateEventW,
+                CreateProcessW,
+                DETACHED_PROCESS,
                 GetCurrentProcess,
                 GetCurrentThreadId,
-                GetThreadId,
+                GetProcessTimes,
                 INFINITE,
+                OpenProcess,
+                PROCESS_ACCESS_RIGHTS,
+                PROCESS_CREATE_PROCESS,
+                PROCESS_DUP_HANDLE,
+                PROCESS_INFORMATION,
+                PROCESS_QUERY_INFORMATION,
+                PROCESS_SYNCHRONIZE,
+                PROCESS_TERMINATE,
+                PROCESS_VM_READ,
+                STARTUPINFOW,
                 SetEvent,
+                TerminateProcess,
                 WaitForMultipleObjects,
                 WaitForSingleObject,
             },
@@ -146,6 +180,8 @@ use ::windows::{
     },
     core::{
         BOOL,
+        PCWSTR,
+        PWSTR,
         s,
         w,
     },
@@ -158,14 +194,21 @@ use ::windows::{
 /// Environment variable that names the directory in which crash dumps are written.
 pub const CRASH_DUMP_DIR_VAR: &str = "NANVIX_CRASH_DUMP_DIR";
 
-/// Name of the thread that writes the dump.
+/// Environment variable that makes a process the dumper of its parent process. The parent sets it,
+/// in the environment of the dumper only, to the parameters of the dumper (see [`DumperParams`]).
+const DUMPER_VAR: &str = "NANVIX_CRASH_DUMPER";
+
+/// Name of the thread that starts the dumper.
 const DUMP_THREAD_NAME: &str = "crash-dump";
 
 /// Maximum time (in milliseconds) that a crashing thread waits for the dump to be written, so that
-/// a dump thread that blocks (for instance, on a lock that the crashing thread holds) cannot keep
-/// the process alive. The crashing thread is suspended only while the snapshot of the process is
-/// taken, which takes milliseconds, so it stops waiting in time.
+/// a dumper that blocks cannot keep the process alive, and after which the dumper gives the dump
+/// up. The crashing thread is suspended only while the snapshot of the process is taken, so it
+/// stops waiting in time, and if the snapshot is not taken by then, the dumper ends the process.
 const DUMP_TIMEOUT_MS: u32 = 30_000;
+
+/// Maximum time (in milliseconds) that the dumper takes to start (seconds on some hosts).
+const DUMPER_START_TIMEOUT_MS: u32 = 60_000;
 
 /// Maximum number of times that `MiniDumpWriteDump()` is called to write a dump. It fails with
 /// `ERROR_PARTIAL_COPY` if the memory that it reads changes meanwhile, in which case it is called
@@ -201,6 +244,17 @@ const SNAPSHOT_FLAGS: PSS_CAPTURE_FLAGS = PSS_CAPTURE_FLAGS(
         | PSS_CAPTURE_THREAD_CONTEXT_EXTENDED.0,
 );
 
+/// Access rights of the dumper to the process that it dumps: to check the identity of the process,
+/// duplicate its events, read its memory, clone it for a snapshot, wait for it, and terminate it.
+const DUMPER_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(
+    PROCESS_QUERY_INFORMATION.0
+        | PROCESS_DUP_HANDLE.0
+        | PROCESS_VM_READ.0
+        | PROCESS_CREATE_PROCESS.0
+        | PROCESS_SYNCHRONIZE.0
+        | PROCESS_TERMINATE.0,
+);
+
 //==================================================================================================
 // Global Variables
 //==================================================================================================
@@ -228,47 +282,89 @@ type MiniDumpWriteDumpFn = unsafe extern "system" fn(
 /// Loads `MiniDumpWriteDump()`.
 type LoadWriteDumpFn = fn() -> Result<MiniDumpWriteDumpFn>;
 
+/// Takes a snapshot of a process, from which the dump of the process is written.
+type CaptureFn = fn(process: HANDLE) -> Result<Snapshot>;
+
 /// Writes a minidump of a process to a file.
 struct MiniDumpWriter {
     /// Path of the dump file.
     path: PathBuf,
 }
 
-/// Event object, which the exception filter and the dump thread use to synchronize.
+/// Event object, which a process and its dumper use to synchronize.
 struct Event(HANDLE);
 
 /// Snapshot of a process, from which `MiniDumpWriteDump()` writes the dump of the process while
 /// the process runs.
 struct Snapshot(HPSS);
 
-/// Thread that writes the dump.
-struct DumpThread {
-    /// Identifier of the thread.
-    id: u32,
-    /// Handle of the thread, which is signaled once the thread is gone.
-    handle: JoinHandle<()>,
+/// Crash of a process, which the first crashing thread records for the dumper to read. The process
+/// and its dumper run the same executable, so it has the same layout in both.
+#[repr(C)]
+#[derive(Default)]
+struct Crash {
+    /// Identifier of the crashing thread.
+    thread_id: AtomicU32,
+    /// Code of the exception.
+    exception_code: AtomicU32,
+    /// Address of the exception (`EXCEPTION_POINTERS`) of the crashing thread.
+    exception: AtomicUsize,
+    /// Time (`GetTickCount64()`, in milliseconds) at which the crashing thread stops waiting for the
+    /// dump, and the dumper gives it up.
+    deadline: AtomicU64,
 }
 
-/// State shared by the exception filter and the dump thread.
-struct CrashDumpHandler {
+/// Parameters of a dumper, which [`install()`] passes in the [`DUMPER_VAR`] environment variable.
+struct DumperParams {
+    /// Identifier of the process to dump.
+    process_id: u32,
+    /// Creation time of the process to dump, which tells it apart from a later process with the same
+    /// identifier.
+    creation_time: u64,
+    /// Handle of the request event, in the process to dump.
+    request: usize,
+    /// Handle of the done event, in the process to dump.
+    done: usize,
+    /// Handle of the ready event, in the process to dump.
+    ready: usize,
+    /// Address of the crash record ([`Crash`]), in the process to dump.
+    crash: usize,
+    /// Path of the dump file.
+    path: PathBuf,
+}
+
+/// Dumper of a process, which runs in a process of its own.
+struct Dumper {
+    /// Process to dump.
+    process: OwnedHandle,
+    /// Parameters of the dumper.
+    params: DumperParams,
     /// Writes the dump.
     writer: MiniDumpWriter,
-    /// Loads the `MiniDumpWriteDump()` with which the dump is written.
-    load_write_dump: LoadWriteDumpFn,
+    /// Signaled by the process to dump when it crashes.
+    request: Event,
+    /// Signaled by the dumper once it is done with the dump.
+    done: Event,
+}
+
+/// State shared by the exception filter and the dumper of the calling process.
+struct CrashDumpHandler {
+    /// Chooses the path of the dump file.
+    writer: MiniDumpWriter,
     /// Maximum time (in milliseconds) that a crashing thread waits for the dump.
     timeout_ms: u32,
-    /// Signaled by the exception filter to have the dump thread write the dump.
+    /// Signaled by the exception filter to have the dumper write the dump.
     request: Event,
-    /// Signaled by the dump thread once it is done with the dump, whether or not it wrote it.
+    /// Signaled by the dumper once it is done with the dump, whether or not it wrote it.
     done: Event,
+    /// Signaled by the dumper once it is ready to dump a crash.
+    ready: Event,
     /// Whether a crashing thread already requested the dump.
     requested: AtomicBool,
-    /// Identifier of the crashing thread.
-    faulting_thread_id: AtomicU32,
-    /// Exception of the crashing thread.
-    exception: AtomicPtr<EXCEPTION_POINTERS>,
-    /// Thread that writes the dump.
-    dump_thread: OnceLock<DumpThread>,
+    /// Crash that the dumper dumps.
+    crash: Crash,
+    /// Dumper process.
+    dumper: OnceLock<OwnedHandle>,
     /// Exception filter that was installed before ours, if any.
     previous_filter: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER>,
 }
@@ -384,6 +480,37 @@ impl Event {
             .map_err(|error| anyhow::anyhow!("failed to create event (error={error})"))?;
         Ok(Self(handle))
     }
+
+    /// Duplicates the event whose handle in `process` is `handle`.
+    fn duplicate(process: &OwnedHandle, handle: usize) -> Result<Self> {
+        let mut duplicate: HANDLE = HANDLE::default();
+        // SAFETY: `process` is a valid process handle with `PROCESS_DUP_HANDLE` access, and
+        // `duplicate` is valid for writes.
+        unsafe {
+            DuplicateHandle(
+                HANDLE(process.as_raw_handle()),
+                HANDLE(ptr::without_provenance_mut(handle)),
+                GetCurrentProcess(),
+                &mut duplicate,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .map_err(|error| anyhow::anyhow!("failed to duplicate event (error={error})"))?;
+        Ok(Self(duplicate))
+    }
+
+    /// Returns the value of the handle of the event.
+    fn value(&self) -> usize {
+        self.0.0.addr()
+    }
+
+    /// Signals the event.
+    fn set(&self) -> ::windows::core::Result<()> {
+        // SAFETY: `self.0` is a valid event handle.
+        unsafe { SetEvent(self.0) }
+    }
 }
 
 impl Drop for Event {
@@ -429,40 +556,218 @@ impl Drop for Snapshot {
     }
 }
 
-impl CrashDumpHandler {
-    /// Creates a handler that writes the dump with `writer` and the `MiniDumpWriteDump()` that
-    /// `load_write_dump` loads, and for which a crashing thread waits `timeout_ms` at most. It has
-    /// no dump thread and handles no exception until it is started.
-    fn new(
-        writer: MiniDumpWriter,
+impl DumperParams {
+    /// Encodes the parameters as the value of [`DUMPER_VAR`]: the numbers, then the path of the
+    /// dump file, separated by spaces.
+    fn encode(&self) -> Result<String> {
+        let Some(path) = self.path.to_str() else {
+            anyhow::bail!("dump path is not valid Unicode (path={})", self.path.display());
+        };
+        Ok(format!(
+            "{} {} {} {} {} {} {path}",
+            self.process_id, self.creation_time, self.request, self.done, self.ready, self.crash
+        ))
+    }
+
+    /// Decodes parameters that [`Self::encode()`] encoded.
+    fn decode(value: &str) -> Result<Self> {
+        let fields: Vec<&str> = value.splitn(7, ' ').collect();
+        let [process_id, creation_time, request, done, ready, crash, path] = fields[..] else {
+            anyhow::bail!("missing dumper parameters");
+        };
+        Ok(Self {
+            process_id: process_id.parse()?,
+            creation_time: creation_time.parse()?,
+            request: request.parse()?,
+            done: done.parse()?,
+            ready: ready.parse()?,
+            crash: crash.parse()?,
+            path: PathBuf::from(path),
+        })
+    }
+}
+
+impl Dumper {
+    /// Connects to the process to dump that `params` describes: opens it, checks that it is the
+    /// process that started the dumper, duplicates its events, and tells it that the dumper is
+    /// ready.
+    fn connect(params: DumperParams) -> Result<Self> {
+        // SAFETY: `OpenProcess()` has no preconditions.
+        let process: HANDLE = unsafe { OpenProcess(DUMPER_ACCESS, false, params.process_id) }
+            .map_err(|error| {
+                anyhow::anyhow!("failed to open process {} (error={error})", params.process_id)
+            })?;
+        // SAFETY: `process` is a valid handle, which nothing else owns.
+        let process: OwnedHandle = unsafe { OwnedHandle::from_raw_handle(process.0) };
+        if creation_time(HANDLE(process.as_raw_handle()))? != params.creation_time {
+            anyhow::bail!("process {} is gone", params.process_id);
+        }
+
+        let request: Event = Event::duplicate(&process, params.request)?;
+        let done: Event = Event::duplicate(&process, params.done)?;
+        Event::duplicate(&process, params.ready)?
+            .set()
+            .map_err(|error| anyhow::anyhow!("failed to signal readiness (error={error})"))?;
+
+        Ok(Self {
+            process,
+            writer: MiniDumpWriter {
+                path: params.path.clone(),
+            },
+            params,
+            request,
+            done,
+        })
+    }
+
+    /// Waits until the process crashes, then dumps the crash: takes a snapshot of the process with
+    /// `capture`, and writes the dump from the snapshot with the `MiniDumpWriteDump()` that
+    /// `load_write_dump` loads. Returns at once if the process exits without crashing. Gives the
+    /// dump up at the deadline of the crash (at once if it has passed), leaving no dump file, and
+    /// terminating the process if the snapshot is not taken by then, since it may be suspended.
+    fn serve(self, capture: CaptureFn, load_write_dump: LoadWriteDumpFn) -> Result<()> {
+        let handles: [HANDLE; 2] = [self.request.0, HANDLE(self.process.as_raw_handle())];
+        // SAFETY: both handles are valid.
+        if unsafe { WaitForMultipleObjects(&handles, false, INFINITE) } != WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        let crash: Crash = self.read_crash()?;
+        let exception_code: u32 = crash.exception_code.load(Ordering::Relaxed);
+        let deadline: u64 = crash.deadline.load(Ordering::Relaxed);
+        if remaining_ms(deadline)? == 0 {
+            anyhow::bail!("crash deadline passed");
+        }
+        // The file is created here, so that no file can appear once the dump is given up.
+        let file: File = self.writer.create()?;
+
+        // Another thread writes the dump, so that this one can give it up at the deadline.
+        let dumper: Arc<Self> = Arc::new(self);
+        let captured: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+        let writer: ::std::io::Result<JoinHandle<Result<()>>> = {
+            let dumper: Arc<Self> = Arc::clone(&dumper);
+            let captured: Arc<AtomicBool> = Arc::clone(&captured);
+            thread::Builder::new()
+                .spawn(move || dumper.dump(file, &crash, &captured, capture, load_write_dump))
+        };
+        // Creating the file and the thread took part of the time left, which only decreases.
+        let timeout_ms: u32 = remaining_ms(deadline).unwrap_or(0);
+        let result: Result<()> = match writer {
+            // SAFETY: `writer` owns a valid handle of the thread.
+            Ok(writer)
+                if unsafe { WaitForSingleObject(HANDLE(writer.as_raw_handle()), timeout_ms) }
+                    == WAIT_OBJECT_0 =>
+            {
+                writer
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("dump thread panicked")))
+            },
+            Ok(_) => {
+                if !captured.load(Ordering::Acquire) {
+                    // SAFETY: the process handle is valid and has `PROCESS_TERMINATE` access.
+                    let _ = unsafe {
+                        TerminateProcess(HANDLE(dumper.process.as_raw_handle()), exception_code)
+                    };
+                }
+                Err(anyhow::anyhow!("gave up dump after {timeout_ms} ms"))
+            },
+            Err(error) => Err(error.into()),
+        };
+        if result.is_err() {
+            let _ = fs::remove_file(&dumper.writer.path);
+        }
+        result
+    }
+
+    /// Reads the crash record of the process.
+    fn read_crash(&self) -> Result<Crash> {
+        let mut crash: Crash = Crash::default();
+        // SAFETY: the process handle is valid and has `PROCESS_VM_READ` access, and `crash` is valid
+        // for writes of a crash record, of which any bits are valid.
+        unsafe {
+            ReadProcessMemory(
+                HANDLE(self.process.as_raw_handle()),
+                ptr::without_provenance(self.params.crash),
+                (&raw mut crash).cast(),
+                mem::size_of::<Crash>(),
+                None,
+            )
+        }
+        .map_err(|error| anyhow::anyhow!("failed to read crash (error={error})"))?;
+        Ok(crash)
+    }
+
+    /// Dumps `crash` to `file` like [`Self::serve()`], setting `captured` once the snapshot is
+    /// taken, then signals the done event, whether or not the dump is written.
+    fn dump(
+        &self,
+        file: File,
+        crash: &Crash,
+        captured: &AtomicBool,
+        capture: CaptureFn,
         load_write_dump: LoadWriteDumpFn,
-        timeout_ms: u32,
-    ) -> Result<Self> {
+    ) -> Result<()> {
+        // A snapshot taken past the deadline could suspend the process past it.
+        let result: Result<()> = match remaining_ms(crash.deadline.load(Ordering::Relaxed)) {
+            Ok(0) => Err(anyhow::anyhow!("crash deadline passed")),
+            remaining => remaining.and_then(|_: u32| capture(HANDLE(self.process.as_raw_handle()))),
+        }
+        .and_then(|snapshot: Snapshot| {
+            captured.store(true, Ordering::Release);
+            self.writer.write_with(
+                file,
+                load_write_dump()?,
+                snapshot.as_process(),
+                self.params.process_id,
+                crash.thread_id.load(Ordering::Relaxed),
+                crash.exception.load(Ordering::Relaxed),
+            )
+        });
+        // Once the process is gone, nobody waits for the event.
+        let _ = self.done.set();
+        result
+    }
+}
+
+impl CrashDumpHandler {
+    /// Creates a handler that has the dump written by `writer`, and for which a crashing thread
+    /// waits `timeout_ms` at most. It has no dumper and handles no exception until it is started.
+    fn new(writer: MiniDumpWriter, timeout_ms: u32) -> Result<Self> {
         Ok(Self {
             writer,
-            load_write_dump,
             timeout_ms,
             request: Event::new(false)?,
             done: Event::new(true)?,
+            ready: Event::new(true)?,
             requested: AtomicBool::new(false),
-            faulting_thread_id: AtomicU32::new(0),
-            exception: AtomicPtr::new(ptr::null_mut()),
-            dump_thread: OnceLock::new(),
+            crash: Crash::default(),
+            dumper: OnceLock::new(),
             previous_filter: OnceLock::new(),
         })
     }
 
-    /// Starts the dump thread, then installs the exception filter of the process.
-    fn start(&'static self) -> Result<()> {
-        let handle: JoinHandle<()> = thread::Builder::new()
-            .name(DUMP_THREAD_NAME.to_string())
-            .spawn(move || self.serve())
-            .map_err(|error| anyhow::anyhow!("failed to start dump thread (error={error})"))?;
-        // SAFETY: `handle` owns a valid handle of the dump thread.
-        let id: u32 = unsafe { GetThreadId(HANDLE(handle.as_raw_handle())) };
-        if self.dump_thread.set(DumpThread { id, handle }).is_err() {
-            anyhow::bail!("dump thread is already started");
+    /// Starts the dumper, which runs the executable of the calling process with `dumper_args`,
+    /// installs the exception filter of the process, then waits until the dumper is ready.
+    fn start(&'static self, dumper_args: &[&str]) -> Result<()> {
+        let params: DumperParams = DumperParams {
+            process_id: process::id(),
+            // SAFETY: `GetCurrentProcess()` has no preconditions.
+            creation_time: creation_time(unsafe { GetCurrentProcess() })?,
+            request: self.request.value(),
+            done: self.done.value(),
+            ready: self.ready.value(),
+            crash: (&raw const self.crash).addr(),
+            path: self.writer.path.clone(),
+        };
+        if self
+            .dumper
+            .set(spawn_dumper(&params.encode()?, dumper_args)?)
+            .is_err()
+        {
+            anyhow::bail!("dumper is already started");
         }
+        let Some(dumper) = self.dumper.get() else {
+            anyhow::bail!("dumper is missing");
+        };
 
         // SAFETY: `exception_filter()` can run on any thread at any time.
         let previous_filter: LPTOP_LEVEL_EXCEPTION_FILTER =
@@ -471,66 +776,46 @@ impl CrashDumpHandler {
             anyhow::bail!("exception filter is already installed");
         }
 
-        Ok(())
-    }
-
-    /// Runs the dump thread: waits until a crashing thread requests the dump, then takes a snapshot
-    /// of the process and writes the dump from it.
-    fn serve(&self) {
-        // SAFETY: `self.request` is a valid event handle.
-        if unsafe { WaitForSingleObject(self.request.0, INFINITE) } != WAIT_OBJECT_0 {
-            return;
+        // A dumper that fails to start exits instead of becoming ready.
+        let handles: [HANDLE; 2] = [self.ready.0, HANDLE(dumper.as_raw_handle())];
+        // SAFETY: both handles are valid.
+        match unsafe { WaitForMultipleObjects(&handles, false, DUMPER_START_TIMEOUT_MS) } {
+            WAIT_OBJECT_0 => Ok(()),
+            event if event.0 == WAIT_OBJECT_0.0 + 1 => anyhow::bail!("dumper exited"),
+            _ => anyhow::bail!("dumper is not ready after {DUMPER_START_TIMEOUT_MS} ms"),
         }
-
-        let thread_id: u32 = self.faulting_thread_id.load(Ordering::Acquire);
-        let exception: *mut EXCEPTION_POINTERS = self.exception.load(Ordering::Acquire);
-        // The process is crashing, so it cannot report errors reliably: if the dump cannot be
-        // written, the crash is only reported by the default handler.
-        // SAFETY: `GetCurrentProcess()` has no preconditions.
-        let _ = Snapshot::capture(unsafe { GetCurrentProcess() }).and_then(|snapshot: Snapshot| {
-            self.writer.write_with(
-                self.writer.create()?,
-                (self.load_write_dump)()?,
-                snapshot.as_process(),
-                process::id(),
-                thread_id,
-                exception.addr(),
-            )
-        });
-
-        // SAFETY: `self.done` is a valid event handle.
-        let _ = unsafe { SetEvent(self.done.0) };
     }
 
-    /// Has the dump thread write the dump for `exception`, which the calling thread raised, and
+    /// Has the dumper write the dump for `exception`, which the calling thread raised, and
     /// waits until the dump is written.
     fn dump(&self, exception: *const EXCEPTION_POINTERS) {
-        let Some(dump_thread) = self.dump_thread.get() else {
+        let Some(dumper) = self.dumper.get() else {
             return;
         };
 
-        // SAFETY: `GetCurrentThreadId()` has no preconditions.
-        let thread_id: u32 = unsafe { GetCurrentThreadId() };
-        // The dump thread cannot wait for itself.
-        if thread_id == dump_thread.id {
-            return;
-        }
-
         // Only the first exception is dumped.
         if !self.requested.swap(true, Ordering::AcqRel) {
-            self.faulting_thread_id.store(thread_id, Ordering::Release);
-            self.exception
-                .store(exception.cast_mut(), Ordering::Release);
-            // SAFETY: `self.request` is a valid event handle.
-            if unsafe { SetEvent(self.request.0) }.is_err() {
+            // SAFETY: `GetCurrentThreadId()` and `GetTickCount64()` have no preconditions.
+            let (thread_id, now): (u32, u64) = unsafe { (GetCurrentThreadId(), GetTickCount64()) };
+            self.crash.thread_id.store(thread_id, Ordering::Release);
+            self.crash
+                .exception_code
+                .store(exception_code(exception), Ordering::Release);
+            self.crash
+                .exception
+                .store(exception.addr(), Ordering::Release);
+            self.crash
+                .deadline
+                .store(now.saturating_add(u64::from(self.timeout_ms)), Ordering::Release);
+            if self.request.set().is_err() {
                 return;
             }
         }
 
         // Threads that crash while the dump is written wait as well, so that none of them ends the
-        // process before the dump is complete. Waiting for the dump thread as well returns at once
-        // if it is gone, which is the case if the process crashes while it exits.
-        let handles: [HANDLE; 2] = [self.done.0, HANDLE(dump_thread.handle.as_raw_handle())];
+        // process before the dump is complete. Waiting for the dumper process as well returns at
+        // once if the dumper is gone.
+        let handles: [HANDLE; 2] = [self.done.0, HANDLE(dumper.as_raw_handle())];
         // SAFETY: both handles are valid.
         let _ = unsafe { WaitForMultipleObjects(&handles, false, self.timeout_ms) };
     }
@@ -547,42 +832,177 @@ impl CrashDumpHandler {
 /// names a directory, which is created when a dump is written if it does not exist. Otherwise, this
 /// function does nothing.
 ///
+/// A dumper process, which runs the same executable, writes the dumps, so the executable must call
+/// [`run_dumper_if_requested()`] first thing in `main`. This function starts the dumper on another
+/// thread, off the startup path of the process, which logs once crash dumps are enabled.
+///
 /// Call this function once, as early as possible after the process starts. Crash dumps are a
 /// diagnostic aid, so this function logs a failure to enable them instead of returning it.
 ///
 pub fn install() {
-    match try_install(load_minidump_write_dump, DUMP_TIMEOUT_MS) {
-        Ok(Some(path)) => info!("install(): crash dumps enabled (path={})", path.display()),
-        Ok(None) => {},
-        Err(error) => error!("install(): failed to enable crash dumps (error={error})"),
+    let Some(directory) = dump_directory() else {
+        return;
+    };
+    let spawned: ::std::io::Result<JoinHandle<()>> = thread::Builder::new()
+        .name(DUMP_THREAD_NAME.to_string())
+        .spawn(move || match try_install(&directory, &[], DUMP_TIMEOUT_MS) {
+            Ok(path) => info!("install(): crash dumps enabled (path={})", path.display()),
+            Err(error) => error!("install(): failed to enable crash dumps (error={error})"),
+        });
+    if let Err(error) = spawned {
+        error!("install(): failed to enable crash dumps (error={error})");
     }
 }
 
-/// Enables crash dumps like [`install()`], with the `MiniDumpWriteDump()` that `load_write_dump`
-/// loads, and for which a crashing thread waits `timeout_ms` at most. Returns the path of the dump
-/// file, or `None` if crash dumps are not enabled.
-fn try_install(load_write_dump: LoadWriteDumpFn, timeout_ms: u32) -> Result<Option<PathBuf>> {
-    let Some(directory) =
-        env::var_os(CRASH_DUMP_DIR_VAR).filter(|directory: &OsString| !directory.is_empty())
-    else {
-        return Ok(None);
+///
+/// # Description
+///
+/// Runs the calling process as the dumper of its parent process, if the parent started it as such
+/// (see [`install()`]): this function then waits until the parent crashes or exits, dumps the
+/// crash, if any, and ends the process. Otherwise, it returns at once.
+///
+/// Executables that call [`install()`] must call this function first thing in `main`, so that a
+/// dumper does nothing that the executable does, such as writing to its log file.
+///
+pub fn run_dumper_if_requested() {
+    let Some(params) = env::var_os(DUMPER_VAR) else {
+        return;
     };
+    // The dumper has no console, so it cannot report errors.
+    let result: Result<()> =
+        run_dumper(&params.to_string_lossy(), Snapshot::capture, load_minidump_write_dump);
+    process::exit(i32::from(result.is_err()));
+}
 
-    let handler: CrashDumpHandler = CrashDumpHandler::new(
-        MiniDumpWriter::new(Path::new(&directory))?,
-        load_write_dump,
-        timeout_ms,
-    )?;
-    let path: PathBuf = handler.writer.path.clone();
+/// Runs the dumper that `params` describes, which takes snapshots with `capture`, and writes dumps
+/// with the `MiniDumpWriteDump()` that `load_write_dump` loads.
+fn run_dumper(params: &str, capture: CaptureFn, load_write_dump: LoadWriteDumpFn) -> Result<()> {
+    Dumper::connect(DumperParams::decode(params)?)?.serve(capture, load_write_dump)
+}
+
+/// Returns the directory that [`CRASH_DUMP_DIR_VAR`] names, or `None` if crash dumps are not
+/// enabled.
+fn dump_directory() -> Option<PathBuf> {
+    env::var_os(CRASH_DUMP_DIR_VAR)
+        .filter(|directory: &OsString| !directory.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Enables crash dumps like [`install()`], with dumps written to `directory` by a dumper that runs
+/// with `dumper_args`, and that takes `timeout_ms` at most to dump a crash. Returns the path of the
+/// dump file once the dumper is ready.
+fn try_install(directory: &Path, dumper_args: &[&str], timeout_ms: u32) -> Result<PathBuf> {
+    // A dumper must not start a dumper of its own.
+    if env::var_os(DUMPER_VAR).is_some() {
+        anyhow::bail!("a dumper cannot enable crash dumps");
+    }
+
+    let handler: CrashDumpHandler =
+        CrashDumpHandler::new(MiniDumpWriter::new(directory)?, timeout_ms)?;
     if HANDLER.set(handler).is_err() {
         anyhow::bail!("crash dumps are already enabled");
     }
     let Some(handler) = HANDLER.get() else {
         anyhow::bail!("crash dump handler is missing");
     };
-    handler.start()?;
+    handler.start(dumper_args)?;
 
-    Ok(Some(path))
+    Ok(handler.writer.path.clone())
+}
+
+/// Starts the dumper of the calling process, which runs its executable with `args` (which must not
+/// contain double quotes) and [`DUMPER_VAR`] set to `params`, and returns it. The dumper has no
+/// console and inherits no handle, so that it keeps no pipe of the process open.
+fn spawn_dumper(params: &str, args: &[&str]) -> Result<OwnedHandle> {
+    let executable: PathBuf = env::current_exe()
+        .map_err(|error| anyhow::anyhow!("failed to find executable (error={error})"))?;
+    let application: Vec<u16> = executable.as_os_str().encode_wide().chain([0]).collect();
+    let mut command_line: OsString = OsString::from("\"");
+    command_line.push(&executable);
+    command_line.push("\"");
+    for arg in args {
+        command_line.push(format!(" \"{arg}\""));
+    }
+    let mut command_line: Vec<u16> = command_line.encode_wide().chain([0]).collect();
+    let environment: Vec<u16> = dumper_environment(params);
+
+    let startup_info: STARTUPINFOW = STARTUPINFOW {
+        cb: u32::try_from(mem::size_of::<STARTUPINFOW>())?,
+        ..Default::default()
+    };
+    let mut process_info: PROCESS_INFORMATION = PROCESS_INFORMATION::default();
+    // SAFETY: the strings are null-terminated, `environment` is a Unicode environment block, and
+    // the structures are valid.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(application.as_ptr()),
+            Some(PWSTR(command_line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
+            Some(environment.as_ptr().cast()),
+            PCWSTR::null(),
+            &startup_info,
+            &mut process_info,
+        )
+    }
+    .map_err(|error| anyhow::anyhow!("failed to start dumper (error={error})"))?;
+
+    // SAFETY: `CreateProcessW()` returned a thread handle, which nothing else owns.
+    let _ = unsafe { CloseHandle(process_info.hThread) };
+    // SAFETY: `CreateProcessW()` returned a process handle, which nothing else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(process_info.hProcess.0) })
+}
+
+/// Returns the environment block of the dumper: the environment of the calling process, with
+/// [`DUMPER_VAR`] set to `params`, sorted by name, as Windows expects.
+fn dumper_environment(params: &str) -> Vec<u16> {
+    let mut variables: Vec<(OsString, OsString)> = env::vars_os()
+        .filter(|(name, _): &(OsString, OsString)| !name.eq_ignore_ascii_case(DUMPER_VAR))
+        .chain([(OsString::from(DUMPER_VAR), OsString::from(params))])
+        .collect();
+    variables.sort_by_cached_key(|(name, _): &(OsString, OsString)| name.to_ascii_uppercase());
+
+    let mut block: Vec<u16> = Vec::new();
+    for (name, value) in variables {
+        block.extend(name.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// Returns the creation time of `process`, which must have `PROCESS_QUERY_LIMITED_INFORMATION`
+/// access.
+fn creation_time(process: HANDLE) -> Result<u64> {
+    let mut times: [FILETIME; 4] = [FILETIME::default(); 4];
+    let [creation, exit, kernel, user] = &mut times;
+    // SAFETY: `process` is a valid process handle with the needed access, and the times are valid
+    // for writes.
+    unsafe { GetProcessTimes(process, creation, exit, kernel, user) }
+        .map_err(|error| anyhow::anyhow!("failed to query process times (error={error})"))?;
+    Ok((u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime))
+}
+
+/// Returns the time (in milliseconds) left until `deadline`, a time of `GetTickCount64()`, which
+/// is 0 once the deadline has passed.
+fn remaining_ms(deadline: u64) -> Result<u32> {
+    // SAFETY: `GetTickCount64()` has no preconditions.
+    Ok(u32::try_from(deadline.saturating_sub(unsafe { GetTickCount64() }))?)
+}
+
+/// Returns the code of the exception that `exception` points to, or 0 if it points to nothing.
+fn exception_code(exception: *const EXCEPTION_POINTERS) -> u32 {
+    // SAFETY: the system passes valid exception pointers to the exception filter.
+    unsafe {
+        exception
+            .as_ref()
+            .and_then(|exception: &EXCEPTION_POINTERS| exception.ExceptionRecord.as_ref())
+    }
+    .map_or(0, |record: &EXCEPTION_RECORD| record.ExceptionCode.0.cast_unsigned())
 }
 
 ///
