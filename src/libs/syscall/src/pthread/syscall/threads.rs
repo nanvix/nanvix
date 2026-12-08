@@ -1,0 +1,379 @@
+// Copyright(c) The Maintainers of Nanvix.
+// Licensed under the MIT License.
+
+//==================================================================================================
+// Imports
+//==================================================================================================
+
+use crate::safe::mem::stack::Stack;
+use ::alloc::collections::btree_map::BTreeMap;
+use ::spin::{
+    Mutex,
+    MutexGuard,
+};
+use ::sys::{
+    error::{
+        Error,
+        ErrorCode,
+    },
+    kcall::pm::{
+        __kcall_gettid,
+        __kcall_join_thread,
+        getpid,
+    },
+    mm::{
+        Address,
+        VirtualAddress,
+    },
+    pm::{
+        ProcessIdentifier,
+        ThreadIdentifier,
+    },
+};
+use ::sysapi::sys_types::pthread_t;
+
+//==================================================================================================
+// Structures
+//==================================================================================================
+
+/// State of a registered thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThreadState {
+    /// The thread runs, and is joinable.
+    Joinable,
+    /// The thread runs, and is detached.
+    Detached,
+    /// The thread finished, and is joinable.
+    Finished,
+    /// The thread finished, and is detached: it waits to be reaped.
+    Reapable,
+    /// A thread reaps the thread.
+    Reaping,
+}
+
+impl ThreadState {
+    /// Returns whether the thread is detached.
+    fn is_detached(self) -> bool {
+        matches!(self, Self::Detached | Self::Reapable | Self::Reaping)
+    }
+}
+
+/// A registered thread.
+struct ThreadRecord {
+    /// Identifier of the thread in the kernel, which joining the thread uses.
+    tid: ThreadIdentifier,
+    /// Stack of the thread.
+    stack: Stack,
+    /// State of the thread.
+    state: ThreadState,
+}
+
+/// Registry of the threads that `pthread_create()` created, which owns their stacks.
+///
+/// A stack is released once its thread terminated, which joining the thread waits for. A joinable
+/// thread is joined by `pthread_join()`. A detached thread is not detached in the kernel: once it
+/// finished, the next thread that creates, joins, detaches, or exits a thread joins it and releases
+/// its stack. A thread stays registered until its stack is released, so that a forked child finds
+/// every stack that it inherits.
+struct Threads {
+    /// Process that registered the threads, which tells a forked child that they are its parent's.
+    owner: Option<ProcessIdentifier>,
+    /// Registered threads, indexed by identifier.
+    records: BTreeMap<pthread_t, ThreadRecord>,
+}
+
+//==================================================================================================
+// Global Variables
+//==================================================================================================
+
+/// Registry of the threads of the calling process.
+static THREADS: Mutex<Threads> = Mutex::new(Threads::new());
+
+//==================================================================================================
+// Implementations
+//==================================================================================================
+
+impl Threads {
+    /// Creates an empty registry.
+    const fn new() -> Self {
+        Self {
+            owner: None,
+            records: BTreeMap::new(),
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Takes the registry over for the calling process. In a child that `fork()` created, only the
+    /// thread that called `fork()` survives, so this releases the stacks of the other threads of
+    /// the parent. The surviving thread keeps running on its stack, which stays registered under
+    /// the identifier that `pthread_self()` returns in the child. This identifier is the one of
+    /// the thread in the parent if the thread cached it, but the kernel identifies the thread
+    /// differently in the child. The kernel never recycles thread identifiers, so no thread that
+    /// the child creates gets this identifier.
+    ///
+    /// # Parameters
+    ///
+    /// - `pid`: Identifier of the calling process.
+    ///
+    fn adopt(&mut self, pid: ProcessIdentifier) {
+        let inherited: bool = self.owner.replace(pid).is_some_and(|owner| owner != pid);
+        if !inherited {
+            return;
+        }
+
+        let marker: u8 = 0;
+        let stack_pointer: usize = ::core::ptr::addr_of!(marker) as usize;
+        let mut survivor: Option<ThreadRecord> = None;
+        for (_thread, record) in ::core::mem::take(&mut self.records) {
+            let base: usize = record.stack.base().into_raw_value();
+            if stack_pointer.wrapping_sub(base) < record.stack.size() {
+                survivor = Some(record);
+            } else {
+                drop(record);
+            }
+        }
+
+        let Some(mut record) = survivor else {
+            return;
+        };
+        match (super::try_pthread_self(), __kcall_gettid()) {
+            (Ok(thread), Ok(tid)) => {
+                record.tid = tid;
+                self.records.insert(thread, record);
+            },
+            (Err(_error), _) | (_, Err(_error)) => {
+                // The surviving thread runs on its stack, so keep the stack mapped.
+                ::syslog::warn!("adopt(): failed to resolve thread identifier ({_error:?})");
+                ::core::mem::forget(record.stack);
+            },
+        }
+    }
+}
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Locks the registry, after taking it over for the calling process.
+///
+/// # Return Value
+///
+/// A guard of the registry.
+///
+fn lock() -> MutexGuard<'static, Threads> {
+    let pid: Result<ProcessIdentifier, Error> = getpid();
+    let mut threads: MutexGuard<'static, Threads> = THREADS.lock();
+    match pid {
+        Ok(pid) => threads.adopt(pid),
+        Err(_error) => ::syslog::warn!("lock(): failed to get process identifier ({_error:?})"),
+    }
+    threads
+}
+
+///
+/// # Description
+///
+/// Registers a thread that `pthread_create()` created.
+///
+/// # Parameters
+///
+/// - `thread`: Identifier of the thread.
+/// - `tid`: Identifier of the thread in the kernel.
+/// - `stack`: Stack of the thread, which the registry releases once the thread terminated.
+///
+pub(super) fn register(thread: pthread_t, tid: ThreadIdentifier, stack: Stack) {
+    let record: ThreadRecord = ThreadRecord {
+        tid,
+        stack,
+        state: ThreadState::Joinable,
+    };
+    let previous: Option<ThreadRecord> = lock().records.insert(thread, record);
+    debug_assert!(previous.is_none(), "thread should not be registered twice");
+}
+
+///
+/// # Description
+///
+/// Returns the stack of a registered thread.
+///
+/// # Parameters
+///
+/// - `thread`: Identifier of the thread.
+///
+/// # Return Value
+///
+/// The base address and size of the stack of the thread, or `None` if the thread is not
+/// registered.
+///
+pub(super) fn stack_of(thread: pthread_t) -> Option<(VirtualAddress, usize)> {
+    lock()
+        .records
+        .get(&thread)
+        .map(|record| (record.stack.base(), record.stack.size()))
+}
+
+///
+/// # Description
+///
+/// Checks that a thread can be joined, and looks up its identifier in the kernel.
+///
+/// # Parameters
+///
+/// - `thread`: Identifier of the thread.
+///
+/// # Return Value
+///
+/// On success, the identifier of the thread in the kernel is returned if the thread is registered,
+/// and `None` otherwise. On failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: The thread is detached.
+///
+pub(super) fn joinable(thread: pthread_t) -> Result<Option<ThreadIdentifier>, Error> {
+    let threads: MutexGuard<'static, Threads> = lock();
+    let Some(record) = threads.records.get(&thread) else {
+        return Ok(None);
+    };
+    if record.state.is_detached() {
+        let reason: &str = "cannot join a detached thread";
+        ::syslog::warn!("joinable(): {reason} (thread={thread:?})");
+        return Err(Error::new(ErrorCode::InvalidArgument, reason));
+    }
+    Ok(Some(record.tid))
+}
+
+///
+/// # Description
+///
+/// Unregisters a thread that terminated, and releases its stack.
+///
+/// # Parameters
+///
+/// - `thread`: Identifier of the thread.
+///
+pub(super) fn unregister(thread: pthread_t) {
+    let mut threads: MutexGuard<'static, Threads> = lock();
+    // Release the stack before unlocking, so that the stack stays registered until it is released.
+    drop(threads.records.remove(&thread));
+}
+
+///
+/// # Description
+///
+/// Detaches a registered thread.
+///
+/// # Parameters
+///
+/// - `thread`: Identifier of the thread.
+///
+/// # Return Value
+///
+/// On success, `true` is returned if the thread is registered, and `false` otherwise. On failure,
+/// an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: The thread is already detached.
+///
+pub(super) fn detach(thread: pthread_t) -> Result<bool, Error> {
+    let mut threads: MutexGuard<'static, Threads> = lock();
+    let Some(record) = threads.records.get_mut(&thread) else {
+        return Ok(false);
+    };
+    record.state = match record.state {
+        ThreadState::Joinable => ThreadState::Detached,
+        ThreadState::Finished => ThreadState::Reapable,
+        ThreadState::Detached | ThreadState::Reapable | ThreadState::Reaping => {
+            let reason: &str = "thread is already detached";
+            ::syslog::warn!("detach(): {reason} (thread={thread:?})");
+            return Err(Error::new(ErrorCode::InvalidArgument, reason));
+        },
+    };
+    Ok(true)
+}
+
+///
+/// # Description
+///
+/// Records that a registered thread finished. The calling thread must be that thread.
+///
+/// # Parameters
+///
+/// - `thread`: Identifier of the calling thread.
+///
+pub(super) fn finish(thread: pthread_t) {
+    if let Some(record) = lock().records.get_mut(&thread) {
+        record.state = match record.state {
+            ThreadState::Joinable => ThreadState::Finished,
+            ThreadState::Detached => ThreadState::Reapable,
+            state => state,
+        };
+    }
+}
+
+///
+/// # Description
+///
+/// Joins the detached threads that finished, and releases their stacks. Joining such a thread only
+/// waits for it to complete its exit.
+///
+pub(super) fn reap() {
+    loop {
+        // Claim a detached thread that finished, so that no other thread reaps it.
+        let (thread, tid): (pthread_t, ThreadIdentifier) = {
+            let mut threads: MutexGuard<'static, Threads> = lock();
+            let reapable: Option<(&pthread_t, &mut ThreadRecord)> = threads
+                .records
+                .iter_mut()
+                .find(|(_, record)| record.state == ThreadState::Reapable);
+            let Some((thread, record)) = reapable else {
+                return;
+            };
+            record.state = ThreadState::Reaping;
+            (*thread, record.tid)
+        };
+
+        match join_finished(tid) {
+            Ok(()) => unregister(thread),
+            Err(_error) => {
+                // The thread may still run on its stack, so keep the stack mapped.
+                ::syslog::warn!(
+                    "reap(): failed to join thread {thread:?}, leaking stack ({_error:?})"
+                );
+            },
+        }
+    }
+}
+
+///
+/// # Description
+///
+/// Waits until a thread that finished terminated, so that it no longer runs on its stack.
+///
+/// # Parameters
+///
+/// - `tid`: Identifier of the thread in the kernel.
+///
+/// # Return Value
+///
+/// On success, empty is returned. On failure, an error is returned instead.
+///
+fn join_finished(tid: ThreadIdentifier) -> Result<(), Error> {
+    loop {
+        let mut retval: usize = 0;
+        match __kcall_join_thread(tid, &mut retval) {
+            Ok(()) => return Ok(()),
+            // A signal interrupted the wait, so wait again.
+            Err(error) if error.code == ErrorCode::Interrupted => continue,
+            // The thread no longer exists, so it terminated.
+            Err(error) if error.code == ErrorCode::NoSuchProcess => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+}

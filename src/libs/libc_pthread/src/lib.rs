@@ -328,17 +328,11 @@ pub unsafe extern "C" fn pthread_attr_getstacksize(
 #[unsafe(no_mangle)]
 #[trace_libcall]
 pub extern "C" fn pthread_detach(thread: pthread_t) -> c_int {
-    match ::sys::pm::ThreadIdentifier::try_from(thread) {
-        Ok(tid) => match ::sys::kcall::pm::__kcall_detach_thread(tid) {
-            Ok(()) => 0,
-            Err(error) => {
-                ::syslog::warn!("pthread_detach(): detach_thread failed ({error:?})");
-                error.code.get()
-            },
-        },
+    match pthread::pthread_detach(thread) {
+        Ok(()) => 0,
         Err(error) => {
-            ::syslog::warn!("pthread_detach(): invalid thread id ({error:?})");
-            ErrorCode::InvalidArgument.get()
+            ::syslog::warn!("pthread_detach(): failed ({error:?})");
+            error.code.get()
         },
     }
 }
