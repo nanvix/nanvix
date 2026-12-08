@@ -14,12 +14,15 @@
 //! [`install()`] prepares the dump while the process is still healthy: it chooses the path of the
 //! dump file and starts a thread that waits to write the dump. On a crash, the exception filter
 //! only wakes that thread up and waits for it, so the faulting thread, which may have exhausted its
-//! stack in a process that may be corrupted, does almost no work. The dump thread then loads
-//! `dbghelp.dll`, which [`install()`] leaves out because loading it would slow down the start of
-//! the process, and writes the dump, trying again if other threads change the memory that it reads
-//! meanwhile. Finally, the filter hands the exception over to the default handler, so the process
-//! still terminates with the exception code, and Windows Error Reporting still records the crash
-//! in the Application event log.
+//! stack in a process that may be corrupted, does almost no work. The dump thread then takes a
+//! snapshot of the process, a copy-on-write clone of its address space for which the kernel
+//! suspends the threads of the process for some milliseconds. It loads `dbghelp.dll`, which
+//! [`install()`] leaves out because loading it would slow down the start of the process, and
+//! writes the dump from the snapshot while the threads of the process run again: unlike a process,
+//! a snapshot can be dumped without suspending them, so the faulting thread stops waiting after
+//! [`DUMP_TIMEOUT_MS`] even if the dump thread blocks. Finally, the filter hands the exception
+//! over to the default handler, so the process still terminates with the exception code, and
+//! Windows Error Reporting still records the crash in the Application event log.
 //!
 //! Fail-fast exceptions bypass unhandled exception filters, so they produce no dump. For example,
 //! a panic in a release build aborts the process with a fail-fast exception, after it prints the
@@ -77,27 +80,51 @@ use ::windows::{
         Foundation::{
             CloseHandle,
             ERROR_PARTIAL_COPY,
+            ERROR_SUCCESS,
             HANDLE,
             HMODULE,
+            S_FALSE,
             SYSTEMTIME,
             WAIT_OBJECT_0,
+            WIN32_ERROR,
         },
         System::{
-            Diagnostics::Debug::{
-                EXCEPTION_CONTINUE_SEARCH,
-                EXCEPTION_POINTERS,
-                LPTOP_LEVEL_EXCEPTION_FILTER,
-                MINIDUMP_EXCEPTION_INFORMATION,
-                MINIDUMP_TYPE,
-                MiniDumpIgnoreInaccessibleMemory,
-                MiniDumpWithDataSegs,
-                MiniDumpWithFullMemoryInfo,
-                MiniDumpWithHandleData,
-                MiniDumpWithIndirectlyReferencedMemory,
-                MiniDumpWithProcessThreadData,
-                MiniDumpWithThreadInfo,
-                MiniDumpWithUnloadedModules,
-                SetUnhandledExceptionFilter,
+            Diagnostics::{
+                Debug::{
+                    CONTEXT_ALL_AMD64,
+                    EXCEPTION_CONTINUE_SEARCH,
+                    EXCEPTION_POINTERS,
+                    IsProcessSnapshotCallback,
+                    LPTOP_LEVEL_EXCEPTION_FILTER,
+                    MINIDUMP_CALLBACK_INFORMATION,
+                    MINIDUMP_CALLBACK_INPUT,
+                    MINIDUMP_CALLBACK_OUTPUT,
+                    MINIDUMP_EXCEPTION_INFORMATION,
+                    MINIDUMP_TYPE,
+                    MiniDumpIgnoreInaccessibleMemory,
+                    MiniDumpWithDataSegs,
+                    MiniDumpWithFullMemoryInfo,
+                    MiniDumpWithHandleData,
+                    MiniDumpWithIndirectlyReferencedMemory,
+                    MiniDumpWithProcessThreadData,
+                    MiniDumpWithThreadInfo,
+                    MiniDumpWithUnloadedModules,
+                    SetUnhandledExceptionFilter,
+                },
+                ProcessSnapshotting::{
+                    HPSS,
+                    PSS_CAPTURE_FLAGS,
+                    PSS_CAPTURE_HANDLE_BASIC_INFORMATION,
+                    PSS_CAPTURE_HANDLE_NAME_INFORMATION,
+                    PSS_CAPTURE_HANDLE_TYPE_SPECIFIC_INFORMATION,
+                    PSS_CAPTURE_HANDLES,
+                    PSS_CAPTURE_THREAD_CONTEXT,
+                    PSS_CAPTURE_THREAD_CONTEXT_EXTENDED,
+                    PSS_CAPTURE_THREADS,
+                    PSS_CAPTURE_VA_CLONE,
+                    PssCaptureSnapshot,
+                    PssFreeSnapshot,
+                },
             },
             LibraryLoader::{
                 GetProcAddress,
@@ -108,7 +135,6 @@ use ::windows::{
             Threading::{
                 CreateEventW,
                 GetCurrentProcess,
-                GetCurrentProcessId,
                 GetCurrentThreadId,
                 GetThreadId,
                 INFINITE,
@@ -137,13 +163,14 @@ const DUMP_THREAD_NAME: &str = "crash-dump";
 
 /// Maximum time (in milliseconds) that a crashing thread waits for the dump to be written, so that
 /// a dump thread that blocks (for instance, on a lock that the crashing thread holds) cannot keep
-/// the process alive.
+/// the process alive. The crashing thread is suspended only while the snapshot of the process is
+/// taken, which takes milliseconds, so it stops waiting in time.
 const DUMP_TIMEOUT_MS: u32 = 30_000;
 
-/// Maximum number of times that `MiniDumpWriteDump()` is called to write a dump. It reads the
-/// memory of the process while other threads of the process may run, and it fails with
-/// `ERROR_PARTIAL_COPY` if they change that memory meanwhile, in which case it is called again.
-/// Attempts are few, since a crashing thread waits for the dump for [`DUMP_TIMEOUT_MS`] at most.
+/// Maximum number of times that `MiniDumpWriteDump()` is called to write a dump. It fails with
+/// `ERROR_PARTIAL_COPY` if the memory that it reads changes meanwhile, in which case it is called
+/// again. The memory of a snapshot does not change, so this is only a safeguard. Attempts are few,
+/// since a crashing thread waits for the dump for [`DUMP_TIMEOUT_MS`] at most.
 const DUMP_ATTEMPTS: u32 = 3;
 
 /// Contents of a dump, in addition to the exception, the threads, and the loaded modules: data
@@ -159,6 +186,19 @@ const DUMP_TYPE: MINIDUMP_TYPE = MINIDUMP_TYPE(
         | MiniDumpWithFullMemoryInfo.0
         | MiniDumpWithThreadInfo.0
         | MiniDumpIgnoreInaccessibleMemory.0,
+);
+
+/// Contents of the snapshot of a crashing process: a copy-on-write clone of its address space, its
+/// handles, and its threads with their contexts, which is what a dump of [`DUMP_TYPE`] needs.
+const SNAPSHOT_FLAGS: PSS_CAPTURE_FLAGS = PSS_CAPTURE_FLAGS(
+    PSS_CAPTURE_VA_CLONE.0
+        | PSS_CAPTURE_HANDLES.0
+        | PSS_CAPTURE_HANDLE_NAME_INFORMATION.0
+        | PSS_CAPTURE_HANDLE_BASIC_INFORMATION.0
+        | PSS_CAPTURE_HANDLE_TYPE_SPECIFIC_INFORMATION.0
+        | PSS_CAPTURE_THREADS.0
+        | PSS_CAPTURE_THREAD_CONTEXT.0
+        | PSS_CAPTURE_THREAD_CONTEXT_EXTENDED.0,
 );
 
 //==================================================================================================
@@ -182,10 +222,13 @@ type MiniDumpWriteDumpFn = unsafe extern "system" fn(
     dump_type: MINIDUMP_TYPE,
     exception: *const MINIDUMP_EXCEPTION_INFORMATION,
     user_streams: *const c_void,
-    callback: *const c_void,
+    callback: *const MINIDUMP_CALLBACK_INFORMATION,
 ) -> BOOL;
 
-/// Writes a minidump of the calling process to a file.
+/// Loads `MiniDumpWriteDump()`.
+type LoadWriteDumpFn = fn() -> Result<MiniDumpWriteDumpFn>;
+
+/// Writes a minidump of a process to a file.
 struct MiniDumpWriter {
     /// Path of the dump file.
     path: PathBuf,
@@ -193,6 +236,10 @@ struct MiniDumpWriter {
 
 /// Event object, which the exception filter and the dump thread use to synchronize.
 struct Event(HANDLE);
+
+/// Snapshot of a process, from which `MiniDumpWriteDump()` writes the dump of the process while
+/// the process runs.
+struct Snapshot(HPSS);
 
 /// Thread that writes the dump.
 struct DumpThread {
@@ -206,6 +253,10 @@ struct DumpThread {
 struct CrashDumpHandler {
     /// Writes the dump.
     writer: MiniDumpWriter,
+    /// Loads the `MiniDumpWriteDump()` with which the dump is written.
+    load_write_dump: LoadWriteDumpFn,
+    /// Maximum time (in milliseconds) that a crashing thread waits for the dump.
+    timeout_ms: u32,
     /// Signaled by the exception filter to have the dump thread write the dump.
     request: Event,
     /// Signaled by the dump thread once it is done with the dump, whether or not it wrote it.
@@ -236,60 +287,65 @@ impl MiniDumpWriter {
         })
     }
 
-    /// Writes a minidump of the calling process to the dump file, which must not exist, creating
-    /// the directory of the file if needed. The dump records the exception that `exception` points
-    /// to, which the thread `thread_id` raised, unless `exception` is null. If
-    /// `MiniDumpWriteDump()` fails with `ERROR_PARTIAL_COPY`, the dump is written again, up to
-    /// [`DUMP_ATTEMPTS`] times in all, each time to the emptied file.
-    fn write(&self, thread_id: u32, exception: *mut EXCEPTION_POINTERS) -> Result<()> {
-        self.write_with(load_minidump_write_dump()?, thread_id, exception)
-    }
-
-    /// Writes the dump like [`Self::write()`], with `write_dump` in place of `MiniDumpWriteDump()`.
-    fn write_with(
-        &self,
-        write_dump: MiniDumpWriteDumpFn,
-        thread_id: u32,
-        exception: *mut EXCEPTION_POINTERS,
-    ) -> Result<()> {
+    /// Creates the dump file, which must not exist, creating its directory if needed.
+    fn create(&self) -> Result<File> {
         if let Some(directory) = self.path.parent() {
             fs::create_dir_all(directory).map_err(|error| {
                 anyhow::anyhow!("failed to create {} (error={error})", directory.display())
             })?;
         }
-        let mut file: File = OpenOptions::new()
+        OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&self.path)
             .map_err(|error| {
                 anyhow::anyhow!("failed to create {} (error={error})", self.path.display())
-            })?;
+            })
+    }
 
+    /// Writes a minidump of `snapshot`, a snapshot of the process `process_id`, to `file`, which
+    /// [`Self::create()`] created, with `write_dump` as `MiniDumpWriteDump()`. The dump records the
+    /// exception at address `exception` of that process, which the thread `thread_id` raised,
+    /// unless `exception` is 0. If writing the dump fails with `ERROR_PARTIAL_COPY`, it is written
+    /// again, up to [`DUMP_ATTEMPTS`] times in all, each time to the emptied file.
+    fn write_with(
+        &self,
+        mut file: File,
+        write_dump: MiniDumpWriteDumpFn,
+        snapshot: HANDLE,
+        process_id: u32,
+        thread_id: u32,
+        exception: usize,
+    ) -> Result<()> {
         let exception_info: MINIDUMP_EXCEPTION_INFORMATION = MINIDUMP_EXCEPTION_INFORMATION {
             ThreadId: thread_id,
-            ExceptionPointers: exception,
-            // The exception is in the address space of the calling process.
-            ClientPointers: BOOL::from(false),
+            ExceptionPointers: ptr::without_provenance_mut(exception),
+            // The exception is in the address space of the dumped process.
+            ClientPointers: BOOL::from(true),
         };
-        let exception_info: *const MINIDUMP_EXCEPTION_INFORMATION = if exception.is_null() {
+        let exception_info: *const MINIDUMP_EXCEPTION_INFORMATION = if exception == 0 {
             ptr::null()
         } else {
             &exception_info
         };
+        let callback: MINIDUMP_CALLBACK_INFORMATION = MINIDUMP_CALLBACK_INFORMATION {
+            CallbackRoutine: Some(snapshot_callback),
+            CallbackParam: ptr::null_mut(),
+        };
 
         let mut attempt: u32 = 1;
         loop {
-            // SAFETY: the process and file handles are valid, and `exception_info` is either null
-            // or points to exception information that is valid for the duration of the call.
+            // SAFETY: the snapshot and file handles are valid, and `exception_info` (unless it is
+            // null) and `callback` are valid for the duration of the call.
             let result: ::windows::core::Result<()> = unsafe {
                 write_dump(
-                    GetCurrentProcess(),
-                    GetCurrentProcessId(),
+                    snapshot,
+                    process_id,
                     HANDLE(file.as_raw_handle()),
                     DUMP_TYPE,
                     exception_info,
                     ptr::null(),
-                    ptr::null(),
+                    &callback,
                 )
             }
             .ok();
@@ -344,12 +400,48 @@ impl Drop for Event {
 unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
+impl Snapshot {
+    /// Takes a snapshot of `process`, whose threads the kernel suspends meanwhile.
+    fn capture(process: HANDLE) -> Result<Self> {
+        let mut snapshot: HPSS = HPSS::default();
+        // SAFETY: `process` is a valid process handle with the access rights that the snapshot
+        // needs, and `snapshot` is valid for writes.
+        let error: u32 = unsafe {
+            PssCaptureSnapshot(process, SNAPSHOT_FLAGS, Some(CONTEXT_ALL_AMD64.0), &mut snapshot)
+        };
+        if error != ERROR_SUCCESS.0 {
+            let error: ::windows::core::Error = WIN32_ERROR(error).into();
+            anyhow::bail!("failed to take snapshot (error={error})");
+        }
+        Ok(Self(snapshot))
+    }
+
+    /// Returns the handle that stands for the snapshotted process in `MiniDumpWriteDump()`.
+    fn as_process(&self) -> HANDLE {
+        HANDLE(self.0.0)
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid snapshot, which the calling process owns and frees only here.
+        let _ = unsafe { PssFreeSnapshot(GetCurrentProcess(), self.0) };
+    }
+}
+
 impl CrashDumpHandler {
-    /// Creates a handler that writes the dump with `writer`. It has no dump thread and handles no
-    /// exception until it is started.
-    fn new(writer: MiniDumpWriter) -> Result<Self> {
+    /// Creates a handler that writes the dump with `writer` and the `MiniDumpWriteDump()` that
+    /// `load_write_dump` loads, and for which a crashing thread waits `timeout_ms` at most. It has
+    /// no dump thread and handles no exception until it is started.
+    fn new(
+        writer: MiniDumpWriter,
+        load_write_dump: LoadWriteDumpFn,
+        timeout_ms: u32,
+    ) -> Result<Self> {
         Ok(Self {
             writer,
+            load_write_dump,
+            timeout_ms,
             request: Event::new(false)?,
             done: Event::new(true)?,
             requested: AtomicBool::new(false),
@@ -382,7 +474,8 @@ impl CrashDumpHandler {
         Ok(())
     }
 
-    /// Runs the dump thread: waits until a crashing thread requests the dump, then writes it.
+    /// Runs the dump thread: waits until a crashing thread requests the dump, then takes a snapshot
+    /// of the process and writes the dump from it.
     fn serve(&self) {
         // SAFETY: `self.request` is a valid event handle.
         if unsafe { WaitForSingleObject(self.request.0, INFINITE) } != WAIT_OBJECT_0 {
@@ -393,7 +486,17 @@ impl CrashDumpHandler {
         let exception: *mut EXCEPTION_POINTERS = self.exception.load(Ordering::Acquire);
         // The process is crashing, so it cannot report errors reliably: if the dump cannot be
         // written, the crash is only reported by the default handler.
-        let _ = self.writer.write(thread_id, exception);
+        // SAFETY: `GetCurrentProcess()` has no preconditions.
+        let _ = Snapshot::capture(unsafe { GetCurrentProcess() }).and_then(|snapshot: Snapshot| {
+            self.writer.write_with(
+                self.writer.create()?,
+                (self.load_write_dump)()?,
+                snapshot.as_process(),
+                process::id(),
+                thread_id,
+                exception.addr(),
+            )
+        });
 
         // SAFETY: `self.done` is a valid event handle.
         let _ = unsafe { SetEvent(self.done.0) };
@@ -429,7 +532,7 @@ impl CrashDumpHandler {
         // if it is gone, which is the case if the process crashes while it exits.
         let handles: [HANDLE; 2] = [self.done.0, HANDLE(dump_thread.handle.as_raw_handle())];
         // SAFETY: both handles are valid.
-        let _ = unsafe { WaitForMultipleObjects(&handles, false, DUMP_TIMEOUT_MS) };
+        let _ = unsafe { WaitForMultipleObjects(&handles, false, self.timeout_ms) };
     }
 }
 
@@ -448,24 +551,28 @@ impl CrashDumpHandler {
 /// diagnostic aid, so this function logs a failure to enable them instead of returning it.
 ///
 pub fn install() {
-    match try_install() {
+    match try_install(load_minidump_write_dump, DUMP_TIMEOUT_MS) {
         Ok(Some(path)) => info!("install(): crash dumps enabled (path={})", path.display()),
         Ok(None) => {},
         Err(error) => error!("install(): failed to enable crash dumps (error={error})"),
     }
 }
 
-/// Enables crash dumps like [`install()`], and returns the path of the dump file, or `None` if
-/// crash dumps are not enabled.
-fn try_install() -> Result<Option<PathBuf>> {
+/// Enables crash dumps like [`install()`], with the `MiniDumpWriteDump()` that `load_write_dump`
+/// loads, and for which a crashing thread waits `timeout_ms` at most. Returns the path of the dump
+/// file, or `None` if crash dumps are not enabled.
+fn try_install(load_write_dump: LoadWriteDumpFn, timeout_ms: u32) -> Result<Option<PathBuf>> {
     let Some(directory) =
         env::var_os(CRASH_DUMP_DIR_VAR).filter(|directory: &OsString| !directory.is_empty())
     else {
         return Ok(None);
     };
 
-    let handler: CrashDumpHandler =
-        CrashDumpHandler::new(MiniDumpWriter::new(Path::new(&directory))?)?;
+    let handler: CrashDumpHandler = CrashDumpHandler::new(
+        MiniDumpWriter::new(Path::new(&directory))?,
+        load_write_dump,
+        timeout_ms,
+    )?;
     let path: PathBuf = handler.writer.path.clone();
     if HANDLER.set(handler).is_err() {
         anyhow::bail!("crash dumps are already enabled");
@@ -500,6 +607,29 @@ unsafe extern "system" fn exception_filter(exception: *const EXCEPTION_POINTERS)
         Some(previous_filter) => unsafe { previous_filter(exception) },
         None => EXCEPTION_CONTINUE_SEARCH,
     }
+}
+
+///
+/// # Description
+///
+/// Callback of `MiniDumpWriteDump()`, which tells it that the process to dump is a snapshot.
+///
+/// # Safety
+///
+/// This function must only be called by `MiniDumpWriteDump()`.
+///
+unsafe extern "system" fn snapshot_callback(
+    _param: *mut c_void,
+    input: *const MINIDUMP_CALLBACK_INPUT,
+    output: *mut MINIDUMP_CALLBACK_OUTPUT,
+) -> BOOL {
+    // SAFETY: `MiniDumpWriteDump()` passes valid input and output.
+    unsafe {
+        if (*input).CallbackType == IsProcessSnapshotCallback.0.cast_unsigned() {
+            (*output).Anonymous.Status = S_FALSE;
+        }
+    }
+    BOOL::from(true)
 }
 
 /// Loads `MiniDumpWriteDump()` from `dbghelp.dll`, which stays loaded.

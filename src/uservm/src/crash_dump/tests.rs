@@ -11,12 +11,18 @@ use ::std::{
     mem::ManuallyDrop,
     os::windows::io::FromRawHandle,
     process::{
+        Child,
         Command,
         Output,
+        Stdio,
     },
     sync::{
         Arc,
         Barrier,
+    },
+    time::{
+        Duration,
+        Instant,
     },
 };
 use ::windows::Win32::{
@@ -28,6 +34,7 @@ use ::windows::Win32::{
     },
     System::Diagnostics::Debug::{
         EXCEPTION_EXECUTE_HANDLER,
+        IncludeModuleCallback,
         RaiseException,
     },
 };
@@ -41,11 +48,30 @@ const EXCEPTION_STREAM: u32 = 6;
 /// Environment variable that is set when a test runs in a child process.
 const CHILD_PROCESS_VAR: &str = "USERVM_CRASH_DUMP_TESTS_CHILD_PROCESS";
 
+/// Environment variable that names the hook with which a child process dumps a crash, if any.
+const DUMP_HOOK_VAR: &str = "USERVM_CRASH_DUMP_TESTS_DUMP_HOOK";
+
+/// Hook that blocks while the dump is written from the snapshot.
+const BLOCKED_WRITE_HOOK: &str = "blocked-write";
+
+/// Maximum time (in milliseconds) that a crashing thread waits for the dump in a child process
+/// whose dump has a hook.
+const BLOCKED_DUMP_TIMEOUT_MS: u32 = 5_000;
+
+/// Maximum time that a child process runs before a test fails.
+const TIME_LIMIT: Duration = Duration::from_secs(120);
+
 /// Prefix of the line that a child process prints before a thread raises an exception.
 const FAULTING_THREAD_PREFIX: &str = "faulting thread ";
 
-/// Line that a child process prints once the test that it reruns has passed.
-const CHILD_PASSED_LINE: &str = "child process passed";
+/// Line that [`exit_filter()`] prints, once the crash dump handler has handed the exception over.
+const EXIT_FILTER_LINE: &str = "exit filter";
+
+/// Name of the file that [`blocking_callback()`] creates in the current directory before it blocks.
+const BLOCKED_FILE_NAME: &str = "blocked";
+
+/// Contents of the file that [`blocking_callback()`] creates.
+const BLOCKED_FILE: &[u8] = b"dump blocked";
 
 /// Data that [`fake_write_dump()`] writes before it fails. It is longer than [`COMPLETE_DUMP`], so
 /// that it shows in the dump file unless the file is emptied before the next attempt.
@@ -78,8 +104,9 @@ thread_local! {
 
 /// Filter that a child process installs before it enables crash dumps. Like the default handler,
 /// it ends the process with the exception code, but it does not report the crash to Windows Error
-/// Reporting.
+/// Reporting. It prints [`EXIT_FILTER_LINE`] first.
 unsafe extern "system" fn exit_filter(_exception: *const EXCEPTION_POINTERS) -> i32 {
+    println!("{EXIT_FILTER_LINE}");
     EXCEPTION_EXECUTE_HANDLER
 }
 
@@ -92,7 +119,7 @@ unsafe extern "system" fn fake_write_dump(
     _dump_type: MINIDUMP_TYPE,
     _exception: *const MINIDUMP_EXCEPTION_INFORMATION,
     _user_streams: *const c_void,
-    _callback: *const c_void,
+    _callback: *const MINIDUMP_CALLBACK_INFORMATION,
 ) -> BOOL {
     let mut fake: FakeWriteDump = FAKE_WRITE_DUMP.get();
     fake.calls += 1;
@@ -109,6 +136,56 @@ unsafe extern "system" fn fake_write_dump(
     BOOL::from(false)
 }
 
+/// Callback of `MiniDumpWriteDump()` for the hooks: answers like [`snapshot_callback()`], but
+/// blocks forever in the first callback that includes a module, after it creates
+/// [`BLOCKED_FILE_NAME`] in the current directory (the crash dump directory of the child
+/// processes), so that tests can tell that the dump blocked. That callback comes once the threads
+/// are enumerated (and those of a live process suspended), whereas the first module callback can
+/// come seconds later on a loaded host.
+unsafe extern "system" fn blocking_callback(
+    param: *mut c_void,
+    input: *const MINIDUMP_CALLBACK_INPUT,
+    output: *mut MINIDUMP_CALLBACK_OUTPUT,
+) -> BOOL {
+    // SAFETY: `MiniDumpWriteDump()` passes valid input.
+    if unsafe { (*input).CallbackType } == IncludeModuleCallback.0.cast_unsigned() {
+        let _ = fs::write(BLOCKED_FILE_NAME, BLOCKED_FILE);
+        loop {
+            thread::park();
+        }
+    }
+    // SAFETY: the callback is called by `MiniDumpWriteDump()`.
+    unsafe { snapshot_callback(param, input, output) }
+}
+
+/// `MiniDumpWriteDump()` of the [`BLOCKED_WRITE_HOOK`] hook: dumps the snapshot like
+/// `MiniDumpWriteDump()`, but blocks forever in [`blocking_callback()`].
+unsafe extern "system" fn blocking_write_dump(
+    snapshot: HANDLE,
+    process_id: u32,
+    file: HANDLE,
+    dump_type: MINIDUMP_TYPE,
+    exception: *const MINIDUMP_EXCEPTION_INFORMATION,
+    user_streams: *const c_void,
+    _callback: *const MINIDUMP_CALLBACK_INFORMATION,
+) -> BOOL {
+    let Ok(write_dump) = load_minidump_write_dump() else {
+        return BOOL::from(false);
+    };
+    let callback: MINIDUMP_CALLBACK_INFORMATION = MINIDUMP_CALLBACK_INFORMATION {
+        CallbackRoutine: Some(blocking_callback),
+        CallbackParam: ptr::null_mut(),
+    };
+    // SAFETY: the caller passes valid arguments, and `callback` is valid for the duration of the
+    // call.
+    unsafe { write_dump(snapshot, process_id, file, dump_type, exception, user_streams, &callback) }
+}
+
+/// Loads [`blocking_write_dump()`] for the [`BLOCKED_WRITE_HOOK`] hook.
+fn load_blocking_write_dump() -> Result<MiniDumpWriteDumpFn> {
+    Ok(blocking_write_dump)
+}
+
 /// Creates an empty directory for a test.
 fn test_directory(name: &str) -> Result<PathBuf> {
     let directory: PathBuf =
@@ -118,14 +195,17 @@ fn test_directory(name: &str) -> Result<PathBuf> {
     Ok(directory)
 }
 
-/// Reruns the test `test_name` in a child process, which runs in `directory` and writes crash dumps
-/// to `dump_directory` unless it is empty, and returns the output of the child process.
+/// Reruns the test `test_name` in a child process, which runs in `directory`, writes crash dumps
+/// to `dump_directory` unless it is empty, and dumps a crash with the hook `hook`, if any. Returns
+/// the output of the child process, which fails the test if it runs longer than [`TIME_LIMIT`].
 fn rerun_in_child_process(
     test_name: &str,
     directory: &Path,
     dump_directory: &OsStr,
+    hook: Option<&str>,
 ) -> Result<Output> {
-    Ok(Command::new(env::current_exe()?)
+    let mut command: Command = Command::new(env::current_exe()?);
+    command
         .args([
             "--exact",
             &format!("crash_dump::tests::{test_name}"),
@@ -134,24 +214,53 @@ fn rerun_in_child_process(
         .env(CHILD_PROCESS_VAR, "1")
         .env(CRASH_DUMP_DIR_VAR, dump_directory)
         .current_dir(directory)
-        .output()?)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(hook) = hook {
+        command.env(DUMP_HOOK_VAR, hook);
+    }
+
+    let mut child: Child = command.spawn()?;
+    let start: Instant = Instant::now();
+    while child.try_wait()?.is_none() {
+        if start.elapsed() > TIME_LIMIT {
+            child.kill()?;
+            anyhow::bail!("child process runs longer than {TIME_LIMIT:?}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(child.wait_with_output()?)
+}
+
+/// Enables crash dumps in a child process like [`install()`], but with the hook of the test, if
+/// any, in which case a crashing thread waits [`BLOCKED_DUMP_TIMEOUT_MS`] at most for the dump.
+fn enable_dumps_in_child_process() -> Result<()> {
+    let (load_write_dump, timeout_ms): (LoadWriteDumpFn, u32) =
+        match env::var(DUMP_HOOK_VAR).as_deref() {
+            Ok(BLOCKED_WRITE_HOOK) => (load_blocking_write_dump, BLOCKED_DUMP_TIMEOUT_MS),
+            _ => (load_minidump_write_dump, DUMP_TIMEOUT_MS),
+        };
+    try_install(load_write_dump, timeout_ms)?;
+    Ok(())
 }
 
 /// Reruns the calling test in a child process, which enables crash dumps on top of
-/// [`exit_filter()`], then raises an unhandled access violation on `threads` threads at once, each
-/// of which prints its identifier first. The child process runs in a new directory, which is its
-/// crash dump directory if `enable_dumps` is set. Checks that the child process ends with the
+/// [`exit_filter()`] (see [`enable_dumps_in_child_process()`]), then raises an unhandled access
+/// violation on `threads` threads at once, each of which prints its identifier first. The child
+/// process runs in a new directory, which is its crash dump directory if `enable_dumps` is set,
+/// and dumps the crash with the hook `hook`, if any. Checks that the child process ends with the
 /// access violation, and returns its output and the contents of the files in its directory. In the
 /// child process, returns `None`.
 fn crash_in_child_process(
     test_name: &str,
     threads: usize,
     enable_dumps: bool,
+    hook: Option<&str>,
 ) -> Result<Option<(Output, Vec<Vec<u8>>)>> {
     if env::var_os(CHILD_PROCESS_VAR).is_some() {
         // SAFETY: `exit_filter()` can run on any thread at any time.
         unsafe { SetUnhandledExceptionFilter(Some(exit_filter)) };
-        install();
+        enable_dumps_in_child_process()?;
         let barrier: Arc<Barrier> = Arc::new(Barrier::new(threads));
         let handles: Vec<JoinHandle<()>> = (0..threads)
             .map(|_| {
@@ -177,7 +286,7 @@ fn crash_in_child_process(
     } else {
         OsStr::new("")
     };
-    let output: Output = rerun_in_child_process(test_name, &directory, dump_directory)?;
+    let output: Output = rerun_in_child_process(test_name, &directory, dump_directory, hook)?;
     let files: io::Result<Vec<Vec<u8>>> = fs::read_dir(&directory)?
         .map(|entry: io::Result<fs::DirEntry>| fs::read(entry?.path()))
         .collect();
@@ -202,7 +311,9 @@ fn write_with_fake(
     let directory: PathBuf = test_directory(name)?;
 
     let writer: MiniDumpWriter = MiniDumpWriter::new(&directory)?;
-    let result: Result<()> = writer.write_with(fake_write_dump, 0, ptr::null_mut());
+    let result: Result<()> = writer.create().and_then(|file: File| {
+        writer.write_with(file, fake_write_dump, HANDLE::default(), 0, 0, 0)
+    });
     let dump: io::Result<Vec<u8>> = fs::read(&writer.path);
     let _ = fs::remove_dir_all(&directory);
 
@@ -243,27 +354,32 @@ fn exception_in(dump: &[u8]) -> Option<(u32, i32)> {
     })
 }
 
-/// Checks that a minidump of the calling process is written to a file named after the process.
+/// Returns whether [`exit_filter()`] ran in a child process.
+fn exit_filter_ran(output: &Output) -> bool {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line: &str| line == EXIT_FILTER_LINE)
+}
+
+/// Checks that a minidump of a snapshot of the calling process is written to a file named after the
+/// process.
 #[test]
 fn write_dumps_calling_process() -> Result<()> {
-    // The threads of other tests can make `MiniDumpWriteDump()` fail, by changing memory that it
-    // reads, or hang, so the test reruns in a child process, in which no other test runs.
-    if env::var_os(CHILD_PROCESS_VAR).is_none() {
-        let output: Output = rerun_in_child_process(
-            "write_dumps_calling_process",
-            &env::temp_dir(),
-            OsStr::new(""),
-        )?;
-        let passed: bool = String::from_utf8_lossy(&output.stdout).contains(CHILD_PASSED_LINE);
-        assert!(output.status.success() && passed, "{output:?}");
-        return Ok(());
-    }
-
     let directory: PathBuf = test_directory("write")?;
 
     let writer: MiniDumpWriter = MiniDumpWriter::new(&directory)?;
-    // SAFETY: `GetCurrentThreadId()` has no preconditions.
-    let result: Result<()> = writer.write(unsafe { GetCurrentThreadId() }, ptr::null_mut());
+    // SAFETY: `GetCurrentProcess()` has no preconditions.
+    let result: Result<()> =
+        Snapshot::capture(unsafe { GetCurrentProcess() }).and_then(|snapshot: Snapshot| {
+            writer.write_with(
+                writer.create()?,
+                load_minidump_write_dump()?,
+                snapshot.as_process(),
+                process::id(),
+                0,
+                0,
+            )
+        });
     let dump: io::Result<Vec<u8>> = fs::read(&writer.path);
     let _ = fs::remove_dir_all(&directory);
 
@@ -279,7 +395,6 @@ fn write_dumps_calling_process() -> Result<()> {
         "unexpected dump file name {name}"
     );
 
-    println!("{CHILD_PASSED_LINE}");
     Ok(())
 }
 
@@ -327,7 +442,8 @@ fn write_does_not_retry_other_errors() -> Result<()> {
 /// still ends with the exception code.
 #[test]
 fn crash_writes_dump_of_exception() -> Result<()> {
-    let Some((output, dumps)) = crash_in_child_process("crash_writes_dump_of_exception", 1, true)?
+    let Some((output, dumps)) =
+        crash_in_child_process("crash_writes_dump_of_exception", 1, true, None)?
     else {
         return Ok(());
     };
@@ -345,7 +461,7 @@ fn crash_writes_dump_of_exception() -> Result<()> {
 #[test]
 fn simultaneous_crashes_write_one_dump() -> Result<()> {
     let Some((output, dumps)) =
-        crash_in_child_process("simultaneous_crashes_write_one_dump", 2, true)?
+        crash_in_child_process("simultaneous_crashes_write_one_dump", 2, true, None)?
     else {
         return Ok(());
     };
@@ -362,12 +478,32 @@ fn simultaneous_crashes_write_one_dump() -> Result<()> {
 #[test]
 fn crash_without_dump_directory_writes_no_dump() -> Result<()> {
     let Some((_, files)) =
-        crash_in_child_process("crash_without_dump_directory_writes_no_dump", 1, false)?
+        crash_in_child_process("crash_without_dump_directory_writes_no_dump", 1, false, None)?
     else {
         return Ok(());
     };
 
     assert!(files.is_empty(), "unexpected files in the working directory");
+
+    Ok(())
+}
+
+/// Checks that a crash still ends the process with the exception code if the dump blocks while it
+/// is written from the snapshot: the crashing thread stops waiting by itself.
+#[test]
+fn crash_ends_process_if_write_blocks() -> Result<()> {
+    let Some((output, files)) = crash_in_child_process(
+        "crash_ends_process_if_write_blocks",
+        1,
+        true,
+        Some(BLOCKED_WRITE_HOOK),
+    )?
+    else {
+        return Ok(());
+    };
+
+    assert!(files.iter().any(|file: &Vec<u8>| file == BLOCKED_FILE), "dump did not block");
+    assert!(exit_filter_ran(&output), "process did not end by itself: {output:?}");
 
     Ok(())
 }
