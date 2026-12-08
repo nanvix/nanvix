@@ -463,6 +463,35 @@ fn open_files_are_counted_only_on_removable_mounts() {
     forget_processes(&[pid]);
 }
 
+/// Tests that a mount that can be unmounted is not unmounted while a descriptor that only reads one
+/// of its files is open, so that the descriptor never reads the image of the mount once it is
+/// freed, even though the file could be read in place.
+#[test]
+fn read_only_descriptors_keep_removable_mounts_mounted() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7428);
+    set_current_process(pid);
+    let mount: &str = "/count-reader";
+    let path: &str = "/count-reader/data.txt";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    let create_flags: c_int = file_access_mode::O_WRONLY | file_creation_flags::O_CREAT;
+    let fd: c_int = vfs_open(path, create_flags).expect("create file");
+    write_all(fd, b"removable");
+    vfs_close(fd).expect("close file");
+    assert!(is_contiguous(path), "file should be contiguous");
+
+    let fd: c_int = vfs_open(path, file_access_mode::O_RDONLY).expect("open file for reading");
+    assert_eq!(crate::state::unmount(mount), Err(Fat32Error::FileLocked));
+    assert_eq!(read_to_end(fd), b"removable", "descriptor should still read the file");
+    vfs_close(fd).expect("close file");
+
+    // Nothing would keep the mount mounted for whoever reads the data of the file in place.
+    assert_eq!(crate::file::file_raw_region(path), None, "file should not be read in place");
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
 /// Size of a cluster of the FAT images that the tests format.
 const CLUSTER_SIZE: usize = 2048;
 
@@ -534,6 +563,19 @@ fn handle_kind(fd: c_int) -> &'static str {
         VfsFileHandle::DirectRead(_) => "DirectRead",
         _ => "other",
     }
+}
+
+/// Returns whether the data of a file is stored contiguously in the image of its mount, as reading
+/// the file in place requires, whether or not its mount serves it in place.
+fn is_contiguous(path: &str) -> bool {
+    crate::state::with_state(|state| {
+        let (index, fat_path): (usize, ::fat32::FatResolvedPath) =
+            state.vfs_mut().resolve_normalized(path)?;
+        let mount: &crate::mount::Mount =
+            state.vfs().get_mount(index).ok_or(Fat32Error::NotFound)?;
+        Ok(mount.fat().file_raw_region(&fat_path).is_some())
+    })
+    .expect("look up file")
 }
 
 /// Tests that a file is opened without a handle that can write, and without being counted as open,
@@ -873,10 +915,7 @@ fn fat_descriptor_reads_fragmented_file() {
     write_all(file, &data[HEAD_SIZE..]);
     vfs_close(other).expect("close other file");
     vfs_close(file).expect("close file");
-    assert!(
-        crate::file::file_raw_region("/fragmented-read/file").is_none(),
-        "file should not be contiguous"
-    );
+    assert!(!is_contiguous("/fragmented-read/file"), "file should not be contiguous");
 
     let fd: c_int =
         vfs_open("/fragmented-read/file", file_access_mode::O_RDONLY).expect("open file");
@@ -1150,8 +1189,9 @@ fn direct_reads_follow_renames_and_removal() {
     init_vfs();
     let pid: ProcessIdentifier = ProcessIdentifier::from(0x7418);
     set_current_process(pid);
+    // Only the files of a permanent mount are read in place.
     let mount: &str = "/direct-follow";
-    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    mount_image_with_files(mount, false);
 
     let first: &str = "/direct-follow/first";
     let moved: &str = "/direct-follow/moved";
@@ -1168,6 +1208,7 @@ fn direct_reads_follow_renames_and_removal() {
     assert_eq!(crate::file::file_raw_region(first), Some(region), "queries should agree");
     assert_eq!(crate::file::file_raw_region(moved), None, "missing path should have no data");
     let fd: c_int = vfs_open(first, file_access_mode::O_RDONLY).expect("open file for reading");
+    assert_eq!(handle_kind(fd), "DirectRead");
     assert_eq!(read_to_end(fd), b"first contents");
     vfs_close(fd).expect("close file");
 
@@ -1180,6 +1221,7 @@ fn direct_reads_follow_renames_and_removal() {
         "new name should have the data of the file, which did not move"
     );
     let fd: c_int = vfs_open(moved, file_access_mode::O_RDONLY).expect("open renamed file");
+    assert_eq!(handle_kind(fd), "DirectRead");
     assert_eq!(read_to_end(fd), b"first contents");
     vfs_close(fd).expect("close file");
 
@@ -1198,11 +1240,11 @@ fn direct_reads_follow_renames_and_removal() {
         "new file should have its own data"
     );
     let fd: c_int = vfs_open(moved, file_access_mode::O_RDONLY).expect("open new file");
+    assert_eq!(handle_kind(fd), "DirectRead");
     assert_eq!(read_to_end(fd), b"second");
     vfs_close(fd).expect("close file");
 
     vfs_unlink(moved).expect("unlink file");
-    crate::state::unmount(mount).expect("unmount filesystem");
     forget_processes(&[pid]);
 }
 
@@ -1465,7 +1507,8 @@ fn device_exclusive_execute_open_errors() {
 #[test]
 fn direct_read_basic() {
     let data: [u8; 5] = [1, 2, 3, 4, 5];
-    let mut handle: DirectReadHandle = DirectReadHandle::new(data.as_ptr(), data.len());
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
+    let mut handle: DirectReadHandle = unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) };
     let mut buf: [u8; 3] = [0; 3];
 
     let n: usize = handle.read(&mut buf);
@@ -1477,7 +1520,8 @@ fn direct_read_basic() {
 #[test]
 fn direct_read_to_eof() {
     let data: [u8; 3] = [10, 20, 30];
-    let mut handle: DirectReadHandle = DirectReadHandle::new(data.as_ptr(), data.len());
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
+    let mut handle: DirectReadHandle = unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) };
     let mut buf: [u8; 10] = [0; 10];
 
     let n: usize = handle.read(&mut buf);
@@ -1492,7 +1536,8 @@ fn direct_read_to_eof() {
 #[test]
 fn direct_read_empty_buffer() {
     let data: [u8; 3] = [1, 2, 3];
-    let mut handle: DirectReadHandle = DirectReadHandle::new(data.as_ptr(), data.len());
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
+    let mut handle: DirectReadHandle = unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) };
     let mut buf: [u8; 0] = [];
 
     let n: usize = handle.read(&mut buf);
@@ -1503,7 +1548,8 @@ fn direct_read_empty_buffer() {
 #[test]
 fn direct_seek_set() {
     let data: [u8; 5] = [1, 2, 3, 4, 5];
-    let mut handle: DirectReadHandle = DirectReadHandle::new(data.as_ptr(), data.len());
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
+    let mut handle: DirectReadHandle = unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) };
 
     // Read 2 bytes to advance position.
     let mut buf: [u8; 2] = [0; 2];
@@ -1525,7 +1571,8 @@ fn direct_seek_set() {
 #[test]
 fn direct_seek_cur() {
     let data: [u8; 5] = [1, 2, 3, 4, 5];
-    let mut handle: DirectReadHandle = DirectReadHandle::new(data.as_ptr(), data.len());
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
+    let mut handle: DirectReadHandle = unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) };
 
     // Read 2 bytes to advance position.
     let mut buf: [u8; 2] = [0; 2];
@@ -1548,7 +1595,8 @@ fn direct_seek_cur() {
 #[test]
 fn direct_seek_end() {
     let data: [u8; 5] = [1, 2, 3, 4, 5];
-    let mut handle: DirectReadHandle = DirectReadHandle::new(data.as_ptr(), data.len());
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
+    let mut handle: DirectReadHandle = unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) };
 
     let pos: off_t = handle
         .seek(0, file_seek::SEEK_END)
@@ -1565,7 +1613,8 @@ fn direct_seek_end() {
 #[test]
 fn direct_seek_negative_fails() {
     let data: [u8; 5] = [1, 2, 3, 4, 5];
-    let mut handle: DirectReadHandle = DirectReadHandle::new(data.as_ptr(), data.len());
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
+    let mut handle: DirectReadHandle = unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) };
 
     let result = handle.seek(-1, file_seek::SEEK_SET);
     assert!(result.is_err(), "negative SEEK_SET should fail");
@@ -1575,7 +1624,8 @@ fn direct_seek_negative_fails() {
 #[test]
 fn direct_seek_past_end_fails() {
     let data: [u8; 5] = [1, 2, 3, 4, 5];
-    let mut handle: DirectReadHandle = DirectReadHandle::new(data.as_ptr(), data.len());
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
+    let mut handle: DirectReadHandle = unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) };
 
     let result = handle.seek(6, file_seek::SEEK_SET);
     assert!(result.is_err(), "seeking past end should fail");
@@ -1585,7 +1635,8 @@ fn direct_seek_past_end_fails() {
 #[test]
 fn direct_seek_invalid_whence() {
     let data: [u8; 5] = [1, 2, 3, 4, 5];
-    let mut handle: DirectReadHandle = DirectReadHandle::new(data.as_ptr(), data.len());
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
+    let mut handle: DirectReadHandle = unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) };
 
     let result = handle.seek(0, 99);
     assert!(result.is_err(), "invalid whence should fail");
@@ -1595,7 +1646,8 @@ fn direct_seek_invalid_whence() {
 #[test]
 fn direct_read_size() {
     let data: [u8; 42] = [0; 42];
-    let handle: DirectReadHandle = DirectReadHandle::new(data.as_ptr(), data.len());
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
+    let handle: DirectReadHandle = unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) };
     assert_eq!(handle.size(), 42, "size should match data length");
 }
 
@@ -1605,8 +1657,9 @@ fn direct_read_size() {
 #[test]
 fn vfs_handle_direct_read() {
     let data: [u8; 4] = [0xAA, 0xBB, 0xCC, 0xDD];
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
     let mut handle: VfsFileHandle =
-        VfsFileHandle::DirectRead(DirectReadHandle::new(data.as_ptr(), data.len()));
+        VfsFileHandle::DirectRead(unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) });
 
     let mut buf: [u8; 4] = [0; 4];
     let n: usize = handle.read(&mut buf).expect("read should succeed");
@@ -1618,8 +1671,9 @@ fn vfs_handle_direct_read() {
 #[test]
 fn vfs_handle_direct_write_fails() {
     let data: [u8; 4] = [0; 4];
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
     let mut handle: VfsFileHandle =
-        VfsFileHandle::DirectRead(DirectReadHandle::new(data.as_ptr(), data.len()));
+        VfsFileHandle::DirectRead(unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) });
 
     let result = handle.write(&[1, 2, 3]);
     assert!(result.is_err(), "writing to DirectRead should fail");
@@ -1629,8 +1683,9 @@ fn vfs_handle_direct_write_fails() {
 #[test]
 fn vfs_handle_direct_seek() {
     let data: [u8; 10] = [0; 10];
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
     let mut handle: VfsFileHandle =
-        VfsFileHandle::DirectRead(DirectReadHandle::new(data.as_ptr(), data.len()));
+        VfsFileHandle::DirectRead(unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) });
 
     let pos: off_t = handle
         .seek(5, file_seek::SEEK_SET)
@@ -1642,8 +1697,9 @@ fn vfs_handle_direct_seek() {
 #[test]
 fn vfs_handle_direct_size() {
     let data: [u8; 100] = [0; 100];
+    // SAFETY: `data` outlives the handle, and nothing writes to it.
     let mut handle: VfsFileHandle =
-        VfsFileHandle::DirectRead(DirectReadHandle::new(data.as_ptr(), data.len()));
+        VfsFileHandle::DirectRead(unsafe { DirectReadHandle::new(data.as_ptr(), data.len()) });
 
     let size: u64 = handle.size().expect("size should succeed");
     assert_eq!(size, 100);

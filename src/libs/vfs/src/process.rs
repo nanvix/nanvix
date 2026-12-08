@@ -67,9 +67,10 @@ impl VfsEntry {
 // SAFETY: `VfsEntry` is private and every shared instance is accessed through its `spin::Mutex`.
 // The `Fat32` and `Fat32ReadOnly` variants' `FatFile` and `ReadOnlyFatFile` are intentionally not
 // `Send`; all operations on them, including destruction, acquire the global storage lock also used
-// for mount-level FAT operations. The `DirectRead` variant dereferences its image pointer only
-// while holding that same lock. Thus no filesystem object or backing image is accessed
-// concurrently when an entry crosses threads.
+// for mount-level FAT operations. The `DirectRead` variant points into the image of a permanent
+// mount, which is never freed, so its pointer stays valid on any thread, and it dereferences the
+// pointer only while holding that same lock. Thus no filesystem object or backing image is accessed
+// concurrently, or after it is freed, when an entry crosses threads.
 unsafe impl Send for VfsEntry {}
 
 /// Shared open file description.

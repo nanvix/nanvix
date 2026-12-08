@@ -1231,10 +1231,12 @@ pub fn vfs_open(path: &str, flags: c_int) -> Result<c_int, Fat32Error> {
 /// descriptor that it names; if the open requires a directory, that descriptor must refer to one,
 /// whatever its handle is. A successful open of any other directory gets a
 /// [`VfsFileHandle::Directory`] handle; `/dev` cannot be opened for writing, truncated, or created
-/// exclusively. A file of a local mount that is opened with `O_RDONLY`, and without `O_CREAT`,
+/// exclusively. A file of a permanent mount that is opened with `O_RDONLY`, and without `O_CREAT`,
 /// `O_EXCL`, or `O_TRUNC`, gets a zero-copy [`VfsFileHandle::DirectRead`] handle if it is not empty
-/// and its data is contiguous, and otherwise a [`VfsFileHandle::Fat32ReadOnly`] handle if it is a
-/// file of a permanent read-only mount.
+/// and its data is contiguous, and otherwise a [`VfsFileHandle::Fat32ReadOnly`] handle if the mount
+/// is read-only. Neither handle is counted as an open file, so only a permanent mount, which is
+/// never unmounted, serves them. Any other open of a file of a local mount gets a
+/// [`VfsFileHandle::Fat32`] handle, which a mount that can be unmounted counts as open.
 ///
 /// # References
 ///
@@ -1357,9 +1359,11 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
         file_creation_flags::O_CREAT | file_creation_flags::O_TRUNC | file_creation_flags::O_EXCL;
     if access_mode == file_access_mode::O_RDONLY && (flags & creation_flags) == 0 {
         if let Some((data_ptr, size)) = filesystem::file_raw_region(&path) {
-            let handle: VfsFileHandle =
-                VfsFileHandle::DirectRead(DirectReadHandle::new(data_ptr, size));
-            return alloc_fd_with_status(handle, status_flags);
+            // SAFETY: The data lies in the image of a permanent mount, which is never freed, see
+            // `filesystem::file_raw_region()`. The descriptor only reads the handle through
+            // `VfsFileHandle::read()`, which holds the lock under which the VFS writes the image.
+            let handle: DirectReadHandle = unsafe { DirectReadHandle::new(data_ptr, size) };
+            return alloc_fd_with_status(VfsFileHandle::DirectRead(handle), status_flags);
         }
 
         // A file that cannot be read in place, such as an empty or a fragmented one, still does not

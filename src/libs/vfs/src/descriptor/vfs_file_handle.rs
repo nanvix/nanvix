@@ -45,7 +45,8 @@ pub enum VfsFileHandle {
     /// File opened for reading from a permanent mount of a read-only FAT32 filesystem. It cannot be
     /// written, and it is not counted as an open file.
     Fat32ReadOnly(ReadOnlyFile),
-    /// Zero-copy direct memory read (contiguous file optimization).
+    /// Zero-copy direct memory read of a contiguous file of a permanent mount. It cannot be
+    /// written, and it is not counted as an open file.
     DirectRead(DirectReadHandle),
     /// Open directory handle for `readdir()`/`getdents()` operations.
     Directory(DirectoryHandle),
