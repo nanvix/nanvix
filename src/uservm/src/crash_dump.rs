@@ -12,20 +12,21 @@
 //! administrator rights.
 //!
 //! [`install()`] prepares the dump while the process is still healthy: it chooses the path of the
-//! dump file and starts the dumper, a process that runs the same executable with [`DUMPER_VAR`]
-//! set, which makes [`run_dumper_if_requested()`] run the dumper. Since another process writes the
-//! dump, the dump does not depend on locks that crashed threads may hold, such as the loader lock.
-//! The dumper inherits no handle, so it keeps no pipe of the process open, and it exits with the
-//! process. On a crash, the exception filter only records the exception, wakes the dumper up, and
-//! waits for it, so the faulting thread, which may have exhausted its stack in a process that may
-//! be corrupted, does almost no work. The dumper then takes a snapshot of the process, a
-//! copy-on-write clone of its address space for which the kernel suspends the threads of the
-//! process for some milliseconds, and writes the dump from the snapshot while the threads run
-//! again. So the faulting thread stops waiting after [`DUMP_TIMEOUT_MS`] even if the dumper blocks,
-//! and the dumper gives the dump up at the same deadline, terminating the process with the
-//! exception code if the snapshot is not taken by then. Finally, the filter hands the exception
-//! over to the default handler, so the process still terminates with the exception code, and
-//! Windows Error Reporting still records the crash in the Application event log.
+//! dump file, installs the exception filter, and starts the dumper on another thread, off the
+//! startup path of the process. The dumper is a process that runs the same executable with
+//! [`DUMPER_VAR`] set, which makes [`run_dumper_if_requested()`] run the dumper. Since another
+//! process writes the dump, the dump does not depend on locks that crashed threads may hold, such
+//! as the loader lock. The dumper inherits no handle, so it keeps no pipe of the process open, and
+//! it exits with the process. On a crash, the exception filter only records the exception, wakes
+//! the dumper up, and waits for it, so the faulting thread, which may have exhausted its stack in a
+//! process that may be corrupted, does almost no work. The dumper then takes a snapshot of the
+//! process, a copy-on-write clone of its address space for which the kernel suspends the threads of
+//! the process for some milliseconds, and writes the dump from the snapshot while the threads run
+//! again. So the faulting thread stops waiting after [`DUMP_TIMEOUT_MS`] even if the dumper blocks
+//! or is still starting, and the dumper gives the dump up at the same deadline, terminating the
+//! process with the exception code if the snapshot is not taken by then. Finally, the filter hands
+//! the exception over to the default handler, so the process still terminates with the exception
+//! code, and Windows Error Reporting still records the crash in the Application event log.
 //!
 //! Fail-fast exceptions bypass unhandled exception filters, so they produce no dump. For example,
 //! a panic in a release build aborts the process with a fail-fast exception, after it prints the
@@ -202,12 +203,15 @@ const DUMPER_VAR: &str = "NANVIX_CRASH_DUMPER";
 const DUMP_THREAD_NAME: &str = "crash-dump";
 
 /// Maximum time (in milliseconds) that a crashing thread waits for the dump to be written, so that
-/// a dumper that blocks cannot keep the process alive, and after which the dumper gives the dump
-/// up. The crashing thread is suspended only while the snapshot of the process is taken, so it
-/// stops waiting in time, and if the snapshot is not taken by then, the dumper ends the process.
+/// a dumper that blocks, or that is still starting, cannot keep the process alive, and after which
+/// the dumper gives the dump up. The crashing thread is suspended only while the snapshot of the
+/// process is taken, so it stops waiting in time, and if the snapshot is not taken by then, the
+/// dumper ends the process.
 const DUMP_TIMEOUT_MS: u32 = 30_000;
 
-/// Maximum time (in milliseconds) that the dumper takes to start (seconds on some hosts).
+/// Maximum time (in milliseconds) that the dumper takes to start (seconds on some hosts), after
+/// which [`install()`] reports that crash dumps are not enabled, and crashing threads stop waiting
+/// for the dumper.
 const DUMPER_START_TIMEOUT_MS: u32 = 60_000;
 
 /// Maximum number of times that `MiniDumpWriteDump()` is called to write a dump. It fails with
@@ -355,7 +359,8 @@ struct CrashDumpHandler {
     timeout_ms: u32,
     /// Signaled by the exception filter to have the dumper write the dump.
     request: Event,
-    /// Signaled by the dumper once it is done with the dump, whether or not it wrote it.
+    /// Signaled by the dumper once it is done with the dump, whether or not it wrote it, or by
+    /// [`install()`] if the dumper does not start.
     done: Event,
     /// Signaled by the dumper once it is ready to dump a crash.
     ready: Event,
@@ -363,7 +368,7 @@ struct CrashDumpHandler {
     requested: AtomicBool,
     /// Crash that the dumper dumps.
     crash: Crash,
-    /// Dumper process.
+    /// Dumper process, once it is started.
     dumper: OnceLock<OwnedHandle>,
     /// Exception filter that was installed before ours, if any.
     previous_filter: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER>,
@@ -745,9 +750,9 @@ impl CrashDumpHandler {
         })
     }
 
-    /// Starts the dumper, which runs the executable of the calling process with `dumper_args`,
-    /// installs the exception filter of the process, then waits until the dumper is ready.
-    fn start(&'static self, dumper_args: &[&str]) -> Result<()> {
+    /// Starts the dumper, which runs the executable of the calling process with `dumper_args`, then
+    /// waits until the dumper is ready.
+    fn start(&self, dumper_args: &[&str]) -> Result<()> {
         let params: DumperParams = DumperParams {
             process_id: process::id(),
             // SAFETY: `GetCurrentProcess()` has no preconditions.
@@ -769,13 +774,6 @@ impl CrashDumpHandler {
             anyhow::bail!("dumper is missing");
         };
 
-        // SAFETY: `exception_filter()` can run on any thread at any time.
-        let previous_filter: LPTOP_LEVEL_EXCEPTION_FILTER =
-            unsafe { SetUnhandledExceptionFilter(Some(exception_filter)) };
-        if self.previous_filter.set(previous_filter).is_err() {
-            anyhow::bail!("exception filter is already installed");
-        }
-
         // A dumper that fails to start exits instead of becoming ready.
         let handles: [HANDLE; 2] = [self.ready.0, HANDLE(dumper.as_raw_handle())];
         // SAFETY: both handles are valid.
@@ -789,10 +787,6 @@ impl CrashDumpHandler {
     /// Has the dumper write the dump for `exception`, which the calling thread raised, and
     /// waits until the dump is written.
     fn dump(&self, exception: *const EXCEPTION_POINTERS) {
-        let Some(dumper) = self.dumper.get() else {
-            return;
-        };
-
         // Only the first exception is dumped.
         if !self.requested.swap(true, Ordering::AcqRel) {
             // SAFETY: `GetCurrentThreadId()` and `GetTickCount64()` have no preconditions.
@@ -814,10 +808,16 @@ impl CrashDumpHandler {
 
         // Threads that crash while the dump is written wait as well, so that none of them ends the
         // process before the dump is complete. Waiting for the dumper process as well returns at
-        // once if the dumper is gone.
-        let handles: [HANDLE; 2] = [self.done.0, HANDLE(dumper.as_raw_handle())];
-        // SAFETY: both handles are valid.
-        let _ = unsafe { WaitForMultipleObjects(&handles, false, self.timeout_ms) };
+        // once if the dumper is gone. A dumper that is still starting is waited for until the
+        // deadline, unless it fails to start (see `done`).
+        let dumper: Option<&OwnedHandle> = self.dumper.get();
+        let handles: [HANDLE; 2] = [
+            self.done.0,
+            dumper.map_or(HANDLE::default(), |dumper: &OwnedHandle| HANDLE(dumper.as_raw_handle())),
+        ];
+        let count: usize = if dumper.is_some() { 2 } else { 1 };
+        // SAFETY: the handles that are waited for are valid.
+        let _ = unsafe { WaitForMultipleObjects(&handles[..count], false, self.timeout_ms) };
     }
 }
 
@@ -833,8 +833,10 @@ impl CrashDumpHandler {
 /// function does nothing.
 ///
 /// A dumper process, which runs the same executable, writes the dumps, so the executable must call
-/// [`run_dumper_if_requested()`] first thing in `main`. This function starts the dumper on another
-/// thread, off the startup path of the process, which logs once crash dumps are enabled.
+/// [`run_dumper_if_requested()`] first thing in `main`. This function installs the exception filter
+/// before it returns, but starts the dumper on another thread, off the startup path of the process,
+/// which logs once crash dumps are enabled. A crash meanwhile waits for the dumper to start, within
+/// the deadline of the crash, unless the dumper fails to start.
 ///
 /// Call this function once, as early as possible after the process starts. Crash dumps are a
 /// diagnostic aid, so this function logs a failure to enable them instead of returning it.
@@ -843,14 +845,29 @@ pub fn install() {
     let Some(directory) = dump_directory() else {
         return;
     };
+    let handler: &'static CrashDumpHandler = match try_install(&directory, DUMP_TIMEOUT_MS) {
+        Ok(handler) => handler,
+        Err(error) => {
+            error!("install(): failed to enable crash dumps (error={error})");
+            return;
+        },
+    };
+
+    // Crashing threads stop waiting for a dumper that does not start.
+    let fail = move |error: anyhow::Error| {
+        let _ = handler.done.set();
+        error!("install(): failed to enable crash dumps (error={error})");
+    };
     let spawned: ::std::io::Result<JoinHandle<()>> = thread::Builder::new()
         .name(DUMP_THREAD_NAME.to_string())
-        .spawn(move || match try_install(&directory, &[], DUMP_TIMEOUT_MS) {
-            Ok(path) => info!("install(): crash dumps enabled (path={})", path.display()),
-            Err(error) => error!("install(): failed to enable crash dumps (error={error})"),
+        .spawn(move || match handler.start(&[]) {
+            Ok(()) => {
+                info!("install(): crash dumps enabled (path={})", handler.writer.path.display());
+            },
+            Err(error) => fail(error),
         });
     if let Err(error) = spawned {
-        error!("install(): failed to enable crash dumps (error={error})");
+        fail(error.into());
     }
 }
 
@@ -888,10 +905,10 @@ fn dump_directory() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Enables crash dumps like [`install()`], with dumps written to `directory` by a dumper that runs
-/// with `dumper_args`, and that takes `timeout_ms` at most to dump a crash. Returns the path of the
-/// dump file once the dumper is ready.
-fn try_install(directory: &Path, dumper_args: &[&str], timeout_ms: u32) -> Result<PathBuf> {
+/// Enables crash dumps like [`install()`], with dumps written to `directory`, and for which a
+/// crashing thread waits `timeout_ms` at most, but does not start the dumper: installs the exception
+/// filter of the process, and returns the handler, whose [`CrashDumpHandler::start()`] starts it.
+fn try_install(directory: &Path, timeout_ms: u32) -> Result<&'static CrashDumpHandler> {
     // A dumper must not start a dumper of its own.
     if env::var_os(DUMPER_VAR).is_some() {
         anyhow::bail!("a dumper cannot enable crash dumps");
@@ -905,9 +922,14 @@ fn try_install(directory: &Path, dumper_args: &[&str], timeout_ms: u32) -> Resul
     let Some(handler) = HANDLER.get() else {
         anyhow::bail!("crash dump handler is missing");
     };
-    handler.start(dumper_args)?;
+    // SAFETY: `exception_filter()` can run on any thread at any time.
+    let previous_filter: LPTOP_LEVEL_EXCEPTION_FILTER =
+        unsafe { SetUnhandledExceptionFilter(Some(exception_filter)) };
+    if handler.previous_filter.set(previous_filter).is_err() {
+        anyhow::bail!("exception filter is already installed");
+    }
 
-    Ok(handler.writer.path.clone())
+    Ok(handler)
 }
 
 /// Starts the dumper of the calling process, which runs its executable with `args` (which must not
