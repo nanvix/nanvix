@@ -26,6 +26,7 @@ use ::windows::Win32::{
         ERROR_ACCESS_DENIED,
         STATUS_ACCESS_VIOLATION,
         SetLastError,
+        WAIT_EVENT,
     },
     System::{
         Diagnostics::{
@@ -71,6 +72,10 @@ const BLOCKED_SNAPSHOT_HOOK: &str = "blocked-snapshot";
 /// Hook that blocks while the dump is written from the snapshot.
 const BLOCKED_WRITE_HOOK: &str = "blocked-write";
 
+/// Hook with which a child process crashes before it starts its dumper, which the crashing thread
+/// then waits for. The dumper itself writes the dump as usual.
+const EARLY_CRASH_HOOK: &str = "early-crash";
+
 /// Arguments with which the test executable runs as a dumper: only [`dumper_process()`] runs.
 const DUMPER_ARGS: [&str; 2] = ["--exact", "crash_dump::tests::dumper_process"];
 
@@ -78,6 +83,11 @@ const DUMPER_ARGS: [&str; 2] = ["--exact", "crash_dump::tests::dumper_process"];
 /// whose dump has a hook. It leaves [`blocked_snapshot()`] ample time to suspend the crashing
 /// thread before the thread stops waiting.
 const BLOCKED_DUMP_TIMEOUT_MS: u32 = 5_000;
+
+/// Maximum time (in milliseconds) that a crashing thread waits for the dump in a child process that
+/// crashes before it starts its dumper. It leaves the dumper ample time to start, which takes tens
+/// of seconds on hosts that scan executables before they run, but less than [`TIME_LIMIT`].
+const EARLY_CRASH_TIMEOUT_MS: u32 = 90_000;
 
 /// Maximum time that a child process or a dumper runs before a test fails.
 const TIME_LIMIT: Duration = Duration::from_secs(120);
@@ -87,6 +97,10 @@ const FAULTING_THREAD_PREFIX: &str = "faulting thread ";
 
 /// Line that [`exit_filter()`] prints, once the crash dump handler has handed the exception over.
 const EXIT_FILTER_LINE: &str = "exit filter";
+
+/// Line that [`exit_filter()`] prints if the crash dump handler handed the exception over before the
+/// dump was written, while the child process was starting its dumper.
+const DUMP_NOT_DONE_LINE: &str = "dump not done";
 
 /// Name of the file that [`blocking_callback()`] creates in the current directory before it blocks.
 const BLOCKED_FILE_NAME: &str = "blocked";
@@ -127,10 +141,32 @@ thread_local! {
     };
 }
 
+/// Whether a child process is starting its dumper after a thread crashed (see
+/// [`EARLY_CRASH_HOOK`]). Until it has printed the dumper, [`exit_filter()`] waits, so that a dump
+/// that is written meanwhile cannot end the process before the dumper is printed.
+static STARTING_DUMPER: AtomicBool = AtomicBool::new(false);
+
 /// Filter that a child process installs before it enables crash dumps. Like the default handler,
 /// it ends the process with the exception code, but it does not report the crash to Windows Error
-/// Reporting. It prints [`EXIT_FILTER_LINE`] first.
+/// Reporting. It prints [`EXIT_FILTER_LINE`] first, once the child process is no longer starting
+/// its dumper (see [`STARTING_DUMPER`]). A crash dump handler that waits for the dump has the dump
+/// written by then: if not, this filter prints [`DUMP_NOT_DONE_LINE`] and ends the process with
+/// exit code 1 instead, since its own wait would hide that the handler did not wait.
 unsafe extern "system" fn exit_filter(_exception: *const EXCEPTION_POINTERS) -> i32 {
+    if STARTING_DUMPER.load(Ordering::Acquire) {
+        let done: bool = HANDLER.get().is_some_and(|handler: &CrashDumpHandler| {
+            // SAFETY: the done event of the handler is valid.
+            let event: WAIT_EVENT = unsafe { WaitForSingleObject(handler.done.0, 0) };
+            event == WAIT_OBJECT_0
+        });
+        if !done {
+            println!("{DUMP_NOT_DONE_LINE}");
+            process::exit(1);
+        }
+        while STARTING_DUMPER.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     println!("{EXIT_FILTER_LINE}");
     EXCEPTION_EXECUTE_HANDLER
 }
@@ -300,19 +336,30 @@ fn rerun_in_child_process(
     Ok(child.wait_with_output()?)
 }
 
-/// Enables crash dumps in a child process like [`install()`], but waits until the dumper is ready,
-/// and prints the identifier and the creation time of the dumper. The dumper runs
-/// [`dumper_process()`] with the hook of the test, if any, in which case dumping a crash takes
-/// [`BLOCKED_DUMP_TIMEOUT_MS`] at most.
-fn enable_dumps_in_child_process() -> Result<()> {
+/// Enables crash dumps in a child process like [`install()`], but does not start the dumper (see
+/// [`start_dumper_in_child_process()`]). With a hook that blocks the dump, dumping a crash takes
+/// [`BLOCKED_DUMP_TIMEOUT_MS`] at most, and with [`EARLY_CRASH_HOOK`], [`EARLY_CRASH_TIMEOUT_MS`].
+/// Returns the handler, or `None` if crash dumps are not enabled.
+fn enable_dumps_in_child_process() -> Result<Option<&'static CrashDumpHandler>> {
     let Some(directory) = dump_directory() else {
+        return Ok(None);
+    };
+    let timeout_ms: u32 = match env::var(DUMP_HOOK_VAR).as_deref() {
+        Ok(BLOCKED_SNAPSHOT_HOOK | BLOCKED_WRITE_HOOK) => BLOCKED_DUMP_TIMEOUT_MS,
+        Ok(EARLY_CRASH_HOOK) => EARLY_CRASH_TIMEOUT_MS,
+        _ => DUMP_TIMEOUT_MS,
+    };
+    Ok(Some(try_install(&directory, timeout_ms)?))
+}
+
+/// Starts the dumper of a child process, unless `handler` is `None`: the dumper runs
+/// [`dumper_process()`]. Waits until it is ready, then prints its identifier and creation time.
+fn start_dumper_in_child_process(handler: Option<&CrashDumpHandler>) -> Result<()> {
+    let Some(handler) = handler else {
         return Ok(());
     };
-    let timeout_ms: u32 =
-        env::var_os(DUMP_HOOK_VAR).map_or(DUMP_TIMEOUT_MS, |_: OsString| BLOCKED_DUMP_TIMEOUT_MS);
-    try_install(&directory, &DUMPER_ARGS, timeout_ms)?;
-
-    let Some(dumper) = HANDLER.get().and_then(|handler| handler.dumper.get()) else {
+    handler.start(&DUMPER_ARGS)?;
+    let Some(dumper) = handler.dumper.get() else {
         anyhow::bail!("dumper is missing");
     };
     let dumper: HANDLE = HANDLE(dumper.as_raw_handle());
@@ -360,10 +407,12 @@ fn wait_for_dumper(output: &Output) -> Result<Option<u32>> {
 /// Reruns the calling test in a child process, which enables crash dumps on top of
 /// [`exit_filter()`] (see [`enable_dumps_in_child_process()`]), then raises an unhandled access
 /// violation on `threads` threads at once, each of which prints its identifier first. The child
-/// process runs in a new directory, which is its crash dump directory if `enable_dumps` is set,
-/// and dumps the crash with the hook `hook`, if any. Checks that the child process ends with the
-/// access violation, waits until its dumper has exited, and returns the output of the child process
-/// and the contents of the files in its directory. In the child process, returns `None`.
+/// process starts its dumper before the threads crash, except with [`EARLY_CRASH_HOOK`], with which
+/// it starts the dumper once a thread crashed. It runs in a new directory, which is its crash dump
+/// directory if `enable_dumps` is set, and dumps the crash with the hook `hook`, if any. Checks
+/// that the child process ends with the access violation, waits until its dumper has exited, and
+/// returns the output of the child process and the contents of the files in its directory. In the
+/// child process, returns `None`.
 fn crash_in_child_process(
     test_name: &str,
     threads: usize,
@@ -373,7 +422,12 @@ fn crash_in_child_process(
     if env::var_os(CHILD_PROCESS_VAR).is_some() {
         // SAFETY: `exit_filter()` can run on any thread at any time.
         unsafe { SetUnhandledExceptionFilter(Some(exit_filter)) };
-        enable_dumps_in_child_process()?;
+        let handler: Option<&CrashDumpHandler> = enable_dumps_in_child_process()?;
+        let early: bool = hook == Some(EARLY_CRASH_HOOK);
+        STARTING_DUMPER.store(early, Ordering::Release);
+        if !early {
+            start_dumper_in_child_process(handler)?;
+        }
         let barrier: Arc<Barrier> = Arc::new(Barrier::new(threads));
         let handles: Vec<JoinHandle<()>> = (0..threads)
             .map(|_| {
@@ -387,6 +441,18 @@ fn crash_in_child_process(
                 })
             })
             .collect();
+        if early {
+            // The dumper starts only once a thread crashed, which waits for a dumper that does not
+            // exist yet.
+            while handler.is_some_and(|handler: &CrashDumpHandler| {
+                !handler.requested.load(Ordering::Acquire)
+            }) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let started: Result<()> = start_dumper_in_child_process(handler);
+            STARTING_DUMPER.store(false, Ordering::Release);
+            started?;
+        }
         for handle in handles {
             let _ = handle.join();
         }
@@ -592,6 +658,29 @@ fn crash_writes_dump_of_exception() -> Result<()> {
     Ok(())
 }
 
+/// Checks that a crash before the dumper is started, which the exception filter catches already,
+/// waits for the dumper, which then writes a dump of the exception of the faulting thread.
+#[test]
+fn crash_before_dumper_starts_writes_dump() -> Result<()> {
+    let Some((output, dumps)) = crash_in_child_process(
+        "crash_before_dumper_starts_writes_dump",
+        1,
+        true,
+        Some(EARLY_CRASH_HOOK),
+    )?
+    else {
+        return Ok(());
+    };
+
+    assert_eq!(dumps.len(), 1, "unexpected number of dumps");
+    let (thread_id, code): (u32, i32) =
+        exception_in(&dumps[0]).ok_or_else(|| anyhow::anyhow!("dump lacks an exception"))?;
+    assert_eq!(code, STATUS_ACCESS_VIOLATION.0, "unexpected exception code");
+    assert_eq!(faulting_threads(&output), [thread_id], "unexpected faulting thread");
+
+    Ok(())
+}
+
 /// Checks that threads that crash at the same time write a single dump.
 #[test]
 fn simultaneous_crashes_write_one_dump() -> Result<()> {
@@ -711,7 +800,7 @@ fn late_dumper_takes_no_snapshot() -> Result<()> {
 #[test]
 fn dumper_exits_with_process() -> Result<()> {
     if env::var_os(CHILD_PROCESS_VAR).is_some() {
-        return enable_dumps_in_child_process();
+        return enable_dumps_in_child_process().and_then(start_dumper_in_child_process);
     }
 
     let directory: PathBuf = test_directory("dumper-exits")?;
