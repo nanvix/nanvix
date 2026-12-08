@@ -74,6 +74,10 @@ const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 /// On success, returns the workload exit code in interactive mode or success in HTTP mode.
 ///
 pub fn main() -> Result<ExitCode> {
+    // Run as the crash dumper that `install()` starts, if this is one, before anything else.
+    #[cfg(target_os = "windows")]
+    ::uservm::crash_dump::run_dumper_if_requested();
+
     let args: Args = Args::parse(
         ::std::env::args()
             .filter(|arg| !arg.trim().is_empty())

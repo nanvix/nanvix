@@ -38,10 +38,18 @@ example with exit code `0xC0000005` (access violation), and leaves nothing to di
 with.
 
 **Fix:** Set `NANVIX_CRASH_DUMP_DIR` to a directory before starting the process. If the process
-crashes with an unhandled exception, it writes a minidump of itself to that directory, named after
+crashes with an unhandled exception, a minidump of it is written to that directory, named after
 the executable, the process ID, and the start time of the process (UTC), for example
 `nanvixd-1234-20261204T170444Z.dmp`. The process still exits with the exception code. This needs no
 administrator rights. Fail-fast exceptions, such as panics in release builds, produce no dump.
+
+The dump is written by a crash dumper: a second process of the same executable, which the process
+starts when crash dumps are enabled and which exits with it. The dumper is idle until the process
+crashes, has no console, and holds no handle of the process, so it keeps no pipe of it open. It
+dumps a snapshot of the crashing process, which suspends that process for milliseconds only, so the
+process exits at most 30 s after the crash even if the dump blocks. A dumper differs from the
+process that it watches in its parent process (that process), its command line (the executable
+alone), and its environment (`NANVIX_CRASH_DUMPER` is set).
 
 ```powershell
 $env:NANVIX_CRASH_DUMP_DIR = "$env:TEMP\nanvix-crash-dumps"

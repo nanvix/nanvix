@@ -71,6 +71,10 @@ const CARGO_PKG_NAME: &str = match option_env!("CARGO_PKG_NAME") {
 /// not run.
 ///
 fn main() -> Result<()> {
+    // Run as the crash dumper that `install()` starts, if this is one, before anything else.
+    #[cfg(target_os = "windows")]
+    ::nanvix::uservm::crash_dump::run_dumper_if_requested();
+
     ::nanvix::log::init(false, DEFAULT_LOG_LEVEL, String::new(), None);
 
     // Write a minidump if this process crashes, when the environment asks for crash dumps. Some

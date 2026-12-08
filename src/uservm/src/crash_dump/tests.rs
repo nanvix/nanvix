@@ -9,17 +9,13 @@ use ::std::{
         Write,
     },
     mem::ManuallyDrop,
-    os::windows::io::FromRawHandle,
     process::{
         Child,
         Command,
         Output,
         Stdio,
     },
-    sync::{
-        Arc,
-        Barrier,
-    },
+    sync::Barrier,
     time::{
         Duration,
         Instant,
@@ -30,12 +26,29 @@ use ::windows::Win32::{
         ERROR_ACCESS_DENIED,
         STATUS_ACCESS_VIOLATION,
         SetLastError,
-        WIN32_ERROR,
     },
-    System::Diagnostics::Debug::{
-        EXCEPTION_EXECUTE_HANDLER,
-        IncludeModuleCallback,
-        RaiseException,
+    System::{
+        Diagnostics::{
+            Debug::{
+                EXCEPTION_EXECUTE_HANDLER,
+                IncludeModuleCallback,
+                RaiseException,
+            },
+            ToolHelp::{
+                CreateToolhelp32Snapshot,
+                TH32CS_SNAPTHREAD,
+                THREADENTRY32,
+                Thread32First,
+                Thread32Next,
+            },
+        },
+        Threading::{
+            GetExitCodeProcess,
+            GetProcessId,
+            OpenThread,
+            SuspendThread,
+            THREAD_SUSPEND_RESUME,
+        },
     },
 };
 
@@ -51,14 +64,22 @@ const CHILD_PROCESS_VAR: &str = "USERVM_CRASH_DUMP_TESTS_CHILD_PROCESS";
 /// Environment variable that names the hook with which a child process dumps a crash, if any.
 const DUMP_HOOK_VAR: &str = "USERVM_CRASH_DUMP_TESTS_DUMP_HOOK";
 
+/// Hook that blocks while the snapshot is taken, with the threads of the crashing process
+/// suspended.
+const BLOCKED_SNAPSHOT_HOOK: &str = "blocked-snapshot";
+
 /// Hook that blocks while the dump is written from the snapshot.
 const BLOCKED_WRITE_HOOK: &str = "blocked-write";
 
+/// Arguments with which the test executable runs as a dumper: only [`dumper_process()`] runs.
+const DUMPER_ARGS: [&str; 2] = ["--exact", "crash_dump::tests::dumper_process"];
+
 /// Maximum time (in milliseconds) that a crashing thread waits for the dump in a child process
-/// whose dump has a hook.
+/// whose dump has a hook. It leaves [`blocked_snapshot()`] ample time to suspend the crashing
+/// thread before the thread stops waiting.
 const BLOCKED_DUMP_TIMEOUT_MS: u32 = 5_000;
 
-/// Maximum time that a child process runs before a test fails.
+/// Maximum time that a child process or a dumper runs before a test fails.
 const TIME_LIMIT: Duration = Duration::from_secs(120);
 
 /// Prefix of the line that a child process prints before a thread raises an exception.
@@ -72,6 +93,10 @@ const BLOCKED_FILE_NAME: &str = "blocked";
 
 /// Contents of the file that [`blocking_callback()`] creates.
 const BLOCKED_FILE: &[u8] = b"dump blocked";
+
+/// Prefix of the line that a child process prints with the identifier and the creation time of its
+/// dumper.
+const DUMPER_PREFIX: &str = "dumper ";
 
 /// Data that [`fake_write_dump()`] writes before it fails. It is longer than [`COMPLETE_DUMP`], so
 /// that it shows in the dump file unless the file is emptied before the next attempt.
@@ -158,6 +183,40 @@ unsafe extern "system" fn blocking_callback(
     unsafe { snapshot_callback(param, input, output) }
 }
 
+/// Takes the snapshot of the [`BLOCKED_SNAPSHOT_HOOK`] hook: suspends the threads of `process`, as
+/// taking a snapshot does, and blocks forever after it creates [`BLOCKED_FILE_NAME`].
+fn blocked_snapshot(process: HANDLE) -> Result<Snapshot> {
+    let mut entry: THREADENTRY32 = THREADENTRY32 {
+        dwSize: u32::try_from(mem::size_of::<THREADENTRY32>())?,
+        ..Default::default()
+    };
+    // SAFETY: `process` is a valid process handle, and a snapshot of the threads of the system has
+    // no preconditions.
+    let (process_id, threads): (u32, HANDLE) =
+        unsafe { (GetProcessId(process), CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?) };
+    // SAFETY: `threads` is a valid snapshot of the threads, and `entry` is valid for writes.
+    let mut found: ::windows::core::Result<()> = unsafe { Thread32First(threads, &mut entry) };
+    while found.is_ok() {
+        if entry.th32OwnerProcessID == process_id {
+            // SAFETY: `OpenThread()` has no preconditions, and returns a valid thread handle.
+            unsafe {
+                if let Ok(thread) = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) {
+                    SuspendThread(thread);
+                    let _ = CloseHandle(thread);
+                }
+            }
+        }
+        // SAFETY: `threads` is a valid snapshot of the threads, and `entry` is valid for writes.
+        found = unsafe { Thread32Next(threads, &mut entry) };
+    }
+    // SAFETY: `threads` is a valid handle, which is closed only here.
+    let _ = unsafe { CloseHandle(threads) };
+    let _ = fs::write(BLOCKED_FILE_NAME, BLOCKED_FILE);
+    loop {
+        thread::park();
+    }
+}
+
 /// `MiniDumpWriteDump()` of the [`BLOCKED_WRITE_HOOK`] hook: dumps the snapshot like
 /// `MiniDumpWriteDump()`, but blocks forever in [`blocking_callback()`].
 unsafe extern "system" fn blocking_write_dump(
@@ -186,10 +245,19 @@ fn load_blocking_write_dump() -> Result<MiniDumpWriteDumpFn> {
     Ok(blocking_write_dump)
 }
 
-/// Creates an empty directory for a test.
+/// Whether [`failing_snapshot()`] was called.
+static SNAPSHOT_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Takes no snapshot of a process, but records that it was asked to, in [`SNAPSHOT_TAKEN`].
+fn failing_snapshot(_process: HANDLE) -> Result<Snapshot> {
+    SNAPSHOT_TAKEN.store(true, Ordering::Relaxed);
+    anyhow::bail!("no snapshot")
+}
+
+/// Creates an empty directory for a test. Its name holds a space, which dump paths may hold.
 fn test_directory(name: &str) -> Result<PathBuf> {
     let directory: PathBuf =
-        env::temp_dir().join(format!("nanvix-crash-dump-test-{}-{name}", process::id()));
+        env::temp_dir().join(format!("nanvix-crash-dump-test {}-{name}", process::id()));
     let _ = fs::remove_dir_all(&directory);
     fs::create_dir_all(&directory)?;
     Ok(directory)
@@ -232,16 +300,61 @@ fn rerun_in_child_process(
     Ok(child.wait_with_output()?)
 }
 
-/// Enables crash dumps in a child process like [`install()`], but with the hook of the test, if
-/// any, in which case a crashing thread waits [`BLOCKED_DUMP_TIMEOUT_MS`] at most for the dump.
+/// Enables crash dumps in a child process like [`install()`], but waits until the dumper is ready,
+/// and prints the identifier and the creation time of the dumper. The dumper runs
+/// [`dumper_process()`] with the hook of the test, if any, in which case dumping a crash takes
+/// [`BLOCKED_DUMP_TIMEOUT_MS`] at most.
 fn enable_dumps_in_child_process() -> Result<()> {
-    let (load_write_dump, timeout_ms): (LoadWriteDumpFn, u32) =
-        match env::var(DUMP_HOOK_VAR).as_deref() {
-            Ok(BLOCKED_WRITE_HOOK) => (load_blocking_write_dump, BLOCKED_DUMP_TIMEOUT_MS),
-            _ => (load_minidump_write_dump, DUMP_TIMEOUT_MS),
-        };
-    try_install(load_write_dump, timeout_ms)?;
+    let Some(directory) = dump_directory() else {
+        return Ok(());
+    };
+    let timeout_ms: u32 =
+        env::var_os(DUMP_HOOK_VAR).map_or(DUMP_TIMEOUT_MS, |_: OsString| BLOCKED_DUMP_TIMEOUT_MS);
+    try_install(&directory, &DUMPER_ARGS, timeout_ms)?;
+
+    let Some(dumper) = HANDLER.get().and_then(|handler| handler.dumper.get()) else {
+        anyhow::bail!("dumper is missing");
+    };
+    let dumper: HANDLE = HANDLE(dumper.as_raw_handle());
+    // SAFETY: `dumper` is a valid process handle.
+    println!("{DUMPER_PREFIX}{} {}", unsafe { GetProcessId(dumper) }, creation_time(dumper)?);
     Ok(())
+}
+
+/// Waits until the dumper that a child process printed has exited, and returns its exit code, or
+/// `None` if it was gone already. Fails if the dumper runs longer than [`TIME_LIMIT`].
+fn wait_for_dumper(output: &Output) -> Result<Option<u32>> {
+    let stdout: Cow<'_, str> = String::from_utf8_lossy(&output.stdout);
+    let Some((process_id, created)) = stdout
+        .lines()
+        .find_map(|line: &str| line.strip_prefix(DUMPER_PREFIX)?.split_once(' '))
+    else {
+        anyhow::bail!("child process printed no dumper: {output:?}");
+    };
+
+    let access: PROCESS_ACCESS_RIGHTS = PROCESS_SYNCHRONIZE | PROCESS_QUERY_INFORMATION;
+    // SAFETY: `OpenProcess()` has no preconditions.
+    let Ok(process) = (unsafe { OpenProcess(access, false, process_id.parse()?) }) else {
+        return Ok(None);
+    };
+    // SAFETY: `process` is a valid handle, which nothing else owns.
+    let process: OwnedHandle = unsafe { OwnedHandle::from_raw_handle(process.0) };
+    let process: HANDLE = HANDLE(process.as_raw_handle());
+    // Another process may have taken the identifier of the dumper.
+    if creation_time(process)? != created.parse::<u64>()? {
+        return Ok(None);
+    }
+    let limit_ms: u32 = u32::try_from(TIME_LIMIT.as_millis())?;
+    // SAFETY: `process` is a valid process handle with `SYNCHRONIZE` access.
+    if unsafe { WaitForSingleObject(process, limit_ms) } != WAIT_OBJECT_0 {
+        anyhow::bail!("dumper runs longer than {TIME_LIMIT:?}");
+    }
+
+    let mut exit_code: u32 = 0;
+    // SAFETY: `process` is a valid process handle with the needed access, and `exit_code` is valid
+    // for writes.
+    unsafe { GetExitCodeProcess(process, &mut exit_code) }?;
+    Ok(Some(exit_code))
 }
 
 /// Reruns the calling test in a child process, which enables crash dumps on top of
@@ -249,8 +362,8 @@ fn enable_dumps_in_child_process() -> Result<()> {
 /// violation on `threads` threads at once, each of which prints its identifier first. The child
 /// process runs in a new directory, which is its crash dump directory if `enable_dumps` is set,
 /// and dumps the crash with the hook `hook`, if any. Checks that the child process ends with the
-/// access violation, and returns its output and the contents of the files in its directory. In the
-/// child process, returns `None`.
+/// access violation, waits until its dumper has exited, and returns the output of the child process
+/// and the contents of the files in its directory. In the child process, returns `None`.
 fn crash_in_child_process(
     test_name: &str,
     threads: usize,
@@ -287,12 +400,16 @@ fn crash_in_child_process(
         OsStr::new("")
     };
     let output: Output = rerun_in_child_process(test_name, &directory, dump_directory, hook)?;
+    assert_eq!(output.status.code(), Some(STATUS_ACCESS_VIOLATION.0), "{output:?}");
+    // The dumper may hold the dump file open until it exits.
+    if enable_dumps {
+        wait_for_dumper(&output)?;
+    }
     let files: io::Result<Vec<Vec<u8>>> = fs::read_dir(&directory)?
         .map(|entry: io::Result<fs::DirEntry>| fs::read(entry?.path()))
         .collect();
     let _ = fs::remove_dir_all(&directory);
 
-    assert_eq!(output.status.code(), Some(STATUS_ACCESS_VIOLATION.0), "{output:?}");
     Ok(Some((output, files?)))
 }
 
@@ -359,6 +476,24 @@ fn exit_filter_ran(output: &Output) -> bool {
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .any(|line: &str| line == EXIT_FILTER_LINE)
+}
+
+/// Runs as the dumper of a child process of a crash test, if the child process started it as such
+/// (see [`enable_dumps_in_child_process()`]), with the hook that [`DUMP_HOOK_VAR`] names, if any.
+/// Otherwise, does nothing.
+#[test]
+fn dumper_process() {
+    let Some(params) = env::var_os(DUMPER_VAR) else {
+        return;
+    };
+    let (capture, load_write_dump): (CaptureFn, LoadWriteDumpFn) =
+        match env::var(DUMP_HOOK_VAR).as_deref() {
+            Ok(BLOCKED_SNAPSHOT_HOOK) => (blocked_snapshot, load_minidump_write_dump),
+            Ok(BLOCKED_WRITE_HOOK) => (Snapshot::capture, load_blocking_write_dump),
+            _ => (Snapshot::capture, load_minidump_write_dump),
+        };
+    let result: Result<()> = run_dumper(&params.to_string_lossy(), capture, load_write_dump);
+    process::exit(i32::from(result.is_err()));
 }
 
 /// Checks that a minidump of a snapshot of the calling process is written to a file named after the
@@ -488,8 +623,30 @@ fn crash_without_dump_directory_writes_no_dump() -> Result<()> {
     Ok(())
 }
 
-/// Checks that a crash still ends the process with the exception code if the dump blocks while it
-/// is written from the snapshot: the crashing thread stops waiting by itself.
+/// Checks that a crash still ends the process with the exception code if the dumper blocks while
+/// it takes the snapshot, with the threads of the process suspended: the dumper terminates the
+/// process, which cannot stop waiting by itself, and gives the dump up.
+#[test]
+fn crash_ends_process_if_snapshot_blocks() -> Result<()> {
+    let Some((output, files)) = crash_in_child_process(
+        "crash_ends_process_if_snapshot_blocks",
+        1,
+        true,
+        Some(BLOCKED_SNAPSHOT_HOOK),
+    )?
+    else {
+        return Ok(());
+    };
+
+    assert!(!exit_filter_ran(&output), "process ended by itself: {output:?}");
+    assert_eq!(files, [BLOCKED_FILE], "snapshot did not block, or dump was not given up");
+
+    Ok(())
+}
+
+/// Checks that a crash still ends the process with the exception code if the dumper blocks while
+/// it writes the dump from the snapshot: the crashing thread stops waiting by itself, and the
+/// dumper gives the dump up.
 #[test]
 fn crash_ends_process_if_write_blocks() -> Result<()> {
     let Some((output, files)) = crash_in_child_process(
@@ -502,8 +659,74 @@ fn crash_ends_process_if_write_blocks() -> Result<()> {
         return Ok(());
     };
 
-    assert!(files.iter().any(|file: &Vec<u8>| file == BLOCKED_FILE), "dump did not block");
+    assert_eq!(files, [BLOCKED_FILE], "dump did not block, or was not given up");
     assert!(exit_filter_ran(&output), "process did not end by itself: {output:?}");
+
+    Ok(())
+}
+
+/// Checks that a dumper that notices a crash once the deadline of the crash has passed gives the
+/// dump up without taking a snapshot, which would suspend the process past the deadline, and that
+/// so does the thread that writes the dump if it starts once the deadline has passed. The dumper
+/// runs in the calling process, and dumps a crash of it.
+#[test]
+fn late_dumper_takes_no_snapshot() -> Result<()> {
+    let directory: PathBuf = test_directory("late-dumper")?;
+    let (request, done, ready): (Event, Event, Event) =
+        (Event::new(false)?, Event::new(true)?, Event::new(true)?);
+    // The deadline of this crash is 0, which has passed.
+    let crash: Crash = Crash::default();
+    request.set()?;
+    let params: DumperParams = DumperParams {
+        process_id: process::id(),
+        // SAFETY: `GetCurrentProcess()` has no preconditions.
+        creation_time: creation_time(unsafe { GetCurrentProcess() })?,
+        request: request.value(),
+        done: done.value(),
+        ready: ready.value(),
+        crash: (&raw const crash).addr(),
+        path: directory.join("late.dmp"),
+    };
+    let file: File = OpenOptions::new().write(true).open("NUL")?;
+
+    let results: Result<(Result<()>, Result<()>)> =
+        Dumper::connect(params).map(|dumper: Dumper| {
+            let captured: AtomicBool = AtomicBool::new(false);
+            let writer: Result<()> =
+                dumper.dump(file, &crash, &captured, failing_snapshot, load_minidump_write_dump);
+            (writer, dumper.serve(failing_snapshot, load_minidump_write_dump))
+        });
+    let files: usize = fs::read_dir(&directory)?.count();
+    let _ = fs::remove_dir_all(&directory);
+
+    let (writer, result): (Result<()>, Result<()>) = results?;
+    assert!(writer.is_err() && result.is_err(), "late dumper did not give the dump up");
+    assert!(!SNAPSHOT_TAKEN.load(Ordering::Relaxed), "late dumper took a snapshot");
+    assert_eq!(files, 0, "late dumper created a dump file");
+
+    Ok(())
+}
+
+/// Checks that the dumper exits once the process that it dumps exits without crashing.
+#[test]
+fn dumper_exits_with_process() -> Result<()> {
+    if env::var_os(CHILD_PROCESS_VAR).is_some() {
+        return enable_dumps_in_child_process();
+    }
+
+    let directory: PathBuf = test_directory("dumper-exits")?;
+    let output: Result<Output> = rerun_in_child_process(
+        "dumper_exits_with_process",
+        &directory,
+        directory.as_os_str(),
+        None,
+    );
+    let exit_code: Result<Option<u32>> = output.as_ref().map_or(Ok(None), wait_for_dumper);
+    let _ = fs::remove_dir_all(&directory);
+
+    let output: Output = output?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(matches!(exit_code?, None | Some(0)), "dumper failed");
 
     Ok(())
 }
