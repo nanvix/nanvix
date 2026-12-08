@@ -14,6 +14,10 @@ use chrono::{
 use crate::config::NanvixRuntimeConfig;
 use nanvix_oci::NanvixImageConfig;
 
+/// Token with which the shim cancels the preparation of a sandbox (see
+/// [`WorkloadRuntime::prepare`]).
+pub use tokio_util::sync::CancellationToken;
+
 /// Configuration for preparing a sandbox, assembled by the protocol layer from the OCI bundle and
 /// runtime configuration.
 #[derive(Debug, Clone)]
@@ -48,7 +52,16 @@ pub struct SandboxConfig {
 #[async_trait]
 pub trait WorkloadRuntime: Send + Sync + 'static {
     /// Prepare the sandbox from an OCI bundle.
-    async fn prepare(&self, config: &SandboxConfig) -> anyhow::Result<()>;
+    ///
+    /// Preparing may wait for a while, for example for nanvixd to start. Once `cancel` is
+    /// cancelled, because the shim is about to exit, the runtime stops waiting and fails. Like any
+    /// failed preparation, a cancelled one may leave resources behind (for example, a nanvixd
+    /// process), which [`WorkloadRuntime::cleanup`] releases.
+    async fn prepare(
+        &self,
+        config: &SandboxConfig,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<()>;
 
     /// Start the Nanvix workload and return its task identifier.
     async fn start(&self) -> anyhow::Result<u32>;

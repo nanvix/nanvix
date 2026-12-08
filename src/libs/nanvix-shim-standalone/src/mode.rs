@@ -51,6 +51,7 @@ use tokio::sync::{
 use nanvix_shim_core::{
     config::NanvixRuntimeConfig,
     runtime::{
+        CancellationToken,
         SandboxConfig,
         WorkloadRuntime,
     },
@@ -268,7 +269,11 @@ impl StandaloneRuntime {
 
 #[async_trait]
 impl WorkloadRuntime for StandaloneRuntime {
-    async fn prepare(&self, config: &SandboxConfig) -> anyhow::Result<()> {
+    async fn prepare(
+        &self,
+        config: &SandboxConfig,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<()> {
         log::info!("[{}] preparing standalone sandbox", self.id);
 
         // 0. Mount rootfs if containerd provided mount instructions.
@@ -427,8 +432,15 @@ impl WorkloadRuntime for StandaloneRuntime {
             exit_tx.send_modify(ExitState::daemon_exited);
         });
 
-        // Wait for the HTTP server to be ready.
-        self.wait_for_server(&http_addr).await?;
+        // Wait for the HTTP server to be ready, unless the shim is about to exit. nanvixd stays
+        // recorded, so that cleanup() stops it.
+        tokio::select! {
+            ready = self.wait_for_server(&http_addr) => ready?,
+            () = cancel.cancelled() => {
+                log::warn!("[{}] cancelled while nanvixd starts", self.id);
+                anyhow::bail!("cancelled while nanvixd was starting at {}", http_addr);
+            },
+        }
 
         // 4. Store prepared state.
         *self.sandbox.lock().await = Some(PreparedSandbox {

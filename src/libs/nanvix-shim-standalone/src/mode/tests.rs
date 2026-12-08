@@ -12,6 +12,13 @@ use super::{
     WorkloadState,
     UNKNOWN_EXIT_STATUS,
 };
+#[cfg(unix)]
+use super::{
+    CancellationToken,
+    SandboxConfig,
+};
+#[cfg(unix)]
+use nanvix_oci::NanvixImageConfig;
 use std::{
     path::PathBuf,
     time::Duration,
@@ -257,4 +264,104 @@ fn exit_state_completes_once_no_kill_is_in_flight() {
         state.kill_ended(Some(0));
     });
     assert_eq!(exit_rx.borrow().exit_status(), Some(UNKNOWN_EXIT_STATUS));
+}
+
+/// Fake nanvixd, which writes its pid to the file named after it with a `.pid` extension, and never
+/// becomes ready.
+#[cfg(unix)]
+const NEVER_READY_NANVIXD: &str = "#!/bin/sh\necho $$ > \"$0.pid\"\nexec sleep 60\n";
+
+/// Fake mkramfs, which creates an empty image (`mkramfs -o <image> <directory>`).
+#[cfg(unix)]
+const FAKE_MKRAMFS: &str = "#!/bin/sh\n: > \"$2\"\n";
+
+/// Time after which a cancelled `prepare()` is deemed to wait for nanvixd, which it otherwise does
+/// for `SERVER_READY_TIMEOUT_SECS`, and after which `cleanup()` is deemed to leave nanvixd running.
+#[cfg(unix)]
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Writes an executable script to `dir`, and returns its path.
+#[cfg(unix)]
+fn write_script(dir: &std::path::Path, name: &str, content: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path: PathBuf = dir.join(name);
+    std::fs::write(&path, content).expect("failed to write a script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+        .expect("failed to make a script executable");
+    path
+}
+
+/// Waits for the fake nanvixd to write its pid to `path`, and returns it.
+#[cfg(unix)]
+async fn wait_for_pid(path: &std::path::Path) -> nix::unistd::Pid {
+    for _ in 0..1000 {
+        let content: String = std::fs::read_to_string(path).unwrap_or_default();
+        if let Ok(pid) = content.trim().parse::<i32>() {
+            return nix::unistd::Pid::from_raw(pid);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("nanvixd did not start");
+}
+
+/// Cancelling `prepare()` while it waits for a nanvixd that never becomes ready makes it fail at
+/// once. `cleanup()` then kills that nanvixd, and removes the ramfs image, as after any task.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_prepare_leaves_nothing_after_cleanup() {
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("failed to create a directory");
+    let nanvixd: PathBuf = write_script(dir.path(), "nanvixd", NEVER_READY_NANVIXD);
+    let rootfs: PathBuf = dir.path().join("rootfs");
+    std::fs::create_dir_all(rootfs.join("ramfs")).expect("failed to create the rootfs");
+    std::fs::write(rootfs.join("app.elf"), "").expect("failed to write the initrd");
+    let config: NanvixRuntimeConfig = NanvixRuntimeConfig {
+        kernel_path: nanvixd.clone(),
+        mkramfs_path: write_script(dir.path(), "mkramfs", FAKE_MKRAMFS),
+        temp_dir: dir.path().to_path_buf(),
+        extra_args: Vec::new(),
+    };
+    let sandbox: SandboxConfig = SandboxConfig {
+        id: "test".to_string(),
+        bundle_path: dir.path().to_path_buf(),
+        rootfs_path: rootfs,
+        image_config: NanvixImageConfig {
+            initrd_path: "/app.elf".to_string(),
+            initrd_args: Vec::new(),
+            initrd_env: Vec::new(),
+            ramfs_root: Some("/ramfs".to_string()),
+            arch: "x86".to_string(),
+            version: None,
+        },
+        runtime_config: config.clone(),
+        stdin: PathBuf::new(),
+        stdout: PathBuf::new(),
+        stderr: PathBuf::new(),
+        rootfs_mounts: Vec::new(),
+    };
+    let runtime: StandaloneRuntime = StandaloneRuntime::new("test".to_string(), config);
+    let cancel: CancellationToken = CancellationToken::new();
+
+    let (prepared, pid) = tokio::join!(
+        tokio::time::timeout(CANCEL_TIMEOUT, runtime.prepare(&sandbox, &cancel)),
+        async {
+            let pid: nix::unistd::Pid = wait_for_pid(&nanvixd.with_extension("pid")).await;
+            cancel.cancel();
+            pid
+        },
+    );
+    prepared
+        .expect("prepare() kept waiting for nanvixd once cancelled")
+        .expect_err("prepare() succeeded");
+
+    let image: PathBuf = dir.path().join("test.img");
+    assert!(image.exists(), "prepare() did not build the ramfs image");
+    runtime.cleanup().await.expect("cleanup() failed");
+    assert!(!image.exists(), "cleanup() left the ramfs image");
+    // nanvixd is gone once the watcher of prepare() reaps it.
+    let deadline: tokio::time::Instant = tokio::time::Instant::now() + CANCEL_TIMEOUT;
+    while nix::sys::signal::kill(pid, None).is_ok() {
+        assert!(tokio::time::Instant::now() < deadline, "cleanup() left nanvixd running");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

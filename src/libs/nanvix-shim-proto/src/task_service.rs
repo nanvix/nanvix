@@ -20,14 +20,18 @@ use tokio::sync::{
 };
 
 use nanvix_shim_core::{
-    runtime::WorkloadRuntime,
+    runtime::{
+        CancellationToken,
+        WorkloadRuntime,
+    },
     state::WorkloadState,
 };
 
 /// Lifecycle of the task of the shim.
 #[derive(Default)]
 struct Lifecycle {
-    /// Whether a task is left: the runtime started to prepare it, and it was not deleted yet.
+    /// Whether a task is left: the runtime started to prepare it, and it was not cleaned up yet
+    /// (by `Delete`, or by [`NanvixTaskService::terminate`]).
     has_task: bool,
     /// Whether `Shutdown` committed the shim to exiting.
     shutting_down: bool,
@@ -35,11 +39,14 @@ struct Lifecycle {
 
 pub struct NanvixTaskService {
     runtime: Arc<dyn WorkloadRuntime>,
-    /// Lifecycle of the task. `Create`, `Delete`, and `Shutdown` hold it until they complete, so
-    /// that they never overlap, as in the runc shim of containerd.
+    /// Lifecycle of the task. `Create`, `Delete`, `Shutdown`, and [`Self::terminate`] hold it until
+    /// they complete, so that they never overlap, as in the runc shim of containerd.
     lifecycle: Mutex<Lifecycle>,
     /// Notified when the ttrpc server of the shim should shut down.
     exit: Arc<Notify>,
+    /// Cancelled by [`Self::terminate`], once a signal asks the shim to exit. It cancels the
+    /// preparation of a task in progress, and `Create` fails afterwards.
+    terminating: CancellationToken,
 }
 
 impl NanvixTaskService {
@@ -50,7 +57,37 @@ impl NanvixTaskService {
             runtime,
             lifecycle: Mutex::new(Lifecycle::default()),
             exit,
+            terminating: CancellationToken::new(),
         }
+    }
+
+    /// Commit the shim to exiting, and stop the task that is left, if any, as `Delete` does: the
+    /// runtime cleans up after the workload (for example, it stops nanvixd, and with it the VM,
+    /// and removes the ramfs image).
+    ///
+    /// The shim calls this when a signal asks it to exit, so that the task does not outlive it.
+    /// It first cancels the preparation of a task in progress (for example, the wait for nanvixd
+    /// to start), so that its `Create` fails at once with `CANCELLED`. Then, like `Create`,
+    /// `Delete`, and `Shutdown`, it holds the lifecycle of the task until it completes: it cleans
+    /// up whatever a cancelled `Create` started, it does not clean up a task that `Delete` already
+    /// cleaned up, and `Create` fails afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the runtime fails to clean up after the workload.
+    pub async fn terminate(&self) -> anyhow::Result<()> {
+        // Cancel before waiting for the lifecycle, which a `Create` in progress holds.
+        self.terminating.cancel();
+
+        let mut lifecycle: MutexGuard<'_, Lifecycle> = self.lifecycle.lock().await;
+        if !lifecycle.has_task {
+            return Ok(());
+        }
+
+        log::info!("stopping the task that is left");
+        self.runtime.cleanup().await?;
+        lifecycle.has_task = false;
+        Ok(())
     }
 }
 
@@ -97,7 +134,9 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
         log::info!("[{}] Task.Create bundle={}", req.id, req.bundle);
 
         let mut lifecycle: MutexGuard<'_, Lifecycle> = self.lifecycle.lock().await;
-        if lifecycle.shutting_down {
+        // Once committed to exiting, reject the creation of a task, which the shim would leave
+        // behind.
+        if lifecycle.shutting_down || self.terminating.is_cancelled() {
             log::warn!("[{}] Task.Create: the shim is shutting down", req.id);
             return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
                 ttrpc::Code::FAILED_PRECONDITION,
@@ -161,13 +200,24 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
         };
 
         // Preparing the task can leave resources behind (such as nanvixd) even if it fails or this
-        // request is cancelled, and only `Delete` releases them. So the task counts from now on,
-        // and keeps the shim serving until containerd deletes it.
+        // request is cancelled, and only `Delete` (or `terminate()`, once the shim is about to
+        // exit) releases them. So the task counts from now on, and keeps the shim serving until
+        // containerd deletes it.
         lifecycle.has_task = true;
         self.runtime
-            .prepare(&sandbox_config)
+            .prepare(&sandbox_config, &self.terminating)
             .await
-            .map_err(ttrpc_err)?;
+            .map_err(|e| {
+                if !self.terminating.is_cancelled() {
+                    return ttrpc_err(e);
+                }
+                // The task is left for terminate(), which cleans up after it.
+                log::warn!("[{}] Task.Create: cancelled, the shim is exiting: {:#}", req.id, e);
+                ttrpc::Error::RpcStatus(ttrpc::get_status(
+                    ttrpc::Code::CANCELLED,
+                    "the shim is exiting",
+                ))
+            })?;
 
         let mut resp = api::CreateTaskResponse::new();
         resp.pid = 0; // not started yet
