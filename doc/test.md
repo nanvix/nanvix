@@ -64,6 +64,11 @@ on both. Host filtering happens before listing and sharding, and skipped entries
 Empty lists and unknown host names are errors. Only the Unix signal tests and the KVM-specific
 snapshot-save-exit test are Linux-only; HTTP and terminal tests have no host restrictions.
 
+In CI, the Windows test jobs do not get the whole `bin/` directory of the build: they get
+`nanvix-test.exe`, `nanvixd.exe`, `kernel.elf`, `hello-rust-nostd.elf`, and the files and
+directories that `test-standalone.toml` and `test-posix-windows.toml` name as `./bin/<name>`. Name
+everything that a test reads from `bin/` this way, or the test fails in these jobs.
+
 The POSIX C suites use `test/test-posix.toml` and `test/test-posix-windows.toml`.
 The `posix/test-c-pthread-kill` suite checks null-signal probes, direct error returns without
 changing `errno`, self-delivery, and delivery only to the named thread. It also checks that

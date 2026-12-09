@@ -53,6 +53,9 @@ System tests are available on `microvm` machines on Linux and Windows.
 Linux and Windows share `test/test-standalone.toml`, including all HTTP and terminal tests.
 The runner supplies host-native defaults. Restrict genuinely host-specific tests with `hosts`
 (e.g., `hosts = ["linux"]` for Unix signals and KVM snapshot-save-exit); omit it for shared tests.
+Name everything that a test reads from `bin/` as `./bin/<name>` in its configuration: the Windows
+CI test jobs get only these files and directories, plus `nanvix-test.exe`, `nanvixd.exe`,
+`kernel.elf`, and `hello-rust-nostd.elf` (see `doc/test.md`).
 
 The `nanvix-test` utility (`src/utils/nanvix-test/`) drives
 these tests in two execution modes:
