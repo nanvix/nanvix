@@ -73,7 +73,7 @@ pub struct File {
 /// The `'static` lifetime on the inner `ReadOnlyFatFile` is safe for the same reason that it is for
 /// [`File`]: the FAT filesystem outlives the handle. A permanent mount is never removed, which is
 /// what makes counting the open files of the mount unnecessary. See
-/// [`open_readonly()`](super::open_readonly).
+/// [`open_readonly_locked()`](super::open_readonly_locked).
 pub struct ReadOnlyFile {
     /// The underlying read-only FAT file handle.
     inner: ManuallyDrop<ReadOnlyFatFile<'static>>,

@@ -16,7 +16,7 @@
 //! the files of a permanent mount cannot outlive it. Conversely, the handles that are never
 //! counted, which read a file in place or cannot write, are only handed out for the files of
 //! permanent mounts, see [`crate::filesystem::file_raw_region()`] and
-//! [`crate::filesystem::open_readonly()`].
+//! [`crate::filesystem::open_readonly_locked()`].
 //!
 //! # Thread Safety
 //!
@@ -35,7 +35,9 @@
 //! mount by the identifier that the mount table assigned to it, which is never reused, see
 //! [`crate::mount::MountId`]. So a change of the mount table in between never redirects the
 //! operation to another mount: the operation fails with [`Fat32Error::NotFound`] if the mount was
-//! removed.
+//! removed. Opening a path of a local mount with [`crate::fd::vfs_open()`] takes the lock only
+//! once: it resolves the path and opens what the path names in one critical section, and it
+//! allocates the descriptor once the lock is released.
 //!
 //! The same lock serializes all FAT filesystem and open-file-handle access. Nanvix guests may
 //! create kernel threads, so [`crate::filesystem::File`] operations use this same lock after a
@@ -69,7 +71,10 @@ use ::fat32::{
     Fat32Error,
     RawMemoryStorage,
 };
-use ::spin::Mutex;
+use ::spin::{
+    Mutex,
+    MutexGuard,
+};
 
 //==================================================================================================
 // Constants
@@ -304,7 +309,7 @@ impl VfsState {
 /// Returns [`Fat32Error::NotSupported`] if the filesystem is already
 /// initialized.
 pub fn init() -> Result<(), Fat32Error> {
-    let mut state = VFS_STATE.lock();
+    let mut state = lock_state();
     if state.is_some() {
         return Err(Fat32Error::NotSupported);
     }
@@ -316,7 +321,7 @@ pub fn init() -> Result<(), Fat32Error> {
 /// Returns true if the filesystem is initialized.
 #[must_use]
 pub fn is_initialized() -> bool {
-    VFS_STATE.lock().is_some()
+    lock_state().is_some()
 }
 
 ///
@@ -407,7 +412,7 @@ pub fn create_mount(mount_path: &str, size: usize) -> Result<(), Fat32Error> {
 
     // Check VFS is initialized (brief lock).
     {
-        let state = VFS_STATE.lock();
+        let state = lock_state();
         if state.is_none() {
             return Err(Fat32Error::NotInitialized);
         }
@@ -483,6 +488,16 @@ pub fn unmount(mount_path: &str) -> Result<(), Fat32Error> {
 // Internal Functions
 //==================================================================================================
 
+/// Takes the lock of the VFS state.
+///
+/// Every operation takes [`VFS_STATE`] through this function, so that the unit tests can count how
+/// many times an operation takes the lock.
+fn lock_state() -> MutexGuard<'static, Option<VfsState>> {
+    #[cfg(test)]
+    crate::tests::count_state_lock();
+    VFS_STATE.lock()
+}
+
 /// Executes a closure while holding the lock that serializes access to FAT storage.
 ///
 /// Unlike [`with_state()`], this helper does not require the VFS to be initialized because an open
@@ -492,7 +507,7 @@ pub(crate) fn with_storage_lock<F, R>(f: F) -> R
 where
     F: FnOnce() -> R,
 {
-    let _state = VFS_STATE.lock();
+    let _state = lock_state();
     f()
 }
 
@@ -509,7 +524,7 @@ pub(crate) fn with_state<F, R>(f: F) -> Result<R, Fat32Error>
 where
     F: FnOnce(&mut VfsState) -> Result<R, Fat32Error>,
 {
-    let mut state = VFS_STATE.lock();
+    let mut state = lock_state();
     let state: &mut VfsState = state.as_mut().ok_or(Fat32Error::NotInitialized)?;
     f(state)
 }
@@ -531,7 +546,7 @@ pub(crate) fn close_file<F>(tracked_mount: Option<&str>, close: F)
 where
     F: FnOnce(),
 {
-    let mut guard = VFS_STATE.lock();
+    let mut guard = lock_state();
     close();
     if let (Some(state), Some(mount_path)) = (guard.as_mut(), tracked_mount) {
         state.decrement_open_count(mount_path);

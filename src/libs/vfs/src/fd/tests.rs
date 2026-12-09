@@ -7,6 +7,7 @@ use crate::{
     tests::{
         init_vfs,
         open_file_count,
+        state_locks,
         FORK_TEST_GUARD,
     },
 };
@@ -449,6 +450,54 @@ fn resolved_mount_removal_yields_not_found() {
     );
 }
 
+/// Tests that an open of a path of a local mount takes the VFS lock once, from the resolution of
+/// the path to the open of what the path names, whatever handle the open hands out, also when the
+/// path is relative, and also when the open fails.
+#[test]
+fn vfs_open_takes_the_vfs_lock_once() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x742a);
+    set_current_process(pid);
+    let mount: &str = "/lock-once";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    vfs_mkdir("/lock-once/dir").expect("create directory");
+    mount_image_with_files("/lock-once-ro", true);
+    // A relative path is anchored at the working directory before the lock is taken.
+    vfs_chdir(mount).expect("change directory");
+
+    let create_flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let read_only: c_int = file_access_mode::O_RDONLY;
+    let opens: [(&str, c_int, Result<&str, Fat32Error>); 7] = [
+        ("/lock-once/file", create_flags, Ok("Fat32")),
+        ("/lock-once/file", read_only, Ok("Fat32")),
+        ("file", read_only, Ok("Fat32")),
+        ("/lock-once/dir", read_only, Ok("Directory")),
+        ("/lock-once-ro/data.txt", read_only, Ok("DirectRead")),
+        ("/lock-once-ro/fragmented.bin", read_only, Ok("Fat32ReadOnly")),
+        ("/lock-once/missing", read_only, Err(Fat32Error::NotFound)),
+    ];
+    let mut locks: Vec<(&str, usize)> = Vec::new();
+    for (path, flags, expected) in opens {
+        let before: usize = state_locks();
+        let opened: Result<c_int, Fat32Error> = vfs_open(path, flags);
+        locks.push((path, state_locks() - before));
+        let kind: Result<&str, Fat32Error> = opened.map(|fd| {
+            let kind: &str = handle_kind(fd);
+            vfs_close(fd).expect("close descriptor");
+            kind
+        });
+        assert_eq!(kind, expected, "{path} should be opened as expected");
+    }
+
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+    assert!(
+        locks.iter().all(|&(_, count)| count == 1),
+        "each open should take the VFS lock once: {locks:?}"
+    );
+}
+
 /// Tests that unmounting a modified guest mount flushes its FAT filesystem before freeing it.
 #[test]
 fn unmount_flushes_fat_before_freeing_image() {
@@ -644,6 +693,7 @@ fn handle_kind(fd: c_int) -> &'static str {
         VfsFileHandle::Fat32(_) => "Fat32",
         VfsFileHandle::Fat32ReadOnly(_) => "Fat32ReadOnly",
         VfsFileHandle::DirectRead(_) => "DirectRead",
+        VfsFileHandle::Directory(_) => "Directory",
         _ => "other",
     }
 }
@@ -681,7 +731,11 @@ fn open_readonly_serves_only_permanent_read_only_mounts() {
     vfs_close(fd).expect("close file");
 
     // Whatever the file holds, it is served, and it is not counted as open.
-    let open = |path: &str| filesystem::open_readonly(&resolve(path));
+    let open = |path: &str| {
+        let path: filesystem::VfsResolvedPath = resolve(path);
+        crate::state::with_state(|state| Ok(filesystem::open_readonly_locked(state, &path)))
+            .expect("lock VFS state")
+    };
     let mut data: filesystem::ReadOnlyFile =
         open("/readonly-open-ro/data.txt").expect("open data file");
     let mut empty: filesystem::ReadOnlyFile =

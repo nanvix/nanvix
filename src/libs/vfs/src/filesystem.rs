@@ -43,7 +43,10 @@ use crate::{
         MountId,
     },
     path::AnchoredPath,
-    state,
+    state::{
+        self,
+        VfsState,
+    },
 };
 use ::alloc::{
     string::String,
@@ -69,6 +72,21 @@ struct FatPath {
     path: FatResolvedPath,
 }
 
+/// A path anchored and normalized in the VFS namespace, before it is resolved to a mount.
+///
+/// It is prepared without the VFS lock, as anchoring a path may read the process registry and the
+/// descriptor table, which a thread never reads while it holds the VFS lock (see the lock order in
+/// [`crate::state`]). An operation that takes the VFS lock once for its whole duration prepares its
+/// path first, and then resolves it with [`NamespacePath::resolve_locked()`] under the lock.
+pub(crate) struct NamespacePath {
+    /// Normalized absolute namespace path.
+    normalized: String,
+    /// Synthetic-device classification, when the path belongs to devfs.
+    device: Option<DevicePath>,
+    /// Whether the raw path ended with a separator.
+    has_trailing_separator: bool,
+}
+
 /// A path prepared for local VFS dispatch.
 ///
 /// The FAT resolution names its mount by identifier, so an operation that dispatches the path in
@@ -91,28 +109,82 @@ pub(crate) struct VfsResolvedPath {
 // Implementations
 //==================================================================================================
 
-impl VfsResolvedPath {
-    /// Consumes raw path provenance and prepares one local VFS operation.
+impl NamespacePath {
+    /// Consumes raw path provenance, and anchors, normalizes and classifies the path.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the path cannot be anchored, or if it traverses an entry of devfs that is missing
+    /// or is not a directory.
     pub(crate) fn new(path: AnchoredPath) -> Result<Self, Fat32Error> {
         let joined: String = path.into_absolute()?;
         let has_trailing_separator: bool = joined.ends_with('/');
         let normalized: String = normalize_anchored(&joined);
         let device: Option<DevicePath> = devfs::resolve_joined(&joined, &normalized)?;
-        let fat: Result<FatPath, Fat32Error> = match device {
-            Some(_) => Err(Fat32Error::NotFound),
-            None => state::with_state(|state| {
-                let (mount_id, path): (MountId, FatResolvedPath) =
-                    state.vfs_mut().resolve_normalized(&normalized)?;
-                Ok(FatPath { mount_id, path })
-            }),
-        };
-
         Ok(Self {
             normalized,
             device,
-            fat,
             has_trailing_separator,
         })
+    }
+
+    /// Returns the synthetic-device classification.
+    pub(crate) fn device(&self) -> Option<DevicePath> {
+        self.device
+    }
+
+    /// Returns whether the raw path ended with a separator.
+    pub(crate) fn has_trailing_separator(&self) -> bool {
+        self.has_trailing_separator
+    }
+
+    /// Resolves the path to the mount that serves it.
+    ///
+    /// A path outside devfs is resolved under one acquisition of the VFS lock, and a path of devfs,
+    /// which no mount serves, without the lock.
+    pub(crate) fn resolve(self) -> VfsResolvedPath {
+        let fat: Result<FatPath, Fat32Error> = match self.device {
+            Some(_) => Err(Fat32Error::NotFound),
+            None => state::with_state(|state| self.resolve_fat(state)),
+        };
+        self.into_resolved(fat)
+    }
+
+    /// Resolves the path to the mount that serves it, in the critical section of the caller.
+    ///
+    /// # Parameters
+    ///
+    /// - `state`: The VFS state, whose lock the caller holds.
+    pub(crate) fn resolve_locked(self, state: &mut VfsState) -> VfsResolvedPath {
+        let fat: Result<FatPath, Fat32Error> = match self.device {
+            Some(_) => Err(Fat32Error::NotFound),
+            None => self.resolve_fat(state),
+        };
+        self.into_resolved(fat)
+    }
+
+    /// Resolves a path outside devfs to the mount that serves it.
+    fn resolve_fat(&self, state: &mut VfsState) -> Result<FatPath, Fat32Error> {
+        let (mount_id, path): (MountId, FatResolvedPath) =
+            state.vfs_mut().resolve_normalized(&self.normalized)?;
+        Ok(FatPath { mount_id, path })
+    }
+
+    /// Pairs the path with its FAT resolution.
+    fn into_resolved(self, fat: Result<FatPath, Fat32Error>) -> VfsResolvedPath {
+        VfsResolvedPath {
+            normalized: self.normalized,
+            device: self.device,
+            fat,
+            has_trailing_separator: self.has_trailing_separator,
+        }
+    }
+}
+
+impl VfsResolvedPath {
+    /// Consumes raw path provenance and prepares one local VFS operation.
+    pub(crate) fn new(path: AnchoredPath) -> Result<Self, Fat32Error> {
+        Ok(NamespacePath::new(path)?.resolve())
     }
 
     /// Returns the synthetic-device classification.
@@ -131,6 +203,14 @@ impl VfsResolvedPath {
             return Err(Fat32Error::NotInitialized);
         }
         Ok(&self.normalized)
+    }
+
+    /// Consumes the path and returns its normalized absolute namespace path.
+    ///
+    /// Unlike [`VfsResolvedPath::normalized()`], it does not take the VFS lock to check that the
+    /// VFS is initialized, so a caller that holds the lock, which proves it, can use it.
+    pub(crate) fn into_normalized(self) -> String {
+        self.normalized
     }
 
     /// Returns the FAT resolution.
@@ -176,7 +256,7 @@ pub(crate) fn open_anchored(path: AnchoredPath) -> Result<File, Fat32Error> {
 /// [`DirectReadHandle`](crate::descriptor::DirectReadHandle), is not counted as an open file of the
 /// mount, so nothing would keep the mount from being unmounted, and its image from being freed,
 /// while the data is still read. Only a permanent mount therefore serves the data, as for
-/// [`open_readonly()`]: a permanent mount is never removed, see
+/// [`open_readonly_locked()`]: a permanent mount is never removed, see
 /// [`Mount::into_permanent()`](crate::mount::Mount::into_permanent), so its image outlives every
 /// reader. A file of any other mount is read through a [`File`], which is counted as open.
 ///
@@ -190,75 +270,85 @@ pub(crate) fn file_raw_region(path: &VfsResolvedPath) -> Option<(*const u8, usiz
     if path.device().is_some() {
         return None;
     }
-    let fat_path: &FatPath = path.fat().ok()?;
-    state::with_state(|state| {
-        let mount: &mut crate::mount::Mount = state
-            .vfs_mut()
-            .get_mount_by_id_mut(fat_path.mount_id)
-            .ok_or(Fat32Error::NotFound)?;
-        // IMPORTANT: Any change that allows a permanent mount to be removed, or that serves the
-        // data of any other mount, must count whoever reads the data as open files of the mount;
-        // otherwise reading it is unsound. See also `open_readonly()`.
-        if !mount.is_permanent() {
-            return Err(Fat32Error::NotSupported);
-        }
-        mount
-            .file_raw_region(&fat_path.path)
-            .ok_or(Fat32Error::NotFound)
-    })
-    .ok()
+    // A path that no mount serves has no data, which takes no lock to tell.
+    path.fat().ok()?;
+    state::with_state(|state| Ok(file_raw_region_locked(state, path)))
+        .ok()
+        .flatten()
 }
 
-/// Opens a file of a permanent mount for reading, without counting it as open.
+/// Returns a pointer and size for zero-copy access to a file's data in the in-memory FAT image of a
+/// permanent mount, in the critical section of the caller.
 ///
-/// This is the cheaper counterpart of [`open()`] for a file that is only read: the handle has no
-/// write path, its reads do not check what it was opened for, and the mount that it is opened from
-/// does not count it as open, so opening and closing it take no lock of the open-file counts. It is
-/// sound because a permanent mount is never removed, see
-/// [`Mount::into_permanent()`](crate::mount::Mount::into_permanent), so nothing needs to be told
-/// that the file is open in order to keep the filesystem alive.
-///
-/// Only a permanent mount of a read-only filesystem can serve the file, see
-/// [`Fat::open_readonly()`](::fat32::Fat::open_readonly). It reports no errors: it returns `None`
-/// for a path that it cannot serve, whatever the reason is, and the caller falls back to [`open()`],
-/// which reports the error that the path deserves. It is therefore only meant for opens that
-/// neither write nor create, nor truncate.
+/// See [`file_raw_region()`].
 ///
 /// # Parameters
 ///
+/// - `state`: The VFS state, whose lock the caller holds.
+/// - `path`: The path to the file.
+pub(crate) fn file_raw_region_locked(
+    state: &mut VfsState,
+    path: &VfsResolvedPath,
+) -> Option<(*const u8, usize)> {
+    let fat_path: &FatPath = path.fat().ok()?;
+    let mount: &mut crate::mount::Mount = state.vfs_mut().get_mount_by_id_mut(fat_path.mount_id)?;
+    // IMPORTANT: Any change that allows a permanent mount to be removed, or that serves the data of
+    // any other mount, must count whoever reads the data as open files of the mount; otherwise
+    // reading it is unsound. See also `open_readonly_locked()`.
+    if !mount.is_permanent() {
+        return None;
+    }
+    mount.file_raw_region(&fat_path.path)
+}
+
+/// Opens a file of a permanent mount for reading, without counting it as open, in the critical
+/// section of the caller.
+///
+/// This is the cheaper counterpart of [`open_locked()`] for a file that is only read: the handle
+/// has no write path, its reads do not check what it was opened for, and the mount that it is
+/// opened from does not count it as open. It is sound because a permanent mount is never removed,
+/// see [`Mount::into_permanent()`](crate::mount::Mount::into_permanent), so nothing needs to be
+/// told that the file is open in order to keep the filesystem alive.
+///
+/// Only a permanent mount of a read-only filesystem can serve the file, see
+/// [`Fat::open_readonly()`](::fat32::Fat::open_readonly). It reports no errors: it returns `None`
+/// for a path that it cannot serve, whatever the reason is, and the caller falls back to
+/// [`open_locked()`], which reports the error that the path deserves. It is therefore only meant
+/// for opens that neither write nor create, nor truncate.
+///
+/// Dropping the handle takes the VFS lock, so the caller must not drop it in the critical section.
+///
+/// # Parameters
+///
+/// - `state`: The VFS state, whose lock the caller holds.
 /// - `path`: The path to the file.
 ///
 /// # Returns
 ///
 /// A handle to the file, or `None` if the path is not an existing file of a permanent mount of a
 /// read-only filesystem.
-pub(crate) fn open_readonly(path: &VfsResolvedPath) -> Option<ReadOnlyFile> {
-    if path.device().is_some() {
+pub(crate) fn open_readonly_locked(
+    state: &mut VfsState,
+    path: &VfsResolvedPath,
+) -> Option<ReadOnlyFile> {
+    let fat_path: &FatPath = path.fat().ok()?;
+    let mount: &mut crate::mount::Mount = state.vfs_mut().get_mount_by_id_mut(fat_path.mount_id)?;
+    if !mount.is_permanent() {
         return None;
     }
-    let fat_path: &FatPath = path.fat().ok()?;
-    state::with_state(|state| {
-        let mount: &mut crate::mount::Mount = state
-            .vfs_mut()
-            .get_mount_by_id_mut(fat_path.mount_id)
-            .ok_or(Fat32Error::NotFound)?;
-        if !mount.is_permanent() {
-            return Err(Fat32Error::NotSupported);
-        }
-        let file: ReadOnlyFatFile<'_> = mount.fat().open_readonly(&fat_path.path)?;
+    let file: ReadOnlyFatFile<'_> = mount.fat().open_readonly(&fat_path.path).ok()?;
 
-        // SAFETY: The file borrows from the FAT filesystem stored in the global VFS static, which
-        // is never dropped. The mount that the file is opened from is permanent, and
-        // `Vfs::remove_mount()` rejects the removal of a permanent mount, so the filesystem
-        // outlives the file even though nothing counts the file as open. The VFS lock is held
-        // while the file is created.
-        //
-        // IMPORTANT: Any change that allows a permanent mount to be removed must count the files
-        // that are opened here; otherwise this is unsound. See also `open()`.
-        Ok(unsafe { core::mem::transmute::<ReadOnlyFatFile<'_>, ReadOnlyFatFile<'static>>(file) })
-    })
-    .ok()
-    .map(ReadOnlyFile::new)
+    // SAFETY: The file borrows from the FAT filesystem stored in the global VFS static, which is
+    // never dropped. The mount that the file is opened from is permanent, and
+    // `Vfs::remove_mount()` rejects the removal of a permanent mount, so the filesystem outlives
+    // the file even though nothing counts the file as open. The caller holds the VFS lock while
+    // the file is created.
+    //
+    // IMPORTANT: Any change that allows a permanent mount to be removed must count the files that
+    // are opened here; otherwise this is unsound. See also `open_locked()`.
+    let file: ReadOnlyFatFile<'static> =
+        unsafe { core::mem::transmute::<ReadOnlyFatFile<'_>, ReadOnlyFatFile<'static>>(file) };
+    Some(ReadOnlyFile::new(file))
 }
 
 /// Gets file metadata without opening the file.
@@ -279,33 +369,47 @@ pub(crate) fn open_readonly(path: &VfsResolvedPath) -> Option<ReadOnlyFile> {
 /// - [`Fat32Error::NotInitialized`] if the filesystem hasn't been initialized.
 /// - [`Fat32Error::NotFound`] if the path doesn't exist.
 pub(crate) fn stat(path: &VfsResolvedPath) -> Result<Stat, Fat32Error> {
+    // No mount serves a path of devfs, so its metadata takes no lock.
     if let Some(device) = path.device() {
-        let stat: Stat = devfs::stat(device)?;
-        if path.has_trailing_separator() && !stat.is_dir() {
-            return Err(Fat32Error::NotADirectory);
-        }
-        return Ok(stat);
+        return stat_device(device, path);
+    }
+    // A path that no mount serves is reported without taking the lock.
+    path.fat()?;
+    state::with_state(|state| stat_locked(state, path))
+}
+
+/// Gets file metadata without opening the file, in the critical section of the caller.
+///
+/// See [`stat()`].
+///
+/// # Parameters
+///
+/// - `state`: The VFS state, whose lock the caller holds.
+/// - `path`: The path to query.
+pub(crate) fn stat_locked(
+    state: &mut VfsState,
+    path: &VfsResolvedPath,
+) -> Result<Stat, Fat32Error> {
+    if let Some(device) = path.device() {
+        return stat_device(device, path);
     }
     let fat_path: &FatPath = path.fat()?;
+    let mount = state
+        .vfs_mut()
+        .get_mount_by_id_mut(fat_path.mount_id)
+        .ok_or(Fat32Error::NotFound)?;
 
-    state::with_state(|state| {
-        let mount = state
-            .vfs_mut()
-            .get_mount_by_id_mut(fat_path.mount_id)
-            .ok_or(Fat32Error::NotFound)?;
+    // Handle root of mount specially.
+    if fat_path.path.as_str().is_empty() {
+        return Ok(Stat::new(0, true, FAT_EPOCH_SECS, FAT_EPOCH_SECS, FAT_EPOCH_SECS));
+    }
 
-        // Handle root of mount specially.
-        if fat_path.path.as_str().is_empty() {
-            return Ok(Stat::new(0, true, FAT_EPOCH_SECS, FAT_EPOCH_SECS, FAT_EPOCH_SECS));
-        }
-
-        let stat: Stat = mount.stat(&fat_path.path)?;
-        // POSIX treats a trailing slash as a directory requirement.
-        if path.has_trailing_separator() && !stat.is_dir() {
-            return Err(Fat32Error::NotADirectory);
-        }
-        Ok(stat)
-    })
+    let stat: Stat = mount.stat(&fat_path.path)?;
+    // POSIX treats a trailing slash as a directory requirement.
+    if path.has_trailing_separator() && !stat.is_dir() {
+        return Err(Fat32Error::NotADirectory);
+    }
+    Ok(stat)
 }
 
 /// Sets access and/or modification times on a path.
@@ -673,6 +777,15 @@ pub(crate) fn normalize(path: AnchoredPath) -> Result<String, Fat32Error> {
 // Internal Functions
 //==================================================================================================
 
+/// Gets the metadata of a path of devfs.
+fn stat_device(device: DevicePath, path: &VfsResolvedPath) -> Result<Stat, Fat32Error> {
+    let stat: Stat = devfs::stat(device)?;
+    if path.has_trailing_separator() && !stat.is_dir() {
+        return Err(Fat32Error::NotADirectory);
+    }
+    Ok(stat)
+}
+
 /// Rejects mutation of an existing synthetic device-namespace entry.
 fn reject_device_mutation(path: Option<DevicePath>) -> Result<(), Fat32Error> {
     match path {
@@ -741,6 +854,95 @@ pub(crate) fn open(
     create_new: bool,
     truncate: bool,
 ) -> Result<File, Fat32Error> {
+    // A request that no mount can serve is rejected without taking the lock.
+    check_open(path, write, create, create_new, truncate)?;
+    path.fat()?;
+    state::with_state(|state| open_locked(state, path, read, write, create, create_new, truncate))
+}
+
+/// Opens a file with specific options, in the critical section of the caller.
+///
+/// See [`open()`]. The file is opened and counted as open in this critical section, so that
+/// `state::unmount()`, which checks that a mount has no open files in the critical section that
+/// removes the mount, cannot remove the mount of a file that is being opened. Dropping the file
+/// takes the VFS lock, so the caller must not drop it in the critical section.
+///
+/// # Parameters
+///
+/// - `state`: The VFS state, whose lock the caller holds.
+/// - `path`, `read`, `write`, `create`, `create_new`, `truncate`: See [`open()`].
+pub(crate) fn open_locked(
+    state: &mut VfsState,
+    path: &VfsResolvedPath,
+    read: bool,
+    write: bool,
+    create: bool,
+    create_new: bool,
+    truncate: bool,
+) -> Result<File, Fat32Error> {
+    check_open(path, write, create, create_new, truncate)?;
+    let fat_path: &FatPath = path.fat()?;
+    let mount = state
+        .vfs_mut()
+        .get_mount_by_id_mut(fat_path.mount_id)
+        .ok_or(Fat32Error::NotFound)?;
+
+    // Root of a mount is a directory, not a file — cannot be opened as a file.
+    if fat_path.path.as_str().is_empty() {
+        return Err(Fat32Error::NotFound);
+    }
+
+    // Reject write/create/truncate on read-only mounts.
+    if write || create || create_new || truncate {
+        check_writable(mount)?;
+    }
+
+    // If any ancestor component is a regular file, return ENOTDIR.
+    if mount.has_non_directory_ancestor(&fat_path.path) {
+        return Err(Fat32Error::NotADirectory);
+    }
+
+    let fat_file = if create_new {
+        mount.fat().create_new(&fat_path.path, read, write)?
+    } else {
+        mount
+            .fat()
+            .open(&fat_path.path, read, write, create, truncate)?
+    };
+
+    // Only the files of a mount that can be unmounted are counted.
+    let tracked_mount: Option<String> = (!mount.is_permanent()).then(|| String::from(mount.path()));
+
+    // SAFETY: The FatFile borrows from the FAT filesystem stored in the
+    // global VFS static. This lifetime extension is safe because:
+    // 1. The VFS is stored in a global static and is never dropped.
+    // 2. The mount that the file is opened from cannot be removed while
+    //    the file is open. A permanent mount is never removed, since
+    //    `Vfs::remove_mount()` rejects it. Any other mount is only
+    //    removed by `state::unmount()`, which returns `FileLocked` if
+    //    the mount has open files. `File::new()` counts the file below,
+    //    before the lock is released, and the `File` stops counting it
+    //    when it is dropped, after it drops the FatFile under the lock.
+    // 3. The caller holds the VFS lock, which ensures exclusive access
+    //    during file handle creation.
+    //
+    // IMPORTANT: Any change to `Vfs::remove_mount()`, to `state::unmount()`
+    // or to the open-file counting must preserve this invariant; otherwise
+    // this is unsound.
+    let fat_file: FatFile<'static> = unsafe { core::mem::transmute(fat_file) };
+
+    Ok(File::new(state, fat_file, tracked_mount))
+}
+
+/// Checks the parts of an open request that need no mount: whether its options go together, and
+/// whether it names an entry of devfs, which is not a file.
+fn check_open(
+    path: &VfsResolvedPath,
+    write: bool,
+    create: bool,
+    create_new: bool,
+    truncate: bool,
+) -> Result<(), Fat32Error> {
     if truncate && !write {
         return Err(Fat32Error::InvalidArgument);
     }
@@ -755,71 +957,9 @@ pub(crate) fn open(
             | DevicePath::Tty
             | DevicePath::Console
             | DevicePath::Alias(_),
-        ) => {
-            return Err(Fat32Error::NotAFile);
-        },
-        Some(DevicePath::Missing) if create || create_new => {
-            return Err(Fat32Error::PermissionDenied);
-        },
-        Some(DevicePath::Missing) => return Err(Fat32Error::NotFound),
-        None => {},
+        ) => Err(Fat32Error::NotAFile),
+        Some(DevicePath::Missing) if create || create_new => Err(Fat32Error::PermissionDenied),
+        Some(DevicePath::Missing) => Err(Fat32Error::NotFound),
+        None => Ok(()),
     }
-
-    let fat_path: &FatPath = path.fat()?;
-
-    // Open the file and count it as open in one critical section, so that `state::unmount()`, which
-    // checks that a mount has no open files in the critical section that removes the mount, cannot
-    // remove the mount of a file that is being opened.
-    state::with_state(|state| {
-        let mount = state
-            .vfs_mut()
-            .get_mount_by_id_mut(fat_path.mount_id)
-            .ok_or(Fat32Error::NotFound)?;
-
-        // Root of a mount is a directory, not a file — cannot be opened as a file.
-        if fat_path.path.as_str().is_empty() {
-            return Err(Fat32Error::NotFound);
-        }
-
-        // Reject write/create/truncate on read-only mounts.
-        if write || create || create_new || truncate {
-            check_writable(mount)?;
-        }
-
-        // If any ancestor component is a regular file, return ENOTDIR.
-        if mount.has_non_directory_ancestor(&fat_path.path) {
-            return Err(Fat32Error::NotADirectory);
-        }
-
-        let fat_file = if create_new {
-            mount.fat().create_new(&fat_path.path, read, write)?
-        } else {
-            mount
-                .fat()
-                .open(&fat_path.path, read, write, create, truncate)?
-        };
-
-        // Only the files of a mount that can be unmounted are counted.
-        let tracked_mount: Option<String> =
-            (!mount.is_permanent()).then(|| String::from(mount.path()));
-
-        // SAFETY: The FatFile borrows from the FAT filesystem stored in the
-        // global VFS static. This lifetime extension is safe because:
-        // 1. The VFS is stored in a global static and is never dropped.
-        // 2. The mount that the file is opened from cannot be removed while
-        //    the file is open. A permanent mount is never removed, since
-        //    `Vfs::remove_mount()` rejects it. Any other mount is only
-        //    removed by `state::unmount()`, which returns `FileLocked` if
-        //    the mount has open files. `File::new()` counts the file below,
-        //    before the lock is released, and the `File` stops counting it
-        //    when it is dropped, after it drops the FatFile under the lock.
-        // 3. The Mutex ensures exclusive access during file handle creation.
-        //
-        // IMPORTANT: Any change to `Vfs::remove_mount()`, to `state::unmount()`
-        // or to the open-file counting must preserve this invariant; otherwise
-        // this is unsound.
-        let fat_file: FatFile<'static> = unsafe { core::mem::transmute(fat_file) };
-
-        Ok(File::new(state, fat_file, tracked_mount))
-    })
 }
