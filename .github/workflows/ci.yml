@@ -1161,15 +1161,16 @@ jobs:
           Get-ChildItem bin -Filter *.elf | Format-Table Name, Length
           Get-ChildItem bin -Filter *.img | Format-Table Name, Length
 
+      # The tests below boot guests under the Windows Hypervisor Platform (WHP). Fail the job when
+      # WHP does not work, like the Linux test jobs do without KVM: skipping the tests instead would
+      # let a runner without WHP pass the required check with no test run.
       - name: "Check Windows Hypervisor Platform"
-        id: whp-check
         shell: pwsh
         run: |
           $feature = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
           if ($feature.State -ne 'Enabled') {
-            Write-Host "::warning::Windows Hypervisor Platform is not enabled — skipping integration tests."
-            echo "whp_available=false" >> $env:GITHUB_OUTPUT
-            exit 0
+            Write-Host "::error::Windows Hypervisor Platform is not enabled ($($feature.State))."
+            exit 1
           }
           Write-Host "HypervisorPlatform feature is enabled."
 
@@ -1177,34 +1178,39 @@ jobs:
           # with a short timeout. GitHub-hosted runners may report the feature as
           # enabled without functional nested virtualization.
           Write-Host "Probing WHP with hello-rust-nostd (30s timeout)..."
-          $proc = Start-Process -FilePath ".\bin\nanvixd.exe" `
-            -ArgumentList "-- .\bin\hello-rust-nostd.elf" `
-            -PassThru -NoNewWindow -RedirectStandardOutput "whp-probe-stdout.txt" `
-            -RedirectStandardError "whp-probe-stderr.txt"
+          try {
+            $proc = Start-Process -FilePath ".\bin\nanvixd.exe" `
+              -ArgumentList "-- .\bin\hello-rust-nostd.elf" `
+              -PassThru -NoNewWindow -RedirectStandardOutput "whp-probe-stdout.txt" `
+              -RedirectStandardError "whp-probe-stderr.txt"
+          } catch {
+            Write-Host "::error::Cannot start nanvixd for the WHP probe: $($_.Exception.Message)"
+            exit 1
+          }
 
+          # On failure, print the standard error of nanvixd and its log, which it writes to logs\.
           $exited = $proc | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
           if (-not $proc.HasExited) {
             $proc | Stop-Process -Force
-            Write-Host "::warning::WHP probe timed out — hypervisor is not functional on this runner. Skipping integration tests."
-            echo "whp_available=false" >> $env:GITHUB_OUTPUT
-            exit 0
+            Write-Host "::error::WHP probe timed out — hypervisor is not functional on this runner."
+            Get-Content "whp-probe-stderr.txt" -ErrorAction SilentlyContinue | Write-Host
+            Get-Content "logs\nanvixd_*.log" -ErrorAction SilentlyContinue | Write-Host
+            exit 1
           }
 
           if ($proc.ExitCode -ne 0) {
-            Write-Host "::warning::WHP probe failed with exit code $($proc.ExitCode) — skipping integration tests."
+            Write-Host "::error::WHP probe failed with exit code $($proc.ExitCode)."
             Get-Content "whp-probe-stderr.txt" -ErrorAction SilentlyContinue | Write-Host
-            echo "whp_available=false" >> $env:GITHUB_OUTPUT
-            exit 0
+            Get-Content "logs\nanvixd_*.log" -ErrorAction SilentlyContinue | Write-Host
+            exit 1
           }
 
           Write-Host "WHP probe succeeded — hypervisor is functional."
-          echo "whp_available=true" >> $env:GITHUB_OUTPUT
 
       # In-kernel tests are deployment- and shard-agnostic, so run them only on
       # the first shard to avoid redundant work across the parallel shard runners.
       - name: "In-Kernel Tests (${{ matrix.machine-type }})"
-        if: steps.whp-check.outputs.whp_available == 'true' && matrix.build-type ==
-          'debug' && matrix.shard == 1
+        if: matrix.build-type == 'debug' && matrix.shard == 1
         shell: pwsh
         env:
           RUST_LOG: debug
@@ -1213,7 +1219,6 @@ jobs:
           Write-Host "In-kernel tests passed."
 
       - name: "Run Integration Tests (shard ${{ matrix.shard }}/4)"
-        if: steps.whp-check.outputs.whp_available == 'true'
         shell: pwsh
         env:
           RUST_LOG: trace
@@ -1229,7 +1234,6 @@ jobs:
       # with the artifact) directly under WHP through the nanvix-test harness,
       # asserting the expected exit code of each guest. No rebuild is needed here.
       - name: "POSIX C Suites (${{ matrix.machine-type }}, shard ${{ matrix.shard }}/4)"
-        if: steps.whp-check.outputs.whp_available == 'true'
         shell: pwsh
         env:
           RUST_LOG: info

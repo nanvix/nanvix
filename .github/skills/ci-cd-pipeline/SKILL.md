@@ -109,8 +109,10 @@ missing from it), `z.py` restores the file and fails. Local builds do not refres
 after rebasing a new crate across a release bump, run `cargo update --workspace` (or set the same
 variable).
 
-> **Note:** The `ci-windows` workflow validates Windows host builds (nanvixd, UserVM, source checks)
-> and runs a smoke test using nanvixd in standalone interactive mode on WHP-enabled runners.
+> **Note:** `ci.yml` also checks, lints, verifies, builds, and unit tests Nanvix on Windows runners,
+> and its `windows-integration-test` job runs the integration and POSIX C suites in standalone mode
+> under the Windows Hypervisor Platform (WHP). That job first boots a guest to probe WHP, and fails
+> if WHP is not enabled or cannot boot it, as the Linux test jobs fail when `/dev/kvm` is missing.
 
 ## Release Process
 
