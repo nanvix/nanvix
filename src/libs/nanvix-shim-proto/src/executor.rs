@@ -12,6 +12,7 @@
 //==================================================================================================
 
 use std::{
+    future::Future,
     io::{
         Read,
         Write,
@@ -21,6 +22,7 @@ use std::{
         PathBuf,
     },
     sync::Arc,
+    time::Duration,
 };
 
 use crate::{
@@ -51,6 +53,12 @@ use tokio::sync::Notify;
 
 /// Name under which containerd knows the runtime of the shim (`ctr run --runtime`).
 const RUNTIME_NAME: &str = "io.containerd.nanvix.v1";
+
+/// Time for which the shim, once a signal asks it to exit, waits for the task that is left to be
+/// stopped (see [`NanvixTaskService::terminate`], which cancels the preparation of a task in
+/// progress first). The shim then exits anyway, so that a wedged runtime (for example, one whose
+/// cleanup hangs) cannot keep it alive.
+const TERMINATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 //==================================================================================================
 // Types
@@ -166,19 +174,40 @@ impl ShimExecutor {
     /// Handle the `run` command: serve the Task and Sandbox services over ttrpc until a `Shutdown`
     /// request finds no task left, or until SIGINT or SIGTERM (Ctrl+C on Windows). Then shut the
     /// server down and remove its socket.
+    ///
+    /// On a signal, the shim first stops the task that is left, if any, as `Delete` does (see
+    /// [`NanvixTaskService::terminate`]), waiting for at most `TERMINATE_TIMEOUT`.
     pub async fn run(&mut self) -> anyhow::Result<()> {
         log::info!("[{}] shim run — starting ttrpc server", self.args.id);
 
         // Listen for signals before serving, so that a signal cannot kill the shim before it
         // removes its socket.
         let mut signals: sys::ExitSignals = sys::ExitSignals::new()?;
+
+        self.serve(sys::signal_server_started, signals.recv(), TERMINATE_TIMEOUT)
+            .await
+    }
+
+    /// Serve the Task and Sandbox services over ttrpc, and call `ready` once the server is
+    /// started. Serve until a `Shutdown` request finds no task left, or until `exit_signal` yields
+    /// the name of a signal that asks the shim to exit. On a signal, first stop the task that is
+    /// left, if any, waiting for at most `terminate_timeout`. Then shut the server down and remove
+    /// its socket.
+    async fn serve(
+        &self,
+        ready: impl FnOnce(),
+        exit_signal: impl Future<Output = &'static str>,
+        terminate_timeout: Duration,
+    ) -> anyhow::Result<()> {
         let exit: Arc<Notify> = Arc::new(Notify::new());
 
         let runtime: Arc<dyn WorkloadRuntime> = self.runtime.clone();
+        let task_service: Arc<NanvixTaskService> =
+            Arc::new(NanvixTaskService::new(runtime.clone(), exit.clone()));
 
         // Set up ttrpc server.
         let mut server = self
-            .create_ttrpc_server(runtime.clone(), exit.clone())
+            .create_ttrpc_server(runtime, task_service.clone())
             .await?;
 
         server.start().await?;
@@ -186,13 +215,16 @@ impl ShimExecutor {
         log::info!("[{}] ttrpc server started, signalling parent", self.args.id);
 
         // Signal parent that we're ready (platform-specific).
-        sys::signal_server_started();
+        ready();
 
         log::info!("[{}] waiting for shutdown signal", self.args.id);
 
         tokio::select! {
             _ = exit.notified() => log::info!("[{}] shutdown requested", self.args.id),
-            signal = signals.recv() => log::info!("[{}] received {}", self.args.id, signal),
+            signal = exit_signal => {
+                log::info!("[{}] received {}", self.args.id, signal);
+                self.terminate_task(&task_service, terminate_timeout).await;
+            },
         }
 
         log::info!("[{}] shutting down", self.args.id);
@@ -209,13 +241,26 @@ impl ShimExecutor {
         Ok(())
     }
 
-    /// Create the ttrpc server with Task and Sandbox services registered.
-    ///
-    /// The Task service notifies `exit` when the server should shut down.
+    /// Stop the task that is left, if any (see [`NanvixTaskService::terminate`]), so that it does
+    /// not outlive the shim. Give up after `timeout`, so that a wedged runtime cannot keep the shim
+    /// alive.
+    async fn terminate_task(&self, task_service: &NanvixTaskService, timeout: Duration) {
+        match tokio::time::timeout(timeout, task_service.terminate()).await {
+            Ok(Ok(())) => {},
+            Ok(Err(e)) => log::error!("[{}] failed to stop the task: {:#}", self.args.id, e),
+            Err(_) => log::error!(
+                "[{}] failed to stop the task within {:?}, leaving it behind",
+                self.args.id,
+                timeout
+            ),
+        }
+    }
+
+    /// Create the ttrpc server with the Task service and the Sandbox service registered.
     async fn create_ttrpc_server(
         &self,
         runtime: Arc<dyn WorkloadRuntime>,
-        exit: Arc<Notify>,
+        task_service: Arc<NanvixTaskService>,
     ) -> anyhow::Result<ttrpc::asynchronous::Server> {
         if self.args.socket.is_empty() {
             anyhow::bail!("no socket address provided");
@@ -235,8 +280,7 @@ impl ShimExecutor {
         };
 
         // Register Task service.
-        let task_svc: Arc<dyn shim_async::Task + Send + Sync> =
-            Arc::new(NanvixTaskService::new(runtime.clone(), exit));
+        let task_svc: Arc<dyn shim_async::Task + Send + Sync> = task_service;
         let server = server.register_service(shim_async::create_task(task_svc));
 
         // Register Sandbox service.

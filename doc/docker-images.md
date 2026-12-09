@@ -135,6 +135,11 @@ sudo ctr run --rm --runtime io.containerd.nanvix.v1 \
 `ctr run` exits with the exit status of the guest. If the VM fails, the shim reports exit status
 255, which containerd also reports for a process whose exit status it cannot determine.
 
+The shim exits once containerd deletes the task of the container. If the shim gets `SIGINT` or
+`SIGTERM` before that, it first stops the task as a deletion does: it stops `nanvixd`, and with it
+the VM, and removes the ramfs image. If `nanvixd` is still starting, the shim stops waiting for it
+at once. The shim gives up after 10 seconds, so that a hung cleanup cannot keep it running.
+
 ## Smoke Test
 
 [`scripts/docker-smoke-test.sh`](../scripts/docker-smoke-test.sh) runs these steps end to end on a

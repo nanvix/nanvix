@@ -21,6 +21,7 @@ use nanvix_oci::NanvixImageConfig;
 use nanvix_shim_core::{
     config::NanvixRuntimeConfig,
     runtime::{
+        CancellationToken,
         SandboxConfig,
         WorkloadRuntime,
     },
@@ -154,7 +155,10 @@ async fn test_standalone_lifecycle_no_ramfs() {
     assert!(matches!(runtime.state().await.unwrap(), WorkloadState::Stopped { .. }));
 
     // Prepare
-    runtime.prepare(&sandbox_config).await.unwrap();
+    runtime
+        .prepare(&sandbox_config, &CancellationToken::new())
+        .await
+        .unwrap();
     assert!(matches!(runtime.state().await.unwrap(), WorkloadState::Created));
 
     // Start — spawns the application inside nanvixd via the HTTP API.
@@ -218,7 +222,10 @@ async fn test_standalone_lifecycle_with_ramfs() {
     sandbox_config.stdout = stdout_file.clone();
 
     // Prepare — should invoke mkramfs
-    runtime.prepare(&sandbox_config).await.unwrap();
+    runtime
+        .prepare(&sandbox_config, &CancellationToken::new())
+        .await
+        .unwrap();
 
     // Verify ramfs image was created
     let img_path = tmp.path().join("test-with-ramfs.img");
@@ -272,7 +279,9 @@ async fn test_standalone_prepare_missing_initrd() {
     let runtime = StandaloneRuntime::new("test-missing".to_string(), runtime_config.clone());
     let sandbox_config = make_sandbox_config("test-missing", &rootfs, &runtime_config, false);
 
-    let result = runtime.prepare(&sandbox_config).await;
+    let result = runtime
+        .prepare(&sandbox_config, &CancellationToken::new())
+        .await;
     assert!(result.is_err());
     assert!(
         result
