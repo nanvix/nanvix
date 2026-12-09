@@ -15,7 +15,8 @@
 //! 1. Add a variant to [`VfsFileHandle`].
 //! 2. Implement `read`, `write`, `seek`, and `size` for the new variant.
 //! 3. Create the new variant where `vfs_open_anchored()` opens the files of the backend:
-//!    [`vfs_open()`], [`vfs_openat()`], and [`vfs_open_resolved()`] all open through it.
+//!    [`vfs_open()`], [`vfs_openat()`], and [`vfs_open_resolved()`] all open through it. It opens
+//!    the files of local mounts in `open_local_file()`, under the VFS lock.
 
 //==================================================================================================
 // Imports
@@ -56,6 +57,7 @@ use crate::{
         PROCESSES,
         ROOT_CONSOLE_SEEDED,
     },
+    state::VfsState,
 };
 use ::alloc::{
     collections::{
@@ -1238,6 +1240,10 @@ pub fn vfs_open(path: &str, flags: c_int) -> Result<c_int, Fat32Error> {
 /// never unmounted, serves them. Any other open of a file of a local mount gets a
 /// [`VfsFileHandle::Fat32`] handle, which a mount that can be unmounted counts as open.
 ///
+/// The open of a path of a local mount takes the VFS lock once: the path is resolved, and what it
+/// names is looked up and opened, in one critical section, see [`open_local_file()`]. The
+/// descriptor is allocated once the lock is released.
+///
 /// # References
 ///
 /// - [POSIX open()](https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html)
@@ -1257,14 +1263,27 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
     // Whether the open may create the file, and whether it must create it (`O_CREAT | O_EXCL`).
     let create_requested: bool = flags & file_creation_flags::O_CREAT != 0;
     let create_new: bool = create_requested && flags & file_creation_flags::O_EXCL != 0;
-    let path = filesystem::VfsResolvedPath::new(path)?;
+    let path: filesystem::NamespacePath = filesystem::NamespacePath::new(path)?;
     // O_DIRECTORY and trailing slashes require a directory.
     let require_directory: bool =
         flags & file_creation_flags::O_DIRECTORY != 0 || path.has_trailing_separator();
+    let status_flags: c_int = flags & OPEN_STATUS_FLAGS;
+    let Some(device) = path.device() else {
+        // The descriptor table is not locked under the VFS lock, so the descriptor is allocated
+        // once the critical section that opens the file is over.
+        let handle: VfsFileHandle = crate::state::with_state(|state| {
+            let path: filesystem::VfsResolvedPath = path.resolve_locked(state);
+            open_local_file(state, path, flags, require_directory)
+        })?;
+        return alloc_fd_with_status(handle, status_flags);
+    };
+
+    // No mount serves a path of devfs, so resolving it takes no lock.
+    let path: filesystem::VfsResolvedPath = path.resolve();
     if let Some(target) = descriptor_alias(&path) {
         return open_descriptor_alias(target, flags, require_directory);
     }
-    if matches!(path.device(), Some(DevicePath::Directory)) {
+    if device == DevicePath::Directory {
         if create_new {
             return Err(Fat32Error::AlreadyExists);
         }
@@ -1274,9 +1293,8 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
             return Err(Fat32Error::NotAFile);
         }
     }
-    let status_flags: c_int = flags & OPEN_STATUS_FLAGS;
 
-    // This is the only place that tells a directory from the other kinds of files.
+    // This is the only place that tells a directory of devfs from its other entries.
     let metadata: Result<filesystem::Stat, Fat32Error> = filesystem::stat(&path);
     if metadata.is_ok_and(|info| info.is_dir()) {
         let normalized: String = String::from(path.normalized()?);
@@ -1288,8 +1306,8 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
         return Err(Fat32Error::NotADirectory);
     }
 
-    match path.device() {
-        Some(terminal @ (DevicePath::Tty | DevicePath::Console)) => {
+    match device {
+        terminal @ (DevicePath::Tty | DevicePath::Console) => {
             if create_new {
                 return Err(Fat32Error::AlreadyExists);
             }
@@ -1313,9 +1331,9 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
             let access_mode: AccessMode = device_access_mode(access_mode)?;
             let handle: VfsFileHandle =
                 VfsFileHandle::Terminal(TerminalHandle::new(device, access_mode, console_device()));
-            return alloc_fd_with_status(handle, status_flags);
+            alloc_fd_with_status(handle, status_flags)
         },
-        Some(DevicePath::Null) => {
+        DevicePath::Null => {
             if flags & file_access_mode::O_EXEC != 0 {
                 return Err(Fat32Error::PermissionDenied);
             }
@@ -1324,31 +1342,56 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
             }
             let access_mode: AccessMode = device_access_mode(access_mode)?;
             let handle: VfsFileHandle = VfsFileHandle::Null(NullHandle::new(access_mode));
-            return alloc_fd_with_status(handle, status_flags);
+            alloc_fd_with_status(handle, status_flags)
         },
-        Some(DevicePath::Missing) => {
-            if create_requested {
-                return Err(Fat32Error::PermissionDenied);
-            }
-            return Err(Fat32Error::NotFound);
-        },
+        DevicePath::Missing if create_requested => Err(Fat32Error::PermissionDenied),
+        DevicePath::Missing => Err(Fat32Error::NotFound),
         // `/dev` is a directory, and descriptor aliases are opened above.
-        Some(DevicePath::Directory | DevicePath::Alias(_)) => return Err(Fat32Error::NotAFile),
-        None => {},
+        DevicePath::Directory | DevicePath::Alias(_) => Err(Fat32Error::NotAFile),
+    }
+}
+
+/// Opens what a path of a local mount names, for [`vfs_open_anchored()`].
+///
+/// It runs in the critical section that resolved the path, so that the whole open takes the VFS
+/// lock once. It returns the handle of the new descriptor, which the caller allocates once it has
+/// released the lock: the descriptor table is never locked under the VFS lock, and dropping the
+/// handle of a file takes the VFS lock.
+///
+/// # Parameters
+///
+/// - `state`: The VFS state, whose lock the caller holds.
+/// - `path`: The path, which the caller resolved in this critical section.
+/// - `flags`: The POSIX `open()` flags, which the caller validated.
+/// - `require_directory`: Whether the open requires a directory.
+fn open_local_file(
+    state: &mut VfsState,
+    path: filesystem::VfsResolvedPath,
+    flags: c_int,
+    require_directory: bool,
+) -> Result<VfsFileHandle, Fat32Error> {
+    let access_mode: c_int = flags & file_access_mode::O_ACCMODE;
+    let create_requested: bool = flags & file_creation_flags::O_CREAT != 0;
+    let create_new: bool = create_requested && flags & file_creation_flags::O_EXCL != 0;
+
+    // This is the only place that tells a directory of a local mount from its files.
+    let metadata: Result<filesystem::Stat, Fat32Error> = filesystem::stat_locked(state, &path);
+    if metadata.is_ok_and(|info| info.is_dir()) {
+        let handle: DirectoryHandle = DirectoryHandle::new(path.into_normalized());
+        return Ok(VfsFileHandle::Directory(handle));
+    }
+    if require_directory {
+        metadata?;
+        return Err(Fat32Error::NotADirectory);
     }
 
-    // The path names a file of a local mount.
     if access_mode == file_access_mode::O_EXEC {
         if create_requested {
-            let file: filesystem::File =
-                match filesystem::open(&path, true, false, false, true, false) {
-                    Ok(file) => file,
-                    Err(Fat32Error::AlreadyExists) if !create_new => {
-                        return Err(Fat32Error::PermissionDenied);
-                    },
-                    Err(error) => return Err(error),
-                };
-            return alloc_fd_with_status(VfsFileHandle::Fat32(file), status_flags);
+            return match filesystem::open_locked(state, &path, true, false, false, true, false) {
+                Ok(file) => Ok(VfsFileHandle::Fat32(file)),
+                Err(Fat32Error::AlreadyExists) if !create_new => Err(Fat32Error::PermissionDenied),
+                Err(error) => Err(error),
+            };
         }
         metadata?;
         // FAT regular files expose no execute permission bits.
@@ -1358,18 +1401,18 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
     let creation_flags: c_int =
         file_creation_flags::O_CREAT | file_creation_flags::O_TRUNC | file_creation_flags::O_EXCL;
     if access_mode == file_access_mode::O_RDONLY && (flags & creation_flags) == 0 {
-        if let Some((data_ptr, size)) = filesystem::file_raw_region(&path) {
+        if let Some((data_ptr, size)) = filesystem::file_raw_region_locked(state, &path) {
             // SAFETY: The data lies in the image of a permanent mount, which is never freed, see
             // `filesystem::file_raw_region()`. The descriptor only reads the handle through
             // `VfsFileHandle::read()`, which holds the lock under which the VFS writes the image.
             let handle: DirectReadHandle = unsafe { DirectReadHandle::new(data_ptr, size) };
-            return alloc_fd_with_status(VfsFileHandle::DirectRead(handle), status_flags);
+            return Ok(VfsFileHandle::DirectRead(handle));
         }
 
         // A file that cannot be read in place, such as an empty or a fragmented one, still does not
         // need a handle that can write, nor one that is counted as open, if its mount allows it.
-        if let Some(file) = filesystem::open_readonly(&path) {
-            return alloc_fd_with_status(VfsFileHandle::Fat32ReadOnly(file), status_flags);
+        if let Some(file) = filesystem::open_readonly_locked(state, &path) {
+            return Ok(VfsFileHandle::Fat32ReadOnly(file));
         }
     }
 
@@ -1379,8 +1422,8 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
     let create: bool = create_requested && !create_new;
     let truncate: bool = flags & file_creation_flags::O_TRUNC != 0;
     let file: filesystem::File =
-        filesystem::open(&path, read, write, create, create_new, truncate)?;
-    alloc_fd_with_status(VfsFileHandle::Fat32(file), status_flags)
+        filesystem::open_locked(state, &path, read, write, create, create_new, truncate)?;
+    Ok(VfsFileHandle::Fat32(file))
 }
 
 /// Returns the access that a POSIX access mode grants to the handle of a device.
