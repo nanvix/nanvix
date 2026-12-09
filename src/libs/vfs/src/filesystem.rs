@@ -38,7 +38,10 @@ use crate::{
         self,
         DevicePath,
     },
-    mount::normalize_anchored,
+    mount::{
+        normalize_anchored,
+        MountId,
+    },
     path::AnchoredPath,
     state,
 };
@@ -60,13 +63,19 @@ use ::fat32::{
 
 /// FAT resolution retained for one local filesystem operation.
 struct FatPath {
-    /// Index of the selected mount.
-    mount_index: usize,
+    /// Identifier of the selected mount.
+    mount_id: MountId,
     /// Checked path relative to the selected FAT mount.
     path: FatResolvedPath,
 }
 
 /// A path prepared for local VFS dispatch.
+///
+/// The FAT resolution names its mount by identifier, so an operation that dispatches the path in
+/// another critical section than the one that resolved it reaches the mount that the path was
+/// resolved to, whatever mounts were added in between, or fails with [`Fat32Error::NotFound`] if
+/// that mount was removed. Each operation looks the mount up before it checks anything else about
+/// the path, so this holds for the root of the mount as well.
 pub(crate) struct VfsResolvedPath {
     /// Normalized absolute namespace path.
     normalized: String,
@@ -92,9 +101,9 @@ impl VfsResolvedPath {
         let fat: Result<FatPath, Fat32Error> = match device {
             Some(_) => Err(Fat32Error::NotFound),
             None => state::with_state(|state| {
-                let (mount_index, path): (usize, FatResolvedPath) =
+                let (mount_id, path): (MountId, FatResolvedPath) =
                     state.vfs_mut().resolve_normalized(&normalized)?;
-                Ok(FatPath { mount_index, path })
+                Ok(FatPath { mount_id, path })
             }),
         };
 
@@ -185,7 +194,7 @@ pub(crate) fn file_raw_region(path: &VfsResolvedPath) -> Option<(*const u8, usiz
     state::with_state(|state| {
         let mount: &mut crate::mount::Mount = state
             .vfs_mut()
-            .get_mount_mut(fat_path.mount_index)
+            .get_mount_by_id_mut(fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
         // IMPORTANT: Any change that allows a permanent mount to be removed, or that serves the
         // data of any other mount, must count whoever reads the data as open files of the mount;
@@ -231,7 +240,7 @@ pub(crate) fn open_readonly(path: &VfsResolvedPath) -> Option<ReadOnlyFile> {
     state::with_state(|state| {
         let mount: &mut crate::mount::Mount = state
             .vfs_mut()
-            .get_mount_mut(fat_path.mount_index)
+            .get_mount_by_id_mut(fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
         if !mount.is_permanent() {
             return Err(Fat32Error::NotSupported);
@@ -279,16 +288,17 @@ pub(crate) fn stat(path: &VfsResolvedPath) -> Result<Stat, Fat32Error> {
     }
     let fat_path: &FatPath = path.fat()?;
 
-    // Handle root of mount specially.
-    if fat_path.path.as_str().is_empty() {
-        return Ok(Stat::new(0, true, FAT_EPOCH_SECS, FAT_EPOCH_SECS, FAT_EPOCH_SECS));
-    }
-
     state::with_state(|state| {
         let mount = state
             .vfs_mut()
-            .get_mount_mut(fat_path.mount_index)
+            .get_mount_by_id_mut(fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
+
+        // Handle root of mount specially.
+        if fat_path.path.as_str().is_empty() {
+            return Ok(Stat::new(0, true, FAT_EPOCH_SECS, FAT_EPOCH_SECS, FAT_EPOCH_SECS));
+        }
+
         let stat: Stat = mount.stat(&fat_path.path)?;
         // POSIX treats a trailing slash as a directory requirement.
         if path.has_trailing_separator() && !stat.is_dir() {
@@ -324,18 +334,18 @@ pub(crate) fn set_times(
 
     let fat_path: &FatPath = path.fat()?;
 
-    // Mount root has no writable time entry; nothing to do.
-    if fat_path.path.as_str().is_empty() {
-        return Ok(());
-    }
-
-    check_writable(fat_path.mount_index)?;
-
     state::with_state(|state| {
         let mount = state
             .vfs()
-            .get_mount(fat_path.mount_index)
+            .get_mount_by_id(fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
+
+        // Mount root has no writable time entry; nothing to do.
+        if fat_path.path.as_str().is_empty() {
+            return Ok(());
+        }
+
+        check_writable(mount)?;
         mount.fat().set_times(&fat_path.path, atime, mtime)
     })
 }
@@ -376,18 +386,18 @@ pub(crate) fn mkdir(path: AnchoredPath) -> Result<(), Fat32Error> {
     }
     let fat_path: &FatPath = path.fat()?;
 
-    // Root of a mount always exists — return AlreadyExists (mirrors stat()).
-    if fat_path.path.as_str().is_empty() {
-        return Err(Fat32Error::AlreadyExists);
-    }
-
-    check_writable(fat_path.mount_index)?;
-
     state::with_state(|state| {
         let mount = state
             .vfs_mut()
-            .get_mount_mut(fat_path.mount_index)
+            .get_mount_by_id_mut(fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
+
+        // Root of a mount always exists — return AlreadyExists (mirrors stat()).
+        if fat_path.path.as_str().is_empty() {
+            return Err(Fat32Error::AlreadyExists);
+        }
+
+        check_writable(mount)?;
         let fat = mount.fat();
 
         // If path already exists (file or dir), return AlreadyExists.
@@ -418,18 +428,18 @@ pub(crate) fn rmdir(path: AnchoredPath) -> Result<(), Fat32Error> {
     reject_device_mutation(path.device())?;
     let fat_path: &FatPath = path.fat()?;
 
-    // Cannot remove the root of a mount.
-    if fat_path.path.as_str().is_empty() {
-        return Err(Fat32Error::NotFound);
-    }
-
-    check_writable(fat_path.mount_index)?;
-
     state::with_state(|state| {
         let mount = state
             .vfs_mut()
-            .get_mount_mut(fat_path.mount_index)
+            .get_mount_by_id_mut(fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
+
+        // Cannot remove the root of a mount.
+        if fat_path.path.as_str().is_empty() {
+            return Err(Fat32Error::NotFound);
+        }
+
+        check_writable(mount)?;
         mount.fat().rmdir(&fat_path.path)
     })
 }
@@ -452,18 +462,18 @@ pub(crate) fn unlink(path: AnchoredPath) -> Result<(), Fat32Error> {
     reject_device_mutation(path.device())?;
     let fat_path: &FatPath = path.fat()?;
 
-    // Root of a mount is a directory, not a file.
-    if fat_path.path.as_str().is_empty() {
-        return Err(Fat32Error::NotFound);
-    }
-
-    check_writable(fat_path.mount_index)?;
-
     state::with_state(|state| {
         let mount = state
             .vfs_mut()
-            .get_mount_mut(fat_path.mount_index)
+            .get_mount_by_id_mut(fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
+
+        // Root of a mount is a directory, not a file.
+        if fat_path.path.as_str().is_empty() {
+            return Err(Fat32Error::NotFound);
+        }
+
+        check_writable(mount)?;
         mount.fat().unlink(&fat_path.path)
     })
 }
@@ -494,7 +504,7 @@ pub(crate) fn read_dir(path: AnchoredPath) -> Result<Vec<DirEntry>, Fat32Error> 
         Ok(fat_path) => state::with_state(|state| {
             let mount = state
                 .vfs()
-                .get_mount(fat_path.mount_index)
+                .get_mount_by_id(fat_path.mount_id)
                 .ok_or(Fat32Error::NotFound)?;
             let fat_entries = mount.fat().read_dir(&fat_path.path)?;
             Ok(fat_entries
@@ -559,23 +569,27 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
     let old_fat_path: &FatPath = old_path.fat()?;
     let new_fat_path: &FatPath = new_path.fat()?;
 
-    // Cannot rename mount roots.
-    if old_fat_path.path.as_str().is_empty() || new_fat_path.path.as_str().is_empty() {
-        return Err(Fat32Error::NotFound);
-    }
-
-    // Both must be on the same mount.
-    if old_fat_path.mount_index != new_fat_path.mount_index {
-        return Err(Fat32Error::InvalidPath);
-    }
-
-    check_writable(old_fat_path.mount_index)?;
-
     state::with_state(|state| {
         let mount = state
             .vfs()
-            .get_mount(old_fat_path.mount_index)
+            .get_mount_by_id(old_fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
+        // The destination may resolve to another mount, which must not have been removed either.
+        if state.vfs().get_mount_by_id(new_fat_path.mount_id).is_none() {
+            return Err(Fat32Error::NotFound);
+        }
+
+        // Cannot rename mount roots.
+        if old_fat_path.path.as_str().is_empty() || new_fat_path.path.as_str().is_empty() {
+            return Err(Fat32Error::NotFound);
+        }
+
+        // Both must be on the same mount.
+        if old_fat_path.mount_id != new_fat_path.mount_id {
+            return Err(Fat32Error::InvalidPath);
+        }
+
+        check_writable(mount)?;
         let fat = mount.fat();
 
         // Ensure source exists before applying identity-rename fast path.
@@ -698,17 +712,12 @@ fn ends_with_dot(path: &str) -> bool {
     last == "." || last == ".."
 }
 
-/// Returns [`Fat32Error::ReadOnly`] if the mount at `mount_idx` is read-only.
-/// Used to gate mutating operations.
-fn check_writable(mount_idx: usize) -> Result<(), Fat32Error> {
-    let readonly: bool = state::with_state(|state| {
-        let mount = state
-            .vfs()
-            .get_mount(mount_idx)
-            .ok_or(Fat32Error::NotFound)?;
-        Ok(mount.readonly())
-    })?;
-    if readonly {
+/// Returns [`Fat32Error::ReadOnly`] if `mount` is read-only.
+///
+/// Used to gate mutating operations, in the critical section that looks up the mount of their path
+/// and dispatches them.
+fn check_writable(mount: &crate::mount::Mount) -> Result<(), Fat32Error> {
+    if mount.readonly() {
         return Err(Fat32Error::ReadOnly);
     }
     Ok(())
@@ -758,24 +767,24 @@ pub(crate) fn open(
 
     let fat_path: &FatPath = path.fat()?;
 
-    // Root of a mount is a directory, not a file — cannot be opened as a file.
-    if fat_path.path.as_str().is_empty() {
-        return Err(Fat32Error::NotFound);
-    }
-
-    // Reject write/create/truncate on read-only mounts.
-    if write || create || create_new || truncate {
-        check_writable(fat_path.mount_index)?;
-    }
-
     // Open the file and count it as open in one critical section, so that `state::unmount()`, which
     // checks that a mount has no open files in the critical section that removes the mount, cannot
     // remove the mount of a file that is being opened.
     state::with_state(|state| {
         let mount = state
             .vfs_mut()
-            .get_mount_mut(fat_path.mount_index)
+            .get_mount_by_id_mut(fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
+
+        // Root of a mount is a directory, not a file — cannot be opened as a file.
+        if fat_path.path.as_str().is_empty() {
+            return Err(Fat32Error::NotFound);
+        }
+
+        // Reject write/create/truncate on read-only mounts.
+        if write || create || create_new || truncate {
+            check_writable(mount)?;
+        }
 
         // If any ancestor component is a regular file, return ENOTDIR.
         if mount.has_non_directory_ancestor(&fat_path.path) {

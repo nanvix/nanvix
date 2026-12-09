@@ -23,10 +23,10 @@ fn new_cache_is_empty() {
 #[test]
 fn insert_then_get_returns_resolution() {
     let mut cache: PathCache = PathCache::new();
-    cache.insert(String::from("/data/file.txt"), 2, String::from("file.txt"));
+    cache.insert(String::from("/data/file.txt"), MountId::new(2), String::from("file.txt"));
     assert_eq!(
         cache.get("/data/file.txt"),
-        Some((2, String::from("file.txt"))),
+        Some((MountId::new(2), String::from("file.txt"))),
         "lookup must return the inserted resolution"
     );
 }
@@ -35,7 +35,7 @@ fn insert_then_get_returns_resolution() {
 #[test]
 fn get_miss_returns_none() {
     let mut cache: PathCache = PathCache::new();
-    cache.insert(String::from("/data"), 0, String::from(""));
+    cache.insert(String::from("/data"), MountId::new(0), String::from(""));
     assert_eq!(cache.get("/other"), None, "absent key must miss");
 }
 
@@ -43,9 +43,9 @@ fn get_miss_returns_none() {
 #[test]
 fn get_promotes_to_most_recently_used() {
     let mut cache: PathCache = PathCache::new();
-    cache.insert(String::from("/a"), 0, String::from("a"));
-    cache.insert(String::from("/b"), 1, String::from("b"));
-    cache.insert(String::from("/c"), 2, String::from("c"));
+    cache.insert(String::from("/a"), MountId::new(0), String::from("a"));
+    cache.insert(String::from("/b"), MountId::new(1), String::from("b"));
+    cache.insert(String::from("/c"), MountId::new(2), String::from("c"));
 
     // Entries are ordered most-recently-used first: [/c, /b, /a].
     // Accessing /a must move it to the front.
@@ -61,18 +61,22 @@ fn get_promotes_to_most_recently_used() {
 #[test]
 fn insert_existing_key_refreshes_without_duplicate() {
     let mut cache: PathCache = PathCache::new();
-    cache.insert(String::from("/a"), 0, String::from("old"));
-    cache.insert(String::from("/a"), 1, String::from("new"));
+    cache.insert(String::from("/a"), MountId::new(0), String::from("old"));
+    cache.insert(String::from("/a"), MountId::new(1), String::from("new"));
     assert_eq!(cache.entry_count(), 1, "re-inserting a key must not duplicate it");
-    assert_eq!(cache.get("/a"), Some((1, String::from("new"))), "the most recent insert must win");
+    assert_eq!(
+        cache.get("/a"),
+        Some((MountId::new(1), String::from("new"))),
+        "the most recent insert must win"
+    );
 }
 
 /// Tests that clearing drops all cached entries.
 #[test]
 fn clear_drops_all_entries() {
     let mut cache: PathCache = PathCache::new();
-    cache.insert(String::from("/a"), 0, String::from("a"));
-    cache.insert(String::from("/b"), 1, String::from("b"));
+    cache.insert(String::from("/a"), MountId::new(0), String::from("a"));
+    cache.insert(String::from("/b"), MountId::new(1), String::from("b"));
     cache.clear();
     assert_eq!(cache.entry_count(), 0, "clear must empty the cache");
     assert_eq!(cache.get("/a"), None, "no entry should remain after clear");
@@ -89,7 +93,11 @@ fn evicts_least_recently_used_at_capacity() {
     // progressively less-recently-used.
     let total: usize = PATH_CACHE_CAPACITY + 8;
     for i in 0..total {
-        cache.insert(::alloc::format!("/data/file{}.txt", i), i, ::alloc::format!("file{}.txt", i));
+        cache.insert(
+            ::alloc::format!("/data/file{}.txt", i),
+            MountId::new(i as u64),
+            ::alloc::format!("file{}.txt", i),
+        );
         assert!(cache.entry_count() <= PATH_CACHE_CAPACITY, "cache must never exceed its capacity");
     }
     assert_eq!(cache.entry_count(), PATH_CACHE_CAPACITY, "cache should be saturated at capacity");
@@ -105,12 +113,15 @@ fn evicts_least_recently_used_at_capacity() {
     );
     assert_eq!(
         cache.get(&::alloc::format!("/data/file{}.txt", oldest_retained)),
-        Some((oldest_retained, ::alloc::format!("file{}.txt", oldest_retained))),
+        Some((
+            MountId::new(oldest_retained as u64),
+            ::alloc::format!("file{}.txt", oldest_retained)
+        )),
         "the oldest entry still within capacity must be retained"
     );
     assert_eq!(
         cache.get(&::alloc::format!("/data/file{}.txt", newest)),
-        Some((newest, ::alloc::format!("file{}.txt", newest))),
+        Some((MountId::new(newest as u64), ::alloc::format!("file{}.txt", newest))),
         "the most recently inserted entry must be retained"
     );
 }

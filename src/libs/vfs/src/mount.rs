@@ -8,6 +8,7 @@
 //==================================================================================================
 
 mod metadata_cache;
+mod mount_id;
 mod mount_point;
 mod path_cache;
 mod vfs;
@@ -16,7 +17,10 @@ mod vfs;
 // Re-Exports
 //==================================================================================================
 
-pub(crate) use self::vfs::normalize_anchored;
+pub(crate) use self::{
+    mount_id::MountId,
+    vfs::normalize_anchored,
+};
 pub use self::{
     mount_point::Mount,
     vfs::Vfs,

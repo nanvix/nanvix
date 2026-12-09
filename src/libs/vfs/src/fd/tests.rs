@@ -366,6 +366,89 @@ fn typed_fat_consumers_preserve_open_semantics() {
     forget_processes(&[pid]);
 }
 
+/// Tests that adding a mount between the resolution of a path and an operation on the path does
+/// not redirect the operation to another mount, although the mount table, which is sorted by prefix
+/// length, places the new mount before the one that the path was resolved to.
+#[test]
+fn resolved_mount_index_survives_insertion() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x740b);
+    set_current_process(pid);
+    let mount: &str = "/stable-index";
+    let longer_mount: &str = "/stable-index-longer";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    let create_flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let fd: c_int = vfs_open("/stable-index/file", create_flags).expect("create file");
+    write_all(fd, b"stable");
+    vfs_close(fd).expect("close file");
+
+    let resolved: filesystem::VfsResolvedPath = resolve("/stable-index/file");
+    crate::state::create_mount(longer_mount, crate::state::MIN_FAT_SIZE)
+        .expect("insert longer mount");
+    let metadata: Result<filesystem::Stat, Fat32Error> = filesystem::stat(&resolved);
+    let contents: Result<Vec<u8>, Fat32Error> =
+        filesystem::open(&resolved, true, false, false, false, false)
+            .and_then(|mut file| file.read_to_vec());
+
+    crate::state::unmount(longer_mount).expect("unmount longer filesystem");
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+    assert_eq!(metadata.map(|info| info.size()), Ok(6), "mount insertion redirected the stat");
+    assert_eq!(contents, Ok(b"stable".to_vec()), "mount insertion redirected the open");
+}
+
+/// Tests that an operation on a resolved path fails with [`Fat32Error::NotFound`] once the mount
+/// that the path was resolved to is unmounted, although another mount that holds the same file
+/// takes its place in the mount table, and although a mount is then created again at its path. The
+/// root of the mount, which the operations answer for without asking the mount, is not found either.
+#[test]
+fn resolved_mount_removal_yields_not_found() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7429);
+    set_current_process(pid);
+    // The mount table keeps the mounts whose prefixes have the same length in the order in which
+    // they were added, so the kept mount follows the removed one.
+    let removed: (&str, &str) = ("/stale-mount-a", "/stale-mount-a/file");
+    let kept: (&str, &str) = ("/stale-mount-b", "/stale-mount-b/file");
+    let create_flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let mount_with_file = |(mount, file): (&str, &str)| {
+        crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+        let fd: c_int = vfs_open(file, create_flags).expect("create file");
+        vfs_close(fd).expect("close file");
+    };
+    mount_with_file(removed);
+    mount_with_file(kept);
+
+    let resolved: filesystem::VfsResolvedPath = resolve(removed.1);
+    let resolved_root: filesystem::VfsResolvedPath = resolve(removed.0);
+    crate::state::unmount(removed.0).expect("unmount filesystem");
+    let after_unmount: Result<filesystem::Stat, Fat32Error> = filesystem::stat(&resolved);
+    let root_after_unmount: Result<filesystem::Stat, Fat32Error> = filesystem::stat(&resolved_root);
+    mount_with_file(removed);
+    let after_remount: Result<filesystem::Stat, Fat32Error> = filesystem::stat(&resolved);
+    let open_after_remount: Result<(), Fat32Error> =
+        filesystem::open(&resolved, true, false, false, false, false).map(|_| ());
+    let root_after_remount: Result<filesystem::Stat, Fat32Error> = filesystem::stat(&resolved_root);
+    let root_times_after_remount: Result<(), Fat32Error> =
+        filesystem::set_times(&resolved_root, Some(FAT_EPOCH_SECS), None);
+
+    crate::state::unmount(removed.0).expect("unmount filesystem again");
+    crate::state::unmount(kept.0).expect("unmount kept filesystem");
+    forget_processes(&[pid]);
+    assert_eq!(after_unmount, Err(Fat32Error::NotFound), "the next mount served the stat");
+    assert_eq!(after_remount, Err(Fat32Error::NotFound), "a new mount served the stat");
+    assert_eq!(open_after_remount, Err(Fat32Error::NotFound), "a new mount served the open");
+    assert_eq!(root_after_unmount, Err(Fat32Error::NotFound), "the removed root was found");
+    assert_eq!(root_after_remount, Err(Fat32Error::NotFound), "a new root served the stat");
+    assert_eq!(
+        root_times_after_remount,
+        Err(Fat32Error::NotFound),
+        "a new root served the time update"
+    );
+}
+
 /// Tests that unmounting a modified guest mount flushes its FAT filesystem before freeing it.
 #[test]
 fn unmount_flushes_fat_before_freeing_image() {
@@ -569,10 +652,12 @@ fn handle_kind(fd: c_int) -> &'static str {
 /// the file in place requires, whether or not its mount serves it in place.
 fn is_contiguous(path: &str) -> bool {
     crate::state::with_state(|state| {
-        let (index, fat_path): (usize, ::fat32::FatResolvedPath) =
+        let (mount_id, fat_path): (crate::mount::MountId, ::fat32::FatResolvedPath) =
             state.vfs_mut().resolve_normalized(path)?;
-        let mount: &crate::mount::Mount =
-            state.vfs().get_mount(index).ok_or(Fat32Error::NotFound)?;
+        let mount: &crate::mount::Mount = state
+            .vfs()
+            .get_mount_by_id(mount_id)
+            .ok_or(Fat32Error::NotFound)?;
         Ok(mount.fat().file_raw_region(&fat_path).is_some())
     })
     .expect("look up file")

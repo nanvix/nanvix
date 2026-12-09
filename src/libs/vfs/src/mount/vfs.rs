@@ -10,7 +10,7 @@
 //!
 //! The VFS maintains:
 //! - A mount table mapping paths to FAT backends (sorted by path length for
-//!   longest-prefix matching)
+//!   longest-prefix matching), where each mount has an identifier that is never reused
 //! - A path-resolution cache keyed by normalized absolute paths
 //!
 //! Callers provide the current working directory when resolving relative paths.
@@ -22,6 +22,7 @@
 use super::{
     path_cache::PathCache,
     Mount,
+    MountId,
 };
 use crate::path::AnchoredPath;
 use ::alloc::{
@@ -39,12 +40,20 @@ use ::fat32::{
 
 /// Internal result of resolving a path through the VFS mount table.
 pub(crate) struct FatResolutionContext {
-    /// Index of the selected mount.
-    pub(crate) mount_index: usize,
+    /// Identifier of the selected mount.
+    pub(crate) mount_id: MountId,
     /// Normalized absolute path used as the cache key.
     pub(crate) normalized_absolute: String,
     /// Checked path relative to the selected FAT mount.
     pub(crate) fat_path: FatResolvedPath,
+}
+
+/// A mount of the mount table.
+struct MountEntry {
+    /// Identifier that [`Vfs::add_mount()`] assigned to the mount.
+    id: MountId,
+    /// The mount.
+    mount: Mount,
 }
 
 /// Virtual filesystem managing mounts and path resolution.
@@ -55,10 +64,20 @@ pub(crate) struct FatResolutionContext {
 /// 2. Search mounts in order (sorted by path length descending)
 /// 3. Return first mount where path starts with mount.path
 /// 4. Extract relative path by stripping mount prefix
+///
+/// # Mount Identity
+///
+/// [`Vfs::add_mount()`] assigns each mount an identifier that it never assigns again, and a
+/// resolution names its mount by that identifier rather than by the position of the mount in the
+/// mount table, which changes as mounts are added and removed. Thus a change of the mount table
+/// between the resolution of a path and an operation on the path never redirects the operation to
+/// another mount: the operation finds the mount gone if it was removed.
 pub struct Vfs {
     /// Mount table, sorted by path length descending for
     /// longest-prefix matching.
-    mounts: Vec<Mount>,
+    mounts: Vec<MountEntry>,
+    /// Value of the identifier that [`Vfs::add_mount()`] assigns to the next mount that it adds.
+    next_mount_id: u64,
     /// Cache mapping normalized paths to their resolution. Invalidated
     /// whenever the mount table changes.
     resolve_cache: PathCache,
@@ -73,6 +92,7 @@ impl Vfs {
     pub fn new() -> Self {
         Self {
             mounts: Vec::new(),
+            next_mount_id: 0,
             resolve_cache: PathCache::new(),
         }
     }
@@ -80,7 +100,8 @@ impl Vfs {
     /// Adds a mount point.
     ///
     /// The mount is inserted at the correct position to maintain
-    /// descending path length order.
+    /// descending path length order, which may move other mounts in the mount table, and it is
+    /// assigned an identifier that no other mount of this VFS ever had.
     ///
     /// # Parameters
     ///
@@ -88,26 +109,32 @@ impl Vfs {
     ///
     /// # Errors
     ///
-    /// Returns [`Fat32Error::AlreadyExists`] if a mount already exists at the
-    /// same path.
+    /// - [`Fat32Error::AlreadyExists`] if a mount already exists at the same path.
+    /// - [`Fat32Error::NoSpace`] if this VFS has assigned all of its mount identifiers.
     pub fn add_mount(&mut self, mount: Mount) -> Result<(), Fat32Error> {
         if self
             .mounts
             .iter()
-            .any(|candidate| candidate.path() == mount.path())
+            .any(|candidate| candidate.mount.path() == mount.path())
         {
             return Err(Fat32Error::AlreadyExists);
         }
 
+        let id: MountId = MountId::new(self.next_mount_id);
+        self.next_mount_id = self
+            .next_mount_id
+            .checked_add(1)
+            .ok_or(Fat32Error::NoSpace)?;
+
         let pos: usize = self
             .mounts
             .iter()
-            .position(|candidate| candidate.path().len() < mount.path().len())
+            .position(|candidate| candidate.mount.path().len() < mount.path().len())
             .unwrap_or(self.mounts.len());
 
-        self.mounts.insert(pos, mount);
-        // The mount table changed: cached resolutions (including mount
-        // indices) may now be stale, so drop them.
+        self.mounts.insert(pos, MountEntry { id, mount });
+        // The mount table changed: a cached path may now resolve to
+        // another mount, so drop the cached resolutions.
         self.resolve_cache.clear();
         Ok(())
     }
@@ -124,21 +151,21 @@ impl Vfs {
     /// - [`Fat32Error::PermissionDenied`] if the mount is permanent, see
     ///   [`Mount::into_permanent()`].
     pub fn remove_mount(&mut self, path: &str) -> Result<Mount, Fat32Error> {
-        let (pos, mount): (usize, &Mount) = self
+        let (pos, entry): (usize, &MountEntry) = self
             .mounts
             .iter()
             .enumerate()
-            .find(|(_, mount)| mount.path() == path)
+            .find(|(_, entry)| entry.mount.path() == path)
             .ok_or(Fat32Error::NotFound)?;
-        if mount.is_permanent() {
+        if entry.mount.is_permanent() {
             return Err(Fat32Error::PermissionDenied);
         }
 
-        let removed: Mount = self.mounts.remove(pos);
-        // The mount table changed: cached resolutions (including mount
-        // indices) may now be stale, so drop them.
+        let removed: MountEntry = self.mounts.remove(pos);
+        // The mount table changed: a cached path may now resolve to
+        // another mount, so drop the cached resolutions.
         self.resolve_cache.clear();
-        Ok(removed)
+        Ok(removed.mount)
     }
 
     /// Normalizes a path to an absolute path.
@@ -194,43 +221,48 @@ impl Vfs {
     }
 
     /// Resolves a normalized absolute path for a local filesystem operation.
+    ///
+    /// # Returns
+    ///
+    /// The identifier of the mount that handles the path, and the checked path relative to that
+    /// mount.
     pub(crate) fn resolve_normalized(
         &mut self,
         normalized: &str,
-    ) -> Result<(usize, FatResolvedPath), Fat32Error> {
+    ) -> Result<(MountId, FatResolvedPath), Fat32Error> {
         let context: FatResolutionContext = self.resolve_context(String::from(normalized))?;
-        Ok((context.mount_index, context.fat_path))
+        Ok((context.mount_id, context.fat_path))
     }
 
     /// Resolves a normalized absolute path through the cache and mount table.
     fn resolve_context(&mut self, normalized: String) -> Result<FatResolutionContext, Fat32Error> {
-        if let Some((mount_index, relative)) = self.resolve_cache.get(&normalized) {
+        if let Some((mount_id, relative)) = self.resolve_cache.get(&normalized) {
             return Ok(FatResolutionContext {
-                mount_index,
+                mount_id,
                 normalized_absolute: normalized,
                 fat_path: FatResolvedPath::new(relative)?,
             });
         }
 
         // Compute the mount match before mutating the cache to keep the borrows disjoint.
-        let mut resolved: Option<(usize, String)> = None;
-        for (mount_index, mount) in self.mounts.iter().enumerate() {
-            if let Some(relative) = mount.matches(&normalized) {
-                resolved = Some((mount_index, String::from(relative)));
+        let mut resolved: Option<(MountId, String)> = None;
+        for entry in self.mounts.iter() {
+            if let Some(relative) = entry.mount.matches(&normalized) {
+                resolved = Some((entry.id, String::from(relative)));
                 break;
             }
         }
 
         match resolved {
-            Some((mount_index, relative)) => {
+            Some((mount_id, relative)) => {
                 let fat_path: FatResolvedPath = FatResolvedPath::new(relative)?;
                 self.resolve_cache.insert(
                     normalized.clone(),
-                    mount_index,
+                    mount_id,
                     String::from(fat_path.as_str()),
                 );
                 Ok(FatResolutionContext {
-                    mount_index,
+                    mount_id,
                     normalized_absolute: normalized,
                     fat_path,
                 })
@@ -239,16 +271,54 @@ impl Vfs {
         }
     }
 
-    /// Gets a reference to a mount by index.
+    /// Gets a reference to a mount by its position in the mount table.
+    ///
+    /// Positions change as mounts are added and removed, so an operation on a resolved path looks
+    /// its mount up by identifier instead.
     #[inline]
     pub fn get_mount(&self, index: usize) -> Option<&Mount> {
-        self.mounts.get(index)
+        self.mounts.get(index).map(|entry| &entry.mount)
     }
 
-    /// Gets a mutable reference to a mount by index.
+    /// Gets a mutable reference to a mount by its position in the mount table.
+    ///
+    /// Positions change as mounts are added and removed, so an operation on a resolved path looks
+    /// its mount up by identifier instead.
     #[inline]
     pub fn get_mount_mut(&mut self, index: usize) -> Option<&mut Mount> {
-        self.mounts.get_mut(index)
+        self.mounts.get_mut(index).map(|entry| &mut entry.mount)
+    }
+
+    /// Gets a reference to the mount that has the given identifier.
+    ///
+    /// # Parameters
+    ///
+    /// - `id`: The identifier that [`Vfs::add_mount()`] assigned to the mount.
+    ///
+    /// # Returns
+    ///
+    /// The mount, or `None` if the mount was removed.
+    pub(crate) fn get_mount_by_id(&self, id: MountId) -> Option<&Mount> {
+        self.mounts
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| &entry.mount)
+    }
+
+    /// Gets a mutable reference to the mount that has the given identifier.
+    ///
+    /// # Parameters
+    ///
+    /// - `id`: The identifier that [`Vfs::add_mount()`] assigned to the mount.
+    ///
+    /// # Returns
+    ///
+    /// The mount, or `None` if the mount was removed.
+    pub(crate) fn get_mount_by_id_mut(&mut self, id: MountId) -> Option<&mut Mount> {
+        self.mounts
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .map(|entry| &mut entry.mount)
     }
 
     /// Returns the number of mounts.
@@ -259,7 +329,7 @@ impl Vfs {
 
     /// Iterates over all mounts.
     pub fn mounts(&self) -> impl Iterator<Item = &Mount> {
-        self.mounts.iter()
+        self.mounts.iter().map(|entry| &entry.mount)
     }
 }
 

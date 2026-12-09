@@ -14,10 +14,10 @@ impl Vfs {
         &mut self,
         path: &str,
         cwd: &str,
-    ) -> Result<(usize, String), Fat32Error> {
+    ) -> Result<(MountId, String), Fat32Error> {
         let normalized: String = self.normalize_path(path, cwd)?;
         let context: FatResolutionContext = self.resolve_context(normalized)?;
-        Ok((context.mount_index, context.fat_path.into_string()))
+        Ok((context.mount_id, context.fat_path.into_string()))
     }
 
     /// Returns the number of entries currently held by the path-resolution
@@ -392,7 +392,7 @@ fn legacy_projection_matches_checked_resolution() {
     let context: FatResolutionContext = vfs
         .resolve_context(String::from("/data/file"))
         .expect("context should resolve");
-    let (_mount_index, legacy): (usize, String) = vfs
+    let (_mount_id, legacy): (MountId, String) = vfs
         .resolve_legacy("/data/./directory/../file", "/")
         .expect("legacy path should resolve");
 
@@ -445,31 +445,78 @@ fn resolve_cache_respects_cwd() {
 }
 
 /// Tests that adding a mount invalidates stale cache entries so that
-/// subsequent resolutions return the correct mount index.
+/// subsequent resolutions return the correct mount, which keeps its identifier.
 #[test]
 fn add_mount_invalidates_cache() {
     let mut vfs: Vfs = Vfs::new();
     let (mount_data, _buf1) = make_mount("/data");
     vfs.add_mount(mount_data).expect("add /data should succeed");
 
-    // Cache the resolution while /data is the only mount (index 0).
-    let (idx, _rel) = vfs
+    // Cache the resolution while /data is the only mount.
+    let (id, _rel) = vfs
         .resolve_legacy("/data/file.txt", "/")
         .expect("resolve should succeed");
-    assert_eq!(idx, 0, "/data should be at index 0 initially");
+    let mount_path: &str = vfs.get_mount_by_id(id).expect("mount should exist").path();
+    assert_eq!(mount_path, "/data", "resolution should point at /data initially");
 
-    // Adding a longer mount path shifts /data to a higher index.
+    // Adding a longer mount path moves /data down the mount table.
     let (mount_longer, _buf2) = make_mount("/datadir");
     vfs.add_mount(mount_longer)
         .expect("add /datadir should succeed");
     assert_eq!(vfs.resolve_cache_len(), 0, "add_mount must clear the cache");
 
-    let (idx2, rel2) = vfs
+    let (id2, rel2) = vfs
         .resolve_legacy("/data/file.txt", "/")
         .expect("resolve should succeed");
-    let mount_path: &str = vfs.get_mount(idx2).expect("mount should exist").path();
+    let mount_path: &str = vfs.get_mount_by_id(id2).expect("mount should exist").path();
     assert_eq!(mount_path, "/data", "resolution must still point at /data after invalidation");
+    assert_eq!(id2, id, "/data must keep its identifier when the mount table changes");
     assert_eq!(rel2, "file.txt", "relative path within /data");
+}
+
+/// Tests that the identifier of a removed mount is not assigned again, not even to a mount at the
+/// same path, so that a resolution that names the removed mount finds no mount.
+#[test]
+fn mount_identifiers_are_not_reused() {
+    let mut vfs: Vfs = Vfs::new();
+    let (first, _buf1) = make_mount("/data");
+    vfs.add_mount(first).expect("add /data should succeed");
+    let (removed_id, _rel) = vfs
+        .resolve_legacy("/data/file.txt", "/")
+        .expect("resolve should succeed");
+
+    vfs.remove_mount("/data")
+        .expect("remove_mount should succeed");
+    let (second, _buf2) = make_mount("/data");
+    vfs.add_mount(second)
+        .expect("add /data again should succeed");
+    let (id, _rel) = vfs
+        .resolve_legacy("/data/file.txt", "/")
+        .expect("resolve should succeed");
+
+    assert_ne!(id, removed_id, "a new mount must get a new identifier");
+    assert!(vfs.get_mount_by_id(removed_id).is_none(), "the removed mount must not be found");
+    assert!(vfs.get_mount_by_id_mut(removed_id).is_none(), "the removed mount must not be found");
+    let mount_path: &str = vfs.get_mount_by_id(id).expect("mount should exist").path();
+    assert_eq!(mount_path, "/data", "the new mount must be found by its identifier");
+}
+
+/// Tests that the VFS refuses to add a mount once it has assigned all of its mount identifiers,
+/// rather than assigning one again.
+#[test]
+fn add_mount_fails_when_identifiers_run_out() {
+    let mut vfs: Vfs = Vfs::new();
+    vfs.next_mount_id = u64::MAX - 1;
+    let (last, _buf1) = make_mount("/last");
+    vfs.add_mount(last)
+        .expect("the last identifier should be assigned");
+
+    let (extra, _buf2) = make_mount("/extra");
+    let err: Fat32Error = vfs
+        .add_mount(extra)
+        .expect_err("no identifier should be left");
+    assert_eq!(err, Fat32Error::NoSpace, "running out of identifiers should be reported");
+    assert_eq!(vfs.mount_count(), 1, "the mount should not be added");
 }
 
 /// Tests that removing a mount invalidates the cache.

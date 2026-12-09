@@ -11,6 +11,7 @@
 // Imports
 //==================================================================================================
 
+use super::MountId;
 use ::alloc::{
     string::String,
     vec::Vec,
@@ -35,15 +36,15 @@ pub(crate) const PATH_CACHE_CAPACITY: usize = 16;
 struct PathCacheEntry {
     /// Normalized absolute path used as the lookup key.
     key: String,
-    /// Index of the mount that handles `key`.
-    mount_index: usize,
+    /// Identifier of the mount that handles `key`.
+    mount_id: MountId,
     /// Path relative to the mount root.
     relative: String,
 }
 
 /// Fixed-capacity, array-backed LRU cache for path resolution.
 ///
-/// Maps a normalized absolute path to its `(mount_index, relative_path)`
+/// Maps a normalized absolute path to its `(mount_id, relative_path)`
 /// resolution so that repeated operations on the same path (e.g.,
 /// `open` → `read` → `stat` → `close`) avoid walking the mount table each
 /// time.
@@ -93,15 +94,15 @@ impl PathCache {
     ///
     /// # Returns
     ///
-    /// `Some((mount_index, relative_path))` on a cache hit, `None` otherwise.
-    pub(crate) fn get(&mut self, key: &str) -> Option<(usize, String)> {
+    /// `Some((mount_id, relative_path))` on a cache hit, `None` otherwise.
+    pub(crate) fn get(&mut self, key: &str) -> Option<(MountId, String)> {
         let pos: usize = self.entries.iter().position(|e| e.key == key)?;
         if pos != 0 {
             let entry: PathCacheEntry = self.entries.remove(pos);
             self.entries.insert(0, entry);
         }
         let entry: &PathCacheEntry = &self.entries[0];
-        Some((entry.mount_index, entry.relative.clone()))
+        Some((entry.mount_id, entry.relative.clone()))
     }
 
     /// Inserts (or refreshes) a resolution, evicting the LRU entry if full.
@@ -109,9 +110,9 @@ impl PathCache {
     /// # Parameters
     ///
     /// - `key`: The normalized absolute path.
-    /// - `mount_index`: Index of the mount that handles `key`.
+    /// - `mount_id`: Identifier of the mount that handles `key`.
     /// - `relative`: Path relative to the mount root.
-    pub(crate) fn insert(&mut self, key: String, mount_index: usize, relative: String) {
+    pub(crate) fn insert(&mut self, key: String, mount_id: MountId, relative: String) {
         if let Some(pos) = self.entries.iter().position(|e| e.key == key) {
             self.entries.remove(pos);
         } else if self.entries.len() >= PATH_CACHE_CAPACITY {
@@ -122,7 +123,7 @@ impl PathCache {
             0,
             PathCacheEntry {
                 key,
-                mount_index,
+                mount_id,
                 relative,
             },
         );

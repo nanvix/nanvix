@@ -31,6 +31,12 @@
 //!
 //! So [`unmount()`] can never remove a mount while a file is being opened from it.
 //!
+//! An operation that resolves a path in one critical section and dispatches it in another names the
+//! mount by the identifier that the mount table assigned to it, which is never reused, see
+//! [`crate::mount::MountId`]. So a change of the mount table in between never redirects the
+//! operation to another mount: the operation fails with [`Fat32Error::NotFound`] if the mount was
+//! removed.
+//!
 //! The same lock serializes all FAT filesystem and open-file-handle access. Nanvix guests may
 //! create kernel threads, so [`crate::filesystem::File`] operations use this same lock after a
 //! handle escapes the mount table. The FAT filesystems live in memory, so the lock is never held
