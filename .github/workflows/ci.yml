@@ -1090,7 +1090,53 @@ jobs:
         run: |
           .\z.ps1 build -- all run-unit-tests all-posix-test-images $env:RELEASE_FLAG MACHINE=$env:MACHINE_TYPE TARGET=$env:TARGET_ARCH LOG_LEVEL=$env:LOG_LEVEL MEMORY_SIZE=${{ matrix.memory-size }}
 
+      # The integration tests read only part of bin/: the test harness, the daemon and the kernel
+      # that it boots, the guest that probes WHP, and the files and directories that the test
+      # configurations name as ./bin/<name>. Package only these, so that each test shard downloads
+      # far less than the whole bin/ (a 2.8 GB artifact in debug builds). The guest images bundle
+      # the same daemons, so a 1 GiB Zstandard window (--long=30) shrinks them most; extracting
+      # needs the same option. Git Bash pipes tar into zstd several times faster than PowerShell,
+      # and its pipefail fails the step when either command fails.
+      - name: "Package Test Artifacts"
+        shell: bash
+        env:
+          TEST_ARCHIVE: windows-test-${{ matrix.target-arch }}-${{ matrix.machine-type }}-${{
+            matrix.build-type }}-${{ matrix.memory-size }}mb.tar.zst
+        run: |
+          configs=(test/test-standalone.toml test/test-posix-windows.toml)
+          names=$(
+            {
+              printf '%s\n' nanvix-test.exe nanvixd.exe kernel.elf hello-rust-nostd.elf
+              grep -ohE "\./bin/[^[:space:]\"']+" "${configs[@]}" | sed 's|^\./bin/||'
+            } | LC_ALL=C sort -u
+          )
+          list="$RUNNER_TEMP/test-files.txt"
+          : > "$list"
+          while read -r name; do
+            if [ -e "bin/$name" ]; then
+              echo "$name" >> "$list"
+            else
+              # Tests that do not run on Windows may name files that Windows builds do not produce.
+              echo "::warning::Not in bin/, so not packaged: $name"
+            fi
+          done <<< "$names"
+          "$SYSTEMROOT/System32/tar.exe" -cf - -C bin -T "$list" |
+            zstd -q -T0 --long=30 -6 -o "$TEST_ARCHIVE"
+          ls -l "$TEST_ARCHIVE"
+
+      # Without archive: false, upload-artifact would zip the already compressed tarball again.
+      - name: "Upload Test Artifacts"
+        uses: actions/upload-artifact@v7
+        with:
+          path: windows-test-${{ matrix.target-arch }}-${{ matrix.machine-type }}-${{
+            matrix.build-type }}-${{ matrix.memory-size }}mb.tar.zst
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
+
+      # The Windows release archive packages the whole bin/ of release builds.
       - name: "Upload Build Artifacts"
+        if: matrix.build-type == 'release'
         uses: actions/upload-artifact@v7
         with:
           name: windows-build-${{ matrix.target-arch }}-${{ matrix.machine-type }}-${{
@@ -1131,10 +1177,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: "Download Build Artifacts"
+      # Bound the download, so that a stalled transfer fails fast instead of using the whole job
+      # budget (in one run, a download took 41 minutes), and retry it once.
+      - name: "Download Test Artifacts"
+        id: download
+        continue-on-error: true
+        timeout-minutes: 5
         uses: actions/download-artifact@v8
         with:
-          name: windows-build-${{ matrix.target-arch }}-${{ matrix.machine-type }}-${{ matrix.build-type }}-${{ matrix.memory-size }}mb
+          name: windows-test-${{ matrix.target-arch }}-${{ matrix.machine-type }}-${{
+            matrix.build-type }}-${{ matrix.memory-size }}mb.tar.zst
+          path: bin
+
+      - name: "Download Test Artifacts (Retry)"
+        if: steps.download.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-test-${{ matrix.target-arch }}-${{ matrix.machine-type }}-${{
+            matrix.build-type }}-${{ matrix.memory-size }}mb.tar.zst
           path: bin
 
       - name: "Exclude bin/ from Windows Defender"
@@ -1153,6 +1214,18 @@ jobs:
             Write-Host "::warning::Could not add Defender exclusion: $errorMessage"
             Write-Host "Full Defender exclusion error: $_"
           }
+
+      # Extract after adding the Defender exclusion, so that Defender does not scan the files. As in
+      # the package step, Git Bash pipes fast and fails when either command fails, and zstd needs
+      # --long=30 to accept the window of the archive.
+      - name: "Extract Test Artifacts"
+        shell: bash
+        env:
+          TEST_ARCHIVE: bin/windows-test-${{ matrix.target-arch }}-${{ matrix.machine-type }}-${{
+            matrix.build-type }}-${{ matrix.memory-size }}mb.tar.zst
+        run: |
+          zstd -q -d --long=30 -c "$TEST_ARCHIVE" | "$SYSTEMROOT/System32/tar.exe" -xf - -C bin
+          rm "$TEST_ARCHIVE"
 
       - name: "Verify Build Artifacts"
         shell: pwsh
