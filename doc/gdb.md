@@ -33,7 +33,9 @@ RUST_LOG=info ./bin/nanvixd.elf \
     -- ./bin/hello-rust-nostd.elf
 ```
 
-The VM pauses until a GDB client connects.
+The VM pauses until a GDB client connects. If the VM is shut down before a client connects, or
+while it is being debugged, for instance because nanvixd exits, the GDB server stops: GDB then
+reports that the program was killed, or that the remote connection was closed.
 
 You can also launch `uservm` directly:
 

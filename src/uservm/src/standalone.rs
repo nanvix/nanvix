@@ -517,6 +517,9 @@ impl StandaloneVmHandle {
     ///
     /// Aborts the VM and I/O handler tasks without waiting for completion.
     ///
+    /// Aborting the VM task asks the vCPU of the VM to stop, which it does shortly after on its own
+    /// thread.
+    ///
     pub fn abort(&self) {
         self.vmm_handle.abort();
         self.io_handle.abort();
@@ -527,6 +530,9 @@ impl StandaloneVmHandle {
     /// # Description
     ///
     /// Aborts then awaits both the VM and I/O handler tasks to ensure clean shutdown.
+    ///
+    /// Once this method returns, the vCPU of the VM has been asked to stop, which it does shortly
+    /// after on its own thread.
     ///
     pub async fn abort_and_wait(self) {
         self.vmm_handle.abort();

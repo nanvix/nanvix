@@ -41,19 +41,24 @@ fn runtime_threads_run_on_client_cpus() {
     // This pins the test thread, which ends with the test.
     let runtime: Runtime = start_runtime(&args).expect("failed to start the runtime");
 
-    // In-process benchmarks run each User VM in a task, on a worker thread, which runs the vCPU on
-    // a blocking thread that it creates.
-    let (worker_cpus, blocking_cpus): (Vec<usize>, Vec<usize>) = runtime.block_on(async {
-        ::tokio::spawn(async {
-            let blocking_cpus: Vec<usize> = ::tokio::task::spawn_blocking(current_thread_cpus)
-                .await
-                .expect("the blocking task failed");
-            (current_thread_cpus(), blocking_cpus)
-        })
-        .await
-        .expect("the task failed")
-    });
+    // In-process benchmarks run each User VM in a task, on a worker thread, which spawns the thread
+    // that runs the vCPU. Networking requests of the guest run on blocking threads.
+    let (worker_cpus, vcpu_cpus, blocking_cpus): (Vec<usize>, Vec<usize>, Vec<usize>) = runtime
+        .block_on(async {
+            ::tokio::spawn(async {
+                let vcpu_cpus: Vec<usize> = ::std::thread::spawn(current_thread_cpus)
+                    .join()
+                    .expect("the vCPU thread failed");
+                let blocking_cpus: Vec<usize> = ::tokio::task::spawn_blocking(current_thread_cpus)
+                    .await
+                    .expect("the blocking task failed");
+                (current_thread_cpus(), vcpu_cpus, blocking_cpus)
+            })
+            .await
+            .expect("the task failed")
+        });
 
     assert_eq!(worker_cpus, [cpu], "a worker thread is not pinned");
+    assert_eq!(vcpu_cpus, [cpu], "a vCPU thread is not pinned");
     assert_eq!(blocking_cpus, [cpu], "a blocking thread is not pinned");
 }

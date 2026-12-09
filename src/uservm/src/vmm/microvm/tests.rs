@@ -2,6 +2,20 @@
 // Licensed under the MIT License.
 
 use super::*;
+use ::std::{
+    sync::mpsc,
+    thread,
+    time::{
+        Duration,
+        Instant,
+    },
+};
+
+/// Maximum time to wait for a test vCPU thread.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Interval at which a test vCPU thread checks whether it was interrupted.
+const POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 #[test]
 fn profiler_timer_guard_stops_and_joins_timer() {
@@ -53,4 +67,49 @@ fn shutdown_signal_sets_kvm_immediate_exit() {
     drop(guard);
     assert!(KVM_IMMEDIATE_EXIT.with(|slot| slot.get().is_null()));
     SHUTDOWN.with(|shutdown| shutdown.store(false, Ordering::SeqCst));
+}
+
+#[test]
+fn shutdown_requested_before_registration_is_not_lost() {
+    let interrupter: VcpuInterrupter = VcpuInterrupter::default();
+
+    // No vCPU thread is registered yet, so none is signaled, but the request is remembered.
+    interrupter.request_shutdown();
+
+    assert!(interrupter.register(), "the shutdown request was lost");
+    interrupter.deregister();
+}
+
+#[test]
+fn shutdown_request_interrupts_registered_vcpu_thread() {
+    Vmm::install_signal_handler();
+    let interrupter: Arc<VcpuInterrupter> = Arc::new(VcpuInterrupter::default());
+    let vcpu_interrupter: Arc<VcpuInterrupter> = interrupter.clone();
+    let (registered_tx, registered_rx): (mpsc::Sender<bool>, mpsc::Receiver<bool>) =
+        mpsc::channel();
+    let vcpu: thread::JoinHandle<bool> = thread::spawn(move || {
+        let (registration, shutdown_requested): (VcpuRegistration, bool) =
+            VcpuRegistration::new(vcpu_interrupter);
+        registered_tx
+            .send(shutdown_requested)
+            .expect("failed to report the registration");
+        // The signal handler sets the shutdown flag of the thread that it interrupts.
+        let deadline: Instant = Instant::now() + TIMEOUT;
+        while !SHUTDOWN.with(|shutdown| shutdown.load(Ordering::SeqCst))
+            && Instant::now() < deadline
+        {
+            thread::sleep(POLL_INTERVAL);
+        }
+        drop(registration);
+        SHUTDOWN.with(|shutdown| shutdown.load(Ordering::SeqCst))
+    });
+    let shutdown_requested: bool = registered_rx
+        .recv_timeout(TIMEOUT)
+        .expect("the vCPU thread did not register");
+    assert!(!shutdown_requested, "a shutdown was reported before any was requested");
+
+    interrupter.request_shutdown();
+
+    let interrupted: bool = vcpu.join().expect("the vCPU thread panicked");
+    assert!(interrupted, "the vCPU thread was not interrupted");
 }

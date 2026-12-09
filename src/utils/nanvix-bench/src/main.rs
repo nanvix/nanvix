@@ -120,10 +120,10 @@ fn main() -> Result<()> {
 ///
 /// If a hardware locality file is given, this function first pins the calling thread to the CPUs
 /// of the benchmark client (on Unix hosts only, see [`hwloc::pin_main_thread()`]). Every thread of
-/// the runtime, such as a worker thread or a blocking thread that runs the vCPU of an in-process
-/// User VM, is created by the calling thread or by another thread of the runtime, so it inherits
-/// this CPU affinity. Tokio also sizes its worker pool to the CPUs on which the calling thread may
-/// run, so by default, it starts one worker thread per pinned CPU.
+/// the runtime, such as a worker thread or a blocking thread, and every thread that runs the vCPU
+/// of an in-process User VM, is created by the calling thread or by a thread of the runtime, so it
+/// inherits this CPU affinity. Tokio also sizes its worker pool to the CPUs on which the calling
+/// thread may run, so by default, it starts one worker thread per pinned CPU.
 ///
 /// # Parameters
 ///
