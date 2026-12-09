@@ -44,6 +44,7 @@ ALL_POSIX_TESTS := \
 	test-c-exec-signals \
 	test-c-execvp \
 	test-c-file \
+	test-c-fork-locks \
 	test-c-fork-pid \
 	test-c-fork-pthread \
 	test-c-glob \

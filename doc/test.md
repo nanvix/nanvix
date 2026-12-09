@@ -74,6 +74,13 @@ cancellation with rounded remaining time, sleep interruption, pending blocked si
 signals (including discarding an already pending alarm), fatal default delivery after unblocking
 (including an already pending alarm unmasked by `sigsuspend()`), exclusion of alarms from `fork()`,
 and delivery to an unmasked sleeping thread while its masked sibling remains runnable.
+The `posix/test-c-fork-locks` suite forks while another thread keeps a lock that a child needs busy:
+the thread changes the protection of a 4 MiB mapping back to back, or creates and joins threads with
+4 MiB stacks back to back. Each child must map a page, or create a thread and map a page, and exit,
+and the suite reports the latency of `fork()`. A last case has a signal handler fork while its thread
+changes protections and maps pages back to back. Children are polled until a deadline and killed if
+they hang, and `alarm()` bounds the run, so that a child that inherits a held lock fails the suite
+instead of hanging it.
 Kernel signal-state tests also check that the alarm deadline survives `exec()`.
 The `test-rust-kernel` signal-checkpoint tests verify caught-signal delivery alongside successful
 kernel calls, nested handlers, pending and ignored signals, unsigned kernel-call results, and

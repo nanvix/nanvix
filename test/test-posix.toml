@@ -283,6 +283,13 @@ expected_exit_code = 0
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
+name = "posix/test-c-fork-locks"
+program = "./bin/test-c-fork-locks.initrd"
+expected_exit_code = 0
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
 name = "posix/test-c-fork-pid"
 program = "./bin/test-c-fork-pid.initrd"
 expected_exit_code = 0

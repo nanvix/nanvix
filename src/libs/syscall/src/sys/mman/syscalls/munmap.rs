@@ -9,15 +9,14 @@ use crate::{
     safe::mem::segment::MemorySegment,
     sys::mman::{
         segments::remove_range,
-        syscalls::MMAP_SEGMENTS,
+        syscalls::{
+            lock_segments,
+            LockedSegments,
+        },
     },
 };
-use ::alloc::{
-    collections::BTreeMap,
-    vec::Vec,
-};
+use ::alloc::vec::Vec;
 use ::arch::mem::PAGE_ALIGNMENT;
-use ::spin::MutexGuard;
 use ::sys::{
     error::Error,
     mm::{
@@ -98,8 +97,7 @@ pub fn munmap(base: VirtualAddress, length: usize) -> Result<(), Error> {
 
     // Remove the pages of the range from the segments map, splitting the segments that lie partly in
     // the range.
-    let mut segments: MutexGuard<'_, BTreeMap<VirtualAddress, MemorySegment>> =
-        MMAP_SEGMENTS.lock();
+    let mut segments: LockedSegments = lock_segments()?;
     let removed: Vec<MemorySegment> = match remove_range(&mut segments, base, end) {
         Ok(removed) => removed,
         Err(error) => {
@@ -111,9 +109,10 @@ pub fn munmap(base: VirtualAddress, length: usize) -> Result<(), Error> {
         },
     };
 
-    // Release the lock before dropping the removed segments, which unmap their pages one at a time.
-    // Their range stays reserved, because munmap() does not release it to the virtual address
-    // allocator, so no other mapping can overlap them while they are unmapped.
+    // Release the lock, and restore the signal mask, before dropping the removed segments, which
+    // unmap their pages one at a time. Their range stays reserved, because munmap() does not release
+    // it to the virtual address allocator, so no other mapping can overlap them while they are
+    // unmapped.
     drop(segments);
     drop(removed);
 
