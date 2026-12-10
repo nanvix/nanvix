@@ -110,6 +110,20 @@ python3 scripts/benchmark.py ci-url
 python3 scripts/benchmark.py ci-url --target-dir www/bench/data/windows-baremetal
 ```
 
+## A/B Comparisons
+
+On noisy hosts, compare two builds side by side rather than against history: `ab` runs each
+benchmark on both in ABBA-ordered rounds and summarizes the ratio of their p50s (head over base)
+with a bootstrap 95% confidence interval; `ab-gate` fails if its lower bound exceeds the threshold.
+Each binary directory must be the `bin` directory of the checkout in which it was built (pass the
+same one twice for an A/A run). See the A/B Comparisons section of `doc/benchmark.md`.
+
+```bash
+python3 scripts/benchmark.py ab --base-bin-dir ../nanvix-base/bin --head-bin-dir bin \
+    --benchmarks boot-time,cold-start --output-dir ab-results
+python3 scripts/benchmark.py ab-gate --summary ab-results/nanvix_bench_ab_summary.csv
+```
+
 ## Benchmarking on Windows
 
 On Windows, the cold-start benchmark spawns a fresh `nanvixd` process per iteration and measures
