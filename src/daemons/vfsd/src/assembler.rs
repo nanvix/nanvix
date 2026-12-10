@@ -407,7 +407,7 @@ fn dispatch_assembled_request(
             }
         },
         SystemCallMessageKind::HostMountRequestPart => match MountRequest::from_parts(parts) {
-            Ok(req) => handler::handle_mount(source, req),
+            Ok(req) => handler::handle_mount(source, req, pending),
             Err(e) => {
                 ::syslog::error!("dispatch: mount from_parts failed (error={:?})", e);
                 vec![build_error(source, ErrorCode::InvalidMessage)]

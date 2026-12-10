@@ -261,6 +261,10 @@ set errno on error, return -1 on failure / 0 on success).
 6. **Path traversal** — Paths resolving outside the sandbox root are rejected with a permission
    error.
 7. **FD table exhaustion** — Opening more files than the maximum limit returns an I/O error.
+8. **hostfsd stops replying** — If callers wait on hostfsd for 30 seconds without any reply, vfsd
+   fails them with `EIO` and marks the mount dead. Path operations on `/mnt` then fail with `EIO`
+   until the guest calls `umount("/mnt")`, and operations on hostfs descriptors until it mounts
+   hostfs again; vfsd never reconnects by itself.
 
 ---
 

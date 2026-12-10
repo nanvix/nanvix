@@ -319,7 +319,7 @@ this logical layout:
 
 The forwarding flow is:
 
-1. Check that the pending queue has capacity.
+1. Check that the pending queue admits the operation: it has capacity, and the backend is not lost.
 2. Allocate an `OperationId` and encode it into the request.
 3. Send the IKC request and retain a `PendingOp` before returning to the event loop.
 4. Match the IKC response by `OperationId`.
@@ -353,12 +353,22 @@ is still outstanding is rejected with `OperationAlreadyInProgress`. Clients yiel
 at most five seconds, then fail it with `OperationTimedOut`, so a late response that never arrives
 cannot stall later I/O on the descriptor forever.
 
-The pending queue is limited to 64 operations. Operation ID zero is reserved for
+The pending queue holds at most 64 operations and tombstones. Operation ID zero is reserved for
 `FIRE_AND_FORGET`, which is used for cleanup closes that have no waiting client. Responses for that
-ID are discarded. Exec, process exit, and interrupted HostFS reads move pending IDs into an
-abandoned set until their late responses drain. A successful late open is closed remotely; other
-late responses are discarded. Live pending operations still have no timeout, so mounting HostFS
-without a running host-side worker can leave callers blocked indefinitely.
+ID are discarded. Exec, process exit, and interrupted HostFS reads turn pending operations into
+tombstones, which keep their IDs reserved for 30 seconds so that late responses cannot complete
+other operations. A successful late open is closed remotely; other late responses are discarded. An
+expired tombstone is reclaimed when the queue needs its slot, and a response that arrives afterward
+is dropped.
+
+A watchdog guards the host-side worker. If callers wait on `hostfsd` for 30 seconds while no HostFS
+response arrives, `vfsd` declares the backend lost: the waiting operations fail with `IoErr`, their
+IDs become tombstones, and the mount is dead. While it is dead, path operations under a mounted
+`/mnt` and operations on HostFS descriptors fail with `IoErr` without being forwarded, and closing a
+HostFS descriptor releases it locally and sends a best-effort remote close. `umount` works on a dead
+mount, and only a later successful `mount` accepts HostFS operations again. Descriptors opened
+before the loss then work again, because the host-side worker is the same. `vfsd` never reconnects
+by itself.
 
 ### Console Protocol
 
@@ -511,9 +521,11 @@ stateDiagram-v2
     PipeParked --> Cancelled: cancel request
     Assembling --> Dropped: exec or process exit
     HostPending --> AbandonedHostPending: exec, exit, or read cancellation
+    HostPending --> ReplyReady: backend lost, IoErr
     ConsoleParked --> Dropped: process exits
     PipeParked --> Dropped: exec or process exit
     AbandonedHostPending --> LateCompletion: matching response
+    AbandonedHostPending --> Dropped: tombstone expires
     LateCompletion --> Dropped: discard or remote-close open
     ReplyReady --> Replied: response sent to caller TID
     Cancelled --> Replied: cancellation acknowledged
@@ -570,7 +582,8 @@ Fork copies cwd, umask, and descriptor slots except those marked `FD_CLOFORK`, w
 file descriptions. Exec preserves the process table but removes close-on-exec slots. Both exec and
 exit drop parked console and pipe requests from threads that no longer exist; exit also removes the
 process table and performs last-reference backend cleanup. Both paths purge multipart assemblers
-and move pending HostFS IDs into abandoned tracking until any late responses drain.
+and turn pending HostFS operations into tombstones until any late responses drain or the tombstones
+expire.
 
 ## Error Handling and Invariants
 
@@ -584,13 +597,15 @@ The common protocol paths rely on the following invariants:
 - Read data or an empty read transfer is delivered before its response metadata.
 - Single-shot HostFS and parked-I/O completions restore the saved caller PID.
 - HostFS responses carry an operation ID; single-message responses validate the recorded kind.
+- A caller waits on `hostfsd` only while a watchdog period is scheduled. If `vfsd` cannot schedule
+  one, it refuses a new HostFS wait with `ResourceBusy` and fails the unguarded waits with `IoErr`.
 - Only `procd` may mutate process lifecycle state.
-- Only `vfsd` may submit internal console, pipe, and HostFS read-retry messages.
+- Only `vfsd` may submit internal console, pipe, and HostFS read-retry and watchdog messages.
 
 Malformed guest messages return `InvalidMessage`. Local VFS errors are translated to the nearest
 `ErrorCode`. A mismatched single-message HostFS response fails that operation with `IoErr`; a
 failed HostFS read also sends an empty bulk transfer to release the client. A full HostFS pending
-queue rejects new work with `ResourceBusy`.
+queue rejects new work with `ResourceBusy`, and a lost HostFS backend fails it with `IoErr`.
 
 Most runtime failures are logged and isolated to one request so the daemon can continue. Startup
 failures in essential identity, signup, or sending the console subscription are fatal.
@@ -599,10 +614,11 @@ failures in essential identity, signup, or sending the console subscription are 
 
 - Incomplete guest multipart requests have no timeout, although they are bounded and purged on
   exec and process exit.
-- Live pending HostFS operations have no timeout, and operations other than reads have no signal
-  cancellation. Abandoned operations retain queue capacity until their late responses drain. While
-  a live or abandoned operation is outstanding, later reads, writes, and seeks on the same
-  open-file description fail with `OperationTimedOut` after five seconds.
+- A pending HostFS operation waits as long as `hostfsd` keeps answering other requests; only 30
+  seconds without any HostFS response fail it. Operations other than reads have no signal
+  cancellation. Abandoned operations retain queue capacity until their late responses drain or
+  their tombstones expire. While a live or abandoned operation is outstanding, later reads, writes,
+  and seeks on the same open-file description fail with `OperationTimedOut` after five seconds.
 - A HostFS mount can be enabled without proving that the host-side worker exists.
 - IKC sends can block if the kernel queue is full, even though response waiting is asynchronous.
 - UserVM bounds unmatched bulk metadata and rejects excess requests rather than buffering
@@ -618,6 +634,7 @@ failures in essential identity, signup, or sending the console subscription are 
 - [Multipart request assembly](../../src/daemons/vfsd/src/assembler.rs)
 - [HostFS request encoding](../../src/daemons/vfsd/src/hostfs.rs)
 - [HostFS pending operations](../../src/daemons/vfsd/src/pending.rs)
+- [HostFS operation table](../../src/libs/hostfs-api/src/table.rs)
 - [Console wait state](../../src/daemons/vfsd/src/console_wait.rs)
 - [Pipe wait state](../../src/daemons/vfsd/src/pipe_wait.rs)
 - [Read and write handlers](../../src/daemons/vfsd/src/handler/readwrite.rs)

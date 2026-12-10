@@ -122,8 +122,23 @@ pub(crate) fn handle_close_with_hostfs(
         if !::vfs::fd::vfs_hostfs_is_last_ref(fd) {
             return Some(super::short::handle_close(source, msg));
         }
-        if !pending.has_capacity() {
-            return Some(build_error(source, ErrorCode::ResourceBusy));
+        // A lost backend may never reply: release the descriptor locally and close the remote
+        // handle on a best-effort basis.
+        if pending.is_lost() {
+            if let Err(error) =
+                hostfs::send_close_request(remote_fd, ::hostfs_api::OperationId::FIRE_AND_FORGET)
+            {
+                ::syslog::warn!(
+                    "hostfs close: remote close failed (fd={}, remote_fd={}, error={:?})",
+                    fd,
+                    remote_fd,
+                    error
+                );
+            }
+            return Some(super::short::handle_close(source, msg));
+        }
+        if let Err(error) = pending.admit() {
+            return Some(build_error(source, error));
         }
         let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
         // Reserve the pending slot BEFORE sending the IKC request so that insert
@@ -276,8 +291,8 @@ pub(crate) fn handle_seek_with_hostfs(
     }
 
     if let Some(remote_fd) = ::vfs::fd::vfs_hostfs_remote_fd(fd) {
-        if !pending.has_capacity() {
-            return Some(build_error(source, ErrorCode::ResourceBusy));
+        if let Err(error) = pending.admit() {
+            return Some(build_error(source, error));
         }
         if pending.has_active_io(remote_fd) {
             return Some(build_error(source, ErrorCode::OperationAlreadyInProgress));
@@ -333,8 +348,8 @@ pub(crate) fn handle_fsync_with_hostfs(
     let fd: i32 = req.fd;
 
     if let Some(remote_fd) = ::vfs::fd::vfs_hostfs_remote_fd(fd) {
-        if !pending.has_capacity() {
-            return Some(build_error(source, ErrorCode::ResourceBusy));
+        if let Err(error) = pending.admit() {
+            return Some(build_error(source, error));
         }
         let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
         if hostfs::send_flush_request(remote_fd, op_id).is_err() {
@@ -374,8 +389,8 @@ pub(crate) fn handle_futimens_with_hostfs(
         };
 
     if let Some(remote_fd) = ::vfs::fd::vfs_hostfs_remote_fd(request.fd) {
-        if !pending.has_capacity() {
-            return Some(build_error(source, ErrorCode::ResourceBusy));
+        if let Err(error) = pending.admit() {
+            return Some(build_error(source, error));
         }
         let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
         if pending
@@ -417,8 +432,8 @@ pub(crate) fn handle_fchmod_with_hostfs(
     }
 
     if let Some(remote_fd) = ::vfs::fd::vfs_hostfs_remote_fd(req.fd) {
-        if !pending.has_capacity() {
-            return Some(build_error(source, ErrorCode::ResourceBusy));
+        if let Err(error) = pending.admit() {
+            return Some(build_error(source, error));
         }
         let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
         if hostfs::send_fchmod_request(remote_fd, req.mode, op_id).is_err() {
@@ -458,8 +473,8 @@ pub(crate) fn handle_ftruncate_with_hostfs(
         if req.length < 0 {
             return Some(build_error(source, ErrorCode::InvalidArgument));
         }
-        if !pending.has_capacity() {
-            return Some(build_error(source, ErrorCode::ResourceBusy));
+        if let Err(error) = pending.admit() {
+            return Some(build_error(source, error));
         }
         let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
         if hostfs::send_truncate_request(remote_fd, req.length, op_id).is_err() {
@@ -500,8 +515,8 @@ pub(crate) fn handle_fchown_with_hostfs(
         ::syscall::unistd::message::FileChownRequest::from_bytes(msg.payload);
 
     if let Some(remote_fd) = ::vfs::fd::vfs_hostfs_remote_fd(req.fd) {
-        if !pending.has_capacity() {
-            return Some(build_error(source, ErrorCode::ResourceBusy));
+        if let Err(error) = pending.admit() {
+            return Some(build_error(source, error));
         }
         let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
         if pending
@@ -554,8 +569,8 @@ fn forward_hostfs_stat(
 ) -> Option<Vec<Message>> {
     let source_pid: ProcessIdentifier = response_context.source_pid();
     let source: ThreadIdentifier = response_context.source_tid();
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
     if hostfs::send_stat_request(remote_fd, op_id).is_err() {
@@ -600,8 +615,8 @@ pub(crate) fn handle_utimensat_with_hostfs(
         RoutedPath::Local(_) => return Some(long::handle_utimensat(source, request)),
         RoutedPath::Host(host) => host,
     };
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     if pending
@@ -659,8 +674,8 @@ pub(crate) fn handle_fstatat_with_hostfs(
     // (`LstatResponse`) and completion path (`complete_lstat`); only the host-side
     // resolution differs (no-follow vs follow of the final component).
     let no_follow = request.flag & atflags::AT_SYMLINK_NOFOLLOW != 0;
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     let (send_result, kind) = if no_follow {
@@ -712,8 +727,8 @@ pub(crate) fn handle_chdir_with_hostfs(
         RoutedPath::Local(_) => return Some(long::handle_chdir(source, request)),
         RoutedPath::Host(host) => host,
     };
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     match hostfs::send_pathstat_request(resolved.host_path(), op_id) {
@@ -773,8 +788,8 @@ pub(crate) fn handle_read_with_hostfs(
     }
 
     if let Some(remote_fd) = ::vfs::fd::vfs_hostfs_remote_fd(fd) {
-        if !pending.has_capacity() {
-            return prepare_read_error(response_context, ErrorCode::ResourceBusy);
+        if let Err(error) = pending.admit() {
+            return prepare_read_error(response_context, error);
         }
         if pending.has_active_io(remote_fd) {
             return prepare_read_error(response_context, ErrorCode::OperationAlreadyInProgress);
@@ -862,8 +877,8 @@ pub(crate) fn handle_write_with_hostfs(
         ) {
             Ok(pulled) => {
                 let write_len: usize = pulled.min(buf_size);
-                if !pending.has_capacity() {
-                    return Some(build_error(source_tid, ErrorCode::ResourceBusy));
+                if let Err(error) = pending.admit() {
+                    return Some(build_error(source_tid, error));
                 }
                 if pending.has_active_io(remote_fd) {
                     return Some(build_error(source_tid, ErrorCode::OperationAlreadyInProgress));
@@ -1008,8 +1023,8 @@ pub(crate) fn handle_getdents_with_hostfs(
         if count > GetDirectoryEntriesRequest::MAX_ENTRIES {
             return Some(vec![build_error(source, ErrorCode::TooBig)]);
         }
-        if !pending.has_capacity() {
-            return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+        if let Err(error) = pending.admit() {
+            return Some(vec![build_error(source, error)]);
         }
         let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
         if hostfs::send_readdir_request(remote_fd, start_offset, op_id).is_err() {
@@ -1057,8 +1072,8 @@ pub(crate) fn handle_fchownat_with_hostfs(
         RoutedPath::Local(_) => return Some(long::handle_fchownat(source, request)),
         RoutedPath::Host(host) => host,
     };
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     if pending
@@ -1105,8 +1120,8 @@ pub(crate) fn handle_openat_with_hostfs(
         RoutedPath::Local(local) => return Some(long::handle_openat(source, local, request.flags)),
         RoutedPath::Host(host) => host,
     };
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     match hostfs::send_open_request(resolved.host_path(), request.flags, request.mode, op_id) {
@@ -1159,8 +1174,8 @@ pub(crate) fn handle_renameat_with_hostfs(
             return Some(vec![build_error(source, ErrorCode::OperationNotSupported)]);
         },
     };
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     match hostfs::send_rename_request(old_resolved.host_path(), new_resolved.host_path(), op_id) {
@@ -1203,8 +1218,8 @@ pub(crate) fn handle_unlinkat_with_hostfs(
         },
         RoutedPath::Host(host) => host,
     };
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     let is_rmdir = (request.flags & atflags::AT_REMOVEDIR) != 0;
@@ -1257,8 +1272,8 @@ pub(crate) fn handle_mkdirat_with_hostfs(
         RoutedPath::Local(local) => return Some(long::handle_mkdirat(source, local)),
         RoutedPath::Host(host) => host,
     };
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     match hostfs::send_mkdir_request(resolved.host_path(), request.mode, op_id) {
@@ -1302,8 +1317,8 @@ pub(crate) fn handle_fchmodat_with_hostfs(
     if request.flag != 0 && request.flag != atflags::AT_SYMLINK_NOFOLLOW {
         return Some(vec![build_error(source, ErrorCode::InvalidArgument)]);
     }
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     if let Err(error) =
@@ -1349,8 +1364,8 @@ pub(crate) fn handle_faccessat_with_hostfs(
     if request.mode & !VALID_MODES != 0 || request.flag & !VALID_FLAGS != 0 {
         return Some(vec![build_error(source, ErrorCode::InvalidArgument)]);
     }
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     if let Err(error) =
@@ -1393,8 +1408,8 @@ pub(crate) fn handle_symlinkat_with_hostfs(
         RoutedPath::Local(_) => return Some(long::handle_symlinkat(source, request)),
         RoutedPath::Host(host) => host,
     };
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     match hostfs::send_symlink_request(&request.target, resolved.host_path(), op_id) {
@@ -1445,8 +1460,8 @@ pub(crate) fn handle_linkat_with_hostfs(
         },
     };
 
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     match hostfs::send_link_request(
@@ -1492,8 +1507,8 @@ pub(crate) fn handle_readlinkat_with_hostfs(
         RoutedPath::Local(_) => return Some(long::handle_readlinkat(source, request)),
         RoutedPath::Host(host) => host,
     };
-    if !pending.has_capacity() {
-        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
     }
     let op_id = pending.alloc_op_id();
     let bufsiz = request.bufsiz;

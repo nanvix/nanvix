@@ -466,7 +466,7 @@ pub(crate) fn handle_ipc_message(
                             Error::new(ErrorCode::InvalidMessage, "invalid HostFS retry identifier")
                         })?,
                 );
-                pending.retry_read_delivery(op_id);
+                pending.handle_timer(op_id);
             } else {
                 response_context.send(&build_error(source_tid, ErrorCode::PermissionDenied));
             }

@@ -17,6 +17,7 @@ use alloc::{
 use crate::{
     error::build_error,
     hostfs,
+    pending::PendingQueue,
 };
 use ::sys::{
     error::ErrorCode,
@@ -42,8 +43,13 @@ use ::syscall::sys::mount::message::{
 
 /// Handles a mount() request.
 ///
-/// Currently only supports mounting "hostfs" at "/mnt".
-pub(crate) fn handle_mount(source: ThreadIdentifier, request: MountRequest) -> Vec<Message> {
+/// Currently only supports mounting "hostfs" at "/mnt". Mounting revives a hostfs backend that
+/// was declared lost; a lost mount must be unmounted first.
+pub(crate) fn handle_mount(
+    source: ThreadIdentifier,
+    request: MountRequest,
+    pending: &mut PendingQueue,
+) -> Vec<Message> {
     // Validate filesystem type.
     if request.fstype != "hostfs" {
         ::syslog::warn!(
@@ -71,10 +77,11 @@ pub(crate) fn handle_mount(source: ThreadIdentifier, request: MountRequest) -> V
 
     // Enable hostfs forwarding.
     //
-    // PRECONDITION: A hostfsd worker must be servicing IKC requests on the host side.
-    // The I/O handler starts the hostfsd worker before the VM boots. If no worker is present,
-    // IKC requests will remain unserviced and callers will block on their pending operations
-    // indefinitely (there is currently no timeout on the pending queue).
+    // A hostfsd worker should service IKC requests on the host side: the I/O handler starts it
+    // before the VM boots. If callers then wait on it without any reply for the stall timeout of
+    // the pending queue, they fail with `EIO` and hostfs operations keep failing until the next
+    // mount, which accepts them again.
+    pending.revive();
     hostfs::enable();
     ::syslog::info!("handle_mount(): mounted hostfs at {}", hostfs::HOSTFS_MOUNT_PATH);
 
