@@ -185,6 +185,7 @@ int main(int argc, const char *argv[])
         test_lchmod();   // requires open(), close(), stat(), link() and unlinkat().
         test_faccessat(); // requires open(), close() and unlinkat().
         test_access();    // requires open(), close() and unlink().
+        test_dirent_streams(true); // requires mkdir(), open(), openat(), dup() and unlinkat().
         assert(fchdir(cwd) == 0);
         assert(close(cwd) == 0);
         errno = 0;
@@ -192,6 +193,7 @@ int main(int argc, const char *argv[])
 
     test_poll_hostfs(); // requires test_umask() to mount hostfs.
     test_dirent();
+    test_dirent_streams(false); // requires mkdir(), open(), openat(), dup() and unlinkat().
     test_getcwd();
     test_chdir(); // requires getcwd().
     test_fchdir();

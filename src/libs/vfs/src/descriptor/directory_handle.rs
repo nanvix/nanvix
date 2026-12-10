@@ -29,7 +29,8 @@ use ::sysapi::fcntl::atflags::AT_FDCWD;
 ///
 /// Stores the resolved path and lazily-loaded directory entries.
 /// Entries are loaded on the first `getdents()` call and returned
-/// in subsequent calls via an internal cursor.
+/// in subsequent calls via an internal cursor. Rewinding the handle
+/// drops them, so that the next call loads them again.
 pub struct DirectoryHandle {
     /// Absolute path of the directory in the VFS.
     path: String,
@@ -56,6 +57,18 @@ impl DirectoryHandle {
     /// Returns the absolute path of this directory.
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// Rewinds the handle to the first entry of the directory.
+    ///
+    /// Drops the cached entries, so that the next read lists the directory
+    /// again and reflects its current contents, as a new open would. Like
+    /// the first read and the other operations on a directory descriptor,
+    /// that read resolves the path stored at open time, so it does not follow
+    /// a rename of the open directory.
+    pub fn rewind(&mut self) {
+        self.entries = None;
+        self.cursor = 0;
     }
 
     /// Returns the next batch of directory entries.

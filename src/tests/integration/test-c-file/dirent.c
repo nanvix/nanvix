@@ -10,8 +10,37 @@
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+// Scratch directory that the directory-stream tests list.
+#define STREAM_DIRNAME "testdir_dirent"
+
+// Files that the scratch directory holds. Each one is named after a lowercase letter, so that a set
+// of them is a bit mask (see stream_file_bit()).
+static const char *const STREAM_FILES[] = {"a", "b", "c"};
+
+// Number of files that the scratch directory holds.
+#define STREAM_FILES_COUNT (sizeof(STREAM_FILES) / sizeof(STREAM_FILES[0]))
+
+// Bit mask of the files that the scratch directory holds.
+#define STREAM_FILES_MASK ((1u << STREAM_FILES_COUNT) - 1)
+
+// Bit of the file "a" (the first one) in a bit mask.
+#define STREAM_FILE_A 0x1u
+
+// Bit of the file "d", which the tests create and remove, in a bit mask.
+#define STREAM_FILE_D 0x8u
 
 //==================================================================================================
 // Standalone Functions
@@ -51,6 +80,208 @@ static void test_readdir(const char *dirname)
     fprintf(stderr, "passed\n");
 }
 
+// Returns the bit of the scratch file named @p name in a bit mask, or zero for "." and "..".
+static unsigned stream_file_bit(const char *name)
+{
+    if ((strcmp(name, ".") == 0) || (strcmp(name, "..") == 0)) {
+        return (0);
+    }
+
+    // Every other entry of the scratch directory is a file named after a lowercase letter.
+    assert((name[0] >= 'a') && (name[0] <= 'z') && (name[1] == '\0'));
+
+    return (1u << (name[0] - 'a'));
+}
+
+// Reads a stream of the scratch directory to its end, and returns the bit mask of its files.
+static unsigned read_stream_files(DIR *dirp)
+{
+    unsigned files = 0;
+    struct dirent *entry = NULL;
+
+    errno = 0;
+    while ((entry = readdir(dirp)) != NULL) {
+        const unsigned bit = stream_file_bit(entry->d_name);
+
+        // No file is listed twice.
+        assert((files & bit) == 0);
+        files |= bit;
+    }
+    assert(errno == 0);
+
+    return (files);
+}
+
+// Creates the file @p name in the scratch directory, which @p dir refers to.
+static void create_stream_file(int dir, const char *name)
+{
+    const int fd = openat(dir, name, O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IWUSR);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+}
+
+// Tests if fdopendir() opens a directory stream that takes over a directory descriptor.
+static void test_fdopendir(void)
+{
+    fprintf(stderr, "testing fdopendir() ... ");
+
+    const int fd = open(STREAM_DIRNAME, O_RDONLY | O_DIRECTORY);
+    assert(fd >= 0);
+
+    DIR *dirp = fdopendir(fd);
+    assert(dirp != NULL);
+    assert(dirfd(dirp) == fd);
+    assert(read_stream_files(dirp) == STREAM_FILES_MASK);
+
+    // Closing the stream closes its descriptor.
+    assert(closedir(dirp) == 0);
+    errno = 0;
+    assert(fcntl(fd, F_GETFD) == -1);
+    assert(errno == EBADF);
+
+    fprintf(stderr, "passed\n");
+}
+
+// Tests if fdopendir() rejects descriptors that are not directories open for reading.
+static void test_fdopendir_errors(void)
+{
+    fprintf(stderr, "testing fdopendir() errors ... ");
+
+    // An invalid descriptor.
+    errno = 0;
+    assert(fdopendir(-1) == NULL);
+    assert(errno == EBADF);
+
+    // A closed descriptor.
+    int fd = open(STREAM_DIRNAME, O_RDONLY | O_DIRECTORY);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    errno = 0;
+    assert(fdopendir(fd) == NULL);
+    assert(errno == EBADF);
+
+    // A directory descriptor that is open for searching only.
+    fd = open(STREAM_DIRNAME, O_SEARCH | O_DIRECTORY);
+    assert(fd >= 0);
+    errno = 0;
+    assert(fdopendir(fd) == NULL);
+    assert(errno == EBADF);
+    assert(close(fd) == 0);
+
+    // A directory descriptor that is open for writing only, if the file system opens one.
+    fd = open(STREAM_DIRNAME, O_WRONLY);
+    if (fd >= 0) {
+        errno = 0;
+        assert(fdopendir(fd) == NULL);
+        assert(errno == EBADF);
+        assert(close(fd) == 0);
+    }
+
+    // A descriptor of a regular file, which stays open.
+    fd = open(STREAM_DIRNAME "/a", O_RDONLY);
+    assert(fd >= 0);
+    errno = 0;
+    assert(fdopendir(fd) == NULL);
+    assert(errno == ENOTDIR);
+    assert(close(fd) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+// Tests if a stream that fdopendir() opens reads from the position of its open file description,
+// which duplicates share and which rewinddir() resets, as CPython's os.listdir(fd) expects.
+static void test_fdopendir_position(void)
+{
+    fprintf(stderr, "testing fdopendir() position ... ");
+
+    const int fd = open(STREAM_DIRNAME, O_RDONLY | O_DIRECTORY);
+    assert(fd >= 0);
+
+    // A stream that reads the directory to its end leaves the shared position there.
+    DIR *dirp = fdopendir(dup(fd));
+    assert(dirp != NULL);
+    assert(read_stream_files(dirp) == STREAM_FILES_MASK);
+    assert(closedir(dirp) == 0);
+    dirp = fdopendir(dup(fd));
+    assert(dirp != NULL);
+    assert(read_stream_files(dirp) == 0);
+
+    // Rewinding a stream rewinds the shared position.
+    rewinddir(dirp);
+    assert(closedir(dirp) == 0);
+    dirp = fdopendir(dup(fd));
+    assert(dirp != NULL);
+    assert(read_stream_files(dirp) == STREAM_FILES_MASK);
+    assert(closedir(dirp) == 0);
+
+    // Seeking the descriptor to its start rewinds the directory too.
+    assert(lseek(fd, 0, SEEK_SET) == 0);
+    dirp = fdopendir(dup(fd));
+    assert(dirp != NULL);
+    assert(read_stream_files(dirp) == STREAM_FILES_MASK);
+    assert(closedir(dirp) == 0);
+
+    assert(close(fd) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+// Tests if rewinddir() restarts a directory stream from the current contents of its directory.
+static void test_rewinddir(void)
+{
+    fprintf(stderr, "testing rewinddir() ... ");
+
+    const int dir = open(STREAM_DIRNAME, O_RDONLY | O_DIRECTORY);
+    assert(dir >= 0);
+    DIR *dirp = opendir(STREAM_DIRNAME);
+    assert(dirp != NULL);
+
+    // A stream that is rewound at its end lists the same files again.
+    assert(read_stream_files(dirp) == STREAM_FILES_MASK);
+    rewinddir(dirp);
+    assert(read_stream_files(dirp) == STREAM_FILES_MASK);
+
+    // A stream that is rewound midway lists every file again.
+    rewinddir(dirp);
+    errno = 0;
+    assert(readdir(dirp) != NULL);
+    rewinddir(dirp);
+    assert(read_stream_files(dirp) == STREAM_FILES_MASK);
+
+    // A rewound stream lists the files that were created and removed before it was rewound.
+    create_stream_file(dir, "d");
+    rewinddir(dirp);
+    assert(read_stream_files(dirp) == (STREAM_FILES_MASK | STREAM_FILE_D));
+    assert(unlinkat(dir, "a", 0) == 0);
+    rewinddir(dirp);
+    assert(read_stream_files(dirp) == ((STREAM_FILES_MASK | STREAM_FILE_D) & ~STREAM_FILE_A));
+
+    // Restore the files of the scratch directory.
+    create_stream_file(dir, "a");
+    assert(unlinkat(dir, "d", 0) == 0);
+
+    assert(closedir(dirp) == 0);
+    assert(close(dir) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+// Tests if a SEEK_CUR seek that overflows the offset of a directory fails with EOVERFLOW.
+static void test_directory_seek_overflow(void)
+{
+    fprintf(stderr, "testing directory lseek() overflow ... ");
+
+    const int fd = open(STREAM_DIRNAME, O_RDONLY | O_DIRECTORY);
+    assert(fd >= 0);
+    assert(lseek(fd, INT64_MAX, SEEK_SET) == INT64_MAX);
+    errno = 0;
+    assert(lseek(fd, 1, SEEK_CUR) == -1);
+    assert(errno == EOVERFLOW);
+    assert(close(fd) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
 // Tests system calls on directory entries.
 void test_dirent(void)
 {
@@ -58,4 +289,33 @@ void test_dirent(void)
 
     test_opendir_closedir(dirname);
     test_readdir(dirname);
+}
+
+// Tests fdopendir(), dirfd(), rewinddir(), and closedir() on a scratch directory that it creates in
+// the working directory, which is on hostfs if @p host is true.
+void test_dirent_streams(bool host)
+{
+    assert(mkdir(STREAM_DIRNAME, S_IRWXU) == 0);
+    const int dir = open(STREAM_DIRNAME, O_RDONLY | O_DIRECTORY);
+    assert(dir >= 0);
+    for (size_t i = 0; i < STREAM_FILES_COUNT; i++) {
+        create_stream_file(dir, STREAM_FILES[i]);
+    }
+
+    test_fdopendir();
+    test_fdopendir_errors();
+    test_fdopendir_position();
+    test_rewinddir();
+
+    // The local file systems do not check seek offsets for overflow.
+    if (host) {
+        test_directory_seek_overflow();
+    }
+
+    // Remove the scratch directory.
+    for (size_t i = 0; i < STREAM_FILES_COUNT; i++) {
+        assert(unlinkat(dir, STREAM_FILES[i], 0) == 0);
+    }
+    assert(close(dir) == 0);
+    assert(unlinkat(AT_FDCWD, STREAM_DIRNAME, AT_REMOVEDIR) == 0);
 }

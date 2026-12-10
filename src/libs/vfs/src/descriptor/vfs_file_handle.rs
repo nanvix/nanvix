@@ -150,6 +150,20 @@ impl VfsFileHandle {
         }
     }
 
+    /// Rewinds a directory handle to the first entry of its directory.
+    ///
+    /// The next read of the directory lists its current contents from the start. Other handles are
+    /// left untouched.
+    pub fn rewind_directory(&mut self) {
+        match self {
+            VfsFileHandle::Directory(directory) => directory.rewind(),
+            // vfsd keeps the listing cursor of a host directory, and hostfsd lists the directory
+            // again when a listing restarts at its first entry.
+            VfsFileHandle::HostFs(handle) if handle.is_dir() => handle.set_readdir_offset(0),
+            _ => {},
+        }
+    }
+
     /// Returns whether this handle can only read.
     ///
     /// Such a handle fails every write with [`Fat32Error::ReadOnly`], whatever the access mode of

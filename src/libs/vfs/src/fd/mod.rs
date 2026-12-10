@@ -1543,6 +1543,11 @@ pub fn vfs_write(fd: c_int, buf: &[u8]) -> Result<c_size_t, Fat32Error> {
 /// are allowed) and stores it in the entry's virtual position tracker. The
 /// underlying backend handle is only synced when the position is within the
 /// file bounds.
+///
+/// Seeking a directory to offset zero with `SEEK_SET` also rewinds it, as on Linux: the next
+/// `getdents` lists the directory from its first entry and reflects its current contents. This is
+/// how `rewinddir()` resets a directory stream. Other seeks of a directory move only its virtual
+/// position.
 pub fn vfs_lseek(fd: c_int, offset: off_t, whence: c_int) -> Result<off_t, Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
@@ -1564,6 +1569,11 @@ pub fn vfs_lseek(fd: c_int, offset: off_t, whence: c_int) -> Result<off_t, Fat32
     }
 
     entry.virtual_pos = new_pos;
+
+    // Seeking a directory to its start rewinds its listing.
+    if whence == file_seek::SEEK_SET && offset == 0 {
+        entry.handle.rewind_directory();
+    }
 
     // Sync the underlying handle when within file bounds.
     if new_pos <= size {

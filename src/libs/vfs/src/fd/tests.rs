@@ -192,6 +192,76 @@ fn devfs_directory() {
     forget_processes(&[pid]);
 }
 
+/// Tests that seeking a directory to its start rewinds its listing, which then reflects the current
+/// entries of the directory, for local and host directories.
+#[test]
+fn directory_seek_to_start_rewinds_listing() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x742b);
+    set_current_process(pid);
+    crate::state::create_mount("/rewind", crate::state::MIN_FAT_SIZE).expect("create mount");
+    let create = |path: &str| {
+        let fd: c_int = vfs_open(path, file_access_mode::O_WRONLY | file_creation_flags::O_CREAT)
+            .expect("create file");
+        vfs_close(fd).expect("close file");
+    };
+    let list = |fd: c_int| -> Vec<String> {
+        let mut names: Vec<String> = vfs_getdents(fd, 64)
+            .expect("getdents")
+            .iter()
+            .map(|dent| {
+                let len: usize = dent
+                    .d_name
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .expect("name end");
+                String::from_utf8(dent.d_name[..len].to_vec()).expect("UTF-8 name")
+            })
+            .collect();
+        names.sort();
+        names
+    };
+
+    create("/rewind/a");
+    let fd: c_int = vfs_open("/rewind", file_access_mode::O_RDONLY).expect("open directory");
+    assert_eq!(list(fd), ["a"]);
+    assert!(list(fd).is_empty(), "the listing should be at its end");
+
+    // Querying the position does not rewind the listing.
+    assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_CUR), Ok(0));
+    assert!(list(fd).is_empty(), "a position query should not rewind the listing");
+
+    // Seeking to the start rewinds the listing, which then includes the entry created since.
+    create("/rewind/b");
+    assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_SET), Ok(0));
+    assert_eq!(list(fd), ["a", "b"]);
+
+    // Duplicates share the listing position.
+    let duplicate: c_int = vfs_dup(fd).expect("duplicate directory");
+    assert!(list(duplicate).is_empty(), "a duplicate should share the listing position");
+    assert_eq!(vfs_lseek(duplicate, 0, file_seek::SEEK_SET), Ok(0));
+    assert_eq!(list(fd), ["a", "b"]);
+    vfs_close(duplicate).expect("close duplicate");
+    vfs_close(fd).expect("close directory");
+
+    // Seeking a host directory to its start resets the listing cursor that vfsd keeps for it.
+    let host: c_int =
+        vfs_alloc_hostfs(77, true, Some(String::from("/host-rewind")), file_access_mode::O_RDONLY)
+            .expect("allocate host directory");
+    assert!(vfs_hostfs_set_readdir_offset(host, 3));
+    assert_eq!(vfs_lseek(host, 0, file_seek::SEEK_CUR), Ok(0));
+    assert_eq!(vfs_hostfs_readdir_offset(host), Some(3));
+    assert_eq!(vfs_lseek(host, 0, file_seek::SEEK_SET), Ok(0));
+    assert_eq!(vfs_hostfs_readdir_offset(host), Some(0));
+    vfs_close(host).expect("close host directory");
+
+    vfs_unlink("/rewind/a").expect("unlink a");
+    vfs_unlink("/rewind/b").expect("unlink b");
+    crate::state::unmount("/rewind").expect("unmount");
+    forget_processes(&[pid]);
+}
+
 /// Tests null-device reads, writes, positioned I/O, and seeks.
 #[test]
 fn null_device_io() {

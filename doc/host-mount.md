@@ -144,7 +144,8 @@ handles. The table:
 - Allocates integer FDs starting at 1 (0 is reserved).
 - Enforces a maximum number of simultaneously open descriptors per guest.
 - Tracks whether each FD refers to a file or directory.
-- Caches directory listings for readdir operations (populated on first access).
+- Caches directory listings for readdir operations (rebuilt whenever a listing starts at its first
+  entry, so a rewound directory lists its current contents).
 - Invalidates directory caches when mutating operations (mkdir, rmdir, unlink, rename) occur.
 
 ### 3.4 Mount Lifecycle
@@ -179,7 +180,7 @@ The following file operations are supported on hostfs-mounted paths (`/mnt/...`)
 | Close          | `close()`                | Releases local and remote FD                                                               |
 | Read           | `read()` / `pread()`     | Positional reads supported; data clamped per IKC round-trip; caller handles short reads    |
 | Write          | `write()` / `pwrite()`   | Positional writes supported; data clamped per IKC round-trip; caller handles short writes  |
-| Seek           | `lseek()`                | `SEEK_SET`, `SEEK_CUR`, `SEEK_END`                                                         |
+| Seek           | `lseek()`                | `SEEK_SET`, `SEEK_CUR`, `SEEK_END`; vfsd serves directory seeks, and `SEEK_SET` 0 rewinds  |
 | Stat           | `fstat()`                | Returns size, mode (POSIX permissions on Unix, synthetic on Windows), and type             |
 | Truncate       | `ftruncate()`            | Truncates to specified length; rejected on directories                                     |
 | Sync           | `fsync()`                | Flushes host-side file buffers                                                             |
