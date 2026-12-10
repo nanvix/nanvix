@@ -10,9 +10,12 @@ SHIM_PACKAGES := \
 
 SHIM_CARGO_PACKAGES := $(foreach p,$(SHIM_PACKAGES),-p $(p))
 
+# Executable of the shim, which containerd names after the runtime (with .exe on Windows).
+SHIM_BINARY := containerd-shim-nanvix-v1$(CARGO_EXE_SUFFIX)
+
 all-nanvix-shim: init
 	$(HOST_CARGO_BUILD_CMD) $(SHIM_CARGO_PACKAGES)
-	$(CP_CMD) $(OBJECTS_DIR)/$(BUILD_MODE)/containerd-shim-nanvix-v1 $(BINARIES_DIR)/containerd-shim-nanvix-v1
+	$(CP_CMD) $(OBJECTS_DIR)/$(BUILD_MODE)/$(SHIM_BINARY) $(BINARIES_DIR)/$(SHIM_BINARY)
 
 check-nanvix-shim:
 	@$(HOST_CARGO_CHECK_CMD) $(SHIM_CARGO_PACKAGES)
@@ -33,7 +36,7 @@ format-check-nanvix-shim:
 
 clean-nanvix-shim:
 	$(HOST_CARGO_CLEAN_CMD) $(SHIM_CARGO_PACKAGES)
-	$(RM_CMD) $(BINARIES_DIR)/containerd-shim-nanvix-v1
+	$(RM_CMD) $(BINARIES_DIR)/$(SHIM_BINARY)
 
 rust-lint-nanvix-shim:
 	$(HOST_CARGO_CLIPPY_CMD) --tests $(SHIM_CARGO_PACKAGES) --fix --allow-dirty --allow-no-vcs

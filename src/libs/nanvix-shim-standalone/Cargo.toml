@@ -27,11 +27,13 @@ tokio = { workspace = true, features = [
     "macros",
 ] }
 serde_json = { workspace = true, features = ["std"] }
-tempfile = { workspace = true }
 portpicker = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["signal", "process", "mount"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 serde_json = { workspace = true, features = ["std"] }

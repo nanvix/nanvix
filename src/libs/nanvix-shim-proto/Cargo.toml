@@ -18,7 +18,6 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 containerd-shim-protos = { workspace = true }
 log = { workspace = true }
-env_logger = { workspace = true }
 oci-spec = { workspace = true }
 protobuf = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
@@ -28,6 +27,13 @@ tokio = { workspace = true, features = ["macros", "signal", "sync"] }
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["signal", "process"] }
 libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

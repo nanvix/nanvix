@@ -346,6 +346,7 @@ windows = { version = "0.101", features = [
         "Win32_System_SystemInformation",
         "Win32_System_Threading",
 ] }
+windows-sys = "0.61.2"
 
 [profile.dev]
 opt-level = 3

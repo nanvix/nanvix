@@ -12,8 +12,6 @@ license-file.workspace = true
 
 [dependencies]
 oci-spec = { workspace = true }
-anyhow = { workspace = true }
-log = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
