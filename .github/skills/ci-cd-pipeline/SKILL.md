@@ -109,6 +109,16 @@ missing from it), `z.py` restores the file and fails. Local builds do not refres
 after rebasing a new crate across a release bump, run `cargo update --workspace` (or set the same
 variable).
 
+The Linux source check, lint, verify, build, and test jobs of `ci.yml` run in the CI container
+image `ghcr.io/nanvix/ci:ubuntu-24.04`, built from `docker/ci/Dockerfile`. It preinstalls the
+system packages, the Python requirements, and the Rust toolchain that `rust-toolchain` pins, with
+every component and target that it lists plus `rustfmt` and `clippy`; its build fails if rustup
+would still have to download something for `rust-toolchain`, as it would otherwise do in every
+job. `ci-container.yml` only builds the image on pull requests that change it or its inputs (such
+as `rust-toolchain`), and publishes it on pushes to `dev`, weekly, and on manual runs. Pull
+requests and the merge queue therefore run in the published image: until such a change reaches
+`dev`, their jobs download what that image lacks.
+
 > **Note:** `ci.yml` also checks, lints, verifies, builds, and unit tests Nanvix on Windows runners,
 > and its `windows-integration-test` job runs the integration and POSIX C suites in standalone mode
 > under the Windows Hypervisor Platform (WHP). That job first boots a guest to probe WHP, and fails
