@@ -398,6 +398,14 @@ expected_exit_code = 0
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
+name = "posix/test-c-pthread-atfork"
+program = "./bin/test-c-pthread-atfork.initrd"
+extra_nanvixd_args = "-ramfs ./bin/posix-tests-ramfs-test-c-pthread-atfork.img"
+expected_exit_code = 0
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
 name = "posix/test-c-pthread-kill"
 program = "./bin/test-c-pthread-kill.initrd"
 expected_exit_code = 0

@@ -112,7 +112,8 @@ pub(crate) mod rpc;
 pub(crate) mod fork_gate;
 
 /// Handlers that keep the process-wide locks of the library consistent across `fork()`. The order
-/// in which they run issues no kernel calls, so it is host-testable.
+/// in which they run, and the table of `pthread_atfork()`, issue no kernel calls, so they are
+/// host-testable.
 #[cfg(any(feature = "syscall", test))]
 pub(crate) mod fork_handlers;
 

@@ -133,6 +133,7 @@ functions = [
     "pthread_setcancelstate",
     "pthread_setcanceltype",
     "pthread_testcancel",
+    "pthread_atfork",
 ]
 
 [[sections]]
