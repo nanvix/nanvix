@@ -292,6 +292,34 @@ thread_local! {
 // Structures (Linux/KVM only)
 //==================================================================================================
 
+/// Timer thread of the guest profiler, which is stopped and joined when the guard is dropped.
+///
+/// The timer signals the vCPU thread through its `pthread_t`, which is valid only until that thread
+/// exits. The run loop holds this guard, so the timer stops before the run loop returns, whether it
+/// completes, fails, or unwinds.
+#[cfg(target_os = "linux")]
+struct ProfilerTimerGuard {
+    /// Asks the timer thread to stop.
+    stop: Arc<AtomicBool>,
+    /// Timer thread, if the guest profiler runs.
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ProfilerTimerGuard {
+    fn drop(&mut self) {
+        // Relaxed ordering is sufficient here because join() provides the necessary
+        // synchronization barrier, and a stray SIGUSR2 after the flag is set is harmless (the
+        // no-op handler runs).
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take()
+            && let Err(e) = t.join()
+        {
+            warn!("profiler timer thread panicked: {:?}", e);
+        }
+    }
+}
+
 /// Clears the thread-local KVM immediate-exit pointer when the vCPU run loop exits.
 #[cfg(target_os = "linux")]
 struct KvmImmediateExitGuard;
@@ -857,6 +885,11 @@ impl Vmm {
         } else {
             None
         };
+        // Stop and join the timer on every way out of this function, while this thread still runs.
+        let _profiler_timer: ProfilerTimerGuard = ProfilerTimerGuard {
+            stop: profiler_stop,
+            thread: profiler_thread,
+        };
 
         let result = loop {
             // Check shutdown flag before entering KVM_RUN, and blocking indefinitely.
@@ -998,18 +1031,6 @@ impl Vmm {
                 },
             }
         };
-
-        // Stop profiler timer. Relaxed ordering is sufficient here because join() provides the
-        // necessary synchronization barrier, and a stray SIGUSR2 after the flag is set is harmless
-        // (the no-op handler runs, and the SHUTDOWN check prevents re-entering the loop). The timer
-        // thread is joined while still inside run() (the vCPU thread), so vcpu_tid remains valid
-        // until after join() completes.
-        profiler_stop.store(true, Ordering::Relaxed);
-        if let Some(t) = profiler_thread
-            && let Err(e) = t.join()
-        {
-            warn!("profiler timer thread panicked: {:?}", e);
-        }
 
         // Record guest vs exit-handling time breakdown.
         #[cfg(feature = "profile-time")]
