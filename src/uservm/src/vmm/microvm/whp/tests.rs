@@ -177,6 +177,7 @@ fn snapshot_vmm_args(
         stderr: Box::new(::std::io::sink()),
         restoring_from_snapshot: true,
         ikc_pending: Arc::new(AtomicBool::new(false)),
+        shutdown: ShutdownRequest::default(),
         #[cfg(feature = "gdb")]
         gdb_port: None,
         #[cfg(feature = "profile-time")]

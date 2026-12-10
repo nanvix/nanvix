@@ -88,6 +88,8 @@ use crate::{
     },
     vmm::{
         MicroVmArgs,
+        ShutdownRequest,
+        ShutdownRequested,
         StdinFn,
         StdoutFn,
         VcpuThread,
@@ -98,6 +100,7 @@ use crate::{
 };
 use ::anyhow::Result;
 use ::log::{
+    debug,
     error,
     trace,
     warn,
@@ -135,6 +138,7 @@ use ::sys::{
     mm::Address,
 };
 use ::tokio::{
+    runtime::Handle,
     sync::{
         Mutex,
         MutexGuard,
@@ -142,6 +146,11 @@ use ::tokio::{
         mpsc::{
             Receiver,
             Sender,
+            error::{
+                SendError,
+                TryRecvError,
+                TrySendError,
+            },
         },
     },
     task::JoinHandle,
@@ -344,11 +353,15 @@ impl UserVm {
         let sg_bulk_registry: Arc<Mutex<SgBulkRegistry>> =
             Arc::new(Mutex::new(SgBulkRegistry::default()));
 
+        // Request to stop the vCPU. The I/O functions share it, so that they stop waiting on their
+        // channels once the vCPU is asked to stop, for instance because this task was aborted.
+        let shutdown: ShutdownRequest = ShutdownRequest::default();
+
         // Move the stdout sender out of args so no extra clone keeps the
         // data_rx channel alive after the VMM thread finishes.
         // Output function used for emulating I/O port writes.
         let vmm_stdout_fn: Box<StdoutFn> =
-            output_fn(args.vcpu_thread_stdout_tx, sg_bulk_registry.clone());
+            output_fn(args.vcpu_thread_stdout_tx, sg_bulk_registry.clone(), shutdown.clone());
 
         // Input function used for emulating I/O port reads.
         let ikc_pending: std::sync::Arc<std::sync::atomic::AtomicBool> =
@@ -358,6 +371,7 @@ impl UserVm {
             args.counters.clone(),
             ikc_pending.clone(),
             sg_bulk_registry,
+            shutdown.clone(),
         );
 
         #[cfg(feature = "profile-time")]
@@ -377,6 +391,7 @@ impl UserVm {
             ramfs_filename: args.ramfs_filename.clone(),
             restoring_from_snapshot: args.snapshot_path.is_some(),
             ikc_pending: ikc_pending.clone(),
+            shutdown,
             #[cfg(feature = "gdb")]
             gdb_port: args.gdb_port,
             #[cfg(feature = "profile-time")]
@@ -897,6 +912,7 @@ fn is_windows_named_pipe(path: &str) -> bool {
 /// - `input_queue` - Channel used to receive emulated port-I/O requests originating from the host
 ///   I/O handler.
 /// - `counters` - Shared counters for tracking message flow across threads.
+/// - `shutdown` - Request to stop the vCPU, which ends the wait for a message.
 ///
 /// # Returns
 ///
@@ -907,6 +923,7 @@ fn build_input_fn(
     counters: MessageCounters,
     ikc_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     sg_bulk_registry: Arc<Mutex<SgBulkRegistry>>,
+    shutdown: ShutdownRequest,
 ) -> Box<StdinFn> {
     // Input function used for emulating I/O port reads.
     let input = move |guest: &Arc<Mutex<Guest>>,
@@ -924,7 +941,7 @@ fn build_input_fn(
             anyhow::bail!(reason);
         }
 
-        match input_queue.blocking_recv() {
+        match receive_frame(&mut input_queue, &shutdown)? {
             Some(transfer) => {
                 match transfer {
                     IkcFrame::Message(mut msg) => {
@@ -1061,6 +1078,8 @@ fn build_input_fn(
 ///
 /// - `queue` - Channel used to forward transfers emitted by the virtual machine to the Linux
 ///   daemon.
+/// - `sg_bulk_registry` - Registry of the pending scatter/gather pull requests.
+/// - `shutdown` - Request to stop the vCPU, which ends the wait for room in `queue`.
 ///
 /// # Returns
 ///
@@ -1069,6 +1088,7 @@ fn build_input_fn(
 fn output_fn(
     queue: Sender<IkcFrame>,
     sg_bulk_registry: Arc<Mutex<SgBulkRegistry>>,
+    shutdown: ShutdownRequest,
 ) -> Box<StdoutFn> {
     // Output function used for emulating I/O port writes.
     let output = move |vm: &Arc<Mutex<VirtualMemory>>, envelope: &VmBusMessage| -> Result<()> {
@@ -1097,11 +1117,7 @@ fn output_fn(
                 };
 
                 trace!("output(): forwarding message to system VM");
-                if let Err(e) = queue.blocking_send(IkcFrame::Message(message)) {
-                    let reason: String = format!("failed to send message: {e:?}");
-                    error!("output(): {reason}");
-                    anyhow::bail!(reason);
-                }
+                forward_frame(&queue, &shutdown, IkcFrame::Message(message), "message")?;
 
                 trace!("output(): message forwarded to system VM");
             },
@@ -1129,11 +1145,7 @@ fn output_fn(
                 let bulk: DataChunk = DataChunk::new(header, data);
 
                 trace!("output(): forwarding data chunk transfer ({data_len} bytes)");
-                if let Err(e) = queue.blocking_send(IkcFrame::Bulk(bulk)) {
-                    let reason: String = format!("failed to send data chunk transfer: {e:?}");
-                    error!("output(): {reason}");
-                    anyhow::bail!(reason);
-                }
+                forward_frame(&queue, &shutdown, IkcFrame::Bulk(bulk), "data chunk transfer")?;
             },
             VmBusMessageKind::GuestSgBulk => {
                 let (sg_bulk, first_valid_transfer_id): (ValidatedSgBulk, u32) = {
@@ -1187,12 +1199,12 @@ fn output_fn(
                             sg_bulk.total_len,
                             sg_bulk.segments.len()
                         );
-                        if let Err(e) = queue.blocking_send(IkcFrame::Bulk(bulk)) {
-                            let reason: String =
-                                format!("failed to send scatter/gather transfer: {e:?}");
-                            error!("output(): {reason}");
-                            anyhow::bail!(reason);
-                        }
+                        forward_frame(
+                            &queue,
+                            &shutdown,
+                            IkcFrame::Bulk(bulk),
+                            "scatter/gather transfer",
+                        )?;
                     },
                     GuestSgBulkKind::Pull => {
                         let pending: PendingSgPull = PendingSgPull {
@@ -1223,12 +1235,14 @@ fn output_fn(
                              (transfer_id={transfer_id}, len={})",
                             sg_bulk.total_len
                         );
-                        if let Err(e) = queue.blocking_send(IkcFrame::Bulk(bulk)) {
+                        if let Err(error) = forward_frame(
+                            &queue,
+                            &shutdown,
+                            IkcFrame::Bulk(bulk),
+                            "scatter/gather pull request",
+                        ) {
                             sg_bulk_registry.blocking_lock().remove(transfer_id);
-                            let reason: String =
-                                format!("failed to send scatter/gather pull request: {e:?}");
-                            error!("output(): {reason}");
-                            anyhow::bail!(reason);
+                            return Err(error);
                         }
                     },
                 }
@@ -1249,6 +1263,97 @@ fn output_fn(
     };
 
     Box::new(output)
+}
+
+///
+/// # Description
+///
+/// Forwards a frame emitted by the virtual machine, unless the vCPU is asked to stop while it waits
+/// for room in the channel.
+///
+/// The channel has room most of the time, so the frame is first sent without waiting. Otherwise,
+/// the vCPU waits for room, which the receiver may never make, for instance if it is kept but no
+/// longer drained once the task that supervises the virtual machine was aborted. The calling
+/// thread must have entered the runtime, as the vCPU thread does.
+///
+/// # Parameters
+///
+/// - `queue` - Channel to which the frame is forwarded.
+/// - `shutdown` - Request to stop the vCPU, which ends the wait for room.
+/// - `frame` - Frame to forward.
+/// - `description` - Description of the frame, for the logs.
+///
+/// # Returns
+///
+/// On success, returns empty. On failure, returns an error: the channel is closed, or the vCPU was
+/// asked to stop ([`ShutdownRequested`]) before the channel had room, in which case the frame is
+/// dropped.
+///
+fn forward_frame(
+    queue: &Sender<IkcFrame>,
+    shutdown: &ShutdownRequest,
+    frame: IkcFrame,
+    description: &str,
+) -> Result<()> {
+    let sent: ::std::result::Result<(), SendError<IkcFrame>> = match queue.try_send(frame) {
+        Ok(()) => Ok(()),
+        Err(TrySendError::Closed(frame)) => Err(SendError(frame)),
+        Err(TrySendError::Full(frame)) => {
+            let Some(sent) =
+                Handle::current().block_on(shutdown.unless_requested(queue.send(frame)))
+            else {
+                debug!("output(): dropping {description}, as the vCPU was asked to stop");
+                return Err(ShutdownRequested.into());
+            };
+            sent
+        },
+    };
+    if let Err(error) = sent {
+        let reason: String = format!("failed to send {description}: {error:?}");
+        error!("output(): {reason}");
+        anyhow::bail!(reason);
+    }
+    Ok(())
+}
+
+///
+/// # Description
+///
+/// Receives the next frame destined for the virtual machine, unless the vCPU is asked to stop while
+/// it waits for one.
+///
+/// The guest reads a frame only once it is told that one is available, which happens after the
+/// frame is queued, so the frame is first received without waiting. If none is queued, as when the
+/// guest was restored from a snapshot taken while it had frames to read, the vCPU waits for the
+/// next one, which may never come, for instance once the task that supervises the virtual machine
+/// was aborted. The calling thread must have entered the runtime, as the vCPU thread does.
+///
+/// # Parameters
+///
+/// - `queue` - Channel from which the frame is received.
+/// - `shutdown` - Request to stop the vCPU, which ends the wait for a frame.
+///
+/// # Returns
+///
+/// On success, returns the frame, or `None` if the channel is closed. On failure, returns
+/// [`ShutdownRequested`]: the vCPU was asked to stop before a frame came.
+///
+fn receive_frame(
+    queue: &mut Receiver<IkcFrame>,
+    shutdown: &ShutdownRequest,
+) -> ::std::result::Result<Option<IkcFrame>, ShutdownRequested> {
+    match queue.try_recv() {
+        Ok(frame) => Ok(Some(frame)),
+        Err(TryRecvError::Disconnected) => Ok(None),
+        Err(TryRecvError::Empty) => {
+            let received: Option<Option<IkcFrame>> =
+                Handle::current().block_on(shutdown.unless_requested(queue.recv()));
+            received.ok_or_else(|| {
+                debug!("input(): stopped waiting for a frame, as the vCPU was asked to stop");
+                ShutdownRequested
+            })
+        },
+    }
 }
 
 //==================================================================================================

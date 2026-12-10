@@ -15,15 +15,18 @@ use super::target::{
     NanvixTarget,
     configure_guest_debug,
 };
-use crate::vmm::microvm::{
-    InteriorMicroVmHandle,
-    SHUTDOWN,
-    kvm::{
-        vcpu::{
-            VirtualProcessor,
-            VirtualProcessorExitContext,
+use crate::vmm::{
+    ShutdownRequested,
+    microvm::{
+        InteriorMicroVmHandle,
+        SHUTDOWN,
+        kvm::{
+            vcpu::{
+                VirtualProcessor,
+                VirtualProcessorExitContext,
+            },
+            vmem::VirtualMemory,
         },
-        vmem::VirtualMemory,
     },
 };
 use ::anyhow::Result;
@@ -182,17 +185,23 @@ impl run_blocking::BlockingEventLoop for NanvixEventLoop {
                 },
                 VirtualProcessorExitContext::Pmio(access) => {
                     // Handle I/O, then re-insert the breakpoint and continue.
-                    let exit_status = target
+                    let exit_status = match target
                         .inner
                         .blocking_lock()
                         .emulator_mut()
                         .handle_pmio_access(&access)
-                        .map_err(|e| {
+                    {
+                        Ok(exit_status) => exit_status,
+                        Err(e) if e.is::<ShutdownRequested>() => {
+                            return Ok(run_blocking::Event::TargetStopped(shutdown_stop_reason()));
+                        },
+                        Err(e) => {
                             error!("gdb: emulator failed on PMIO during bp step-over: {e:?}");
-                            run_blocking::WaitForStopReasonError::Target(
+                            return Err(run_blocking::WaitForStopReasonError::Target(
                                 "emulator PMIO handling failed",
-                            )
-                        })?;
+                            ));
+                        },
+                    };
                     if let Some(status) = exit_status
                         && status != ::config::microvm::DEFAULT_VMM_PAUSE_CMD
                         && status != ::config::microvm::DEFAULT_VMM_SNAPSHOT_CMD
@@ -292,17 +301,23 @@ impl run_blocking::BlockingEventLoop for NanvixEventLoop {
                 },
                 VirtualProcessorExitContext::Pmio(access) => {
                     // Emulate the port I/O access (stdout, stdin, VMM commands) and resume.
-                    let exit_status = target
+                    let exit_status = match target
                         .inner
                         .blocking_lock()
                         .emulator_mut()
                         .handle_pmio_access(&access)
-                        .map_err(|e| {
+                    {
+                        Ok(exit_status) => exit_status,
+                        Err(e) if e.is::<ShutdownRequested>() => {
+                            return Ok(run_blocking::Event::TargetStopped(shutdown_stop_reason()));
+                        },
+                        Err(e) => {
                             error!("gdb: emulator failed on PMIO: {e:?}");
-                            run_blocking::WaitForStopReasonError::Target(
+                            return Err(run_blocking::WaitForStopReasonError::Target(
                                 "emulator PMIO handling failed",
-                            )
-                        })?;
+                            ));
+                        },
+                    };
                     match exit_status {
                         Some(status)
                             if status != ::config::microvm::DEFAULT_VMM_PAUSE_CMD
@@ -343,10 +358,17 @@ impl run_blocking::BlockingEventLoop for NanvixEventLoop {
 /// ends the session, if the signal asked the vCPU to stop, and as interrupted otherwise.
 fn interrupted_stop_reason() -> SingleThreadStopReason<u64> {
     if SHUTDOWN.with(|shutdown| shutdown.load(::std::sync::atomic::Ordering::SeqCst)) {
-        SingleThreadStopReason::Terminated(Signal::SIGKILL)
+        shutdown_stop_reason()
     } else {
         SingleThreadStopReason::Signal(Signal::SIGINT)
     }
+}
+
+/// Returns why the guest stopped once the vCPU was asked to stop, for instance while a port I/O
+/// access of the guest waited on its channel: the guest is reported as killed, which ends the
+/// session.
+fn shutdown_stop_reason() -> SingleThreadStopReason<u64> {
+    SingleThreadStopReason::Terminated(Signal::SIGKILL)
 }
 
 //==================================================================================================

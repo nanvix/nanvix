@@ -16,6 +16,12 @@ use ::log::{
 };
 use ::std::{
     any::Any,
+    error::Error,
+    fmt::{
+        self,
+        Display,
+        Formatter,
+    },
     io,
     panic::{
         self,
@@ -76,7 +82,7 @@ type ShutdownFn = dyn FnOnce() + Send + 'static;
 /// blocking task cannot be aborted once it runs, the runtime waits for it when it shuts down, and
 /// it holds a thread of the pool for as long as the virtual machine runs. The thread enters the
 /// runtime, so that the vCPU can still wait for asynchronous operations, for instance through
-/// `Handle::current().block_on()`, `blocking_lock()`, or `blocking_send()`.
+/// `Handle::current().block_on()` or `blocking_lock()`.
 ///
 /// The exit status of the vCPU is reported through a oneshot channel. If this handle is dropped
 /// before the vCPU reports its exit status, for instance because the task that supervises the
@@ -97,8 +103,9 @@ pub struct VcpuThread {
 /// Request to stop the vCPU of a virtual machine, which the vCPU can wait for.
 ///
 /// The request is sticky, so the vCPU observes it even if it checks or waits for it later. A paused
-/// vCPU waits for it besides a command of the orchestrator, which may never come, for instance once
-/// the task that supervises the virtual machine was aborted.
+/// vCPU waits for it besides a command of the orchestrator, and a vCPU that forwards I/O of the
+/// guest waits for it besides room in, or a frame from, an I/O channel. Either may never come, for
+/// instance once the task that supervises the virtual machine was aborted.
 ///
 #[derive(Clone, Default)]
 pub struct ShutdownRequest {
@@ -114,6 +121,17 @@ struct ShutdownRequestState {
     /// Wakes the tasks that wait for the request.
     waiters: ::tokio::sync::Notify,
 }
+
+///
+/// # Description
+///
+/// Error of an operation of the vCPU that stopped waiting because the vCPU was asked to stop (see
+/// [`ShutdownRequest`]).
+///
+/// The run loops of the VMM handle it as the shutdown request it stems from, not as a failure.
+///
+#[derive(Debug)]
+pub struct ShutdownRequested;
 
 //==================================================================================================
 // Implementations
@@ -264,6 +282,14 @@ impl ShutdownRequest {
         }
     }
 }
+
+impl Display for ShutdownRequested {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("shutdown requested")
+    }
+}
+
+impl Error for ShutdownRequested {}
 
 impl Drop for VcpuThread {
     fn drop(&mut self) {
