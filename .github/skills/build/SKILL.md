@@ -59,6 +59,7 @@ Set these as environment variables or pass them after `--` in the `z` command:
 |                  | `info`, `warn`,          |                 |
 |                  | `error`, `panic`         |                 |
 | `PROFILER`       | `yes`, `no`              | `no`            |
+| `GDB`            | `yes`, `no` (Linux only) | `no`            |
 
 In release builds (`RELEASE=yes`), `LOG_LEVEL` defaults to `error`.
 

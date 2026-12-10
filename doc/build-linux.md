@@ -73,6 +73,7 @@ Available build parameters:
 
 | Parameter   | Default   | Values                                             |
 | ----------- | --------- | -------------------------------------------------- |
+| `GDB`       | `no`      | `yes`, `no` (see [GDB Remote Debugging](gdb.md))   |
 | `LOG_LEVEL` | `trace`   | `trace`, `debug`, `info`, `warn`, `error`, `panic` |
 | `MACHINE`   | `microvm` | `microvm`                                          |
 | `PROFILER`  | `no`      | `yes`, `no`                                        |

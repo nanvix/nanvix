@@ -22,6 +22,9 @@ export TIMEOUT ?= 600
 # Enable Microvm profiler?
 export PROFILER ?= no
 
+# Enable the GDB server of uservm and nanvixd? It needs KVM, so it is available on Linux only.
+export GDB ?= no
+
 # Target Host CPU
 export HOST_CPU ?=
 
@@ -56,6 +59,10 @@ else
   IS_WINDOWS :=
   export HOST_BIN_EXT := elf
   export CARGO_EXE_SUFFIX :=
+endif
+
+ifeq ($(IS_WINDOWS)$(GDB),yesyes)
+$(error GDB=yes is not supported on Windows: the GDB server needs KVM)
 endif
 
 #===================================================================================================
@@ -575,6 +582,7 @@ help:
 	@echo "  run      Run system in release mode"
 	@echo ""
 	@echo "Build Parameters (override with VAR=value, see Parameter Values section below)"
+	@echo "  GDB              Enable the GDB server, Linux only (default: $(GDB))"
 	@echo "  LOG_LEVEL        Logging verbosity (default: $(LOG_LEVEL))"
 	@echo "  MACHINE          Target machine type (default: $(MACHINE))"
 	@echo "  MAKE_NO_PRINT    Suppress directory printing in recursive make (default: $(MAKE_NO_PRINT))"
@@ -593,6 +601,7 @@ help:
 	@echo "  RELEASE         yes, no"
 	@echo "  LOG_LEVEL       trace, debug, info, warn, error, panic"
 	@echo "  PROFILER        yes, no"
+	@echo "  GDB             yes, no"
 	@echo "  MAKE_NO_PRINT   yes, no"
 
 # Verifies all Verus-annotated crates.
@@ -662,6 +671,8 @@ ifneq ($(strip $(filter $(MACHINE),microvm)),)
 rust-lint-check: rust-lint-check-host-binaries rust-lint-check-host-rlibs rust-lint-check-nanvixd rust-lint-check-uservm rust-lint-check-nanvix-test
 ifneq ($(IS_WINDOWS),yes)
 rust-lint-check: rust-lint-check-nanvix-shim
+# Lint the GDB server even when GDB=no, so that it does not break unnoticed.
+rust-lint-check: rust-lint-check-uservm-gdb rust-lint-check-nanvixd-gdb
 endif
 endif
 
@@ -1072,6 +1083,8 @@ ifeq ($(IS_WINDOWS),yes)
 run-unit-tests: test-uservm test-nanvix-test test-host-rlib-build-utils test-host-rlib-networkd
 else
 run-unit-tests: test-host-rlibs test-nanvix-shim
+# Test the GDB server even when GDB=no, so that it does not break unnoticed.
+run-unit-tests: test-uservm-gdb
 endif
 endif
 

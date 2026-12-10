@@ -10,14 +10,17 @@ Refer to `doc/gdb.md` for the user-facing documentation.
 
 ## Prerequisites
 
-- Nanvix built with the `gdb` Cargo feature. At the crate level, `gdb` requires `microvm`.
+- Nanvix built with the `gdb` Cargo feature (`GDB=yes`). At the crate level, `gdb` requires
+  `microvm`.
 - A GDB client with x86_64 target support (`gdb-multiarch` or `x86_64-elf-gdb`).
 
 ## Build
 
 ```bash
-./z build -- all
+./z build -- all GDB=yes
 ```
+
+`GDB=yes` enables the `gdb` feature of `uservm` and `nanvixd`. The make rules reject it on Windows.
 
 ## Launch
 
@@ -120,3 +123,15 @@ launched from the project directory.
 - Server runs synchronously in the vCPU thread (KVM register ioctls are thread-specific).
 - Software breakpoints patch guest memory with `INT3` (0xCC); KVM delivers `VcpuExit::Debug`.
 - At the crate level, `gdb` requires `microvm` through its feature dependency.
+
+## Testing
+
+- Builds leave the GDB server out unless `GDB=yes`, but on Linux, `lint-check` runs
+  `rust-lint-check-uservm-gdb` and `rust-lint-check-nanvixd-gdb`, and `run-unit-tests` runs
+  `test-uservm-gdb`, so CI lints and tests the `gdb` feature anyway.
+- `test-uservm-gdb` runs only the uservm tests with `gdb` in their names, since most other tests of
+  the KVM backend need a KVM device. Tests of the GDB server (such as
+  `vmm/microvm/gdb/event_loop/tests.rs`) must not need one either: the CI build jobs, which run
+  them, have none.
+- How a shutdown ends a session with a real GDB client needs a manual check on a Linux host with
+  KVM; `doc/gdb.md` ("Testing the GDB Server") describes it.
