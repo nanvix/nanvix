@@ -136,5 +136,31 @@ class RunBenchmarkTest(unittest.TestCase):
         self.assertEqual(records, PERF_TIMINGS_RECORD + "\n")
 
 
+class ReadBaselineMovingMedianTest(unittest.TestCase):
+    """Tests for the moving median of the baseline p50 values."""
+
+    def test_lines_without_p50_do_not_shrink_the_window(self) -> None:
+        # The last two rows sit in a conflict block. The window must hold the last 20 values
+        # (6 to 25), not the 17 values of the last 20 lines.
+        lines = ["commit,p50,p95,p99"]
+        lines += [f"c{n},{n},{n},{n}" for n in range(1, 24)]
+        lines += [
+            "<<<<<<< Updated upstream",
+            "c24,24,24,24",
+            "=======",
+            "c25,25,25,25",
+            ">>>>>>> Stashed changes",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "baseline.csv"
+            path.write_text("\n".join(lines) + "\n")
+
+            median = benchmark._read_baseline_moving_median(
+                "boot-time", str(path), window=20
+            )
+
+        self.assertEqual(median, 15.5)
+
+
 if __name__ == "__main__":
     unittest.main()
