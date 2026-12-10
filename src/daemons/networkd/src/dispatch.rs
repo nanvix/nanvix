@@ -15,7 +15,10 @@ use ::net_backend::{
     error::NetError,
 };
 use ::sys::{
-    error::ErrorCode,
+    error::{
+        Error,
+        ErrorCode,
+    },
     ipc::{
         Message,
         MessageReceiver,
@@ -31,12 +34,16 @@ use ::syscall::{
     SOCKET_FD_BASE,
     SystemCallMessage,
     SystemCallMessageKind,
+    netinet::in_::Protocol,
     poll::socket_message::{
         PollSocketRequest,
         PollSocketResponse,
     },
     sys::socket::{
+        AddressFamily,
+        Shutdown,
         SocketAddr,
+        SocketType,
         message::{
             AcceptSocketRequest,
             AcceptSocketResponse,
@@ -318,9 +325,41 @@ fn build_error(tid: ThreadIdentifier, error: ErrorCode) -> Message {
     )
 }
 
+///
+/// # Description
+///
+/// Combines the decoded domain, type, and protocol of a socket creation request.
+///
+/// # Parameters
+///
+/// - `domain`: Decoded communication domain.
+/// - `typ`: Decoded socket type.
+/// - `protocol`: Decoded protocol.
+///
+/// # Returns
+///
+/// On success, this function returns the domain, type, and protocol. On failure, it returns the
+/// error of the first field that the guest did not encode correctly.
+///
+fn decode_socket_arguments(
+    domain: Result<AddressFamily, Error>,
+    typ: Result<SocketType, Error>,
+    protocol: Result<Protocol, Error>,
+) -> Result<(AddressFamily, SocketType, Protocol), Error> {
+    Ok((domain?, typ?, protocol?))
+}
+
 fn do_socket(backend: &NetBackend, tid: ThreadIdentifier, request: CreateSocketRequest) -> Message {
     trace!("networkd::socket(): tid={tid:?}, request={request:?}");
-    match backend.socket(request.domain, request.typ, request.protocol) {
+    let (domain, typ, protocol): (AddressFamily, SocketType, Protocol) =
+        match decode_socket_arguments(request.domain(), request.typ(), request.protocol()) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                error!("networkd::socket(): {error:?} (tid={tid:?})");
+                return build_error(tid, error.code);
+            },
+        };
+    match backend.socket(domain, typ, protocol) {
         Ok(sockfd) => CreateSocketResponse::build(tid, to_guest_fd(sockfd)),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
@@ -351,7 +390,15 @@ fn do_socketpair(
     request: CreateSocketPairRequest,
 ) -> Message {
     trace!("networkd::socketpair(): tid={tid:?}, request={request:?}");
-    match backend.socketpair(request.domain, request.typ, request.protocol) {
+    let (domain, typ, protocol): (AddressFamily, SocketType, Protocol) =
+        match decode_socket_arguments(request.domain(), request.typ(), request.protocol()) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                error!("networkd::socketpair(): {error:?} (tid={tid:?})");
+                return build_error(tid, error.code);
+            },
+        };
+    match backend.socketpair(domain, typ, protocol) {
         Ok((fd0, fd1)) => CreateSocketPairResponse::build(tid, to_guest_fd(fd0), to_guest_fd(fd1)),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
@@ -482,7 +529,14 @@ fn do_shutdown(
     request: ShutdownSocketRequest,
 ) -> Message {
     trace!("networkd::shutdown(): tid={tid:?}, request={request:?}");
-    match backend.shutdown(to_host_fd(request.sockfd), request.how) {
+    let how: Shutdown = match request.how() {
+        Ok(how) => how,
+        Err(error) => {
+            error!("networkd::shutdown(): {error:?} (tid={tid:?})");
+            return build_error(tid, error.code);
+        },
+    };
+    match backend.shutdown(to_host_fd(request.sockfd), how) {
         Ok(()) => ShutdownSocketResponse::build(tid),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
@@ -565,3 +619,10 @@ fn do_recvfrom(
         Err(NetError::Errno(code)) => (build_error(tid, code), Vec::new()),
     }
 }
+
+//==================================================================================================
+// Unit Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;
