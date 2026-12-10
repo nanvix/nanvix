@@ -1062,6 +1062,9 @@ standalone-images-clean:
 test:
 	@$(MAKE) run-unit-tests
 ifneq ($(strip $(filter $(MACHINE),microvm)),)
+ifneq ($(IS_WINDOWS),yes)
+	@$(MAKE) test-uservm
+endif
 	@$(MAKE) run-kernel-tests
 	@$(MAKE) run-smoke-test
 	@$(MAKE) run-nanvix-tests
@@ -1082,8 +1085,10 @@ run-unit-tests: test-nanvix-bench test-nanvixd
 ifeq ($(IS_WINDOWS),yes)
 run-unit-tests: test-uservm test-nanvix-test test-host-rlib-build-utils test-host-rlib-networkd
 else
-run-unit-tests: test-host-rlibs test-nanvix-shim
-# Test the GDB server even when GDB=no, so that it does not break unnoticed.
+run-unit-tests: test-host-rlibs test-nanvix-shim test-nanvix-test
+# The tests of the KVM backend of uservm need a KVM device, which the CI Build jobs lack, so the
+# test target runs all uservm tests (test-uservm) instead, as does the CI Test Extras job. Test the
+# GDB server here even when GDB=no, so that it does not break unnoticed.
 run-unit-tests: test-uservm-gdb
 endif
 endif

@@ -37,6 +37,19 @@ build parameters.
 ./z build -- run-unit-tests
 ```
 
+On Linux, of the unit tests of the User VM, `run-unit-tests` runs only those of its GDB server
+(`test-uservm-gdb`), because the tests of its KVM backend need a KVM device (`/dev/kvm`). Run all
+the unit tests of the User VM on a host with KVM with the following command, which
+`./z build -- test` also runs:
+
+```bash
+./z build -- test-uservm
+```
+
+In CI, the Build jobs run `run-unit-tests`, as they have no KVM device, and the Test Extras job runs
+`test-uservm` once per run (x86, release). On Windows, `run-unit-tests` runs all the unit tests of
+the User VM.
+
 ## Running System Integration Tests (MicroVM Only)
 
 > ℹ️ System integration tests are available on `microvm` machines on both Linux and Windows.

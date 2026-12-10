@@ -76,8 +76,11 @@ Matrix coverage in GitHub Actions:
 - `checks`: format + spellcheck + test layout (single run).
 - `lint`, `verify`, `ci-build`: `microvm` in debug and release configurations.
 - `ci-test`: same matrix.
-- `ci-test-extras`: same matrix. On `schedule` and `workflow_dispatch` events only, it also runs the
-  Docker smoke test (`scripts/docker-smoke-test.sh`) once (x86, release).
+- `ci-test-extras`: same matrix. It also runs the unit tests of the User VM (`test-uservm`) once
+  (x86, release), as the tests of its KVM backend need `/dev/kvm`, which only the privileged test
+  jobs have; the Build jobs run the other unit tests (`run-unit-tests`). On `schedule` and
+  `workflow_dispatch` events only, it also runs the Docker smoke test
+  (`scripts/docker-smoke-test.sh`) once (x86, release).
 
 Pull requests land on `dev` through a merge queue, which runs `ci.yml` again on `merge_group`
 events. The `dev` ruleset requires one check, `Required status check` (the `required-status-check`
