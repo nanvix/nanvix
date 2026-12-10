@@ -41,11 +41,11 @@
 # Rust toolchain that already links the guest (rust-lld, per
 # build/targets/$(TARGET)-user.json): the base toolchain ships the flavor-locked
 # `gcc-ld/ld.lld`, and the `llvm-tools` rustup component (declared in
-# rust-toolchain, so rustup auto-installs it) adds `llvm-ar`/`llvm-objcopy` under
-# `lib/rustlib/<host>/bin`. These accept the same flags this bundle uses
+# rust-toolchain, so rustup auto-installs it) adds `llvm-ar`/`llvm-objcopy`/`llvm-nm`
+# under `lib/rustlib/<host>/bin`. These accept the same flags this bundle uses
 # (-shared/-r/-m<emulation>, --whole-archive, -z notext/muldefs,
-# --localize-symbol). A standalone `C:/Program Files/LLVM` install and bare PATH
-# lookups remain as fallbacks.
+# --localize-symbol, nm -D). A standalone `C:/Program Files/LLVM` install and bare
+# PATH lookups remain as fallbacks.
 ifeq ($(IS_WINDOWS),yes)
 # Active Rust toolchain binutils directory: <sysroot>/lib/rustlib/<host>/bin.
 # Evaluated from the repo root so the rust-toolchain override (channel + the
@@ -63,22 +63,26 @@ NANVIX_LIBC_LD      ?= "$(NANVIX_RUST_TC_BIN)/gcc-ld/ld.lld.exe"
 NANVIX_LIBC_AR      ?= "$(NANVIX_RUST_TC_BIN)/llvm-ar.exe"
 NANVIX_LIBC_RANLIB  ?= "$(NANVIX_RUST_TC_BIN)/llvm-ar.exe"
 NANVIX_LIBC_OBJCOPY ?= "$(NANVIX_RUST_TC_BIN)/llvm-objcopy.exe"
+NANVIX_LIBC_NM      ?= "$(NANVIX_RUST_TC_BIN)/llvm-nm.exe"
 else ifneq ($(NANVIX_DEFAULT_LLVM_BIN),)
 NANVIX_LIBC_LD      ?= "$(NANVIX_DEFAULT_LLVM_BIN)/ld.lld.exe"
 NANVIX_LIBC_AR      ?= "$(NANVIX_DEFAULT_LLVM_BIN)/llvm-ar.exe"
 NANVIX_LIBC_RANLIB  ?= "$(NANVIX_DEFAULT_LLVM_BIN)/llvm-ranlib.exe"
 NANVIX_LIBC_OBJCOPY ?= "$(NANVIX_DEFAULT_LLVM_BIN)/llvm-objcopy.exe"
+NANVIX_LIBC_NM      ?= "$(NANVIX_DEFAULT_LLVM_BIN)/llvm-nm.exe"
 else
 NANVIX_LIBC_LD      ?= ld.lld
 NANVIX_LIBC_AR      ?= llvm-ar
 NANVIX_LIBC_RANLIB  ?= llvm-ranlib
 NANVIX_LIBC_OBJCOPY ?= llvm-objcopy
+NANVIX_LIBC_NM      ?= llvm-nm
 endif
 else
 NANVIX_LIBC_LD      ?= ld
 NANVIX_LIBC_AR      ?= ar
 NANVIX_LIBC_RANLIB  ?= ranlib
 NANVIX_LIBC_OBJCOPY ?= objcopy
+NANVIX_LIBC_NM      ?= nm
 endif
 
 # ELF output emulation for the host linker, derived from the guest $(TARGET) so
@@ -207,6 +211,49 @@ $(NANVIX_LIBM_BUNDLE_AR): all-guest-staticlibs
 $(NANVIX_CRT0_ARCHIVE): all-guest-staticlibs ;
 
 #---------------------------------------------------------------------------------------------------
+# libm.so link input: the compiler_builtins math duplicates made local.
+#---------------------------------------------------------------------------------------------------
+#
+# Every Rust staticlib embeds `compiler_builtins`, which defines the C99 math
+# wrappers below as WEAK, HIDDEN symbols. libm.a's `libc_math` crate defines the
+# same names as strong symbols with default visibility. The `--whole-archive`
+# shared link keeps the strong definition, but it also merges the visibility of
+# every definition of a symbol, so the hidden duplicate makes the result local:
+# libm.so would then carry `sqrt`, `ceil`, ... without exporting them, and a
+# library that records `DT_NEEDED` on libm.so could not bind to them.
+#
+# libm.so is therefore linked from a copy of the archive in which ONLY the
+# compiler_builtins member localizes these names. Localizing rather than
+# stripping them keeps any reference inside that member valid, and its other
+# intrinsics (e.g. `__udivdi3`, which `core` needs) are left untouched. The
+# shipped libm.a, which executables link statically, is not modified.
+#
+# The list names every wrapper that BOTH crates define. compiler_builtins also
+# defines `fdim`, `fdimf`, `rint` and `rintf`, for which `libc_math` has no
+# implementation: those are left as they are, so they stay local to libm.so until
+# `libc_math` provides them.
+NANVIX_LIBM_SO_EXPORT_BASES := cbrt ceil copysign fabs floor fma fmax fmin fmod round sqrt trunc
+NANVIX_LIBM_SO_EXPORTS := $(NANVIX_LIBM_SO_EXPORT_BASES) $(addsuffix f,$(NANVIX_LIBM_SO_EXPORT_BASES))
+NANVIX_LIBM_SO_WORKDIR := $(OBJECTS_DIR)/nanvix-libm-so/$(TARGET)/$(BUILD_MODE)
+NANVIX_LIBM_SO_INPUT_AR := $(NANVIX_LIBM_SO_WORKDIR)/libm.a
+
+# Build check, run after each libm.so link: fails (and removes the output) unless
+# the dynamic symbol table exports every name in NANVIX_LIBM_SO_EXPORTS.
+define NANVIX_LIBM_SO_CHECK
+@exports="$$($(NANVIX_LIBC_NM) -D --defined-only $@)" || exit 1; \
+missing=; \
+for sym in $(NANVIX_LIBM_SO_EXPORTS); do \
+	printf '%s\n' "$$exports" | grep -q " $$sym\$$" || missing="$$missing $$sym"; \
+done; \
+if [ -n "$$missing" ]; then \
+	echo "ERROR: $@ does not export:$$missing"; \
+	$(RM_CMD) $@; \
+	exit 1; \
+fi; \
+echo "[nanvix-libc] libm.so exports all $(words $(NANVIX_LIBM_SO_EXPORTS)) checked math symbols"
+endef
+
+#---------------------------------------------------------------------------------------------------
 # x86_64: PIC compilation of nvx-crt0 / nanvix_libc / nanvix_libm.
 #---------------------------------------------------------------------------------------------------
 #
@@ -276,7 +323,9 @@ $(NANVIX_LIBM_PIC_AR): nanvix-libc-pic-staticlibs ;
 # relocations, so `-z notext` is unnecessary. `-z muldefs` is retained on libc.so
 # to tolerate any residual Rust allocator-shim duplicates (harmless no-op
 # otherwise); libm.so needs none because its shims are demoted to local above and
-# its allocator forwards to libc.so at load time.
+# its allocator forwards to libc.so at load time. libm.so is linked from the PIC
+# libm archive with its compiler_builtins math duplicates made local (see
+# NANVIX_LIBM_SO_INPUT_AR above).
 #
 # The .so are then `--strip-debug`'d. The build-std `core`/`alloc` + the full libc
 # surface make the unstripped x86_64 objects ~23 MB (libc) / ~5 MB (libm), ~85% of
@@ -294,12 +343,14 @@ $(NANVIX_LIBC_BUNDLE_SO): $(NANVIX_LIBC_PIC_AR)
 		-o $@
 	$(NANVIX_LIBC_OBJCOPY) --strip-debug $@
 
-$(NANVIX_LIBM_BUNDLE_SO): $(NANVIX_LIBM_PIC_AR)
+NANVIX_LIBM_SO_SOURCE_AR := $(NANVIX_LIBM_PIC_AR)
+$(NANVIX_LIBM_BUNDLE_SO): $(NANVIX_LIBM_SO_INPUT_AR)
 	@echo "[nanvix-libc] linking libm.so (shared, PIC)"
 	$(NANVIX_LIBC_LD) -shared -m $(NANVIX_LIBC_ELF_EMULATION) \
-		--whole-archive $(NANVIX_LIBM_PIC_AR) --no-whole-archive \
+		--whole-archive $(NANVIX_LIBM_SO_INPUT_AR) --no-whole-archive \
 		-o $@
 	$(NANVIX_LIBC_OBJCOPY) --strip-debug $@
+	$(NANVIX_LIBM_SO_CHECK)
 else
 # libc.so: shared object (same exported surface, for dlopen), linked from libc.a.
 $(NANVIX_LIBC_BUNDLE_SO): $(NANVIX_LIBC_BUNDLE_AR)
@@ -308,16 +359,43 @@ $(NANVIX_LIBC_BUNDLE_SO): $(NANVIX_LIBC_BUNDLE_AR)
 		--whole-archive $(NANVIX_LIBC_BUNDLE_AR) --no-whole-archive \
 		-o $@
 
-# libm.so: shared math object. Linked from the (single-owner) libm.a; its
-# forwarding allocator shims are local, so the link needs no `-z muldefs` and the
-# real allocator stays in libc.so. `-z notext` allows the R_386_* text
-# relocations the static-relocation-model objects emit, exactly like libc.so.
-$(NANVIX_LIBM_BUNDLE_SO): $(NANVIX_LIBM_BUNDLE_AR)
+# libm.so: shared math object. Linked from the (single-owner) libm.a, with its
+# compiler_builtins math duplicates made local (see NANVIX_LIBM_SO_INPUT_AR
+# above); its forwarding allocator shims are local, so the link needs no
+# `-z muldefs` and the real allocator stays in libc.so. `-z notext` allows the
+# R_386_* text relocations the static-relocation-model objects emit, exactly like
+# libc.so.
+NANVIX_LIBM_SO_SOURCE_AR := $(NANVIX_LIBM_BUNDLE_AR)
+$(NANVIX_LIBM_BUNDLE_SO): $(NANVIX_LIBM_SO_INPUT_AR)
 	@echo "[nanvix-libc] linking libm.so (shared)"
 	$(NANVIX_LIBC_LD) -shared -m $(NANVIX_LIBC_ELF_EMULATION) -z notext \
-		--whole-archive $(NANVIX_LIBM_BUNDLE_AR) --no-whole-archive \
+		--whole-archive $(NANVIX_LIBM_SO_INPUT_AR) --no-whole-archive \
 		-o $@
+	$(NANVIX_LIBM_SO_CHECK)
 endif
+
+# Copies the libm archive feeding libm.so and localizes the NANVIX_LIBM_SO_EXPORTS
+# names in its compiler_builtins member(s) only (see the libm.so link input notes
+# above). Members are extracted in a scratch directory, rewritten in place, and
+# replaced in the copy under the same name.
+$(NANVIX_LIBM_SO_INPUT_AR): $(NANVIX_LIBM_SO_SOURCE_AR)
+	@echo "[nanvix-libc] localizing compiler_builtins math duplicates for the libm.so link"
+	$(FORCE_RM_CMD) $(NANVIX_LIBM_SO_WORKDIR)
+	$(MKDIR_CMD) $(NANVIX_LIBM_SO_WORKDIR)
+	$(CP_CMD) $< $@
+	@cd $(NANVIX_LIBM_SO_WORKDIR) || exit 1; \
+	all_members=$$($(NANVIX_LIBC_AR) t $(@F)) || exit 1; \
+	members=; \
+	for member in $$all_members; do \
+		case "$$member" in compiler_builtins-*) members="$$members $$member" ;; esac; \
+	done; \
+	if [ -n "$$members" ]; then \
+		$(NANVIX_LIBC_AR) x $(@F) $$members || exit 1; \
+		for member in $$members; do \
+			$(NANVIX_LIBC_OBJCOPY) $(addprefix -L ,$(NANVIX_LIBM_SO_EXPORTS)) $$member || exit 1; \
+		done; \
+		$(NANVIX_LIBC_AR) rs $(@F) $$members || exit 1; \
+	fi
 
 # crt0.o: single relocatable startup object folded from libnvx_crt0.a (see the
 # NOTE above). The crt1.o / Scrt1.o aliases are regular object copies so the
@@ -391,6 +469,7 @@ clean-nanvix-libc-bundle:
 	$(RM_CMD) $(NANVIX_LIBC_BUNDLE_AR) $(NANVIX_LIBM_BUNDLE_AR) $(NANVIX_LIBC_BUNDLE_SO) $(NANVIX_LIBM_BUNDLE_SO)
 	$(RM_CMD) $(NANVIX_CRT0_OBJECT) $(NANVIX_LIBC_STUB_ARCHIVES)
 	$(RM_CMD) $(NANVIX_CRT0_ALIAS_OBJECTS)
+	$(FORCE_RM_CMD) $(NANVIX_LIBM_SO_WORKDIR)
 
 # Produce the bundle as part of a full build.
 all-nanvix: nanvix-libc-bundle
