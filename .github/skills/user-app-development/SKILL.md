@@ -155,6 +155,26 @@ For low-level debugging, the standalone UserVM is still available:
 4. The application links against `libc.a` and the custom linker script at
    `build/user/linker/x86/user.ld`.
 
+## Shared Libraries and C Extensions
+
+The C runtime also ships as shared objects, `libc.so` and `libm.so` (in `lib/`, and in
+`sysroot/lib` of a release). A shared object such as a Python C extension can record `DT_NEEDED`
+on them: when a program `dlopen()`s it, the loader looks these bare names up in its `DT_RUNPATH`
+entries and then in `lib/`, and loads them with it. `libm.so` exports the C math functions and
+records `DT_NEEDED` on `libc.so`, whose allocator it uses.
+
+Nanvix programs link `libc.a` statically, and only that copy of the C library has its state (heap,
+stdio, `errno`, ...) set up at startup. So when the loader binds the relocations of a shared object,
+a symbol that would resolve to `libc.so` resolves to the program's own definition instead, if the
+program exports one. The extension then shares the program's C library state: for example, the
+program can free memory that the extension allocates, and the reverse.
+
+- Link the program as a PIE with `--export-dynamic`, so that it exports its definitions (see the
+  `test-c-dlfcn-*` suites in `build/make/posix-tests.mk`).
+- Symbols that the program does not define still resolve to `libc.so`.
+- `dlsym()` on a `libc.so` handle still returns `libc.so`'s own definitions.
+- `test-c-dlfcn-extension` loads such an extension from a statically linked program.
+
 ## Logging
 
 - Use `RUST_LOG` environment variable for `nanvixd` daemon-level logging.

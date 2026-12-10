@@ -100,6 +100,10 @@ const LAST_GENERATED_HANDLE: u32 = c_int::MAX as u32 - 1;
 /// Monotonically increasing source of loader-generated library handles.
 static NEXT_HANDLE: AtomicU32 = AtomicU32::new(FIRST_GENERATED_HANDLE);
 
+/// File name of the shared C library, whose definitions yield to the main executable's (see
+/// [`DynamicLibrary::lookup`]).
+const SHARED_LIBC_NAME: &str = "libc.so";
+
 impl DlHandle {
     /// Sentinel handle returned by `dlopen(NULL)` representing the global
     /// symbol scope (main executable + pre-loaded libraries). It is drawn from
@@ -283,6 +287,18 @@ pub struct DynamicLibrary {
     /// Dependencies pulled in transitively are tracked by their `Arc` edges and
     /// are not reflected here.
     open_count: usize,
+    /// Whether this library is the shared C library ([`SHARED_LIBC_NAME`]).
+    is_shared_libc: bool,
+}
+
+/// A symbol definition found in a load group.
+struct LoadGroupDefinition {
+    /// Load address of the library that defines the symbol.
+    base: usize,
+    /// Value of the symbol in that library.
+    value: usize,
+    /// Whether that library is the shared C library.
+    in_shared_libc: bool,
 }
 
 impl DynamicLibrary {
@@ -295,6 +311,9 @@ impl DynamicLibrary {
             &RegularFileOpenFlags::read_only(),
             None,
         )?;
+
+        // The shared C library is recognized by the final component of its path.
+        let is_shared_libc: bool = filename.rsplit('/').next() == Some(SHARED_LIBC_NAME);
 
         // Convert filename to a C string.
         let filename: CString = match CString::new(filename) {
@@ -551,6 +570,7 @@ impl DynamicLibrary {
                     runpaths,
                     init_state: Arc::new(InitState::new()),
                     open_count: 0,
+                    is_shared_libc,
                 })
             },
             Err(error) => {
@@ -861,13 +881,33 @@ impl DynamicLibrary {
     /// `dlsym(handle, ...)`: per POSIX, a request against a specific handle
     /// only searches the object's own load group. `dlsym()` therefore calls
     /// [`lookup_load_group`](Self::lookup_load_group) instead.
+    ///
+    /// A definition that steps 1-2 find in the shared C library (`libc.so`)
+    /// yields to the main executable's own definition of the same name, when
+    /// the executable exports one. The executable links `libc.a` statically and
+    /// its start-of-day code sets up only that copy of the C library state
+    /// (heap, stdio, errno, ...), so libraries that record `DT_NEEDED` on
+    /// `libc.so`, and `libc.so` itself, then share the executable's state
+    /// instead of the uninitialized copy in `libc.so`. Symbols that the
+    /// executable does not define still bind to `libc.so`, and every other
+    /// lookup is unchanged.
     pub fn lookup(&self, symbol_name: &str) -> Result<Option<(usize, usize)>, Error> {
         ::syslog::trace!("lookup(): symbol={}, dlname={:?}", symbol_name, self.filename);
 
         // Search self and dependency tree (the load group) without global
         // fallback first.
-        if let Some(result) = self.lookup_load_group(symbol_name)? {
-            return Ok(Some(result));
+        if let Some(definition) = self.find_in_load_group(symbol_name)? {
+            if definition.in_shared_libc {
+                if let Some(addr) = super::executable_symbol_lookup(symbol_name) {
+                    ::syslog::trace!(
+                        "lookup(): binding {} to the executable instead of libc.so",
+                        symbol_name
+                    );
+                    // Global symbols are absolute addresses, so base is 0.
+                    return Ok(Some((0, addr)));
+                }
+            }
+            return Ok(Some((definition.base, definition.value)));
         }
 
         // Fall back to the global symbol table (symbols from the main
@@ -897,6 +937,15 @@ impl DynamicLibrary {
     pub fn lookup_load_group(&self, symbol_name: &str) -> Result<Option<(usize, usize)>, Error> {
         ::syslog::trace!("lookup_load_group(): symbol={}, dlname={:?}", symbol_name, self.filename);
 
+        Ok(self
+            .find_in_load_group(symbol_name)?
+            .map(|definition| (definition.base, definition.value)))
+    }
+
+    /// Finds the first definition of a symbol in this library's load group
+    /// (see [`lookup_load_group`](Self::lookup_load_group)), and records which
+    /// library provides it.
+    fn find_in_load_group(&self, symbol_name: &str) -> Result<Option<LoadGroupDefinition>, Error> {
         // POSIX / System V symbol resolution searches a load group in
         // breadth-first `DT_NEEDED` order: the object itself first, then its
         // direct dependencies in the order the linker recorded them, then the
@@ -909,7 +958,11 @@ impl DynamicLibrary {
         // The root object itself is the head of the search list.
         if let Some(symbol) = self.find(symbol_name) {
             if !symbol.is_undefined() {
-                return Ok(Some((self.load_address.into_raw_value(), symbol.value() as usize)));
+                return Ok(Some(LoadGroupDefinition {
+                    base: self.load_address.into_raw_value(),
+                    value: symbol.value() as usize,
+                    in_shared_libc: self.is_shared_libc,
+                }));
             }
         }
 
@@ -948,10 +1001,11 @@ impl DynamicLibrary {
 
             if let Some(symbol) = dlfile.find(symbol_name) {
                 if !symbol.is_undefined() {
-                    return Ok(Some((
-                        dlfile.load_address.into_raw_value(),
-                        symbol.value() as usize,
-                    )));
+                    return Ok(Some(LoadGroupDefinition {
+                        base: dlfile.load_address.into_raw_value(),
+                        value: symbol.value() as usize,
+                        in_shared_libc: dlfile.is_shared_libc,
+                    }));
                 }
             }
 
@@ -1043,7 +1097,14 @@ impl DynamicLibrary {
             if sym.is_undefined() {
                 continue;
             }
-            if let Ok(symbol_value) = self.get_symbol_value(sym) {
+            // The symbol is defined in this library, so its address is computed
+            // directly rather than through `get_symbol_value()`, which may bind
+            // a `libc.so` definition to the executable's (see `lookup()`).
+            if let Some(symbol_value) = self
+                .load_address
+                .into_raw_value()
+                .checked_add(sym.value() as usize)
+            {
                 let sym_addr: VirtualAddress = VirtualAddress::from_raw_value(symbol_value);
                 if sym_addr <= symbol_addr {
                     if let Some(name) = self.dynstr.get_name_bytes(sym.name_offset()) {

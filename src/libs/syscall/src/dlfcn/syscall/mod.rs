@@ -47,6 +47,15 @@ use ::spin::{
 static DYNAMIC_LIBRARY_REGISTRY: Lazy<Mutex<BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 
+/// A definition recorded in the global symbol table.
+struct GlobalSymbol {
+    /// Absolute address of the definition.
+    address: usize,
+    /// Whether the definition comes from the main executable, rather than from a library loaded
+    /// with `RTLD_GLOBAL`.
+    in_executable: bool,
+}
+
 /// Global symbol table for symbols available to dynamically loaded libraries.
 ///
 /// This table is populated from two sources:
@@ -57,8 +66,10 @@ static DYNAMIC_LIBRARY_REGISTRY: Lazy<Mutex<BTreeMap<DlHandle, Arc<Mutex<Dynamic
 ///
 /// When a dynamically loaded library has unresolved symbols, this table
 /// is consulted as a last resort, enabling symbol resolution across
-/// independently loaded libraries.
-static GLOBAL_SYMBOL_TABLE: Lazy<Mutex<BTreeMap<String, usize>>> =
+/// independently loaded libraries. The first definition of a name wins, and
+/// `dlinit()` always runs first, so a name that the executable defines always
+/// maps to the executable's definition.
+static GLOBAL_SYMBOL_TABLE: Lazy<Mutex<BTreeMap<String, GlobalSymbol>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 
 /// Pinned references to libraries loaded with `RTLD_GLOBAL`.
@@ -292,7 +303,10 @@ pub fn dlinit() {
                 if !name.is_empty() {
                     use ::alloc::collections::btree_map::Entry;
                     if let Entry::Vacant(e) = table.entry(String::from(name)) {
-                        e.insert(sym.value() as usize);
+                        e.insert(GlobalSymbol {
+                            address: sym.value() as usize,
+                            in_executable: true,
+                        });
                         count += 1;
                     }
                 }
@@ -309,7 +323,24 @@ pub fn dlinit() {
 /// with `RTLD_GLOBAL`. Ensures the table is populated before the first lookup.
 pub(super) fn global_symbol_lookup(name: &str) -> Option<usize> {
     dlinit();
-    GLOBAL_SYMBOL_TABLE.lock().get(name).copied()
+    GLOBAL_SYMBOL_TABLE
+        .lock()
+        .get(name)
+        .map(|symbol| symbol.address)
+}
+
+/// Looks up a symbol that the main executable itself defines and exports.
+///
+/// Unlike [`global_symbol_lookup`], this ignores the definitions of libraries
+/// registered with `RTLD_GLOBAL`. Ensures the table is populated before the
+/// first lookup.
+pub(super) fn executable_symbol_lookup(name: &str) -> Option<usize> {
+    dlinit();
+    GLOBAL_SYMBOL_TABLE
+        .lock()
+        .get(name)
+        .filter(|symbol| symbol.in_executable)
+        .map(|symbol| symbol.address)
 }
 
 /// Registers all defined (non-undefined) symbols from a loaded shared library
@@ -343,7 +374,10 @@ pub(super) fn register_library_in_global_scope(lib_arc: &Arc<Mutex<DynamicLibrar
     for (name, addr) in lib.exported_symbols() {
         use ::alloc::collections::btree_map::Entry;
         if let Entry::Vacant(e) = table.entry(String::from(name)) {
-            e.insert(addr);
+            e.insert(GlobalSymbol {
+                address: addr,
+                in_executable: false,
+            });
             count += 1;
         }
     }
