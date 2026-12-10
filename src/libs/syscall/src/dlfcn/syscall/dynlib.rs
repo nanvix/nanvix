@@ -248,8 +248,8 @@ pub struct DynamicLibrary {
     fd: RegularFile,
     /// Load address.
     load_address: VirtualAddress,
-    /// Memory segments.
-    _segments: Vec<MemorySegment>, // Keep this here to prevent memory drop.
+    /// Memory segments, which stay mapped as long as the library is loaded.
+    segments: Vec<MemorySegment>,
     /// Dependencies, in `DT_NEEDED` order.
     ///
     /// Stored as an ordered list rather than a map so symbol resolution can
@@ -569,7 +569,7 @@ impl DynamicLibrary {
                     fd,
                     load_address,
                     dependencies,
-                    _segments: segments,
+                    segments,
                     dynsym,
                     dynstr,
                     hash,
@@ -652,6 +652,16 @@ impl DynamicLibrary {
     /// Returns the stable handle that uniquely identifies this dynamic library.
     pub fn handle(&self) -> DlHandle {
         self.handle
+    }
+
+    /// Returns whether a segment of the dynamic library contains an address.
+    pub fn contains(&self, address: VirtualAddress) -> bool {
+        self.segments.iter().any(|segment| {
+            address
+                .into_raw_value()
+                .checked_sub(segment.base().into_raw_value())
+                .is_some_and(|offset| offset < segment.capacity())
+        })
     }
 
     /// Gets the relocation table for global variables (`.rel.dyn).
