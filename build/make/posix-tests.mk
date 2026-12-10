@@ -204,6 +204,14 @@ POSIX_TEST_PIE_test-c-dlfcn-searchpath := yes
 # through a specific handle -- only its own load group (self + DT_NEEDED). This
 # is the acceptance test for handle-scoped lookup.
 POSIX_TEST_PIE_test-c-dlfcn-scope := yes
+# dlfcn-extension-c dlopen()s libextension.so, a C extension that records
+# DT_NEEDED on the real libc.so and libm.so. The host links PIE +
+# --export-dynamic so that its own libc.a definitions (malloc, free, ...) land in
+# `.dynsym`: the loader binds the extension's libc.so references to them, so both
+# sides share one heap. The static libm.a is dropped from the host link so that
+# the extension's math references can only bind to libm.so.
+POSIX_TEST_PIE_test-c-dlfcn-extension := yes
+POSIX_TEST_NO_STATIC_LIBM_test-c-dlfcn-extension := yes
 
 # Per-suite hooks consumed by POSIX_TEST_RULE: extra link-time prerequisites and
 # extra linker arguments appended AFTER the libc/libm `--end-group`. Used by
@@ -366,6 +374,7 @@ clean-posix-tests:
 	$(RM_CMD) $(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-order)
 	$(RM_CMD) $(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-dlclose-cycle)
 	$(RM_CMD) $(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-dtor-reentry)
+	$(RM_CMD) $(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-extension)
 	$(RM_CMD) $(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-handle-reuse)
 	$(RM_CMD) $(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-hash)
 	$(RM_CMD) $(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-init-concurrent)
@@ -389,6 +398,7 @@ clean-posix-tests:
 	$(FORCE_RM_CMD) $(POSIX_TEST_ORDER_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_DLCLOSE_CYCLE_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_DTOR_REENTRY_SEED)
+	$(FORCE_RM_CMD) $(POSIX_TEST_EXTENSION_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_HANDLE_REUSE_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_HASH_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_INIT_CONCURRENT_SEED)
@@ -1075,6 +1085,40 @@ $(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-searchpath): $(LIBRARIES_DIR)/libc.so $(LIBR
 	$(MKRAMFS) -o $@ $(POSIX_TEST_SEARCHPATH_SEED)
 
 #---------------------------------------------------------------------------------------------------
+# dlfcn-extension-c: C extension with DT_NEEDED on the real libc.so + libm.so.
+#---------------------------------------------------------------------------------------------------
+#
+# Ships libextension.so, built with the same freestanding toolchain as the
+# fixtures above but linked against the ACTUAL shared libraries produced by
+# nanvix-libc-bundle (`-l:libc.so -l:libm.so`), so it records DT_NEEDED on the
+# bare names libc.so and libm.so, like a C extension built against the shipped
+# sysroot. The per-suite RAMFS stages all three under lib/, where the loader's
+# default search path finds them when the statically linked host dlopen()s the
+# extension; see test-c-dlfcn-extension/main.c.
+POSIX_TEST_EXTENSION_DIR  := $(POSIX_TESTS_OBJDIR)/test-c-dlfcn-extension/libs
+POSIX_TEST_EXTENSION_SEED := $(BINARIES_DIR)/posix-tests-ramfs-test-c-dlfcn-extension-seed
+POSIX_TEST_RAMFS_IMG_test-c-dlfcn-extension := $(BINARIES_DIR)/posix-tests-ramfs-test-c-dlfcn-extension.img
+
+$(POSIX_TEST_EXTENSION_DIR)/libextension.so: \
+		$(POSIX_TESTS_SRCDIR)/test-c-dlfcn-extension/libs/extension.c \
+		$(LIBRARIES_DIR)/libc.so $(LIBRARIES_DIR)/libm.so
+	@$(MKDIR_CMD) $(dir $@)
+	@echo "[posix-test] building test-c-dlfcn-extension/libextension.so (DT_NEEDED libc.so libm.so)"
+	$(GUEST_C_APP_CC) $(POSIX_TEST_SOLIB_CFLAGS) -c $< -o $@.o
+	$(GUEST_C_APP_LD) $(POSIX_TEST_SOLIB_LDFLAGS) -soname libextension.so $@.o \
+		-L$(LIBRARIES_DIR) -l:libc.so -l:libm.so -o $@
+
+# Per-suite RAMFS image carrying libextension.so, libc.so and libm.so under lib/.
+$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-extension): $(POSIX_TEST_EXTENSION_DIR)/libextension.so \
+		$(LIBRARIES_DIR)/libc.so $(LIBRARIES_DIR)/libm.so all-host-binaries-mkramfs
+	$(FORCE_RM_CMD) $(POSIX_TEST_EXTENSION_SEED)
+	@$(MKDIR_CMD) $(POSIX_TEST_EXTENSION_SEED)/lib
+	$(CP_CMD) $(POSIX_TEST_EXTENSION_DIR)/libextension.so $(POSIX_TEST_EXTENSION_SEED)/lib/
+	$(CP_CMD) $(LIBRARIES_DIR)/libc.so $(POSIX_TEST_EXTENSION_SEED)/lib/
+	$(CP_CMD) $(LIBRARIES_DIR)/libm.so $(POSIX_TEST_EXTENSION_SEED)/lib/
+	$(MKRAMFS) -o $@ $(POSIX_TEST_EXTENSION_SEED)
+
+#---------------------------------------------------------------------------------------------------
 # dlfcn-initfini-c: startup DT_NEEDED constructor/destructor ordering fixture.
 #---------------------------------------------------------------------------------------------------
 #
@@ -1335,6 +1379,7 @@ POSIX_TEST_SOLIB_IMGS := $(foreach suite,$(POSIX_TEST_SOLIB_SUITES),$(POSIX_TEST
 	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-order) \
 	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-dlclose-cycle) \
 	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-dtor-reentry) \
+	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-extension) \
 	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-handle-reuse) \
 	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-hash) \
 	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-init-concurrent) \

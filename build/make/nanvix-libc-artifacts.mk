@@ -117,7 +117,8 @@ NANVIX_LIBC_BUNDLE_SO := $(LIBRARIES_DIR)/libc.so
 NANVIX_LIBM_BUNDLE_AR := $(LIBRARIES_DIR)/libm.a
 # Shared math surface (`libm.so`), mirroring `libc.so` for dlopen consumers. Its
 # forwarding allocator shims reference `libc.so`'s real allocator and resolve at
-# load time, so no allocator state is duplicated.
+# load time, so no allocator state is duplicated. libm.so records `DT_NEEDED` on
+# libc.so for them (see NANVIX_LIBM_SO_NEEDED below).
 NANVIX_LIBM_BUNDLE_SO := $(LIBRARIES_DIR)/libm.so
 
 # Startup object (the `nvx-crt0` entry: `_do_start` / `_start` / `__nanvix_main`).
@@ -237,6 +238,13 @@ NANVIX_LIBM_SO_EXPORTS := $(NANVIX_LIBM_SO_EXPORT_BASES) $(addsuffix f,$(NANVIX_
 NANVIX_LIBM_SO_WORKDIR := $(OBJECTS_DIR)/nanvix-libm-so/$(TARGET)/$(BUILD_MODE)
 NANVIX_LIBM_SO_INPUT_AR := $(NANVIX_LIBM_SO_WORKDIR)/libm.a
 
+# libm.so imports the Rust allocator shims (`__rust_alloc`, ...), which only
+# libc.so exports, along with `mem*` and other libc functions. Linking it against
+# libc.so records `DT_NEEDED` on the bare name libc.so, so that loading libm.so
+# also loads libc.so (or reuses the copy already loaded), even when libm.so is
+# loaded as the dependency of another library rather than into the global scope.
+NANVIX_LIBM_SO_NEEDED := -L$(LIBRARIES_DIR) -l:libc.so
+
 # Build check, run after each libm.so link: fails (and removes the output) unless
 # the dynamic symbol table exports every name in NANVIX_LIBM_SO_EXPORTS.
 define NANVIX_LIBM_SO_CHECK
@@ -344,10 +352,11 @@ $(NANVIX_LIBC_BUNDLE_SO): $(NANVIX_LIBC_PIC_AR)
 	$(NANVIX_LIBC_OBJCOPY) --strip-debug $@
 
 NANVIX_LIBM_SO_SOURCE_AR := $(NANVIX_LIBM_PIC_AR)
-$(NANVIX_LIBM_BUNDLE_SO): $(NANVIX_LIBM_SO_INPUT_AR)
+$(NANVIX_LIBM_BUNDLE_SO): $(NANVIX_LIBM_SO_INPUT_AR) $(NANVIX_LIBC_BUNDLE_SO)
 	@echo "[nanvix-libc] linking libm.so (shared, PIC)"
 	$(NANVIX_LIBC_LD) -shared -m $(NANVIX_LIBC_ELF_EMULATION) \
 		--whole-archive $(NANVIX_LIBM_SO_INPUT_AR) --no-whole-archive \
+		$(NANVIX_LIBM_SO_NEEDED) \
 		-o $@
 	$(NANVIX_LIBC_OBJCOPY) --strip-debug $@
 	$(NANVIX_LIBM_SO_CHECK)
@@ -366,10 +375,11 @@ $(NANVIX_LIBC_BUNDLE_SO): $(NANVIX_LIBC_BUNDLE_AR)
 # R_386_* text relocations the static-relocation-model objects emit, exactly like
 # libc.so.
 NANVIX_LIBM_SO_SOURCE_AR := $(NANVIX_LIBM_BUNDLE_AR)
-$(NANVIX_LIBM_BUNDLE_SO): $(NANVIX_LIBM_SO_INPUT_AR)
+$(NANVIX_LIBM_BUNDLE_SO): $(NANVIX_LIBM_SO_INPUT_AR) $(NANVIX_LIBC_BUNDLE_SO)
 	@echo "[nanvix-libc] linking libm.so (shared)"
 	$(NANVIX_LIBC_LD) -shared -m $(NANVIX_LIBC_ELF_EMULATION) -z notext \
 		--whole-archive $(NANVIX_LIBM_SO_INPUT_AR) --no-whole-archive \
+		$(NANVIX_LIBM_SO_NEEDED) \
 		-o $@
 	$(NANVIX_LIBM_SO_CHECK)
 endif
