@@ -411,16 +411,17 @@ def _read_baseline_moving_median(
     benchmark: str, file_path: str, window: int = 20
 ) -> Optional[float]:
     """
-    Read the last ``window`` p50 values from a baseline CSV and return their median.
+    Read the last ``window`` valid p50 values from a baseline CSV and return their median.
 
     Works for scalar percentile benchmarks using the ``commit,p50,p95,p99`` schema.
-    Returns ``None`` when the file is missing or contains no valid p50 values.
+    Returns ``None`` when the file is missing or contains no valid p50 values. Lines without a
+    valid p50 value are skipped, so that they cannot shrink the window.
 
     # Parameters
 
     - ``benchmark``: Name of the benchmark.
     - ``file_path``: Path to the baseline CSV file.
-    - ``window``: Number of most-recent data rows used to compute the moving median.
+    - ``window``: Number of most-recent valid p50 values used to compute the moving median.
     """
     if benchmark not in PERCENTILE_BENCHMARKS:
         return None
@@ -434,35 +435,33 @@ def _read_baseline_moving_median(
                 print(f"WARNING: no data rows in baseline: {file_path}")
                 return None
             p50_idx = 1
-            tail: collections.deque[str] = collections.deque(maxlen=window)
+            has_rows = False
+            p50_values: collections.deque[float] = collections.deque(maxlen=window)
             for line in reader:
                 stripped = line.strip()
                 if not stripped:
                     continue
-                tail.append(stripped)
+                has_rows = True
+                parts = stripped.split(",")
+                if len(parts) <= p50_idx:
+                    continue
+                try:
+                    p50_values.append(float(parts[p50_idx]))
+                except (ValueError, TypeError):
+                    continue
     except FileNotFoundError:
         print(f"WARNING: baseline file not found: {file_path}")
         return None
 
-    if not tail:
+    if not has_rows:
         print(f"WARNING: no data rows in baseline: {file_path}")
         return None
-
-    p50_values: list[float] = []
-    for row in tail:
-        parts = row.split(",")
-        if len(parts) <= p50_idx:
-            continue
-        try:
-            p50_values.append(float(parts[p50_idx]))
-        except (ValueError, TypeError):
-            continue
 
     if not p50_values:
         print(f"WARNING: no valid p50 values in baseline: {file_path}")
         return None
 
-    return _solve_median(p50_values)
+    return _solve_median(list(p50_values))
 
 
 def _solve_median(values: list[float]) -> float:

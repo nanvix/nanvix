@@ -37,30 +37,28 @@ runs:
         SOURCE_DIR: ${{ inputs.source-dir }}
       run: |
         set -e
-        mkdir -p "${TARGET_DIR}"
 
-        python3 ./scripts/benchmark.py \
-          persist \
-          --benchmarks "${BENCHMARKS}" \
-          --machine-types "${MACHINE_TYPES}" \
-          --archs "${ARCHS}" \
-          --source-dir "${SOURCE_DIR}" \
-          --target-dir "${TARGET_DIR}"
+        # Appends the results of this run to the history CSVs.
+        persist() {
+          mkdir -p "${TARGET_DIR}"
+          python3 ./scripts/benchmark.py \
+            persist \
+            --benchmarks "${BENCHMARKS}" \
+            --machine-types "${MACHINE_TYPES}" \
+            --archs "${ARCHS}" \
+            --source-dir "${SOURCE_DIR}" \
+            --target-dir "${TARGET_DIR}"
+        }
 
-    - name: "Commit updated benchmark results"
-      shell: bash
-      env:
-        TARGET_DIR: ${{ inputs.target-dir }}
-      run: |
         # NOTE: This check uses GITHUB_REF_NAME which equals the branch name
         # on push events. On pull_request events it would be the PR branch,
         # so this action must only be called from push-triggered jobs.
         if [[ "$GITHUB_REF_NAME" != "dev" ]]; then
+          persist
           echo "Skipping benchmark persist commit: not on dev branch."
           exit 0
         fi
 
-        set -e
         git config user.name "github-actions[bot]"
         git config user.email "github-actions[bot]@users.noreply.github.com"
 
@@ -69,39 +67,42 @@ runs:
         # bypass actor for branch protection rules on dev).
         git remote set-url origin "git@github.com:${GITHUB_REPOSITORY}.git"
 
-        echo "Pulling latest changes..."
-        git pull --rebase --autostash || { echo "ERROR: git pull --rebase failed."; exit 1; }
+        # Append the results to the latest dev, and start over from its new
+        # tip when the push is rejected because dev moved. Other runs append
+        # to the same files, so appending to an older checkout and rebasing
+        # afterwards conflicts. The reset keeps untracked files, such as the
+        # results in SOURCE_DIR.
+        max_attempts=3
+        for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+          git fetch origin +refs/heads/dev:refs/remotes/origin/dev
+          git reset --hard origin/dev
+          persist
+          git add "${TARGET_DIR}"
 
-        # Stage AFTER pull --rebase. If git add ran before the pull, the
-        # autostash triggered by --autostash would stash the staged changes
-        # and pop them back WITHOUT preserving the index (git stash pop does
-        # not use --index), silently un-staging all our work and causing the
-        # git diff --cached check below to see nothing to commit.
-        git add "${TARGET_DIR}"
+          # Nothing changes when dev already has the rows of this run, for
+          # example when the job is re-run.
+          if git diff --cached --quiet; then
+            echo "No benchmark result changes to commit."
+            exit 0
+          fi
 
-        if git diff --cached --quiet; then
-          echo "No benchmark result changes to commit."
-        else
+          if ! git diff --cached --check; then
+            echo "ERROR: benchmark results contain conflict markers or whitespace errors."
+            exit 1
+          fi
+
           # No [skip ci] marker here: the push must trigger deploy-bench so
           # that the site serves the fresh history. ci.yml ignores this path.
           git commit --no-verify -m "data: update benchmark baseline results (${GITHUB_SHA})"
-          echo "Pushing benchmark results..."
-          max_attempts=3
-          attempt=1
-          while [ $attempt -le $max_attempts ]; do
-            if git push --no-verify; then
-              echo "Push succeeded on attempt ${attempt}."
-              break
-            fi
+          echo "Pushing benchmark results (attempt ${attempt}/${max_attempts})..."
+          if git push --no-verify origin HEAD:dev; then
+            echo "Push succeeded on attempt ${attempt}."
+            exit 0
+          fi
+          if ((attempt < max_attempts)); then
             echo "Push failed on attempt ${attempt}/${max_attempts}. Retrying..."
             sleep $((attempt * 5))
-            # autostash is safe here: our changes are already committed, so
-            # there is nothing unstaged for stash pop to mishandle.
-            git pull --rebase --autostash || { echo "ERROR: git pull --rebase failed."; exit 1; }
-            attempt=$((attempt + 1))
-          done
-          if [ $attempt -gt $max_attempts ]; then
-            echo "ERROR: git push failed after ${max_attempts} attempts."
-            exit 1
           fi
-        fi
+        done
+        echo "ERROR: git push failed after ${max_attempts} attempts."
+        exit 1
