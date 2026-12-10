@@ -7018,3 +7018,17 @@ b8e20a3b4b298c968bd4a9c4fa15845499dda9f4,Read-only mount,seq_read,100,76,152,108
 25ff7f9c409983252ce7f3a94afafec0213f908b,Read-only mount,open+close,100,232,264,276
 25ff7f9c409983252ce7f3a94afafec0213f908b,Read-only mount,readdir,100,439,610,1201
 25ff7f9c409983252ce7f3a94afafec0213f908b,Read-only mount,seq_read,100,80,163,10902
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Writable mount,protocol,100,203,220,227
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Writable mount,stat,100,148,169,205
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Writable mount,open+close,100,240,273,294
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Writable mount,readdir,100,440,589,1196
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Writable mount,create+close+unlink,100,232,243,249
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Writable mount,mkdir+rmdir,100,235,262,1702
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Writable mount,seq_read,100,75,147,10822
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Writable mount,rename,100,160,188,203
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Writable mount,write+flush,100,84,112,1419
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Read-only mount,protocol,100,203,215,218
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Read-only mount,stat,100,141,176,185
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Read-only mount,open+close,100,233,270,276
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Read-only mount,readdir,100,448,595,1202
+c046ec64ba8aefb0d24ffe3052f7e2e21e72cae5,Read-only mount,seq_read,100,80,153,10920
