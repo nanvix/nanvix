@@ -35,6 +35,7 @@ cfg_if::cfg_if! {
 use crate::vmm::{
     MicroVmArgs,
     ShutdownRequest,
+    ShutdownRequested,
     VcpuThread,
     guest::Guest,
     kvm::{
@@ -73,6 +74,7 @@ use ::libc::{
 };
 #[cfg(target_os = "linux")]
 use ::log::{
+    debug,
     error,
     trace,
     warn,
@@ -809,7 +811,7 @@ impl Vmm {
             })),
             ikc_notifier,
             interrupter: Arc::new(VcpuInterrupter::default()),
-            shutdown: ShutdownRequest::default(),
+            shutdown: args.shutdown,
             #[cfg(feature = "profile-time")]
             perf_timings,
             #[cfg(feature = "gdb")]
@@ -1098,11 +1100,25 @@ impl Vmm {
             match exit_context.reason_ref() {
                 // The guest requested to access an I/O port.
                 VirtualProcessorExitReasonRef::PmioAccess(access) => {
-                    let exit_status = self
+                    // The guard is released before matching, so that the shutdown path can lock
+                    // the handle again.
+                    let pmio_result: Result<Option<u16>> = self
                         .inner
                         .blocking_lock()
                         .emulator_mut()
-                        .handle_pmio_access(access)?;
+                        .handle_pmio_access(access);
+                    let exit_status: Option<u16> = match pmio_result {
+                        Ok(exit_status) => exit_status,
+                        // The I/O of the guest stopped waiting on its channel, as the vCPU was
+                        // asked to stop.
+                        Err(error) if error.is::<ShutdownRequested>() => {
+                            debug!("run(): shutdown requested during port I/O");
+                            let exit_status: u16 = 0;
+                            Handle::current().block_on(self.handle_shutdown(exit_status));
+                            break Ok(exit_status);
+                        },
+                        Err(error) => return Err(error),
+                    };
                     if let Some(exit_status) = exit_status {
                         if exit_status == ::config::microvm::DEFAULT_VMM_BOOT_COMPLETE_CMD {
                             // Kernel finished booting; no-op on KVM backend.

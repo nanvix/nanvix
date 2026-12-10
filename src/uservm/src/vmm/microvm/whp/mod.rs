@@ -34,6 +34,7 @@ use crate::{
     vmm::{
         MicroVmArgs,
         ShutdownRequest,
+        ShutdownRequested,
         VcpuThread,
         emulator::Emulator,
         guest::{
@@ -763,7 +764,7 @@ impl Vmm {
             ikc_notifier,
             partition,
             timer,
-            shutdown: ShutdownRequest::default(),
+            shutdown: args.shutdown,
             run_state,
             inner: Arc::new(Mutex::new(InteriorWhpHandle {
                 emulator,
@@ -1131,13 +1132,26 @@ impl Vmm {
                     // Flush any deferred RIP advance for reads that reach the slow path.
                     self.vcpu.blocking_lock().flush_pending_rip();
 
-                    let exit_status: Option<u16> = match self
+                    // The guard is released before matching, so that the shutdown path can lock the
+                    // handle again.
+                    let pmio_result: Result<Option<u16>> = self
                         .inner
                         .blocking_lock()
                         .emulator
-                        .handle_pmio_access(access)
-                    {
+                        .handle_pmio_access(access);
+                    let exit_status: Option<u16> = match pmio_result {
                         Ok(status) => status,
+                        // The I/O of the guest stopped waiting on its channel, as the vCPU was
+                        // asked to stop.
+                        Err(e) if e.is::<ShutdownRequested>() => {
+                            let exit_status: u16 = 0;
+                            warn!(
+                                "VMM exit: SHUTDOWN flag during PMIO access (elapsed={:?})",
+                                loop_start.elapsed()
+                            );
+                            Handle::current().block_on(self.handle_shutdown(exit_status));
+                            break Ok(exit_status);
+                        },
                         Err(e) => {
                             error!("VMM exit: PMIO access error (error={e:?})",);
                             break Err(e);

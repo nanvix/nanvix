@@ -25,6 +25,7 @@ mod vcpu_thread;
 
 pub use vcpu_thread::{
     ShutdownRequest,
+    ShutdownRequested,
     VcpuThread,
 };
 
@@ -53,6 +54,9 @@ pub struct MicroVmArgs {
     pub restoring_from_snapshot: bool,
     /// Shared coalescing flag for IKC IRQ notification (microvm only).
     pub ikc_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Request to stop the vCPU. Clones of it given to `input` and `output` let them stop waiting
+    /// on their channels once the vCPU is asked to stop.
+    pub shutdown: ShutdownRequest,
     /// Optional GDB server port (standalone mode only, microvm only).
     #[cfg(feature = "gdb")]
     pub gdb_port: Option<u16>,

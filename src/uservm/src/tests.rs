@@ -1,7 +1,15 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-use super::get_stderr_writer;
+use super::{
+    forward_frame,
+    get_stderr_writer,
+    receive_frame,
+};
+use crate::vmm::{
+    ShutdownRequest,
+    ShutdownRequested,
+};
 use ::anyhow::{
     Result as AnyResult,
     anyhow,
@@ -12,11 +20,37 @@ use ::std::{
     fs::Metadata,
     io::Write,
     path::PathBuf,
+    sync::mpsc::RecvTimeoutError,
+    thread,
     time::{
+        Duration,
         SystemTime,
         UNIX_EPOCH,
     },
 };
+use ::sys::ipc::{
+    IkcFrame,
+    Message,
+};
+use ::tokio::{
+    runtime::{
+        Builder,
+        EnterGuard,
+        Handle,
+        Runtime,
+    },
+    sync::mpsc::{
+        self,
+        Receiver,
+        Sender,
+    },
+};
+
+/// Maximum time to wait for a vCPU thread to stop waiting on a channel.
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Time during which a vCPU thread is checked to keep waiting on a channel.
+const WAIT_PERIOD: Duration = Duration::from_millis(100);
 
 fn unique_log_path(suffix: &str) -> AnyResult<(String, PathBuf)> {
     let mut path: PathBuf = env::temp_dir();
@@ -130,4 +164,120 @@ fn is_windows_named_pipe_rejects_out_of_scope_variants() {
     assert!(!is_windows_named_pipe(r"\\myserver\pipe\foo"));
     assert!(!is_windows_named_pipe("//./pipe/foo"));
     assert!(!is_windows_named_pipe("//?/pipe/foo"));
+}
+
+/// Builds the runtime that the vCPU threads of the tests enter.
+fn test_runtime() -> Runtime {
+    Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build the runtime")
+}
+
+/// Runs `wait` on a thread that entered `runtime`, like the vCPU thread, and returns a channel that
+/// receives its result.
+fn spawn_vcpu<T: Send + 'static>(
+    runtime: &Runtime,
+    wait: impl FnOnce() -> T + Send + 'static,
+) -> ::std::sync::mpsc::Receiver<T> {
+    let runtime: Handle = runtime.handle().clone();
+    let (result_tx, result_rx): (::std::sync::mpsc::Sender<T>, ::std::sync::mpsc::Receiver<T>) =
+        ::std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _runtime: EnterGuard<'_> = runtime.enter();
+        // The test may have stopped waiting for the result.
+        let _ = result_tx.send(wait());
+    });
+    result_rx
+}
+
+/// Builds a frame that carries `tag`, so that the tests can tell frames apart.
+fn tagged_frame(tag: i32) -> IkcFrame {
+    IkcFrame::Message(Message {
+        status: tag,
+        ..Message::default()
+    })
+}
+
+/// Returns the tag of a frame built by [`tagged_frame()`].
+fn frame_tag(frame: &IkcFrame) -> Option<i32> {
+    match frame {
+        IkcFrame::Message(message) => Some(message.status),
+        IkcFrame::Bulk(_) => None,
+    }
+}
+
+#[test]
+fn shutdown_request_stops_forwarding_to_a_full_channel() {
+    let runtime: Runtime = test_runtime();
+    // Like a caller that keeps the receiver of the guest output, but does not drain it.
+    let (queue, _receiver): (Sender<IkcFrame>, Receiver<IkcFrame>) = mpsc::channel(1);
+    queue
+        .try_send(tagged_frame(1))
+        .expect("failed to fill the channel");
+    let shutdown: ShutdownRequest = ShutdownRequest::default();
+    let vcpu_shutdown: ShutdownRequest = shutdown.clone();
+    let forwarded: ::std::sync::mpsc::Receiver<AnyResult<()>> = spawn_vcpu(&runtime, move || {
+        forward_frame(&queue, &vcpu_shutdown, tagged_frame(2), "message")
+    });
+    assert!(
+        matches!(forwarded.recv_timeout(WAIT_PERIOD), Err(RecvTimeoutError::Timeout)),
+        "the vCPU did not wait for room in the channel"
+    );
+
+    shutdown.request();
+
+    let error: ::anyhow::Error = forwarded
+        .recv_timeout(TIMEOUT)
+        .expect("the vCPU kept waiting for room in the channel")
+        .expect_err("the frame was forwarded to a full channel");
+    assert!(error.is::<ShutdownRequested>(), "unexpected error: {error:?}");
+}
+
+#[test]
+fn frame_is_forwarded_once_the_full_channel_has_room() {
+    let runtime: Runtime = test_runtime();
+    let (queue, mut receiver): (Sender<IkcFrame>, Receiver<IkcFrame>) = mpsc::channel(1);
+    queue
+        .try_send(tagged_frame(1))
+        .expect("failed to fill the channel");
+    let forwarded: ::std::sync::mpsc::Receiver<AnyResult<()>> = spawn_vcpu(&runtime, move || {
+        forward_frame(&queue, &ShutdownRequest::default(), tagged_frame(2), "message")
+    });
+    assert!(
+        matches!(forwarded.recv_timeout(WAIT_PERIOD), Err(RecvTimeoutError::Timeout)),
+        "the vCPU did not wait for room in the channel"
+    );
+
+    let first: IkcFrame = receiver.try_recv().expect("the channel was not full");
+    assert_eq!(frame_tag(&first), Some(1), "unexpected first frame");
+
+    forwarded
+        .recv_timeout(TIMEOUT)
+        .expect("the vCPU kept waiting although the channel had room")
+        .expect("failed to forward the frame");
+    let second: IkcFrame = receiver.try_recv().expect("the frame was not forwarded");
+    assert_eq!(frame_tag(&second), Some(2), "unexpected forwarded frame");
+}
+
+#[test]
+fn shutdown_request_stops_waiting_for_a_frame() {
+    let runtime: Runtime = test_runtime();
+    // Like the memory thread of an aborted virtual machine, keep the sender, but send nothing.
+    let (_sender, mut queue): (Sender<IkcFrame>, Receiver<IkcFrame>) = mpsc::channel(1);
+    let shutdown: ShutdownRequest = ShutdownRequest::default();
+    let vcpu_shutdown: ShutdownRequest = shutdown.clone();
+    let received: ::std::sync::mpsc::Receiver<Result<Option<IkcFrame>, ShutdownRequested>> =
+        spawn_vcpu(&runtime, move || receive_frame(&mut queue, &vcpu_shutdown));
+    assert!(
+        matches!(received.recv_timeout(WAIT_PERIOD), Err(RecvTimeoutError::Timeout)),
+        "the vCPU did not wait for a frame"
+    );
+
+    shutdown.request();
+
+    let outcome: Result<Option<IkcFrame>, ShutdownRequested> = received
+        .recv_timeout(TIMEOUT)
+        .expect("the vCPU kept waiting for a frame");
+    assert!(outcome.is_err(), "unexpected outcome: {outcome:?}");
 }
