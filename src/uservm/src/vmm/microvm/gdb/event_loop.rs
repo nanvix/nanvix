@@ -128,6 +128,20 @@ async fn shut_down_on_request(connection: ShutdownOnDrop, shutdown: crate::vmm::
     drop(connection);
 }
 
+/// Waits for a GDB client to connect, unless the vCPU is asked to stop first, in which case it
+/// returns `None`.
+async fn accept_client(
+    listener: TcpListener,
+    shutdown: &crate::vmm::ShutdownRequest,
+) -> ::std::io::Result<Option<(::tokio::net::TcpStream, SocketAddr)>> {
+    listener.set_nonblocking(true)?;
+    let listener: ::tokio::net::TcpListener = ::tokio::net::TcpListener::from_std(listener)?;
+    shutdown
+        .unless_requested(listener.accept())
+        .await
+        .transpose()
+}
+
 //==================================================================================================
 // Blocking Event Loop
 //==================================================================================================
@@ -406,15 +420,7 @@ pub(crate) fn run_gdb_server(
     // Stop waiting for a client once the vCPU is asked to stop.
     let accepted: Option<(::tokio::net::TcpStream, SocketAddr)> =
         ::tokio::runtime::Handle::current()
-            .block_on(async {
-                listener.set_nonblocking(true)?;
-                let listener: ::tokio::net::TcpListener =
-                    ::tokio::net::TcpListener::from_std(listener)?;
-                shutdown
-                    .unless_requested(listener.accept())
-                    .await
-                    .transpose()
-            })
+            .block_on(accept_client(listener, &shutdown))
             .map_err(|e| anyhow::anyhow!("gdb: failed to accept TCP connection: {e:?}"))?;
     let Some((stream, peer)) = accepted else {
         info!("gdb: shutdown requested before a GDB client connected");
@@ -487,3 +493,10 @@ pub(crate) fn run_gdb_server(
         },
     }
 }
+
+//==================================================================================================
+// Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

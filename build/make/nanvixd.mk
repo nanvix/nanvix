@@ -4,8 +4,12 @@
 NANVIXD_FEATURES := $(if $(filter microvm,$(MACHINE)),microvm,)
 NANVIXD_FEATURES += $(if $(filter yes,$(WHP)),whp,)
 NANVIXD_FEATURES += $(if $(filter yes,$(PROFILER)),profile-time,)
+NANVIXD_FEATURES += $(if $(filter yes,$(GDB)),gdb,)
 NANVIXD_FEATURES := $(strip $(NANVIXD_FEATURES))
 NANVIXD_CARGO_FEATURES := $(if $(NANVIXD_FEATURES),--features "$(NANVIXD_FEATURES)")
+
+# Features with the GDB server, which rust-lint-check-nanvixd-gdb uses even when GDB=no.
+NANVIXD_GDB_CARGO_FEATURES := --features "$(strip $(filter-out gdb,$(NANVIXD_FEATURES)) gdb)"
 
 # Nanvixd needs mkramfs to produce the rootfs image and guest binaries.
 all-nanvixd: all-host-binaries-mkramfs all-guest-binaries
@@ -123,6 +127,11 @@ rust-lint-nanvixd:
 
 rust-lint-check-nanvixd:
 	$(HOST_CARGO_CLIPPY_CMD) --tests $(NANVIXD_CARGO_FEATURES) -p nanvixd -- -D warnings
+
+# Lints nanvixd with the GDB server (Linux only). Clippy also lints the libraries of the workspace
+# that nanvixd depends on, among which those that forward the gdb feature to uservm.
+rust-lint-check-nanvixd-gdb:
+	$(HOST_CARGO_CLIPPY_CMD) --tests $(NANVIXD_GDB_CARGO_FEATURES) -p nanvixd -- -D warnings
 
 test-nanvixd:
 	$(HOST_CARGO_TEST_CMD) $(NANVIXD_CARGO_FEATURES) -p nanvixd
