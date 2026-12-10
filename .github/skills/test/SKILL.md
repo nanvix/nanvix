@@ -19,6 +19,10 @@ integration tests, and the combined test suite exposed through the `z` utility.
 ./z build -- run-unit-tests
 ```
 
+On Linux, of the unit tests of the User VM, `run-unit-tests` runs only those of its GDB server
+(`test-uservm-gdb`), as the tests of its KVM backend need `/dev/kvm`. Run all of them with
+`./z build -- test-uservm` (`test` runs it too); CI runs it in the Test Extras job.
+
 ## System Integration Tests (microvm only)
 
 ```bash

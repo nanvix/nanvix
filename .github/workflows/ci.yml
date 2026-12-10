@@ -703,9 +703,9 @@ jobs:
 
   # Non-sharded integration checks that should run once per configuration rather
   # than per shard: in-kernel unit tests, the boot smoke test, the shim
-  # integration test, and (nightly) the Docker smoke test. Kept in a dedicated
-  # job so the sharded ci-test runners execute only disjoint slices of the TOML
-  # suites.
+  # integration test, the unit tests of the User VM (which need KVM), and
+  # (nightly) the Docker smoke test. Kept in a dedicated job so the sharded
+  # ci-test runners execute only disjoint slices of the TOML suites.
   ci-test-extras:
     name: "Test Extras (${{ matrix.build-type }}, ${{ matrix.target-arch }}, ${{
       matrix.machine-type }})"
@@ -768,6 +768,16 @@ jobs:
           echo "Running shim integration tests with NANVIX_DIR=${NANVIX_DIR}"
           cargo test --locked --no-default-features \
             -p containerd-shim-nanvix-v1 --test integration -- --nocapture --test-threads=1
+
+      - name: "UserVM Unit Tests"
+        # The Build jobs run the other unit tests, but they have no KVM device, which the tests of
+        # the KVM backend of the User VM need. These tests do not depend on the guest architecture,
+        # so run them once, in a configuration that every event runs (x86, release).
+        if: matrix.target-arch == 'x86' && matrix.build-type == 'release'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ./z build -- test-uservm "MACHINE=${{ matrix.machine-type }}" RELEASE=yes
 
       - name: "Docker Smoke Test"
         # Builds a Nanvix image with Docker and runs it through containerd and the shim. Docker and
