@@ -232,12 +232,12 @@ fn restore_signal_mask(previous: &::sys::pm::SigSet) -> Result<(), Error> {
 /// before the snapshot is taken and the child observes valid, offset-sharing descriptors the
 /// instant `fork()` returns — as POSIX requires.
 ///
-/// Before the kernel copies the address space, `fork()` takes the locks that the child may need:
-/// those of the thread registry, of the `mmap()` family, of the request state, and of the heap. The
-/// child has a single thread, so a lock that another thread of the parent held during the copy
-/// would stay held in the child forever. `fork()` thus waits for the operations of other threads
-/// that hold these locks, and the operations that hold them across kernel calls let a pending
-/// `fork()` go first.
+/// Before the kernel copies the address space, `fork()` takes the process-wide locks of the library
+/// through their fork handlers (see `crate::fork_handlers`), which documents the order in which it
+/// takes them. The child has a single thread, so a lock that another thread of the parent held
+/// during the copy would stay held in the child forever. `fork()` thus waits for the operations of
+/// other threads that hold these locks, and the operations that hold them across kernel calls let a
+/// pending `fork()` go first.
 ///
 /// # Returns
 ///
@@ -278,39 +278,20 @@ pub fn do_fork() -> Result<pid_t, ErrorCode> {
             return Err(ErrorCode::TryAgain);
         },
     };
-    // Quiesce the locks that the child may need while the kernel copies the address space, so that
-    // the child does not inherit a lock that another thread of the parent holds, with no thread
-    // left to release it. The guards are copied with the address space, and unlock each process's
-    // private mutex before either side resumes work. The locks are taken in the following order,
-    // and released in the reverse order. A holder of one of them takes only locks that come later:
-    // 1. the thread registry, whose holders release stacks and allocate memory;
-    // 2. the map of memory segments, whose holders reserve address space and allocate memory;
-    // 3. the virtual address allocator;
-    // 4. the request state;
-    // 5. the heap.
-    // Announcing the fork first makes the threads that take the first two locks, which are held
-    // across kernel calls, wait for the fork, so that it does not starve behind them.
-    crate::fork_gate::announce();
-    let threads_guard: crate::pthread::ThreadsForkGuard =
-        unsafe { crate::pthread::ThreadsForkGuard::acquire() };
-    let segments_guard: crate::sys::mman::MmapSegmentsForkGuard =
-        unsafe { crate::sys::mman::MmapSegmentsForkGuard::acquire() };
-    let vaddr_guard: ::sysalloc::vaddr::VaddrForkGuard =
-        unsafe { ::sysalloc::vaddr::VaddrForkGuard::acquire() };
-    let request_state_guard: ::sys::ipc::RequestStateForkGuard =
-        unsafe { ::sys::ipc::RequestStateForkGuard::acquire() };
-    let heap_guard: ::sysalloc::HeapForkGuard = unsafe { ::sysalloc::HeapForkGuard::acquire() };
+    // Quiesce the process-wide locks of the library while the kernel copies the address space, so
+    // that the child does not inherit a lock that another thread of the parent holds, with no thread
+    // left to release it. The locks are copied with the address space, and each process releases
+    // its private copy before either side resumes work.
+    // SAFETY: signal delivery is blocked, and this thread holds none of these locks, whose holders
+    // do not call `fork()` (see `crate::fork_handlers`).
+    unsafe { crate::fork_handlers::prepare() };
     let fork_result: Result<ProcessIdentifier, Error> = __kcall_fork();
-    drop(heap_guard);
-    drop(request_state_guard);
-    drop(vaddr_guard);
-    drop(segments_guard);
-    drop(threads_guard);
-    // This thread is the only thread of the child, so no fork is pending in the child.
     if matches!(fork_result, Ok(child) if child == ProcessIdentifier::from(0)) {
-        crate::fork_gate::reset();
+        // SAFETY: this process is the child, whose only thread is the one that took the locks.
+        unsafe { crate::fork_handlers::child() };
     } else {
-        crate::fork_gate::withdraw();
+        // SAFETY: this thread took the locks above.
+        unsafe { crate::fork_handlers::parent() };
     }
     let child: ProcessIdentifier = match fork_result {
         Ok(child) => child,

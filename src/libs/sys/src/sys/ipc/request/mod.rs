@@ -31,8 +31,8 @@
 //!           ^
 //!           | encoded in the shared IPC message prefix
 //!
-//! RequestStateForkGuard -- locks RequestState[] across fork()
-//! child RequestToken ----- resets the table and reactivates its surviving identifier
+//! lock_request_states_for_fork() -- locks RequestState[] across fork()
+//! child RequestToken ---------------- resets the table and reactivates its surviving identifier
 //! ```
 //!
 //! # Submodule Responsibilities
@@ -45,8 +45,8 @@
 //!   from an unexpected process.
 //! - `state` owns synchronized per-thread request state, including active identifiers, expected
 //!   responders, and out-of-order response storage.
-//! - `state_fork_guard` provides [`RequestStateForkGuard`], which holds request-state synchronization
-//!   across `fork()` so the child can safely discard inherited state.
+//! - `state_fork_guard` provides the fork handlers of request state, which hold request-state
+//!   synchronization across `fork()` so the child can safely discard inherited state.
 //! - `token` provides [`RequestToken`], coordinates state transitions, and rebinds the surviving
 //!   request in a freshly forked child.
 
@@ -74,7 +74,10 @@ pub use state::{
     clear_request_state,
     has_active_requests,
 };
-pub use state_fork_guard::RequestStateForkGuard;
+pub use state_fork_guard::{
+    lock_request_states_for_fork,
+    unlock_request_states_after_fork,
+};
 pub use token::RequestToken;
 
 //==================================================================================================

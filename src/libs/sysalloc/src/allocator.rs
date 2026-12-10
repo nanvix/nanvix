@@ -65,32 +65,28 @@ static HEAP: Mutex<Option<Talc<NanvixOomHandler>>> = Mutex::new(None);
 #[cfg(not(feature = "rustc-dep-of-std"))]
 static ALLOCATOR: Allocator = Allocator;
 
-/// Holds the heap mutex across a process duplication.
-pub struct HeapForkGuard {
-    _private: (),
+/// Locks the heap before the calling process is duplicated, so that the child does not inherit a
+/// heap that another thread is changing. This is the `prepare` fork handler of the heap.
+///
+/// # Safety
+///
+/// Signal delivery must be blocked, and the caller must not allocate or deallocate until
+/// [`unlock_heap_after_fork()`] runs in both the parent and child.
+pub unsafe fn lock_heap_for_fork() {
+    ::core::mem::forget(HEAP.lock());
 }
 
-impl HeapForkGuard {
-    /// Locks the heap before duplicating the calling process.
-    ///
-    /// # Safety
-    ///
-    /// Signal delivery must be blocked, and the caller must not allocate or deallocate until this
-    /// guard is dropped in both the parent and child.
-    pub unsafe fn acquire() -> Self {
-        let guard = HEAP.lock();
-        core::mem::forget(guard);
-        Self { _private: () }
-    }
-}
-
-impl Drop for HeapForkGuard {
-    fn drop(&mut self) {
-        // SAFETY: `acquire()` forgot the unique guard that locked this process's copy. After fork,
-        // the parent and child each unlock their own private copy exactly once.
-        unsafe {
-            HEAP.force_unlock();
-        }
+/// Unlocks the heap that [`lock_heap_for_fork()`] locked. This is the `parent` and `child` fork
+/// handler of the heap.
+///
+/// # Safety
+///
+/// [`lock_heap_for_fork()`] must have locked the heap of the calling process.
+pub unsafe fn unlock_heap_after_fork() {
+    // SAFETY: `lock_heap_for_fork()` forgot the unique guard that locked this process's copy. After
+    // fork, the parent and child each unlock their own private copy exactly once.
+    unsafe {
+        HEAP.force_unlock();
     }
 }
 

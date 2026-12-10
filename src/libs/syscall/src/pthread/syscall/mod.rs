@@ -105,7 +105,10 @@ pub use pthread_getschedparam::*;
 pub use rwlock::*;
 pub use sem::*;
 pub use tda::*;
-pub(crate) use threads::ThreadsForkGuard;
+pub(crate) use threads::{
+    lock_for_fork as lock_threads_for_fork,
+    unlock_after_fork as unlock_threads_after_fork,
+};
 
 //==================================================================================================
 // Structures

@@ -40,7 +40,10 @@ cfg_if::cfg_if! {
             munlock::munlock,
             munmap::munmap,
         };
-        pub(crate) use self::syscalls::MmapSegmentsForkGuard;
+        pub(crate) use self::syscalls::{
+            lock_segments_for_fork,
+            unlock_segments_after_fork,
+        };
     }
 }
 
