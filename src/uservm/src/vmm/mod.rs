@@ -21,6 +21,13 @@ use crate::perf::PerfTimings;
 // Modules
 //==================================================================================================
 
+mod vcpu_thread;
+
+pub use vcpu_thread::{
+    ShutdownRequest,
+    VcpuThread,
+};
+
 cfg_if::cfg_if! {
     if #[cfg(feature = "microvm")] {
         mod microvm;

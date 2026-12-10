@@ -55,9 +55,10 @@ const KERNEL_BINARY_NAME: &str = "kernel.elf";
 
 /// Maximum time to wait on exit for work that is still running on the Tokio runtime.
 ///
-/// When the daemon shuts down while a VM is running, it tears the VM down, but the vCPU thread of
-/// the VM, which runs on the blocking thread pool of the runtime, keeps running the guest until
-/// the process exits. Dropping the runtime would wait for that thread forever.
+/// When the daemon shuts down while a VM is running, it tears the VM down, which stops its vCPU,
+/// but a networking request of the guest may still be blocked on the blocking thread pool of the
+/// runtime, for instance in `accept()` or `recv()`, until the process exits. Dropping the runtime
+/// would wait for that request forever.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 //==================================================================================================

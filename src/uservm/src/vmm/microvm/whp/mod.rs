@@ -33,6 +33,8 @@ use crate::{
     },
     vmm::{
         MicroVmArgs,
+        ShutdownRequest,
+        VcpuThread,
         emulator::Emulator,
         guest::{
             Guest,
@@ -91,7 +93,6 @@ use ::tokio::{
             Sender,
         },
     },
-    task,
 };
 
 #[cfg(feature = "profile-time")]
@@ -350,9 +351,9 @@ pub struct Vmm {
     /// handles actual 1kHz scheduling inside the WHP emulator (zero
     /// VM exits for timer delivery).
     timer: Arc<std::sync::Mutex<timer::Timer>>,
-    /// Shared shutdown flag. When set to `true` from any thread, the VMM
-    /// run loop will break on the next iteration.
-    shutdown_flag: Arc<AtomicBool>,
+    /// Shared shutdown request. When made from any thread, the VMM run loop
+    /// breaks on its next iteration, even if the virtual machine is paused.
+    shutdown: ShutdownRequest,
     /// Synchronizes cancellation with entry to and return from `WHvRunVirtualProcessor`.
     run_state: Arc<RunState>,
     /// Wraps fields that don't require individual `Arc<Mutex<_>>`s.
@@ -751,7 +752,6 @@ impl Vmm {
         let vcpu: Arc<Mutex<VirtualProcessor>> = Arc::new(Mutex::new(vcpu));
 
         let ikc_notifier: IkcNotifier = IkcNotifier::new(partition.clone());
-        let shutdown_flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
         let emulator: Emulator =
             Emulator::new(guest.clone(), vmem.clone(), args.input, args.output, args.stderr)?;
@@ -763,7 +763,7 @@ impl Vmm {
             ikc_notifier,
             partition,
             timer,
-            shutdown_flag,
+            shutdown: ShutdownRequest::default(),
             run_state,
             inner: Arc::new(Mutex::new(InteriorWhpHandle {
                 emulator,
@@ -781,20 +781,19 @@ impl Vmm {
         })
     }
 
-    pub fn spawn(mut self) -> tokio::task::JoinHandle<Result<u16>> {
-        task::spawn_blocking(move || {
-            warn!("VMM spawn_blocking: calling run()");
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run()));
-            warn!("VMM spawn_blocking: run() returned (is_ok={})", result.is_ok());
-            match result {
-                Ok(inner) => inner,
-                Err(panic_info) => {
-                    let msg = format!("VMM panicked: {:?}", panic_info);
-                    error!("{msg}");
-                    Err(anyhow::anyhow!(msg))
-                },
-            }
-        })
+    ///
+    /// # Description
+    ///
+    /// Spawns a thread that runs the virtual machine (see [`Self::run`]).
+    ///
+    /// # Returns
+    ///
+    /// On success, returns a handle to the thread, which asks the vCPU to stop if it is dropped
+    /// before the virtual machine exits. On failure, returns an error.
+    ///
+    pub fn spawn(mut self) -> Result<VcpuThread> {
+        let vmm: Vmm = self.clone();
+        VcpuThread::spawn(move || self.run(), move || vmm.request_shutdown())
     }
 
     ///
@@ -810,11 +809,8 @@ impl Vmm {
     pub fn run(&mut self) -> Result<u16> {
         trace!("run()");
 
-        // Reset shutdown flag from any previous runs.
-        self.shutdown_flag.store(false, Ordering::SeqCst);
-
-        // Publish the vCPU thread ID only after the shutdown flag is initialized. Otherwise an
-        // early request from the orchestrator could be overwritten by the reset above.
+        // The shutdown flag is not reset here: a shutdown may be requested as soon as the vCPU
+        // thread is spawned, before this method runs (see `spawn()`), and it must not be lost.
         let thread_id: u64 =
             unsafe { windows::Win32::System::Threading::GetCurrentThreadId() as u64 };
         Handle::current().block_on(self.send_tid(thread_id))?;
@@ -899,7 +895,7 @@ impl Vmm {
 
         let result = loop {
             // Check shutdown flag.
-            if self.shutdown_flag.load(Ordering::SeqCst) {
+            if self.shutdown.is_requested() {
                 let exit_status: u16 = 0;
                 warn!("VMM exit: SHUTDOWN flag (elapsed={:?})", loop_start.elapsed());
                 Handle::current().block_on(self.handle_shutdown(exit_status));
@@ -979,7 +975,7 @@ impl Vmm {
                 // `run_state` as pending and keeps canceling until the WHP call returns.
                 let run_pending_guard: RunPendingGuard<'_> =
                     RunPendingGuard::new(self.run_state.as_ref());
-                if self.shutdown_flag.load(Ordering::SeqCst) {
+                if self.shutdown.is_requested() {
                     drop(run_pending_guard);
                     drop(locked_vcpu);
                     let exit_status: u16 = 0;
@@ -1528,12 +1524,13 @@ impl Vmm {
     /// # Description
     ///
     /// Requests a graceful shutdown of the vCPU run loop from any thread.
-    /// Sets the shared shutdown flag and cancels the current
-    /// `WHvRunVirtualProcessor` call so the VMM loop can observe the flag
-    /// on its next iteration.
+    /// Sets the shutdown request, which also wakes a paused vCPU, and cancels the
+    /// current `WHvRunVirtualProcessor` call so the VMM loop can observe the
+    /// request on its next iteration. A request made before the run loop starts is
+    /// observed once it starts, and one made after it exits has no effect.
     ///
-    pub fn request_shutdown(&self, _vcpu_tid: u64) {
-        self.shutdown_flag.store(true, Ordering::SeqCst);
+    pub fn request_shutdown(&self) {
+        self.shutdown.request();
 
         if self.run_state.is_pending() {
             let partition: Arc<WhpPartition> = self.partition.clone();
@@ -1644,7 +1641,8 @@ impl Vmm {
     ///
     /// # Description
     ///
-    /// Acknowledges a pause request and waits for the next command.
+    /// Acknowledges a pause request and waits for the next command, unless a shutdown is requested
+    /// first.
     ///
     async fn handle_pause(&mut self) -> Result<()> {
         self.inner
@@ -1654,7 +1652,16 @@ impl Vmm {
             .send(VcpuControlResponse::Paused)
             .await?;
 
-        match self.inner.lock().await.control_rx.recv().await {
+        // No command may ever come, for instance once the task that supervises the virtual machine
+        // was aborted. The run loop then observes the shutdown request and shuts the VM down.
+        let Some(command) = self
+            .shutdown
+            .unless_requested(async { self.inner.lock().await.control_rx.recv().await })
+            .await
+        else {
+            return Ok(());
+        };
+        match command {
             Some(VcpuControlCommand::Resume) => Ok(()),
             Some(VcpuControlCommand::CreateSnapshot(filepath)) => {
                 self.handle_create_snapshot(filepath).await?;

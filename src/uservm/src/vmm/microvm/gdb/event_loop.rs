@@ -17,6 +17,7 @@ use super::target::{
 };
 use crate::vmm::microvm::{
     InteriorMicroVmHandle,
+    SHUTDOWN,
     kvm::{
         vcpu::{
             VirtualProcessor,
@@ -48,6 +49,8 @@ use ::std::{
         Write,
     },
     net::{
+        Shutdown,
+        SocketAddr,
         TcpListener,
         TcpStream,
     },
@@ -104,6 +107,24 @@ impl ConnectionExt for GdbTcpConnection {
     }
 }
 
+/// Shuts a connection with a GDB client down when dropped.
+struct ShutdownOnDrop(TcpStream);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.shutdown(Shutdown::Both) {
+            warn!("gdb: failed to shut the TCP connection down (error={error:?})");
+        }
+    }
+}
+
+/// Shuts a connection with a GDB client down once the vCPU is asked to stop, or once the task that
+/// runs this future is cancelled, even before its first poll (for instance by runtime teardown).
+async fn shut_down_on_request(connection: ShutdownOnDrop, shutdown: crate::vmm::ShutdownRequest) {
+    shutdown.requested().await;
+    drop(connection);
+}
+
 //==================================================================================================
 // Blocking Event Loop
 //==================================================================================================
@@ -157,9 +178,7 @@ impl run_blocking::BlockingEventLoop for NanvixEventLoop {
                     ));
                 },
                 VirtualProcessorExitContext::Interrupted => {
-                    return Ok(run_blocking::Event::TargetStopped(SingleThreadStopReason::Signal(
-                        Signal::SIGINT,
-                    )));
+                    return Ok(run_blocking::Event::TargetStopped(interrupted_stop_reason()));
                 },
                 VirtualProcessorExitContext::Pmio(access) => {
                     // Handle I/O, then re-insert the breakpoint and continue.
@@ -269,9 +288,7 @@ impl run_blocking::BlockingEventLoop for NanvixEventLoop {
                     ));
                 },
                 VirtualProcessorExitContext::Interrupted => {
-                    return Ok(run_blocking::Event::TargetStopped(SingleThreadStopReason::Signal(
-                        Signal::SIGINT,
-                    )));
+                    return Ok(run_blocking::Event::TargetStopped(interrupted_stop_reason()));
                 },
                 VirtualProcessorExitContext::Pmio(access) => {
                     // Emulate the port I/O access (stdout, stdin, VMM commands) and resume.
@@ -322,6 +339,16 @@ impl run_blocking::BlockingEventLoop for NanvixEventLoop {
     }
 }
 
+/// Returns why a vCPU run that a signal interrupted stopped: the guest is reported as killed, which
+/// ends the session, if the signal asked the vCPU to stop, and as interrupted otherwise.
+fn interrupted_stop_reason() -> SingleThreadStopReason<u64> {
+    if SHUTDOWN.with(|shutdown| shutdown.load(::std::sync::atomic::Ordering::SeqCst)) {
+        SingleThreadStopReason::Terminated(Signal::SIGKILL)
+    } else {
+        SingleThreadStopReason::Signal(Signal::SIGINT)
+    }
+}
+
 //==================================================================================================
 // Public Entry Point
 //==================================================================================================
@@ -334,6 +361,9 @@ impl run_blocking::BlockingEventLoop for NanvixEventLoop {
 /// 3. Enters the `gdbstub` state machine loop.
 /// 4. Returns the guest exit status when the session ends.
 ///
+/// Once the vCPU is asked to stop through `shutdown`, the server stops waiting for a client, and
+/// the session ends.
+///
 /// # Safety
 ///
 /// Must be called from the vCPU thread (the same thread that calls `KVM_RUN`).
@@ -342,6 +372,7 @@ pub(crate) fn run_gdb_server(
     vcpu: Arc<Mutex<VirtualProcessor>>,
     vmem: Arc<Mutex<VirtualMemory>>,
     inner: Arc<Mutex<InteriorMicroVmHandle>>,
+    shutdown: crate::vmm::ShutdownRequest,
 ) -> Result<u16> {
     let addr = format!("127.0.0.1:{port}");
     info!("gdb: listening for GDB connection on {addr}");
@@ -350,13 +381,42 @@ pub(crate) fn run_gdb_server(
         .map_err(|e| anyhow::anyhow!("gdb: failed to bind TCP listener on {addr}: {e:?}"))?;
 
     info!("gdb: waiting for GDB client to connect...");
-    let (stream, peer) = listener
-        .accept()
-        .map_err(|e| anyhow::anyhow!("gdb: failed to accept TCP connection: {e:?}"))?;
+    // Stop waiting for a client once the vCPU is asked to stop.
+    let accepted: Option<(::tokio::net::TcpStream, SocketAddr)> =
+        ::tokio::runtime::Handle::current()
+            .block_on(async {
+                listener.set_nonblocking(true)?;
+                let listener: ::tokio::net::TcpListener =
+                    ::tokio::net::TcpListener::from_std(listener)?;
+                shutdown
+                    .unless_requested(listener.accept())
+                    .await
+                    .transpose()
+            })
+            .map_err(|e| anyhow::anyhow!("gdb: failed to accept TCP connection: {e:?}"))?;
+    let Some((stream, peer)) = accepted else {
+        info!("gdb: shutdown requested before a GDB client connected");
+        return Ok(vcpu.blocking_lock().exit_status());
+    };
+    // The stub reads from the connection in blocking mode.
+    let stream: TcpStream = stream
+        .into_std()
+        .and_then(|stream: TcpStream| stream.set_nonblocking(false).map(|()| stream))
+        .map_err(|e| anyhow::anyhow!("gdb: failed to set up TCP connection: {e:?}"))?;
     info!("gdb: client connected from {peer}");
 
     // Enable guest debug mode before starting.
     configure_guest_debug(&vcpu, false)?;
+
+    // Shut the connection down once the vCPU is asked to stop, so that the stub stops reading it.
+    let closer: ::tokio::task::JoinHandle<()> = ::tokio::spawn(shut_down_on_request(
+        ShutdownOnDrop(
+            stream
+                .try_clone()
+                .map_err(|e| anyhow::anyhow!("gdb: failed to clone TCP connection: {e:?}"))?,
+        ),
+        shutdown.clone(),
+    ));
 
     let connection = GdbTcpConnection { stream };
     let gdb = GdbStub::new(connection);
@@ -370,7 +430,9 @@ pub(crate) fn run_gdb_server(
         pending_bp_addr: None,
     };
 
-    match gdb.run_blocking::<NanvixEventLoop>(&mut target) {
+    let session = gdb.run_blocking::<NanvixEventLoop>(&mut target);
+    closer.abort();
+    match session {
         Ok(disconnect_reason) => {
             match disconnect_reason {
                 DisconnectReason::Disconnect => {
@@ -390,6 +452,11 @@ pub(crate) fn run_gdb_server(
                     info!("gdb: target killed by GDB");
                 },
             }
+            Ok(vcpu.blocking_lock().exit_status())
+        },
+        // The vCPU was asked to stop, so the connection was shut down.
+        Err(e) if shutdown.is_requested() => {
+            info!("gdb: session ended by a shutdown request (error={e:?})");
             Ok(vcpu.blocking_lock().exit_status())
         },
         Err(e) => {

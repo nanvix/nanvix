@@ -15,6 +15,9 @@ use ::windows::Win32::System::Hypervisor::{
 /// Size of the guest memory created by the tests (one lazy-mapping chunk).
 const TEST_MEMORY_SIZE: usize = 2 * 1024 * 1024;
 
+/// Maximum time to wait for a paused vCPU to observe a shutdown request.
+const SHUTDOWN_TIMEOUT: ::std::time::Duration = ::std::time::Duration::from_secs(10);
+
 /// Creates a WHP partition, or returns `None` (skipping the calling test) when the host does not
 /// run a hypervisor.
 fn create_test_partition() -> Option<Arc<WhpPartition>> {
@@ -152,4 +155,64 @@ fn cancellation_retries_until_run_finishes() {
 
     assert!(attempts.load(Ordering::SeqCst) >= 2);
     assert!(!run_state.is_pending());
+}
+
+/// Builds the arguments of a VMM that is to be restored from a snapshot, so that it loads no file.
+fn snapshot_vmm_args(
+    control_rx: Receiver<VcpuControlCommand>,
+    control_tx: Sender<VcpuControlResponse>,
+) -> MicroVmArgs {
+    MicroVmArgs {
+        control_rx,
+        control_tx,
+        kernel_filename: String::new(),
+        initrd_filename: None,
+        initrd_args: None,
+        kernel_args: None,
+        ramfs_filename: None,
+        input: Box::new(
+            |_: &Arc<Mutex<Guest>>, _: &Arc<Mutex<VirtualMemory>>, _: u32, _: usize| Ok(()),
+        ),
+        output: Box::new(|_: &Arc<Mutex<VirtualMemory>>, _: &::sys::ipc::VmBusMessage| Ok(())),
+        stderr: Box::new(::std::io::sink()),
+        restoring_from_snapshot: true,
+        ikc_pending: Arc::new(AtomicBool::new(false)),
+        #[cfg(feature = "gdb")]
+        gdb_port: None,
+        #[cfg(feature = "profile-time")]
+        perf_timings: PerfTimings::new(),
+    }
+}
+
+#[test]
+fn shutdown_request_ends_pause() {
+    if create_test_partition().is_none() {
+        return;
+    }
+    let runtime: ::tokio::runtime::Runtime = ::tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build the runtime");
+    runtime.block_on(async {
+        // Like the orchestrator of an aborted VM, keep the command sender, but send no command.
+        let (_command_tx, command_rx): (Sender<VcpuControlCommand>, Receiver<VcpuControlCommand>) =
+            ::tokio::sync::mpsc::channel(1);
+        let (response_tx, mut response_rx): (
+            Sender<VcpuControlResponse>,
+            Receiver<VcpuControlResponse>,
+        ) = ::tokio::sync::mpsc::channel(1);
+        let mut vmm: Vmm =
+            Vmm::new(snapshot_vmm_args(command_rx, response_tx)).expect("failed to create the VMM");
+        let requester: Vmm = vmm.clone();
+
+        let (paused, ()) =
+            ::tokio::join!(::tokio::time::timeout(SHUTDOWN_TIMEOUT, vmm.handle_pause()), async {
+                let response: Option<VcpuControlResponse> = response_rx.recv().await;
+                assert_eq!(response, Some(VcpuControlResponse::Paused), "the vCPU did not pause");
+                requester.request_shutdown();
+            });
+        paused
+            .expect("the paused vCPU did not observe the shutdown request")
+            .expect("failed to pause the vCPU");
+    });
 }

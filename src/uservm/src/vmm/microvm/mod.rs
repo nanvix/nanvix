@@ -34,6 +34,8 @@ cfg_if::cfg_if! {
 #[cfg(target_os = "linux")]
 use crate::vmm::{
     MicroVmArgs,
+    ShutdownRequest,
+    VcpuThread,
     guest::Guest,
     kvm::{
         KvmSnapshot,
@@ -114,7 +116,6 @@ use ::tokio::{
             Sender,
         },
     },
-    task,
 };
 
 #[cfg(all(target_os = "linux", feature = "profile-time"))]
@@ -349,6 +350,130 @@ impl Drop for KvmImmediateExitGuard {
 ///
 /// # Description
 ///
+/// Interrupts the vCPU thread on behalf of other threads, so that they can shut the vCPU down.
+///
+/// The vCPU thread registers itself once it can handle [`INTERRUPT_SIGNAL`], and deregisters itself
+/// before it exits. Other threads signal it only while it is registered, and under the lock that it
+/// takes to deregister, so a signal never targets a thread that has exited, whose identifier the
+/// system may have handed out to another thread. A shutdown requested before the vCPU thread
+/// registers itself is not lost: the vCPU thread observes it when it registers.
+///
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct VcpuInterrupter {
+    /// State of the vCPU thread.
+    state: ::std::sync::Mutex<VcpuInterrupterState>,
+}
+
+/// State of the vCPU thread, as tracked by [`VcpuInterrupter`].
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct VcpuInterrupterState {
+    /// vCPU thread, while it is registered.
+    thread: Option<libc::pthread_t>,
+    /// Whether a shutdown was requested.
+    shutdown_requested: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl VcpuInterrupter {
+    ///
+    /// # Description
+    ///
+    /// Locks the state of the vCPU thread.
+    ///
+    /// A poisoned lock is recovered, as the state is only ever updated one field at a time, so it is
+    /// consistent even if a thread panicked while holding the lock.
+    ///
+    fn lock(&self) -> ::std::sync::MutexGuard<'_, VcpuInterrupterState> {
+        match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Registers the calling thread as the vCPU thread.
+    ///
+    /// # Returns
+    ///
+    /// Whether a shutdown was requested before the registration.
+    ///
+    fn register(&self) -> bool {
+        let mut state: ::std::sync::MutexGuard<'_, VcpuInterrupterState> = self.lock();
+        // SAFETY: `pthread_self()` has no preconditions.
+        state.thread = Some(unsafe { libc::pthread_self() });
+        state.shutdown_requested
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Deregisters the vCPU thread.
+    ///
+    fn deregister(&self) {
+        self.lock().thread = None;
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Requests a shutdown, and interrupts the vCPU thread if it is registered.
+    ///
+    fn request_shutdown(&self) {
+        let mut state: ::std::sync::MutexGuard<'_, VcpuInterrupterState> = self.lock();
+        state.shutdown_requested = true;
+        if let Some(thread) = state.thread {
+            // SAFETY: the vCPU thread is registered, so it has not exited, and it cannot deregister,
+            // let alone exit, while the lock is held.
+            let result: c_int = unsafe { libc::pthread_kill(thread, INTERRUPT_SIGNAL) };
+            if result != 0 {
+                warn!("request_shutdown(): failed to signal vCPU thread (error={result})");
+            }
+        }
+    }
+}
+
+/// Registration of the vCPU thread with a [`VcpuInterrupter`], which ends when dropped.
+#[cfg(target_os = "linux")]
+struct VcpuRegistration {
+    /// Interrupter with which the vCPU thread is registered.
+    interrupter: Arc<VcpuInterrupter>,
+}
+
+#[cfg(target_os = "linux")]
+impl VcpuRegistration {
+    ///
+    /// # Description
+    ///
+    /// Registers the calling thread as the vCPU thread.
+    ///
+    /// # Parameters
+    ///
+    /// - `interrupter`: Interrupter with which to register the calling thread.
+    ///
+    /// # Returns
+    ///
+    /// The registration, and whether a shutdown was requested before it.
+    ///
+    fn new(interrupter: Arc<VcpuInterrupter>) -> (Self, bool) {
+        let shutdown_requested: bool = interrupter.register();
+        (Self { interrupter }, shutdown_requested)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for VcpuRegistration {
+    fn drop(&mut self) {
+        self.interrupter.deregister();
+    }
+}
+
+///
+/// # Description
+///
 /// A structure that represents a VMM.
 ///
 #[cfg(target_os = "linux")]
@@ -364,6 +489,10 @@ pub struct Vmm {
     inner: Arc<Mutex<InteriorMicroVmHandle>>,
     /// Lock-free IKC interrupt notifier (duplicated VM fd).
     ikc_notifier: IkcNotifier,
+    /// Interrupts the vCPU thread to shut the vCPU down.
+    interrupter: Arc<VcpuInterrupter>,
+    /// Shutdown request, which also wakes the vCPU while the virtual machine is paused.
+    shutdown: ShutdownRequest,
     /// Performance timings collector for fine-grained startup breakdown.
     #[cfg(feature = "profile-time")]
     perf_timings: PerfTimings,
@@ -679,6 +808,8 @@ impl Vmm {
                 snapshot_allowed,
             })),
             ikc_notifier,
+            interrupter: Arc::new(VcpuInterrupter::default()),
+            shutdown: ShutdownRequest::default(),
             #[cfg(feature = "profile-time")]
             perf_timings,
             #[cfg(feature = "gdb")]
@@ -687,8 +818,19 @@ impl Vmm {
         })
     }
 
-    pub fn spawn(mut self) -> tokio::task::JoinHandle<Result<u16>> {
-        task::spawn_blocking(move || self.run())
+    ///
+    /// # Description
+    ///
+    /// Spawns a thread that runs the virtual machine (see [`Self::run`]).
+    ///
+    /// # Returns
+    ///
+    /// On success, returns a handle to the thread, which asks the vCPU to stop if it is dropped
+    /// before the virtual machine exits. On failure, returns an error.
+    ///
+    pub fn spawn(mut self) -> Result<VcpuThread> {
+        let vmm: Vmm = self.clone();
+        VcpuThread::spawn(move || self.run(), move || vmm.request_shutdown())
     }
 
     ///
@@ -852,6 +994,15 @@ impl Vmm {
             Self::install_profiler_signal_handler();
         }
 
+        // Let other threads interrupt this thread only once its shutdown handler and
+        // immediate-exit pointer are ready. A shutdown requested earlier, for instance right after
+        // this thread was spawned, is observed here instead.
+        let (_registration, shutdown_requested): (VcpuRegistration, bool) =
+            VcpuRegistration::new(self.interrupter.clone());
+        if shutdown_requested {
+            SHUTDOWN.with(|shutdown| shutdown.store(true, Ordering::SeqCst));
+        }
+
         // Publish the vCPU thread ID only after its shutdown handler and immediate-exit pointer
         // are ready, so the orchestrator cannot race an early shutdown request with setup.
         let pthread_id: libc::pthread_t = unsafe { libc::pthread_self() };
@@ -865,6 +1016,7 @@ impl Vmm {
                 self.vcpu.clone(),
                 self.vmem.clone(),
                 self.inner.clone(),
+                self.shutdown.clone(),
             )?;
             Handle::current().block_on(self.handle_shutdown(exit_status));
             return Ok(exit_status);
@@ -1157,7 +1309,8 @@ impl Vmm {
     ///
     /// # Description
     ///
-    /// Acknowledges a pause request and waits for the next command, either `Resume` or `CreateSnapshot`.
+    /// Acknowledges a pause request and waits for the next command, either `Resume` or
+    /// `CreateSnapshot`, unless a shutdown is requested first.
     ///
     /// # Returns
     ///
@@ -1171,7 +1324,17 @@ impl Vmm {
             .send(VcpuControlResponse::Paused)
             .await?;
 
-        match self.inner.lock().await.control_rx.recv().await {
+        // No command may ever come, for instance once the task that supervises the virtual machine
+        // was aborted. The run loop then observes the shutdown flag and shuts the VM down.
+        let Some(command) = self
+            .shutdown
+            .unless_requested(async { self.inner.lock().await.control_rx.recv().await })
+            .await
+        else {
+            SHUTDOWN.with(|shutdown| shutdown.store(true, Ordering::SeqCst));
+            return Ok(());
+        };
+        match command {
             Some(VcpuControlCommand::Resume) => Ok(()),
             Some(VcpuControlCommand::CreateSnapshot(filepath)) => {
                 self.handle_create_snapshot(filepath).await?;
@@ -1448,13 +1611,18 @@ impl Vmm {
         Ok(())
     }
 
-    /// Requests shutdown of the KVM vCPU thread.
-    pub fn request_shutdown(&self, vcpu_tid: u64) {
-        let pthread_id: libc::pthread_t = vcpu_tid as libc::pthread_t;
-        let result: c_int = unsafe { libc::pthread_kill(pthread_id, INTERRUPT_SIGNAL) };
-        if result != 0 {
-            warn!("request_shutdown(): failed to signal vCPU thread (error={result})");
-        }
+    ///
+    /// # Description
+    ///
+    /// Requests the vCPU thread to shut down.
+    ///
+    /// This method may be called from any thread at any time: a request made before the vCPU
+    /// thread starts running the guest is observed once it does, and one made after the vCPU thread
+    /// exits has no effect.
+    ///
+    pub fn request_shutdown(&self) {
+        self.shutdown.request();
+        self.interrupter.request_shutdown();
     }
 
     //==============================================================================================

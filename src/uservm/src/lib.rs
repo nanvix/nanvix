@@ -90,6 +90,7 @@ use crate::{
         MicroVmArgs,
         StdinFn,
         StdoutFn,
+        VcpuThread,
         VirtualMemory,
         Vmm,
         guest::Guest,
@@ -447,7 +448,8 @@ impl UserVm {
         );
         let mut memory_thread: JoinHandle<()> = memory_thread.spawn();
 
-        let vmm_thread: JoinHandle<Result<u16>> = Vmm::spawn(microvm.clone());
+        // If this task is aborted before the vCPU exits, dropping its thread asks it to stop.
+        let vcpu_thread: VcpuThread = Vmm::spawn(microvm.clone())?;
 
         // Wait right after spawning the vCPU thread such that we populate the pthread id holder
         // before actually starting the vCPU.
@@ -487,16 +489,9 @@ impl UserVm {
         #[allow(clippy::cast_possible_truncation)]
         perf_timings.set_thread_spawn(thread_spawn_start.elapsed().as_micros() as u64);
 
-        let exit_code: Result<u16> = match vmm_thread.await {
-            Ok(exit_code) => exit_code,
-            Err(error) => {
-                let reason: String = format!("failed to join vmm thread (error={error:?})");
-                error!("spawn(): {reason}");
-                anyhow::bail!(reason)
-            },
-        };
+        let exit_code: Result<u16> = vcpu_thread.wait().await;
 
-        // The guest/vCPU has exited (`vmm_thread` resolved above). The orchestrator and memory
+        // The guest/vCPU has exited (`vcpu_thread` reported it above). The orchestrator and memory
         // worker tasks should now observe the shutdown signal and unwind promptly, so bound each
         // join with a grace period: a worker that fails to terminate must not keep this VMM task —
         // and therefore the uservm/`nanvixd` process — alive forever (the shutdown watchdog in
@@ -620,8 +615,9 @@ fn resume_microvm(guest: Arc<Mutex<Guest>>, vmem: Arc<Mutex<VirtualMemory>>) -> 
 }
 
 fn shutdown_vcpu_fn(vmm: Vmm) -> Box<ShutdownVcpuFn> {
-    Box::new(move |vcpu_tid| {
-        vmm.request_shutdown(vcpu_tid);
+    // The VMM keeps track of the vCPU thread, so it does not need the identifier of the thread.
+    Box::new(move |_vcpu_tid: u64| {
+        vmm.request_shutdown();
     })
 }
 
