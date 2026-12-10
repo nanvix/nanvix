@@ -72,3 +72,15 @@ pub mod mlockall_flags {
     /// Lock all pages that become mapped into the address space in the future.
     pub const MCL_FUTURE: c_int = 0x2;
 }
+
+/// Flags for use with `mremap()`. Values match Linux.
+pub mod mremap_flags {
+    use crate::ffi::c_int;
+
+    /// Allow the mapping to move to a new address.
+    pub const MREMAP_MAYMOVE: c_int = 0x1;
+    /// Move the mapping to the address given as fifth argument.
+    pub const MREMAP_FIXED: c_int = 0x2;
+    /// Keep the old mapping after moving it.
+    pub const MREMAP_DONTUNMAP: c_int = 0x4;
+}

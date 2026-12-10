@@ -19,6 +19,10 @@ extern void test_munmap_partial(void);
 // and of nothing else.
 extern void test_mprotect_partial(void);
 
+// Tests whether `mremap()` shrinks and grows a mapping in place, or moves it, and rejects what it
+// cannot resize, leaving mappings unchanged.
+extern void test_mremap(void);
+
 // Tests whether we can advise the system about the use of mapped memory with `madvise()`.
 extern void test_madvise(void);
 

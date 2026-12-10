@@ -10,7 +10,7 @@
  * @file sys/mman.h
  * @brief Memory management declarations.
  *
- * Declares the memory-mapping protection and flag constants and the mmap/munmap
+ * Declares the memory-mapping protection and flag constants and the mmap/munmap/mremap
  * interfaces. Constants mirror the Rust definitions in the sysapi crate
  * (sys_mman.rs).
  */
@@ -44,6 +44,9 @@ extern "C" {
 #define MADV_FREE 8 /**< Contents of the pages may be discarded. */
 #define MCL_CURRENT 0x1 /**< Lock all currently mapped pages. */
 #define MCL_FUTURE 0x2 /**< Lock all pages mapped in the future. */
+#define MREMAP_MAYMOVE 0x1 /**< Allow the mapping to move. */
+#define MREMAP_FIXED 0x2 /**< Move the mapping to a given address. */
+#define MREMAP_DONTUNMAP 0x4 /**< Keep the old mapping after moving it. */
 
 /** @brief Returned by mmap() on failure. */
 #define MAP_FAILED ((void *)-1)
@@ -54,6 +57,7 @@ extern "C" {
 
 extern void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset);
 extern int munmap(void *addr, size_t length);
+extern void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...);
 
 /*==================================================================================================
  * Memory Protection

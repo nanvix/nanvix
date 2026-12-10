@@ -274,3 +274,90 @@ fn churn_keeps_high_water_mark_bounded() {
     assert_eq!(ranges.high_water_mark(), START);
     assert_eq!(ranges.free_ranges(), 0);
 }
+
+#[test]
+fn allocate_at_carves_never_allocated_space() {
+    let mut ranges: RangeAllocator<4> = allocator();
+    let first: usize = allocate(&mut ranges, UNIT);
+
+    // A range at the high-water mark raises it.
+    assert_eq!(ranges.allocate_at(first + UNIT, 2 * UNIT), Ok(()));
+    assert_eq!(ranges.high_water_mark(), START + 3 * UNIT);
+    assert_eq!(ranges.free_ranges(), 0);
+    assert_eq!(ranges.allocate(UNIT), Ok(START + 3 * UNIT));
+}
+
+#[test]
+fn allocate_at_carves_free_ranges() {
+    let mut ranges: RangeAllocator<4> = allocator();
+    let free: usize = allocate(&mut ranges, 8 * UNIT);
+    let _top: usize = allocate(&mut ranges, UNIT);
+    release(&mut ranges, free, 8 * UNIT);
+
+    // A range in the middle of a free range splits it in two.
+    assert_eq!(ranges.allocate_at(free + 2 * UNIT, 2 * UNIT), Ok(()));
+    assert_eq!(ranges.free_ranges(), 2);
+
+    // A range at the start or at the end of a free range shrinks it.
+    assert_eq!(ranges.allocate_at(free, UNIT), Ok(()));
+    assert_eq!(ranges.allocate_at(free + 7 * UNIT, UNIT), Ok(()));
+    assert_eq!(ranges.free_ranges(), 2);
+
+    // A range that covers a whole free range removes it.
+    assert_eq!(ranges.allocate_at(free + UNIT, UNIT), Ok(()));
+    assert_eq!(ranges.free_ranges(), 1);
+
+    assert_eq!(ranges.allocate(3 * UNIT), Ok(free + 4 * UNIT));
+    assert_eq!(ranges.free_ranges(), 0);
+    assert_eq!(ranges.high_water_mark(), START + 9 * UNIT);
+}
+
+#[test]
+fn allocate_at_rejects_unavailable_ranges() {
+    let mut ranges: RangeAllocator<4> = allocator();
+    let first: usize = allocate(&mut ranges, 2 * UNIT);
+    let second: usize = allocate(&mut ranges, UNIT);
+    release(&mut ranges, first, UNIT);
+
+    // Allocated, partly free, across the high-water mark, above it, below the managed space, past
+    // its end, and past the end of the address space.
+    let rejected: [(usize, usize); 7] = [
+        (second, UNIT),
+        (first, 2 * UNIT),
+        (second, 2 * UNIT),
+        (second + 2 * UNIT, UNIT),
+        (START - UNIT, UNIT),
+        (START + SPACE - UNIT, 2 * UNIT),
+        (usize::MAX, 2),
+    ];
+    for (base, size) in rejected {
+        assert_eq!(
+            ranges.allocate_at(base, size),
+            Err(RangeAllocatorError::Exhausted),
+            "allocating {size:#x} bytes at {base:#x} should fail"
+        );
+    }
+    assert_eq!(ranges.allocate_at(first, 0), Err(RangeAllocatorError::ZeroSize));
+
+    // Failed allocations leave the allocator unchanged.
+    assert_eq!(ranges.free_ranges(), 1);
+    assert_eq!(ranges.high_water_mark(), second + UNIT);
+    assert_eq!(ranges.allocate(UNIT), Ok(first));
+}
+
+#[test]
+fn allocate_at_reports_full_free_list() {
+    let mut ranges: RangeAllocator<1> = allocator();
+    let free: usize = allocate(&mut ranges, 3 * UNIT);
+    let _top: usize = allocate(&mut ranges, UNIT);
+    release(&mut ranges, free, 3 * UNIT);
+
+    // Splitting a free range needs a new entry in the free list.
+    assert_eq!(ranges.allocate_at(free + UNIT, UNIT), Err(RangeAllocatorError::FreeListFull));
+    assert_eq!(ranges.free_ranges(), 1);
+
+    // Shrinking a free range, or carving the never-allocated space, needs none.
+    assert_eq!(ranges.allocate_at(free, UNIT), Ok(()));
+    assert_eq!(ranges.allocate_at(START + 4 * UNIT, UNIT), Ok(()));
+    assert_eq!(ranges.allocate(2 * UNIT), Ok(free + UNIT));
+}

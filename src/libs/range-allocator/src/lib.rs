@@ -12,7 +12,8 @@
 //! kept in a bounded free list, sorted by address and coalesced with their neighbors, and the
 //! smallest free range that fits a request is reused before any never-allocated space. A released
 //! range that ends at the high-water mark lowers the mark instead, so that its space returns to the
-//! never-allocated space.
+//! never-allocated space. A range can also be allocated at a given address, if it lies in a free
+//! range or starts at the high-water mark, for example to grow an allocated range in place.
 //!
 
 //==================================================================================================
@@ -204,6 +205,73 @@ impl<const N: usize> RangeAllocator<N> {
             },
             _ => Err(RangeAllocatorError::Exhausted),
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Allocates a given range, which must lie in a free range, or start at the high-water mark.
+    ///
+    /// # Parameters
+    ///
+    /// - `base`: Lowest address of the range.
+    /// - `size`: Size of the range in bytes.
+    ///
+    /// # Returns
+    ///
+    /// On success, empty is returned. On failure, an error is returned instead, and the allocator
+    /// is left unchanged.
+    ///
+    /// # Errors
+    ///
+    /// - [`RangeAllocatorError::ZeroSize`]: `size` is zero.
+    /// - [`RangeAllocatorError::Exhausted`]: the range neither lies in a free range nor starts at
+    ///   the high-water mark, or it lies outside of the managed space.
+    /// - [`RangeAllocatorError::FreeListFull`]: the range splits a free range in two, and the free
+    ///   list is full.
+    ///
+    pub fn allocate_at(&mut self, base: usize, size: usize) -> Result<(), RangeAllocatorError> {
+        if size == 0 {
+            return Err(RangeAllocatorError::ZeroSize);
+        }
+        let end: usize = match base.checked_add(size) {
+            Some(end) if base >= self.start && end <= self.end => end,
+            _ => return Err(RangeAllocatorError::Exhausted),
+        };
+
+        // Carve the range from the never-allocated space.
+        if base == self.next {
+            self.next = end;
+            return Ok(());
+        }
+
+        // Carve the range from the free range that holds it, if any. Free ranges lie below the
+        // high-water mark, and are not adjacent to each other, so no other range can be allocated.
+        let index: usize = self.free[..self.len].partition_point(|range| range.base <= base);
+        let range: FreeRange = match index.checked_sub(1).map(|index| self.free[index]) {
+            Some(range) if range.end >= end => range,
+            _ => return Err(RangeAllocatorError::Exhausted),
+        };
+        match (range.base == base, range.end == end) {
+            (true, true) => self.remove(index - 1),
+            (true, false) => self.free[index - 1].base = end,
+            (false, true) => self.free[index - 1].end = base,
+            (false, false) => {
+                if self.len == N {
+                    return Err(RangeAllocatorError::FreeListFull);
+                }
+                self.free[index - 1].end = base;
+                self.insert(
+                    index,
+                    FreeRange {
+                        base: end,
+                        end: range.end,
+                    },
+                );
+            },
+        }
+
+        Ok(())
     }
 
     ///

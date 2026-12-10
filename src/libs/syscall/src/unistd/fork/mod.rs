@@ -284,7 +284,7 @@ pub fn do_fork() -> Result<pid_t, ErrorCode> {
     // private mutex before either side resumes work. The locks are taken in the following order,
     // and released in the reverse order. A holder of one of them takes only locks that come later:
     // 1. the thread registry, whose holders release stacks and allocate memory;
-    // 2. the map of memory segments, whose holders allocate memory;
+    // 2. the map of memory segments, whose holders reserve address space and allocate memory;
     // 3. the virtual address allocator;
     // 4. the request state;
     // 5. the heap.
