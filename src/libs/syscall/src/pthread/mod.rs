@@ -47,6 +47,9 @@ cfg_if::cfg_if! {
         pub use syscall::pthread_getspecific;
         pub(crate) use syscall::lock_threads_for_fork;
         pub(crate) use syscall::unlock_threads_after_fork;
+        pub(crate) use syscall::lock_registries_for_fork;
+        pub(crate) use syscall::unlock_registries_in_parent;
+        pub(crate) use syscall::unlock_registries_in_child;
         pub mod bindings;
     }
 }

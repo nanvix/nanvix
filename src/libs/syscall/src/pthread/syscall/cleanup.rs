@@ -6,6 +6,10 @@
 //==================================================================================================
 
 use super::tda::Pointer;
+use crate::fork_handlers::{
+    lock_masked,
+    MaskedGuard,
+};
 use ::alloc::{
     collections::btree_map::BTreeMap,
     vec::Vec,
@@ -24,7 +28,7 @@ use ::sysapi::{
 //==================================================================================================
 
 /// A cancellation cleanup handler.
-struct CleanupHandler {
+pub(super) struct CleanupHandler {
     /// Routine to invoke.
     routine: Option<extern "C" fn(*mut c_void)>,
     /// Argument to pass to the routine.
@@ -45,8 +49,9 @@ impl CleanupHandler {
 // Global Variables
 //==================================================================================================
 
-/// Cancellation cleanup handlers, indexed by thread identifier.
-static CLEANUP_HANDLERS: Lazy<Mutex<BTreeMap<pthread_t, Vec<CleanupHandler>>>> =
+/// Cancellation cleanup handlers, indexed by thread identifier. `fork()` takes the lock, so its
+/// holders block the signals that they could catch (see [`lock_masked()`]).
+pub(super) static CLEANUP_HANDLERS: Lazy<Mutex<BTreeMap<pthread_t, Vec<CleanupHandler>>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 
 //==================================================================================================
@@ -66,7 +71,8 @@ fn current_thread(operation: &str) -> Option<pthread_t> {
 
 /// Removes and returns the top cleanup handler for `tid`.
 fn pop_handler(tid: pthread_t) -> Option<CleanupHandler> {
-    let mut handlers = CLEANUP_HANDLERS.lock();
+    let mut handlers: MaskedGuard<'_, BTreeMap<pthread_t, Vec<CleanupHandler>>> =
+        lock_masked(&CLEANUP_HANDLERS);
     let (handler, is_empty): (Option<CleanupHandler>, bool) = {
         let stack: &mut Vec<CleanupHandler> = handlers.get_mut(&tid)?;
         let handler: Option<CleanupHandler> = stack.pop();
@@ -90,8 +96,7 @@ pub fn pthread_cleanup_push(routine: Option<extern "C" fn(*mut c_void)>, arg: *m
         arg: Pointer::from(arg),
     };
 
-    CLEANUP_HANDLERS
-        .lock()
+    lock_masked(&CLEANUP_HANDLERS)
         .entry(tid)
         .or_default()
         .push(handler);
@@ -127,5 +132,5 @@ pub(super) fn discard() {
         return;
     };
 
-    CLEANUP_HANDLERS.lock().remove(&tid);
+    lock_masked(&CLEANUP_HANDLERS).remove(&tid);
 }

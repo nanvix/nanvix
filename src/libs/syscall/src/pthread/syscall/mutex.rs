@@ -5,6 +5,10 @@
 // Imports
 //==================================================================================================
 
+use crate::fork_handlers::{
+    lock_masked,
+    MaskedGuard,
+};
 use ::alloc::collections::btree_map::{
     BTreeMap,
     Entry,
@@ -12,7 +16,6 @@ use ::alloc::collections::btree_map::{
 use ::spin::{
     Lazy,
     Mutex,
-    MutexGuard,
 };
 use ::sys::{
     error::{
@@ -38,7 +41,8 @@ use ::sysapi::{
 // Global Variables
 //==================================================================================================
 
-/// Global map of mutexes for threads.
+/// Global map of mutexes for threads. `fork()` takes the lock, so its holders block the signals that
+/// they could catch (see [`lock_masked()`]).
 pub(super) static MUTEXES: Lazy<Mutex<BTreeMap<usize, pthread_mutexattr_t>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 
@@ -61,14 +65,12 @@ pub fn pthread_mutex_init(
     // `PyOS_AfterFork_Child`) would otherwise observe a stale, already-registered entry and fail.
     // POSIX leaves re-initialization of an initialized mutex undefined and glibc/musl tolerate it;
     // Nanvix defines it as "reset", consistent with its lazy, kernel-backed model.
-    MUTEXES
-        .lock()
-        .insert(mutex as *const pthread_mutex_t as usize, *attr);
+    lock_masked(&MUTEXES).insert(mutex as *const pthread_mutex_t as usize, *attr);
     Ok(())
 }
 
 pub fn pthread_mutex_destroy(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
-    let mut mutexes: MutexGuard<'_, BTreeMap<usize, pthread_mutexattr_t>> = MUTEXES.lock();
+    let mut mutexes: MaskedGuard<'_, BTreeMap<usize, pthread_mutexattr_t>> = lock_masked(&MUTEXES);
 
     // Check if mutex is not initialized.
     if !mutexes.contains_key(&(mutex as *const pthread_mutex_t as usize)) {
@@ -89,9 +91,8 @@ pub fn pthread_mutex_destroy(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
 }
 
 pub fn pthread_mutex_lock(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
-    if let Entry::Vacant(entry) = MUTEXES
-        .lock()
-        .entry(mutex as *const pthread_mutex_t as usize)
+    if let Entry::Vacant(entry) =
+        lock_masked(&MUTEXES).entry(mutex as *const pthread_mutex_t as usize)
     {
         // Check if mutex was statically initialized.
         if *mutex == PTHREAD_MUTEX_INITIALIZER {
@@ -111,9 +112,8 @@ pub fn pthread_mutex_timedlock(
     mutex: &mut pthread_mutex_t,
     timeout: Option<SystemTime>,
 ) -> Result<(), Error> {
-    if let Entry::Vacant(entry) = MUTEXES
-        .lock()
-        .entry(mutex as *const pthread_mutex_t as usize)
+    if let Entry::Vacant(entry) =
+        lock_masked(&MUTEXES).entry(mutex as *const pthread_mutex_t as usize)
     {
         // Check if mutex was statically initialized.
         if *mutex == PTHREAD_MUTEX_INITIALIZER {
@@ -130,9 +130,8 @@ pub fn pthread_mutex_timedlock(
 }
 
 pub fn pthread_mutex_trylock(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
-    if let Entry::Vacant(entry) = MUTEXES
-        .lock()
-        .entry(mutex as *const pthread_mutex_t as usize)
+    if let Entry::Vacant(entry) =
+        lock_masked(&MUTEXES).entry(mutex as *const pthread_mutex_t as usize)
     {
         // Check if mutex was statically initialized.
         if *mutex == PTHREAD_MUTEX_INITIALIZER {
@@ -172,9 +171,8 @@ pub fn pthread_mutex_trylock(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
 }
 
 pub fn pthread_mutex_unlock(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
-    if let Entry::Vacant(entry) = MUTEXES
-        .lock()
-        .entry(mutex as *const pthread_mutex_t as usize)
+    if let Entry::Vacant(entry) =
+        lock_masked(&MUTEXES).entry(mutex as *const pthread_mutex_t as usize)
     {
         // Check if mutex was statically initialized.
         if *mutex == PTHREAD_MUTEX_INITIALIZER {
