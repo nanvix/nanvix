@@ -266,14 +266,16 @@ impl ShimExecutor {
             anyhow::bail!("no socket address provided");
         }
 
-        // Create a platform-specific listener (Unix socket or Windows named pipe).
-        let fd: i32 = sys::create_listener(&self.args.socket)?;
-
-        // Build the ttrpc server from the listener.
+        // Create a platform-specific listener (Unix socket or Windows named pipe), and build the
+        // ttrpc server from it.
         #[cfg(unix)]
-        let server = unsafe { ttrpc::asynchronous::Server::new().add_unix_listener(fd)? };
+        let server = {
+            let fd: i32 = sys::create_listener(&self.args.socket)?;
+            unsafe { ttrpc::asynchronous::Server::new().add_unix_listener(fd)? }
+        };
         #[cfg(windows)]
         let server = {
+            sys::create_listener(&self.args.socket)?;
             // On Windows, ttrpc creates the named pipe during start().
             // Pass the pipe address for the server to bind.
             ttrpc::asynchronous::Server::new()

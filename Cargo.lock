@@ -1990,8 +1990,6 @@ dependencies = [
 name = "nanvix-oci"
 version = "0.24.257"
 dependencies = [
- "anyhow",
- "log",
  "oci-spec",
  "tempfile",
 ]
@@ -2010,7 +2008,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
- "log",
  "nanvix-oci",
  "serde",
  "serde_json",
@@ -2027,7 +2024,6 @@ dependencies = [
  "async-trait",
  "chrono",
  "containerd-shim-protos",
- "env_logger",
  "libc",
  "log",
  "nanvix-oci",
@@ -2039,6 +2035,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2056,6 +2053,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -278,6 +278,11 @@ impl WorkloadRuntime for StandaloneRuntime {
 
         // 0. Mount rootfs if containerd provided mount instructions.
         if !config.rootfs_mounts.is_empty() {
+            if cfg!(windows) {
+                anyhow::bail!(
+                    "rootfs mounting not supported on Windows — containerd must pre-unpack layers"
+                );
+            }
             std::fs::create_dir_all(&config.rootfs_path)?;
             for (mount_type, source, options) in &config.rootfs_mounts {
                 log::info!(
@@ -297,13 +302,6 @@ impl WorkloadRuntime for StandaloneRuntime {
                         MsFlags::empty(),
                         Some(options.join(",").as_str()),
                     )?;
-                }
-                #[cfg(windows)]
-                {
-                    anyhow::bail!(
-                        "rootfs mounting not supported on Windows — containerd must pre-unpack \
-                         layers"
-                    );
                 }
             }
         }
@@ -394,8 +392,17 @@ impl WorkloadRuntime for StandaloneRuntime {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let child = cmd.spawn()?;
-        let daemon_pid: u32 = child.id().unwrap_or(0);
+        let mut child = cmd.spawn()?;
+        // Record nanvixd at once, so that cleanup() can stop it. Without its identity, nothing
+        // could stop it later, so stop it now.
+        let daemon: NanvixProcess = match NanvixProcess::new(&child) {
+            Ok(daemon) => daemon,
+            Err(e) => {
+                let _ = child.start_kill();
+                return Err(e.context("failed to record nanvixd"));
+            },
+        };
+        let daemon_pid: u32 = daemon.pid();
         log::info!(
             "[{}] nanvixd HTTP server started: pid={} addr={}",
             self.id,
@@ -403,7 +410,7 @@ impl WorkloadRuntime for StandaloneRuntime {
             http_addr
         );
 
-        *self.daemon.lock().await = Some(NanvixProcess::from_pid(daemon_pid));
+        *self.daemon.lock().await = Some(daemon);
         *self.http_addr.lock().await = Some(http_addr.clone());
 
         // Spawn background task to detect daemon crash.
@@ -570,7 +577,9 @@ impl WorkloadRuntime for StandaloneRuntime {
         {
             let mut proc_guard = self.daemon.lock().await;
             if let Some(ref mut proc) = *proc_guard {
-                let _ = proc.kill(9).await;
+                if let Err(e) = proc.kill(9).await {
+                    log::warn!("[{}] failed to stop nanvixd: {:#}", self.id, e);
+                }
             }
             *proc_guard = None;
         }

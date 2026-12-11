@@ -476,9 +476,7 @@ clean: \
 
 ifneq ($(strip $(filter $(MACHINE),microvm)),)
 clean: clean-host-binaries clean-nanvixd clean-uservm clean-nanvix-test clean-test-kernel-ramfs standalone-images-clean
-ifneq ($(IS_WINDOWS),yes)
 clean: clean-nanvix-shim
-endif
 endif
 
 ifneq ($(strip $(filter $(MACHINE),microvm)),)
@@ -669,8 +667,8 @@ rust-lint-check: \
 
 ifneq ($(strip $(filter $(MACHINE),microvm)),)
 rust-lint-check: rust-lint-check-host-binaries rust-lint-check-host-rlibs rust-lint-check-nanvixd rust-lint-check-uservm rust-lint-check-nanvix-test
-ifneq ($(IS_WINDOWS),yes)
 rust-lint-check: rust-lint-check-nanvix-shim
+ifneq ($(IS_WINDOWS),yes)
 # Lint the GDB server even when GDB=no, so that it does not break unnoticed.
 rust-lint-check: rust-lint-check-uservm-gdb rust-lint-check-nanvixd-gdb
 endif
@@ -689,9 +687,7 @@ rust-lint: \
 
 ifneq ($(strip $(filter $(MACHINE),microvm)),)
 rust-lint: rust-lint-host-binaries rust-lint-host-rlibs rust-lint-nanvixd rust-lint-uservm rust-lint-nanvix-test
-ifneq ($(IS_WINDOWS),yes)
 rust-lint: rust-lint-nanvix-shim
-endif
 endif
 
 ifneq ($(strip $(filter $(MACHINE),microvm)),)
@@ -871,9 +867,7 @@ check: \
 
 ifneq ($(strip $(filter $(MACHINE),microvm)),)
 check: check-host-binaries check-host-rlibs check-nanvixd check-uservm check-nanvix-test
-ifneq ($(IS_WINDOWS),yes)
 check: check-nanvix-shim
-endif
 endif
 
 ifneq ($(strip $(filter $(MACHINE),microvm)),)
@@ -1083,7 +1077,7 @@ run-unit-tests: test-nanvix-bench test-nanvixd
 
 # On Windows, test selected host components (other host rlibs have Unix-only test dependencies).
 ifeq ($(IS_WINDOWS),yes)
-run-unit-tests: test-uservm test-nanvix-test test-host-rlib-build-utils test-host-rlib-networkd
+run-unit-tests: test-uservm test-nanvix-test test-host-rlib-build-utils test-host-rlib-networkd test-nanvix-shim
 else
 run-unit-tests: test-host-rlibs test-nanvix-shim test-nanvix-test
 # The tests of the KVM backend of uservm need a KVM device, which the CI Build jobs lack, so the

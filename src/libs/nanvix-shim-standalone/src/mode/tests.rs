@@ -3,24 +3,25 @@
 
 use super::{
     kill_exit_status,
+    CancellationToken,
     ExitState,
     KillRequest,
+    NanvixProcess,
     NanvixRuntimeConfig,
     PreparedSandbox,
+    SandboxConfig,
     StandaloneRuntime,
     WorkloadRuntime,
     WorkloadState,
     UNKNOWN_EXIT_STATUS,
 };
-#[cfg(unix)]
-use super::{
-    CancellationToken,
-    SandboxConfig,
-};
-#[cfg(unix)]
 use nanvix_oci::NanvixImageConfig;
 use std::{
     path::PathBuf,
+    process::{
+        ExitStatus,
+        Stdio,
+    },
     time::Duration,
 };
 use tokio::{
@@ -31,6 +32,10 @@ use tokio::{
     net::{
         TcpListener,
         TcpStream,
+    },
+    process::{
+        Child,
+        Command,
     },
     sync::watch,
 };
@@ -266,6 +271,63 @@ fn exit_state_completes_once_no_kill_is_in_flight() {
     assert_eq!(exit_rx.borrow().exit_status(), Some(UNKNOWN_EXIT_STATUS));
 }
 
+/// Starts a process that runs until its standard input is closed, as a stand-in for nanvixd. It
+/// exits once the test drops it, even if the test fails.
+fn spawn_idle_process() -> Child {
+    #[cfg(unix)]
+    let mut command: Command = Command::new("cat");
+    #[cfg(windows)]
+    let mut command: Command = {
+        let mut command: Command = Command::new("cmd.exe");
+        command.args(["/d", "/q"]);
+        command
+    };
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to start a process")
+}
+
+/// Returns a runtime whose nanvixd is `nanvixd`, as `prepare()` records it once it starts nanvixd.
+async fn runtime_with_nanvixd(nanvixd: &Child) -> StandaloneRuntime {
+    let runtime: StandaloneRuntime =
+        StandaloneRuntime::new("test".to_string(), NanvixRuntimeConfig::default());
+    *runtime.daemon.lock().await =
+        Some(NanvixProcess::new(nanvixd).expect("failed to record nanvixd"));
+    runtime
+}
+
+/// Checks that nanvixd was killed: it exits, and not by itself.
+async fn assert_killed(nanvixd: &mut Child) {
+    let status: ExitStatus = tokio::time::timeout(WAIT_TIMEOUT, nanvixd.wait())
+        .await
+        .expect("nanvixd is still running")
+        .expect("failed to wait for nanvixd");
+    assert!(!status.success(), "nanvixd exited by itself");
+}
+
+/// `cleanup()` stops nanvixd, and with it the User VM.
+#[tokio::test]
+async fn cleanup_stops_nanvixd() {
+    let mut nanvixd: Child = spawn_idle_process();
+    let runtime: StandaloneRuntime = runtime_with_nanvixd(&nanvixd).await;
+
+    runtime.cleanup().await.expect("cleanup() failed");
+    assert_killed(&mut nanvixd).await;
+}
+
+/// `kill()` stops nanvixd when no User VM runs yet, for which it has no KILL request to send.
+#[tokio::test]
+async fn kill_before_start_stops_nanvixd() {
+    let mut nanvixd: Child = spawn_idle_process();
+    let runtime: StandaloneRuntime = runtime_with_nanvixd(&nanvixd).await;
+
+    runtime.kill(SIGTERM).await.expect("kill() failed");
+    assert_killed(&mut nanvixd).await;
+}
+
 /// Fake nanvixd, which writes its pid to the file named after it with a `.pid` extension, and never
 /// becomes ready.
 #[cfg(unix)]
@@ -364,4 +426,38 @@ async fn cancelled_prepare_leaves_nothing_after_cleanup() {
         assert!(tokio::time::Instant::now() < deadline, "cleanup() left nanvixd running");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// On Windows, where the shim cannot mount the rootfs, `prepare()` fails when containerd gives it
+/// mounts, before it starts nanvixd.
+#[cfg(windows)]
+#[tokio::test]
+async fn prepare_rejects_rootfs_mounts() {
+    let config: NanvixRuntimeConfig = NanvixRuntimeConfig::default();
+    let sandbox: SandboxConfig = SandboxConfig {
+        id: "test".to_string(),
+        bundle_path: PathBuf::new(),
+        rootfs_path: PathBuf::new(),
+        image_config: NanvixImageConfig {
+            initrd_path: "/app.elf".to_string(),
+            initrd_args: Vec::new(),
+            initrd_env: Vec::new(),
+            ramfs_root: None,
+            arch: "x86".to_string(),
+            version: None,
+        },
+        runtime_config: config.clone(),
+        stdin: PathBuf::new(),
+        stdout: PathBuf::new(),
+        stderr: PathBuf::new(),
+        rootfs_mounts: vec![("overlay".to_string(), "overlay".to_string(), Vec::new())],
+    };
+    let runtime: StandaloneRuntime = StandaloneRuntime::new("test".to_string(), config);
+
+    let error: anyhow::Error = runtime
+        .prepare(&sandbox, &CancellationToken::new())
+        .await
+        .expect_err("prepare() succeeded");
+    assert!(error.to_string().contains("not supported on Windows"), "unexpected error: {error:#}");
+    assert!(runtime.daemon.lock().await.is_none(), "prepare() started nanvixd");
 }

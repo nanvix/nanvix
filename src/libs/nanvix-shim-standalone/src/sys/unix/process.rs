@@ -7,26 +7,20 @@ use tokio::process::Child;
 
 /// Represents a running nanvixd process on Unix.
 pub struct NanvixProcess {
-    child: Option<Child>,
+    /// ID of the process, or 0 if there is no process to kill.
     pid_val: u32,
 }
 
-#[allow(dead_code)]
 impl NanvixProcess {
-    pub fn new(child: Child) -> Self {
-        let pid = child.id().unwrap_or(0);
-        Self {
-            child: Some(child),
-            pid_val: pid,
-        }
-    }
-
-    /// Create a process handle from just a PID (child owned elsewhere).
-    pub fn from_pid(pid: u32) -> Self {
-        Self {
-            child: None,
-            pid_val: pid,
-        }
+    /// Record the identity of a process that was just spawned: its ID.
+    ///
+    /// # Errors
+    ///
+    /// Never fails on Unix. It fails on Windows if the identity of the process cannot be read.
+    pub fn new(child: &Child) -> anyhow::Result<Self> {
+        Ok(Self {
+            pid_val: child.id().unwrap_or(0),
+        })
     }
 
     pub fn pid(&self) -> u32 {
@@ -49,20 +43,6 @@ impl NanvixProcess {
             Err(e) => {
                 Err(anyhow::anyhow!("failed to send signal {} to pid {}: {}", signal, pid, e))
             },
-        }
-    }
-
-    pub async fn wait(&mut self) -> u32 {
-        if let Some(ref mut child) = self.child {
-            match child.wait().await {
-                Ok(status) => status.code().unwrap_or(1) as u32,
-                Err(e) => {
-                    log::error!("failed to wait for nanvixd: {}", e);
-                    1
-                },
-            }
-        } else {
-            0
         }
     }
 }

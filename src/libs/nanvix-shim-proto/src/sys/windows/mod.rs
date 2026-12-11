@@ -15,9 +15,6 @@ use tokio::signal::windows::{
     CtrlC,
 };
 
-/// Named pipe prefix for containerd shim communication on Windows.
-pub const SOCKET_ROOT: &str = r"\\.\pipe\containerd-containerd";
-
 /// Compute a deterministic named pipe address from containerd address, namespace, and id.
 pub fn socket_address(address: &str, namespace: &str, id: &str) -> String {
     let data: String = format!("{}\\{}\\{}", address, namespace, id);
