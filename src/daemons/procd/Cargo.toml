@@ -13,11 +13,15 @@ homepage.workspace = true
 [dependencies]
 sys = { workspace = true }
 proc = { workspace = true, features = ["daemon"] }
+syslog = { workspace = true, default-features = true }
+
+# Guest runtime (entry point, allocator, panic handler, and C string functions), which the host
+# build of the unit tests leaves out.
+[target.'cfg(target_os = "nanvix")'.dependencies]
 nvx = { workspace = true }
 nvx-crt0 = { workspace = true, features = ["rust-main", "provides-allocator"] }
 sysalloc = { workspace = true }
 libc_string = { workspace = true }
-syslog = { workspace = true, default-features = true }
 
 [features]
 default = ["panic"]

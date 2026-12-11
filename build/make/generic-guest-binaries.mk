@@ -75,6 +75,7 @@ _GUEST_BINS_PIC := $(if $(filter x86_64,$(TARGET)),$(filter test-rust-dlfcn,$(AL
 _GUEST_BINS_STATIC := $(filter-out $(_GUEST_BINS_PIC),$(ALL_GUEST_BINARIES))
 _GUEST_BINS_COMMON := $(filter-out test-rust-kernel test-rust-c-bindings,$(_GUEST_BINS_STATIC))
 _GUEST_BINS_COMMON_PKGS := $(foreach pkg,$(_GUEST_BINS_COMMON),-p $(pkg))
+_GUEST_DAEMON_PKGS := $(foreach pkg,$(ALL_GUEST_DAEMONS),-p $(pkg))
 
 # Batched build: group guest binaries by feature set, then copy all artifacts.
 all-guest-binaries: init all-guest-staticlibs
@@ -155,6 +156,9 @@ endif
 ifneq ($(_GUEST_BINS_PIC),)
 	$(GUEST_PIC_CARGO_CLIPPY_CMD) -p test-rust-dlfcn $(GUEST_BINARY_CARGO_FEATURES) --fix --allow-dirty --allow-no-vcs
 endif
+ifneq ($(_GUEST_DAEMON_PKGS),)
+	$(HOST_CARGO_CLIPPY_CMD) --tests $(_GUEST_DAEMON_PKGS) --fix --allow-dirty --allow-no-vcs
+endif
 
 rust-lint-check-guest-binaries:
 ifneq ($(_GUEST_BINS_COMMON_PKGS),)
@@ -168,4 +172,29 @@ ifneq ($(filter test-rust-c-bindings,$(ALL_GUEST_BINARIES)),)
 endif
 ifneq ($(_GUEST_BINS_PIC),)
 	$(GUEST_PIC_CARGO_CLIPPY_CMD) -p test-rust-dlfcn $(GUEST_BINARY_CARGO_FEATURES) -- -D warnings
+endif
+ifneq ($(_GUEST_DAEMON_PKGS),)
+	$(HOST_CARGO_CLIPPY_CMD) --tests $(_GUEST_DAEMON_PKGS) -- -D warnings
+endif
+
+# Guest daemons also build for the host, without their guest runtime, to run their unit tests: the
+# guest target cannot build the test harness. The batched lint targets above lint this test code
+# with a host clippy pass (--tests).
+# Per-package rules retained for direct invocation.
+define GUEST_DAEMON_TEST_RULES
+rust-lint-guest-daemon-tests-$(1):
+	$(HOST_CARGO_CLIPPY_CMD) --tests -p $(1) --fix --allow-dirty --allow-no-vcs
+
+rust-lint-check-guest-daemon-tests-$(1):
+	$(HOST_CARGO_CLIPPY_CMD) --tests -p $(1) -- -D warnings
+
+test-guest-daemon-$(1):
+	$(HOST_CARGO_TEST_CMD) -p $(1)
+endef
+
+$(foreach target,$(ALL_GUEST_DAEMONS),$(eval $(call GUEST_DAEMON_TEST_RULES,$(target))))
+
+test-guest-daemons:
+ifneq ($(_GUEST_DAEMON_PKGS),)
+	$(HOST_CARGO_TEST_CMD) $(_GUEST_DAEMON_PKGS)
 endif

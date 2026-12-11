@@ -42,7 +42,7 @@ every entry.
 | ------------------------------------------------------------------------- | ----------------------------------------------- |
 | [`guest-applications.mk`](make/lists/guest-applications.mk)               | Guest applications.                             |
 | [`guest-benchmarks.mk`](make/lists/guest-benchmarks.mk)                   | Benchmark programs.                             |
-| [`guest-daemons.mk`](make/lists/guest-daemons.mk)                         | System daemons.                                 |
+| [`guest-daemons.mk`](make/lists/guest-daemons.mk)                         | System daemons, unit tested on the host.        |
 | [`guest-tests.mk`](make/lists/guest-tests.mk)                             | Integration and system test programs.           |
 | [`guest-posix-tests.mk`](make/lists/guest-posix-tests.mk)                 | Ported POSIX C test suites.                     |
 | [`guest-rust-libs.mk`](make/lists/guest-rust-libs.mk)                     | Guest Rust libraries.                           |
@@ -79,8 +79,9 @@ logic. Rather than copying it, each such crate links to it through a `build.rs` 
 the other symbolic links in this repository, these need
 [Developer Mode](../doc/setup-windows.md#2-enable-developer-mode) on Windows.
 
-The script passes the guest linker script for the target architecture to the linker. If the crate
-has a `config.json` file, the script also embeds it, with spaces and newlines removed, in the
+The script passes the guest linker script for the target architecture to the linker when it builds
+for the guest: guest daemons also build for the host, without it, to run their unit tests. If the
+crate has a `config.json` file, the script also embeds it, with spaces and newlines removed, in the
 `CONFIG` compile-time environment variable.
 
 ## Kernel Configuration
