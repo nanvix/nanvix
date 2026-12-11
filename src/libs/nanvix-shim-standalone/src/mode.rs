@@ -36,6 +36,7 @@
 use std::{
     path::PathBuf,
     process::Stdio,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -68,8 +69,12 @@ use crate::process::NanvixProcess;
 #[allow(dead_code)]
 const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:0";
 
-/// Timeout for HTTP requests to nanvixd (in seconds).
-const HTTP_TIMEOUT_SECS: u64 = 60;
+/// Time within which an exchange with nanvixd must complete: connecting to it, sending the request,
+/// and receiving the reply. As nanvixd replies to the KILL request that takes the VM only once the
+/// VM exits, it bounds only connecting and sending for a KILL request, whose reply may take
+/// arbitrarily long, and `kill()` stops waiting for that reply after it (see [`HttpTimeout`] and
+/// [`KillRequest::send_within()`]).
+const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Timeout for waiting for nanvixd HTTP server to become ready (in seconds).
 const SERVER_READY_TIMEOUT_SECS: u64 = 30;
@@ -138,11 +143,23 @@ struct ExitState {
 /// KILL request in flight, which may take the VM (see [`ExitState`]).
 ///
 /// It is in flight from its creation until it is dropped: once it gets the reply of nanvixd, or once
-/// the task that sends it is cancelled, which counts as a failure.
+/// it fails or the task that sends it is cancelled, which count as failures.
 struct KillRequest {
     exit_state: watch::Sender<ExitState>,
     /// Exit status of the guest, once nanvixd replies with it.
     guest_exit_status: Option<u32>,
+}
+
+/// Bound on an exchange with nanvixd (see [`http_request()`]).
+#[derive(Debug, Clone, Copy)]
+enum HttpTimeout {
+    /// Connecting to nanvixd, sending the request, and receiving the reply must complete within the
+    /// duration.
+    Exchange(Duration),
+    /// Connecting to nanvixd and sending the request must complete within the duration, but the
+    /// reply may take arbitrarily long: nanvixd replies to the KILL request that takes the VM only
+    /// once the VM exits.
+    Request(Duration),
 }
 
 //==================================================================================================
@@ -195,14 +212,16 @@ impl StandaloneRuntime {
     ///
     /// # Errors
     ///
-    /// Fails if nanvixd cannot be reached, or if it replies with an error status.
+    /// Fails if nanvixd cannot be reached, if the exchange does not complete within
+    /// [`HTTP_TIMEOUT`], or if nanvixd replies with an error status.
     async fn http_post(
         &self,
         addr: &str,
         message_type: &str,
         body: &str,
     ) -> anyhow::Result<String> {
-        let response: String = http_request(addr, message_type, body).await?;
+        let timeout: HttpTimeout = HttpTimeout::Exchange(HTTP_TIMEOUT);
+        let response: String = http_request(addr, message_type, body, timeout).await?;
         let (ok, response_body) = parse_http_response(&response);
 
         // Check for HTTP error status.
@@ -481,13 +500,8 @@ impl WorkloadRuntime for StandaloneRuntime {
         // Format: "arg1 arg2;ENV1=val1 ENV2=val2" (semicolon separates args from env).
         let program_args: String = sandbox.initrd_args.join(" ");
 
-        let new_body: String = format!(
-            r#"{{"tenant_id":"{}","app_name":"{}","program":"{}","program_args":"{}"}}"#,
-            self.id,
-            self.id,
-            sandbox.initrd_path.display(),
-            program_args,
-        );
+        let new_body: String =
+            new_request_body(&self.id, &sandbox.initrd_path.to_string_lossy(), &program_args);
 
         let response: String = self.http_post(&http_addr, "NEW", &new_body).await?;
 
@@ -512,6 +526,7 @@ impl WorkloadRuntime for StandaloneRuntime {
         // request first, nanvixd rejects this one, and kill() gets the exit code. This KILL
         // request is in flight before kill() can send one, so that the rejection of either
         // leaves the exit status unknown while the other waits for the VM (see ExitState).
+        // As the application may run arbitrarily long, no timeout bounds the reply.
         let collector: KillRequest = KillRequest::new(&self.exit_result);
         *self.user_vm_id.lock().await = Some(vm_id);
 
@@ -520,7 +535,8 @@ impl WorkloadRuntime for StandaloneRuntime {
         tokio::spawn(async move {
             // Give the app a moment to start before sending KILL.
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            collector.send(&id_clone, &addr_clone, vm_id).await;
+            // A failure is logged, and recorded when the request is dropped (see ExitState).
+            let _ = collector.send(&id_clone, &addr_clone, vm_id).await;
         });
 
         // Return the daemon PID as the task PID.
@@ -542,9 +558,14 @@ impl WorkloadRuntime for StandaloneRuntime {
         let vm_id = *self.user_vm_id.lock().await;
 
         if let (Some(addr), Some(id)) = (http_addr, vm_id) {
+            // nanvixd rejects this KILL request if the one of start() took the VM, which is not a
+            // failure. But nanvixd serves one connection at a time, and the KILL request of
+            // start() holds it until the VM exits: fail if nanvixd does not reply in time, instead
+            // of waiting for the VM. The request itself keeps waiting, as it may have taken the
+            // VM, if kill() sent it before start() sent its own.
             KillRequest::new(&self.exit_result)
-                .send(&self.id, &addr, id)
-                .await;
+                .send_within(&self.id, &addr, id, HTTP_TIMEOUT)
+                .await?;
         } else {
             // Fall back to killing the daemon process directly.
             let mut proc_guard = self.daemon.lock().await;
@@ -678,10 +699,57 @@ impl KillRequest {
         }
     }
 
-    /// Send the KILL request for a User VM to nanvixd. Dropping the request then records how it
-    /// ended.
-    async fn send(mut self, id: &str, addr: &str, vm_id: u64) {
-        self.guest_exit_status = kill_vm(id, addr, vm_id).await;
+    /// Send the KILL request for a User VM to nanvixd, and wait for its reply, which may take
+    /// arbitrarily long (see [`kill_vm()`]). Dropping the request then records how it ended.
+    ///
+    /// # Errors
+    ///
+    /// Fails if nanvixd cannot be reached, if the connection fails, or if nanvixd closes the
+    /// connection without replying. nanvixd rejecting the request is not a failure.
+    async fn send(mut self, id: &str, addr: &str, vm_id: u64) -> anyhow::Result<()> {
+        self.guest_exit_status = kill_vm(id, addr, vm_id).await?;
+        Ok(())
+    }
+
+    /// Send the KILL request for a User VM to nanvixd from a background task, and wait at most
+    /// `timeout` for it to end (see [`KillRequest::send()`]).
+    ///
+    /// The request outlives the wait: if nanvixd gave it the VM, only it can get the exit status of
+    /// the guest, once the VM exits (see [`ExitState`]).
+    ///
+    /// # Errors
+    ///
+    /// Fails if the request fails, or if it does not end within `timeout`.
+    async fn send_within(
+        self,
+        id: &str,
+        addr: &str,
+        vm_id: u64,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        let (task_id, task_addr): (String, String) = (id.to_string(), addr.to_string());
+        let request: tokio::task::JoinHandle<anyhow::Result<()>> =
+            tokio::spawn(async move { self.send(&task_id, &task_addr, vm_id).await });
+
+        match tokio::time::timeout(timeout, request).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(e)) => {
+                log::warn!("[{}] KILL request task failed: {}", id, e);
+                Err(anyhow::anyhow!("KILL request to nanvixd at {} failed: {}", addr, e))
+            },
+            Err(_) => {
+                log::warn!(
+                    "[{}] no reply to KILL request from nanvixd at {} within {:?}, still waiting",
+                    id,
+                    addr,
+                    timeout
+                );
+                Err(anyhow::anyhow!(
+                    "timeout waiting for the reply to KILL request from nanvixd at {}",
+                    addr
+                ))
+            },
+        }
     }
 }
 
@@ -697,23 +765,48 @@ impl Drop for KillRequest {
 // Standalone Functions
 //==================================================================================================
 
+/// Build the body of the NEW request, which asks nanvixd to spawn `program` with `program_args` in a
+/// User VM for the task `id`. Serializing the body escapes the characters that JSON strings cannot
+/// hold as they are, such as the backslashes of Windows paths and the double quotes of arguments.
+fn new_request_body(id: &str, program: &str, program_args: &str) -> String {
+    serde_json::json!({
+        "tenant_id": id,
+        "app_name": id,
+        "program": program,
+        "program_args": program_args,
+    })
+    .to_string()
+}
+
 /// Send an HTTP POST request to nanvixd and return its raw reply: status line, headers, and body.
-async fn http_request(addr: &str, message_type: &str, body: &str) -> anyhow::Result<String> {
+///
+/// # Errors
+///
+/// Fails if nanvixd cannot be reached, if the connection fails, or if the exchange does not complete
+/// within `timeout`. The error names the step that failed: connecting, sending the request, or
+/// receiving the reply.
+async fn http_request(
+    addr: &str,
+    message_type: &str,
+    body: &str,
+    timeout: HttpTimeout,
+) -> anyhow::Result<String> {
     use tokio::{
         io::{
             AsyncReadExt,
             AsyncWriteExt,
         },
         net::TcpStream,
+        time::Instant,
     };
 
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(HTTP_TIMEOUT_SECS),
-        TcpStream::connect(addr),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("timeout connecting to nanvixd at {}", addr))?
-    .map_err(|e| anyhow::anyhow!("failed to connect to nanvixd at {}: {}", addr, e))?;
+    let (HttpTimeout::Exchange(duration) | HttpTimeout::Request(duration)) = timeout;
+    let deadline: Instant = Instant::now() + duration;
+
+    let mut stream: TcpStream = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
+        .await
+        .map_err(|_| anyhow::anyhow!("timeout connecting to nanvixd at {}", addr))?
+        .map_err(|e| anyhow::anyhow!("failed to connect to nanvixd at {}: {}", addr, e))?;
 
     let request: String = format!(
         "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-NVX-Message-Type: \
@@ -724,10 +817,38 @@ async fn http_request(addr: &str, message_type: &str, body: &str) -> anyhow::Res
         body
     );
 
-    stream.write_all(request.as_bytes()).await?;
+    tokio::time::timeout_at(deadline, stream.write_all(request.as_bytes()))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("timeout sending {} request to nanvixd at {}", message_type, addr)
+        })?
+        .map_err(|e| {
+            anyhow::anyhow!("failed to send {} request to nanvixd at {}: {}", message_type, addr, e)
+        })?;
 
     let mut response: Vec<u8> = Vec::new();
-    stream.read_to_end(&mut response).await?;
+    let received: std::io::Result<usize> = match timeout {
+        HttpTimeout::Exchange(_) => {
+            tokio::time::timeout_at(deadline, stream.read_to_end(&mut response))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "timeout waiting for the reply to {} request from nanvixd at {}",
+                        message_type,
+                        addr
+                    )
+                })?
+        },
+        HttpTimeout::Request(_) => stream.read_to_end(&mut response).await,
+    };
+    received.map_err(|e| {
+        anyhow::anyhow!(
+            "failed to receive the reply to {} request from nanvixd at {}: {}",
+            message_type,
+            addr,
+            e
+        )
+    })?;
 
     Ok(String::from_utf8_lossy(&response).to_string())
 }
@@ -744,17 +865,27 @@ fn parse_http_response(response: &str) -> (bool, &str) {
 }
 
 /// Send a KILL request for a User VM to nanvixd, which replies once the VM exits, and return the
-/// exit status of the guest from its reply (see [`kill_exit_status`]), or `None` if nanvixd cannot
-/// be reached.
-async fn kill_vm(id: &str, addr: &str, vm_id: u64) -> Option<u32> {
-    let kill_body: String = format!(r#"{{"user_vm_id":{{"value":{}}}}}"#, vm_id);
-    let response: String = match http_request(addr, "KILL", &kill_body).await {
+/// exit status of the guest from its reply (see [`kill_exit_status`]). Connecting and sending the
+/// request must complete within [`HTTP_TIMEOUT`], but the reply may take arbitrarily long.
+///
+/// # Errors
+///
+/// Fails if nanvixd cannot be reached, if the connection fails (see [`http_request()`]), or if
+/// nanvixd closes the connection without replying. nanvixd rejecting the request is not a failure.
+async fn kill_vm(id: &str, addr: &str, vm_id: u64) -> anyhow::Result<Option<u32>> {
+    let kill_body: String = serde_json::json!({ "user_vm_id": { "value": vm_id } }).to_string();
+    let timeout: HttpTimeout = HttpTimeout::Request(HTTP_TIMEOUT);
+    let response: String = match http_request(addr, "KILL", &kill_body, timeout).await {
         Ok(response) => response,
         Err(e) => {
             log::warn!("[{}] KILL request failed: {}", id, e);
-            return None;
+            return Err(e);
         },
     };
+    if response.is_empty() {
+        log::warn!("[{}] nanvixd at {} closed the KILL request without replying", id, addr);
+        anyhow::bail!("nanvixd at {} closed the KILL request without replying", addr);
+    }
 
     let guest_exit_status: Option<u32> = kill_exit_status(&response);
     let (_, response_body) = parse_http_response(&response);
@@ -765,7 +896,7 @@ async fn kill_vm(id: &str, addr: &str, vm_id: u64) -> Option<u32> {
         guest_exit_status
     );
 
-    guest_exit_status
+    Ok(guest_exit_status)
 }
 
 /// Return the exit status of the guest from the raw reply of nanvixd to a KILL request, or `None` if
