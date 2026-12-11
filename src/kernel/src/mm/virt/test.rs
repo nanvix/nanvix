@@ -7,6 +7,7 @@
 
 use super::{
     identity_map,
+    manager,
     vmem,
     Vmem,
 };
@@ -19,4 +20,5 @@ use super::{
 pub fn test(root: &Vmem) {
     assert!(identity_map::test::test());
     assert!(vmem::test::test(root));
+    assert!(manager::test::test(root));
 }

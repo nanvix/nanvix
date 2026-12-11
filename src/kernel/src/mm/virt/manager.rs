@@ -2,6 +2,13 @@
 // Licensed under the MIT License.
 
 //==================================================================================================
+// Modules
+//==================================================================================================
+
+#[cfg(feature = "test")]
+pub(super) mod test;
+
+//==================================================================================================
 // Imports
 //==================================================================================================
 
@@ -26,6 +33,7 @@ use crate::{
             KernelFrame,
             PhysMemoryManager,
             UserFrame,
+            UserFrameRange,
         },
         virt::{
             kpage::KernelPage,
@@ -699,6 +707,108 @@ impl VirtMemoryManager {
         }
 
         Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Allocates and maps user pages into a virtual address space, backing them with a run of
+    /// physically contiguous frames that starts at the lowest free frame. The run is allocated with
+    /// [`PhysMemoryManager::alloc_contiguous_user_frames`], cleared with a single fill, and mapped
+    /// with [`Vmem::map_range`], which looks up each page table that the range spans once.
+    ///
+    /// If the lowest free frames do not form such a run, the frames are allocated one by one
+    /// instead, as physical memory places them, and each run of adjacent ones is cleared and mapped
+    /// at once.
+    ///
+    /// # Parameters
+    ///
+    /// - `vmem`: Virtual memory space where pages are mapped.
+    /// - `vaddr`: Starting virtual address for the mapping.
+    /// - `access`: Access permissions for the mapped pages.
+    /// - `clear`: Clear pages?
+    /// - `nframes`: Number of pages to allocate.
+    ///
+    /// # Return Values
+    ///
+    /// Upon success, `Ok(())` is returned. Upon failure, all successfully mapped pages are rolled
+    /// back and an error is returned instead.
+    ///
+    pub fn alloc_upages_contiguous(
+        &mut self,
+        vmem: &mut Vmem,
+        vaddr: PageAligned<VirtualAddress>,
+        access: AccessPermission,
+        clear: bool,
+        nframes: usize,
+    ) -> Result<(), Error> {
+        trace!("vaddr={:?}, nframes={}", vaddr, nframes);
+
+        // Check that the range lies in user space and that none of its pages is mapped. The page
+        // tables that mapping it allocates count against the kernel watermark, as its frames do.
+        let tables: usize = vmem.check_unmapped_user_range(vaddr, nframes)?;
+
+        // SAFETY: the kernel is single-threaded and runs with interrupts disabled; no concurrent
+        // or re-entrant access to the physical memory manager is possible.
+        let pmm: &mut PhysMemoryManager = unsafe { PhysMemoryManager::get_mut() };
+        if let Some(frames) = pmm.alloc_contiguous_user_frames(nframes, tables)? {
+            return Self::map_run(vmem, frames, vaddr, access, clear);
+        }
+
+        // The watermark check passed, so enough frames are free, but not as a run.
+        let mut mapped: usize = 0;
+        while mapped < nframes {
+            let result: Result<usize, Error> =
+                PageAligned::from_raw_value(vaddr.into_raw_value() + mapped * mem::PAGE_SIZE)
+                    .and_then(|page| {
+                        Self::map_next_run(vmem, page, access, clear, nframes - mapped)
+                    });
+            match result {
+                Ok(count) => mapped += count,
+                Err(e) => {
+                    vmem.unmap_range(vaddr, mapped);
+                    return Err(e);
+                },
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Allocates up to `max` user frames one by one, as long as each frame follows the previous one,
+    /// and maps them as [`Self::map_run`] does. Returns the number of pages mapped.
+    fn map_next_run(
+        vmem: &mut Vmem,
+        vaddr: PageAligned<VirtualAddress>,
+        access: AccessPermission,
+        clear: bool,
+        max: usize,
+    ) -> Result<usize, Error> {
+        // SAFETY: the kernel is single-threaded and runs with interrupts disabled; no concurrent
+        // or re-entrant access to the physical memory manager is possible.
+        let pmm: &mut PhysMemoryManager = unsafe { PhysMemoryManager::get_mut() };
+        let mut frames: UserFrameRange = UserFrameRange::from(pmm.alloc_user_frame()?);
+        // A frame that does not extend the run is freed, and, as the lowest free frame, it starts the
+        // next run.
+        while frames.count() < max && frames.try_push(pmm.alloc_user_frame()?).is_ok() {}
+        let count: usize = frames.count();
+        Self::map_run(vmem, frames, vaddr, access, clear)?;
+        Ok(count)
+    }
+
+    /// Clears a run of user frames, if `clear` is set, and maps it to the pages that start at
+    /// `vaddr`.
+    fn map_run(
+        vmem: &mut Vmem,
+        mut frames: UserFrameRange,
+        vaddr: PageAligned<VirtualAddress>,
+        access: AccessPermission,
+        clear: bool,
+    ) -> Result<(), Error> {
+        if clear {
+            frames.clear()?;
+        }
+        vmem.map_range(frames, vaddr, access)
     }
 
     ///

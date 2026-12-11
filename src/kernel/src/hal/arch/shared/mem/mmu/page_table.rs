@@ -516,7 +516,7 @@ impl<T: DerefMut<Target = [PteWord]>> PageTable<T> {
     ///
     /// # Description
     ///
-    /// Bulk-fills page table entries for contiguous identity-mapped physical memory.
+    /// Bulk-fills page table entries for physically contiguous memory.
     ///
     /// Each entry maps physical frame `base_frame + i` with the given PTE flags.
     ///
