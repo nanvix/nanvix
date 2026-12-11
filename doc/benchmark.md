@@ -44,6 +44,29 @@ validates the file but does not pin `nanvix-bench`.
 > ℹ️ **Note:** All benchmarks require compiling Nanvix with `RELEASE=yes` and `LOG_LEVEL=panic`.
 > ℹ️ **Note:** If you are running the benchmarks with a high number of iterations, consider setting high system limits in the process spawning `nanvix-bench.elf` (i.e. `ulimit -u` and `ulimit -n`).
 
+## Nanvix Binaries
+
+`nanvix-bench` runs the kernel, the guest programs, and `nanvixd` of one directory of Nanvix
+binaries, which it chooses when it starts, and prints to stderr (`Nanvix binaries: <dir>`):
+
+1. the directory given with `-bin-dir <dir>`, which must hold `kernel.elf`;
+2. otherwise, the directory of the `nanvix-bench` binary, if it holds `kernel.elf`, as the `bin`
+   directory of a build does;
+3. otherwise, the `bin` directory of the checkout in which `nanvix-bench` was built (e.g., when it
+   runs from the `target` directory of Cargo).
+
+So the `bin` directory of a build runs its own binaries, even if it was copied elsewhere, or if
+another build took place at the same path since. `nanvixd` runs in the parent of that directory,
+and writes its logs to the `logs` subdirectory there. `scripts/benchmark.py` passes the directory
+of the `nanvix-bench` binary that it runs to `-bin-dir`: `--bin-dir` for `run`, and
+`--base-bin-dir` and `--head-bin-dir` for `ab` (see [A/B Comparisons](#ab-comparisons)).
+
+A `nanvix-bench` built before `-bin-dir` existed rejects it, and runs the binaries of the checkout
+in which it was built. `scripts/benchmark.py` finds out from its `-help`. It then leaves `-bin-dir`
+out and warns, if the directory is the `bin` directory of a checkout, which it assumes to be that
+checkout. Otherwise, it fails before running anything, because that `nanvix-bench` would run the
+binaries of another build.
+
 ## Environment Checks
 
 Before it runs a benchmark, `nanvix-bench` checks whether the host is configured for stable
@@ -133,11 +156,14 @@ python3 scripts/benchmark.py ab-gate \
   `cold-start-uvm`, and `snapshot-restore`, which are the benchmarks that `ab` accepts, and fails
   if the summary has none.
 
-`nanvix-bench` reads the kernel, the guest programs, and `nanvixd` from the `bin` directory of the
-checkout in which it was built, wherever its binary is. So each binary directory must be the `bin`
-directory of a separate checkout that stays where it was built. To measure the noise of a host,
-compare a build with itself (A/A): pass the same directory as base and head. The ratios should be
-close to 1, with intervals that contain 1.
+`ab` passes each binary directory to `-bin-dir` (see [Nanvix Binaries](#nanvix-binaries)), so each
+build runs its own kernel, guest programs, and `nanvixd`, wherever it was built. To compare two
+builds made at the same path (e.g., so that the second one reuses the compilations of the first
+one), copy the `bin` directory of the first build elsewhere before you make the second one, and
+pass the copy as its binary directory. A build from before `-bin-dir` must still be compared from
+the `bin` directory of the checkout in which it was built. To measure the noise of a host, compare
+a build with itself (A/A): pass the same directory as base and head. The ratios should be close to
+1, with intervals that contain 1.
 
 ## Known KVM Teardown Cost (Linux)
 

@@ -25,6 +25,8 @@ use crate::{
     benchmark::{
         Benchmark,
         BenchmarkFlavour,
+        checkout_binary_directory,
+        resolve_binary_directory,
     },
     environment::EnvironmentReport,
 };
@@ -37,6 +39,7 @@ use ::nanvix::{
 use ::std::{
     fs::File,
     io::BufReader,
+    path::PathBuf,
 };
 use ::tokio::runtime::Runtime;
 
@@ -187,10 +190,19 @@ fn pin_to_client_cpus(hwloc_file_path: &str) -> Result<()> {
 ///
 /// # Returns
 ///
-/// On success, returns empty. On failure, returns an error: the environment report could not be
-/// printed, an environment check reported a warning and `-strict` is set, or the benchmark failed.
+/// On success, returns empty. On failure, returns an error: the directory of the Nanvix binaries
+/// could not be resolved, the environment report could not be printed, an environment check
+/// reported a warning and `-strict` is set, or the benchmark failed.
 ///
 async fn run(args: Args) -> Result<()> {
+    let binary_directory: PathBuf = resolve_binary_directory(
+        args.bin_directory(),
+        ::std::env::current_exe().ok().as_deref(),
+        checkout_binary_directory,
+    )?;
+    // Tell which binaries the benchmark runs. Like the environment report, this goes to stderr.
+    eprintln!("Nanvix binaries: {}", binary_directory.display());
+
     // Check the host once the runtime has started its threads, so that the CPU affinity check
     // sees them. The report goes to stderr, because scripts parse the benchmark results from
     // stdout.
@@ -202,7 +214,7 @@ async fn run(args: Args) -> Result<()> {
         iterations: args.iterations(),
         payload_size_override: args.payload_size_override(),
         flavour: args.benchmark(),
-        workspace_root: build_utils::find_workspace_root(),
+        binary_directory,
     };
 
     let flavour: BenchmarkFlavour = benchmark.flavour.clone();

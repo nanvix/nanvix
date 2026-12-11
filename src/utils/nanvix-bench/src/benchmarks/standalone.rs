@@ -101,7 +101,7 @@ impl Benchmark {
     ///
     pub async fn run_cold_start_standalone(&mut self) -> Result<()> {
         let nanvixd_bin: PathBuf = self.standalone_nanvixd_path();
-        let program: String = self.flavour.get_program(&self.workspace_root);
+        let program: String = self.flavour.get_program(&self.binary_directory);
 
         if !nanvixd_bin.exists() {
             let reason: String = format!("nanvixd binary not found at {}", nanvixd_bin.display());
@@ -228,7 +228,7 @@ impl Benchmark {
             .arg(program)
             .stdin(::std::process::Stdio::piped())
             .stdout(::std::process::Stdio::piped())
-            .current_dir(&self.workspace_root)
+            .current_dir(self.working_directory())
             .kill_on_drop(true);
 
         // Only pipe stderr when profiling is enabled to avoid blocking on a full pipe.
@@ -292,14 +292,15 @@ impl Benchmark {
         Ok((elapsed.as_micros(), phase_timings))
     }
 
-    /// Returns the platform-specific path to the nanvixd binary.
+    /// Returns the platform-specific path to the nanvixd binary in the directory of the Nanvix
+    /// binaries.
     pub(crate) fn standalone_nanvixd_path(&self) -> PathBuf {
         let bin_name: &str = if cfg!(windows) {
             "nanvixd.exe"
         } else {
             "nanvixd.elf"
         };
-        self.workspace_root.join("bin").join(bin_name)
+        self.binary_directory.join(bin_name)
     }
 }
 

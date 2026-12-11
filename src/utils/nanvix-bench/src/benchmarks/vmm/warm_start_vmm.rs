@@ -371,8 +371,8 @@ impl Benchmark {
         let (io_control_tx, mut io_control_response_rx) =
             mpsc::channel::<IoControlResponse>(CHANNEL_CAPACITY);
 
-        let kernel_filename: String = format!("{}/bin/kernel.elf", self.workspace_root.display());
-        let program: String = self.flavour.get_program(&self.workspace_root);
+        let kernel_filename: String = self.kernel_path();
+        let program: String = self.flavour.get_program(&self.binary_directory);
 
         // Create shared counters for tracking message flow across threads.
         let counters: MessageCounters = MessageCounters::new();

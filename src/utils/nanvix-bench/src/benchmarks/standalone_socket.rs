@@ -55,7 +55,7 @@ impl Benchmark {
             );
         }
 
-        let program: String = self.flavour.get_program(&self.workspace_root);
+        let program: String = self.flavour.get_program(&self.binary_directory);
         let program_path: PathBuf = PathBuf::from(&program);
         if !program_path.exists() {
             anyhow::bail!("benchmark program not found at {}", program_path.display());
@@ -73,7 +73,7 @@ impl Benchmark {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
-            .current_dir(&self.workspace_root)
+            .current_dir(self.working_directory())
             .kill_on_drop(true);
 
         let mut child: Child = cmd.spawn()?;

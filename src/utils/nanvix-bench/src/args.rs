@@ -5,9 +5,18 @@
 // Imports
 //==================================================================================================
 
-use crate::benchmark::BenchmarkFlavour;
+use crate::benchmark::{
+    BenchmarkFlavour,
+    KERNEL_FILENAME,
+};
 use ::anyhow::Result;
-use ::std::str::FromStr;
+use ::std::{
+    path::{
+        Path,
+        PathBuf,
+    },
+    str::FromStr,
+};
 
 //==================================================================================================
 // Structures
@@ -15,6 +24,7 @@ use ::std::str::FromStr;
 
 pub struct Args {
     benchmark: BenchmarkFlavour,
+    bin_directory: Option<PathBuf>,
     hwloc_file: Option<String>,
     iterations: usize,
     payload_size_override: Option<usize>,
@@ -28,6 +38,7 @@ pub struct Args {
 impl Args {
     const OPT_HELP: &'static str = "-help";
     const OPT_BENCHMARK: &'static str = "-benchmark";
+    pub const OPT_BIN_DIRECTORY: &'static str = "-bin-dir";
     const OPT_HWLOC: &'static str = "-hwloc";
     const OPT_ITERATIONS: &'static str = "-iterations";
     const OPT_PAYLOAD_SIZE: &'static str = "-payload-size";
@@ -63,6 +74,9 @@ Benchmarks:
 
 Options:
   {benchmark} <benchmark>             Select which benchmark to run (required).
+  {bin_dir} <dir>                     Directory of the Nanvix binaries to run: the kernel, the \
+             guest programs, and nanvixd (default: the directory of this program if it holds \
+             {kernel}, or else the bin directory of the checkout in which it was built).
   {hwloc} <hwloc.json>                Hardware locality configuration file for CPU \
              affinity/topology.
   {iterations} <num>                  Number of iterations to run (default: 100).
@@ -87,6 +101,8 @@ Examples:
 ",
             program_name = program_name,
             benchmark = Self::OPT_BENCHMARK,
+            bin_dir = Self::OPT_BIN_DIRECTORY,
+            kernel = KERNEL_FILENAME,
             hwloc = Self::OPT_HWLOC,
             iterations = Self::OPT_ITERATIONS,
             payload_size = Self::OPT_PAYLOAD_SIZE,
@@ -98,6 +114,7 @@ Examples:
 
     pub fn parse(args: Vec<String>) -> Result<Self> {
         let mut benchmark_str: String = String::new();
+        let mut bin_directory: Option<PathBuf> = None;
         let mut hwloc_file: Option<String> = None;
         let mut iterations: usize = 100;
         let mut payload_size: Option<usize> = None;
@@ -117,6 +134,17 @@ Examples:
                         return Err(anyhow::anyhow!("missing value for: {}", Self::OPT_BENCHMARK));
                     }
                     benchmark_str = args[i].clone();
+                },
+                Self::OPT_BIN_DIRECTORY => {
+                    i += 1;
+                    if i >= args.len() {
+                        Self::usage(args[0].as_str());
+                        return Err(anyhow::anyhow!(
+                            "missing value for: {}",
+                            Self::OPT_BIN_DIRECTORY
+                        ));
+                    }
+                    bin_directory = Some(PathBuf::from(&args[i]));
                 },
                 Self::OPT_HWLOC => {
                     i += 1;
@@ -197,6 +225,7 @@ Examples:
 
                 Ok(Self {
                     benchmark,
+                    bin_directory,
                     hwloc_file,
                     iterations,
                     payload_size_override: payload_size,
@@ -212,6 +241,11 @@ Examples:
 
     pub fn benchmark(&self) -> BenchmarkFlavour {
         self.benchmark.clone()
+    }
+
+    /// Returns the directory of the Nanvix binaries given with `-bin-dir`, if any.
+    pub fn bin_directory(&self) -> Option<&Path> {
+        self.bin_directory.as_deref()
     }
 
     pub fn hwloc_file(&self) -> Option<String> {

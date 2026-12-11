@@ -55,6 +55,15 @@ warnings fatal. `scripts/benchmark.py run` prints the report and forwards `--str
 only if the repository variable `NANVIX_BENCH_STRICT` is `true`. See the Environment Checks section
 of `doc/benchmark.md`.
 
+## Nanvix Binaries
+
+`nanvix-bench` runs the kernel, guest programs, and `nanvixd` of the directory given with
+`-bin-dir`, or else of its own directory if it holds `kernel.elf`, or else of the `bin` directory
+of the checkout in which it was built, and prints its choice to stderr. `scripts/benchmark.py`
+passes the binary directories of `run` and `ab` to `-bin-dir`, except to a `nanvix-bench` from
+before the option, which must then run from the `bin` directory of its checkout. See the Nanvix
+Binaries section of `doc/benchmark.md`.
+
 ## Core Pinning (Recommended)
 
 For best performance, pin components to different CPU dies.  Create a JSON config:
@@ -115,8 +124,10 @@ python3 scripts/benchmark.py ci-url --target-dir www/bench/data/windows-baremeta
 On noisy hosts, compare two builds side by side rather than against history: `ab` runs each
 benchmark on both in ABBA-ordered rounds and summarizes the ratio of their p50s (head over base)
 with a bootstrap 95% confidence interval; `ab-gate` fails if its lower bound exceeds the threshold.
-Each binary directory must be the `bin` directory of the checkout in which it was built (pass the
-same one twice for an A/A run). See the A/B Comparisons section of `doc/benchmark.md`.
+Each build runs its own binaries, since `ab` passes each binary directory to `-bin-dir`: to compare
+two builds made at the same path, copy the `bin` directory of the first one before making the
+second (pass the same directory twice for an A/A run). See the A/B Comparisons section of
+`doc/benchmark.md`.
 
 ```bash
 python3 scripts/benchmark.py ab --base-bin-dir ../nanvix-base/bin --head-bin-dir bin \

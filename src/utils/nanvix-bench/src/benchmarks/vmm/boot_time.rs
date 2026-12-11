@@ -70,9 +70,8 @@ impl Benchmark {
             let (io_handler_data_tx, memory_thread_data_rx) =
                 mpsc::channel::<IkcFrame>(CHANNEL_CAPACITY);
 
-            let kernel_filename: String =
-                format!("{}/bin/kernel.elf", self.workspace_root.display());
-            let initrd_filename: String = self.flavour.get_program(&self.workspace_root);
+            let kernel_filename: String = self.kernel_path();
+            let initrd_filename: String = self.flavour.get_program(&self.binary_directory);
 
             // Create shared counters for tracking message flow across threads.
             let counters: MessageCounters = MessageCounters::new();

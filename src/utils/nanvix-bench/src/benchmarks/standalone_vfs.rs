@@ -380,13 +380,13 @@ struct VfsBenchVm {
 }
 
 impl VfsBenchVm {
-    /// Boots the guest `program` on a fresh `nanvixd` process that serves `ramfs`, and waits for
-    /// the guest to report that it is ready.
+    /// Boots the guest `program` on a fresh `nanvixd` process that serves `ramfs` and runs in
+    /// `working_directory`, and waits for the guest to report that it is ready.
     async fn boot(
         nanvixd_bin: &Path,
         ramfs: &Path,
         program: &str,
-        workspace_root: &Path,
+        working_directory: &Path,
     ) -> Result<Self> {
         let mut child: Child = Command::new(nanvixd_bin)
             .arg(::nanvixd::args::Args::OPT_RAMFS_FILENAME)
@@ -396,7 +396,7 @@ impl VfsBenchVm {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .current_dir(workspace_root)
+            .current_dir(working_directory)
             .kill_on_drop(true)
             .spawn()?;
 
@@ -595,10 +595,10 @@ impl Benchmark {
     ///
     pub async fn run_vfs_bench_standalone(&mut self) -> Result<()> {
         let nanvixd_bin: PathBuf = self.standalone_nanvixd_path();
-        let program: String = self.flavour.get_program(&self.workspace_root);
+        let program: String = self.flavour.get_program(&self.binary_directory);
         let ramfs: String = self
             .flavour
-            .get_ramfs(&self.workspace_root)
+            .get_ramfs(&self.binary_directory)
             .ok_or_else(|| anyhow::anyhow!("vfs-bench requires a ramfs image"))?;
 
         if !nanvixd_bin.exists() {
@@ -713,7 +713,8 @@ impl Benchmark {
         // mount mode, which is the same for all the VMs of the section.
         let noop_latencies: Vec<u128> = {
             let mut vm: VfsBenchVm =
-                VfsBenchVm::boot(nanvixd_bin, &container, program, &self.workspace_root).await?;
+                VfsBenchVm::boot(nanvixd_bin, &container, program, self.working_directory())
+                    .await?;
 
             let measured: Result<Vec<u128>> = async {
                 vm.check_mount_mode(readonly).await?;
@@ -749,7 +750,8 @@ impl Benchmark {
             };
 
             let mut vm: VfsBenchVm =
-                VfsBenchVm::boot(nanvixd_bin, &container, program, &self.workspace_root).await?;
+                VfsBenchVm::boot(nanvixd_bin, &container, program, self.working_directory())
+                    .await?;
 
             let measured: Result<Vec<u128>> = Self::measure_paired_iterations(
                 &mut vm,

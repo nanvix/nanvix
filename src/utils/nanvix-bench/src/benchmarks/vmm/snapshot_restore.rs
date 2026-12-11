@@ -84,8 +84,8 @@ impl Benchmark {
             anyhow::bail!("run_snapshot_restore(): iterations must be at least 1");
         }
 
-        let kernel_filename: String = format!("{}/bin/kernel.elf", self.workspace_root.display());
-        let snapshot_program: String = self.flavour.get_program(&self.workspace_root);
+        let kernel_filename: String = self.kernel_path();
+        let snapshot_program: String = self.flavour.get_program(&self.binary_directory);
 
         // Ensure snapshots directory exists.
         // NOTE: Uses a relative path to stay consistent with the VMM snapshot logic
