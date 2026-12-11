@@ -15,14 +15,14 @@ fn poll_socket_tracks_read_and_write_readiness() {
 
     assert_eq!(
         backend
-            .poll_socket(left, POLLIN)
+            .poll_socket(left, POLLIN, None)
             .expect("poll read interest"),
         0,
         "an empty stream socket should not be readable"
     );
     assert_eq!(
         backend
-            .poll_socket(left, POLLOUT)
+            .poll_socket(left, POLLOUT, None)
             .expect("poll write interest"),
         POLLOUT,
         "a connected stream socket should be writable"
@@ -31,7 +31,7 @@ fn poll_socket_tracks_read_and_write_readiness() {
     assert_eq!(backend.send(right, &[1], 1, 0).expect("send one byte"), 1);
     assert_eq!(
         backend
-            .poll_socket(left, POLLIN)
+            .poll_socket(left, POLLIN, None)
             .expect("poll readable socket"),
         POLLIN,
         "queued data should make the socket readable"
@@ -52,7 +52,7 @@ fn poll_socket_hangup_is_not_writable() {
     backend.close(right).expect("close peer socket");
 
     let revents: c_short = backend
-        .poll_socket(left, POLLIN | POLLOUT)
+        .poll_socket(left, POLLIN | POLLOUT, None)
         .expect("poll hung-up socket");
     assert_ne!(revents & POLLHUP, 0, "peer closure should report hangup");
     assert_eq!(revents & POLLOUT, 0, "hangup and write readiness are mutually exclusive");

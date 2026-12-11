@@ -367,7 +367,7 @@ fn do_socket(backend: &NetBackend, tid: ThreadIdentifier, request: CreateSocketR
 }
 
 fn do_poll(backend: &NetBackend, tid: ThreadIdentifier, request: PollSocketRequest) -> Message {
-    match backend.poll_socket(to_host_fd(request.sockfd()), request.events()) {
+    match backend.poll_socket(to_host_fd(request.sockfd()), request.events(), None) {
         Ok(revents) => PollSocketResponse::build(tid, revents),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),

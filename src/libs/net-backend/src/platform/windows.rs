@@ -120,20 +120,76 @@ pub(crate) unsafe fn close_socket(fd: RawSocket) -> libc::c_int {
     winsock::closesocket(fd)
 }
 
-/// Performs a non-blocking readiness query for one socket.
-pub(crate) unsafe fn raw_poll(
-    fd: RawSocket,
-    events: libc::c_short,
-    revents: &mut libc::c_short,
-) -> libc::c_int {
-    let mut pollfd: winsock::WSAPOLLFD = winsock::WSAPOLLFD {
+//==================================================================================================
+// Readiness
+//==================================================================================================
+
+/// Entry of a set of sockets to poll.
+pub(crate) type RawPollFd = winsock::WSAPOLLFD;
+
+/// Returns the entry that polls `fd` for `events`.
+#[inline]
+pub(crate) fn poll_fd(fd: RawSocket, events: libc::c_short) -> RawPollFd {
+    winsock::WSAPOLLFD {
         fd,
         events,
         revents: 0,
-    };
-    let result: libc::c_int = winsock::WSAPoll(&mut pollfd, 1, 0);
-    *revents = pollfd.revents;
-    result
+    }
+}
+
+/// Waits until one of `fds` reports one of its events, or an error or hang-up, for at most
+/// `timeout` milliseconds, or indefinitely if `timeout` is negative (calls `WSAPoll`).
+///
+/// Before Windows 10 version 2004, `WSAPoll()` does not report that a pending `connect()` failed;
+/// since then, it reports `POLLHUP | POLLERR | POLLWRNORM` for it.
+#[inline]
+pub(crate) fn raw_poll(fds: &mut [RawPollFd], timeout: libc::c_int) -> libc::c_int {
+    // SAFETY: `fds` points to `fds.len()` valid entries.
+    unsafe { winsock::WSAPoll(fds.as_mut_ptr(), fds.len() as libc::c_ulong, timeout) }
+}
+
+/// Creates a latch: a socket that polls as readable once it is set, for good. `WSAPoll()` polls
+/// sockets only, so it is a UDP socket that is bound to the loopback address and connected to
+/// itself, and that is set by sending it a datagram that is never read. Returns
+/// [`INVALID_SOCKET`] on failure, with the error retrievable via `WSAGetLastError`.
+pub(crate) fn raw_latch() -> RawSocket {
+    // SAFETY: `addr` and `len` describe a valid address, and the socket is closed on failure.
+    unsafe {
+        let latch: RawSocket = libc::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if latch == INVALID_SOCKET {
+            return INVALID_SOCKET;
+        }
+        let mut addr: libc::sockaddr = libc::sockaddr {
+            sa_family: AF_INET as SaFamilyT,
+            sa_data: sa_data_from_u8([0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+        };
+        let mut len: SocklenT = size_of::<libc::sockaddr>() as SocklenT;
+        if libc::bind(latch, &addr, len) != 0
+            || libc::getsockname(latch, &mut addr, &mut len) != 0
+            || libc::connect(latch, &addr, len) != 0
+        {
+            let error: libc::c_int = winsock::WSAGetLastError();
+            winsock::closesocket(latch);
+            winsock::WSASetLastError(error);
+            return INVALID_SOCKET;
+        }
+        latch
+    }
+}
+
+/// Sets the latch `latch`. Returns 0 on success and -1 on failure, with the error retrievable via
+/// `WSAGetLastError`.
+///
+/// # Safety
+///
+/// `latch` must be a latch that [`raw_latch()`] created and that is still open.
+#[inline]
+pub(crate) unsafe fn raw_set_latch(latch: RawSocket) -> libc::c_int {
+    let datagram: [libc::c_char; 1] = [0];
+    match winsock::send(latch, datagram.as_ptr(), 1, 0) {
+        1 => 0,
+        _ => -1,
+    }
 }
 
 //==================================================================================================
@@ -404,6 +460,7 @@ pub(crate) mod winsock {
         #[allow(dead_code)]
         pub fn WSACleanup() -> c_int;
         pub fn WSAGetLastError() -> c_int;
+        pub fn WSASetLastError(iError: c_int);
         pub fn closesocket(s: SOCKET) -> c_int;
         pub fn ioctlsocket(s: SOCKET, cmd: c_long, argp: *mut c_ulong) -> c_int;
         pub fn WSAPoll(fdArray: *mut WSAPOLLFD, fds: c_ulong, timeout: c_int) -> c_int;
