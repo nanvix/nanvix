@@ -6,6 +6,7 @@
 //==================================================================================================
 
 mod dispatch;
+pub(crate) mod endpoint;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 pub(crate) mod epoll;
@@ -17,6 +18,7 @@ pub mod wire;
 // Imports
 //==================================================================================================
 
+use crate::endpoint::EndpointTable;
 use ::net_backend::{
     HostFilter,
     NetBackend,
@@ -50,6 +52,8 @@ pub struct NetworkDaemon {
     backend: NetBackend,
     /// Host egress filter applied to guest `connect()` destinations.
     filter: HostFilter,
+    /// Host endpoints that the daemon created for the guest.
+    endpoints: EndpointTable,
 }
 
 //==================================================================================================
@@ -80,6 +84,7 @@ impl NetworkDaemon {
         Ok(Self {
             backend: NetBackend::new()?,
             filter,
+            endpoints: EndpointTable::default(),
         })
     }
 
@@ -108,12 +113,17 @@ impl NetworkDaemon {
         };
         let request_id: RequestIdentifier = syscall_msg.request_id();
 
-        dispatch::dispatch_message(&self.backend, &self.filter, source, syscall_msg).map(
-            |mut response| {
-                Self::prepare_response(source, request_id, &mut response);
-                response
-            },
+        dispatch::dispatch_message(
+            &self.backend,
+            &self.filter,
+            &self.endpoints,
+            source,
+            syscall_msg,
         )
+        .map(|mut response| {
+            Self::prepare_response(source, request_id, &mut response);
+            response
+        })
     }
 
     ///
@@ -140,7 +150,7 @@ impl NetworkDaemon {
     ) -> Message {
         let request_id: RequestIdentifier = syscall_msg.request_id();
         let mut response: Message =
-            dispatch::dispatch_send(&self.backend, source, syscall_msg, data);
+            dispatch::dispatch_send(&self.backend, &self.endpoints, source, syscall_msg, data);
         Self::prepare_response(source, request_id, &mut response);
         response
     }
@@ -168,8 +178,14 @@ impl NetworkDaemon {
         data: &[u8],
     ) -> Message {
         let request_id: RequestIdentifier = syscall_msg.request_id();
-        let mut response: Message =
-            dispatch::dispatch_sendto(&self.backend, &self.filter, source, syscall_msg, data);
+        let mut response: Message = dispatch::dispatch_sendto(
+            &self.backend,
+            &self.filter,
+            &self.endpoints,
+            source,
+            syscall_msg,
+            data,
+        );
         Self::prepare_response(source, request_id, &mut response);
         response
     }
@@ -196,7 +212,7 @@ impl NetworkDaemon {
     ) -> (Message, Vec<u8>) {
         let request_id: RequestIdentifier = syscall_msg.request_id();
         let (mut response, data): (Message, Vec<u8>) =
-            dispatch::dispatch_recvfrom(&self.backend, source, syscall_msg);
+            dispatch::dispatch_recvfrom(&self.backend, &self.endpoints, source, syscall_msg);
         Self::prepare_response(source, request_id, &mut response);
         (response, data)
     }
@@ -223,7 +239,7 @@ impl NetworkDaemon {
     ) -> (Message, Vec<u8>) {
         let request_id: RequestIdentifier = syscall_msg.request_id();
         let (mut response, data): (Message, Vec<u8>) =
-            dispatch::dispatch_recv(&self.backend, source, syscall_msg);
+            dispatch::dispatch_recv(&self.backend, &self.endpoints, source, syscall_msg);
         Self::prepare_response(source, request_id, &mut response);
         (response, data)
     }
@@ -245,3 +261,10 @@ impl Default for NetworkDaemon {
             .expect("platform networking initialization should succeed")
     }
 }
+
+//==================================================================================================
+// Unit Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;
