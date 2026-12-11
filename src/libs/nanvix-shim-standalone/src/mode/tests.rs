@@ -343,14 +343,24 @@ const FAKE_MKRAMFS: &str = "#!/bin/sh\n: > \"$2\"\n";
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Writes an executable script to `dir`, and returns its path.
+///
+/// A shell writes it, so that this process never holds it open for writing: a child that another
+/// test forks meanwhile would inherit that descriptor until it executes its own program, and
+/// executing the script would fail with `ETXTBSY` (text file busy) until then.
 #[cfg(unix)]
 fn write_script(dir: &std::path::Path, name: &str, content: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     let path: PathBuf = dir.join(name);
-    std::fs::write(&path, content).expect("failed to write a script");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .expect("failed to make a script executable");
+    let status: ExitStatus = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#,
+            "sh",
+            content,
+        ])
+        .arg(&path)
+        .status()
+        .expect("failed to run a shell");
+    assert!(status.success(), "failed to write a script: {status}");
     path
 }
 
@@ -372,6 +382,11 @@ async fn wait_for_pid(path: &std::path::Path) -> nix::unistd::Pid {
 #[cfg(unix)]
 #[tokio::test]
 async fn cancelled_prepare_leaves_nothing_after_cleanup() {
+    use std::{
+        future::Future,
+        pin::Pin,
+    };
+
     let dir: tempfile::TempDir = tempfile::tempdir().expect("failed to create a directory");
     let nanvixd: PathBuf = write_script(dir.path(), "nanvixd", NEVER_READY_NANVIXD);
     let rootfs: PathBuf = dir.path().join("rootfs");
@@ -404,15 +419,18 @@ async fn cancelled_prepare_leaves_nothing_after_cleanup() {
     let runtime: StandaloneRuntime = StandaloneRuntime::new("test".to_string(), config);
     let cancel: CancellationToken = CancellationToken::new();
 
-    let (prepared, pid) = tokio::join!(
-        tokio::time::timeout(CANCEL_TIMEOUT, runtime.prepare(&sandbox, &cancel)),
-        async {
-            let pid: nix::unistd::Pid = wait_for_pid(&nanvixd.with_extension("pid")).await;
-            cancel.cancel();
-            pid
-        },
-    );
-    prepared
+    // prepare() ends only once cancelled, as nanvixd never becomes ready. If it ends before nanvixd
+    // starts, for example because it cannot run a fake tool, fail with its error.
+    let pid_path: PathBuf = nanvixd.with_extension("pid");
+    let mut prepare: Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> =
+        runtime.prepare(&sandbox, &cancel);
+    let pid: nix::unistd::Pid = tokio::select! {
+        pid = wait_for_pid(&pid_path) => pid,
+        prepared = &mut prepare => panic!("prepare() ended before nanvixd started: {prepared:?}"),
+    };
+    cancel.cancel();
+    tokio::time::timeout(CANCEL_TIMEOUT, prepare)
+        .await
         .expect("prepare() kept waiting for nanvixd once cancelled")
         .expect_err("prepare() succeeded");
 
