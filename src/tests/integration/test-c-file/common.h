@@ -17,6 +17,10 @@ extern void test_chdir(void);
 // Tests system calls on directory entries.
 extern void test_dirent(void);
 
+// Tests fdopendir(), dirfd(), rewinddir(), and closedir() in the working directory, on hostfs if
+// host is true.
+extern void test_dirent_streams(bool host);
+
 // Tests whether we can open and close a file.
 extern void test_open_close(void);
 

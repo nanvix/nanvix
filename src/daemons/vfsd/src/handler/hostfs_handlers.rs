@@ -285,6 +285,20 @@ pub(crate) fn handle_seek_with_hostfs(
     let req: SeekRequest = SeekRequest::from_bytes(msg.payload);
     let fd: i32 = req.fd;
 
+    // The position of a hostfs directory is the listing cursor that vfsd keeps, not the offset of
+    // the host handle, so the VFS serves the seek (seeking to the start rewinds the listing). Like
+    // the forwarding path below, reject a `SEEK_CUR` that overflows the offset.
+    if ::vfs::fd::vfs_hostfs_readdir_offset(fd).is_some() {
+        let delta: i64 = req.offset;
+        let overflows: bool = req.whence == SEEK_CUR
+            && ::vfs::fd::vfs_lseek(fd, 0, SEEK_CUR)
+                .is_ok_and(|offset| offset.checked_add(delta).is_none());
+        if overflows {
+            return Some(build_error(source, ErrorCode::ValueOverflow));
+        }
+        return Some(super::short::handle_seek(source, msg));
+    }
+
     // A pipe is not seekable: report `ESPIPE` without touching the buffer.
     if ::vfs::fd::vfs_pipe_id(fd).is_some() {
         return Some(build_error(source, ErrorCode::IllegalSeek));

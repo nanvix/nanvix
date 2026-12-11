@@ -39,7 +39,7 @@ pub struct FdEntry {
     pub execute_position: u64,
     /// The path of the file (for stat and readdir operations).
     pub path: String,
-    /// Cached directory entries (lazily populated on first readdir call).
+    /// Cached directory entries (rebuilt whenever a listing starts at its first entry).
     dir_cache: Option<Vec<DirCacheEntry>>,
 }
 
@@ -58,10 +58,14 @@ impl FdEntry {
     ///
     /// Returns `None` if the offset is past the end of the directory.
     ///
-    /// NOTE: The cache is built once on first call and never invalidated. If files are
-    /// created or deleted after the first readdir, subsequent calls will return stale results.
+    /// A listing that starts at offset zero (the first one of the descriptor, or one that starts
+    /// after the guest rewound the directory) rebuilds the cache, so that it reflects the contents
+    /// of the directory when it starts, as POSIX `rewinddir()` requires. Later offsets read the
+    /// cache, so they may miss files that are created or deleted outside hostfsd after the listing
+    /// started. Every listing reads `path`, the host path of the directory at open time, so it does
+    /// not follow a rename of the open directory.
     pub fn readdir_at(&mut self, offset: usize) -> Option<&DirCacheEntry> {
-        if self.dir_cache.is_none() {
+        if offset == 0 || self.dir_cache.is_none() {
             self.dir_cache = Some(Self::build_dir_cache(&self.path));
         }
         self.dir_cache

@@ -339,6 +339,10 @@ multipart framing as guest long messages, with the operation ID at the start of 
 `HostFsReadDirRequest`; `vfsd` retains the pending operation, appends the entry, and sends another
 request with the same operation ID until the requested count or end-of-directory is reached.
 Long readlink targets and long directory-entry names arrive as multipart response streams.
+The listing cursor of a HostFS directory lives in its open file description in `vfsd`, so `vfsd`
+serves seeks of a HostFS directory without forwarding them. Seeking a directory to offset zero
+rewinds its listing, which is how `rewinddir()` resets a directory stream on every file system;
+`hostfsd` lists the directory again when a listing restarts at its first entry.
 
 Single-message responses are checked against the operation kind stored in `PendingOp`. Long
 readdir responses also require a pending `Getdents` operation. Long readlink responses are matched

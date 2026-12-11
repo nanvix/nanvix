@@ -52,8 +52,10 @@ cfg_if::cfg_if! {
         mod syscall;
         pub use self::syscall::posix_getdents;
         pub use self::syscall::opendir;
+        pub use self::syscall::fdopendir;
         pub use self::syscall::closedir;
         pub use self::syscall::readdir;
+        pub use self::syscall::rewinddir;
 
         pub mod bindings;
     }
@@ -158,6 +160,11 @@ impl DirectoryStream {
     /// Pops the next entry from the directory stream.
     pub fn pop(&mut self) -> Option<posix_dent> {
         self.next_entries.pop_front()
+    }
+
+    /// Drops the entries that the directory stream read ahead.
+    pub fn clear(&mut self) {
+        self.next_entries.clear();
     }
 
     /// Returns a reference to the last directory entry returned by `readdir()`.

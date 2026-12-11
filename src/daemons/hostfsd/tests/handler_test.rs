@@ -220,6 +220,25 @@ fn open_file(handler: &mut HostFsHandler, path: &str, flags: i32) -> i32 {
     resp.fd
 }
 
+/// Lists a directory FD from its first entry, as a guest listing does, and returns the sorted names.
+fn list_directory(handler: &mut HostFsHandler, fd: i32) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for offset in 0u32..64 {
+        let payload: [u8; Message::PAYLOAD_SIZE] = make_readdir_request_at(fd, offset);
+        let response: [u8; Message::PAYLOAD_SIZE] = handler.handle_request(&payload).unwrap();
+        let entry: ReadDirEntry = ReadDirEntry::decode(&response);
+        assert_eq!(entry.status, 0, "readdir at offset {offset} failed");
+        if entry.name_len == 0 {
+            names.sort();
+            return names;
+        }
+        let name: &str =
+            core::str::from_utf8(&entry.name[..entry.name_len as usize]).expect("valid utf8");
+        names.push(name.to_string());
+    }
+    panic!("directory listing did not end: {names:?}");
+}
+
 //==================================================================================================
 // Tests: Decoded Path Boundaries
 //==================================================================================================
@@ -1399,6 +1418,24 @@ fn test_readdir_past_end_returns_empty() {
     let entry: ReadDirEntry = ReadDirEntry::decode(&response);
     assert_eq!(entry.status, 0);
     assert_eq!(entry.name_len, 0, "expected end-of-directory signal");
+}
+
+/// A listing that restarts at offset zero, as after a guest `rewinddir()`, lists the current
+/// entries, including those changed out of band (not through hostfsd), which leave the cache valid.
+#[test]
+fn test_readdir_restart_lists_current_entries() {
+    let (mut handler, tmp) = setup();
+    fs::write(tmp.path().join("first.txt"), b"a").unwrap();
+
+    let fd: i32 = open_file(&mut handler, "/", O_RDONLY | O_DIRECTORY);
+    assert!(fd > 0);
+    assert_eq!(list_directory(&mut handler, fd), ["first.txt"]);
+
+    fs::write(tmp.path().join("second.txt"), b"b").unwrap();
+    assert_eq!(list_directory(&mut handler, fd), ["first.txt", "second.txt"]);
+
+    fs::remove_file(tmp.path().join("first.txt")).unwrap();
+    assert_eq!(list_directory(&mut handler, fd), ["second.txt"]);
 }
 
 #[test]
