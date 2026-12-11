@@ -62,6 +62,7 @@ typedef int pid_t;                   /**< Process and process group IDs.  */
 typedef unsigned short reclen_t;     /**< Directory entry lengths.        */
 typedef unsigned int uid_t;          /**< User IDs.                       */
 typedef long suseconds_t;            /**< Time in microseconds.           */
+typedef void *timer_t;               /**< Timer IDs.                      */
 
 /* POSIX threads scalar types (opaque identifiers). */
 typedef unsigned int pthread_t;        /**< Thread identifier.            */

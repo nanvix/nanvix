@@ -24,8 +24,8 @@ use ::core::mem::size_of;
 // Constants
 //==================================================================================================
 
-/// Flag that makes `clock_nanosleep()` take the requested time as an absolute time of the clock,
-/// rather than as an interval relative to the current time.
+/// Flag that makes `clock_nanosleep()` and `timer_settime()` take the requested time as an absolute
+/// time of the clock, rather than as an interval relative to the current time.
 pub const TIMER_ABSTIME: c_int = 1;
 
 //==================================================================================================
@@ -149,4 +149,14 @@ impl timespec {
 
         Ok(Self { tv_sec, tv_nsec })
     }
+}
+
+/// Setting of a per-process timer.
+#[derive(Default, Debug, Clone, Copy)]
+#[repr(C)]
+pub struct itimerspec {
+    /// Period of the timer, or zero for a one-shot timer.
+    pub it_interval: timespec,
+    /// Time until the next expiration of the timer, or zero for a disarmed timer.
+    pub it_value: timespec,
 }

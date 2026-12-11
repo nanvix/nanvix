@@ -85,6 +85,15 @@ struct timespec {
     long tv_nsec;  /**< Nanoseconds. */
 };
 
+/** @brief Setting of a per-process timer. */
+struct itimerspec {
+    struct timespec it_interval; /**< Timer period.     */
+    struct timespec it_value;    /**< Timer expiration. */
+};
+
+/** @brief Notification of an event, described in <signal.h>. */
+struct sigevent;
+
 /*==================================================================================================
  * Calendar Time
  *==================================================================================================*/
