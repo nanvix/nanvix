@@ -8,38 +8,30 @@
 use super::state::REQUEST_STATES;
 
 //==================================================================================================
-// Structures
+// Standalone Functions
 //==================================================================================================
 
-/// Holds the request-state mutex across a process duplication.
-pub struct RequestStateForkGuard {
-    _private: (),
+/// Locks request state before the calling process is duplicated. This is the `prepare` fork
+/// handler of request state.
+///
+/// # Safety
+///
+/// Signal delivery must be blocked, and the caller must not access request state until
+/// [`unlock_request_states_after_fork()`] runs in both the parent and child.
+pub unsafe fn lock_request_states_for_fork() {
+    ::core::mem::forget(REQUEST_STATES.lock());
 }
 
-//==================================================================================================
-// Implementations
-//==================================================================================================
-
-impl RequestStateForkGuard {
-    /// Locks request state before duplicating the calling process.
-    ///
-    /// # Safety
-    ///
-    /// Signal delivery must be blocked, and the caller must not access request state until this
-    /// guard is dropped in both the parent and child.
-    pub unsafe fn acquire() -> Self {
-        let guard = REQUEST_STATES.lock();
-        core::mem::forget(guard);
-        Self { _private: () }
-    }
-}
-
-impl Drop for RequestStateForkGuard {
-    fn drop(&mut self) {
-        // SAFETY: `acquire()` forgot the unique guard that locked this process's copy. After fork,
-        // the parent and child each unlock their own private copy exactly once.
-        unsafe {
-            REQUEST_STATES.force_unlock();
-        }
+/// Unlocks request state that [`lock_request_states_for_fork()`] locked. This is the `parent` and
+/// `child` fork handler of request state.
+///
+/// # Safety
+///
+/// [`lock_request_states_for_fork()`] must have locked request state of the calling process.
+pub unsafe fn unlock_request_states_after_fork() {
+    // SAFETY: `lock_request_states_for_fork()` forgot the unique guard that locked this process's
+    // copy. After fork, the parent and child each unlock their own private copy exactly once.
+    unsafe {
+        REQUEST_STATES.force_unlock();
     }
 }

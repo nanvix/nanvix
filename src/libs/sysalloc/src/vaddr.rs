@@ -52,45 +52,41 @@ static VADDR_NEXT: Mutex<RangeAllocator<MAX_FREE_RANGES>> = Mutex::new(RangeAllo
 ));
 
 //==================================================================================================
-// Structures
-//==================================================================================================
-
-/// Holds the lock of the virtual address allocator across a process duplication.
-pub struct VaddrForkGuard {
-    _private: (),
-}
-
-//==================================================================================================
-// Implementations
-//==================================================================================================
-
-impl VaddrForkGuard {
-    /// Locks the virtual address allocator before duplicating the calling process.
-    ///
-    /// # Safety
-    ///
-    /// Signal delivery must be blocked, and the caller must not reserve or release virtual address
-    /// space until this guard is dropped in both the parent and child.
-    pub unsafe fn acquire() -> Self {
-        let guard: MutexGuard<'_, RangeAllocator<MAX_FREE_RANGES>> = VADDR_NEXT.lock();
-        ::core::mem::forget(guard);
-        Self { _private: () }
-    }
-}
-
-impl Drop for VaddrForkGuard {
-    fn drop(&mut self) {
-        // SAFETY: `acquire()` forgot the unique guard that locked this process's copy. After fork,
-        // the parent and child each unlock their own private copy exactly once.
-        unsafe {
-            VADDR_NEXT.force_unlock();
-        }
-    }
-}
-
-//==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Locks the virtual address allocator before the calling process is duplicated. This is the
+/// `prepare` fork handler of the allocator.
+///
+/// # Safety
+///
+/// Signal delivery must be blocked, and the caller must not reserve or release virtual address
+/// space until [`unlock_after_fork()`] runs in both the parent and child.
+///
+pub unsafe fn lock_for_fork() {
+    ::core::mem::forget(VADDR_NEXT.lock());
+}
+
+///
+/// # Description
+///
+/// Unlocks the virtual address allocator that [`lock_for_fork()`] locked. This is the `parent` and
+/// `child` fork handler of the allocator.
+///
+/// # Safety
+///
+/// [`lock_for_fork()`] must have locked the allocator of the calling process.
+///
+pub unsafe fn unlock_after_fork() {
+    // SAFETY: `lock_for_fork()` forgot the unique guard that locked this process's copy. After
+    // fork, the parent and child each unlock their own private copy exactly once.
+    unsafe {
+        VADDR_NEXT.force_unlock();
+    }
+}
 
 ///
 /// # Description

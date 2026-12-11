@@ -75,32 +75,6 @@ struct LockedSegments {
     _signal_mask: SignalMaskGuard,
 }
 
-/// Holds the lock of the map of memory segments across a process duplication.
-pub(crate) struct MmapSegmentsForkGuard {
-    _private: (),
-}
-
-//==================================================================================================
-// Implementations
-//==================================================================================================
-
-impl MmapSegmentsForkGuard {
-    /// Locks the map of memory segments before duplicating the calling process.
-    ///
-    /// # Safety
-    ///
-    /// Signal delivery must be blocked, and the caller must not map, unmap, or change the
-    /// protection of memory until this guard is dropped in both the parent and child.
-    pub(crate) unsafe fn acquire() -> Self {
-        // Complete the initialization of the map first, so that no initialization is in progress
-        // when the process is duplicated.
-        let segments: &Mutex<BTreeMap<VirtualAddress, MemorySegment>> = Lazy::force(&MMAP_SEGMENTS);
-        let guard: MutexGuard<'_, BTreeMap<VirtualAddress, MemorySegment>> = segments.lock();
-        ::core::mem::forget(guard);
-        Self { _private: () }
-    }
-}
-
 //==================================================================================================
 // Trait Implementations
 //==================================================================================================
@@ -116,16 +90,6 @@ impl Deref for LockedSegments {
 impl DerefMut for LockedSegments {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.segments
-    }
-}
-
-impl Drop for MmapSegmentsForkGuard {
-    fn drop(&mut self) {
-        // SAFETY: `acquire()` forgot the unique guard that locked this process's copy. After fork,
-        // the parent and child each unlock their own private copy exactly once.
-        unsafe {
-            MMAP_SEGMENTS.force_unlock();
-        }
     }
 }
 
@@ -150,6 +114,42 @@ impl Segment for MemorySegment {
 ///
 /// # Description
 ///
+/// Locks the map of memory segments before the calling process is duplicated. This is the
+/// `prepare` fork handler of the map.
+///
+/// # Safety
+///
+/// Signal delivery must be blocked, and the caller must not map, unmap, or change the protection of
+/// memory until [`unlock_segments_after_fork()`] runs in both the parent and child.
+///
+pub(crate) unsafe fn lock_segments_for_fork() {
+    // Complete the initialization of the map first, so that no initialization is in progress when
+    // the process is duplicated.
+    let segments: &Mutex<BTreeMap<VirtualAddress, MemorySegment>> = Lazy::force(&MMAP_SEGMENTS);
+    ::core::mem::forget(segments.lock());
+}
+
+///
+/// # Description
+///
+/// Unlocks the map of memory segments that [`lock_segments_for_fork()`] locked. This is the
+/// `parent` and `child` fork handler of the map.
+///
+/// # Safety
+///
+/// [`lock_segments_for_fork()`] must have locked the map of the calling process.
+///
+pub(crate) unsafe fn unlock_segments_after_fork() {
+    // SAFETY: `lock_segments_for_fork()` forgot the unique guard that locked this process's copy.
+    // After fork, the parent and child each unlock their own private copy exactly once.
+    unsafe {
+        MMAP_SEGMENTS.force_unlock();
+    }
+}
+
+///
+/// # Description
+///
 /// Locks the map of memory segments.
 ///
 /// The lock is held across kernel calls, for example one per page in `mprotect()`, so the signals
@@ -162,7 +162,7 @@ impl Segment for MemorySegment {
 /// On success, the locked map is returned. On failure, an error is returned instead.
 ///
 fn lock_segments() -> Result<LockedSegments, Error> {
-    // The calling thread holds none of the locks that the fork guards take.
+    // The calling thread holds none of the locks that `fork()` takes.
     crate::fork_gate::wait();
     let signal_mask: SignalMaskGuard = match SignalMaskGuard::block_all() {
         Ok(signal_mask) => signal_mask,

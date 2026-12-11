@@ -100,11 +100,6 @@ struct LockedThreads {
     _signal_mask: Option<SignalMaskGuard>,
 }
 
-/// Holds the lock of the registry across a process duplication.
-pub(crate) struct ThreadsForkGuard {
-    _private: (),
-}
-
 //==================================================================================================
 // Global Variables
 //==================================================================================================
@@ -175,22 +170,6 @@ impl Threads {
     }
 }
 
-impl ThreadsForkGuard {
-    /// Locks the registry before duplicating the calling process. The lock is taken directly,
-    /// rather than through [`lock()`]: the child takes the registry over on its next [`lock()`],
-    /// because the parent owns it.
-    ///
-    /// # Safety
-    ///
-    /// Signal delivery must be blocked, and the caller must not create, join, detach, or exit
-    /// threads until this guard is dropped in both the parent and child.
-    pub(crate) unsafe fn acquire() -> Self {
-        let guard: MutexGuard<'static, Threads> = THREADS.lock();
-        ::core::mem::forget(guard);
-        Self { _private: () }
-    }
-}
-
 //==================================================================================================
 // Trait Implementations
 //==================================================================================================
@@ -209,19 +188,43 @@ impl DerefMut for LockedThreads {
     }
 }
 
-impl Drop for ThreadsForkGuard {
-    fn drop(&mut self) {
-        // SAFETY: `acquire()` forgot the unique guard that locked this process's copy. After fork,
-        // the parent and child each unlock their own private copy exactly once.
-        unsafe {
-            THREADS.force_unlock();
-        }
-    }
-}
-
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Locks the registry before the calling process is duplicated. This is the `prepare` fork handler
+/// of the registry. The lock is taken directly, rather than through [`lock()`]: the child takes the
+/// registry over on its next [`lock()`], because the parent owns it.
+///
+/// # Safety
+///
+/// Signal delivery must be blocked, and the caller must not create, join, detach, or exit threads
+/// until [`unlock_after_fork()`] runs in both the parent and child.
+///
+pub(crate) unsafe fn lock_for_fork() {
+    ::core::mem::forget(THREADS.lock());
+}
+
+///
+/// # Description
+///
+/// Unlocks the registry that [`lock_for_fork()`] locked. This is the `parent` and `child` fork
+/// handler of the registry.
+///
+/// # Safety
+///
+/// [`lock_for_fork()`] must have locked the registry of the calling process.
+///
+pub(crate) unsafe fn unlock_after_fork() {
+    // SAFETY: `lock_for_fork()` forgot the unique guard that locked this process's copy. After
+    // fork, the parent and child each unlock their own private copy exactly once.
+    unsafe {
+        THREADS.force_unlock();
+    }
+}
 
 ///
 /// # Description
@@ -239,7 +242,7 @@ impl Drop for ThreadsForkGuard {
 /// A guard of the registry.
 ///
 fn lock() -> LockedThreads {
-    // The calling thread holds none of the locks that the fork guards take.
+    // The calling thread holds none of the locks that `fork()` takes.
     crate::fork_gate::wait();
     let pid: Result<ProcessIdentifier, Error> = getpid();
     let signal_mask: Option<SignalMaskGuard> = match SignalMaskGuard::block_all() {

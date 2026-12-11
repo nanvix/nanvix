@@ -106,9 +106,15 @@ pub(crate) mod close_route;
 #[cfg(feature = "syscall")]
 pub(crate) mod rpc;
 
-/// Gate that lets `fork()` take the locks of its fork guards ahead of the other threads.
+/// Gate that lets `fork()` take the locks of the thread registry and of the `mmap()` family ahead of
+/// the other threads.
 #[cfg(feature = "syscall")]
 pub(crate) mod fork_gate;
+
+/// Handlers that keep the process-wide locks of the library consistent across `fork()`. The order
+/// in which they run issues no kernel calls, so it is host-testable.
+#[cfg(any(feature = "syscall", test))]
+pub(crate) mod fork_handlers;
 
 // Safe wrappers.
 #[cfg(feature = "syscall")]
