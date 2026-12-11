@@ -79,6 +79,10 @@ RESULT_FILE_BENCHMARK_SUFFIX = "-standalone"
 # timeout provides headroom while preventing indefinite hangs.
 BENCHMARK_TIMEOUT_SECS = 45 * 60
 
+# Timeout, in seconds, of `nanvix-bench -help`, whose output tells whether nanvix-bench accepts
+# -bin-dir.
+NANVIX_BENCH_HELP_TIMEOUT_SECS = 60
+
 # Benchmarks that report simple p50/p95/p99 percentile values.
 PERCENTILE_BENCHMARKS = [
     BOOT_TIME_BENCH,
@@ -683,6 +687,75 @@ def _run_with_timeout(
     return result
 
 
+def _nanvix_bench_accepts_bin_dir(bin_dir: str) -> bool:
+    """
+    Tell whether the nanvix-bench binary of a build accepts -bin-dir, from its help.
+
+    # Parameters
+
+    - ``bin_dir``: Directory of the build.
+
+    # Returns
+
+    False if the help of nanvix-bench does not list -bin-dir, as for builds that predate the
+    option, which reject it. True otherwise, including if nanvix-bench prints no help, so that the
+    benchmark run reports why nanvix-bench fails.
+    """
+    try:
+        result = subprocess.run(
+            [os.path.join(bin_dir, NANVIX_BENCH_BINARY), "-help"],
+            capture_output=True,
+            timeout=NANVIX_BENCH_HELP_TIMEOUT_SECS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    # Match whole words only: the help also shows the path of nanvix-bench, which may contain
+    # "-bin-dir".
+    return result.returncode != 0 or b"-bin-dir" in result.stdout.split()
+
+
+def _should_pass_bin_dir(bin_dir: str) -> bool:
+    """
+    Tell whether to pass -bin-dir to the nanvix-bench binary of a build.
+
+    nanvix-bench runs the kernel, the guest programs, and nanvixd of the directory given with
+    -bin-dir. A nanvix-bench that predates the option rejects it, and runs those of the checkout in
+    which it was built instead: as before the option, its directory must then be the bin directory
+    of a checkout, which is assumed to be that one.
+
+    # Parameters
+
+    - ``bin_dir``: Directory of the build.
+
+    # Returns
+
+    Whether nanvix-bench accepts -bin-dir.
+
+    # Raises
+
+    ``ValueError`` if nanvix-bench predates -bin-dir and ``bin_dir`` is not the bin directory of a
+    checkout, since nanvix-bench would then run the binaries of another build.
+    """
+    if _nanvix_bench_accepts_bin_dir(bin_dir):
+        return True
+
+    checkout = os.path.dirname(os.path.abspath(bin_dir))
+    if os.path.basename(os.path.abspath(bin_dir)) != "bin" or not os.path.isfile(
+        os.path.join(checkout, "Cargo.toml")
+    ):
+        print(
+            f"ERROR: nanvix-bench in {bin_dir} predates -bin-dir, so it runs the binaries of the "
+            f"checkout in which it was built, but {bin_dir} is not the bin directory of a checkout."
+        )
+        raise ValueError("Relocated nanvix-bench without -bin-dir")
+    print(
+        f"[BENCHMARK] WARNING: nanvix-bench in {bin_dir} predates -bin-dir: it runs the binaries "
+        f"of the checkout in which it was built, which must be {checkout}."
+    )
+    return False
+
+
 def _nanvix_bench_command(
     bin_dir: str,
     benchmark: str,
@@ -690,18 +763,25 @@ def _nanvix_bench_command(
     iterations: int,
     payload_size: Optional[int],
     strict: bool,
+    pass_bin_dir: bool,
 ) -> str:
     """
     Build the command line that runs a benchmark with nanvix-bench.
 
+    The command passes ``bin_dir`` to ``-bin-dir``, if ``pass_bin_dir`` is set, so that nanvix-bench
+    runs the kernel, the guest programs, and nanvixd of ``bin_dir``, and never those of another
+    build (such as a later build at the path where nanvix-bench was built).
+
     # Parameters
 
-    - ``bin_dir``: Directory where to find the nanvix-bench binary.
+    - ``bin_dir``: Directory of the build to run: its nanvix-bench binary and the Nanvix binaries
+      that nanvix-bench runs.
     - ``benchmark``: Name of the benchmark.
     - ``hwloc``: Path to the hardware locality file, if any.
     - ``iterations``: Number of iterations.
     - ``payload_size``: Echo payload size in bytes, if any (payload-size benchmarks only).
     - ``strict``: Whether a warning of an environment check fails nanvix-bench.
+    - ``pass_bin_dir``: Whether to pass ``-bin-dir`` (see ``_should_pass_bin_dir()``).
 
     # Returns
 
@@ -710,6 +790,7 @@ def _nanvix_bench_command(
     nanvix_bench_cmd = [
         os.path.join(bin_dir, NANVIX_BENCH_BINARY),
         f"-benchmark {benchmark}",
+        f"-bin-dir {bin_dir}" if pass_bin_dir else "",
         f"-hwloc {hwloc}" if hwloc else "",
         f"-iterations {iterations}",
         (
@@ -850,6 +931,7 @@ def run_benchmark(args):
         args.iterations,
         payload_size,
         args.strict,
+        _should_pass_bin_dir(args.bin_dir),
     )
     print(f"[BENCHMARK] Executing command: {nanvix_bench_cmd}")
 
@@ -1101,6 +1183,8 @@ def ab_benchmark(args: argparse.Namespace) -> None:
         f"iterations={args.iterations}, hwloc={args.hwloc}, strict={args.strict}, "
         f"resamples={args.resamples}, seed={args.seed}"
     )
+    # Check both builds before running either.
+    pass_bin_dir = {side: _should_pass_bin_dir(bin_dirs[side]) for side in bin_dirs}
 
     output_dir = pathlib.Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1126,6 +1210,7 @@ def ab_benchmark(args: argparse.Namespace) -> None:
                         args.iterations,
                         None,
                         args.strict,
+                        pass_bin_dir[side],
                     )
                     print(f"[BENCHMARK] Executing command: {nanvix_bench_cmd}")
                     stdout, _ = _run_nanvix_bench(benchmark, nanvix_bench_cmd)
@@ -1504,7 +1589,10 @@ if __name__ == "__main__":
     )
     run_parser.add_argument(
         "--bin-dir",
-        help="Directory where to find the nanvix-bench binary",
+        help=(
+            "Directory of the build to run: its nanvix-bench binary, and the kernel, guest "
+            "programs, and nanvixd that nanvix-bench runs"
+        ),
         default="./bin",
     )
     run_parser.add_argument(
@@ -1587,12 +1675,18 @@ if __name__ == "__main__":
     ab_parser.add_argument(
         "--base-bin-dir",
         required=True,
-        help="Directory where to find the nanvix-bench binary of the base build",
+        help=(
+            "Directory of the base build: its nanvix-bench binary, and the kernel, guest "
+            "programs, and nanvixd that nanvix-bench runs"
+        ),
     )
     ab_parser.add_argument(
         "--head-bin-dir",
         required=True,
-        help="Directory where to find the nanvix-bench binary of the head build",
+        help=(
+            "Directory of the head build: its nanvix-bench binary, and the kernel, guest "
+            "programs, and nanvixd that nanvix-bench runs"
+        ),
     )
     ab_parser.add_argument(
         "--benchmarks",

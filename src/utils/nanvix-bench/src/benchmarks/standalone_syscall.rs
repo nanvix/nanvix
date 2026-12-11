@@ -134,7 +134,7 @@ impl Benchmark {
             anyhow::bail!(reason);
         }
 
-        let program: String = self.flavour.get_program(&self.workspace_root);
+        let program: String = self.flavour.get_program(&self.binary_directory);
         if !Path::new(&program).exists() {
             let reason: String = format!("benchmark program not found at {program}");
             error!("{reason}");
@@ -149,7 +149,7 @@ impl Benchmark {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .current_dir(&self.workspace_root)
+            .current_dir(self.working_directory())
             .kill_on_drop(true)
             .spawn()?;
         let mut stdin: ChildStdin = child

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use super::Args;
+use ::std::path::Path;
 
 #[test]
 fn parse_rejects_zero_payload_size() {
@@ -133,4 +134,23 @@ fn parse_makes_environment_warnings_fatal_only_with_strict() {
     let advisory: Args = Args::parse(args[..3].to_vec()).expect("expected boot-time to parse");
 
     assert!(strict.strict() && !advisory.strict());
+}
+
+#[test]
+fn parse_accepts_bin_directory_only_when_given() {
+    let args: Vec<String> = [
+        "nanvix-bench",
+        "-benchmark",
+        "boot-time",
+        "-bin-dir",
+        "base/bin",
+    ]
+    .map(String::from)
+    .to_vec();
+
+    let given: Args = Args::parse(args.clone()).expect("expected -bin-dir to parse");
+    let omitted: Args = Args::parse(args[..3].to_vec()).expect("expected boot-time to parse");
+
+    assert_eq!(given.bin_directory(), Some(Path::new("base/bin")));
+    assert_eq!(omitted.bin_directory(), None);
 }

@@ -182,7 +182,7 @@ impl NanvixdSession {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .current_dir(&benchmark.workspace_root)
+            .current_dir(benchmark.working_directory())
             .kill_on_drop(true);
 
         let child: Child = command.spawn()?;
@@ -232,7 +232,7 @@ impl NanvixdSession {
 
     /// Creates a User VM through HTTP and connects to its gateway endpoint.
     async fn spawn_vm(&mut self, benchmark: &Benchmark) -> Result<GatewaySession> {
-        let program: String = benchmark.flavour.get_program(&benchmark.workspace_root);
+        let program: String = benchmark.flavour.get_program(&benchmark.binary_directory);
         if !::std::path::Path::new(&program).exists() {
             anyhow::bail!("benchmark program not found at {program}");
         }

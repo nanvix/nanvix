@@ -61,10 +61,35 @@ PERF_TIMINGS_RECORD = 'PERF_TIMINGS:{"total_us":1500}'
 # Order in which base and head run in two consecutive rounds of an A/B comparison.
 ABBA = ["base", "head", "head", "base"]
 
+# Check of the help of `nanvix-bench`, which `setUpModule()` stubs.
+NANVIX_BENCH_ACCEPTS_BIN_DIR = benchmark._nanvix_bench_accepts_bin_dir
+
+# Stub of that check that takes every `nanvix-bench` to accept `-bin-dir`, so that no test runs a
+# binary, unless the test stubs the check otherwise.
+ACCEPTS_BIN_DIR_STUB = mock.patch.object(
+    benchmark, "_nanvix_bench_accepts_bin_dir", return_value=True
+)
+
+
+def setUpModule() -> None:
+    """Stub the check of the help of `nanvix-bench` for every test."""
+    ACCEPTS_BIN_DIR_STUB.start()
+
+
+def tearDownModule() -> None:
+    """Restore the check of the help of `nanvix-bench`."""
+    ACCEPTS_BIN_DIR_STUB.stop()
+
 
 def percentile_stdout(p50: int) -> bytes:
     """Return the output of `nanvix-bench` for a scalar percentile benchmark with this p50."""
     return f"p50: {p50} us\np95: {p50 + 10} us\np99: {p50 + 20} us\n".encode()
+
+
+def bin_dir_option(command: str) -> str:
+    """Return the value of the `-bin-dir` option in a command line of `nanvix-bench`."""
+    tokens = command.split()
+    return tokens[tokens.index("-bin-dir") + 1]
 
 
 class FilterBenchmarkStdoutTest(unittest.TestCase):
@@ -135,6 +160,14 @@ class RunBenchmarkTest(unittest.TestCase):
 
                 self.assertEqual("-strict" in command.split(), strict)
 
+    def test_nanvix_bench_runs_the_binaries_of_its_bin_dir(self) -> None:
+        command, _, _ = self.run_boot_time(False, ENVIRONMENT_REPORT)
+
+        self.assertEqual(
+            command.split()[0], os.path.join("bin", benchmark.NANVIX_BENCH_BINARY)
+        )
+        self.assertEqual(bin_dir_option(command), "bin")
+
     def test_environment_report_is_printed_without_perf_timings_records(self) -> None:
         stderr = ENVIRONMENT_REPORT + PERF_TIMINGS_RECORD + "\n"
 
@@ -143,6 +176,73 @@ class RunBenchmarkTest(unittest.TestCase):
         self.assertIn(ENVIRONMENT_REPORT, output)
         self.assertNotIn(PERF_TIMINGS_RECORD, output)
         self.assertEqual(records, PERF_TIMINGS_RECORD + "\n")
+
+
+class BinDirSupportTest(unittest.TestCase):
+    """Tests for the builds whose `nanvix-bench` predates `-bin-dir`."""
+
+    def should_pass_bin_dir(self, bin_dir: str, accepts: bool) -> tuple[bool, str]:
+        """
+        Tell whether to pass `-bin-dir` to a `nanvix-bench` that accepts it or not.
+
+        # Returns
+
+        Whether to pass `-bin-dir`, and the output of the check.
+        """
+        output = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(
+                    benchmark, "_nanvix_bench_accepts_bin_dir", return_value=accepts
+                )
+            )
+            stack.enter_context(contextlib.redirect_stdout(output))
+            passes = benchmark._should_pass_bin_dir(bin_dir)
+        return passes, output.getvalue()
+
+    def test_help_tells_whether_nanvix_bench_accepts_bin_dir(self) -> None:
+        cases = [
+            ("help lists -bin-dir", b"  -bin-dir <dir>  Directory\n", True),
+            ("help does not list -bin-dir", b"  -hwloc <hwloc.json>  File\n", False),
+            (
+                "only the path of nanvix-bench mentions -bin-dir",
+                b"Usage:\n  /tmp/before-bin-dir/bin/nanvix-bench.elf -benchmark <name>\n",
+                False,
+            ),
+        ]
+        for name, help_text, accepts in cases:
+            help_run = subprocess.CompletedProcess([], 0, help_text, b"")
+            with self.subTest(name), mock.patch.object(
+                benchmark.subprocess, "run", return_value=help_run
+            ):
+                self.assertEqual(NANVIX_BENCH_ACCEPTS_BIN_DIR("bin"), accepts)
+
+        # Running the benchmark then reports why nanvix-bench does not run.
+        with mock.patch.object(
+            benchmark.subprocess, "run", side_effect=FileNotFoundError()
+        ):
+            self.assertTrue(NANVIX_BENCH_ACCEPTS_BIN_DIR("bin"))
+
+    def test_old_nanvix_bench_runs_from_the_bin_directory_of_a_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as checkout:
+            Path(checkout, "Cargo.toml").write_text("[workspace]\n")
+
+            passes, output = self.should_pass_bin_dir(
+                os.path.join(checkout, "bin"), accepts=False
+            )
+
+        self.assertFalse(passes)
+        self.assertIn("WARNING", output)
+
+    def test_old_nanvix_bench_elsewhere_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as checkout:
+            Path(checkout, "Cargo.toml").write_text("[workspace]\n")
+
+            for bin_dir in ("base-bin", os.path.join("copy", "bin")):
+                with self.subTest(bin_dir=bin_dir), self.assertRaises(ValueError):
+                    self.should_pass_bin_dir(
+                        os.path.join(checkout, bin_dir), accepts=False
+                    )
 
 
 class ReadBaselineMovingMedianTest(unittest.TestCase):
@@ -243,6 +343,35 @@ class AbBenchmarkTest(unittest.TestCase):
         )
         for command in commands:
             self.assertIn("-iterations 3", command)
+
+    def test_each_build_runs_its_own_binaries(self) -> None:
+        commands = self.run_ab({"base": [100] * 2, "head": [100] * 2}, rounds=2)
+
+        self.assertEqual(
+            [(os.path.dirname(c.split()[0]), bin_dir_option(c)) for c in commands],
+            [(side, side) for side in ABBA],
+        )
+
+    def test_bin_dir_is_not_passed_to_a_build_that_predates_it(self) -> None:
+        with mock.patch.object(
+            benchmark, "_should_pass_bin_dir", side_effect=lambda d: d == "head"
+        ):
+            commands = self.run_ab({"base": [100] * 2, "head": [100] * 2}, rounds=2)
+
+        self.assertEqual(
+            ["-bin-dir" in c.split() for c in commands],
+            [side == "head" for side in ABBA],
+        )
+
+    def test_old_relocated_builds_are_rejected_before_any_run(self) -> None:
+        # Base and head predate -bin-dir, and are not bin directories of checkouts.
+        with mock.patch.object(
+            benchmark, "_nanvix_bench_accepts_bin_dir", return_value=False
+        ):
+            with self.assertRaises(ValueError):
+                self.run_ab({}, rounds=2)
+
+        self.assertEqual(list(self.output_dir.iterdir()), [])
 
     def test_results_of_each_run_and_summary_are_written(self) -> None:
         # Head takes twice as long as base in every round, so the ratio of every resample is 2.
