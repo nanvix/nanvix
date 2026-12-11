@@ -48,7 +48,13 @@ mod threads;
 // Imports
 //==================================================================================================
 
-use crate::safe::mem::stack::Stack;
+use crate::{
+    fork_handlers::{
+        lock_for_fork,
+        unlock_after_fork,
+    },
+    safe::mem::stack::Stack,
+};
 use ::alloc::boxed::Box;
 use ::core::sync::atomic::{
     AtomicBool,
@@ -501,4 +507,63 @@ fn try_pthread_self() -> Result<pthread_t, Error> {
 ///
 pub fn pthread_self() -> pthread_t {
     try_pthread_self().expect("pthread_self(): failed to resolve thread identifier")
+}
+
+///
+/// # Description
+///
+/// Takes the locks of the registries of the cleanup handlers, of the condition variables, of the
+/// mutexes, of the read-write locks, and of the thread-specific data, in this order, before the
+/// calling process is duplicated. This is the `prepare` fork handler of the registries.
+///
+pub(crate) fn lock_registries_for_fork() {
+    lock_for_fork(&cleanup::CLEANUP_HANDLERS);
+    lock_for_fork(&cond::CONDITIONS);
+    lock_for_fork(&mutex::MUTEXES);
+    lock_for_fork(&rwlock::RWLOCKS);
+    lock_for_fork(&tda::THREAD_DATA);
+}
+
+///
+/// # Description
+///
+/// Releases the locks of the registries that [`lock_registries_for_fork()`] took, in the parent.
+/// This is the `parent` fork handler of the registries.
+///
+/// # Safety
+///
+/// [`lock_registries_for_fork()`] must have taken the locks in the calling process.
+///
+pub(crate) unsafe fn unlock_registries_in_parent() {
+    // SAFETY: the caller guarantees that `lock_registries_for_fork()` took the locks.
+    unsafe {
+        unlock_after_fork(&tda::THREAD_DATA);
+        unlock_after_fork(&rwlock::RWLOCKS);
+        unlock_after_fork(&mutex::MUTEXES);
+        unlock_after_fork(&cond::CONDITIONS);
+        unlock_after_fork(&cleanup::CLEANUP_HANDLERS);
+    }
+}
+
+///
+/// # Description
+///
+/// Releases, in the child, the locks of the registries that [`lock_registries_for_fork()`] took in
+/// the parent, and the lock of the state of each read-write lock. This is the `child` fork handler
+/// of the registries.
+///
+/// # Safety
+///
+/// The calling process must be a child, which has a single thread, of a process whose thread that
+/// called `fork()` took the locks with [`lock_registries_for_fork()`].
+///
+pub(crate) unsafe fn unlock_registries_in_child() {
+    // SAFETY: the caller guarantees that `lock_registries_for_fork()` took the locks in the parent.
+    unsafe {
+        unlock_after_fork(&tda::THREAD_DATA);
+        rwlock::unlock_in_child();
+        unlock_after_fork(&mutex::MUTEXES);
+        unlock_after_fork(&cond::CONDITIONS);
+        unlock_after_fork(&cleanup::CLEANUP_HANDLERS);
+    }
 }

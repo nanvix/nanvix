@@ -26,6 +26,14 @@ mod exe_link;
 pub use self::dynlib::DlHandle;
 
 use self::dynlib::DynamicLibrary;
+use crate::{
+    fork_handlers::{
+        self,
+        lock_masked,
+        MaskedGuard,
+    },
+    rpc::SignalMaskGuard,
+};
 use ::alloc::{
     collections::btree_map::BTreeMap,
     string::String,
@@ -51,6 +59,10 @@ use ::sys::{
 
 //==================================================================================================
 
+/// Registry of the loaded libraries, keyed by handle. `fork()` takes the lock, so its holders block
+/// the signals that they could catch (see [`lock_masked()`]), as do the holders of the other locks
+/// of the loader below. A holder of the registry may wait for the lock of a library, so the threads
+/// that lock a library without the registry block these signals too.
 static DYNAMIC_LIBRARY_REGISTRY: Lazy<Mutex<BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 
@@ -193,7 +205,7 @@ pub(super) fn resolve_library_path(filename: &str, runpaths: Option<&[String]>) 
 
     // Clone the path list under the lock, then release it before probing
     // the filesystem (which involves I/O and should not hold a spinlock).
-    let search_paths: Vec<String> = LIBRARY_SEARCH_PATHS.lock().clone();
+    let search_paths: Vec<String> = lock_masked(&LIBRARY_SEARCH_PATHS).clone();
     for dir in search_paths.iter() {
         let candidate: String = join_dir(dir, filename);
         if probe_exists(&candidate) {
@@ -272,6 +284,14 @@ fn probe_exists(candidate: &str) -> bool {
 /// If the executable was linked without `--export-dynamic` (boundaries are
 /// equal), this function is a harmless no-op.
 pub fn dlinit() {
+    if DLINIT_ONCE.is_completed() {
+        return;
+    }
+    // Signals stay blocked until the initialization completed: a signal handler that forks would
+    // otherwise wait forever, in the `prepare` fork handler of the loader, for its own thread.
+    let _signal_mask: Option<SignalMaskGuard> = SignalMaskGuard::block_all()
+        .inspect_err(|_error| ::syslog::warn!("dlinit(): failed to block signals ({_error:?})"))
+        .ok();
     DLINIT_ONCE.call_once(|| {
         // SAFETY: These symbols are defined by the linker script and point to
         // valid in-memory sections that are part of the loaded executable image.
@@ -309,7 +329,8 @@ pub fn dlinit() {
             unsafe { SymbolTable::from_raw_parts(dynsym_start as *mut elf::Symbol, sym_count) };
         let dynstr = unsafe { StringTable::from_raw_parts(dynstr_start as *const u8, dynstr_size) };
 
-        let mut table = GLOBAL_SYMBOL_TABLE.lock();
+        let mut table: MaskedGuard<'_, BTreeMap<String, GlobalSymbol>> =
+            lock_masked(&GLOBAL_SYMBOL_TABLE);
         let mut count: usize = 0;
 
         for sym in dynsym.iter() {
@@ -341,8 +362,7 @@ pub fn dlinit() {
 /// with `RTLD_GLOBAL`. Ensures the table is populated before the first lookup.
 pub(super) fn global_symbol_lookup(name: &str) -> Option<usize> {
     dlinit();
-    GLOBAL_SYMBOL_TABLE
-        .lock()
+    lock_masked(&GLOBAL_SYMBOL_TABLE)
         .get(name)
         .map(|symbol| symbol.address)
 }
@@ -354,8 +374,7 @@ pub(super) fn global_symbol_lookup(name: &str) -> Option<usize> {
 /// first lookup.
 pub(super) fn executable_symbol_lookup(name: &str) -> Option<usize> {
     dlinit();
-    GLOBAL_SYMBOL_TABLE
-        .lock()
+    lock_masked(&GLOBAL_SYMBOL_TABLE)
         .get(name)
         .filter(|symbol| symbol.in_executable)
         .map(|symbol| symbol.address)
@@ -379,14 +398,15 @@ pub(super) fn executable_symbol_lookup(name: &str) -> Option<usize> {
 pub(super) fn register_library_in_global_scope(lib_arc: &Arc<Mutex<DynamicLibrary>>) {
     // Hold the pin lock across the entire check-and-insert to prevent
     // duplicate pins from concurrent calls (TOCTOU).
-    let mut pinned: spin::MutexGuard<'_, Vec<Arc<Mutex<DynamicLibrary>>>> =
-        GLOBAL_PINNED_LIBRARIES.lock();
+    let mut pinned: MaskedGuard<'_, Vec<Arc<Mutex<DynamicLibrary>>>> =
+        lock_masked(&GLOBAL_PINNED_LIBRARIES);
     if pinned.iter().any(|p| Arc::ptr_eq(p, lib_arc)) {
         return;
     }
 
     let lib: spin::MutexGuard<'_, DynamicLibrary> = lib_arc.lock();
-    let mut table = GLOBAL_SYMBOL_TABLE.lock();
+    let mut table: MaskedGuard<'_, BTreeMap<String, GlobalSymbol>> =
+        lock_masked(&GLOBAL_SYMBOL_TABLE);
     let mut count: usize = 0;
 
     for (name, addr) in lib.exported_symbols() {
@@ -435,8 +455,8 @@ pub(super) fn register_library_in_global_scope(lib_arc: &Arc<Mutex<DynamicLibrar
 /// - [`ErrorCode::OutOfMemory`]: There is not enough memory to pin a library.
 ///
 pub(crate) fn pin_libraries_containing(addresses: &[usize]) -> Result<(), Error> {
-    let registry: spin::MutexGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
-        DYNAMIC_LIBRARY_REGISTRY.lock();
+    let registry: MaskedGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
+        lock_masked(&DYNAMIC_LIBRARY_REGISTRY);
     for address in addresses.iter().filter(|address| **address != 0) {
         let address: VirtualAddress = VirtualAddress::from_raw_value(*address);
         let Some(library) = registry
@@ -445,15 +465,14 @@ pub(crate) fn pin_libraries_containing(addresses: &[usize]) -> Result<(), Error>
         else {
             continue;
         };
-        if GLOBAL_PINNED_LIBRARIES
-            .lock()
+        if lock_masked(&GLOBAL_PINNED_LIBRARIES)
             .iter()
             .any(|other| Arc::ptr_eq(other, library))
         {
             continue;
         }
-        let mut pinned: spin::MutexGuard<'_, Vec<Arc<Mutex<DynamicLibrary>>>> =
-            ATFORK_PINNED_LIBRARIES.lock();
+        let mut pinned: MaskedGuard<'_, Vec<Arc<Mutex<DynamicLibrary>>>> =
+            lock_masked(&ATFORK_PINNED_LIBRARIES);
         if !pinned.iter().any(|other| Arc::ptr_eq(other, library)) {
             if pinned.try_reserve(1).is_err() {
                 let reason: &str = "not enough memory to pin a library";
@@ -495,8 +514,8 @@ pub(super) fn run_global_destructors() {
         // Snapshot the pinned libraries in reverse load order, then release the
         // lock before invoking any destructor.
         let libraries: Vec<Arc<Mutex<DynamicLibrary>>> = {
-            let pinned: spin::MutexGuard<'_, Vec<Arc<Mutex<DynamicLibrary>>>> =
-                GLOBAL_PINNED_LIBRARIES.lock();
+            let pinned: MaskedGuard<'_, Vec<Arc<Mutex<DynamicLibrary>>>> =
+                lock_masked(&GLOBAL_PINNED_LIBRARIES);
             pinned.iter().rev().cloned().collect()
         };
 
@@ -505,7 +524,7 @@ pub(super) fn run_global_destructors() {
             // per-library lock, then drop the lock before invoking destructors
             // so a destructor that re-enters the loader cannot deadlock.
             let (descriptor, name): (Option<(usize, usize)>, String) = {
-                let lib: spin::MutexGuard<'_, DynamicLibrary> = lib_arc.lock();
+                let lib: MaskedGuard<'_, DynamicLibrary> = lock_masked(&**lib_arc);
                 (lib.fini_array_descriptor(), String::from(lib.name()))
             };
             // SAFETY: `descriptor` was produced under the per-library lock for a
@@ -517,6 +536,73 @@ pub(super) fn run_global_destructors() {
             }
         }
     });
+}
+
+///
+/// # Description
+///
+/// Takes the locks of the loader before the calling process is duplicated, in their order: the
+/// registry of libraries, the libraries pinned in the global scope, the libraries pinned for their
+/// fork handlers, the global symbol table, and the search paths. This is the `prepare` fork handler
+/// of the loader. It first completes the initialization of the global symbol table, so that no
+/// initialization is in progress when the process is duplicated.
+///
+pub(crate) fn lock_for_fork() {
+    dlinit();
+    fork_handlers::lock_for_fork(&DYNAMIC_LIBRARY_REGISTRY);
+    fork_handlers::lock_for_fork(&GLOBAL_PINNED_LIBRARIES);
+    fork_handlers::lock_for_fork(&ATFORK_PINNED_LIBRARIES);
+    fork_handlers::lock_for_fork(&GLOBAL_SYMBOL_TABLE);
+    fork_handlers::lock_for_fork(&LIBRARY_SEARCH_PATHS);
+}
+
+///
+/// # Description
+///
+/// Releases the locks of the loader that [`lock_for_fork()`] took, in the parent. This is the
+/// `parent` fork handler of the loader.
+///
+/// # Safety
+///
+/// [`lock_for_fork()`] must have taken the locks in the calling process.
+///
+pub(crate) unsafe fn unlock_in_parent() {
+    // SAFETY: the caller guarantees that `lock_for_fork()` took the locks.
+    unsafe {
+        fork_handlers::unlock_after_fork(&LIBRARY_SEARCH_PATHS);
+        fork_handlers::unlock_after_fork(&GLOBAL_SYMBOL_TABLE);
+        fork_handlers::unlock_after_fork(&ATFORK_PINNED_LIBRARIES);
+        fork_handlers::unlock_after_fork(&GLOBAL_PINNED_LIBRARIES);
+        fork_handlers::unlock_after_fork(&DYNAMIC_LIBRARY_REGISTRY);
+    }
+}
+
+///
+/// # Description
+///
+/// Releases, in the child, the locks of the loader that [`lock_for_fork()`] took in the parent,
+/// and the lock of each library. This is the `child` fork handler of the loader. While `fork()`
+/// holds the registry, the other threads only read the libraries, so a library that one of them
+/// locked is consistent, and the threads do not exist in the child.
+///
+/// # Safety
+///
+/// The calling process must be a child, which has a single thread, of a process whose thread that
+/// called `fork()` took the locks with [`lock_for_fork()`].
+///
+pub(crate) unsafe fn unlock_in_child() {
+    // SAFETY: the caller guarantees that `lock_for_fork()` took the locks in the parent.
+    unsafe {
+        fork_handlers::unlock_after_fork(&LIBRARY_SEARCH_PATHS);
+        fork_handlers::unlock_after_fork(&GLOBAL_SYMBOL_TABLE);
+        fork_handlers::unlock_after_fork(&ATFORK_PINNED_LIBRARIES);
+        fork_handlers::unlock_after_fork(&GLOBAL_PINNED_LIBRARIES);
+        fork_handlers::unlock_after_fork(&DYNAMIC_LIBRARY_REGISTRY);
+    }
+    for library in DYNAMIC_LIBRARY_REGISTRY.lock().values() {
+        // SAFETY: the threads that held the lock of the library, if any, do not exist in the child.
+        unsafe { library.force_unlock() };
+    }
 }
 
 //==================================================================================================

@@ -5,12 +5,15 @@
 // Imports
 //==================================================================================================
 
-use crate::errno::__errno_location;
-use ::core::slice;
-use ::spin::{
-    Mutex,
-    MutexGuard,
+use crate::{
+    errno::__errno_location,
+    fork_handlers::{
+        lock_masked,
+        MaskedGuard,
+    },
 };
+use ::core::slice;
+use ::spin::Mutex;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::{
@@ -29,13 +32,13 @@ use ::syslog::trace_libcall;
 const SEED: i32 = 12345;
 static_assert::assert_eq!(SEED > 0);
 
-/// Next value for the pseudo-random number generator.
+/// Next value for the pseudo-random number generator. `fork()` takes the lock, so its holders block
+/// the signals that they could catch (see [`lock_masked()`]).
 static NEXT: Mutex<i32> = Mutex::new((SEED % 0x7ffffffe) + 1);
 
-/// Computes a pseudo-random number using a Park-Miller minimal standard generator.
-fn prng() -> i32 {
-    let mut state: MutexGuard<'_, i32> = NEXT.lock();
-
+/// Computes a pseudo-random number using a Park-Miller minimal standard generator, and advances
+/// its state.
+fn prng(state: &mut i32) -> i32 {
     const A: i32 = 16807;
     const M: i32 = 2147483647;
     const Q: i32 = 127773; // m / a
@@ -51,6 +54,23 @@ fn prng() -> i32 {
     *state = x;
 
     x
+}
+
+/// Takes the lock of the state of the generator before the calling process is duplicated. This is
+/// the `prepare` fork handler of the generator.
+pub(crate) fn lock_for_fork() {
+    crate::fork_handlers::lock_for_fork(&NEXT);
+}
+
+/// Releases the lock of the state of the generator that [`lock_for_fork()`] took. This is the
+/// `parent` and `child` fork handler of the generator.
+///
+/// # Safety
+///
+/// [`lock_for_fork()`] must have taken the lock in the calling process, or in its parent.
+pub(crate) unsafe fn unlock_after_fork() {
+    // SAFETY: the caller guarantees that `lock_for_fork()` took the lock.
+    unsafe { crate::fork_handlers::unlock_after_fork(&NEXT) };
 }
 
 ///
@@ -98,10 +118,11 @@ pub unsafe extern "C" fn getentropy(buffer: *mut c_void, length: size_t) -> c_in
 
     // TODO: https://github.com/nanvix/nanvix/issues/670
 
-    // Fill the buffer.
+    // Fill the buffer, holding the state of the generator once for the whole buffer.
     let buffer: &mut [u8] = slice::from_raw_parts_mut(buffer as *mut u8, length);
+    let mut state: MaskedGuard<'_, i32> = lock_masked(&NEXT);
     for byte in buffer.iter_mut() {
-        *byte = prng() as u8;
+        *byte = prng(&mut state) as u8;
     }
 
     0
