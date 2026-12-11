@@ -649,9 +649,9 @@ impl ProcessState {
     ///
     /// # Description
     ///
-    /// Checks whether the process owns any "special" resources that prevent it from being
-    /// safely duplicated. A process is considered to own special resources when it holds any
-    /// of the following:
+    /// Checks whether the process owns any "special" resources, which a copy of the process could
+    /// not share and which cannot be carried across an image replacement. A process is considered
+    /// to own special resources when it holds any of the following:
     ///
     /// - One or more allocated memory-mapped I/O regions.
     /// - One or more allocated port-mapped I/O ports.
@@ -662,6 +662,11 @@ impl ProcessState {
     /// alias user-space objects and are recreated lazily on access from the cloned address
     /// space. Resources covered above, by contrast, are uniquely owned by the parent and
     /// cannot be safely transferred to a child via address-space cloning alone.
+    ///
+    /// Image replacement refuses a process that owns special resources. Duplication checks the
+    /// narrower [`Self::has_special_resources_for`] instead, which counts only the buffered
+    /// messages that the duplicating thread could receive. The two agree for a single-threaded
+    /// process, because the messages of a thread are deleted when it exits.
     ///
     /// # Scope
     ///
@@ -678,10 +683,45 @@ impl ProcessState {
     /// `true` if the process owns any of the resources listed above, otherwise `false`.
     ///
     pub fn has_special_resources(&self) -> bool {
-        !self.mmio.is_empty()
-            || !self.pmio.is_empty()
-            || !self.events.is_empty()
-            || !self.mailbox.is_empty()
+        self.has_exclusive_resources() || !self.mailbox.is_empty()
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Checks whether the process owns any "special" resources that prevent a thread from
+    /// duplicating it. These are the resources that [`Self::has_special_resources`] reports,
+    /// except that a buffered message counts only if the duplicating thread could receive it,
+    /// that is, if it is addressed to that thread or to the whole process. A copy of the process
+    /// has a copy of the duplicating thread only, so the messages addressed to other threads
+    /// stay with the process, whose threads receive them as usual.
+    ///
+    /// # Parameters
+    ///
+    /// - `tid`: Identifier of the thread that duplicates the process.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the process owns memory-mapped I/O regions, port-mapped I/O ports, or event
+    /// ownerships, or buffers a message that `tid` could receive, otherwise `false`.
+    ///
+    pub fn has_special_resources_for(&self, tid: ThreadIdentifier) -> bool {
+        self.has_exclusive_resources() || self.mailbox.has_message_for(tid)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Checks whether the process owns resources that only it may hold, and that a copy of the
+    /// process could therefore not share: allocated memory-mapped I/O regions, allocated
+    /// port-mapped I/O ports, or event ownerships.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the process owns any of the resources listed above, otherwise `false`.
+    ///
+    fn has_exclusive_resources(&self) -> bool {
+        !self.mmio.is_empty() || !self.pmio.is_empty() || !self.events.is_empty()
     }
 
     pub fn copy_from_user_unaligned(

@@ -142,6 +142,15 @@ replacement image must read the byte that a helper writes after the image replac
 find the byte of the abandoned write in the pipe, and must reap both of its children with their
 exit statuses. Each scenario ends with a `fork()` that checks that no stale response is left in the
 mailbox of the process.
+The `posix/test-c-fork-mailbox` suite has four threads write blocks to pipes and read them back,
+back to back, while the main thread forks 32 times without retrying. A reply of vfsd to one of
+these threads is often buffered in the mailbox of the process when it forks, and it must not make
+`fork()` fail. Each thread checks every block that it reads back, so every reply must still reach
+the thread that waits for it. The kernel refuses `fork()` only while a message that the forking
+thread could receive, one addressed to it or to the whole process, is buffered, so the final
+`fork()` of the `posix/test-c-signal-rpc`, `posix/test-c-signal-exec`, and
+`test-rust-pipe-write-drop` suites still detects a response left for the forking thread. Children
+are polled until a deadline and killed if they hang, and `alarm()` bounds the run.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges

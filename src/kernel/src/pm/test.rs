@@ -228,6 +228,75 @@ fn test_mailbox_selects_oldest_eligible_message() -> bool {
     true
 }
 
+///
+/// # Description
+///
+/// Builds an IPC message addressed to a thread of the kernel process, or to the whole kernel
+/// process if `tid` is [`ThreadIdentifier::NONE`].
+///
+/// # Parameters
+///
+/// - `tid`: Identifier of the receiving thread.
+///
+/// # Returns
+///
+/// The IPC message.
+///
+fn kernel_ipc_message(tid: ThreadIdentifier) -> Message {
+    Message::new(
+        MessageSender::KERNEL,
+        MessageReceiver::new(ProcessIdentifier::KERNEL, tid),
+        MessageType::Ipc,
+        Option::<ErrorCode>::None,
+        [0u8; Message::PAYLOAD_SIZE],
+    )
+}
+
+///
+/// # Description
+///
+/// Verifies that a mailbox reports a buffered message for a thread only when the thread could
+/// receive it, that is, when the message is addressed to the thread itself or to its process.
+///
+/// # Returns
+///
+/// `true` if messages for other threads are not reported for the thread, and messages for the
+/// thread or for its process are, otherwise `false`.
+///
+fn test_mailbox_has_message_for_follows_eligibility() -> bool {
+    let mut mailbox: Mailbox = Mailbox::default();
+    let tid: ThreadIdentifier = ThreadIdentifier::from(42);
+    let other_tid: ThreadIdentifier = ThreadIdentifier::from(43);
+    if mailbox.has_message_for(tid) {
+        error!("empty mailbox reported a message for a thread");
+        return false;
+    }
+
+    mailbox.send(new_test_delivery_sequence(0), kernel_ipc_message(other_tid));
+    if mailbox.has_message_for(tid) || !mailbox.has_message_for(other_tid) {
+        error!("message for another thread was not reported for its receiver only");
+        return false;
+    }
+
+    mailbox.send(new_test_delivery_sequence(1), kernel_ipc_message(tid));
+    if !mailbox.has_message_for(tid) {
+        error!("message for a thread was not reported for that thread");
+        return false;
+    }
+    if mailbox.purge_thread(tid) != 1 || mailbox.has_message_for(tid) {
+        error!("purging the messages for a thread left a message reported for it");
+        return false;
+    }
+
+    mailbox.send(new_test_delivery_sequence(2), kernel_ipc_message(ThreadIdentifier::NONE));
+    if !mailbox.has_message_for(tid) {
+        error!("message for the whole process was not reported for its thread");
+        return false;
+    }
+
+    true
+}
+
 /// Verifies that scheduling ownership guards are removed class-wide, while other event classes
 /// retain exact-event matching.
 fn test_event_guard_matching_follows_ownership_scope() -> bool {
@@ -1406,6 +1475,7 @@ pub fn test() -> bool {
     passed &= run_test!(test_mailbox_is_empty_tracks_buffered_messages);
     passed &= run_test!(test_mailbox_purge_counts_removed_messages);
     passed &= run_test!(test_mailbox_selects_oldest_eligible_message);
+    passed &= run_test!(test_mailbox_has_message_for_follows_eligibility);
     passed &= run_test!(test_event_guard_matching_follows_ownership_scope);
     passed &= run_test!(test_kernel_process_has_no_special_resources);
     passed &= run_test!(test_cow_resolution_creates_private_frame);
