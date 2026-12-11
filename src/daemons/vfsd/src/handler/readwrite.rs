@@ -90,17 +90,28 @@ use ::vfs::{
 // Constants
 //==================================================================================================
 
-/// Maximum number of bytes transferred in a single read/write bulk operation.
-/// Must be at least as large as the page-aligned chunk size used by the syscall layer.
+/// Maximum number of bytes transferred in a single write or console bulk operation.
+///
+/// Larger requests are capped to this size, and the caller issues another request for the rest.
 const MAX_BULK_TRANSFER_SIZE: usize = PAGE_SIZE;
+
+/// Maximum number of bytes that a single read request transfers from a regular file.
+///
+/// Every request costs an IPC round trip, which costs far more than copying a page, so a read fills
+/// up to this many bytes per request. A larger `read()` takes several requests: a reply that fills
+/// the buffer asks the caller for another request (see `ReadResponse::MORE`).
+const MAX_READ_TRANSFER_SIZE: usize = 64 * 1024;
 
 /// Maximum time an initial request handler waits for the caller to register its bulk transfer.
 const BULK_REQUEST_TIMEOUT: Duration = Duration::from_millis(100);
 
-/// Static buffer used for bulk read/write data transfers.
+/// Static buffer used for bulk read/write data transfers, sized for the largest one, a file read.
 /// Safety: vfsd processes one request at a time (single-threaded message loop),
 /// so there is no concurrent access to this buffer.
-static mut BULK_BUFFER: [u8; MAX_BULK_TRANSFER_SIZE] = [0u8; MAX_BULK_TRANSFER_SIZE];
+static mut BULK_BUFFER: [u8; MAX_READ_TRANSFER_SIZE] = [0u8; MAX_READ_TRANSFER_SIZE];
+
+/// Compile-time guarantee that every bulk transfer fits in [`BULK_BUFFER`].
+const _: () = assert!(MAX_BULK_TRANSFER_SIZE <= MAX_READ_TRANSFER_SIZE);
 
 /// Number of raw host-console bytes fetched from the kernel per blocking fetch.
 ///
@@ -133,12 +144,8 @@ pub(crate) fn handle_read(
     let fd: i32 = req.fd;
     let count: usize = req.count as usize;
 
-    // Cap the read to the maximum bulk transfer size.
-    let buf_size: usize = if count > MAX_BULK_TRANSFER_SIZE {
-        MAX_BULK_TRANSFER_SIZE
-    } else {
-        count
-    };
+    // Cap the read to the maximum read transfer size.
+    let buf_size: usize = count.min(MAX_READ_TRANSFER_SIZE);
 
     // Safety: vfsd is single-threaded; no concurrent access to BULK_BUFFER.
     let buf: &mut [u8] = unsafe { &mut BULK_BUFFER[..buf_size] };
@@ -175,10 +182,14 @@ pub(crate) fn handle_read(
                 return Some(build_error(source_tid, ErrorCode::IoErr));
             }
 
+            // The descriptor is a regular file (or the null device, which reads nothing), and
+            // `vfs_pread()` fills the buffer up to the end of the file. A full buffer may thus be
+            // followed by more data, which the caller may request at once.
+            let more: bool = n > 0 && n == buf_size;
             Some(ReadResponse::build(
                 source_tid,
                 n as i32,
-                [0u8; ReadResponse::BUFFER_SIZE],
+                more,
                 ProcessIdentifier::VFSD,
                 MessageType::Ipc,
             ))
@@ -494,7 +505,7 @@ fn wake_console_readers(console_wait: &mut ConsoleWaitTable) {
                         reader.response_context.send(&ReadResponse::build(
                             reader.source_tid,
                             n as i32,
-                            [0u8; ReadResponse::BUFFER_SIZE],
+                            false,
                             ProcessIdentifier::VFSD,
                             MessageType::Ipc,
                         ));
@@ -531,7 +542,7 @@ fn wake_console_readers(console_wait: &mut ConsoleWaitTable) {
                         reader.response_context.send(&ReadResponse::build(
                             reader.source_tid,
                             0,
-                            [0u8; ReadResponse::BUFFER_SIZE],
+                            false,
                             ProcessIdentifier::VFSD,
                             MessageType::Ipc,
                         ))

@@ -226,9 +226,14 @@ the affected process.
 ### Bulk Read and Write
 
 Read and write data is transferred separately from metadata so it can span the fixed message
-payload. Reads use page-bounded chunks and stop on a short result. Writes use scatter/gather-bounded
-chunks and continue after positive short writes. Each chunk performs one protocol exchange;
-HostFS further caps each exchange to its inline read or write capacity.
+payload. Reads and writes use scatter/gather-bounded chunks, and each chunk performs one protocol
+exchange. A read stops after an exchange unless its `ReadResponse` sets the `MORE` flag: a regular
+file sets it when it filled its reply up to its per-request limit (64 KiB for the local file system,
+the inline read capacity for HostFS), so a `read()` returns every byte that fits in its buffer up to
+the end of the file. Pipes, terminals, and the console never set it, so a `read()` of a stream makes
+a single exchange and returns the bytes available. A read that fails after it transferred bytes
+returns them instead of the error. Writes continue after positive short writes, and HostFS caps each
+write exchange to its inline write capacity.
 
 Guest-vfsd bulk rendezvous carry the same request ID as their metadata message. The kernel matches
 on source TID, destination TID, and request ID, so a signal handler's nested transfer cannot consume
@@ -248,7 +253,8 @@ A read exchange is ordered as follows:
 1. Client sends `ReadRequest(fd, count)`.
 2. Client calls `__kcall_pull_tagged()` and waits for `vfsd` to push bytes.
 3. `vfsd` pushes data, EOF as an empty transfer, or an empty transfer before an error.
-4. Client receives `ReadResponse` and verifies that its count matches the bytes pulled.
+4. Client receives `ReadResponse` and verifies that its count matches the bytes pulled. If the
+   response sets `MORE`, the client starts another exchange for the rest of its buffer.
 
 A write exchange reverses the bulk direction:
 

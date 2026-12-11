@@ -178,7 +178,7 @@ The following file operations are supported on hostfs-mounted paths (`/mnt/...`)
 | -------------- | ------------------------ | ------------------------------------------------------------------------------------------ |
 | Open/Create    | `openat()`               | Supports read/write, execute/search, creation, directory, append, and no-follow flags (see below) |
 | Close          | `close()`                | Releases local and remote FD                                                               |
-| Read           | `read()` / `pread()`     | Positional reads supported; data clamped per IKC round-trip; caller handles short reads    |
+| Read           | `read()` / `pread()`     | Positional reads supported; data clamped per IKC round-trip; `read()` fills up to EOF      |
 | Write          | `write()` / `pwrite()`   | Positional writes supported; data clamped per IKC round-trip; caller handles short writes  |
 | Seek           | `lseek()`                | `SEEK_SET`, `SEEK_CUR`, `SEEK_END`; vfsd serves directory seeks, and `SEEK_SET` 0 rewinds  |
 | Stat           | `fstat()`                | Returns size, mode (POSIX permissions on Unix, synthetic on Windows), and type             |

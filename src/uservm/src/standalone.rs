@@ -1477,11 +1477,10 @@ async fn handle_read_request(
             error!("standalone io_handler: failed to send bulk response (VM input channel closed)");
             return;
         }
-        let empty_buf: [u8; ReadResponse::BUFFER_SIZE] = [0u8; ReadResponse::BUFFER_SIZE];
         let response: Message = response_context.prepare(ReadResponse::build(
             tid,
             -1,
-            empty_buf,
+            false,
             ProcessIdentifier::KERNEL,
             MessageType::Ikc,
         ));
@@ -1507,7 +1506,7 @@ async fn handle_read_request(
         let response: Message = response_context.prepare(ReadResponse::build(
             tid,
             -1,
-            [0u8; ReadResponse::BUFFER_SIZE],
+            false,
             ProcessIdentifier::KERNEL,
             MessageType::Ikc,
         ));
@@ -1840,10 +1839,12 @@ async fn send_console_read_response(
         return;
     }
 
+    // The console is a stream: the reply returns the bytes available now, and never asks the guest
+    // for another request.
     let response: Message = response_context.prepare(ReadResponse::build(
         tid,
         actual_len.cast_signed(),
-        [0u8; ReadResponse::BUFFER_SIZE],
+        false,
         ProcessIdentifier::KERNEL,
         MessageType::Ikc,
     ));

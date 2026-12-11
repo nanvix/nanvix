@@ -335,10 +335,20 @@ impl DynamicLibrary {
             return Err(Error::new(ErrorCode::BadFile, reason));
         }
 
-        // Attempt to load file in one shot.
+        // Load the whole file. A read may return fewer bytes than requested, so read until the
+        // buffer is full or the file ends.
         let file_size: RegularFileOffset = attr.size();
         let mut bytes: Vec<u8> = vec![0; file_size.try_into()?];
-        fd.read(&mut bytes)?;
+        let mut loaded: usize = 0;
+        while loaded < bytes.len() {
+            match fd.read(&mut bytes[loaded..])? {
+                0 => break,
+                count => loaded += count,
+            }
+        }
+        // A file that shrank since its size was queried is parsed as it is now: the checks below
+        // reject segments past its end.
+        bytes.truncate(loaded);
 
         // Parse ELF file.
         match Elf::parse(&bytes) {

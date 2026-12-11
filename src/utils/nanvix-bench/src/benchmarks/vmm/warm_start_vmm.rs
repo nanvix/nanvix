@@ -180,12 +180,11 @@ async fn send_read_chunk(
         DataChunk::new(chunk_response_header(pull_header, chunk.len())?, chunk.to_vec());
     input_tx.send(IkcFrame::Bulk(bulk_response)).await?;
 
-    let empty_buf: [u8; ReadResponse::BUFFER_SIZE] = [0u8; ReadResponse::BUFFER_SIZE];
     let mut read_response: Message = ReadResponse::build(
         tid,
         i32::try_from(chunk.len())
             .map_err(|e| anyhow::anyhow!("{context}: read response length exceeds i32: {e}"))?,
-        empty_buf,
+        false,
         ProcessIdentifier::KERNEL,
         MessageType::Ikc,
     );
