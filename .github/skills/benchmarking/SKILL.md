@@ -135,6 +135,22 @@ python3 scripts/benchmark.py ab --base-bin-dir ../nanvix-base/bin --head-bin-dir
 python3 scripts/benchmark.py ab-gate --summary ab-results/nanvix_bench_ab_summary.csv
 ```
 
+## Hosted A/B Benchmarks in CI
+
+The `Hosted Benchmarks` workflow (`.github/workflows/benchmark-hosted.yml`) runs `ab` and `ab-gate`
+on GitHub-hosted runners, under KVM on Linux and WHP on Windows, for `boot-time`, `cold-start`, and
+`cold-start-uvm`: A/A (a build against itself) on every push to `dev` and nightly, and A/B against
+the merge base with `dev` on pull requests with the `benchmark` label. It never fails a workflow,
+and no check requires it. Each job summary shows, per benchmark, the ratio of the medians of head
+over base with its 95% confidence interval, and the verdict of `ab-gate`; in an A/A comparison, the
+ratios measure the noise of the runner. The `benchmark-hosted-linux` and `benchmark-hosted-windows`
+artifacts hold the CSVs. See the Hosted Benchmarks in CI section of `doc/benchmark.md`.
+
+```bash
+# Compare a branch with its merge base with dev, without a pull request.
+gh workflow run benchmark-hosted.yml --ref <branch> -f base=dev
+```
+
 ## Benchmarking on Windows
 
 On Windows, the cold-start benchmark spawns a fresh `nanvixd` process per iteration and measures

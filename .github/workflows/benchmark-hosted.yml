@@ -1,0 +1,519 @@
+# Copyright(c) The Maintainers of Nanvix.
+# Licensed under the MIT License.
+
+name: "Hosted Benchmarks"
+
+# Shadow A/B benchmarks on GitHub-hosted runners (see the Hosted Benchmarks section of
+# doc/benchmark.md). Each job builds two commits, base and head, in release mode, and runs the
+# benchmarks on both side by side with `scripts/benchmark.py ab`, which cancels out most of the
+# noise of a shared runner. The jobs gate nothing: `ab-gate` reports regressions without failing, a
+# failed job does not fail the workflow, the merge queue does not run them, and `Required status
+# check` (ci.yml) does not need them.
+#
+#   Event                           Base                                Head
+#   push to dev, schedule           the head (A/A)                      the commit
+#   workflow_dispatch               the merge base with the base        the selected commit
+#                                   input, or the head (A/A) if empty
+#   pull_request (benchmark label)  the merge base with dev             the head of the pull request
+#
+# The jobs are in a workflow of their own, because labeling a pull request must trigger them: in
+# ci.yml, every label change would restart (and cancel) the whole pipeline.
+
+on:
+  push:
+    branches:
+      - "dev"
+    # As in ci.yml: these commits only update benchmark baselines.
+    paths-ignore:
+      - "www/bench/data/**"
+
+  schedule:
+    # Nightly, off the hour and away from the nightly run of ci.yml (midnight UTC).
+    - cron: "17 3 * * *"
+
+  workflow_dispatch:
+    inputs:
+      base:
+        description: >-
+          Branch or commit to compare with: the selected commit is compared with its merge base
+          with it. Leave empty to compare the selected commit with itself (A/A).
+        required: false
+        default: ""
+        type: string
+
+  # Pull requests compare only on demand: when the benchmark label is added, and on later pushes
+  # while they have it.
+  pull_request:
+    types:
+      - "labeled"
+      - "reopened"
+      - "synchronize"
+    branches:
+      - "dev"
+
+# One comparison per pull request or branch at a time: a push to a pull request cancels the
+# comparison of its previous head, and comparisons on branches (dev) queue. Adding another label
+# compares nothing, so its run gets a group of its own, and cancels nothing.
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
+    (github.event.action == 'labeled' && github.event.label.name != 'benchmark') &&
+    format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+  # As in ci.yml: builds start from an empty target directory, so incremental compilation only
+  # defeats sccache.
+  CARGO_INCREMENTAL: 0
+  # As in ci.yml: refresh the versions of workspace members in Cargo.lock before building (see
+  # refresh_workspace_lock() in z.py).
+  NANVIX_REFRESH_WORKSPACE_LOCK: "1"
+  # The regression-gated benchmarks that ab compares, except snapshot-restore, which alone takes 5
+  # to 10 times as long as the other three together. Each one runs AB_ROUNDS rounds of AB_ITERATIONS
+  # iterations on each build, so that a job takes about 30 minutes at most.
+  AB_BENCHMARKS: "boot-time,cold-start,cold-start-uvm"
+  AB_ROUNDS: "10"
+  AB_ITERATIONS: "20"
+  # Threshold of ab-gate, in percent: that of the self-hosted benchmark gate of ci.yml.
+  AB_REGRESSION_THRESHOLD: "40"
+
+jobs:
+  # Decide whether to compare, and which commits. Pull requests compare only if they have the
+  # benchmark label.
+  resolve:
+    name: "Resolve Commits"
+    if: >-
+      github.repository == 'nanvix/nanvix' && (
+        github.event_name != 'pull_request' || (
+          github.event.action == 'labeled' && github.event.label.name == 'benchmark'
+        ) || (
+          github.event.action != 'labeled' &&
+          contains(github.event.pull_request.labels.*.name, 'benchmark')
+        )
+      )
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      should-run: ${{ steps.resolve.outputs.should-run }}
+      base: ${{ steps.resolve.outputs.base }}
+      head: ${{ steps.resolve.outputs.head }}
+    steps:
+      # The whole history, to find merge bases.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: "Resolve Base and Head"
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_INPUT: ${{ inputs.base }}
+        run: |
+          set -euo pipefail
+
+          skip_reason=""
+          head="${GITHUB_SHA}"
+          base="${head}"
+          case "${EVENT_NAME}" in
+            push)
+              # As in ci.yml, skip the merge commits that the merge queue pushes to dev: the release
+              # commit that follows each of them is compared instead.
+              if [[ "${HEAD_COMMIT_MSG}" == "Merge "* ]]; then
+                skip_reason="push of a merge commit"
+              fi
+              ;;
+            pull_request)
+              head="${PR_HEAD_SHA}"
+              base="$(git merge-base "origin/${PR_BASE_REF}" "${head}")"
+              ;;
+            workflow_dispatch)
+              if [[ -n "${BASE_INPUT}" ]]; then
+                # Accept only names of branches and commits, which git cannot take as options.
+                if [[ ! "${BASE_INPUT}" =~ ^[[:alnum:]][[:alnum:]._/-]*$ ]]; then
+                  echo "::error::The base input must name a branch or a commit."
+                  exit 1
+                fi
+                if ! commit="$(git rev-parse --verify --quiet "origin/${BASE_INPUT}^{commit}")" &&
+                  ! commit="$(git rev-parse --verify --quiet "${BASE_INPUT}^{commit}")"; then
+                  echo "::error::No branch or commit named '${BASE_INPUT}'."
+                  exit 1
+                fi
+                base="$(git merge-base "${commit}" "${head}")"
+              fi
+              ;;
+          esac
+
+          # The jobs set the build of each commit aside, out of its checkout, so its nanvix-bench
+          # must take -bin-dir to run the binaries of that build (see the Hosted Benchmarks section
+          # of doc/benchmark.md). Commits from before the option cannot be compared here.
+          bin_dir_commit="2468518c3a24ac2cd684fdaf37779a2272d774e8"
+          if [[ -z "${skip_reason}" ]]; then
+            for side in base head; do
+              commit="${!side}"
+              if ! git merge-base --is-ancestor "${bin_dir_commit}" "${commit}"; then
+                skip_reason="the ${side} ${commit} predates the -bin-dir option of nanvix-bench"
+                skip_reason+=" (${bin_dir_commit:0:9}), which the comparison needs"
+                break
+              fi
+            done
+          fi
+
+          # As in ci.yml, changes to documentation only are not benchmarked: they leave the binaries
+          # unchanged. The root README.md is not documentation: it is copied into guest images.
+          if [[ -z "${skip_reason}" && "${base}" != "${head}" ]]; then
+            changed_files="${RUNNER_TEMP}/changed-files"
+            git diff --name-only --no-renames -z "${base}" "${head}" > "${changed_files}"
+            non_docs=0
+            while IFS= read -r -d '' file; do
+              case "${file}" in
+                README.md) non_docs=$((non_docs + 1)) ;;
+                doc/* | *.md) ;;
+                *) non_docs=$((non_docs + 1)) ;;
+              esac
+            done < "${changed_files}"
+            if [[ -s "${changed_files}" && "${non_docs}" -eq 0 ]]; then
+              skip_reason="only documentation changed"
+            fi
+          fi
+
+          should_run=false
+          if [[ -n "${skip_reason}" ]]; then
+            decision="Skipped: ${skip_reason}."
+          elif [[ "${base}" == "${head}" ]]; then
+            should_run=true
+            decision="A/A comparison of ${head} with itself."
+          else
+            should_run=true
+            decision="A/B comparison of head ${head} with base ${base}."
+          fi
+          echo "${decision}"
+          echo "${decision}" >> "${GITHUB_STEP_SUMMARY}"
+          {
+            echo "should-run=${should_run}"
+            echo "base=${base}"
+            echo "head=${head}"
+          } >> "${GITHUB_OUTPUT}"
+
+  # Compare base and head on Linux under KVM, in the CI container, as the Test jobs of ci.yml do.
+  benchmark-hosted:
+    name: "Benchmark (Linux)"
+    needs: [ resolve ]
+    if: needs.resolve.outputs.should-run == 'true'
+    # A shadow job: its failures show, but do not fail the workflow.
+    continue-on-error: true
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/nanvix/ci:ubuntu-24.04
+      options: --privileged
+    permissions:
+      contents: read
+      packages: read
+      # Let the sccache GHA backend persist compilations across runs (see ci-build in ci.yml).
+      actions: write
+    env:
+      # The CI container runs as root without USER set; nanvixd uses it as fallback tenant-id and
+      # fails when the variable is missing.
+      USER: root
+      # Opt into the GHA backend of sccache (see ci-build in ci.yml).
+      SCCACHE_GHA_ENABLED: "true"
+
+    steps:
+      # The workflow, its actions, and scripts/benchmark.py come from this checkout. Base and head
+      # are built one after the other in the ab directory, each from a clean tree: at the same path,
+      # so that sccache reuses compilations of the base for the head. Each build is then set aside
+      # in ab-builds, because nanvix-bench runs the binaries of its own bin directory. These paths
+      # are relative to the workspace: in container jobs, the runner context has host paths.
+      - uses: actions/checkout@v7
+
+      - name: "Setup"
+        uses: ./.github/actions/native-setup
+
+      - name: "Setup KVM"
+        uses: ./.github/actions/setup-kvm
+
+      - name: "Setup sccache"
+        uses: Mozilla-Actions/sccache-action@v0.0.11
+        with:
+          version: "v0.10.0"
+
+      - name: "Start sccache Server"
+        uses: ./.github/actions/sccache-start
+
+      - name: "Check Out Base"
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.base }}
+          path: ab
+
+      - name: "Build Base"
+        working-directory: ab
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Make git trust the checkout in the container (see native-setup).
+          git config --global --add safe.directory "${PWD}"
+          ./z build -- all MACHINE=microvm TARGET=x86 LOG_LEVEL=panic VERBOSE=yes RELEASE=yes
+          mkdir -p ../ab-builds/base
+          mv bin ../ab-builds/base/bin
+
+      - name: "Check Out Head"
+        if: needs.resolve.outputs.head != needs.resolve.outputs.base
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.head }}
+          path: ab
+
+      - name: "Build Head"
+        if: needs.resolve.outputs.head != needs.resolve.outputs.base
+        working-directory: ab
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./z build -- all MACHINE=microvm TARGET=x86 LOG_LEVEL=panic VERBOSE=yes RELEASE=yes
+          mkdir -p ../ab-builds/head
+          mv bin ../ab-builds/head/bin
+
+      - name: "Compare Base and Head"
+        uses: ./.github/actions/benchmark-ab
+        with:
+          base-bin-dir: ab-builds/base/bin
+          head-bin-dir: ab-builds/${{
+            needs.resolve.outputs.head != needs.resolve.outputs.base && 'head' || 'base' }}/bin
+          base-commit: ${{ needs.resolve.outputs.base }}
+          head-commit: ${{ needs.resolve.outputs.head }}
+          title: "Linux (KVM)"
+          benchmarks: ${{ env.AB_BENCHMARKS }}
+          rounds: ${{ env.AB_ROUNDS }}
+          iterations: ${{ env.AB_ITERATIONS }}
+          regression-threshold: ${{ env.AB_REGRESSION_THRESHOLD }}
+
+      - name: "Upload Results"
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-hosted-linux
+          overwrite: true
+          if-no-files-found: ignore
+          path: ab-results/
+
+      - name: "Dump sccache Statistics"
+        if: always()
+        uses: ./.github/actions/sccache-stats
+
+      # nanvixd writes its logs next to the bin directory that it runs from.
+      - name: "Upload Logs"
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-hosted-linux-logs
+          overwrite: true
+          if-no-files-found: ignore
+          path: |
+            ab-builds/*/logs/
+            ab/logs/
+
+  # Compare base and head on Windows under WHP, on a pinned image, so that an upgrade of the image
+  # does not shift the results.
+  windows-benchmark-hosted:
+    name: "Benchmark (Windows)"
+    needs: [ resolve ]
+    if: needs.resolve.outputs.should-run == 'true'
+    # A shadow job: its failures show, but do not fail the workflow.
+    continue-on-error: true
+    timeout-minutes: 60
+    runs-on: windows-2025
+    permissions:
+      contents: read
+      # Let the sccache GHA backend persist compilations across runs (see windows-ci-build in
+      # ci.yml).
+      actions: write
+    env:
+      # Opt into the GHA backend of sccache (see windows-ci-build in ci.yml).
+      SCCACHE_GHA_ENABLED: "true"
+
+    steps:
+      # As in the Linux job, base and head are built one after the other in the ab directory, and
+      # set aside in ab-builds.
+      - uses: actions/checkout@v7
+
+      - name: "Install Rust Toolchain"
+        shell: pwsh
+        run: |
+          $toolchain = (Get-Content rust-toolchain | Select-String '^channel\s*=').ToString() -replace '.*=\s*"([^"]+)".*','$1'
+          rustup toolchain install $toolchain
+          rustup show
+
+      - name: "Setup sccache"
+        uses: Mozilla-Actions/sccache-action@v0.0.11
+        with:
+          version: "v0.10.0"
+
+      - name: "Start sccache Server"
+        uses: ./.github/actions/sccache-start
+
+      - name: "Setup Prerequisites"
+        shell: pwsh
+        run: .\z.ps1 setup
+
+      - name: "Isolate Cargo Home"
+        shell: pwsh
+        run: |
+          # As in windows-ci-build (ci.yml). Symlink the toolchain bin/ directory so that the
+          # Makefile can still resolve $env:CARGO_HOME/bin/cargo.
+          $isolatedCargo = Join-Path $env:RUNNER_TEMP ".cargo"
+          New-Item -ItemType Directory -Force -Path $isolatedCargo | Out-Null
+          $cargoBin = Join-Path $isolatedCargo "bin"
+          if (Test-Path $cargoBin) { Remove-Item $cargoBin -Force -Recurse }
+          New-Item -ItemType SymbolicLink -Path $cargoBin -Target (Join-Path $env:USERPROFILE ".cargo\bin") | Out-Null
+          echo "CARGO_HOME=$isolatedCargo" >> $env:GITHUB_ENV
+          Write-Host "Isolated CARGO_HOME to $isolatedCargo"
+
+      - name: "Exclude Binaries from Windows Defender"
+        shell: pwsh
+        run: |
+          # As in windows-integration-test (ci.yml): keep Defender from scanning or quarantining the
+          # unsigned executables that the benchmarks start. If the Defender service is not running
+          # (error 0x800106ba on some runner images), the exclusion is unnecessary.
+          $paths = @("ab", "ab-builds") | ForEach-Object { Join-Path $env:GITHUB_WORKSPACE $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths
+            Write-Host "Added Defender exclusions for $($paths -join ', ')"
+          } catch {
+            Write-Host "::warning::Could not add Defender exclusions: $($_.Exception.Message)"
+          }
+
+      - name: "Check Out Base"
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.base }}
+          path: ab
+
+      - name: "Build Base"
+        working-directory: ab
+        shell: pwsh
+        run: |
+          .\z.ps1 build -- all MACHINE=microvm TARGET=x86 RELEASE=yes LOG_LEVEL=panic
+
+      # As in windows-integration-test (ci.yml): fail the job when WHP does not work, rather than
+      # report benchmarks of a runner without WHP.
+      - name: "Check Windows Hypervisor Platform"
+        working-directory: ab
+        shell: pwsh
+        run: |
+          $feature = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
+          if ($feature.State -ne 'Enabled') {
+            Write-Host "::error::Windows Hypervisor Platform is not enabled ($($feature.State))."
+            exit 1
+          }
+          Write-Host "HypervisorPlatform feature is enabled."
+
+          # Probe whether WHP can actually boot a guest by running hello-rust-nostd
+          # with a short timeout. GitHub-hosted runners may report the feature as
+          # enabled without functional nested virtualization.
+          Write-Host "Probing WHP with hello-rust-nostd (30s timeout)..."
+          try {
+            $proc = Start-Process -FilePath ".\bin\nanvixd.exe" `
+              -ArgumentList "-- .\bin\hello-rust-nostd.elf" `
+              -PassThru -NoNewWindow -RedirectStandardOutput "whp-probe-stdout.txt" `
+              -RedirectStandardError "whp-probe-stderr.txt"
+          } catch {
+            Write-Host "::error::Cannot start nanvixd for the WHP probe: $($_.Exception.Message)"
+            exit 1
+          }
+
+          # On failure, print the standard error of nanvixd and its log, which it writes to logs\.
+          $exited = $proc | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
+          if (-not $proc.HasExited) {
+            $proc | Stop-Process -Force
+            Write-Host "::error::WHP probe timed out — hypervisor is not functional on this runner."
+            Get-Content "whp-probe-stderr.txt" -ErrorAction SilentlyContinue | Write-Host
+            Get-Content "logs\nanvixd_*.log" -ErrorAction SilentlyContinue | Write-Host
+            exit 1
+          }
+
+          if ($proc.ExitCode -ne 0) {
+            Write-Host "::error::WHP probe failed with exit code $($proc.ExitCode)."
+            Get-Content "whp-probe-stderr.txt" -ErrorAction SilentlyContinue | Write-Host
+            Get-Content "logs\nanvixd_*.log" -ErrorAction SilentlyContinue | Write-Host
+            exit 1
+          }
+
+          Write-Host "WHP probe succeeded — hypervisor is functional."
+
+      # Copy each build rather than move it: a process that still has one of its files open would
+      # fail the move.
+      - name: "Set Base Aside"
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ab-builds\base | Out-Null
+          Copy-Item -Recurse -Path ab\bin -Destination ab-builds\base\bin
+
+      - name: "Check Out Head"
+        if: needs.resolve.outputs.head != needs.resolve.outputs.base
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.head }}
+          path: ab
+
+      - name: "Build Head"
+        if: needs.resolve.outputs.head != needs.resolve.outputs.base
+        working-directory: ab
+        shell: pwsh
+        run: |
+          .\z.ps1 build -- all MACHINE=microvm TARGET=x86 RELEASE=yes LOG_LEVEL=panic
+
+      - name: "Set Head Aside"
+        if: needs.resolve.outputs.head != needs.resolve.outputs.base
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ab-builds\head | Out-Null
+          Copy-Item -Recurse -Path ab\bin -Destination ab-builds\head\bin
+
+      - name: "Compare Base and Head"
+        uses: ./.github/actions/benchmark-ab
+        with:
+          base-bin-dir: ab-builds/base/bin
+          head-bin-dir: ab-builds/${{
+            needs.resolve.outputs.head != needs.resolve.outputs.base && 'head' || 'base' }}/bin
+          base-commit: ${{ needs.resolve.outputs.base }}
+          head-commit: ${{ needs.resolve.outputs.head }}
+          title: "Windows (WHP)"
+          benchmarks: ${{ env.AB_BENCHMARKS }}
+          rounds: ${{ env.AB_ROUNDS }}
+          iterations: ${{ env.AB_ITERATIONS }}
+          regression-threshold: ${{ env.AB_REGRESSION_THRESHOLD }}
+
+      - name: "Upload Results"
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-hosted-windows
+          overwrite: true
+          if-no-files-found: ignore
+          path: ab-results/
+
+      - name: "Dump sccache Statistics"
+        if: always()
+        uses: ./.github/actions/sccache-stats
+
+      # nanvixd writes its logs next to the bin directory that it runs from.
+      - name: "Upload Logs"
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-hosted-windows-logs
+          overwrite: true
+          if-no-files-found: ignore
+          path: |
+            ab-builds/*/logs/
+            ab/logs/
+            ab/whp-probe-*.txt

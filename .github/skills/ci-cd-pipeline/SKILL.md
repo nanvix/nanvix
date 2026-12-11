@@ -98,6 +98,21 @@ the job skips pull requests from forks (their token is read-only) and from Depen
 guard when editing it, and pass event values through `env`, not `${{ }}` in scripts. Changes to it
 take effect on the pull request that makes them.
 
+The separate `Hosted Benchmarks` workflow (`benchmark-hosted.yml`) runs shadow A/B benchmarks on
+GitHub-hosted runners: `benchmark-hosted` on `ubuntu-24.04`, in the CI container with KVM, and
+`windows-benchmark-hosted` on a pinned `windows-2025` image, after the WHP probe of the Windows
+integration tests. Each job builds a base and a head in release mode, at the same path so that
+sccache reuses compilations, and compares them with `scripts/benchmark.py ab` and `ab-gate`. It
+runs A/A (base = head) on pushes to `dev` (except merge commits) and nightly, on manual dispatch
+(A/B against the merge base with an optional `base` input), and on pull requests to `dev` only with
+the `benchmark` label (A/B against the merge base with `dev`; drafts included, documentation-only
+changes skipped). It is a separate workflow because the label must trigger it, which in `ci.yml`
+would restart the whole pipeline. It gates nothing: it has no `merge_group` trigger, its jobs are
+`continue-on-error`, the `ab-gate` verdict only warns, and `Required status check` does not need
+it. The job summaries show the ratios with their confidence intervals and the verdict, and the
+`benchmark-hosted-linux` and `benchmark-hosted-windows` artifacts hold the CSVs (see the Hosted
+Benchmarks in CI section of `doc/benchmark.md`).
+
 Pull requests that only change documentation (Markdown files other than the root `README.md`, or
 files under `doc/`) skip the build, test, and benchmark jobs; source checks, lint, and verify still
 run. The root `README.md` does not count as documentation because it is copied into the guest root
