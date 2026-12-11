@@ -35,6 +35,7 @@ use crate::{
             KernelFrame,
             PhysMemoryManager,
             UserFrame,
+            UserFrameRange,
         },
         virt::{
             kpage::KernelPage,
@@ -52,10 +53,18 @@ use ::alloc::{
 use ::arch::mem::{
     self,
     paging::{
+        AccessedFlag,
         CopyOnWriteFlag,
+        DirtyFlag,
+        PageCacheDisableFlag,
         PageDirectoryEntry,
         PageTableEntry,
+        PageTableEntryFlags,
+        PageWriteThroughFlag,
+        PresentFlag,
         PteWord,
+        ReadWriteFlag,
+        UserSupervisorFlag,
     },
     PAGE_ALIGNMENT,
     PAGE_TABLE_LENGTH,
@@ -540,6 +549,215 @@ impl Vmem {
         uframe.leak();
 
         Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Maps a run of physically contiguous user frames to consecutive pages of the target virtual
+    /// address space. Each page table that the range spans is looked up (or allocated) and filled
+    /// once, instead of once per page as with [`Self::map`].
+    ///
+    /// # Parameters
+    ///
+    /// - `frames`: Run of user frames. The `i`-th frame of the run backs the `i`-th page.
+    /// - `vaddr`: Virtual address of the first page.
+    /// - `access`: Access permissions of the pages.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Upon failure, an error is returned instead: no new mapping
+    /// or page table is published, and the supplied frames are released.
+    ///
+    pub fn map_range(
+        &mut self,
+        mut frames: UserFrameRange,
+        vaddr: PageAligned<VirtualAddress>,
+        access: AccessPermission,
+    ) -> Result<(), Error> {
+        let count: usize = frames.count();
+        Self::check_user_range(vaddr, count)?;
+
+        if let Err(error) = self.map_frames(&mut frames, vaddr, access) {
+            // Roll back the pages mapped before the failure. Unmapping a page frees its frame, and
+            // the frames of the pages that were not mapped are freed when `frames` is dropped.
+            self.unmap_range(vaddr, count - frames.count());
+            return Err(error);
+        }
+
+        Ok(())
+    }
+
+    /// Unmaps the `count` pages that start at `vaddr`, freeing their frames. This is best-effort: a
+    /// page that cannot be unmapped is logged and skipped.
+    pub fn unmap_range(&mut self, vaddr: PageAligned<VirtualAddress>, count: usize) {
+        for index in 0..count {
+            let page: Result<PageAligned<VirtualAddress>, Error> =
+                PageAligned::from_raw_value(vaddr.into_raw_value() + index * mem::PAGE_SIZE);
+            if let Err(e) = page.and_then(|page| self.unmap(page)) {
+                warn!("failed to unmap page (index={index}, error={e:?})");
+            }
+        }
+    }
+
+    /// Maps the frames of a run to consecutive pages starting at `vaddr`, one page table at a time.
+    /// The frames of mapped pages leave the run, also on failure, as their page tables own them.
+    fn map_frames(
+        &mut self,
+        frames: &mut UserFrameRange,
+        vaddr: PageAligned<VirtualAddress>,
+        access: AccessPermission,
+    ) -> Result<(), Error> {
+        // Same flags as `PageTable::map()` sets for user pages.
+        let flags: PageTableEntryFlags = PageTableEntryFlags::new(
+            PresentFlag::Present,
+            if access.is_writable() {
+                ReadWriteFlag::ReadWrite
+            } else {
+                ReadWriteFlag::ReadOnly
+            },
+            UserSupervisorFlag::User,
+            PageWriteThroughFlag::NotWriteThrough,
+            PageCacheDisableFlag::CacheEnabled,
+            AccessedFlag::NotAccessed,
+            DirtyFlag::NotDirty,
+        );
+
+        let mut page: usize = vaddr.into_raw_value();
+        while let Some(base) = frames.frame(0) {
+            let (pgtable_vaddr, first, count): (PageTableAddress, usize, usize) =
+                Self::page_table_span(page, frames.count())?;
+            let pde: PageDirectoryEntry = match self.pgdir.read_pde(pgtable_vaddr) {
+                Some(pde) => pde,
+                None => {
+                    let reason: &str = "failed to read page directory entry";
+                    error!("{reason}");
+                    return Err(Error::new(ErrorCode::TryAgain, reason));
+                },
+            };
+
+            // Keep a new table private until all of its pages have been mapped successfully.
+            let mut new_page_table: Option<PageTable<PageTableStorage>> = if !pde.is_present() {
+                Some(Self::allocate_user_page_table()?)
+            } else {
+                None
+            };
+            let page_table: &mut PageTable<PageTableStorage> = match new_page_table.as_mut() {
+                Some(page_table) => page_table,
+                None => self.lookup_user_page_table(pgtable_vaddr)?,
+            };
+
+            // Entries written to a published table before a failure stay mapped.
+            let (mapped, error): (usize, Option<Error>) =
+                match page_table.fill(first, count, base, flags, false) {
+                    Ok(mapped) => (mapped, None),
+                    Err((mapped, error)) => (mapped, Some(error)),
+                };
+
+            if let Some(page_table) = new_page_table {
+                // On failure, the new table is dropped along with the entries written to it.
+                if let Some(error) = error {
+                    return Err(error);
+                }
+                let page_table_address: FrameAddress = page_table.physical_address()?;
+                self.pgdir
+                    .map(pgtable_vaddr, page_table_address, false, AccessPermission::RDWR)?;
+                self.user_page_tables
+                    .push_front((pgtable_vaddr, page_table));
+            }
+
+            // Mirror the mappings into the per-process hardware page table (x86_64).
+            for index in 0..mapped {
+                self.hw_map_user(
+                    page + index * mem::PAGE_SIZE,
+                    base.into_raw_value() + index * mem::FRAME_SIZE,
+                    access.is_writable(),
+                );
+            }
+
+            // The frames are now owned by the page table; prevent Drop from freeing them.
+            frames.leak_front(mapped);
+            if let Some(error) = error {
+                return Err(error);
+            }
+            page += mapped * mem::PAGE_SIZE;
+        }
+
+        Ok(())
+    }
+
+    /// Returns the address of the page table that maps `page`, the index of `page` in that table,
+    /// and how many of the `count` pages that start at `page` the table maps.
+    fn page_table_span(
+        page: usize,
+        count: usize,
+    ) -> Result<(PageTableAddress, usize, usize), Error> {
+        let pgtable_raw: usize = ::sys::mm::align_down(page, PGTAB_ALIGNMENT);
+        let first: usize = (page - pgtable_raw) / mem::PAGE_SIZE;
+        let pgtable_vaddr: PageTableAddress =
+            PageTableAddress::new(PageTableAligned::from_raw_value(pgtable_raw)?);
+        Ok((pgtable_vaddr, first, count.min(PAGE_TABLE_LENGTH - first)))
+    }
+
+    /// Checks that the `count` pages that start at `vaddr` lie entirely in user space.
+    fn check_user_range(vaddr: PageAligned<VirtualAddress>, count: usize) -> Result<(), Error> {
+        match count.checked_mul(mem::PAGE_SIZE) {
+            Some(size) if Self::is_user_region(vaddr.into_inner(), size) => Ok(()),
+            _ => {
+                let reason: &str = "range is not entirely in user space";
+                error!("{reason} (vaddr={vaddr:?}, count={count})");
+                Err(Error::new(ErrorCode::BadAddress, reason))
+            },
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Checks that the `count` pages that start at `vaddr` lie in user space and that none of them
+    /// is mapped, looking up each page table that the range spans once.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, the number of page tables that the range spans but that do not exist yet, which
+    /// mapping the range allocates, is returned. Upon failure, an error is returned instead.
+    ///
+    pub fn check_unmapped_user_range(
+        &self,
+        vaddr: PageAligned<VirtualAddress>,
+        count: usize,
+    ) -> Result<usize, Error> {
+        Self::check_user_range(vaddr, count)?;
+
+        let mut missing: usize = 0;
+        let mut page: usize = vaddr.into_raw_value();
+        let mut remaining: usize = count;
+        while remaining > 0 {
+            let (pgtable_vaddr, _, span): (PageTableAddress, usize, usize) =
+                Self::page_table_span(page, remaining)?;
+            match self
+                .user_page_tables
+                .iter()
+                .find(|(addr, _)| *addr == pgtable_vaddr)
+            {
+                Some((_, page_table)) => {
+                    for index in 0..span {
+                        let vaddr: PageAligned<VirtualAddress> =
+                            PageAligned::from_raw_value(page + index * mem::PAGE_SIZE)?;
+                        if page_table.read_pte_at(PageAddress::new(vaddr)).is_some() {
+                            let reason: &str = "page already mapped in range";
+                            error!("{reason} (vaddr={vaddr:?})");
+                            return Err(Error::new(ErrorCode::ResourceBusy, reason));
+                        }
+                    }
+                },
+                None => missing += 1,
+            }
+            page += span * mem::PAGE_SIZE;
+            remaining -= span;
+        }
+
+        Ok(missing)
     }
 
     ///

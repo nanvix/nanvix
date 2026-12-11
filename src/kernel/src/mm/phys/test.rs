@@ -9,12 +9,19 @@ use crate::{
     hal::mem::FrameAddress,
     mm::phys::{
         frame,
-        upool::UserFrame,
+        upool::{
+            UserFrame,
+            UserFrameRange,
+        },
         PhysMemoryManager,
     },
 };
+use ::alloc::vec::Vec;
 use ::arch::mem::PAGE_SIZE;
-use ::sys::error::ErrorCode;
+use ::sys::error::{
+    Error,
+    ErrorCode,
+};
 
 //==================================================================================================
 // Constants
@@ -50,6 +57,9 @@ const REGION_FRAMES: usize = 4;
 /// Number of alloc/free rounds for the kernel-region leak-detection test. Each round allocates and
 /// frees one region, so a single leaked frame per round would visibly shrink the free pool.
 const REGION_ROUNDS: usize = 64;
+
+/// Number of frames per run of user frames exercised by the run test.
+const RUN_FRAMES: usize = 8;
 
 //==================================================================================================
 // Tests
@@ -428,9 +438,112 @@ fn test_kernel_region_roundtrip_conserves_frames() -> bool {
     true
 }
 
+///
+/// # Description
+///
+/// Verifies that [`PhysMemoryManager::alloc_contiguous_user_frames`] rejects an empty run, counts
+/// the reserve against the kernel watermark, declines a run that cannot start at the lowest free
+/// frame, and allocates a run of physically contiguous frames, that [`UserFrameRange::leak_front`]
+/// hands frames over without freeing them, and that dropping the run frees the frames it owns.
+///
+fn test_alloc_contiguous_user_frames() -> bool {
+    // A run starts at the lowest free frame, so hold the free frames below the first run.
+    let Ok(_held): Result<Vec<UserFrameRange>, Error> = hold_frames_below_run(RUN_FRAMES) else {
+        error!("failed to hold the free frames below a run");
+        return false;
+    };
+    // SAFETY: single-threaded kernel init path; the physical memory manager is initialized.
+    let pmm: &mut PhysMemoryManager = unsafe { PhysMemoryManager::get_mut() };
+    // Drops the run that it allocates, if any, which frees its frames.
+    let mut alloc = |count: usize, reserve: usize| -> Result<bool, ErrorCode> {
+        pmm.alloc_contiguous_user_frames(count, reserve)
+            .map(|run| run.is_some())
+            .map_err(|e| e.code)
+    };
+    // A run that leaves exactly the watermark free passes the check, but not with a reserve on top.
+    let budget: usize = frame::free_count() - config::kernel::KERNEL_WATERMARK;
+    if alloc(0, 0) != Err(ErrorCode::InvalidArgument)
+        || alloc(budget - 1, 1).is_err()
+        || alloc(budget, 1) != Err(ErrorCode::OutOfMemory)
+    {
+        error!("alloc_contiguous_user_frames() mishandled an empty run or the watermark");
+        return false;
+    }
+
+    // A run that cannot start at the lowest free frame is declined, and keeps no frame.
+    let lowest: Result<UserFrame, Error> = pmm.alloc_user_frame();
+    let next: Result<UserFrame, Error> = pmm.alloc_user_frame();
+    drop(lowest);
+    let free: usize = frame::free_count();
+    let declined: bool = matches!(pmm.alloc_contiguous_user_frames(RUN_FRAMES, 0), Ok(None));
+    if next.is_err() || !declined || frame::free_count() != free {
+        error!("alloc_contiguous_user_frames() kept a run that does not start at the lowest frame");
+        return false;
+    }
+    drop(next);
+
+    let initial_free: usize = frame::free_count();
+    let mut frames: UserFrameRange = match pmm.alloc_contiguous_user_frames(RUN_FRAMES, 0) {
+        Ok(Some(frames)) => frames,
+        result => {
+            error!("alloc_contiguous_user_frames({RUN_FRAMES}) failed (result={result:?})");
+            return false;
+        },
+    };
+    let Some(base): Option<FrameAddress> = frames.frame(0) else {
+        error!("run has no first frame");
+        return false;
+    };
+
+    // The run consists of allocated frames at consecutive addresses.
+    let mut passed: bool = frame::free_count() + RUN_FRAMES == initial_free;
+    for index in 0..=RUN_FRAMES {
+        let expected: Option<usize> =
+            (index < RUN_FRAMES).then_some(base.into_raw_value() + index * PAGE_SIZE);
+        let addr: Option<FrameAddress> = frames.frame(index);
+        if addr.map(FrameAddress::into_raw_value) != expected
+            || addr.is_some_and(|addr| !matches!(frame::refcount(addr), Ok(1)))
+        {
+            error!("unexpected frame {index} in run (addr={addr:?}, base={base:?})");
+            passed = false;
+        }
+    }
+
+    // Hand the first frame over, then drop the run: only the other frames are freed.
+    frames.leak_front(1);
+    drop(frames);
+    if frame::free_count() + 1 != initial_free {
+        error!("dropping the run did not free exactly the frames it owned");
+        passed = false;
+    }
+    // The frame that was handed over is still allocated, so freeing it succeeds.
+    if let Err(e) = frame::free(base) {
+        error!("frame handed over by the run was freed (error={e:?})");
+        passed = false;
+    }
+
+    passed
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+/// Holds the lowest free frames until the lowest free frame starts a run of `count` free frames,
+/// which [`PhysMemoryManager::alloc_contiguous_user_frames`] then allocates: it declines a run that
+/// starts anywhere else. Dropping the returned runs frees the held frames.
+pub fn hold_frames_below_run(count: usize) -> Result<Vec<UserFrameRange>, Error> {
+    // SAFETY: in-kernel tests run sequentially; the physical memory manager is initialized.
+    let pmm: &mut PhysMemoryManager = unsafe { PhysMemoryManager::get_mut() };
+    let mut held: Vec<UserFrameRange> = Vec::new();
+    while pmm.alloc_contiguous_user_frames(count, 0)?.is_none() {
+        // Hold the free frames that follow the lowest one. The first frame that does not is freed.
+        let mut frames: UserFrameRange = UserFrameRange::from(pmm.alloc_user_frame()?);
+        while frames.try_push(pmm.alloc_user_frame()?).is_ok() {}
+        held.push(frames);
+    }
+    Ok(held)
+}
 
 /// Runs all user-frame physical memory tests.
 pub fn test() -> bool {
@@ -445,6 +558,7 @@ pub fn test() -> bool {
     passed &= run_test!(test_free_kernel_region_rejects_zero_count);
     passed &= run_test!(test_free_kernel_region_releases_all_frames);
     passed &= run_test!(test_kernel_region_roundtrip_conserves_frames);
+    passed &= run_test!(test_alloc_contiguous_user_frames);
 
     passed
 }
