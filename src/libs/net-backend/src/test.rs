@@ -115,6 +115,41 @@ pub(crate) fn spawn_call<T: Send + 'static>(
     receiver
 }
 
+/// Returns a Unix socket address in the abstract namespace, unique to this process and `tag`.
+#[cfg(target_os = "linux")]
+pub(crate) fn unix_address(tag: u8) -> sockaddr {
+    use ::sysapi::sys_socket::socket_address_family::AF_UNIX;
+    // The leading zero selects the abstract namespace, and the name fills the rest of the address.
+    let name: String = format!("nvx{:08}{tag:02}", ::std::process::id() % 100_000_000);
+    let mut sa_data: [u8; 14] = [0; 14];
+    sa_data[1..].copy_from_slice(name.as_bytes());
+    sockaddr {
+        sa_len: size_of::<sockaddr>() as u8,
+        sa_family: AF_UNIX as u8,
+        sa_data,
+    }
+}
+
+/// Creates a Unix stream socket that listens on the address of `tag`, with a backlog full of a
+/// connection that it does not accept, and returns it with its address and that connection.
+#[cfg(target_os = "linux")]
+pub(crate) fn full_unix_listener(backend: &NetBackend, tag: u8) -> (i32, sockaddr, i32) {
+    let addr: sockaddr = unix_address(tag);
+    let fd: i32 = backend
+        .socket(AddressFamily::Unix, SocketType::Stream, Protocol::Ip)
+        .expect("create a socket");
+    backend.bind(fd, &addr).expect("bind the socket");
+    // Linux queues one more connection than the backlog.
+    backend.listen(fd, 0).expect("listen on the socket");
+    let client: i32 = backend
+        .socket(AddressFamily::Unix, SocketType::Stream, Protocol::Ip)
+        .expect("create a socket");
+    backend
+        .connect(client, &addr, SOCKLEN, None)
+        .expect("connect the socket");
+    (fd, addr, client)
+}
+
 //==================================================================================================
 // Unit Tests
 //==================================================================================================
