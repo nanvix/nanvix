@@ -479,6 +479,13 @@ expected_exit_code = 0
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
+name = "posix/test-c-timer"
+program = "./bin/test-c-timer.initrd"
+expected_exit_code = 0
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
 name = "posix/test-c-locale"
 program = "./bin/test-c-locale.initrd"
 expected_exit_code = 0
