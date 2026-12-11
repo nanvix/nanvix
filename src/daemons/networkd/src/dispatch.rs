@@ -36,7 +36,10 @@ use ::sys::{
         ThreadIdentifier,
     },
 };
-use ::sysapi::poll::poll_errors::POLLNVAL;
+use ::sysapi::{
+    poll::poll_errors::POLLNVAL,
+    sys_socket::sockaddr,
+};
 use ::syscall::{
     SOCKET_FD_BASE,
     SystemCallMessage,
@@ -351,6 +354,22 @@ fn with_endpoint<T>(
     endpoint.complete(call(endpoint.fd(), endpoint.cancellation()))
 }
 
+/// Returns whether the egress policy `filter` permits the endpoint `info` to reach `sockaddr`.
+///
+/// The rules name IPv4 destinations, so the IPv4 destination of an IPv4 endpoint is matched
+/// against them with the transport of the endpoint. Anything else is permitted only when the
+/// policy is allow-all: an IPv6 endpoint, which can reach IPv4 destinations through mapped
+/// addresses, a Unix endpoint, an `AF_UNIX` destination, which leads to host-local sockets, and a
+/// destination that does not parse.
+fn permits(filter: &HostFilter, info: EndpointInfo, sockaddr: &sockaddr) -> bool {
+    match (info.domain(), SocketAddr::try_from(sockaddr)) {
+        (AddressFamily::Inet, Ok(SocketAddr::V4(addr))) => {
+            filter.permits_endpoint(info.transport(), addr.addr().octets(), addr.port())
+        },
+        _ => filter.is_allow_all(),
+    }
+}
+
 fn build_error(tid: ThreadIdentifier, error: ErrorCode) -> Message {
     Message::new(
         MessageSender::new(::syscall::NETWORKD, ThreadIdentifier::NONE),
@@ -500,14 +519,16 @@ fn do_connect(
     // never makes the syscall itself, so refusing here is an unbypassable
     // boundary.
     //
-    // IPv4 destinations are matched against the filter. Any non-IPv4 destination
+    // IPv4 destinations of IPv4 sockets are matched against the filter, with the
+    // transport of the socket (see `permits()`). Any other socket or destination
     // (e.g. AF_UNIX, which would otherwise let a guest reach host-local sockets)
-    // or an unparsable address cannot be evaluated by the IPv4 filter, so it is
-    // denied whenever the policy restricts anything and permitted only when it
-    // is allow-all (preserving unrestricted behavior when no policy is set).
+    // cannot be evaluated by the IPv4 filter, so it is denied whenever the policy
+    // restricts anything and permitted only when it is allow-all (preserving
+    // unrestricted behavior when no policy is set).
     //
-    // Connections to the DNS port are permitted when the policy enables the DNS
-    // exception, unless a deny rule matches (see `HostFilter::permits_connection`).
+    // Destinations on the DNS port are permitted over TCP and UDP when the policy
+    // enables the DNS exception, unless a deny rule matches (see
+    // `HostFilter::permits_endpoint`).
     //
     // Reject sockaddrs too short to hold a `sockaddr` before parsing. `socklen`
     // is copied out of the packed request first so the trace below does not take
@@ -524,11 +545,7 @@ fn do_connect(
         Ok(endpoint) => endpoint,
         Err(code) => return build_error(tid, code),
     };
-    let permitted: bool = match SocketAddr::try_from(&request.sockaddr) {
-        Ok(SocketAddr::V4(addr)) => filter.permits_connection(addr.addr().octets(), addr.port()),
-        _ => filter.is_allow_all(),
-    };
-    if !permitted {
+    if !permits(filter, endpoint.info(), &request.sockaddr) {
         trace!("networkd::connect(): destination denied by host egress filter");
         return build_error(tid, ErrorCode::PermissionDenied);
     }
@@ -690,17 +707,13 @@ fn do_sendto(
     // Enforce host egress policy before sending to an explicit destination. This mirrors the
     // check performed by `do_connect()`: a `sendto()` to an arbitrary address is equivalent to a
     // `connect()` followed by a `send()`, so the same unbypassable boundary applies, on a pinned
-    // endpoint as well. IPv4 destinations are matched against the filter; any non-IPv4 or
-    // unparsable destination is permitted only when the policy is allow-all.
+    // endpoint as well (see `permits()`). A `sendmsg()` with a destination reaches the daemon as a
+    // `sendto()` request, so this check covers it too.
     let endpoint: PinnedEndpoint<'_> = match endpoints.pin(backend, to_host_fd(request.sockfd)) {
         Ok(endpoint) => endpoint,
         Err(code) => return build_error(tid, code),
     };
-    let permitted: bool = match SocketAddr::try_from(&request.sockaddr) {
-        Ok(SocketAddr::V4(addr)) => filter.permits_connection(addr.addr().octets(), addr.port()),
-        _ => filter.is_allow_all(),
-    };
-    if !permitted {
+    if !permits(filter, endpoint.info(), &request.sockaddr) {
         trace!("networkd::sendto(): destination denied by host egress filter");
         return build_error(tid, ErrorCode::PermissionDenied);
     }

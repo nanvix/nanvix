@@ -139,26 +139,44 @@ host network stack, pass `-allow-host-networking`:
 
 #### Filtering Host Egress
 
-With host networking enabled, `-allow-host <ip|cidr>` and `-block-host <ip|cidr>` restrict which
-IPv4 destinations the guest may reach with `connect()` and `sendto()`. Both flags are repeatable,
-accept a single address (`a.b.c.d`) or a CIDR block (`a.b.c.d/n`), and can be combined. Every rule
-is validated up front: a malformed rule rejects the whole command line instead of being ignored.
-Denied destinations fail with `EACCES`.
+With host networking enabled, `-allow-host <rule>` and `-block-host <rule>` restrict which IPv4
+destinations the guest may reach with `connect()`, `sendto()`, and `sendmsg()`. Both flags are
+repeatable and can be combined. Every rule is validated up front: a malformed rule rejects the whole
+command line instead of being ignored. Denied destinations fail with `EACCES`.
+
+A rule has the form `[tcp:|udp:]<ipv4>[/<n>][:<port>]`: a single address (`a.b.c.d`) or a CIDR
+block (`a.b.c.d/n`), optionally narrowed to a transport and to a port between 1 and 65535:
+
+| Rule                 | Matches                             |
+| -------------------- | ----------------------------------- |
+| `10.0.0.0/8`         | Every port, over every transport    |
+| `tcp:10.0.0.0/8`     | Every TCP port                      |
+| `tcp:127.0.0.1:8080` | TCP port 8080 only                  |
+| `10.0.0.1:22`        | Port 22, over TCP and UDP           |
+
+Sockets other than TCP and UDP ones, such as raw sockets, have no ports: an `-allow-host` rule
+permits them only if it names neither a transport nor a port, and every `-block-host` rule that
+covers their destination denies them.
 
 Each destination is evaluated with fixed precedence, independent of the order of the flags:
 
 1. A destination matching any `-block-host` rule is denied.
 2. Otherwise, a destination matching any `-allow-host` rule is permitted.
-3. Otherwise, when any `-allow-host` rule is given, connections to DNS (port 53) are permitted so
-   that name resolution keeps working.
+3. Otherwise, when `-allow-dns` is given along with any `-allow-host` rule, a destination on the DNS
+   port (53) is permitted over TCP and UDP, so that name resolution works.
 4. Otherwise, the default action applies: deny when any `-allow-host` rule is given, allow
    otherwise.
+
+An allowlist denies DNS like any other destination, unless you pass `-allow-dns` or permit the
+resolver with a rule, such as `udp:10.0.0.53:53`. Earlier versions of `nanvixd` permitted DNS to
+every destination for any allowlist.
 
 | Posture                | Flags                                                    |
 | ---------------------- | -------------------------------------------------------- |
 | Deny all               | omit `-allow-host-networking`                            |
 | Allow all              | `-allow-host-networking`                                 |
 | Allowlist              | `-allow-host-networking -allow-host ...`                 |
+| Allowlist with DNS     | `-allow-host-networking -allow-host ... -allow-dns`      |
 | Blocklist              | `-allow-host-networking -block-host ...`                 |
 | Allowlist with denials | `-allow-host-networking -allow-host ... -block-host ...` |
 
@@ -168,7 +186,14 @@ For example, to permit `10.0.0.0/8` except `10.0.0.1`:
 ./bin/nanvixd.elf -allow-host-networking -allow-host 10.0.0.0/8 -block-host 10.0.0.1 -console-file /dev/stdout -- ./bin/test-rust-network.elf
 ```
 
-While any filter is active, non-IPv4 destinations (for example, `AF_UNIX` sockets) are denied.
+To permit only a proxy that listens on TCP port 8080 of the host:
+
+```bash
+./bin/nanvixd.elf -allow-host-networking -allow-host tcp:127.0.0.1:8080 -console-file /dev/stdout -- ./bin/test-rust-network.elf
+```
+
+While any filter is active, sockets other than IPv4 ones (for example, IPv6 and `AF_UNIX` sockets)
+and non-IPv4 destinations are denied.
 
 ### Mounting a Host Directory
 
@@ -404,6 +429,7 @@ replaced by underscores. Every key is optional:
 | `allow_host_networking` | Boolean          | `-allow-host-networking`                                       |
 | `allow_hosts`           | Array of strings | `-allow-host`, once per entry                                  |
 | `block_hosts`           | Array of strings | `-block-host`, once per entry                                  |
+| `allow_dns`             | Boolean          | `-allow-dns`                                                   |
 | `gateway_sockaddr`      | String (path)    | `-gateway-sockaddr <path>`                                     |
 | `hwloc`                 | String (path)    | None (see [Pinning nanvixd to CPUs](#pinning-nanvixd-to-cpus)) |
 

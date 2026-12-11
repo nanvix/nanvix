@@ -8,6 +8,7 @@ use ::std::{
     net::{
         TcpListener,
         TcpStream,
+        UdpSocket,
     },
     sync::{
         Arc,
@@ -28,8 +29,10 @@ use ::sysapi::{
     },
     sys_socket::{
         sockaddr,
+        socket_address_family::AF_UNIX,
         socklen_t,
     },
+    sys_types::c_size_t,
 };
 use ::syscall::{
     SOCKET_FD_BASE,
@@ -58,6 +61,7 @@ use ::syscall::{
             ListenSocketRequest,
             ReceiveSocketRequest,
             ReceiveSocketResponse,
+            SendToSocketRequest,
             ShutdownSocketRequest,
         },
     },
@@ -310,4 +314,185 @@ fn close_cancels_blocked_calls() {
         .read(&mut buffer)
         .expect("the peer should see the end of the stream");
     assert_eq!(count, 0, "the peer should see the end of the stream");
+}
+
+//==================================================================================================
+// Egress Policy
+//==================================================================================================
+
+/// Port of the DNS service.
+const DNS_PORT: u16 = 53;
+
+/// Returns a network daemon whose egress policy permits only what the host rule `allow` names.
+fn daemon_allowing(allow: &str) -> NetworkDaemon {
+    let filter: HostFilter =
+        HostFilter::from_lists(&[allow.to_string()], &[], false).expect("the rule should be valid");
+    NetworkDaemon::new(filter).expect("networkd")
+}
+
+/// Returns the IPv4 address `octets` with `port`.
+fn ipv4(octets: [u8; 4], port: u16) -> sockaddr {
+    sockaddr::from(&SocketAddrV4::new(Ipv4Addr::new(octets), port))
+}
+
+/// Sends `data` to `addr` from the socket `sockfd` through `daemon`.
+fn sendto(
+    daemon: &NetworkDaemon,
+    sockfd: i32,
+    data: &[u8],
+    addr: &sockaddr,
+) -> Result<(), ErrorCode> {
+    let count: c_size_t = c_size_t::try_from(data.len()).expect("the datagram should fit");
+    let request: Message = SendToSocketRequest::build(tid(), sockfd, count, 0, addr);
+    let source: MessageSender = request.source;
+    let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
+        .expect("the request should carry a system call message");
+    match daemon.handle_sendto(source, syscall_msg, data).status {
+        0 => Ok(()),
+        status => Err(ErrorCode::try_from(status).expect("the status should be an error code")),
+    }
+}
+
+/// Creates a host TCP socket that `daemon` records with the properties `info`, and returns its
+/// guest descriptor.
+///
+/// The host may not let the tests create raw or Unix sockets, but the egress policy denies requests
+/// on them before they reach the host, so a TCP socket can stand in for them.
+fn socket_recorded_as(daemon: &NetworkDaemon, info: EndpointInfo) -> i32 {
+    let fd: i32 = daemon
+        .backend
+        .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("the host should create the socket");
+    daemon.endpoints.insert(fd, info);
+    fd + SOCKET_FD_BASE
+}
+
+/// Tests that an allowed TCP endpoint is reachable, but that the same address on another port,
+/// another address on the same port, and DNS are denied with `EACCES`.
+#[test]
+fn allowed_tcp_endpoint_is_the_only_reachable_one() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let other: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind another listener");
+    let port: u16 = listener.local_addr().expect("listener address").port();
+    let other_port: u16 = other.local_addr().expect("listener address").port();
+    let daemon: NetworkDaemon = daemon_allowing(&format!("tcp:127.0.0.1:{port}"));
+
+    let destinations: [(sockaddr, Result<(), ErrorCode>); 4] = [
+        (loopback(port), Ok(())),
+        (loopback(other_port), Err(ErrorCode::PermissionDenied)),
+        (ipv4([127, 0, 0, 2], port), Err(ErrorCode::PermissionDenied)),
+        (loopback(DNS_PORT), Err(ErrorCode::PermissionDenied)),
+    ];
+    for (addr, expected) in destinations {
+        // The default protocol of a stream socket is TCP.
+        let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Ip)
+            .expect("create a stream socket");
+        let destination: SocketAddrV4 = SocketAddrV4::from(&addr);
+        assert_eq!(connect(&daemon, stream, &addr), expected, "connect() to {destination:?}");
+        close(&daemon, stream).expect("close the stream socket");
+    }
+}
+
+/// Tests that an allowed UDP endpoint is reachable by UDP sockets only, and that DNS stays denied.
+#[test]
+fn allowed_udp_endpoint_is_reachable_over_udp_only() {
+    let receiver: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind a receiver");
+    receiver
+        .set_read_timeout(Some(::std::time::Duration::from_secs(10)))
+        .expect("set the read timeout");
+    let port: u16 = receiver.local_addr().expect("receiver address").port();
+    let daemon: NetworkDaemon = daemon_allowing(&format!("udp:127.0.0.1:{port}"));
+
+    let datagram: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Datagram, Protocol::Ip)
+        .expect("create a datagram socket");
+    sendto(&daemon, datagram, b"ping", &loopback(port)).expect("send to the allowed endpoint");
+    let mut buffer: [u8; 8] = [0; 8];
+    let count: usize = receiver.recv(&mut buffer).expect("receive the datagram");
+    assert_eq!(&buffer[..count], b"ping");
+    assert_eq!(
+        sendto(&daemon, datagram, b"ping", &loopback(DNS_PORT)),
+        Err(ErrorCode::PermissionDenied)
+    );
+    assert_eq!(connect(&daemon, datagram, &loopback(DNS_PORT)), Err(ErrorCode::PermissionDenied));
+    close(&daemon, datagram).expect("close the datagram socket");
+
+    let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create a stream socket");
+    assert_eq!(connect(&daemon, stream, &loopback(port)), Err(ErrorCode::PermissionDenied));
+    close(&daemon, stream).expect("close the stream socket");
+}
+
+/// Tests that raw sockets reach a destination only through an address-only rule, and that sockets
+/// other than IPv4 ones, Unix sockets included, are denied with `EACCES` under any restriction.
+#[test]
+fn sockets_without_ports_or_ipv4_are_restricted() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let port: u16 = listener.local_addr().expect("listener address").port();
+    let raw: EndpointInfo = EndpointInfo::new(AddressFamily::Inet, SocketType::Raw, Protocol::Ip);
+
+    // A rule with a port names TCP and UDP only.
+    let daemon: NetworkDaemon = daemon_allowing(&format!("127.0.0.1:{port}"));
+    let sockets: [i32; 3] = [
+        socket_recorded_as(&daemon, raw),
+        socket_recorded_as(
+            &daemon,
+            EndpointInfo::new(AddressFamily::Inet6, SocketType::Stream, Protocol::Tcp),
+        ),
+        socket_recorded_as(
+            &daemon,
+            EndpointInfo::new(AddressFamily::Unix, SocketType::Stream, Protocol::Ip),
+        ),
+    ];
+    for sockfd in sockets {
+        let socket: EndpointInfo = info(&daemon, sockfd).expect("the socket should be recorded");
+        let denied: Result<(), ErrorCode> = Err(ErrorCode::PermissionDenied);
+        assert_eq!(connect(&daemon, sockfd, &loopback(port)), denied, "connect() of {socket:?}");
+        assert_eq!(sendto(&daemon, sockfd, b"ping", &loopback(port)), denied, "{socket:?}");
+    }
+    let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create a stream socket");
+    // An AF_UNIX destination would lead to host-local sockets.
+    let path: sockaddr = sockaddr {
+        sa_family: AF_UNIX as u8,
+        ..loopback(0)
+    };
+    for sockfd in [sockets[2], stream] {
+        assert_eq!(connect(&daemon, sockfd, &path), Err(ErrorCode::PermissionDenied));
+    }
+    for sockfd in sockets.into_iter().chain([stream]) {
+        close(&daemon, sockfd).expect("close the socket");
+    }
+
+    // An address-only rule names every port over every transport.
+    let daemon: NetworkDaemon = daemon_allowing("127.0.0.1");
+    let sockfd: i32 = socket_recorded_as(&daemon, raw);
+    connect(&daemon, sockfd, &loopback(port)).expect("an address-only rule permits raw sockets");
+    close(&daemon, sockfd).expect("close the socket");
+}
+
+/// Tests that a request is checked with the transport of the socket that networkd recorded for its
+/// descriptor, so that a UDP socket that reuses the descriptor of an allowed TCP socket cannot
+/// reach the TCP endpoint.
+///
+/// Whether the host hands the descriptor of a closed socket out again is up to the host, so the
+/// test records the descriptor of a connected TCP socket as a UDP socket instead, as networkd does
+/// when the host reuses it. The TCP socket can stand in for the UDP one, because the policy denies
+/// the requests before they reach the host.
+#[test]
+fn descriptor_reuse_cannot_bypass_policy() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let port: u16 = listener.local_addr().expect("listener address").port();
+    let daemon: NetworkDaemon = daemon_allowing(&format!("tcp:127.0.0.1:{port}"));
+    let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create a stream socket");
+    connect(&daemon, stream, &loopback(port)).expect("connect to the allowed endpoint");
+
+    let udp: EndpointInfo =
+        EndpointInfo::new(AddressFamily::Inet, SocketType::Datagram, Protocol::Udp);
+    daemon.endpoints.insert(stream - SOCKET_FD_BASE, udp);
+    assert_eq!(info(&daemon, stream), Ok(udp), "the descriptor should name a UDP socket");
+    let denied: Result<(), ErrorCode> = Err(ErrorCode::PermissionDenied);
+    assert_eq!(sendto(&daemon, stream, b"ping", &loopback(port)), denied, "sendto()");
+    assert_eq!(connect(&daemon, stream, &loopback(port)), denied, "connect()");
+    close(&daemon, stream).expect("close the socket");
 }

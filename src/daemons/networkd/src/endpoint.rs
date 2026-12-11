@@ -22,9 +22,12 @@
 // Imports
 //==================================================================================================
 
-use ::net_backend::table::{
-    PinnedSocket,
-    SocketTable,
+use ::net_backend::{
+    Transport,
+    table::{
+        PinnedSocket,
+        SocketTable,
+    },
 };
 use ::syscall::{
     netinet::in_::Protocol,
@@ -86,6 +89,34 @@ impl EndpointInfo {
             domain,
             typ,
             protocol,
+        }
+    }
+
+    /// Returns the communication domain of the endpoint.
+    pub fn domain(&self) -> AddressFamily {
+        self.domain
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the transport of the endpoint: TCP for an Internet stream socket that uses TCP, and
+    /// UDP for an Internet datagram socket that uses UDP.
+    ///
+    /// # Returns
+    ///
+    /// The transport of the endpoint, or `None` if it is neither a TCP nor a UDP socket, such as a
+    /// raw socket, which has no ports.
+    ///
+    pub fn transport(&self) -> Option<Transport> {
+        match (self.domain, self.typ, self.protocol) {
+            (AddressFamily::Inet | AddressFamily::Inet6, SocketType::Stream, Protocol::Tcp) => {
+                Some(Transport::Tcp)
+            },
+            (AddressFamily::Inet | AddressFamily::Inet6, SocketType::Datagram, Protocol::Udp) => {
+                Some(Transport::Udp)
+            },
+            _ => None,
         }
     }
 }
