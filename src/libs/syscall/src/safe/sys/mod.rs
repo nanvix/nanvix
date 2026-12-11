@@ -28,7 +28,13 @@ use ::sys::error::{
     Error,
     ErrorCode,
 };
-use ::sysapi::sys_times::CLK_TCK;
+use ::sysapi::{
+    limits::{
+        DELAYTIMER_MAX,
+        TIMER_MAX,
+    },
+    sys_times::CLK_TCK,
+};
 
 //===================================================================================================
 // System
@@ -102,6 +108,10 @@ impl System {
             SysConfigName::ClkTck => Ok(SysConfigValue::from(CLK_TCK)),
             // Process CPU-time clocks are supported (POSIX.1-2008 option value).
             SysConfigName::CpuTime => Ok(SysConfigValue::from(200809_i32)),
+            // Per-process timers are supported (POSIX.1-2008 option value).
+            SysConfigName::Timers => Ok(SysConfigValue::from(200809_i32)),
+            SysConfigName::TimerMax => Ok(TIMER_MAX.try_into()?),
+            SysConfigName::DelayTimerMax => Ok(SysConfigValue::from(DELAYTIMER_MAX)),
             _ => {
                 let reason: &str = "unsupported system configuration name";
                 ::syslog::trace!("config(): {reason}");
