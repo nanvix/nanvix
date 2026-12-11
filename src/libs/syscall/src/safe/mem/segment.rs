@@ -10,8 +10,9 @@ use ::arch::mem::{
     PAGE_ALIGNMENT,
     PAGE_SIZE,
 };
-use ::core::ptr::{
-    self,
+use ::core::{
+    mem::ManuallyDrop,
+    ptr,
 };
 use ::sys::{
     error::{
@@ -47,6 +48,8 @@ pub struct MemorySegment {
     base: VirtualAddress,
     /// Capacity of the segment.
     capacity: usize,
+    /// Access permissions of the pages of the segment.
+    access: AccessPermission,
 }
 
 impl MemorySegment {
@@ -113,7 +116,11 @@ impl MemorySegment {
             access,
         )?;
 
-        Ok(MemorySegment { base, capacity })
+        Ok(MemorySegment {
+            base,
+            capacity,
+            access,
+        })
     }
 
     ///
@@ -185,6 +192,7 @@ impl MemorySegment {
         Ok(MemorySegment {
             base: at,
             capacity: tail,
+            access: self.access,
         })
     }
 
@@ -238,6 +246,121 @@ impl MemorySegment {
     ///
     /// # Description
     ///
+    /// Copies the contents of the memory segment to the start of another memory segment, which then
+    /// gets the protection of the memory segment. Pages of the memory segment that cannot be read
+    /// are made readable while they are copied.
+    ///
+    /// # Parameters
+    ///
+    /// - `dst`: Memory segment to copy into. It must be writable, and at least as large as the
+    ///   memory segment.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns empty. On failure, it returns an `Error` indicating the
+    /// reason for the failure.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::InvalidArgument`]: `dst` cannot be written, or it is smaller than the memory
+    ///   segment.
+    /// - Any error of the kernel calls that change the protection of the pages.
+    ///
+    pub fn copy_to(&self, dst: &mut MemorySegment) -> Result<(), Error> {
+        ::syslog::trace!(
+            "copy_to(): base={:#x?}, capacity={:?}, dst={:#x?}",
+            self.base.into_raw_value(),
+            self.capacity,
+            dst.base.into_raw_value()
+        );
+
+        // Check if the destination cannot hold the contents of the segment.
+        if !dst.access.is_writable() || dst.capacity < self.capacity {
+            let reason: &str = "destination cannot hold the segment";
+            ::syslog::warn!("copy_to(): {reason} (dst={dst:?})");
+            return Err(Error::new(ErrorCode::InvalidArgument, reason));
+        }
+
+        // Make the pages readable while they are copied, keeping their other permissions. See new()
+        // for why the cached getpid() is correct.
+        let pid: ProcessIdentifier = kcall::pm::getpid()?;
+        let end: VirtualAddress =
+            VirtualAddress::from_raw_value(self.base.into_raw_value() + self.capacity);
+        let unreadable: bool = !self.access.is_readable();
+        if unreadable {
+            let readable: AccessPermission = AccessPermission::try_from(
+                u8::from(self.access) | u8::from(AccessPermission::RDONLY),
+            )?;
+            protect_range(pid, self.base, end, readable)?;
+        }
+
+        // SAFETY: the following unsafe block is safe because:
+        // - Both segments own their pages, which are mapped, so the source is valid for reads, and
+        //   the destination for writes, of `self.capacity` bytes.
+        // - Bytes have no alignment requirement.
+        // - The regions do not overlap, because each mapped page is owned by a single segment.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.base.into_raw_value() as *const u8,
+                dst.base.into_raw_value() as *mut u8,
+                self.capacity,
+            );
+        }
+
+        if unreadable {
+            protect_range(pid, self.base, end, self.access)?;
+        }
+
+        if dst.access != self.access {
+            dst.set_protection(self.access)?;
+        }
+
+        Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Grows the memory segment in place, by mapping zeroed pages right past its end, with its
+    /// protection.
+    ///
+    /// # Parameters
+    ///
+    /// - `size`: Number of bytes by which the segment grows, which is a multiple of the page size.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns empty. On failure, it returns an `Error` indicating the
+    /// reason for the failure, and the segment is left unchanged.
+    ///
+    pub fn grow(&mut self, size: usize) -> Result<(), Error> {
+        // Check if size is not a non-zero multiple of the page size, or if the segment would wrap.
+        let start: usize = self.base.into_raw_value() + self.capacity;
+        let end: usize = match start.checked_add(size) {
+            Some(end) if size != 0 && size.is_multiple_of(PAGE_SIZE) => end,
+            _ => {
+                let reason: &str = "invalid size";
+                ::syslog::warn!("grow(): {reason} (base={:?}, size={size})", self.base);
+                return Err(Error::new(ErrorCode::InvalidArgument, reason));
+            },
+        };
+
+        // Resolve the owning pid; see new() for the rationale.
+        let pid: ProcessIdentifier = kcall::pm::getpid()?;
+        map_range(
+            pid,
+            VirtualAddress::from_raw_value(start),
+            VirtualAddress::from_raw_value(end),
+            self.access,
+        )?;
+        self.capacity += size;
+
+        Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
     /// Changes protection of the memory segment.
     ///
     /// # Parameters
@@ -266,6 +389,35 @@ impl MemorySegment {
             self.base,
             VirtualAddress::from_raw_value(self.base.into_raw_value() + self.capacity),
             prot,
+        )?;
+        self.access = prot;
+
+        Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Unmaps the pages of the memory segment, as dropping it does. Unlike dropping it, this
+    /// reports whether every page was unmapped, so that the caller can release the range of the
+    /// segment only when none of its pages is still mapped.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns empty. On failure, it returns an `Error` indicating the
+    /// reason for the failure, and some pages of the segment may still be mapped.
+    ///
+    pub fn unmap(self) -> Result<(), Error> {
+        // The pages are unmapped here, so dropping the segment must not unmap them again.
+        let segment: ManuallyDrop<MemorySegment> = ManuallyDrop::new(self);
+
+        // Resolve the owning pid; see new() for the rationale.
+        let pid: ProcessIdentifier = kcall::pm::getpid()?;
+
+        unmap_range(
+            pid,
+            segment.base,
+            VirtualAddress::from_raw_value(segment.base.into_raw_value() + segment.capacity),
         )
     }
 }

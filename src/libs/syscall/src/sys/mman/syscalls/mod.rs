@@ -39,6 +39,7 @@ pub mod madvise;
 pub mod mlock;
 pub mod mmap;
 pub mod mprotect;
+pub mod mremap;
 pub mod msync;
 pub mod munlock;
 pub mod munmap;
@@ -55,8 +56,8 @@ pub use ::sysalloc::vaddr::reserve as mmap_reserve;
 //==================================================================================================
 
 /// Map of memory segments that are currently mapped, keyed by base address. Segments do not
-/// overlap, and each page that `mmap()` mapped and that is not unmapped yet is owned by exactly one
-/// segment. Lock it with [`lock_segments()`].
+/// overlap, and each page that `mmap()` or `mremap()` mapped and that is not unmapped yet is owned
+/// by exactly one segment. Lock it with [`lock_segments()`].
 static MMAP_SEGMENTS: Lazy<Mutex<BTreeMap<VirtualAddress, MemorySegment>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 

@@ -12,6 +12,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -84,6 +85,24 @@ static bool access_faults(volatile unsigned char *addr, bool write)
 
     // Nanvix reaps a process that a fault kills as if it exited with status EINTR.
     return (WIFSIGNALED(status) || (WIFEXITED(status) && (WEXITSTATUS(status) == EINTR)));
+}
+
+// Asserts that every byte of a page of a test mapping is zero.
+static void assert_page_zeroed(const unsigned char *ptr, size_t page)
+{
+    const unsigned char *base = ptr + page * page_size();
+    for (size_t i = 0; i < page_size(); ++i) {
+        assert(base[i] == 0);
+    }
+}
+
+// Asserts that a call to `mremap()` fails with an error number.
+static void assert_mremap_fails(void *old_address, size_t old_size, size_t new_size, int flags,
+                                int error)
+{
+    errno = 0;
+    assert(mremap(old_address, old_size, new_size, flags) == MAP_FAILED);
+    assert(errno == error);
 }
 
 //==================================================================================================
@@ -197,6 +216,114 @@ void test_mprotect_partial(void)
         errno = 0;
         assert(mprotect(ptr, 3 * psize, PROT_READ) == -1);
         assert(errno == ENOMEM);
+        assert_page_writable(ptr, 0);
+        assert_page_writable(ptr, 2);
+        assert(munmap(ptr, 3 * psize) == 0);
+    }
+
+    fprintf(stderr, "passed\n");
+}
+
+// Tests whether `mremap()` shrinks and grows a mapping in place, or moves it, and rejects what it
+// cannot resize, leaving mappings unchanged.
+void test_mremap(void)
+{
+    fprintf(stderr, "testing mremap() ... ");
+
+    const size_t psize = page_size();
+
+    // Shrinking a mapping unmaps its pages past the new size and keeps the others. Growing it back
+    // maps zeroed pages in place, because the pages that it unmapped are free.
+    {
+        unsigned char *ptr = map_pages(4);
+        assert(mremap(ptr, 4 * psize, 2 * psize, 0) == ptr);
+        assert_page_writable(ptr, 1);
+        assert(access_faults(ptr + 2 * psize, false));
+        assert(access_faults(ptr + 4 * psize - 1, false));
+        assert(mremap(ptr, 2 * psize, 4 * psize, 0) == ptr);
+        assert_page_writable(ptr, 0);
+        assert_page_zeroed(ptr, 2);
+        assert_page_zeroed(ptr, 3);
+        memset(ptr + 2 * psize, 0, 2 * psize);
+        assert(munmap(ptr, 4 * psize) == 0);
+    }
+
+    // Growing a mapping in place gives the new pages the protection of its last page. Sizes are
+    // rounded up to whole pages, so resizing to the same number of pages changes nothing.
+    {
+        unsigned char *ptr = map_pages(3);
+        assert(mprotect(ptr + psize, psize, PROT_READ) == 0);
+        assert(mremap(ptr, 3 * psize, 2 * psize - 1, 0) == ptr);
+        assert(mremap(ptr, 2 * psize, 3 * psize, 0) == ptr);
+        assert(mremap(ptr, 3 * psize - 1, 3 * psize, MREMAP_MAYMOVE) == ptr);
+        assert_page_writable(ptr, 0);
+        assert_page_intact(ptr, 1);
+        assert_page_zeroed(ptr, 2);
+        assert(access_faults(ptr + 2 * psize, true));
+        assert(mprotect(ptr + 2 * psize, psize, PROT_READ | PROT_WRITE) == 0);
+        memset(ptr + 2 * psize, 0, psize);
+        assert(munmap(ptr, 3 * psize) == 0);
+    }
+
+    // A range that ends inside a mapping cannot grow in place, so it moves. Its pages keep their
+    // contents and protection, the pages that grew are zeroed, with the protection of its last
+    // page, and its old pages are unmapped. The rest of the mapping stays in place.
+    {
+        unsigned char *ptr = map_pages(4);
+        assert(mprotect(ptr + psize, psize, PROT_READ) == 0);
+        unsigned char *moved = mremap(ptr, 3 * psize, 5 * psize, MREMAP_MAYMOVE);
+        assert((moved != MAP_FAILED) && (moved != ptr));
+        assert_page_writable(moved, 0);
+        assert_page_intact(moved, 1);
+        assert(access_faults(moved + psize, true));
+        assert_page_writable(moved, 2);
+        assert_page_zeroed(moved, 3);
+        assert_page_zeroed(moved, 4);
+        memset(moved + 3 * psize, 0, 2 * psize);
+        assert(access_faults(ptr, false));
+        assert(access_faults(ptr + 3 * psize - 1, false));
+        assert_page_writable(ptr, 3);
+        assert(munmap(moved, 5 * psize) == 0);
+        assert(munmap(ptr + 3 * psize, psize) == 0);
+    }
+
+    // A mapping that cannot be accessed keeps its contents and protection when it moves.
+    {
+        unsigned char *ptr = map_pages(2);
+        assert(mprotect(ptr, psize, PROT_NONE) == 0);
+        unsigned char *moved = mremap(ptr, psize, 2 * psize, MREMAP_MAYMOVE);
+        assert((moved != MAP_FAILED) && (moved != ptr));
+        assert(access_faults(moved, true));
+        assert(access_faults(moved + psize, true));
+        assert(mprotect(moved, 2 * psize, PROT_READ) == 0);
+        assert_page_intact(moved, 0);
+        assert_page_zeroed(moved, 1);
+        assert(munmap(moved, 2 * psize) == 0);
+        assert(munmap(ptr + psize, psize) == 0);
+    }
+
+    // Growing a range that ends inside a mapping without moving it, misaligned addresses, sizes of
+    // zero, unsupported flags, and ranges with pages that `mmap()` did not map, or that are
+    // unmapped, are rejected.
+    {
+        unsigned char *ptr = map_pages(3);
+        assert_mremap_fails(ptr, psize, 2 * psize, 0, ENOMEM);
+        assert_mremap_fails(ptr + 1, psize, 2 * psize, MREMAP_MAYMOVE, EINVAL);
+        assert_mremap_fails(ptr, 0, psize, MREMAP_MAYMOVE, EINVAL);
+        assert_mremap_fails(ptr, psize, 0, MREMAP_MAYMOVE, EINVAL);
+        assert_mremap_fails(ptr, psize, 2 * psize, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, EINVAL);
+        assert_mremap_fails(ptr, psize, 2 * psize, MREMAP_MAYMOVE | 0x8, EINVAL);
+        errno = 0;
+        void *fixed = mremap(ptr, psize, psize, MREMAP_MAYMOVE | MREMAP_FIXED, ptr + 4 * psize);
+        assert((fixed == MAP_FAILED) && (errno == EINVAL));
+
+        void *heap = aligned_alloc(psize, psize);
+        assert(heap != NULL);
+        assert_mremap_fails(heap, psize, 2 * psize, MREMAP_MAYMOVE, EFAULT);
+        free(heap);
+        assert(munmap(ptr + psize, psize) == 0);
+        assert_mremap_fails(ptr, 3 * psize, 4 * psize, MREMAP_MAYMOVE, EFAULT);
+        assert_mremap_fails(ptr + psize, psize, psize, MREMAP_MAYMOVE, EFAULT);
         assert_page_writable(ptr, 0);
         assert_page_writable(ptr, 2);
         assert(munmap(ptr, 3 * psize) == 0);

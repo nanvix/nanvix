@@ -11,6 +11,8 @@ pub mod mmap;
 #[cfg(feature = "syscall")]
 pub mod mprotect;
 #[cfg(feature = "syscall")]
+pub mod mremap;
+#[cfg(feature = "syscall")]
 pub mod munmap;
 
 // `madvise()`, `mlock()`, `mlockall()`, `msync()`, `munlock()`, and `munlockall()` are no-ops after

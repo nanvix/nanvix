@@ -8,7 +8,7 @@
 file = "sys/mman.h"
 brief = "Memory management declarations."
 description = """
-Declares the memory-mapping protection and flag constants and the mmap/munmap
+Declares the memory-mapping protection and flag constants and the mmap/munmap/mremap
 interfaces. Constants mirror the Rust definitions in the sysapi crate
 (sys_mman.rs)."""
 includes = ["sys/types.h"]
@@ -119,17 +119,33 @@ c_value = "0x2"
 comment = "Lock all pages mapped in the future."
 
 [[rust_constants]]
+path = "sys_mman::mremap_flags::MREMAP_MAYMOVE"
+c_value = "0x1"
+comment = "Allow the mapping to move."
+
+[[rust_constants]]
+path = "sys_mman::mremap_flags::MREMAP_FIXED"
+c_value = "0x2"
+comment = "Move the mapping to a given address."
+
+[[rust_constants]]
+path = "sys_mman::mremap_flags::MREMAP_DONTUNMAP"
+c_value = "0x4"
+comment = "Keep the old mapping after moving it."
+
+[[rust_constants]]
 path = "sys_mman::MAP_FAILED"
 c_declaration = "\n/** @brief Returned by mmap() on failure. */\n#define MAP_FAILED ((void *)-1)"
 no_comment = true
 
 [[sections]]
 title = "Memory Mapping"
-functions = ["mmap", "munmap"]
+functions = ["mmap", "munmap", "mremap"]
 
 [overrides]
 mmap = "extern void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset);"
 munmap = "extern int munmap(void *addr, size_t length);"
+mremap = "extern void *mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...);"
 mprotect = "extern int mprotect(void *addr, size_t length, int prot);"
 mlock = "extern int mlock(const void *addr, size_t len);"
 munlock = "extern int munlock(const void *addr, size_t len);"

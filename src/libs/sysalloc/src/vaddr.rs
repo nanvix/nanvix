@@ -168,9 +168,55 @@ pub fn reserve(length: usize) -> Result<VirtualAddress, Error> {
 ///
 /// # Description
 ///
-/// Releases a block of virtual address space that [`reserve()`] returned, so that later
-/// reservations can reuse it. The block may span several reservations, or part of one. None of its
-/// pages may be mapped, because the next owner of the block expects to map them.
+/// Reserves a given block of virtual address space from the unified mmap region without mapping any
+/// physical pages, for example to grow a reservation in place. The block must not be reserved.
+///
+/// # Parameters
+///
+/// - `base`: Base address of the block. Must be page-aligned.
+/// - `length`: Size of the block in bytes (will be page-aligned upward).
+///
+/// # Returns
+///
+/// On success, this function returns empty. On failure, it returns an [`Error`] indicating the
+/// reason for the failure, and nothing is reserved.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: `base` is not page-aligned, or `length` is zero.
+/// - [`ErrorCode::OutOfMemory`]: part of the block is reserved or lies outside of the region, or
+///   too many disjoint ranges are free to keep track of the rest of a free range.
+/// - Any error of the kernel call that blocks signals while the allocator is locked.
+///
+pub fn reserve_at(base: VirtualAddress, length: usize) -> Result<(), Error> {
+    // Check if the base address is page-aligned, and align up length to page size, as reserve()
+    // does.
+    let length: usize = match mm::align_up(length, PAGE_ALIGNMENT) {
+        Some(length) if length != 0 && base.is_aligned(PAGE_ALIGNMENT) => length,
+        _ => {
+            let reason: &str = "unaligned base address or invalid length";
+            ::syslog::warn!("vaddr::reserve_at(): {reason} (base={base:?}, length={length})");
+            return Err(Error::new(ErrorCode::InvalidArgument, reason));
+        },
+    };
+
+    let result: Result<(), RangeAllocatorError> =
+        with_allocator(|allocator| allocator.allocate_at(base.into_raw_value(), length))?;
+    result.map_err(|error| {
+        let reason: &str = "virtual address space is not free";
+        ::syslog::warn!(
+            "vaddr::reserve_at(): {reason} (base={base:?}, length={length}, error={error:?})"
+        );
+        Error::new(ErrorCode::OutOfMemory, reason)
+    })
+}
+
+///
+/// # Description
+///
+/// Releases a block of virtual address space that [`reserve()`] or [`reserve_at()`] reserved, so
+/// that later reservations can reuse it. The block may span several reservations, or part of one.
+/// None of its pages may be mapped, because the next owner of the block expects to map them.
 ///
 /// # Parameters
 ///
