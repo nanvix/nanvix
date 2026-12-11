@@ -145,6 +145,16 @@ pub enum KcallNumber {
     GetChildrenCpuTime = KcallNumber::NR_GET_CHILDREN_CPU_TIME_SYSCALL,
     /// Adds the CPU time of a terminated child to the process that waited for it.
     AddChildrenCpuTime = KcallNumber::NR_ADD_CHILDREN_CPU_TIME_SYSCALL,
+    /// Creates a per-process timer.
+    TimerCreate = KcallNumber::NR_TIMER_CREATE_SYSCALL,
+    /// Arms or disarms a per-process timer.
+    TimerSettime = KcallNumber::NR_TIMER_SETTIME_SYSCALL,
+    /// Gets the time until the next expiration of a per-process timer and its period.
+    TimerGettime = KcallNumber::NR_TIMER_GETTIME_SYSCALL,
+    /// Deletes a per-process timer.
+    TimerDelete = KcallNumber::NR_TIMER_DELETE_SYSCALL,
+    /// Gets the overrun count of a per-process timer.
+    TimerGetoverrun = KcallNumber::NR_TIMER_GETOVERRUN_SYSCALL,
     /// Invalid kernel call.
     Invalid = KcallNumber::NR_INVALID_SYSCALL,
 }
@@ -207,6 +217,11 @@ impl KcallNumber {
     const NR_GET_THREAD_CPU_TIME_SYSCALL: u32 = 53;
     const NR_GET_CHILDREN_CPU_TIME_SYSCALL: u32 = 54;
     const NR_ADD_CHILDREN_CPU_TIME_SYSCALL: u32 = 55;
+    const NR_TIMER_CREATE_SYSCALL: u32 = 56;
+    const NR_TIMER_SETTIME_SYSCALL: u32 = 57;
+    const NR_TIMER_GETTIME_SYSCALL: u32 = 58;
+    const NR_TIMER_DELETE_SYSCALL: u32 = 59;
+    const NR_TIMER_GETOVERRUN_SYSCALL: u32 = 60;
     const NR_INVALID_SYSCALL: u32 = u32::MAX;
 }
 
@@ -270,6 +285,11 @@ impl From<u32> for KcallNumber {
             Self::NR_GET_THREAD_CPU_TIME_SYSCALL => KcallNumber::GetThreadCpuTime,
             Self::NR_GET_CHILDREN_CPU_TIME_SYSCALL => KcallNumber::GetChildrenCpuTime,
             Self::NR_ADD_CHILDREN_CPU_TIME_SYSCALL => KcallNumber::AddChildrenCpuTime,
+            Self::NR_TIMER_CREATE_SYSCALL => KcallNumber::TimerCreate,
+            Self::NR_TIMER_SETTIME_SYSCALL => KcallNumber::TimerSettime,
+            Self::NR_TIMER_GETTIME_SYSCALL => KcallNumber::TimerGettime,
+            Self::NR_TIMER_DELETE_SYSCALL => KcallNumber::TimerDelete,
+            Self::NR_TIMER_GETOVERRUN_SYSCALL => KcallNumber::TimerGetoverrun,
             _ => KcallNumber::Invalid,
         }
     }
@@ -335,6 +355,11 @@ impl From<KcallNumber> for u32 {
             KcallNumber::GetThreadCpuTime => KcallNumber::NR_GET_THREAD_CPU_TIME_SYSCALL,
             KcallNumber::GetChildrenCpuTime => KcallNumber::NR_GET_CHILDREN_CPU_TIME_SYSCALL,
             KcallNumber::AddChildrenCpuTime => KcallNumber::NR_ADD_CHILDREN_CPU_TIME_SYSCALL,
+            KcallNumber::TimerCreate => KcallNumber::NR_TIMER_CREATE_SYSCALL,
+            KcallNumber::TimerSettime => KcallNumber::NR_TIMER_SETTIME_SYSCALL,
+            KcallNumber::TimerGettime => KcallNumber::NR_TIMER_GETTIME_SYSCALL,
+            KcallNumber::TimerDelete => KcallNumber::NR_TIMER_DELETE_SYSCALL,
+            KcallNumber::TimerGetoverrun => KcallNumber::NR_TIMER_GETOVERRUN_SYSCALL,
             KcallNumber::Invalid => KcallNumber::NR_INVALID_SYSCALL,
         }
     }

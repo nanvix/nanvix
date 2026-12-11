@@ -5,8 +5,6 @@
 // Modules
 //==================================================================================================
 
-// TODO (#2854): Remove this lint allowance once the timer kernel calls use the timer table.
-#[allow(dead_code)]
 mod timer;
 
 //==================================================================================================
@@ -64,9 +62,8 @@ use ::sys::{
 
 #[cfg(feature = "test")]
 pub(super) use timer::test as timer_test;
-#[cfg(feature = "test")]
-pub(crate) use timer::TimerClock;
 pub use timer::{
+    TimerClock,
     TimerNow,
     TimerTable,
 };
@@ -632,8 +629,6 @@ impl SignalControl {
     ///
     /// A reference to the [`TimerTable`] of the process.
     ///
-    // TODO (#2854): Remove this lint allowance once the timer kernel calls use the timer table.
-    #[allow(dead_code)]
     pub fn timers(&self) -> &TimerTable {
         &self.timers
     }
@@ -647,8 +642,6 @@ impl SignalControl {
     ///
     /// A mutable reference to the [`TimerTable`] of the process.
     ///
-    // TODO (#2854): Remove this lint allowance once the timer kernel calls use the timer table.
-    #[allow(dead_code)]
     pub fn timers_mut(&mut self) -> &mut TimerTable {
         &mut self.timers
     }

@@ -2,10 +2,23 @@
 // Licensed under the MIT License.
 
 //==================================================================================================
+// Modules
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;
+
+//==================================================================================================
 // Imports
 //==================================================================================================
 
-use crate::time::SystemTime;
+use crate::{
+    error::{
+        Error,
+        ErrorCode,
+    },
+    time::SystemTime,
+};
 use ::core::mem;
 use ::sysapi::signal::sigval;
 
@@ -76,4 +89,62 @@ pub struct TimerSpec {
     /// Time until the next expiration, or zero for a disarmed timer. When `timer_settime()` is
     /// given [`TIMER_ABSTIME`], this is the time of the clock at which the timer expires instead.
     pub value: SystemTime,
+}
+
+///
+/// # Description
+///
+/// Setting of a per-process timer in the form that the `timer_settime()` and `timer_gettime()`
+/// kernel calls copy between kernel and user memory. Unlike a [`TimerSpec`], whose times leave
+/// padding on some targets, it has no padding, so that copying it to user space exposes no
+/// uninitialized kernel memory.
+///
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct RawTimerSpec {
+    /// Seconds of the interval.
+    interval_seconds: u64,
+    /// Seconds of the value.
+    value_seconds: u64,
+    /// Nanoseconds of the interval.
+    interval_nanoseconds: u32,
+    /// Nanoseconds of the value.
+    value_nanoseconds: u32,
+}
+
+// The size of a raw setting is the sum of the sizes of its fields, so it has no padding.
+::static_assert::assert_eq_size!(
+    RawTimerSpec,
+    2 * mem::size_of::<u64>() + 2 * mem::size_of::<u32>()
+);
+
+//==================================================================================================
+// Implementations
+//==================================================================================================
+
+impl From<&TimerSpec> for RawTimerSpec {
+    fn from(setting: &TimerSpec) -> Self {
+        Self {
+            interval_seconds: setting.interval.seconds(),
+            value_seconds: setting.value.seconds(),
+            interval_nanoseconds: setting.interval.nanoseconds(),
+            value_nanoseconds: setting.value.nanoseconds(),
+        }
+    }
+}
+
+impl TryFrom<RawTimerSpec> for TimerSpec {
+    type Error = Error;
+
+    /// Converts a raw setting, failing with [`ErrorCode::InvalidArgument`] if one of its times has
+    /// a number of nanoseconds outside `[0, 1_000_000_000)`.
+    fn try_from(setting: RawTimerSpec) -> Result<Self, Self::Error> {
+        match (
+            SystemTime::new(setting.interval_seconds, setting.interval_nanoseconds),
+            SystemTime::new(setting.value_seconds, setting.value_nanoseconds),
+        ) {
+            (Some(interval), Some(value)) => Ok(Self { interval, value }),
+            _ => Err(Error::new(ErrorCode::InvalidArgument, "invalid timer setting")),
+        }
+    }
 }

@@ -253,6 +253,13 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
         KcallNumber::Alarm => pm::alarm(pid, arg0),
         KcallNumber::Sigcheckpoint => pm::sigcheckpoint(pid, tid, arg0, arg1),
 
+        // Per-process timer kernel calls.
+        KcallNumber::TimerCreate => pm::timer_create(pid, arg0, arg1),
+        KcallNumber::TimerSettime => pm::timer_settime(pid, arg0, arg1, arg2, arg3),
+        KcallNumber::TimerGettime => pm::timer_gettime(pid, arg0, arg1),
+        KcallNumber::TimerDelete => pm::timer_delete(pid, arg0),
+        KcallNumber::TimerGetoverrun => pm::timer_getoverrun(pid, arg0),
+
         // Unknown kernel call.
         _ => {
             error!("invalid kernel call (number={})", number);

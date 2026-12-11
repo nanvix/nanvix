@@ -74,6 +74,7 @@ pub use sync::{
 pub use thread_create_args::ThreadCreateArgs;
 pub use tid::ThreadIdentifier;
 pub use timer::{
+    RawTimerSpec,
     TimerEvent,
     TimerSpec,
     CLOCK_MONOTONIC,

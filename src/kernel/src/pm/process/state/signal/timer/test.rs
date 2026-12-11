@@ -25,6 +25,8 @@ use ::sys::{
         SigSet,
         TimerEvent,
         TimerSpec,
+        SIGALRM,
+        SIGEV_NONE,
         SIGEV_SIGNAL,
         SIGEV_THREAD,
         SIGUSR1,
@@ -169,6 +171,161 @@ fn test_create_rejects_invalid_notification() -> bool {
 ///
 /// # Description
 ///
+/// The default notification posts `SIGALRM` with the identifier of the timer as its value.
+///
+fn test_default_notification_posts_sigalrm() -> bool {
+    let mut table: TimerTable = TimerTable::default();
+    let Ok(id) = table.create(TimerClock::Realtime, None) else {
+        error!("failed to create a timer");
+        return false;
+    };
+    if table.set(id, true, &spec(0, 500), &now(1000, 10)).is_err()
+        || table.expire(&now(1000, 10), 0, none_ignored) != bit(SIGALRM)
+        || table.take_notification(SIGALRM) != (usize::try_from(id).ok(), false)
+    {
+        error!("the default notification did not post SIGALRM with the identifier of the timer");
+        return false;
+    }
+    true
+}
+
+///
+/// # Description
+///
+/// A timer set relative to the current time runs on the monotonic clock: it keeps its remaining
+/// time when the wall clock jumps forward, fires once, and the delivery of its signal reports its
+/// value.
+///
+fn test_relative_timer_keeps_remaining_time() -> bool {
+    let mut table: TimerTable = TimerTable::default();
+    let Ok(id) = table.create(TimerClock::Realtime, Some(&signal_event(SIGUSR1, 0x1234))) else {
+        error!("failed to create a timer");
+        return false;
+    };
+    if table.set(id, false, &spec(0, 10), &now(1000, 100)).ok() != Some(spec(0, 0)) {
+        error!("failed to arm a disarmed timer");
+        return false;
+    }
+
+    // A snapshot restore moves the wall clock forward, but not the monotonic clock.
+    let restored: TimerNow = now(5000, 104);
+    if table.expire(&restored, 0, none_ignored) != 0
+        || table.get(id, &restored).ok() != Some(spec(0, 6))
+    {
+        error!("a relative timer did not keep its remaining time across a wall-clock jump");
+        return false;
+    }
+
+    let due: TimerNow = now(5006, 110);
+    if table.expire(&due, 0, none_ignored) != bit(SIGUSR1)
+        || table.expire(&due, bit(SIGUSR1), none_ignored) != 0
+        || table.get(id, &due).ok() != Some(spec(0, 0))
+    {
+        error!("a one-shot timer did not fire exactly once");
+        return false;
+    }
+    if table.pending_signals() != bit(SIGUSR1)
+        || table.take_notification(SIGUSR1) != (Some(0x1234), false)
+        || table.take_notification(SIGUSR1) != (None, false)
+        || table.pending_signals() != 0
+        || table.overrun(id).ok() != Some(0)
+    {
+        error!("the delivery of a timer signal was not attributed to its timer");
+        return false;
+    }
+    true
+}
+
+///
+/// # Description
+///
+/// A timer set to an absolute time compares it against its own clock: the wall clock for a
+/// `CLOCK_REALTIME` timer and the monotonic clock for a `CLOCK_MONOTONIC` timer. A timer without
+/// notification posts nothing.
+///
+fn test_absolute_timers_use_their_clock() -> bool {
+    let mut table: TimerTable = TimerTable::default();
+    let silent: TimerEvent = TimerEvent {
+        notify: SIGEV_NONE,
+        signo: 0,
+        value: 0,
+    };
+    let (Ok(realtime), Ok(monotonic)) = (
+        table.create(TimerClock::Realtime, Some(&silent)),
+        table.create(TimerClock::Monotonic, Some(&silent)),
+    ) else {
+        error!("failed to create timers");
+        return false;
+    };
+    let start: TimerNow = now(1000, 100);
+    if table.set(realtime, true, &spec(0, 1010), &start).is_err()
+        || table.set(monotonic, true, &spec(0, 110), &start).is_err()
+        || table.get(realtime, &start).ok() != Some(spec(0, 10))
+        || table.get(monotonic, &start).ok() != Some(spec(0, 10))
+    {
+        error!("failed to arm timers at absolute times");
+        return false;
+    }
+
+    let restored: TimerNow = now(5000, 102);
+    if table.expire(&restored, 0, none_ignored) != 0 || table.pending_signals() != 0 {
+        error!("a timer without notification posted a signal");
+        return false;
+    }
+    if table.get(realtime, &restored).ok() != Some(spec(0, 0))
+        || table.get(monotonic, &restored).ok() != Some(spec(0, 8))
+    {
+        error!("an absolute timer was not measured against its own clock");
+        return false;
+    }
+    true
+}
+
+///
+/// # Description
+///
+/// A periodic timer reloads with its interval, and the expirations that elapse while its
+/// notification awaits delivery count as overruns, which the delivery records.
+///
+fn test_periodic_timer_counts_overruns() -> bool {
+    let mut table: TimerTable = TimerTable::default();
+    let Ok(id) = table.create(TimerClock::Monotonic, Some(&signal_event(SIGUSR1, 7))) else {
+        error!("failed to create a timer");
+        return false;
+    };
+    if table.set(id, false, &spec(2, 5), &now(0, 100)).is_err() {
+        error!("failed to arm a periodic timer");
+        return false;
+    }
+
+    // The first expiration, at 105, queues a notification; the next ones, at 107 and 109, overrun.
+    if table.expire(&now(0, 105), 0, none_ignored) != bit(SIGUSR1)
+        || table.expire(&now(0, 109), bit(SIGUSR1), none_ignored) != bit(SIGUSR1)
+        || table.get(id, &now(0, 109)).ok() != Some(spec(2, 2))
+    {
+        error!("a periodic timer did not reload with its interval");
+        return false;
+    }
+    if table.take_notification(SIGUSR1) != (Some(7), false) || table.overrun(id).ok() != Some(2) {
+        error!("the overruns of a periodic timer were not recorded at delivery");
+        return false;
+    }
+
+    // Once the notification is delivered, a late expiration queues another one, with the missed
+    // expirations as overruns: 111, 113, and 115 elapse.
+    if table.expire(&now(0, 115), 0, none_ignored) != bit(SIGUSR1)
+        || table.take_notification(SIGUSR1) != (Some(7), false)
+        || table.overrun(id).ok() != Some(2)
+    {
+        error!("a late periodic expiration did not count the missed expirations");
+        return false;
+    }
+    true
+}
+
+///
+/// # Description
+///
 /// Timers that share a signal queue a notification each, which are delivered oldest first, after an
 /// instance of another source that was pending before them, and each timer counts its own
 /// overruns.
@@ -207,6 +364,38 @@ fn test_timers_share_signal() -> bool {
         || table.take_notification(SIGUSR1) != (Some(1), false)
     {
         error!("a notification was delivered before an older instance of its signal");
+        return false;
+    }
+    true
+}
+
+///
+/// # Description
+///
+/// Disarming a timer returns its previous setting, keeps its interval as its reload value, and
+/// stops its expirations. A timer whose signal is ignored still generates it, but queues no
+/// notification.
+///
+fn test_disarm_and_ignored_signal() -> bool {
+    let mut table: TimerTable = TimerTable::default();
+    let Ok(id) = table.create(TimerClock::Monotonic, Some(&signal_event(SIGUSR1, 0))) else {
+        error!("failed to create a timer");
+        return false;
+    };
+    if table.set(id, false, &spec(1, 3), &now(0, 10)).is_err()
+        || table.set(id, false, &spec(1, 0), &now(0, 11)).ok() != Some(spec(1, 2))
+        || table.get(id, &now(0, 20)).ok() != Some(spec(1, 0))
+        || table.expire(&now(0, 20), 0, none_ignored) != 0
+    {
+        error!("disarming a timer failed");
+        return false;
+    }
+    if table.set(id, false, &spec(0, 1), &now(0, 20)).is_err()
+        || table.expire(&now(0, 21), 0, |_| true) != bit(SIGUSR1)
+        || table.pending_signals() != 0
+        || table.get(id, &now(0, 21)).ok() != Some(spec(0, 0))
+    {
+        error!("a timer queued a notification of an ignored signal");
         return false;
     }
     true
@@ -365,7 +554,12 @@ pub(crate) fn test() -> bool {
     let mut passed: bool = true;
     passed &= run_test!(test_create_assigns_lowest_free_identifier);
     passed &= run_test!(test_create_rejects_invalid_notification);
+    passed &= run_test!(test_default_notification_posts_sigalrm);
+    passed &= run_test!(test_relative_timer_keeps_remaining_time);
+    passed &= run_test!(test_absolute_timers_use_their_clock);
+    passed &= run_test!(test_periodic_timer_counts_overruns);
     passed &= run_test!(test_timers_share_signal);
+    passed &= run_test!(test_disarm_and_ignored_signal);
     passed &= run_test!(test_set_rejects_invalid_setting);
     passed &= run_test!(test_signal_control_queues_notifications);
     passed &= run_test!(test_fork_and_exec_drop_posix_timers);
