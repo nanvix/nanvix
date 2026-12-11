@@ -14,6 +14,7 @@ A violation is identified by a canonical *key* and carries a *value* (a count). 
     R4 <path>                          executable doc-test blocks
     R5 <path> <kind>                   test file outside its designated location
     R6 <path> <kind>                   end-to-end manifest outside `test/`
+    R7 <path> crate <name>             guest library whose unit tests the build never runs
 
 Only seams (R3) can be allowlisted. An allowlist line is the key, followed by `x<N>` when the seam
 occurs N times.

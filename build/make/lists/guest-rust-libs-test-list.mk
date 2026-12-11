@@ -3,8 +3,9 @@
 
 # Guest Rust library crates that are also linted and tested for the host with the
 # `std` feature (a subset of ALL_GUEST_RUST_LIBS): crates that carry host unit
-# tests, and crates that host crates use with `std`. One entry per line to
-# minimize merge conflicts.
+# tests, and crates that host crates use with `std`. test-layout-check fails on
+# a guest library with unit tests that is neither here nor in ALL_HOST_RUST_LIBS.
+# One entry per line to minimize merge conflicts.
 ALL_GUEST_RUST_LIBS_TEST_LIST := \
 	arch \
 	bitmap \
@@ -35,6 +36,7 @@ ALL_GUEST_RUST_LIBS_TEST_LIST := \
 	libc_locale \
 	libc_math \
 	libc_mntent \
+	libc_pwd \
 	libc_regex \
 	libc_setjmp \
 	libc_signal \

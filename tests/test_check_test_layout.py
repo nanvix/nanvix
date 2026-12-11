@@ -537,6 +537,53 @@ class TestRules(RepoCase):
         self.assertEqual(self.rules(), ["R0"])
 
 
+class TestUntestedLibraries(RepoCase):
+    """Tests for rule R7."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write(
+            "build/make/lists/guest-rust-libs.mk",
+            "ALL_GUEST_RUST_LIBS := \\\n\ta \\\n\tb\n",
+        )
+        self.write("crates/a/src/lib.rs", "pub fn f() {}\n#[cfg(test)]\nmod tests;\n")
+        self.write("crates/a/src/tests.rs", "#[test]\nfn t() {}\n")
+
+    def test_unlisted_library_is_flagged(self) -> None:
+        """R7: the unit tests of a guest library in no test list never run."""
+        findings = self.check().findings
+        self.assertEqual(
+            [(f.rule, f.path, f.line) for f in findings],
+            [("R7", "crates/a/src/lib.rs", 2)],
+        )
+        self.assertIn("ALL_GUEST_RUST_LIBS_TEST_LIST", findings[0].message)
+
+    def test_library_in_the_test_list(self) -> None:
+        """A guest library in the test list of guest libraries passes."""
+        self.write(
+            "build/make/lists/guest-rust-libs-test-list.mk",
+            "ALL_GUEST_RUST_LIBS_TEST_LIST := \\\n\tb \\\n\ta\n",
+        )
+        self.assertTrue(self.check().ok, self.check().findings)
+
+    def test_library_that_is_also_a_host_library(self) -> None:
+        """A guest library that the host libraries list as well passes."""
+        self.write("Makefile", "ALL_HOST_RUST_LIBS := \\\n\tx a \\\n\ty\n")
+        self.assertTrue(self.check().ok, self.check().findings)
+
+    def test_in_kernel_tests_are_not_unit_tests(self) -> None:
+        """A module that only the in-kernel test suite builds is not a unit test."""
+        self.write("crates/a/src/lib.rs", '#[cfg(feature = "test")]\nmod tests;\n')
+        self.assertTrue(self.check().ok, self.check().findings)
+
+    def test_module_shared_with_in_kernel_tests_is_a_unit_test(self) -> None:
+        """R7: a module that unit test builds compile too is a unit test."""
+        self.write(
+            "crates/a/src/lib.rs", '#[cfg(any(test, feature = "test"))]\nmod tests;\n'
+        )
+        self.assertEqual(self.rules(), ["R7"])
+
+
 class TestAllowlist(RepoCase):
     """Tests for the allowlist as the only exception to the policy."""
 

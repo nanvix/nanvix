@@ -202,6 +202,7 @@ and makes it possible to tell, from a diff alone, whether a change touches tests
 | R4   | Doc-tests do not run code: mark the fence `text` or `ignore`, or write a real test.              |
 | R5   | Python tests live under `tests/`. C/C++ tests live under `src/tests/`.                          |
 | R6   | End-to-end test manifests (`test-*.toml`) live under `test/`.                                   |
+| R7   | A guest library (`ALL_GUEST_RUST_LIBS`) with unit tests (a `#[cfg(test)]` module) is also listed in `ALL_GUEST_RUST_LIBS_TEST_LIST` or `ALL_HOST_RUST_LIBS`, so that `run-unit-tests` runs them. |
 | R0   | A source file that the checker cannot parse (fix the file, or report a checker bug).            |
 
 A Rust file is a *test file* when it lives in a `test`/`tests` directory (or under `src/tests/`), or

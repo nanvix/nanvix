@@ -93,9 +93,10 @@ fn test_example() {
 (for example `benchmarks`) needs `#[path = "<dir>/tests/<name>.rs"]` so that it lives in a `tests`
 directory.
 
-`./z build -- test-layout-check` enforces this layout (rules R1-R6 in `doc/test.md`). It fails on
+`./z build -- test-layout-check` enforces this layout (rules R1-R7 in `doc/test.md`). It fails on
 inline `#[test]` functions or `mod tests { ... }` bodies, on test-only code that is not in a test
-file, on executable doc-tests, and on misplaced Python/C tests and e2e manifests. There is no
+file, on executable doc-tests, on misplaced Python/C tests and e2e manifests, and on guest libraries
+whose unit tests no test list runs (add them to `ALL_GUEST_RUST_LIBS_TEST_LIST`). There is no
 baseline: the only exception mechanism is `scripts/test-layout-allowlist.txt`, which holds the few
 seams (R3) that need private access and cannot move. Use `check-test-layout.py --print-allowlist`
 to get an entry, and justify it with a comment (see `doc/test.md`, "Allowlist").
