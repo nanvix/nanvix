@@ -5,10 +5,17 @@
 //!
 //! Nanvix proxies guest sockets through the host-side network daemon, so the
 //! daemon is the natural enforcement point for per-host egress policy. The types
-//! here carry a resolved IPv4/CIDR policy -- a default action plus allow and deny
-//! rules (typically forwarded by a consumer such as MXC) -- and answer the single
-//! question the daemon asks before completing a `connect()`: *is this destination
-//! permitted?*
+//! here carry a resolved policy -- a default action plus allow and deny rules,
+//! each an IPv4 address or CIDR block optionally narrowed to a transport and a
+//! port (typically forwarded by a consumer such as MXC) -- and answer the single
+//! question the daemon asks before completing a `connect()` or `sendto()`: *is
+//! this destination permitted?*
+
+//==================================================================================================
+// Imports
+//==================================================================================================
+
+use ::std::num::NonZeroU16;
 
 //==================================================================================================
 // Ipv4Cidr
@@ -74,13 +81,181 @@ impl Ipv4Cidr {
 }
 
 //==================================================================================================
+// Transport
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Transport protocol that a [`HostRule`] can name and that traffic to a destination can use.
+///
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// Transmission Control Protocol.
+    Tcp,
+    /// User Datagram Protocol.
+    Udp,
+}
+
+//==================================================================================================
+// HostRule
+//==================================================================================================
+
+///
+/// # Description
+///
+/// A host rule: an IPv4 address or CIDR block, optionally narrowed to a transport and a port.
+///
+/// The textual form is [`HostRule::SYNTAX`]:
+///
+/// | Rule                 | Matches                          |
+/// |----------------------|----------------------------------|
+/// | `10.0.0.0/8`         | every port, over every transport |
+/// | `tcp:10.0.0.0/8`     | every TCP port                   |
+/// | `tcp:127.0.0.1:8080` | TCP port 8080 only               |
+/// | `10.0.0.1:22`        | port 22, over TCP and UDP        |
+///
+/// A socket that has no ports, such as a raw socket, can reach every port over every transport.
+/// So it matches an allow rule only if the rule names neither a transport nor a port, and it
+/// matches every deny rule that covers its destination address.
+///
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostRule {
+    /// Destination addresses.
+    cidr: Ipv4Cidr,
+    /// Transport, or `None` for every transport.
+    transport: Option<Transport>,
+    /// Destination port, or `None` for every port.
+    port: Option<NonZeroU16>,
+}
+
+impl HostRule {
+    /// Textual form of a host rule: an optional transport, an IPv4 address or CIDR block, and an
+    /// optional port.
+    pub const SYNTAX: &'static str = "[tcp:|udp:]<ipv4>[/<n>][:<port>]";
+
+    ///
+    /// # Description
+    ///
+    /// Creates a host rule.
+    ///
+    /// # Parameters
+    ///
+    /// - `cidr`: Destination addresses.
+    /// - `transport`: Transport, or `None` for every transport.
+    /// - `port`: Destination port, or `None` for every port.
+    ///
+    /// # Returns
+    ///
+    /// The host rule.
+    ///
+    pub fn new(cidr: Ipv4Cidr, transport: Option<Transport>, port: Option<NonZeroU16>) -> Self {
+        Self {
+            cidr,
+            transport,
+            port,
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Parses a rule of the form [`HostRule::SYNTAX`].
+    ///
+    /// # Returns
+    ///
+    /// The parsed rule, or `None` if the transport is unknown, the address or CIDR block is
+    /// malformed, or the port is not a decimal number in `1..=65535`.
+    ///
+    pub fn parse(entry: &str) -> Option<Self> {
+        let entry: &str = entry.trim();
+        let (transport, rest): (Option<Transport>, &str) =
+            if let Some(rest) = entry.strip_prefix("tcp:") {
+                (Some(Transport::Tcp), rest)
+            } else if let Some(rest) = entry.strip_prefix("udp:") {
+                (Some(Transport::Udp), rest)
+            } else {
+                (None, entry)
+            };
+        let (cidr, port): (&str, Option<NonZeroU16>) = match rest.split_once(':') {
+            Some((cidr, port)) => (cidr, Some(parse_port(port)?)),
+            None => (rest, None),
+        };
+        Some(Self::new(Ipv4Cidr::parse(cidr)?, transport, port))
+    }
+
+    /// Returns the destination addresses of the rule.
+    pub fn cidr(&self) -> Ipv4Cidr {
+        self.cidr
+    }
+
+    /// Returns the transport of the rule, or `None` if it names every transport.
+    pub fn transport(&self) -> Option<Transport> {
+        self.transport
+    }
+
+    /// Returns the destination port of the rule, or `None` if it names every port.
+    pub fn port(&self) -> Option<NonZeroU16> {
+        self.port
+    }
+
+    /// Returns whether the rule names every port over every transport of its addresses.
+    pub fn is_address_only(&self) -> bool {
+        self.transport.is_none() && self.port.is_none()
+    }
+
+    /// Returns whether the rule, as an allow rule, permits traffic to `addr`:`port` over
+    /// `transport`, which is `None` for a socket that has no ports.
+    fn allows(&self, transport: Option<Transport>, addr: [u8; 4], port: u16) -> bool {
+        self.cidr.contains(addr)
+            && match transport {
+                Some(transport) => self.names(transport, port),
+                None => self.is_address_only(),
+            }
+    }
+
+    /// Returns whether the rule, as a deny rule, denies traffic to `addr`:`port` over
+    /// `transport`, which is `None` for a socket that has no ports.
+    fn denies(&self, transport: Option<Transport>, addr: [u8; 4], port: u16) -> bool {
+        self.cidr.contains(addr)
+            && match transport {
+                Some(transport) => self.names(transport, port),
+                None => true,
+            }
+    }
+
+    /// Returns whether the rule names `port` over `transport`.
+    fn names(&self, transport: Transport, port: u16) -> bool {
+        self.transport.is_none_or(|rule| rule == transport)
+            && self.port.is_none_or(|rule| rule.get() == port)
+    }
+}
+
+impl From<Ipv4Cidr> for HostRule {
+    /// Creates an address-only rule, which names every port over every transport.
+    fn from(cidr: Ipv4Cidr) -> Self {
+        Self::new(cidr, None, None)
+    }
+}
+
+/// Parses the port of a host rule: a decimal number in `1..=65535`.
+fn parse_port(port: &str) -> Option<NonZeroU16> {
+    let port: &str = port.trim();
+    // `u16::from_str` accepts a leading `+`, which is not part of the syntax.
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    NonZeroU16::new(port.parse::<u16>().ok()?)
+}
+
+//==================================================================================================
 // InvalidHostRule
 //==================================================================================================
 
 ///
 /// # Description
 ///
-/// Error returned when a host filter rule is not a valid IPv4 address or CIDR block.
+/// Error returned when a host filter rule is not of the form [`HostRule::SYNTAX`].
 ///
 /// Policies are built fail-closed: a single malformed rule rejects the whole policy instead of
 /// being dropped, since silently skipping a deny rule would widen egress.
@@ -100,7 +275,7 @@ impl InvalidHostRule {
 
 impl ::std::fmt::Display for InvalidHostRule {
     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        write!(f, "invalid host rule (expected IPv4 or CIDR): {}", self.entry)
+        write!(f, "invalid host rule (expected {}): {}", HostRule::SYNTAX, self.entry)
     }
 }
 
@@ -111,11 +286,11 @@ impl ::std::error::Error for InvalidHostRule {}
 ///
 /// Parses every entry in `entries`, failing on the first malformed one.
 ///
-fn parse_rules(entries: &[String]) -> Result<Vec<Ipv4Cidr>, InvalidHostRule> {
+fn parse_rules(entries: &[String]) -> Result<Vec<HostRule>, InvalidHostRule> {
     entries
         .iter()
         .map(|entry| {
-            Ipv4Cidr::parse(entry).ok_or_else(|| InvalidHostRule {
+            HostRule::parse(entry).ok_or_else(|| InvalidHostRule {
                 entry: entry.clone(),
             })
         })
@@ -151,12 +326,13 @@ pub enum HostAction {
 /// Host network egress policy applied to guest `connect()` / `sendto()` destinations.
 ///
 /// A policy composes an explicit default action with simultaneous allow and deny rule
-/// collections. Destinations are evaluated with fixed precedence:
+/// collections. Each rule names IPv4 destinations, optionally narrowed to a transport and a port
+/// (see [`HostRule`]). Destinations are evaluated with fixed precedence:
 ///
 /// 1. A destination matching any deny rule is denied.
 /// 2. Otherwise, a destination matching any allow rule is permitted.
-/// 3. Otherwise, if the DNS exception is enabled, a connection to the DNS port is permitted (see
-///    [`HostFilter::permits_connection`]).
+/// 3. Otherwise, if the DNS exception is enabled, a destination on the DNS port is permitted over
+///    TCP and UDP (see [`HostFilter::permits_endpoint`]).
 /// 4. Otherwise, the default action applies.
 ///
 /// Deny always wins, so the verdict does not depend on the order in which rules were declared,
@@ -179,16 +355,17 @@ pub struct HostFilter {
     /// Action applied to destinations that match no rule.
     default_action: HostAction,
     /// Destinations permitted unless they also match a deny rule.
-    allow: Vec<Ipv4Cidr>,
+    allow: Vec<HostRule>,
     /// Destinations that are always denied.
-    deny: Vec<Ipv4Cidr>,
-    /// Whether connections to the DNS port are permitted when no rule matches.
+    deny: Vec<HostRule>,
+    /// Whether destinations on the DNS port are permitted over TCP and UDP when no rule matches.
     allow_dns: bool,
 }
 
 impl HostFilter {
-    /// Destination port used for DNS. Connections to this port are permitted when the DNS
-    /// exception is enabled and no deny rule matches (see [`HostFilter::permits_connection`]).
+    /// Destination port used for DNS. Destinations on this port are permitted over TCP and UDP
+    /// when the DNS exception is enabled and no deny rule matches (see
+    /// [`HostFilter::permits_endpoint`]).
     const DNS_PORT: u16 = 53;
 
     ///
@@ -206,8 +383,8 @@ impl HostFilter {
     ///
     pub fn new(
         default_action: HostAction,
-        allow: Vec<Ipv4Cidr>,
-        deny: Vec<Ipv4Cidr>,
+        allow: Vec<HostRule>,
+        deny: Vec<HostRule>,
         allow_dns: bool,
     ) -> Self {
         Self {
@@ -231,16 +408,14 @@ impl HostFilter {
     ///
     /// # Description
     ///
-    /// Builds a policy from textual allow and deny rules, each an IPv4 address (`a.b.c.d`,
-    /// implicit `/32`) or CIDR block (`a.b.c.d/n`).
+    /// Builds a policy from textual allow and deny rules of the form [`HostRule::SYNTAX`].
     ///
     /// See [`HostFilter::new`] for the meaning of the parameters.
     ///
     /// # Errors
     ///
     /// Every rule is validated before the policy is built. Returns [`InvalidHostRule`] for the
-    /// first rule that is not a valid IPv4 address or CIDR block; no partially-built policy is
-    /// returned.
+    /// first malformed rule; no partially-built policy is returned.
     ///
     pub fn from_rules(
         default_action: HostAction,
@@ -248,8 +423,8 @@ impl HostFilter {
         deny: &[String],
         allow_dns: bool,
     ) -> Result<Self, InvalidHostRule> {
-        let allow: Vec<Ipv4Cidr> = parse_rules(allow)?;
-        let deny: Vec<Ipv4Cidr> = parse_rules(deny)?;
+        let allow: Vec<HostRule> = parse_rules(allow)?;
+        let deny: Vec<HostRule> = parse_rules(deny)?;
         Ok(Self::new(default_action, allow, deny, allow_dns))
     }
 
@@ -263,7 +438,7 @@ impl HostFilter {
     /// allow-all posture). `block` entries always become deny rules, so when both lists are
     /// given the result is an allowlist narrowed by explicit denies.
     ///
-    /// `exempt_dns` enables the DNS exception for the allowlist posture only; it is ignored when
+    /// `allow_dns` enables the DNS exception for the allowlist posture only; it is ignored when
     /// `allow` is empty, where the default action already permits DNS.
     ///
     /// # Errors
@@ -273,7 +448,7 @@ impl HostFilter {
     pub fn from_lists(
         allow: &[String],
         block: &[String],
-        exempt_dns: bool,
+        allow_dns: bool,
     ) -> Result<Self, InvalidHostRule> {
         let allowlist: bool = !allow.is_empty();
         let default_action: HostAction = if allowlist {
@@ -281,7 +456,7 @@ impl HostFilter {
         } else {
             HostAction::Allow
         };
-        Self::from_rules(default_action, allow, block, allowlist && exempt_dns)
+        Self::from_rules(default_action, allow, block, allowlist && allow_dns)
     }
 
     /// Returns the action applied to destinations that match no rule.
@@ -290,12 +465,12 @@ impl HostFilter {
     }
 
     /// Returns the allow rules.
-    pub fn allow_rules(&self) -> &[Ipv4Cidr] {
+    pub fn allow_rules(&self) -> &[HostRule] {
         &self.allow
     }
 
     /// Returns the deny rules.
-    pub fn deny_rules(&self) -> &[Ipv4Cidr] {
+    pub fn deny_rules(&self) -> &[HostRule] {
         &self.deny
     }
 
@@ -307,14 +482,22 @@ impl HostFilter {
     ///
     /// # Description
     ///
-    /// Evaluates the policy for `addr` (IPv4 octets) and, if known, the destination `port`.
+    /// Evaluates the policy for traffic to `addr` (IPv4 octets) and `port` over `transport`,
+    /// which is `None` for a socket that has no ports.
     ///
-    fn evaluate(&self, addr: [u8; 4], port: Option<u16>) -> HostAction {
-        if self.deny.iter().any(|c| c.contains(addr)) {
+    fn evaluate(&self, transport: Option<Transport>, addr: [u8; 4], port: u16) -> HostAction {
+        if self
+            .deny
+            .iter()
+            .any(|rule| rule.denies(transport, addr, port))
+        {
             return HostAction::Deny;
         }
-        let allowed_by_rule: bool = self.allow.iter().any(|c| c.contains(addr));
-        let allowed_as_dns: bool = self.allow_dns && port == Some(Self::DNS_PORT);
+        let allowed_by_rule: bool = self
+            .allow
+            .iter()
+            .any(|rule| rule.allows(transport, addr, port));
+        let allowed_as_dns: bool = self.allow_dns && transport.is_some() && port == Self::DNS_PORT;
         if allowed_by_rule || allowed_as_dns {
             HostAction::Allow
         } else {
@@ -322,35 +505,45 @@ impl HostFilter {
         }
     }
 
-    /// Returns whether a connection to `addr` (IPv4 octets) is permitted, ignoring the DNS
-    /// exception.
+    /// Returns whether every port of `addr` (IPv4 octets) is permitted over every transport,
+    /// ignoring the DNS exception. This is the verdict for a socket that has no ports, such as a
+    /// raw socket.
     pub fn permits(&self, addr: [u8; 4]) -> bool {
-        self.evaluate(addr, None) == HostAction::Allow
+        self.evaluate(None, addr, 0) == HostAction::Allow
+    }
+
+    /// Returns whether a TCP connection to `addr`:`port` is permitted (see
+    /// [`HostFilter::permits_endpoint`]).
+    pub fn permits_connection(&self, addr: [u8; 4], port: u16) -> bool {
+        self.permits_endpoint(Some(Transport::Tcp), addr, port)
     }
 
     ///
     /// # Description
     ///
-    /// Returns whether a connection to `addr`:`port` is permitted, applying the DNS exception on
-    /// top of [`HostFilter::permits`].
+    /// Returns whether traffic to `addr`:`port` over `transport` is permitted. `transport` is
+    /// `None` for a socket that has no ports, such as a raw socket, which can reach every port
+    /// over every transport: an allow rule permits it only if the rule names neither a transport
+    /// nor a port, and every deny rule that covers `addr` denies it.
     ///
     /// Under a deny-by-default policy the configured resolver is usually not among the allowed
     /// destinations, yet name resolution must succeed for those destinations to be reachable.
-    /// When the DNS exception is enabled, connections to the DNS port are permitted regardless
-    /// of destination IP, mirroring the always-allow `:53` rule other Nanvix consumers (e.g.
-    /// MXC's LXC and WSLC backends) install in allowlist mode.
+    /// When the DNS exception is enabled, destinations on the DNS port are permitted over TCP and
+    /// UDP regardless of destination IP, mirroring the always-allow `:53` rule other Nanvix
+    /// consumers (e.g. MXC's LXC and WSLC backends) install in allowlist mode.
     ///
     /// The exception is disabled by default and is evaluated after the deny rules, so it never
     /// overrides an explicit deny. Restricting it to specific resolver IPs is left to the
     /// caller, which can encode them as allow rules instead.
     ///
-    pub fn permits_connection(&self, addr: [u8; 4], port: u16) -> bool {
-        self.evaluate(addr, Some(port)) == HostAction::Allow
+    pub fn permits_endpoint(&self, transport: Option<Transport>, addr: [u8; 4], port: u16) -> bool {
+        self.evaluate(transport, addr, port) == HostAction::Allow
     }
 
     /// Returns `true` if this policy applies no restrictions: the default action is allow and
-    /// there are no deny rules. Used to decide whether non-IPv4 destinations, which `permits`
-    /// cannot evaluate, should be permitted.
+    /// there are no deny rules. Used to decide whether traffic that the rules cannot describe,
+    /// such as traffic of a socket other than an IPv4 one or to a destination other than an IPv4
+    /// one, should be permitted.
     pub fn is_allow_all(&self) -> bool {
         self.default_action == HostAction::Allow && self.deny.is_empty()
     }

@@ -18,8 +18,10 @@ mod types;
 pub use filter::{
     HostAction,
     HostFilter,
+    HostRule,
     InvalidHostRule,
     Ipv4Cidr,
+    Transport,
 };
 
 //==================================================================================================

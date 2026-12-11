@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 use super::*;
-use ::nanvix::sandbox_config::HostAction;
+use ::nanvix::sandbox_config::{
+    HostAction,
+    Transport,
+};
 use ::std::path::{
     Path,
     PathBuf,
@@ -187,8 +190,8 @@ fn allow_and_block_host_compose_with_deny_precedence() {
         assert!(!filter.permits([10, 0, 0, 1]));
         assert!(filter.permits([10, 0, 0, 2]));
         assert!(!filter.permits([8, 8, 8, 8]));
-        // DNS stays reachable for the allowlist, but never through a block rule.
-        assert!(filter.permits_connection([8, 8, 8, 8], 53));
+        // Without -allow-dns, the allowlist denies DNS like any other destination.
+        assert!(!filter.permits_connection([8, 8, 8, 8], 53));
         assert!(!filter.permits_connection([10, 0, 0, 1], 53));
     }
     assert_eq!(allow_first.host_filter(), block_first.host_filter());
@@ -234,6 +237,83 @@ fn rejects_invalid_host_entry() {
 fn host_filter_defaults_to_allow_all() {
     let args = Args::parse(argv(&["-allow-host-networking", "--", "/bin/foo"])).expect("parse");
     assert_eq!(args.host_filter(), HostFilter::allow_all());
+}
+
+#[test]
+fn host_rules_name_transports_and_ports() {
+    let args = Args::parse(argv(&[
+        "-allow-host-networking",
+        "-allow-host",
+        "tcp:127.0.0.1:8080",
+        "-block-host",
+        "udp:10.0.0.0/8",
+        "--",
+        "/bin/foo",
+    ]))
+    .expect("parse");
+    let filter = args.host_filter();
+    assert!(filter.permits_endpoint(Some(Transport::Tcp), [127, 0, 0, 1], 8080));
+    assert!(!filter.permits_endpoint(Some(Transport::Tcp), [127, 0, 0, 1], 8081));
+    assert!(!filter.permits_endpoint(Some(Transport::Udp), [127, 0, 0, 1], 8080));
+    assert_eq!(filter.deny_rules(), [HostRule::parse("udp:10.0.0.0/8").expect("valid rule")]);
+}
+
+#[test]
+fn rejects_host_rule_with_port_zero() {
+    for option in [Args::OPT_ALLOW_HOST, Args::OPT_BLOCK_HOST] {
+        let res = Args::parse(argv(&[
+            "-allow-host-networking",
+            option,
+            "tcp:127.0.0.1:0",
+            "--",
+            "/bin/foo",
+        ]));
+        let msg: String = format!("{:#}", res.expect_err("expected invalid-entry error"));
+        assert!(msg.contains(option), "unexpected error: {msg}");
+        assert!(msg.contains(HostRule::SYNTAX), "unexpected error: {msg}");
+    }
+}
+
+#[test]
+fn allow_dns_enables_dns_exception() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+    let config_path: String = write_config_file(
+        &tmp_dir,
+        "allow_host_networking = true\nallow_hosts = [\"tcp:1.1.1.1:443\"]\nallow_dns = true\n",
+    );
+    let from_command_line = Args::parse(argv(&[
+        "-allow-host-networking",
+        "-allow-host",
+        "tcp:1.1.1.1:443",
+        "-allow-dns",
+        "--",
+        "/bin/foo",
+    ]))
+    .expect("parse");
+    let from_config_file =
+        Args::parse(argv(&["-config", &config_path, "--", "/bin/foo"])).expect("parse");
+    for args in [&from_command_line, &from_config_file] {
+        let filter = args.host_filter();
+        assert!(filter.allows_dns());
+        assert!(filter.permits_endpoint(Some(Transport::Tcp), [8, 8, 8, 8], 53));
+        assert!(filter.permits_endpoint(Some(Transport::Udp), [8, 8, 8, 8], 53));
+        assert!(!filter.permits_endpoint(None, [8, 8, 8, 8], 53));
+        assert!(!filter.permits_connection([1, 1, 1, 1], 80));
+    }
+}
+
+#[test]
+fn allow_dns_requires_networking_enabled() {
+    let res = Args::parse(argv(&["-allow-dns", "--", "/bin/foo"]));
+    let msg: String = format!("{:#}", res.expect_err("expected requires-networking error"));
+    assert!(msg.contains(Args::OPT_ALLOW_DNS), "unexpected error: {msg}");
+    assert!(msg.contains(Args::OPT_ALLOW_HOST_NETWORKING), "unexpected error: {msg}");
+
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+    let config_path: String = write_config_file(&tmp_dir, "allow_dns = true\n");
+    let res = Args::parse(argv(&["-config", &config_path, "--", "/bin/foo"]));
+    let msg: String = format!("{:#}", res.expect_err("expected requires-networking error"));
+    assert!(msg.contains("allow_dns"), "unexpected error: {msg}");
 }
 
 #[test]

@@ -21,7 +21,7 @@ use ::nanvix::{
     log::DEFAULT_LOG_DIRECTORY,
     sandbox_config::{
         HostFilter,
-        Ipv4Cidr,
+        HostRule,
         NetworkingMode,
     },
 };
@@ -117,10 +117,12 @@ impl Args {
     pub const OPT_GDB_PORT: &'static str = "-gdb-port";
     /// Command-line flag that enables host networking for the guest.
     pub const OPT_ALLOW_HOST_NETWORKING: &'static str = "-allow-host-networking";
-    /// Command-line option (repeatable) adding an IPv4/CIDR to the egress allowlist.
+    /// Command-line option (repeatable) adding a host rule to the egress allowlist.
     pub const OPT_ALLOW_HOST: &'static str = "-allow-host";
-    /// Command-line option (repeatable) adding an IPv4/CIDR to the egress blocklist.
+    /// Command-line option (repeatable) adding a host rule to the egress blocklist.
     pub const OPT_BLOCK_HOST: &'static str = "-block-host";
+    /// Command-line flag that permits DNS to every destination under an egress allowlist.
+    pub const OPT_ALLOW_DNS: &'static str = "-allow-dns";
     /// Command-line flag that routes nanvixd's logs to stdout instead of the auto-named file.
     pub const OPT_LOG_TO_STDOUT: &'static str = "-log-to-stdout";
     /// Command-line option for the standalone gateway endpoint (UDS
@@ -174,6 +176,7 @@ impl Args {
         let mut networking_mode: NetworkingMode = NetworkingMode::Disabled;
         let mut allow_hosts: Vec<String> = Vec::new();
         let mut block_hosts: Vec<String> = Vec::new();
+        let mut allow_dns: bool = false;
         let mut log_to_stdout: bool = false;
         let mut gateway_sockaddr: Option<String> = None;
 
@@ -295,10 +298,11 @@ impl Args {
                         Self::usage(args[0].as_str());
                         return Err(anyhow::anyhow!("missing value for: {}", Self::OPT_ALLOW_HOST));
                     }
-                    if Ipv4Cidr::parse(&args[i]).is_none() {
+                    if HostRule::parse(&args[i]).is_none() {
                         return Err(anyhow::anyhow!(
-                            "invalid {} value (expected IPv4 or CIDR): {}",
+                            "invalid {} value (expected {}): {}",
                             Self::OPT_ALLOW_HOST,
+                            HostRule::SYNTAX,
                             args[i]
                         ));
                     }
@@ -310,14 +314,18 @@ impl Args {
                         Self::usage(args[0].as_str());
                         return Err(anyhow::anyhow!("missing value for: {}", Self::OPT_BLOCK_HOST));
                     }
-                    if Ipv4Cidr::parse(&args[i]).is_none() {
+                    if HostRule::parse(&args[i]).is_none() {
                         return Err(anyhow::anyhow!(
-                            "invalid {} value (expected IPv4 or CIDR): {}",
+                            "invalid {} value (expected {}): {}",
                             Self::OPT_BLOCK_HOST,
+                            HostRule::SYNTAX,
                             args[i]
                         ));
                     }
                     block_hosts.push(args[i].clone());
+                },
+                Self::OPT_ALLOW_DNS => {
+                    allow_dns = true;
                 },
                 Self::OPT_LOG_TO_STDOUT => {
                     log_to_stdout = true;
@@ -379,17 +387,21 @@ impl Args {
         // A host filter is meaningless without host networking enabled -- the
         // guest has no egress to filter. Reject rather than silently ignore.
         if !networking_mode.is_enabled() {
-            if !allow_hosts.is_empty() || !block_hosts.is_empty() {
+            if !allow_hosts.is_empty() || !block_hosts.is_empty() || allow_dns {
                 anyhow::bail!(
-                    "{} / {} require {}",
+                    "{} / {} / {} require {}",
                     Self::OPT_ALLOW_HOST,
                     Self::OPT_BLOCK_HOST,
+                    Self::OPT_ALLOW_DNS,
                     Self::OPT_ALLOW_HOST_NETWORKING,
                 );
             }
-            if !config_file.allow_hosts.is_empty() || !config_file.block_hosts.is_empty() {
+            if !config_file.allow_hosts.is_empty()
+                || !config_file.block_hosts.is_empty()
+                || config_file.allow_dns
+            {
                 anyhow::bail!(
-                    "allow_hosts / block_hosts of the configuration file require \
+                    "allow_hosts / block_hosts / allow_dns of the configuration file require \
                      allow_host_networking or {}",
                     Self::OPT_ALLOW_HOST_NETWORKING,
                 );
@@ -413,10 +425,12 @@ impl Args {
         // allow rule (`-allow-host` or `allow_hosts`) selects deny-by-default,
         // otherwise the default is allow; block rules (`-block-host` or
         // `block_hosts`) always deny and override allow rules, regardless of the
-        // order in which they were given. With allow rules, the DNS exception is
-        // opted into so name resolution keeps working for the allowed hosts,
-        // matching the help text; it never overrides a block rule.
-        let host_filter: HostFilter = HostFilter::from_lists(&allow_hosts, &block_hosts, true)?;
+        // order in which they were given. With allow rules, DNS is denied like
+        // any other destination unless `-allow-dns` or `allow_dns` enables the
+        // DNS exception, which never overrides a block rule.
+        let allow_dns: bool = allow_dns || config_file.allow_dns;
+        let host_filter: HostFilter =
+            HostFilter::from_lists(&allow_hosts, &block_hosts, allow_dns)?;
 
         // Determine operation mode: HTTP mode is active if -http-addr is provided,
         // interactive mode is active if `--` separator with program name is provided.
@@ -504,12 +518,16 @@ Options:
   {kernel_args} <args>                      Pass kernel arguments to guest control registers .
   {allow_host_networking}                   Enable host networking for the guest (disabled when \
              omitted).
-    {allow_host} <ip|cidr>                    (Repeatable) Permit egress to this IPv4/CIDR \
-             (requires {allow_host_networking}). When given, all other destinations are denied \
-             except DNS on port 53.
-    {block_host} <ip|cidr>                    (Repeatable) Deny egress to this IPv4/CIDR (requires \
-             {allow_host_networking}). Always overrides {allow_host} and the DNS exception. \
-             Without {allow_host}, all other destinations are permitted.
+    {allow_host} <rule>                       (Repeatable) Permit egress that matches this host \
+             rule (requires {allow_host_networking}). When given, all other egress is denied, DNS \
+             included unless {allow_dns} is given.
+    {block_host} <rule>                       (Repeatable) Deny egress that matches this host rule \
+             (requires {allow_host_networking}). Always overrides {allow_host} and {allow_dns}. \
+             Without {allow_host}, all other egress is permitted.
+    {allow_dns}                               With {allow_host}, also permit DNS (port 53 over TCP \
+             and UDP) to every destination (requires {allow_host_networking}).
+      A host rule has the form {host_rule}. Without a transport and a port, it covers every port \
+             over every transport. For example, tcp:127.0.0.1:8080 permits TCP port 8080 only.
   {log_to_stdout}                          Route nanvixd's own logrus output to stdout instead of \
              a file in {log_dir} (file logger is otherwise the default).
     {gateway_sockaddr} <path>                 Path at which to expose the gateway endpoint -- the \
@@ -531,6 +549,8 @@ Options:
             allow_host_networking = Self::OPT_ALLOW_HOST_NETWORKING,
             allow_host = Self::OPT_ALLOW_HOST,
             block_host = Self::OPT_BLOCK_HOST,
+            allow_dns = Self::OPT_ALLOW_DNS,
+            host_rule = HostRule::SYNTAX,
             log_to_stdout = Self::OPT_LOG_TO_STDOUT,
             gateway_sockaddr = Self::OPT_GATEWAY_SOCKADDR,
             gdb_port_line = if cfg!(feature = "gdb") {

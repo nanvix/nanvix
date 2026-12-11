@@ -16,7 +16,7 @@ use ::nanvix::{
         self,
         HwLoc,
     },
-    sandbox_config::Ipv4Cidr,
+    sandbox_config::HostRule,
 };
 use ::serde::Deserialize;
 use ::std::path::Path;
@@ -61,8 +61,9 @@ pub const FALLBACK_BIN_DIRECTORY: &str = "./bin";
 /// bin_dir = "/opt/nanvix/bin"
 /// log_dir = "/var/log/nanvix"
 /// allow_host_networking = true
-/// allow_hosts = ["10.0.0.0/8"]
+/// allow_hosts = ["10.0.0.0/8", "tcp:127.0.0.1:8080"]
 /// block_hosts = ["10.0.0.1"]
+/// allow_dns = true
 /// hwloc = "hwloc.json"
 /// ```
 ///
@@ -94,12 +95,15 @@ pub(crate) struct ConfigFile {
     /// Enable host networking for the guest (`-allow-host-networking`).
     #[serde(default)]
     pub(crate) allow_host_networking: bool,
-    /// IPv4 addresses or CIDRs to which egress is permitted (`-allow-host`).
+    /// Host rules that permit egress (`-allow-host`).
     #[serde(default)]
     pub(crate) allow_hosts: Vec<String>,
-    /// IPv4 addresses or CIDRs to which egress is denied (`-block-host`).
+    /// Host rules that deny egress (`-block-host`).
     #[serde(default)]
     pub(crate) block_hosts: Vec<String>,
+    /// Permit DNS to every destination under an egress allowlist (`-allow-dns`).
+    #[serde(default)]
+    pub(crate) allow_dns: bool,
     /// Path of the gateway endpoint (`-gateway-sockaddr`).
     pub(crate) gateway_sockaddr: Option<String>,
     /// Hardware locality file, whose `nanvixd_core_str` entry lists the CPUs to which the Nanvix
@@ -238,8 +242,8 @@ impl ConfigFile {
             ("allow_hosts", &self.allow_hosts),
             ("block_hosts", &self.block_hosts),
         ] {
-            if let Some(host) = hosts.iter().find(|host| Ipv4Cidr::parse(host).is_none()) {
-                anyhow::bail!("invalid {key} entry (expected IPv4 or CIDR): {host}");
+            if let Some(host) = hosts.iter().find(|host| HostRule::parse(host).is_none()) {
+                anyhow::bail!("invalid {key} entry (expected {}): {host}", HostRule::SYNTAX);
             }
         }
         Ok(())
