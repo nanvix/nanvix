@@ -10,6 +10,7 @@ use crate::{
     sys::mman::{
         segments::remove_range,
         syscalls::{
+            discard,
             lock_segments,
             LockedSegments,
         },
@@ -40,9 +41,10 @@ use sys::{
 ///
 /// # Description
 ///
-/// Unmaps the pages of a range of memory. Mappings that lie partly in the range keep their pages
-/// outside of it, with their contents and protection. Pages of the range that are not mapped are
-/// skipped.
+/// Unmaps the pages of a range of memory, and releases their addresses to the virtual address
+/// allocator, so that later mappings can reuse them. Mappings that lie partly in the range keep
+/// their pages outside of it, with their contents and protection. Pages of the range that are not
+/// mapped are skipped.
 ///
 /// # Parameters
 ///
@@ -109,12 +111,11 @@ pub fn munmap(base: VirtualAddress, length: usize) -> Result<(), Error> {
         },
     };
 
-    // Release the lock, and restore the signal mask, before dropping the removed segments, which
-    // unmap their pages one at a time. Their range stays reserved, because munmap() does not release
-    // it to the virtual address allocator, so no other mapping can overlap them while they are
-    // unmapped.
+    // Release the lock, and restore the signal mask, before unmapping the pages of the removed
+    // segments one at a time. The range of each segment is released only once its pages are
+    // unmapped, so no other mapping can overlap them while they are unmapped.
     drop(segments);
-    drop(removed);
+    discard(removed);
 
     Ok(())
 }

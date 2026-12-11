@@ -64,6 +64,9 @@ int main(int argc, const char *argv[])
 
     test_mmap_munmap();
     test_mmap_munmap_reclaim();
+    test_munmap_release();
+    test_munmap_release_partial();
+    test_munmap_release_concurrent();
     test_munmap_partial();
     test_mprotect_partial();
     test_mremap();
