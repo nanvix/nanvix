@@ -99,21 +99,21 @@ def evaluate(pred: Pred, assignment: dict[str, bool]) -> bool:
     return not evaluate(pred.args[0], assignment)
 
 
-def is_test_only(pred: Pred) -> bool:
+def is_test_only(pred: Pred, test_atoms: tuple[str, ...] = TEST_ATOMS) -> bool:
     """Tells whether a predicate can only hold in a test build.
 
-    A predicate is test-only when every assignment that satisfies it also sets `test` or
-    `feature = "test"`. For example `all(test, feature = "std")` is test-only, whereas
-    `any(feature = "syscall", test)` and `not(test)` are not.
+    A predicate is test-only when every assignment that satisfies it also sets one of `test_atoms`,
+    by default `test` or `feature = "test"`. For example `all(test, feature = "std")` is test-only,
+    whereas `any(feature = "syscall", test)` and `not(test)` are not.
     """
     atoms: set[str] = set()
     _atoms(pred, atoms)
-    atoms.update(TEST_ATOMS)
+    atoms.update(test_atoms)
     ordered = sorted(atoms)
     if len(ordered) > _MAX_ATOMS:
         return False
     for values in itertools.product((False, True), repeat=len(ordered)):
         assignment = dict(zip(ordered, values))
-        if evaluate(pred, assignment) and not any(assignment[a] for a in TEST_ATOMS):
+        if evaluate(pred, assignment) and not any(assignment[a] for a in test_atoms):
             return False
     return True
