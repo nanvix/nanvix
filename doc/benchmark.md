@@ -93,6 +93,52 @@ follows, or the benchmark jobs fail:
 - Both: keep other workloads off the runner while the benchmarks run, so that the background load
   stays below 10%.
 
+The `benchmark-run` action passes `$HOME/hwloc.json` to `-hwloc` by default. Its `hwloc` input
+selects another file, or, if empty, runs `nanvix-bench` without CPU pinning (e.g., on a
+GitHub-hosted runner).
+
+## A/B Comparisons
+
+On a shared host, such as a GitHub-hosted runner, results vary much more from one run to the next
+than within a run. To compare two builds on such a host, `scripts/benchmark.py ab` runs each
+benchmark on both builds in turn, and `ab-gate` checks the result:
+
+```bash
+python3 scripts/benchmark.py ab \
+    --base-bin-dir ../nanvix-base/bin \
+    --head-bin-dir bin \
+    --benchmarks boot-time,cold-start,cold-start-uvm,snapshot-restore \
+    --output-dir ab-results
+python3 scripts/benchmark.py ab-gate \
+    --summary ab-results/nanvix_bench_ab_summary.csv \
+    --regression-threshold 40
+```
+
+- `ab` runs each benchmark for `--rounds` rounds (10 by default, an even number). Each round runs
+  `--iterations` iterations (20 by default) on each build: base first in odd rounds, and head first
+  in even rounds (ABBA order), so that a drift of the host during the comparison affects both
+  builds alike. `--hwloc` and `--strict` apply to every run, as with `run`.
+- `nanvix_bench_ab_rounds.csv` has the p50, p95, and p99 of each run, written as soon as the run
+  completes.
+- `nanvix_bench_ab_summary.csv` has, for the p50 of each benchmark: the median over the rounds of
+  each build (`base_median` and `head_median`), their ratio (`ratio`, head over base), and the
+  bounds of a 95% bootstrap confidence interval of that ratio (`ci_low` and `ci_high`). The
+  bootstrap draws rounds with replacement, keeping the results of both builds in a round together,
+  `--resamples` times (10000 by default), with a pseudo-random number generator seeded with
+  `--seed` (0 by default). The summary reports both, and the same results always give the same
+  interval.
+- `ab-gate` fails if the lower bound of the interval of a ratio exceeds 1 + threshold / 100
+  (`--regression-threshold`, 40 by default), that is, if the whole interval lies above the
+  threshold. It checks the same metrics as `ci-gate`, the p50 of `boot-time`, `cold-start`,
+  `cold-start-uvm`, and `snapshot-restore`, which are the benchmarks that `ab` accepts, and fails
+  if the summary has none.
+
+`nanvix-bench` reads the kernel, the guest programs, and `nanvixd` from the `bin` directory of the
+checkout in which it was built, wherever its binary is. So each binary directory must be the `bin`
+directory of a separate checkout that stays where it was built. To measure the noise of a host,
+compare a build with itself (A/A): pass the same directory as base and head. The ratios should be
+close to 1, with intervals that contain 1.
+
 ## Known KVM Teardown Cost (Linux)
 
 `boot-time` stops its clock after the user VM task completes and its output and control channels

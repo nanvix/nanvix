@@ -16,8 +16,10 @@ import math
 import os
 import pathlib
 import platform
+import random
 import re
 import signal
+import statistics
 import subprocess
 import sys
 from typing import Optional
@@ -97,6 +99,49 @@ ALL_BENCHMARKS: list[str] = (
     PERCENTILE_BENCHMARKS + OPERATION_BENCHMARKS + list(SIZE_SWEEP_BENCHMARKS)
 )
 
+# Metric that ci-gate and ab-gate check for each benchmark of PERCENTILE_BENCHMARKS.
+GATED_METRIC = "p50"
+
+# ======================================================================
+# A/B Comparison Constants
+# ======================================================================
+
+# Sides of an A/B comparison: the build under test (head) and the build that it is compared with
+# (base).
+AB_BASE = "base"
+AB_HEAD = "head"
+
+# By default, the ab command runs 10 rounds of 20 iterations per benchmark and side, which measures
+# as many iterations per side as two runs of the run command with its default iterations.
+AB_DEFAULT_ROUNDS = 10
+AB_DEFAULT_ITERATIONS = 20
+
+# Confidence level, in percent, of the bootstrap intervals that the ab command reports.
+AB_CONFIDENCE_PCT = 95
+
+# Defaults of the bootstrap. The seed is fixed, so that the intervals are reproducible.
+AB_DEFAULT_RESAMPLES = 10000
+AB_DEFAULT_SEED = 0
+
+# Files that the ab command writes to its output directory, and their columns.
+AB_ROUNDS_FILENAME = "nanvix_bench_ab_rounds.csv"
+AB_ROUNDS_COLUMNS = ["benchmark", "round", "side"] + PERCENTILES
+AB_SUMMARY_FILENAME = "nanvix_bench_ab_summary.csv"
+AB_SUMMARY_COLUMNS = [
+    "benchmark",
+    "metric",
+    "rounds",
+    "iterations",
+    "base_median",
+    "head_median",
+    "ratio",
+    "ci_low",
+    "ci_high",
+    "confidence",
+    "resamples",
+    "seed",
+]
+
 # ======================================================================
 # Helper Functions
 # ======================================================================
@@ -110,6 +155,14 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError(f"invalid int value: '{value}'")
     if ivalue <= 0:
         raise argparse.ArgumentTypeError(f"must be a positive integer, got {ivalue}")
+    return ivalue
+
+
+def _positive_even_int(value: str) -> int:
+    """Argparse type: require a positive even integer."""
+    ivalue = _positive_int(value)
+    if ivalue % 2 != 0:
+        raise argparse.ArgumentTypeError(f"must be an even integer, got {ivalue}")
     return ivalue
 
 
@@ -630,6 +683,112 @@ def _run_with_timeout(
     return result
 
 
+def _nanvix_bench_command(
+    bin_dir: str,
+    benchmark: str,
+    hwloc: Optional[str],
+    iterations: int,
+    payload_size: Optional[int],
+    strict: bool,
+) -> str:
+    """
+    Build the command line that runs a benchmark with nanvix-bench.
+
+    # Parameters
+
+    - ``bin_dir``: Directory where to find the nanvix-bench binary.
+    - ``benchmark``: Name of the benchmark.
+    - ``hwloc``: Path to the hardware locality file, if any.
+    - ``iterations``: Number of iterations.
+    - ``payload_size``: Echo payload size in bytes, if any (payload-size benchmarks only).
+    - ``strict``: Whether a warning of an environment check fails nanvix-bench.
+
+    # Returns
+
+    The command line, to run in a shell.
+    """
+    nanvix_bench_cmd = [
+        os.path.join(bin_dir, NANVIX_BENCH_BINARY),
+        f"-benchmark {benchmark}",
+        f"-hwloc {hwloc}" if hwloc else "",
+        f"-iterations {iterations}",
+        (
+            f"-payload-size {payload_size}"
+            if payload_size is not None and benchmark in PAYLOAD_SIZE_BENCHMARKS
+            else ""
+        ),
+        "-strict" if strict else "",
+    ]
+    return " ".join(nanvix_bench_cmd)
+
+
+def _run_nanvix_bench(benchmark: str, nanvix_bench_cmd: str) -> tuple[bytes, str]:
+    """
+    Run nanvix-bench, capturing its output.
+
+    Prints the environment report that nanvix-bench writes to stderr before the benchmark, and any
+    other diagnostics, but not the PERF_TIMINGS records (one per iteration).
+
+    # Parameters
+
+    - ``benchmark``: Name of the benchmark.
+    - ``nanvix_bench_cmd``: Command line that runs nanvix-bench (see ``_nanvix_bench_command()``).
+
+    # Returns
+
+    The raw stdout of nanvix-bench, and its stderr decoded as text.
+
+    # Raises
+
+    ``RuntimeError`` if nanvix-bench times out or fails.
+    """
+    print("[BENCHMARK] Starting benchmark execution...")
+    try:
+        result = _run_with_timeout(
+            nanvix_bench_cmd,
+            timeout=BENCHMARK_TIMEOUT_SECS,
+            capture_output=True,
+        )
+    except subprocess.TimeoutExpired as e:
+        print(
+            f"[BENCHMARK] ERROR: benchmark '{benchmark}' timed out "
+            f"after {BENCHMARK_TIMEOUT_SECS}s"
+        )
+        if e.stdout:
+            print("[BENCHMARK] Partial STDOUT:")
+            print(e.stdout.decode("utf-8", errors="replace"))
+        if e.stderr:
+            print("[BENCHMARK] Partial STDERR:")
+            print(e.stderr.decode("utf-8", errors="replace"))
+        raise RuntimeError(
+            f"Benchmark '{benchmark}' timed out after {BENCHMARK_TIMEOUT_SECS}s"
+        )
+    print(f"[BENCHMARK] Benchmark completed with exit code: {result.returncode}")
+    if result.returncode != 0:
+        print(
+            f"[BENCHMARK] ERROR: benchmark '{benchmark}' failed "
+            f"with exit code {result.returncode}"
+        )
+        print("[BENCHMARK] STDOUT:")
+        print(result.stdout.decode("utf-8"))
+        print("[BENCHMARK] STDERR:")
+        print(result.stderr.decode("utf-8"))
+
+        raise RuntimeError(
+            f"Benchmark '{benchmark}' failed with exit code {result.returncode}"
+        )
+
+    raw_stderr: str = result.stderr.decode("utf-8", errors="replace")
+    diagnostics: str = "\n".join(
+        line for line in raw_stderr.splitlines() if PERF_TIMINGS_MARKER not in line
+    ).strip("\n")
+    if diagnostics:
+        print("[BENCHMARK] STDERR (without PERF_TIMINGS records):")
+        print(diagnostics)
+
+    return result.stdout, raw_stderr
+
+
 def run_benchmark(args):
     """
     Run a single benchmark using nanvix-bench
@@ -684,19 +843,14 @@ def run_benchmark(args):
         )
         raise ValueError("Invalid warm-start-vmm payload size")
 
-    nanvix_bench_cmd = [
-        os.path.join(args.bin_dir, NANVIX_BENCH_BINARY),
-        f"-benchmark {args.benchmark}",
-        f"-hwloc {args.hwloc}" if args.hwloc else "",
-        f"-iterations {args.iterations}",
-        (
-            f"-payload-size {payload_size}"
-            if payload_size is not None and args.benchmark in PAYLOAD_SIZE_BENCHMARKS
-            else ""
-        ),
-        "-strict" if args.strict else "",
-    ]
-    nanvix_bench_cmd = " ".join(nanvix_bench_cmd)
+    nanvix_bench_cmd = _nanvix_bench_command(
+        args.bin_dir,
+        args.benchmark,
+        args.hwloc,
+        args.iterations,
+        payload_size,
+        args.strict,
+    )
     print(f"[BENCHMARK] Executing command: {nanvix_bench_cmd}")
 
     if args.output_dir is not None:
@@ -708,57 +862,12 @@ def run_benchmark(args):
             gen_filename_for_benchmark(args.benchmark, args.machine_type, X86_64_ARCH),
         )
 
-        # Run benchmark and capture raw stdout/stderr.
-        print("[BENCHMARK] Starting benchmark execution...")
-        try:
-            result = _run_with_timeout(
-                nanvix_bench_cmd,
-                timeout=BENCHMARK_TIMEOUT_SECS,
-                capture_output=True,
-            )
-        except subprocess.TimeoutExpired as e:
-            print(
-                f"[BENCHMARK] ERROR: benchmark '{args.benchmark}' timed out "
-                f"after {BENCHMARK_TIMEOUT_SECS}s"
-            )
-            if e.stdout:
-                print("[BENCHMARK] Partial STDOUT:")
-                print(e.stdout.decode("utf-8", errors="replace"))
-            if e.stderr:
-                print("[BENCHMARK] Partial STDERR:")
-                print(e.stderr.decode("utf-8", errors="replace"))
-            raise RuntimeError(
-                f"Benchmark '{args.benchmark}' timed out after "
-                f"{BENCHMARK_TIMEOUT_SECS}s"
-            )
-        print(f"[BENCHMARK] Benchmark completed with exit code: {result.returncode}")
-        if result.returncode != 0:
-            print(
-                f"[BENCHMARK] ERROR: benchmark '{args.benchmark}' failed "
-                f"with exit code {result.returncode}"
-            )
-            print("[BENCHMARK] STDOUT:")
-            print(result.stdout.decode("utf-8"))
-            print("[BENCHMARK] STDERR:")
-            print(result.stderr.decode("utf-8"))
-
-            raise RuntimeError(
-                f"Benchmark '{args.benchmark}' failed with exit code {result.returncode}"
-            )
-
-        # Show the environment report that nanvix-bench prints to stderr before the benchmark,
-        # and any other diagnostics, but not the PERF_TIMINGS records (one per iteration), which
-        # are saved to a file below.
-        raw_stderr: str = result.stderr.decode("utf-8", errors="replace")
-        diagnostics: str = "\n".join(
-            line for line in raw_stderr.splitlines() if PERF_TIMINGS_MARKER not in line
-        ).strip("\n")
-        if diagnostics:
-            print("[BENCHMARK] STDERR (without PERF_TIMINGS records):")
-            print(diagnostics)
+        # Run benchmark and capture raw stdout/stderr. The PERF_TIMINGS records in stderr are
+        # saved to a file below.
+        stdout, raw_stderr = _run_nanvix_bench(args.benchmark, nanvix_bench_cmd)
 
         print("[BENCHMARK] Processing benchmark output...")
-        raw_stdout = result.stdout.decode("utf-8")
+        raw_stdout = stdout.decode("utf-8")
         print(f"[BENCHMARK] Raw stdout length: {len(raw_stdout)} bytes")
         expected_sizes = None
         if args.benchmark in SIZE_AWARE_BENCHMARKS and payload_size is not None:
@@ -815,6 +924,302 @@ def run_benchmark(args):
             )
 
     print(f"[BENCHMARK] Benchmark '{args.benchmark}' completed successfully.")
+
+
+def _ab_schedule(rounds: int) -> list[tuple[str, str]]:
+    """
+    Return the order in which the sides of an A/B comparison run in each round.
+
+    The order alternates from one round to the next (ABBA): base runs first in odd rounds, and head
+    in even rounds. With an even number of rounds, each side runs first in half of them, so that
+    drift during the comparison (e.g., a host that warms up or gets busier) affects both alike.
+
+    # Parameters
+
+    - ``rounds``: Number of rounds.
+
+    # Returns
+
+    The sides of each round, in the order in which they run.
+    """
+    return [
+        (AB_BASE, AB_HEAD) if index % 2 == 0 else (AB_HEAD, AB_BASE)
+        for index in range(rounds)
+    ]
+
+
+def _quantile(sorted_values: list[float], fraction: float) -> float:
+    """
+    Return a quantile of sorted values, interpolating linearly between the closest ranks.
+
+    # Parameters
+
+    - ``sorted_values``: Values, sorted in ascending order.
+    - ``fraction``: Quantile to return, between 0 and 1 (e.g., 0.5 for the median).
+    """
+    position = (len(sorted_values) - 1) * fraction
+    lower = math.floor(position)
+    upper = min(lower + 1, len(sorted_values) - 1)
+    return sorted_values[lower] + (sorted_values[upper] - sorted_values[lower]) * (
+        position - lower
+    )
+
+
+def _bootstrap_ratio_ci(
+    base: list[int], head: list[int], resamples: int, seed: int
+) -> tuple[float, float]:
+    """
+    Compute a bootstrap confidence interval of the ratio of the medians of two paired samples.
+
+    Each resample draws as many rounds as there are, with replacement, and keeps the base and head
+    values of a drawn round together: the ABBA order pairs them, so noise that slows down both
+    sides of a round cancels out in the ratio. The interval spans the central AB_CONFIDENCE_PCT
+    percent of the ratios of the resamples (percentile interval).
+
+    # Parameters
+
+    - ``base``: Values of the base side, one per round.
+    - ``head``: Values of the head side, in the same rounds.
+    - ``resamples``: Number of resamples.
+    - ``seed``: Seed of the pseudo-random number generator, which makes the interval reproducible.
+
+    # Returns
+
+    The lower and upper bounds of the interval of the ratio of the medians (head over base).
+    """
+    rng = random.Random(seed)
+    count = len(base)
+    ratios = []
+    for _ in range(resamples):
+        # Python guarantees the sequence of random() for a given seed across versions, but not
+        # those of its other sampling methods, so the interval does not depend on its version.
+        rounds = [int(rng.random() * count) for _ in range(count)]
+        base_median = statistics.median(base[i] for i in rounds)
+        head_median = statistics.median(head[i] for i in rounds)
+        ratios.append(head_median / base_median)
+    ratios.sort()
+    tail = (100 - AB_CONFIDENCE_PCT) / 200
+    return _quantile(ratios, tail), _quantile(ratios, 1 - tail)
+
+
+def _ab_summary_row(
+    benchmark: str,
+    samples: dict[str, list[int]],
+    iterations: int,
+    resamples: int,
+    seed: int,
+) -> dict[str, object]:
+    """
+    Summarize the comparison of the gated metric of a benchmark.
+
+    # Parameters
+
+    - ``benchmark``: Name of the benchmark.
+    - ``samples``: Values of the gated metric in each round, for each side.
+    - ``iterations``: Number of iterations of each run.
+    - ``resamples``: Number of bootstrap resamples.
+    - ``seed``: Seed of the bootstrap.
+
+    # Returns
+
+    A row of the summary CSV (see AB_SUMMARY_COLUMNS). Its values are not rounded, so that
+    ab-gate checks the exact interval.
+    """
+    base = samples[AB_BASE]
+    head = samples[AB_HEAD]
+    if min(base) <= 0:
+        print(
+            f"ERROR: benchmark '{benchmark}' reported a {GATED_METRIC} of 0 us on base, "
+            "so the ratio of medians is undefined."
+        )
+        raise ValueError("Zero base value")
+    base_median = statistics.median(base)
+    head_median = statistics.median(head)
+    ci_low, ci_high = _bootstrap_ratio_ci(base, head, resamples, seed)
+    return {
+        "benchmark": benchmark,
+        "metric": GATED_METRIC,
+        "rounds": len(base),
+        "iterations": iterations,
+        "base_median": base_median,
+        "head_median": head_median,
+        "ratio": head_median / base_median,
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "confidence": AB_CONFIDENCE_PCT,
+        "resamples": resamples,
+        "seed": seed,
+    }
+
+
+def _describe_ab_comparison(row: dict) -> str:
+    """Describe a row of the summary of the ab command, rounding its values for display."""
+    return (
+        f"{row['benchmark']} {row['metric']}: base {float(row['base_median']):.1f} us, "
+        f"head {float(row['head_median']):.1f} us, ratio {float(row['ratio']):.4f} "
+        f"({row['confidence']}% CI {float(row['ci_low']):.4f}-{float(row['ci_high']):.4f})"
+    )
+
+
+def ab_benchmark(args: argparse.Namespace) -> None:
+    """
+    Compare two builds, base and head, by running benchmarks on both side by side (A/B).
+
+    On a shared host, results vary much more from one run to the next than within a run. So this
+    command runs each benchmark on both builds in turn: ``args.rounds`` rounds, each running
+    ``args.iterations`` iterations on each build, in ABBA order (see ``_ab_schedule()``). It writes
+    the p50, p95 and p99 of each run to the rounds CSV as soon as the run completes. Then, for the
+    metric that ci-gate checks (p50), it writes a summary with the median over the rounds of each
+    build, the ratio of these medians (head over base), and a bootstrap confidence interval of that
+    ratio (see ``_bootstrap_ratio_ci()``). The ab-gate command checks this summary.
+
+    # Parameters
+
+    - ``args``: Parsed command-line arguments with base_bin_dir, head_bin_dir, benchmarks, rounds,
+      iterations, hwloc, strict, resamples, seed, and output_dir.
+    """
+    benchmarks = _split_csv_arg(args.benchmarks)
+    unsupported = [b for b in benchmarks if b not in PERCENTILE_BENCHMARKS]
+    if not benchmarks or unsupported:
+        print(
+            "ERROR: ab compares the regression-gated benchmarks "
+            f"({', '.join(PERCENTILE_BENCHMARKS)}), got: {', '.join(benchmarks)}"
+        )
+        raise ValueError("Unsupported benchmarks")
+
+    # Normalize paths so that Unix-style "./" prefixes are converted to
+    # platform-native form (cmd.exe does not understand "./").
+    bin_dirs = {
+        AB_BASE: os.path.normpath(args.base_bin_dir),
+        AB_HEAD: os.path.normpath(args.head_bin_dir),
+    }
+    print(
+        f"[AB] Paths: base_bin_dir={bin_dirs[AB_BASE]}, head_bin_dir={bin_dirs[AB_HEAD]}"
+    )
+    print(
+        f"[AB] Configuration: benchmarks={','.join(benchmarks)}, rounds={args.rounds}, "
+        f"iterations={args.iterations}, hwloc={args.hwloc}, strict={args.strict}, "
+        f"resamples={args.resamples}, seed={args.seed}"
+    )
+
+    output_dir = pathlib.Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    rounds_file = output_dir / AB_ROUNDS_FILENAME
+    summary_file = output_dir / AB_SUMMARY_FILENAME
+
+    summary = []
+    with open(rounds_file, "w", newline="") as fh:
+        writer = csv.writer(fh, lineterminator="\n")
+        writer.writerow(AB_ROUNDS_COLUMNS)
+        for benchmark in benchmarks:
+            samples: dict[str, list[int]] = {AB_BASE: [], AB_HEAD: []}
+            for round_number, sides in enumerate(_ab_schedule(args.rounds), start=1):
+                for side in sides:
+                    print(
+                        f"[AB] Running '{benchmark}' on {side}, "
+                        f"round {round_number}/{args.rounds}"
+                    )
+                    nanvix_bench_cmd = _nanvix_bench_command(
+                        bin_dirs[side],
+                        benchmark,
+                        args.hwloc,
+                        args.iterations,
+                        None,
+                        args.strict,
+                    )
+                    print(f"[BENCHMARK] Executing command: {nanvix_bench_cmd}")
+                    stdout, _ = _run_nanvix_bench(benchmark, nanvix_bench_cmd)
+                    values = _parse_percentile_values(benchmark, stdout.decode("utf-8"))
+                    print(f"[AB] {side} {GATED_METRIC}: {values[GATED_METRIC]} us")
+                    writer.writerow(
+                        [benchmark, round_number, side]
+                        + [values[p] for p in PERCENTILES]
+                    )
+                    # Keep the results of completed runs if a later run fails.
+                    fh.flush()
+                    samples[side].append(values[GATED_METRIC])
+            summary.append(
+                _ab_summary_row(
+                    benchmark, samples, args.iterations, args.resamples, args.seed
+                )
+            )
+    print(f"[AB] Per-round results written to: {rounds_file}")
+
+    with open(summary_file, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=AB_SUMMARY_COLUMNS, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(summary)
+    print(f"[AB] Summary written to: {summary_file}")
+
+    for row in summary:
+        print(
+            f"[AB] {_describe_ab_comparison(row)}, "
+            f"{row['resamples']} resamples, seed {row['seed']}"
+        )
+
+
+def ab_gate(args: argparse.Namespace) -> int:
+    """
+    Check the summary of an A/B comparison for performance regressions.
+
+    Checks the same metrics as ci-gate: the p50 of the scalar percentile benchmarks. A metric
+    regresses if the lower bound of the confidence interval of its ratio (head over base) exceeds
+    1 + threshold / 100, i.e. if the whole interval lies above the threshold. A ratio above the
+    threshold with an interval that reaches below it does not fail the check: the comparison was
+    too noisy to tell.
+
+    # Parameters
+
+    - ``args``: Parsed command-line arguments with summary and regression_threshold.
+
+    # Returns
+
+    0 if no metric regressed, 1 otherwise, or if the summary has no metric to check.
+    """
+    threshold = args.regression_threshold
+    limit = 1 + threshold / 100
+
+    with open(args.summary, "r", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+
+    regressions = 0
+    checked = 0
+    for row in rows:
+        benchmark = row["benchmark"]
+        metric = row["metric"]
+        if benchmark not in PERCENTILE_BENCHMARKS or metric != GATED_METRIC:
+            print(f"SKIP: '{benchmark}' {metric} is not a regression-gated metric")
+            continue
+
+        checked += 1
+        comparison = _describe_ab_comparison(row)
+        if float(row["ci_low"]) > limit:
+            regressions += 1
+            print(
+                f"REGRESSION: {comparison}: lower bound exceeds {limit:g} "
+                f"(threshold: {threshold}%)"
+            )
+        else:
+            print(f"OK: {comparison}")
+
+    print(
+        f"\nChecked {checked} benchmark(s), found {regressions} regression(s) "
+        f"(threshold: >{threshold}% at the lower bound of the confidence interval)."
+    )
+
+    if checked == 0:
+        print(f"\nFAILED: no regression-gated metric in {args.summary}.")
+        return 1
+
+    if regressions:
+        print(
+            f"\nFAILED: {regressions} benchmark(s) exceeded "
+            f"the {threshold}% regression threshold."
+        )
+        return 1
+
+    print("PASSED: No regressions detected.")
+    return 0
 
 
 def persist_results(args: argparse.Namespace) -> None:
@@ -1174,6 +1579,100 @@ if __name__ == "__main__":
         help="Number of most-recent baseline data points used for the moving median (default: 20)",
     )
     ci_gate_parser.set_defaults(func=ci_gate)
+
+    # Command-line arguments for the ab command.
+    ab_parser = sub_parser.add_parser(
+        "ab", help="Compare two builds by running benchmarks on both side by side (A/B)"
+    )
+    ab_parser.add_argument(
+        "--base-bin-dir",
+        required=True,
+        help="Directory where to find the nanvix-bench binary of the base build",
+    )
+    ab_parser.add_argument(
+        "--head-bin-dir",
+        required=True,
+        help="Directory where to find the nanvix-bench binary of the head build",
+    )
+    ab_parser.add_argument(
+        "--benchmarks",
+        required=True,
+        help=(
+            "Comma-separated list of benchmarks to compare, among the regression-gated ones: "
+            f"{', '.join(PERCENTILE_BENCHMARKS)}"
+        ),
+    )
+    ab_parser.add_argument(
+        "--rounds",
+        type=_positive_even_int,
+        default=AB_DEFAULT_ROUNDS,
+        help=(
+            "Number of rounds per benchmark, each running it once on each build, base first "
+            f"in odd rounds and head first in even rounds (even, default: {AB_DEFAULT_ROUNDS})"
+        ),
+    )
+    ab_parser.add_argument(
+        "--iterations",
+        type=_positive_int,
+        default=AB_DEFAULT_ITERATIONS,
+        help=f"Number of iterations of each run (default: {AB_DEFAULT_ITERATIONS})",
+    )
+    ab_parser.add_argument(
+        "--hwloc",
+        required=False,
+        default=None,
+        help="Path to file with the hardware locality information",
+    )
+    ab_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help=(
+            "Pass -strict to nanvix-bench, which then fails before each run "
+            "if an environment check reports a warning"
+        ),
+    )
+    ab_parser.add_argument(
+        "--resamples",
+        type=_positive_int,
+        default=AB_DEFAULT_RESAMPLES,
+        help=f"Number of bootstrap resamples (default: {AB_DEFAULT_RESAMPLES})",
+    )
+    ab_parser.add_argument(
+        "--seed",
+        type=int,
+        default=AB_DEFAULT_SEED,
+        help=f"Seed of the bootstrap, reported in the summary (default: {AB_DEFAULT_SEED})",
+    )
+    ab_parser.add_argument(
+        "--output-dir",
+        required=True,
+        help=(
+            f"Directory where to write the per-round results ({AB_ROUNDS_FILENAME}) "
+            f"and the summary ({AB_SUMMARY_FILENAME})"
+        ),
+    )
+    ab_parser.set_defaults(func=ab_benchmark)
+
+    # Command-line arguments for the ab-gate command.
+    ab_gate_parser = sub_parser.add_parser(
+        "ab-gate",
+        help="Check the summary of an A/B comparison for performance regressions",
+    )
+    ab_gate_parser.add_argument(
+        "--summary",
+        required=True,
+        help=f"Summary written by the ab command ({AB_SUMMARY_FILENAME})",
+    )
+    ab_gate_parser.add_argument(
+        "--regression-threshold",
+        type=_non_negative_float,
+        default=40,
+        help=(
+            "Fail if the lower bound of the confidence interval of a p50 ratio (head over base) "
+            "exceeds 1 + this percentage / 100 (default: 40)"
+        ),
+    )
+    ab_gate_parser.set_defaults(func=ab_gate)
 
     # Command-line arguments for the persist command.
     persist_parser.add_argument(

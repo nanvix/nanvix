@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,14 @@ background-load    warning  42.0% CPU utilization exceeds 10%
 
 # Timings of one iteration that `nanvix-bench` prints to stderr when built with PROFILER=yes.
 PERF_TIMINGS_RECORD = 'PERF_TIMINGS:{"total_us":1500}'
+
+# Order in which base and head run in two consecutive rounds of an A/B comparison.
+ABBA = ["base", "head", "head", "base"]
+
+
+def percentile_stdout(p50: int) -> bytes:
+    """Return the output of `nanvix-bench` for a scalar percentile benchmark with this p50."""
+    return f"p50: {p50} us\np95: {p50 + 10} us\np99: {p50 + 20} us\n".encode()
 
 
 class FilterBenchmarkStdoutTest(unittest.TestCase):
@@ -160,6 +169,219 @@ class ReadBaselineMovingMedianTest(unittest.TestCase):
             )
 
         self.assertEqual(median, 15.5)
+
+
+class AbBenchmarkTest(unittest.TestCase):
+    """Tests for the A/B comparison of two builds (ab command)."""
+
+    def setUp(self) -> None:
+        output_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(output_dir.cleanup)
+        self.output_dir = Path(output_dir.name)
+
+    def run_ab(
+        self,
+        p50s: dict[str, list[int]],
+        rounds: int,
+        benchmarks: str = "boot-time",
+        seed: int = 0,
+    ) -> list[str]:
+        """
+        Run the ab command with a fake nanvix-bench in the bin directories `base` and `head`.
+
+        # Parameters
+
+        - `p50s`: For each side, the p50 that the fake nanvix-bench reports, run after run.
+        - `rounds`: Number of rounds.
+        - `benchmarks`: Comma-separated list of benchmarks to compare.
+        - `seed`: Seed of the bootstrap.
+
+        # Returns
+
+        The command lines of the runs of nanvix-bench, in the order in which they ran.
+        """
+        remaining = {side: iter(values) for side, values in p50s.items()}
+        commands: list[str] = []
+
+        def fake_run(command: str, **_: object) -> subprocess.CompletedProcess:
+            commands.append(command)
+            side = os.path.dirname(command.split()[0])
+            stdout = percentile_stdout(next(remaining[side]))
+            return subprocess.CompletedProcess(command, 0, stdout, b"")
+
+        args = argparse.Namespace(
+            base_bin_dir="base",
+            head_bin_dir="head",
+            benchmarks=benchmarks,
+            rounds=rounds,
+            iterations=3,
+            hwloc=None,
+            strict=False,
+            resamples=1000,
+            seed=seed,
+            output_dir=str(self.output_dir),
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(benchmark, "_run_with_timeout", side_effect=fake_run)
+            )
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            benchmark.ab_benchmark(args)
+        return commands
+
+    def test_builds_run_in_abba_order(self) -> None:
+        commands = self.run_ab(
+            {"base": [100] * 8, "head": [100] * 8},
+            rounds=4,
+            benchmarks="boot-time,cold-start",
+        )
+
+        self.assertEqual(
+            [(os.path.dirname(c.split()[0]), c.split()[2]) for c in commands],
+            [(side, "boot-time") for side in ABBA * 2]
+            + [(side, "cold-start") for side in ABBA * 2],
+        )
+        for command in commands:
+            self.assertIn("-iterations 3", command)
+
+    def test_results_of_each_run_and_summary_are_written(self) -> None:
+        # Head takes twice as long as base in every round, so the ratio of every resample is 2.
+        base = [100, 104, 96, 102]
+
+        self.run_ab({"base": base, "head": [2 * p50 for p50 in base]}, rounds=4, seed=7)
+
+        rounds = self.output_dir / benchmark.AB_ROUNDS_FILENAME
+        self.assertEqual(
+            rounds.read_text().splitlines(),
+            [
+                "benchmark,round,side,p50,p95,p99",
+                "boot-time,1,base,100,110,120",
+                "boot-time,1,head,200,210,220",
+                "boot-time,2,head,208,218,228",
+                "boot-time,2,base,104,114,124",
+                "boot-time,3,base,96,106,116",
+                "boot-time,3,head,192,202,212",
+                "boot-time,4,head,204,214,224",
+                "boot-time,4,base,102,112,122",
+            ],
+        )
+        summary = self.output_dir / benchmark.AB_SUMMARY_FILENAME
+        self.assertEqual(
+            summary.read_text().splitlines(),
+            [
+                "benchmark,metric,rounds,iterations,base_median,head_median,ratio,ci_low,"
+                "ci_high,confidence,resamples,seed",
+                "boot-time,p50,4,3,101.0,202.0,2.0,2.0,2.0,95,1000,7",
+            ],
+        )
+
+    def test_ab_gate_checks_the_exact_interval_of_the_summary(self) -> None:
+        # Head is 40.001% slower than base: a ratio rounded to 4 decimal places would hide it.
+        self.run_ab({"base": [100000] * 4, "head": [140001] * 4}, rounds=4)
+        summary = str(self.output_dir / benchmark.AB_SUMMARY_FILENAME)
+
+        for threshold, verdict in ((40, 1), (40.002, 0)):
+            args = argparse.Namespace(summary=summary, regression_threshold=threshold)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(benchmark.ab_gate(args), verdict, threshold)
+
+    def test_benchmarks_that_ab_gate_does_not_check_are_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self.run_ab({}, rounds=2, benchmarks="boot-time,syscall-bench")
+
+        self.assertEqual(list(self.output_dir.iterdir()), [])
+
+
+class BootstrapRatioCiTest(unittest.TestCase):
+    """Tests for the bootstrap confidence interval of the ratio of medians."""
+
+    # p50 of 10 rounds of an A/A comparison (the same build on both sides).
+    BASE = [1510, 1490, 1530, 1475, 1500, 1620, 1495, 1505, 1480, 1550]
+    HEAD = [1500, 1520, 1485, 1510, 1700, 1495, 1515, 1490, 1525, 1505]
+
+    def test_interval_is_reproducible_with_a_fixed_seed(self) -> None:
+        interval = benchmark._bootstrap_ratio_ci(self.BASE, self.HEAD, 1000, seed=0)
+
+        self.assertEqual(
+            benchmark._bootstrap_ratio_ci(self.BASE, self.HEAD, 1000, seed=0), interval
+        )
+        self.assertNotEqual(
+            benchmark._bootstrap_ratio_ci(self.BASE, self.HEAD, 1000, seed=1), interval
+        )
+
+    def test_interval_of_an_a_a_comparison_contains_one(self) -> None:
+        low, high = benchmark._bootstrap_ratio_ci(self.BASE, self.HEAD, 10000, seed=0)
+
+        self.assertLess(low, 1)
+        self.assertGreater(high, 1)
+
+    def test_interval_spans_the_medians_that_resamples_may_have(self) -> None:
+        # Head takes 300 us in 6 rounds out of 10: the median of a resample is 100 us, 200 us or
+        # 300 us, with probabilities of about 17%, 20% and 63%.
+        interval = benchmark._bootstrap_ratio_ci(
+            [100] * 10, [100] * 4 + [300] * 6, 10000, seed=0
+        )
+
+        self.assertEqual(interval, (1.0, 3.0))
+
+    def test_noise_that_slows_down_both_sides_of_a_round_cancels_out(self) -> None:
+        # The host is twice as slow in odd rounds, and head is 10% slower than base in every one.
+        base = [200, 100] * 5
+        head = [220, 110] * 5
+
+        interval = benchmark._bootstrap_ratio_ci(base, head, 10000, seed=0)
+
+        self.assertEqual(interval, (1.1, 1.1))
+
+
+class AbGateTest(unittest.TestCase):
+    """Tests for the regression check of A/B comparisons (ab-gate command)."""
+
+    def gate(self, rows: list[tuple[str, str, float, float]], threshold: float) -> int:
+        """
+        Run the ab-gate command on a summary.
+
+        # Parameters
+
+        - `rows`: Benchmark, metric, ratio and lower bound of its confidence interval, per row.
+        - `threshold`: Regression threshold, in percent.
+
+        # Returns
+
+        The exit code of the ab-gate command.
+        """
+        lines = [",".join(benchmark.AB_SUMMARY_COLUMNS)]
+        lines += [
+            f"{name},{metric},10,20,1000.0,{1000 * ratio},{ratio},{low},"
+            f"{2 * ratio - low},95,10000,0"
+            for name, metric, ratio, low in rows
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = Path(tmp) / benchmark.AB_SUMMARY_FILENAME
+            summary.write_text("\n".join(lines) + "\n")
+            args = argparse.Namespace(summary=summary, regression_threshold=threshold)
+            with contextlib.redirect_stdout(io.StringIO()):
+                return benchmark.ab_gate(args)
+
+    def test_verdicts(self) -> None:
+        regression = ("boot-time", "p50", 1.5, 1.45)
+        borderline = ("boot-time", "p50", 1.4, 1.4)
+        noisy = ("cold-start", "p50", 1.6, 1.3)
+        same = ("cold-start", "p50", 1.0, 0.9)
+        p95 = ("boot-time", "p95", 2.0, 1.9)
+        syscall = ("syscall-bench", "p50", 2.0, 1.9)
+        cases = [
+            ("lower bound above the threshold", [regression], 40, 1),
+            ("lower bound below the threshold", [regression], 50, 0),
+            ("lower bound at the threshold", [borderline], 40, 0),
+            ("ratio above the threshold, but too noisy", [noisy], 40, 0),
+            ("regression in a metric that ci-gate does not check", [same, p95], 40, 0),
+            ("no metric that ci-gate checks", [syscall], 40, 1),
+            ("empty summary", [], 40, 1),
+        ]
+        for name, rows, threshold, verdict in cases:
+            with self.subTest(name):
+                self.assertEqual(self.gate(rows, threshold), verdict)
 
 
 if __name__ == "__main__":

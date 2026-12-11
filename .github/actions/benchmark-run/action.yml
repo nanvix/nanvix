@@ -24,6 +24,12 @@ inputs:
     description: "'true' to fail each benchmark before it runs if an environment check warns"
     required: false
     default: "false"
+  hwloc:
+    description: >-
+      Hardware locality file that pins nanvix-bench to CPUs (a leading $HOME is the home directory
+      of the runner), or an empty string to run without CPU pinning
+    required: false
+    default: "$HOME/hwloc.json"
 
 runs:
   using: "composite"
@@ -36,10 +42,16 @@ runs:
         ITERATIONS: ${{ inputs.iterations }}
         PAYLOAD_SIZE: ${{ inputs.payload-size }}
         STRICT: ${{ inputs.strict }}
+        HWLOC: ${{ inputs.hwloc }}
       run: |
         strict_args=()
         if [[ "${STRICT}" == "true" ]]; then
           strict_args=(--strict)
+        fi
+
+        hwloc_args=()
+        if [[ -n "${HWLOC}" ]]; then
+          hwloc_args=(--hwloc "${HWLOC/#\$HOME/${HOME}}")
         fi
 
         for bench in ${BENCHMARKS}; do
@@ -56,7 +68,7 @@ runs:
             run \
             --benchmark "${bench}" \
             --machine-type "${MACHINE_TYPE}" \
-            --hwloc "$HOME/hwloc.json" \
+            "${hwloc_args[@]}" \
             --iterations "${ITERATIONS}" \
             "${payload_args[@]}" \
             "${strict_args[@]}" \
