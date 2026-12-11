@@ -40,6 +40,31 @@ async fn shutdown_requests_vcpu_stop_and_waits_for_completion() {
     );
 }
 
+#[tokio::test]
+async fn controller_aborts_vm_while_handle_waits() {
+    let (io_cmd_tx, _io_cmd_rx) = mpsc::channel(1);
+    let (_io_resp_tx, io_resp_rx) = mpsc::channel(1);
+    let handle: StandaloneVmHandle = StandaloneVmHandle {
+        vmm_handle: tokio::spawn(::std::future::pending::<Result<u16>>()),
+        io_handle: tokio::spawn(::std::future::pending::<()>()),
+        watchdog_handle: tokio::spawn(::std::future::pending::<()>()),
+        _io_cmd_tx: io_cmd_tx,
+        _io_resp_rx: io_resp_rx,
+        #[cfg(feature = "profile-time")]
+        perf_timings: PerfTimings::new(),
+    };
+    let controller: StandaloneVmController = handle.controller();
+    let wait: JoinHandle<Result<u16>> = tokio::spawn(handle.wait());
+
+    controller.abort();
+
+    let result: Result<u16> = tokio::time::timeout(REPLY_TIMEOUT, wait)
+        .await
+        .expect("wait must finish once the VM is aborted")
+        .expect("wait task");
+    assert!(result.is_err(), "an aborted VM must not report an exit status");
+}
+
 fn test_pid() -> ProcessIdentifier {
     ProcessIdentifier::from(10)
 }
