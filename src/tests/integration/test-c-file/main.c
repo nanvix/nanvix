@@ -131,6 +131,7 @@ int main(int argc, const char *argv[])
     test_select(); // tests open(), close(), write(), read(), select() and unlink().
     test_posix_fadvise();   // requires open(), close() and unlink().
     test_lseek();           // requires open(), close(), read(), write() and unlink().
+    test_lseek_overflow();  // requires open(), close(), write() and unlink().
     test_posix_fallocate(); // requires open(), close(), lseek and unlink().
     test_readv();           // requires open(), close(), write() and unlink().
     test_read_multipage();  // requires open(), close(), write(), lseek(), mmap() and unlink().
@@ -188,7 +189,7 @@ int main(int argc, const char *argv[])
         test_lchmod();   // requires open(), close(), stat(), link() and unlinkat().
         test_faccessat(); // requires open(), close() and unlinkat().
         test_access();    // requires open(), close() and unlink().
-        test_dirent_streams(true); // requires mkdir(), open(), openat(), dup() and unlinkat().
+        test_dirent_streams(); // requires mkdir(), open(), openat(), dup() and unlinkat().
         assert(fchdir(cwd) == 0);
         assert(close(cwd) == 0);
         errno = 0;
@@ -196,7 +197,7 @@ int main(int argc, const char *argv[])
 
     test_poll_hostfs(); // requires test_umask() to mount hostfs.
     test_dirent();
-    test_dirent_streams(false); // requires mkdir(), open(), openat(), dup() and unlinkat().
+    test_dirent_streams(); // requires mkdir(), open(), openat(), dup() and unlinkat().
     test_getcwd();
     test_chdir(); // requires getcwd().
     test_fchdir();
