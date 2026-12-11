@@ -51,6 +51,7 @@ use crate::{
     ipc::Mailbox,
     mm::Vmem,
     pm::{
+        clock,
         process::{
             capability::Capabilities,
             state::{
@@ -59,6 +60,7 @@ use crate::{
                     DefaultAction,
                     SignalControl,
                     SignalDisposition,
+                    TimerNow,
                     UNBLOCKABLE,
                 },
                 sync_entry::{
@@ -99,7 +101,14 @@ use ::sys::{
         ProcessIdentifier,
         SigSet,
         ThreadIdentifier,
+        SIGCONT,
+        SIGKILL,
+        SIGSTOP,
+        SIGTSTP,
+        SIGTTIN,
+        SIGTTOU,
     },
+    time::SystemTime,
     ExitStatus,
 };
 
@@ -215,6 +224,74 @@ impl ProcessRefMut<'_> {
         self.for_each_live_thread_mut(|mut thread| {
             thread.thread_state_mut().clear_pending(signum);
         });
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Applies the effects that generating signals has on job control, whatever their dispositions
+    /// and masks: `SIGCONT` continues the process and discards its pending stop signals, a stop
+    /// signal discards its pending `SIGCONT`, and `SIGKILL` continues the process, so that it runs
+    /// to take the default action of the signal. When `SIGCONT` and a stop signal are generated in
+    /// turn, their effects must be applied in turn.
+    ///
+    /// # Parameters
+    ///
+    /// - `generated`: Signals generated for the process.
+    ///
+    pub(crate) fn apply_job_control(&mut self, generated: SigSet) {
+        let stop_signals: [usize; 4] = [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU];
+        if (generated & (1u64 << (SIGCONT - 1))) != 0 {
+            for signum in stop_signals {
+                self.discard_pending(signum);
+            }
+        }
+        if stop_signals
+            .iter()
+            .any(|&signum| (generated & (1u64 << (signum - 1))) != 0)
+        {
+            self.discard_pending(SIGCONT);
+        }
+        let continued: SigSet = (1u64 << (SIGCONT - 1)) | (1u64 << (SIGKILL - 1));
+        if (generated & continued) != 0 && self.state_mut().is_stopped() {
+            self.state_mut().set_stopped(false);
+            let pid: ProcessIdentifier = self.state_mut().pid();
+            trace!("continued process (pid={pid:?})");
+        }
+    }
+
+    /// Expires the due timers of the process: the alarm, and the POSIX timers (see
+    /// [`Self::expire_posix_timers`]).
+    pub(crate) fn expire_timers(&mut self, now: SystemTime) {
+        let signals: &mut SignalControl = self.state_mut().signals_mut();
+        signals.expire_alarm(now);
+        if signals.timers().has_posix_timers() {
+            self.expire_posix_timers(&TimerNow::new(now, clock::monotonic()));
+        }
+    }
+
+    /// Expires the due POSIX timers of the process at `now`, whose signals have the effects of
+    /// `kill()`. They first take their effects on job control (see [`Self::apply_job_control`]),
+    /// `SIGCONT` before the stop signals that expire along with it. Then they queue the
+    /// notifications of their timers, or take their default actions at once (see
+    /// [`SignalControl::expire_posix_timers`]): a stop signal stops the process, unless a pending
+    /// `SIGKILL` has to terminate it.
+    pub(crate) fn expire_posix_timers(&mut self, now: &TimerNow) {
+        let generated: SigSet = self.state_mut().signals().timers().due_signals(now);
+        let continued: SigSet = generated & ((1u64 << (SIGCONT - 1)) | (1u64 << (SIGKILL - 1)));
+        self.apply_job_control(continued);
+        let blocked: SigSet = self.blocked_by_all() & !UNBLOCKABLE;
+        let stops: SigSet = self
+            .state_mut()
+            .signals_mut()
+            .expire_posix_timers(now, blocked);
+        self.apply_job_control(generated & !continued);
+        let killed: bool = (self.state_mut().signals().pending() & (1u64 << (SIGKILL - 1))) != 0;
+        if stops != 0 && !killed {
+            self.state_mut().set_stopped(true);
+            let pid: ProcessIdentifier = self.state_mut().pid();
+            trace!("stopped by timer signal (pid={pid:?}, signals={stops:#x})");
+        }
     }
 
     /// Discards ignored signals and selects a default action permitted by the target masks.

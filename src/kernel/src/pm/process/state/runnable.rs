@@ -15,6 +15,7 @@ use crate::{
                 interrupted::fold_killed,
                 signal::SignalControl,
                 InterruptedProcess,
+                ProcessRefMut,
                 ProcessState,
                 RunningProcess,
                 ZombieProcessTransition,
@@ -39,7 +40,10 @@ use ::alloc::{
     boxed::Box,
     collections::vec_deque::VecDeque,
 };
-use ::sys::pm::ProcessIdentifier;
+use ::sys::pm::{
+    ProcessIdentifier,
+    SigSet,
+};
 use ::type_safe::NonEmptyVecDeque;
 use sys::{
     error::ErrorCode,
@@ -373,26 +377,20 @@ impl RunnableProcess {
     /// has other ready threads. Without it, a sleeping thread parked inside a runnable process
     /// would never have its alarm serviced until the whole process quiesced, allowing a CPU-bound
     /// sibling thread to starve another thread's timed wait.
-    /// Also services the process's SIGALRM timer, waking an eligible sleeper when no ready or
-    /// interrupted thread can accept the signal.
+    /// Also services the process's timers (see [`ProcessRefMut::expire_timers`]), waking an eligible
+    /// sleeper for each pending timer signal that no ready thread can accept. Retained interrupted
+    /// threads do not count: they cannot run before the ready ones block.
     ///
     /// # Parameters
     ///
     /// - `now`: The current system time.
     ///
     pub fn wakeup_expired_alarms(&mut self, now: SystemTime) {
-        let alarm_bit: u64 = 1u64 << (::sys::pm::SIGALRM - 1);
-        self.state.signals_mut().expire_alarm(now);
-        let mut wake_for_signal: bool = self.state.signals().pending() & alarm_bit != 0
-            && !self
-                .ready_threads
-                .iter()
-                .any(|thread| thread.thread_state().blocked() & alarm_bit == 0)
-            && !self.interrupted_threads.as_ref().is_some_and(|threads| {
-                threads
-                    .iter()
-                    .any(|thread| thread.thread_state().blocked() & alarm_bit == 0)
-            });
+        ProcessRefMut::Runnable(self).expire_timers(now);
+        let mut wake_signals: SigSet = self.state.signals().pending_timer_signals();
+        for thread in self.ready_threads.iter() {
+            wake_signals &= thread.thread_state().blocked();
+        }
 
         // Take the sleeping-thread list, returning early when there is nothing to service.
         let mut sleeping_threads: VecDeque<SleepingThread> = match self.sleeping_threads.take() {
@@ -410,8 +408,9 @@ impl RunnableProcess {
             let Some(thread) = sleeping_threads.pop_front() else {
                 break;
             };
-            if wake_for_signal && thread.thread_state().blocked() & alarm_bit == 0 {
-                wake_for_signal = false;
+            let blocked: SigSet = thread.thread_state().blocked();
+            if (wake_signals & !blocked) != 0 {
+                wake_signals &= blocked;
                 self.ready_threads
                     .push_back(thread.interrupt(InterruptReason::Signaled).resume());
                 continue;

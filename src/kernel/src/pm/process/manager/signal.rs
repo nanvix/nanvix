@@ -569,36 +569,50 @@ impl ProcessManager {
             }
         }
 
+        // One delivery consumes one pending instance: the thread-directed one first, else the
+        // process-directed one, which reports the value of the POSIX timer whose notification it is.
+        // An instance pending in both sets runs the handler again on a later delivery.
+        let thread_directed: bool = (thread_pending & (1u64 << (signum - 1))) != 0;
+        let timer_value: Option<usize> = if thread_directed {
+            None
+        } else {
+            self.get_running_mut()
+                .state_mut()
+                .signals_mut()
+                .take_pending(signum)
+        };
+
         // Build the signal frame on the interrupted thread's user stack.
-        let (frame_top, info_ptr, ctx_ptr): (usize, usize, usize) = match self
-            .build_signal_frame(pid, tid, owner_tid, cpu, blocked, signum, sa_flags, restorer)
-        {
+        let (frame_top, info_ptr, ctx_ptr): (usize, usize, usize) = match self.build_signal_frame(
+            pid,
+            tid,
+            owner_tid,
+            cpu,
+            blocked,
+            signum,
+            sa_flags,
+            restorer,
+            timer_value,
+        ) {
             Some(frame) => frame,
             None => return SignalDeliveryOutcome::Escalate,
         };
 
-        // Commit the signal-state changes now that the frame is in place. One delivery consumes one
-        // pending instance: the thread-directed one first, else the process-directed one, so an
-        // instance pending in both sets runs the handler again on a later delivery.
+        // Commit the signal-state changes now that the frame is in place.
         let nodefer: bool = (sa_flags & SA_NODEFER) != 0;
         let new_blocked: u64 = next_blocked(blocked, sa_mask, signum, nodefer) & !UNBLOCKABLE;
-        let mut consumed_thread_pending: bool = false;
         {
             if let Some(mut thread) = self.get_running_mut().find_thread_mut(tid) {
                 let state = thread.thread_state_mut();
                 state.set_blocked(new_blocked);
-                if (state.pending() & (1u64 << (signum - 1))) != 0 {
+                if thread_directed {
                     state.clear_pending(signum);
-                    consumed_thread_pending = true;
                 }
                 state.record_signal_delivery();
             }
         }
         {
             let signals = self.get_running_mut().state_mut().signals_mut();
-            if !consumed_thread_pending {
-                signals.clear_pending(signum);
-            }
             if (sa_flags & SA_RESETHAND) != 0 {
                 signals.set_disposition(signum, SignalDisposition::Default);
             }
@@ -697,7 +711,7 @@ impl ProcessManager {
         // Build the signal frame on the faulting thread's user stack. An unbuildable frame (for
         // example, a smashed user stack) escalates to the default action.
         let (frame_top, info_ptr, ctx_ptr): (usize, usize, usize) = match self
-            .build_signal_frame(pid, tid, owner_tid, cpu, blocked, signum, sa_flags, restorer)
+            .build_signal_frame(pid, tid, owner_tid, cpu, blocked, signum, sa_flags, restorer, None)
         {
             Some(frame) => frame,
             None => return SyncSignalOutcome::Terminate,
@@ -769,6 +783,8 @@ impl ProcessManager {
     /// - `sa_flags`: The handler flags (consulted for `SA_SIGINFO`).
     /// - `restorer`: Address of the user-space restorer trampoline used as the handler's return
     ///   address.
+    /// - `timer_value`: Value of the POSIX timer that posted the signal, or [`None`] if no timer
+    ///   posted it.
     ///
     /// # Returns
     ///
@@ -790,6 +806,7 @@ impl ProcessManager {
         signum: usize,
         sa_flags: i32,
         restorer: usize,
+        timer_value: Option<usize>,
     ) -> Option<(usize, usize, usize)> {
         let user_sp: usize = cpu.sp as usize;
         let layout: FrameLayout = frame_layout(user_sp)?;
@@ -819,7 +836,10 @@ impl ProcessManager {
             .saved_blocked()
             .unwrap_or(blocked);
         let has_siginfo: bool = (sa_flags & SA_SIGINFO) != 0;
-        let frame: SigFrame = build_frame(cpu, restore_mask, fpu, signum, has_siginfo);
+        let mut frame: SigFrame = build_frame(cpu, restore_mask, fpu, signum, has_siginfo);
+        if let Some(value) = timer_value {
+            sigframe::set_timer_origin(&mut frame, value);
+        }
 
         // Copy the save area to user space.
         if self

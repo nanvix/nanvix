@@ -53,9 +53,13 @@ use crate::{
                     SignalControl,
                     SignalDisposition,
                     SignalHandler,
+                    TimerClock,
+                    TimerNow,
+                    TimerTable,
                 },
                 InterruptedProcess,
                 PendingProcessTermination,
+                ProcessRefMut,
                 RunnableProcess,
                 RunningProcess,
                 SleepingProcess,
@@ -110,13 +114,17 @@ use ::sys::{
         SigSet,
         ThreadCreateArgs,
         ThreadIdentifier,
+        TimerEvent,
+        TimerSpec,
         SIGCHLD,
         SIGCONT,
+        SIGEV_SIGNAL,
         SIGKILL,
         SIGQUIT,
         SIGSTOP,
         SIGTERM,
         SIGTSTP,
+        SIGTTIN,
         SIGUSR1,
         SIGUSR2,
         SIGWINCH,
@@ -2329,6 +2337,223 @@ fn test_blocked_job_control_discards_opposite_pending() -> bool {
     true
 }
 
+/// Creates an expired timer in `control` for each signal of `signals`, with a zero value.
+fn arm_expired_timers(control: &mut SignalControl, signals: &[usize]) -> Option<()> {
+    let now: TimerNow = TimerNow::new(crate::pm::clock::now(), crate::pm::clock::monotonic());
+    let past: TimerSpec = TimerSpec {
+        interval: SystemTime::EPOCH,
+        value: SystemTime::new(1, 0)?,
+    };
+    for &signum in signals {
+        let event: TimerEvent = TimerEvent {
+            notify: SIGEV_SIGNAL,
+            signo: i32::try_from(signum).ok()?,
+            value: 0,
+        };
+        let timers: &mut TimerTable = control.timers_mut();
+        let id: u32 = timers.create(TimerClock::Realtime, Some(&event)).ok()?;
+        timers.set(id, true, &past, &now).ok()?;
+    }
+    Some(())
+}
+
+/// Creates a local process manager whose running process is stopped, blocks `blocked`, has
+/// `pending` pending, and has an expired timer for each signal of `signals`.
+fn stopped_timer_process(
+    blocked: SigSet,
+    pending: usize,
+    signals: &[usize],
+) -> Option<ProcessManager> {
+    let mut manager: ProcessManager = new_user_process_manager()?;
+    let running: &mut RunningProcess = manager.get_running_mut();
+    running
+        .running_mut()
+        .thread_state_mut()
+        .set_blocked(blocked);
+    running.state_mut().set_stopped(true);
+    let control: &mut SignalControl = running.state_mut().signals_mut();
+    control.post(pending);
+    arm_expired_timers(control, signals)?;
+    Some(manager)
+}
+
+/// Verifies that timer signals have the effects of `kill()` on job control, even when they are
+/// blocked or ignored, in runnable and sleeping processes.
+fn test_timer_signals_apply_job_control() -> bool {
+    // SIGCONT continues a stopped process and discards its pending stop signals. As for `kill()`,
+    // it is left pending only if a handler catches it.
+    for disposition in [
+        caught_disposition(),
+        SignalDisposition::Default,
+        SignalDisposition::Ignore,
+    ] {
+        let expected: SigSet = match disposition {
+            SignalDisposition::Handler(_) => signal_bit(SIGCONT),
+            _ => 0,
+        };
+        let Some(mut manager) = stopped_timer_process(signal_bit(SIGCONT), SIGTSTP, &[SIGCONT])
+        else {
+            return false;
+        };
+        let tid: ThreadIdentifier = manager.get_tid();
+        let running: &mut RunningProcess = manager.get_running_mut();
+        running
+            .running_mut()
+            .thread_state_mut()
+            .post_pending(SIGTTIN);
+        let signals: &mut SignalControl = running.state_mut().signals_mut();
+        signals.set_disposition(SIGCONT, disposition);
+        let mut process: RunnableProcess = manager.take_running().schedule().0;
+        process.wakeup_expired_alarms(crate::pm::clock::now());
+        let thread_pending: Option<SigSet> = process
+            .find_thread(tid)
+            .map(|thread| thread.thread_state().pending());
+        if process.state().is_stopped()
+            || process.state().signals().pending() != expected
+            || thread_pending != Some(0)
+        {
+            error!("a SIGCONT timer did not continue its process (expected={expected:#x})");
+            return false;
+        }
+    }
+
+    // A blocked stop signal discards the pending SIGCONT, and SIGKILL wakes the stopped process.
+    let Some(mut manager) =
+        stopped_timer_process(signal_bit(SIGTSTP), SIGCONT, &[SIGTSTP, SIGKILL])
+    else {
+        return false;
+    };
+    let Err((sleeping, _)) = manager.take_running().sleep(None) else {
+        error!("the process did not fall asleep");
+        return false;
+    };
+    let expected: SigSet = signal_bit(SIGTSTP) | signal_bit(SIGKILL);
+    match sleeping.wakeup_alarm(crate::pm::clock::now()) {
+        Ok(process)
+            if !process.state().is_stopped() && process.state().signals().pending() == expected =>
+        {
+            true
+        },
+        _ => {
+            error!("stop and SIGKILL timers did not take effect on a stopped process");
+            false
+        },
+    }
+}
+
+/// Verifies that a SIGCONT timer takes effect before a stop timer that expires along with it: it
+/// discards the older instances of the stop signal, but not the notification of the stop timer,
+/// which discards SIGCONT in turn.
+fn test_timer_sigcont_precedes_stop_timers() -> bool {
+    let Some(mut manager) =
+        stopped_timer_process(signal_bit(SIGTSTP), SIGTSTP, &[SIGCONT, SIGTSTP])
+    else {
+        return false;
+    };
+    let tid: ThreadIdentifier = manager.get_tid();
+    let running: &mut RunningProcess = manager.get_running_mut();
+    running
+        .running_mut()
+        .thread_state_mut()
+        .post_pending(SIGTSTP);
+    for signum in [SIGCONT, SIGTSTP] {
+        let signals: &mut SignalControl = running.state_mut().signals_mut();
+        signals.set_disposition(signum, caught_disposition());
+    }
+    let mut process: RunnableProcess = manager.take_running().schedule().0;
+    process.wakeup_expired_alarms(crate::pm::clock::now());
+    let thread_pending: Option<SigSet> = process
+        .find_thread(tid)
+        .map(|thread| thread.thread_state().pending());
+    let stopped: bool = process.state().is_stopped();
+    let mut process: ProcessRefMut = ProcessRefMut::Runnable(&mut process);
+    let signals: &mut SignalControl = process.state_mut().signals_mut();
+    if stopped
+        || thread_pending != Some(0)
+        || signals.pending() != signal_bit(SIGTSTP)
+        || signals.take_pending(SIGTSTP) != Some(0)
+        || signals.pending() != 0
+    {
+        error!("a SIGCONT timer did not discard only the older instances of a stop signal");
+        return false;
+    }
+    true
+}
+
+/// Verifies that, as for `kill()`, timer signals whose default actions are job-control actions are
+/// not left pending and do not interrupt a sleeping thread: SIGCONT only continues the process,
+/// and a stop signal that a thread does not block stops it.
+fn test_default_job_control_timers_keep_sleepers() -> bool {
+    for signum in [SIGCONT, SIGTSTP] {
+        let Some(mut manager) = stopped_timer_process(0, 0, &[signum]) else {
+            return false;
+        };
+        let stopped: bool = signum == SIGTSTP;
+        manager.get_running_mut().state_mut().set_stopped(!stopped);
+        let Err((sleeping, _)) = manager.take_running().sleep(None) else {
+            error!("the process did not fall asleep");
+            return false;
+        };
+        match sleeping.wakeup_alarm(crate::pm::clock::now()) {
+            Err(process)
+                if process.state().is_stopped() == stopped
+                    && process.state().signals().pending() == 0 => {},
+            _ => {
+                error!(
+                    "a default job-control timer signal interrupted a sleeper (signum={signum})"
+                );
+                return false;
+            },
+        }
+    }
+    true
+}
+
+/// Verifies that a retained interrupted thread, which cannot run before the ready threads block,
+/// does not keep a timer signal from waking an eligible sleeper.
+fn test_retained_interruption_does_not_hide_timer_recipient() -> bool {
+    let Some((mut manager, _, tid)) =
+        sleeping_sibling_manager(SleeperLocation::Ready, 0, signal_bit(SIGUSR1))
+    else {
+        return false;
+    };
+    let now: SystemTime = crate::pm::clock::now();
+    let Some(mut running) = manager.ready.pop_front().map(|process| process.run().0) else {
+        return false;
+    };
+    running.add_thread(signal_thread(ThreadIdentifier::from(1001), 0, 0));
+    let Ok((process, _)) = running.sleep(Some(now)) else {
+        return false;
+    };
+    let Err((sleeping, _)) = process.run().0.sleep(Some(now)) else {
+        return false;
+    };
+    let Ok(interrupted) = sleeping.wakeup_alarm(now) else {
+        return false;
+    };
+    let mut process: RunnableProcess = interrupted.resume();
+    if arm_expired_timers(
+        ProcessRefMut::Runnable(&mut process)
+            .state_mut()
+            .signals_mut(),
+        &[SIGUSR1],
+    )
+    .is_none()
+    {
+        return false;
+    }
+    process.wakeup_expired_alarms(now);
+    for _ in 0..2 {
+        let (running, reason, _, _) = process.run();
+        if running.get_tid() == tid && reason == Some(InterruptReason::Signaled) {
+            return true;
+        }
+        process = running.schedule().0;
+    }
+    error!("a retained interrupted thread hid the recipient of a timer signal");
+    false
+}
+
 /// Verifies that mask restoration handles pending defaults before a rendezvous can sleep.
 fn test_rendezvous_mask_reconciles_pending_defaults() -> bool {
     for signum in [SIGTERM, SIGTSTP] {
@@ -3456,6 +3681,10 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_blocked_default_signals_stay_pending);
     passed &= run_test!(test_pending_default_signal_respects_target_masks);
     passed &= run_test!(test_blocked_job_control_discards_opposite_pending);
+    passed &= run_test!(test_timer_signals_apply_job_control);
+    passed &= run_test!(test_timer_sigcont_precedes_stop_timers);
+    passed &= run_test!(test_default_job_control_timers_keep_sleepers);
+    passed &= run_test!(test_retained_interruption_does_not_hide_timer_recipient);
     passed &= run_test!(test_rendezvous_mask_reconciles_pending_defaults);
     passed &= super::signal::test();
     passed &= run_test!(test_ipc_precedes_newer_lifecycle);

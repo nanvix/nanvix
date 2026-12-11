@@ -13,6 +13,11 @@
 //! time when the wall clock jumps forward. A timer set to a time of the wall clock compares that
 //! time against the wall clock. The `alarm()` timer runs on the wall clock.
 //!
+//! A POSIX timer queues at most one notification: while it awaits delivery, further expirations of
+//! the timer count as overruns. The notifications of timers that share a signal are delivered in
+//! turn, oldest first, and the signal stays pending until the last of them is delivered. The
+//! delivery of a notification reports the value of its timer.
+//!
 
 //==================================================================================================
 // Modules
@@ -36,6 +41,7 @@ use ::sys::{
         SigSet,
         TimerEvent,
         TimerSpec,
+        DELAYTIMER_MAX,
         SIGALRM,
         SIGEV_NONE,
         SIGEV_SIGNAL,
@@ -54,6 +60,13 @@ use ::sys::{
 
 #[cfg(feature = "test")]
 pub(crate) use test::test;
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Largest overrun count of a timer.
+const OVERRUN_MAX: u32 = DELAYTIMER_MAX.unsigned_abs();
 
 //==================================================================================================
 // Structures
@@ -220,6 +233,35 @@ impl PosixTimer {
             interval: to_system_time(self.interval),
             value: to_system_time(remaining),
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Expires the timer if it is due. A periodic timer is reloaded with the first expiration
+    /// after `now`, and a one-shot timer is disarmed.
+    ///
+    /// # Returns
+    ///
+    /// The number of expirations that elapsed, or [`None`] if the timer is not due.
+    ///
+    fn expire(&mut self, now: &TimerNow) -> Option<u32> {
+        let deadline: SystemTime = self.deadline?;
+        let late: Duration = now.of(self.base).checked_sub(&deadline).ok()?;
+        if self.interval.is_zero() {
+            self.deadline = None;
+            return Some(1);
+        }
+        let period: u128 = self.interval.as_nanos();
+        let expirations: u128 = late.as_nanos() / period + 1;
+        // An expiration beyond the range of the clock is never reached, so the timer is disarmed.
+        self.deadline = expirations.checked_mul(period).and_then(|advance| {
+            let nanoseconds_per_second: u128 = u128::from(NANOSECONDS_PER_SECOND);
+            let seconds: u64 = u64::try_from(advance / nanoseconds_per_second).ok()?;
+            let nanoseconds: u32 = u32::try_from(advance % nanoseconds_per_second).ok()?;
+            deadline.checked_add_duration(&Duration::new(seconds, nanoseconds))
+        });
+        Some(u32::try_from(expirations).unwrap_or(u32::MAX))
     }
 }
 
@@ -448,6 +490,172 @@ impl TimerTable {
     ///
     /// # Description
     ///
+    /// Expires the due POSIX timers.
+    ///
+    /// A timer whose signal is discarded queues no notification. A timer whose notification awaits
+    /// delivery counts its expirations as overruns instead of queuing another one.
+    ///
+    /// # Parameters
+    ///
+    /// - `now`: Current times of the timer clocks.
+    /// - `pending`: Process-directed pending signals.
+    /// - `discarded`: Reports whether a generated signal is discarded rather than left pending, for
+    ///   example because the process ignores it.
+    ///
+    /// # Returns
+    ///
+    /// The signals that the expirations generated, including the discarded ones, whose generation
+    /// still affects job control. The caller must post the signals of the queued notifications
+    /// (see [`Self::pending_signals`]).
+    ///
+    pub fn expire(
+        &mut self,
+        now: &TimerNow,
+        pending: SigSet,
+        mut discarded: impl FnMut(usize) -> bool,
+    ) -> SigSet {
+        let Some(timers) = self.timers.as_deref_mut() else {
+            return 0;
+        };
+        let mut generated: SigSet = 0;
+        for timer in timers.slots.iter_mut().flatten() {
+            let Some(expirations) = timer.expire(now) else {
+                continue;
+            };
+            if timer.signo == 0 {
+                continue;
+            }
+            let bit: SigSet = 1u64 << (timer.signo - 1);
+            generated |= bit;
+            if discarded(timer.signo) {
+                continue;
+            }
+            if timer.queued.is_some() {
+                timer.overrun = timer.overrun.saturating_add(expirations).min(OVERRUN_MAX);
+            } else {
+                if (pending & bit) == 0 {
+                    timers.owned |= bit;
+                }
+                timer.queued = Some(timers.sequence);
+                timers.sequence = timers.sequence.wrapping_add(1);
+                timer.overrun = expirations.saturating_sub(1).min(OVERRUN_MAX);
+            }
+        }
+        generated
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the signals that the due POSIX timers generate when they expire.
+    ///
+    /// # Parameters
+    ///
+    /// - `now`: Current times of the timer clocks.
+    ///
+    /// # Returns
+    ///
+    /// The signals that [`Self::expire`] generates at `now`.
+    ///
+    pub fn due_signals(&self, now: &TimerNow) -> SigSet {
+        self.iter()
+            .filter(|timer| {
+                timer
+                    .deadline
+                    .is_some_and(|deadline| now.of(timer.base) >= deadline)
+            })
+            .filter(|timer| timer.signo != 0)
+            .fold(0, |signals, timer| signals | (1u64 << (timer.signo - 1)))
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Takes the process-directed instance of a signal that is delivered next: the oldest
+    /// notification of the signal that a POSIX timer queued, unless an instance that another source
+    /// posted was pending before it. The timer of the notification records its overrun count.
+    ///
+    /// # Parameters
+    ///
+    /// - `signum`: Signal being delivered (1-based).
+    ///
+    /// # Returns
+    ///
+    /// The value of the timer whose notification is taken, or [`None`] for an instance of another
+    /// source or of a deleted timer, and whether notifications of the signal remain, which keep the
+    /// signal pending.
+    ///
+    pub fn take_notification(&mut self, signum: usize) -> (Option<usize>, bool) {
+        let Some(timers) = self.timers.as_deref_mut() else {
+            return (None, false);
+        };
+        let bit: SigSet = 1u64 << (signum - 1);
+        let value: Option<usize> = if (timers.owned & bit) != 0 {
+            timers
+                .slots
+                .iter_mut()
+                .flatten()
+                .filter(|timer| timer.signo == signum && timer.queued.is_some())
+                .min_by_key(|timer| timer.queued)
+                .map(|timer| {
+                    timer.queued = None;
+                    timer.delivered_overrun = ::core::mem::take(&mut timer.overrun);
+                    timer.value
+                })
+        } else {
+            None
+        };
+        let remaining: bool = timers
+            .slots
+            .iter()
+            .flatten()
+            .any(|timer| timer.signo == signum && timer.queued.is_some());
+        timers.owned &= !bit;
+        if remaining {
+            timers.owned |= bit;
+        }
+        (value, remaining)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Discards the notifications of a signal that the POSIX timers queued, and their overruns, as
+    /// the pending signal is discarded.
+    ///
+    /// # Parameters
+    ///
+    /// - `signum`: Signal being discarded (1-based).
+    ///
+    pub fn discard_signal(&mut self, signum: usize) {
+        if let Some(timers) = self.timers.as_deref_mut() {
+            timers.owned &= !(1u64 << (signum - 1));
+        }
+        for timer in self.iter_mut().filter(|timer| timer.signo == signum) {
+            timer.queued = None;
+            timer.overrun = 0;
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the signals of the notifications that the POSIX timers queued and that were not
+    /// delivered yet.
+    ///
+    /// # Returns
+    ///
+    /// The set of signals.
+    ///
+    pub fn pending_signals(&self) -> SigSet {
+        self.iter()
+            .filter(|timer| timer.queued.is_some() && timer.signo != 0)
+            .fold(0, |signals, timer| signals | (1u64 << (timer.signo - 1)))
+    }
+
+    ///
+    /// # Description
+    ///
     /// Reports whether the process has POSIX timers.
     ///
     /// # Returns
@@ -495,5 +703,13 @@ impl TimerTable {
             .iter()
             .flat_map(|timers| timers.slots.iter())
             .filter_map(|slot| slot.as_deref())
+    }
+
+    /// Iterates over the POSIX timers, for modification.
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut PosixTimer> {
+        self.timers
+            .iter_mut()
+            .flat_map(|timers| timers.slots.iter_mut())
+            .filter_map(|slot| slot.as_deref_mut())
     }
 }

@@ -43,8 +43,9 @@ pub struct SigFrame {
     pub blocked: u64,
     /// Minimal `siginfo_t` image referenced by an `SA_SIGINFO` handler's second argument.
     ///
-    /// Only the leading fields (`si_signo`, `si_errno`, `si_code`) are populated; the remainder is
-    /// zero. This is enough for a handler to read the delivered signal number without faulting.
+    /// Only `si_signo` is populated, plus `si_code` and `si_value` for a signal that a timer
+    /// generated (see `set_timer_origin()`); the remainder is zero. This is enough for a handler to
+    /// read the delivered signal number without faulting.
     pub siginfo: [u32; 8],
     /// Saved CPU context of the interrupted thread.
     pub cpu: SignalCpuContext,

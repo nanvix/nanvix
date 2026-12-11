@@ -64,7 +64,12 @@ use ::sys::{
 
 #[cfg(feature = "test")]
 pub(super) use timer::test as timer_test;
-pub use timer::TimerTable;
+#[cfg(feature = "test")]
+pub(crate) use timer::TimerClock;
+pub use timer::{
+    TimerNow,
+    TimerTable,
+};
 
 //==================================================================================================
 // Constants
@@ -201,6 +206,28 @@ pub(super) fn apply_how(how: i32, current: SigSet, set: SigSet) -> Option<SigSet
 ///
 pub fn compute_blocked(how: i32, current: SigSet, set: SigSet) -> Option<SigSet> {
     apply_how(how, current, set).map(|next| next & !UNBLOCKABLE)
+}
+
+///
+/// # Description
+///
+/// Returns the disposition installed for signal `signum` in a table of dispositions.
+///
+/// # Parameters
+///
+/// - `dispositions`: Table of dispositions, split into two halves.
+/// - `signum`: The signal number (1-based).
+///
+/// # Returns
+///
+/// A reference to the disposition for `signum`, or [`None`] if `signum` is out of range.
+///
+fn disposition_in(
+    dispositions: &[Box<[SignalDisposition; 32]>; 2],
+    signum: usize,
+) -> Option<&SignalDisposition> {
+    let idx: usize = signum.wrapping_sub(1);
+    dispositions.get(idx / 32)?.get(idx % 32)
 }
 
 //==================================================================================================
@@ -376,16 +403,16 @@ impl SignalControl {
     /// A reference to the disposition for `signum`, or [`None`] if `signum` is out of range.
     ///
     pub fn disposition(&self, signum: usize) -> Option<&SignalDisposition> {
-        let idx: usize = signum.wrapping_sub(1);
-        self.dispositions.get(idx / 32)?.get(idx % 32)
+        disposition_in(&self.dispositions, signum)
     }
 
     ///
     /// # Description
     ///
     /// Installs `disposition` for signal `signum`, returning the disposition it replaced.
-    /// Installing [`SignalDisposition::Ignore`] discards its process-directed pending instance.
-    /// The caller must discard thread-directed instances and signals newly ignored by default.
+    /// Installing [`SignalDisposition::Ignore`] discards its process-directed pending instance, and
+    /// the notifications of POSIX timers that it stands for. The caller must discard
+    /// thread-directed instances and signals newly ignored by default.
     ///
     /// # Parameters
     ///
@@ -408,6 +435,7 @@ impl SignalControl {
         let previous: SignalDisposition = ::core::mem::replace(slot, disposition);
         if matches!(slot, SignalDisposition::Ignore) {
             self.pending &= !(1u64 << idx);
+            self.timers.discard_signal(signum);
         }
         Some(previous)
     }
@@ -455,7 +483,8 @@ impl SignalControl {
     ///
     /// # Description
     ///
-    /// Removes `signum` from the process-directed pending set.
+    /// Removes `signum` from the process-directed pending set, discarding the notifications of POSIX
+    /// timers that it stands for.
     ///
     /// # Parameters
     ///
@@ -464,7 +493,35 @@ impl SignalControl {
     pub fn clear_pending(&mut self, signum: usize) {
         if signum != 0 && signum <= SIG_MAX {
             self.pending &= !(1u64 << (signum - 1));
+            self.timers.discard_signal(signum);
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Takes the process-directed pending instance of `signum` that is delivered next (see
+    /// [`TimerTable::take_notification`]). The signal stays pending while notifications of POSIX
+    /// timers remain.
+    ///
+    /// # Parameters
+    ///
+    /// - `signum`: The signal number (1-based).
+    ///
+    /// # Returns
+    ///
+    /// The value of the POSIX timer whose notification is taken, or [`None`] if the instance is not
+    /// the notification of a timer.
+    ///
+    pub fn take_pending(&mut self, signum: usize) -> Option<usize> {
+        if signum == 0 || signum > SIG_MAX {
+            return None;
+        }
+        let (value, remaining): (Option<usize>, bool) = self.timers.take_notification(signum);
+        if !remaining {
+            self.pending &= !(1u64 << (signum - 1));
+        }
+        value
     }
 
     ///
@@ -594,6 +651,63 @@ impl SignalControl {
     #[allow(dead_code)]
     pub fn timers_mut(&mut self) -> &mut TimerTable {
         &mut self.timers
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Expires the due POSIX timers of the process. As for `kill()`, a timer leaves its signal
+    /// pending, by queuing a notification, only if a handler catches the signal, if its default
+    /// action terminates the process, or if its default action stops the process while every live
+    /// thread blocks it. The other signals are discarded: the ignored ones, `SIGCONT` by default,
+    /// and the stop signals by default, which stop the process instead. The caller must apply the
+    /// effects of the signals on job control, and stop the process.
+    ///
+    /// # Parameters
+    ///
+    /// - `now`: Current times of the timer clocks.
+    /// - `blocked`: Signals that every live thread of the process blocks.
+    ///
+    /// # Returns
+    ///
+    /// The generated signals whose default action stops the process.
+    ///
+    pub fn expire_posix_timers(&mut self, now: &TimerNow, blocked: SigSet) -> SigSet {
+        let dispositions: &[Box<[SignalDisposition; 32]>; 2] = &self.dispositions;
+        let mut stops: SigSet = 0;
+        self.timers.expire(now, self.pending, |signum| {
+            let bit: SigSet = 1u64 << (signum - 1);
+            match disposition_in(dispositions, signum) {
+                Some(SignalDisposition::Handler(_)) => false,
+                Some(SignalDisposition::Default) => match default_action(signum) {
+                    DefaultAction::Terminate | DefaultAction::Core => false,
+                    DefaultAction::Stop if (blocked & bit) != 0 => false,
+                    DefaultAction::Stop => {
+                        stops |= bit;
+                        true
+                    },
+                    DefaultAction::Ignore | DefaultAction::Continue => true,
+                },
+                Some(SignalDisposition::Ignore) | None => true,
+            }
+        });
+        self.pending |= self.timers.pending_signals();
+        stops
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the pending signals that timers posted: `SIGALRM`, whatever posted it, and the
+    /// signals of the notifications of POSIX timers that await delivery. A sleeping thread that can
+    /// take one of them must be woken.
+    ///
+    /// # Returns
+    ///
+    /// The set of signals.
+    ///
+    pub fn pending_timer_signals(&self) -> SigSet {
+        self.pending & ((1u64 << (SIGALRM - 1)) | self.timers.pending_signals())
     }
 
     ///
