@@ -883,9 +883,10 @@ pub fn __kcall_detach_thread(tid: ThreadIdentifier) -> Result<(), Error> {
 /// address space, and its main thread starts executing at the entry point described by `args`
 /// on the user-supplied stack.
 ///
-/// The operation is refused when the calling process owns any "special" resources, namely
-/// allocated memory-mapped I/O regions, port-mapped I/O ports, event ownerships, or buffered
-/// in-flight mailbox messages.
+/// The operation is refused when the calling process owns allocated memory-mapped I/O regions,
+/// port-mapped I/O ports, or event ownerships, or while a message addressed to the calling thread
+/// or to the whole process is buffered in its mailbox. Messages buffered for other threads of the
+/// caller do not prevent the duplication: they stay with the caller.
 ///
 /// # Parameters
 ///

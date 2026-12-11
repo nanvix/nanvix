@@ -97,6 +97,24 @@ impl Mailbox {
     ///
     /// # Description
     ///
+    /// Checks whether the mailbox buffers a message eligible for the given thread, that is, a
+    /// message addressed either to the thread itself or to its process.
+    ///
+    /// # Parameters
+    ///
+    /// - `tid`: Target thread identifier.
+    ///
+    /// # Returns
+    ///
+    /// `true` if a message eligible for `tid` is buffered, otherwise `false`.
+    ///
+    pub(crate) fn has_message_for(&self, tid: ThreadIdentifier) -> bool {
+        self.oldest_eligible(tid).is_some()
+    }
+
+    ///
+    /// # Description
+    ///
     /// Peeks the oldest message eligible for the given thread without consuming it.
     ///
     /// # Parameters

@@ -23,8 +23,8 @@
 //!
 //! The burst children perform no inter-process communication: they simply spin until the parent
 //! terminates them. This keeps the parent's mailbox empty for the duration of the burst, which is
-//! required because `duplicate()` refuses a caller that owns special resources (including a
-//! non-empty mailbox). Tearing each child down with [`__kcall_terminate`] confirms that the kernel
+//! required because `duplicate()` refuses a caller while a message for the calling thread or its
+//! process is buffered. Tearing each child down with [`__kcall_terminate`] confirms that the kernel
 //! tracked every burst-created process — a child lost to a buffer overflow would fail with
 //! `NoSuchProcess`. Reaping each child with `waitpid()` then confirms that `procd` observed the
 //! raw-duplicate child's process-creation event before its process-termination event and recorded
@@ -108,8 +108,8 @@ fn spin() -> ! {
 /// Entry point for a child process spawned by the burst.
 ///
 /// The child performs no inter-process communication, so the parent's mailbox stays empty for the
-/// whole burst (`duplicate()` refuses a caller that owns special resources such as a non-empty
-/// mailbox). It simply spins, yielding the processor, until the parent terminates it.
+/// whole burst (`duplicate()` refuses a caller while a message for the calling thread or its
+/// process is buffered). It simply spins, yielding the processor, until the parent terminates it.
 extern "C" fn burst_child_entry(_arg: usize) -> usize {
     // Drop the parent's cached pid inherited through the duplicated address space. Unlike fork(),
     // the raw duplicate() primitive has no in-child choke point, so the child invalidates here.
@@ -157,7 +157,7 @@ fn test_duplicate_burst() -> bool {
         // Phase 1: burst-spawn a batch of spinning children as fast as possible. The children
         // perform no IPC, so the parent's mailbox stays empty for the whole burst and every
         // duplicate() is accepted regardless of how the children interleave with the parent
-        // (duplicate() refuses a caller that owns special resources such as a non-empty mailbox).
+        // (duplicate() refuses a caller while a message for it or its process is buffered).
         for (i, child_slot) in children.iter_mut().enumerate() {
             let stack_base: VirtualAddress =
                 VirtualAddress::from_raw_value(STACK_REGION_BASE + i * STACK_BYTES);

@@ -312,6 +312,13 @@ expected_exit_code = 0
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
+name = "posix/test-c-fork-mailbox"
+program = "./bin/test-c-fork-mailbox.initrd"
+expected_exit_code = 0
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
 name = "posix/test-c-glob"
 program = "./bin/test-c-glob.initrd"
 extra_nanvixd_args = "-ramfs ./bin/posix-tests-ramfs.img"

@@ -1992,11 +1992,16 @@ impl ProcessManager {
     /// caller's address space, and its main thread starts executing the user-supplied entry
     /// function on the user-supplied stack.
     ///
-    /// The operation is refused when the calling process owns any "special" resources, as
-    /// reported by [`ProcessState::has_special_resources`]. This guarantees that no resource
-    /// that is uniquely owned by the parent (memory-mapped I/O regions, port-mapped I/O
-    /// ports, event ownerships, or buffered in-flight messages) is silently leaked or
-    /// duplicated into the child.
+    /// The operation is refused when the calling process owns any "special" resources that
+    /// prevent the calling thread from duplicating it, as reported by
+    /// [`ProcessState::has_special_resources_for`]. This guarantees that no resource that is
+    /// uniquely owned by the parent (memory-mapped I/O regions, port-mapped I/O ports, or event
+    /// ownerships) is silently leaked or duplicated into the child. A buffered message that the
+    /// calling thread could receive, one addressed to it or to the whole process, refuses the
+    /// operation too, because the child has a copy of that thread but would not get the message.
+    /// Buffered messages addressed to other threads of the caller do not: the child has no copy
+    /// of those threads, so the messages stay with the parent, whose threads receive them as
+    /// usual, and the child starts with an empty mailbox.
     ///
     /// # Parameters
     ///
@@ -2014,8 +2019,9 @@ impl ProcessManager {
     ///
     /// This function fails with the following error codes, among others:
     ///
-    /// - [`ErrorCode::OperationNotPermitted`]: The calling process owns one or more special
-    ///   resources that prevent it from being duplicated.
+    /// - [`ErrorCode::OperationNotPermitted`]: The calling process owns memory-mapped I/O regions,
+    ///   port-mapped I/O ports, or event ownerships, or a message addressed to the calling thread
+    ///   or to the whole process is buffered in its mailbox.
     /// - [`ErrorCode::InvalidArgument`]: The supplied entry function or stack does not lie
     ///   within the user address space.
     /// - [`ErrorCode::OutOfMemory`]: Process, thread, or lifecycle capacity is exhausted, or the
@@ -2065,10 +2071,12 @@ impl ProcessManager {
             }
         }
 
-        // Refuse to duplicate when the caller owns special resources.
-        if self.get_running().state().has_special_resources() {
+        // Refuse to duplicate when the caller owns special resources, counting only the buffered
+        // messages that the calling thread could receive.
+        let tid: ThreadIdentifier = self.get_running().get_tid();
+        if self.get_running().state().has_special_resources_for(tid) {
             let reason: &str = "caller owns special resources (mmio/pmio/events/mailbox)";
-            error!("{reason} (pid={pid:?})");
+            error!("{reason} (pid={pid:?}, tid={tid:?})");
             return Err(Error::new(ErrorCode::OperationNotPermitted, reason));
         }
 

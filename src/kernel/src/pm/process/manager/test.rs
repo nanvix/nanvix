@@ -157,8 +157,9 @@ impl ProcessManager {
     /// defined by [`crate::pm::process::state::ProcessState::has_special_resources`].
     ///
     /// Thin test-only accessor used by in-kernel tests; it avoids widening the visibility of
-    /// [`Self::get_running`]. The `duplicate()` kernel call reaches the same predicate
-    /// directly through its internal `get_running()` view.
+    /// [`Self::get_running`]. The `duplicate()` kernel call checks the narrower
+    /// [`crate::pm::process::state::ProcessState::has_special_resources_for`] directly through
+    /// its internal `get_running()` view.
     ///
     pub fn current_has_special_resources(&self) -> bool {
         self.get_running().state().has_special_resources()
@@ -854,6 +855,75 @@ fn test_duplicate_process_reservation_failure_rolls_back() -> bool {
         error!("duplicate_process() changed state after reservation rollback");
         return false;
     }
+    true
+}
+
+///
+/// # Description
+///
+/// Verifies that `duplicate_process()` is refused while a message that the calling thread could
+/// receive is buffered, that is, one addressed to that thread or to its process, but not because of
+/// a message addressed to another thread of the caller. In every case, the message stays buffered
+/// in the mailbox of the caller. A failure is injected right after the check, so that an accepted
+/// duplication fails without creating a child.
+///
+/// # Returns
+///
+/// `true` if only the messages that the calling thread could receive refuse the duplication and
+/// every message stays buffered, otherwise `false`.
+///
+fn test_duplicate_process_ignores_messages_for_other_threads() -> bool {
+    let Some(mut pm) = new_user_process_manager() else {
+        return false;
+    };
+    let pid: ProcessIdentifier = pm.get_pid();
+    let tid: ThreadIdentifier = pm.get_tid();
+    let other_tid: ThreadIdentifier = match create_test_thread(&mut pm) {
+        Ok(other_tid) => other_tid,
+        Err(error) => {
+            error!("failed to create a sibling of the calling thread (error={error:?})");
+            return false;
+        },
+    };
+    // SAFETY: the local process manager is not aliased and tests run with interrupts disabled.
+    let mm: &mut VirtMemoryManager = unsafe { VirtMemoryManager::get_mut() };
+
+    // Each case pairs the receiver of a buffered message with whether it refuses the duplication.
+    let cases: [(ThreadIdentifier, bool); 3] = [
+        (other_tid, false),
+        (tid, true),
+        (ThreadIdentifier::NONE, true),
+    ];
+    for (receiver_tid, refused) in cases {
+        let receiver: MessageReceiver = MessageReceiver::new(pid, receiver_tid);
+        if let Err(error) = pm.post_message(receiver, ipc_message(receiver)) {
+            error!("failed to post a test message (receiver={receiver:?}, error={error:?})");
+            return false;
+        }
+        pm.inject_lifecycle_creation_failure();
+        let result: Result<ProcessIdentifier, Error> =
+            pm.duplicate_process(mm, pid, &test_thread_create_args());
+        let consumed: bool = injection_was_consumed(&mut pm);
+        let purged: usize = pm.get_running_mut().state_mut().purge_messages();
+        pm.note_messages_purged(purged);
+
+        let expected: ErrorCode = if refused {
+            ErrorCode::OperationNotPermitted
+        } else {
+            ErrorCode::OutOfMemory
+        };
+        if !matches!(&result, Err(error) if error.code == expected)
+            || consumed == refused
+            || purged != 1
+        {
+            error!(
+                "duplicate_process() mishandled a buffered message (receiver={receiver:?}, \
+                 result={result:?}, consumed={consumed}, purged={purged})"
+            );
+            return false;
+        }
+    }
+
     true
 }
 
@@ -3363,6 +3433,7 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_cross_process_switch_resets_quantum);
     passed &= run_test!(test_create_process_reservation_failure_rolls_back);
     passed &= run_test!(test_duplicate_process_reservation_failure_rolls_back);
+    passed &= run_test!(test_duplicate_process_ignores_messages_for_other_threads);
     passed &= run_test!(test_create_thread_reservation_failure_rolls_back);
     passed &= run_test!(test_execv_thread_reservation_failure_rolls_back);
     passed &= run_test!(test_reap_releases_execution_capacity_before_delivery);
