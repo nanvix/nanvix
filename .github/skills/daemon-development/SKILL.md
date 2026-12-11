@@ -44,6 +44,11 @@ events/messages.
 # Guest daemons: GUEST_CARGO_BUILD_CMD.
 ```
 
+Guest daemons also build for the host, where `run-unit-tests` runs their unit tests
+(`test-guest-daemons`) and `lint-check` lints them with `--tests`: the guest target cannot build the
+test harness. The host build leaves out the guest runtime, which the target-specific dependencies
+of the daemon hold (see below), and replaces the entry point with the test harness.
+
 Host-side daemons that the UserVM links in-process (`hostfsd`, `networkd`) are host libraries:
 list them in `ALL_HOST_RUST_LIBS` (`Makefile`), so that `check`, `lint-check`, and
 `run-unit-tests` cover them.
@@ -70,6 +75,13 @@ list them in `ALL_HOST_RUST_LIBS` (`Makefile`), so that `check`, `lint-check`, a
    sys = { workspace = true }
    syslog = { workspace = true }
    # Additional dependencies as needed.
+
+   # Guest runtime, which the host build of the unit tests leaves out.
+   [target.'cfg(target_os = "nanvix")'.dependencies]
+   nvx = { workspace = true }
+   nvx-crt0 = { workspace = true, features = ["rust-main", "provides-allocator"] }
+   sysalloc = { workspace = true }
+   libc_string = { workspace = true }
    ```
 
 3. Create `src/main.rs` with:
@@ -79,22 +91,31 @@ list them in `ALL_HOST_RUST_LIBS` (`Makefile`), so that `check`, `lint-check`, a
    // Licensed under the MIT License.
 
    #![no_std]
-   #![no_main]
+   #![cfg_attr(not(test), no_main)]
 
    extern crate alloc;
+   #[cfg(target_os = "nanvix")]
+   extern crate libc_string;
+   #[cfg(target_os = "nanvix")]
+   extern crate nvx;
+   #[cfg(target_os = "nanvix")]
+   extern crate nvx_crt0;
 
-   // Daemon implementation.
+   #[cfg_attr(not(test), unsafe(no_mangle))]
+   pub fn main() {
+       // Daemon implementation.
+   }
    ```
 
 4. Add the crate to the workspace `members` in root
    `Cargo.toml`.
 
-5. Add the daemon name to `ALL_GUEST_DAEMONS` in the
-   `Makefile`.
+5. Add the daemon name to `ALL_GUEST_DAEMONS` in
+   `build/make/lists/guest-daemons.mk`.
 
 ## Coding Rules (Daemon-Specific)
 
-- Guest daemons must be `#![no_std]` and `#![no_main]`.
+- Guest daemons must be `#![no_std]`, and `#![no_main]` outside unit tests.
 - Use kernel calls (`sys::kcall::*`) for system interactions.
 - Handle IPC messages by parsing `SystemMessage` structures.
 - Always handle errors gracefully — daemons must not crash.

@@ -21,6 +21,12 @@
 
 extern crate alloc;
 
+// Kernel calls fault on the host, so the unit tests replace the functions that make them.
+#[cfg(test)]
+use self::tests::{
+    monotonic_now,
+    schedule_read_retry,
+};
 use crate::{
     error::{
         ResponseContext,
@@ -679,6 +685,7 @@ impl PendingQueue {
 }
 
 /// Returns the current monotonic time, or the epoch if the clock cannot be read.
+#[cfg(not(test))]
 fn monotonic_now() -> SystemTime {
     let mut now: SystemTime = SystemTime::default();
     if let Err(error) = ::sys::kcall::pm::__kcall_getmonotonic(&mut now) {
@@ -1544,6 +1551,7 @@ fn complete_read(pending: &PendingOp) -> bool {
     true
 }
 
+#[cfg(not(test))]
 fn schedule_read_retry(op_id: OperationId, delay: Duration) -> Result<(), ::sys::error::Error> {
     let mut now: SystemTime = SystemTime::default();
     ::sys::kcall::pm::__kcall_gettime(&mut now)?;
@@ -1554,7 +1562,7 @@ fn schedule_read_retry(op_id: OperationId, delay: Duration) -> Result<(), ::sys:
     lock_read_retry_schedule()?;
     READ_RETRY_SCHEDULE.lock().insert(op_id, deadline);
     let signal_result: Result<(), ::sys::error::Error> =
-        ::syscall::pthread::pthread_cond_signal(&READ_RETRY_CONDITION);
+        crate::pthread::pthread_cond_signal(&READ_RETRY_CONDITION);
     if signal_result.is_err() {
         READ_RETRY_SCHEDULE.lock().remove(&op_id);
     }
@@ -1570,16 +1578,12 @@ fn cancel_scheduled_read_retry(op_id: OperationId) {
 fn lock_read_retry_schedule() -> Result<(), ::sys::error::Error> {
     // SAFETY: every reference to this static mutex is confined to the pthread synchronization
     // API; no caller accesses its storage directly.
-    unsafe {
-        ::syscall::pthread::pthread_mutex_lock(&mut *core::ptr::addr_of_mut!(READ_RETRY_MUTEX))
-    }
+    unsafe { crate::pthread::pthread_mutex_lock(&mut *core::ptr::addr_of_mut!(READ_RETRY_MUTEX)) }
 }
 
 fn unlock_read_retry_schedule() -> Result<(), ::sys::error::Error> {
     // SAFETY: this is paired with `lock_read_retry_schedule()` on the calling thread.
-    unsafe {
-        ::syscall::pthread::pthread_mutex_unlock(&mut *core::ptr::addr_of_mut!(READ_RETRY_MUTEX))
-    }
+    unsafe { crate::pthread::pthread_mutex_unlock(&mut *core::ptr::addr_of_mut!(READ_RETRY_MUTEX)) }
 }
 
 /// Runs the timer thread that converts due HostFS read deadlines into main-loop messages.
@@ -1613,7 +1617,7 @@ pub(crate) extern "C" fn read_retry_scheduler(main_tid_raw: usize) -> usize {
         // SAFETY: the scheduler holds `READ_RETRY_MUTEX`; the condition wait atomically releases
         // it while blocked and reacquires it before returning.
         let wait_result: Result<(), ::sys::error::Error> = unsafe {
-            ::syscall::pthread::pthread_cond_timedwait(
+            crate::pthread::pthread_cond_timedwait(
                 &READ_RETRY_CONDITION,
                 &*core::ptr::addr_of!(READ_RETRY_MUTEX),
                 deadline,
@@ -1698,7 +1702,7 @@ pub(crate) fn shutdown_read_retry_scheduler() -> Result<(), ::sys::error::Error>
     READ_RETRY_SHUTDOWN.store(true, Ordering::Release);
     READ_RETRY_SCHEDULE.lock().clear();
     let signal_result: Result<(), ::sys::error::Error> =
-        ::syscall::pthread::pthread_cond_signal(&READ_RETRY_CONDITION);
+        crate::pthread::pthread_cond_signal(&READ_RETRY_CONDITION);
     let unlock_result: Result<(), ::sys::error::Error> = unlock_read_retry_schedule();
     signal_result?;
     unlock_result

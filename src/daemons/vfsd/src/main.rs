@@ -6,7 +6,7 @@
 //==================================================================================================
 
 #![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 
 //==================================================================================================
 // Modules
@@ -28,9 +28,18 @@ mod pipe_wait;
 //==================================================================================================
 
 extern crate alloc;
+#[cfg(target_os = "nanvix")]
 extern crate libc_string;
+#[cfg(target_os = "nanvix")]
 extern crate nvx;
+#[cfg(target_os = "nanvix")]
 extern crate nvx_crt0;
+
+// The unit tests run on the host, which lacks the POSIX threads of the guest.
+#[cfg(test)]
+use self::tests::pthread;
+#[cfg(not(test))]
+use ::syscall::pthread;
 
 use ::proc::{
     ProcessManagementMessage,
@@ -57,7 +66,7 @@ use alloc::collections::{
 // Main Function
 //==================================================================================================
 
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub fn main() {
     let mypid: ProcessIdentifier = match ::sys::kcall::pm::getpid() {
         Ok(pid) => pid,
@@ -140,7 +149,7 @@ pub fn main() {
     let main_tid_raw: usize = tid
         .try_into()
         .expect("failed to encode vfsd thread identifier");
-    let read_retry_scheduler: ::sysapi::sys_types::pthread_t = ::syscall::pthread::pthread_create(
+    let read_retry_scheduler: ::sysapi::sys_types::pthread_t = pthread::pthread_create(
         pending::read_retry_scheduler,
         main_tid_raw,
         ::config::memory_layout::USER_THREAD_STACK_SIZE,
@@ -524,7 +533,7 @@ pub fn main() {
 
     match pending::shutdown_read_retry_scheduler() {
         Ok(()) => {
-            if let Err(error) = ::syscall::pthread::pthread_join(read_retry_scheduler) {
+            if let Err(error) = pthread::pthread_join(read_retry_scheduler) {
                 ::syslog::warn!("failed to join HostFS read retry scheduler (error={:?})", error);
             }
         },
@@ -541,3 +550,10 @@ pub fn main() {
         ::core::hint::spin_loop();
     }
 }
+
+//==================================================================================================
+// Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

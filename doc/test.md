@@ -37,6 +37,12 @@ build parameters.
 ./z build -- run-unit-tests
 ```
 
+The unit tests of guest code run on the host: those of the guest libraries in
+`ALL_GUEST_RUST_LIBS_TEST_LIST` (`build/make/lists/guest-rust-libs-test-list.mk`), built with their
+`std` feature, and those of every guest daemon in `ALL_GUEST_DAEMONS`
+(`build/make/lists/guest-daemons.mk`), built without their guest runtime (`test-guest-daemons`).
+`lint-check` lints this test code on the host too.
+
 On Linux, of the unit tests of the User VM, `run-unit-tests` runs only those of its GDB server
 (`test-uservm-gdb`), because the tests of its KVM backend need a KVM device (`/dev/kvm`). Run all
 the unit tests of the User VM on a host with KVM with the following command, which
@@ -233,6 +239,21 @@ fn parses_empty_input() {
 A child module can reach the private items of its parent through `use super::*`, so tests rarely
 need a seam. If the module has a name that does not mark a test file (for example `benchmarks`),
 declare it with `#[path = "<dir>/tests/<name>.rs"]` so that it lives in a `tests` directory.
+
+Unit tests of guest code run on the host, where kernel calls fault. To test code that makes one,
+compile the function that makes it only outside tests and import a double of it from the test
+module, as the pending queue of vfsd does for its clock:
+
+```rust
+// src/daemons/vfsd/src/pending.rs
+#[cfg(test)]
+use self::tests::monotonic_now;
+
+#[cfg(not(test))]
+fn monotonic_now() -> SystemTime {
+    // Reads the clock with a kernel call.
+}
+```
 
 Tests of a crate that are not unit tests go in the crate's `tests/` directory (Cargo integration
 tests) or under `src/tests/` (guest integration and stress tests). Python tests go under `tests/`,
