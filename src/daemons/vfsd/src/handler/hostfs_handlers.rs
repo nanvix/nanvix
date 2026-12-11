@@ -13,7 +13,8 @@
 //! bytes per request, and write operations to
 //! [`MAX_INLINE_WRITE_DATA`](::hostfs_api::MAX_INLINE_WRITE_DATA) bytes. Larger requests are
 //! silently clamped. Callers (the guest VFS layer) must handle short reads/writes and issue
-//! additional requests for the remainder.
+//! additional requests for the remainder: a read reply that fills the clamped request asks the
+//! caller to do so (see `ReadResponse::MORE`).
 //!
 //! When forwarding to hostfsd, these handlers send the IKC request and push a
 //! [`PendingOp`] onto the pending queue. They return `None` to indicate that no

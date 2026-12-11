@@ -2403,7 +2403,9 @@ pub fn vfs_console_peek(fd: c_int, buf: &mut [u8]) -> Result<ConsoleReadOutcome,
 
 /// Reads from a VFS file descriptor at a given offset without changing position.
 ///
-/// POSIX semantics: reading past EOF returns 0 bytes (not an error).
+/// POSIX semantics: reading past EOF returns 0 bytes (not an error), and a read returns fewer bytes
+/// than requested only at EOF, even though the FAT backend stops each of its reads at a cluster
+/// boundary. An error after some bytes were read returns those bytes.
 pub fn vfs_pread(fd: c_int, buf: &mut [u8], offset: off_t) -> Result<c_size_t, Fat32Error> {
     if offset < 0 {
         return Err(Fat32Error::InvalidArgument);
@@ -2426,11 +2428,23 @@ pub fn vfs_pread(fd: c_int, buf: &mut [u8], offset: off_t) -> Result<c_size_t, F
     // Save current position, seek to offset, read, then restore.
     let saved: off_t = entry.handle.seek(0, file_seek::SEEK_CUR)?;
     entry.handle.seek(offset, file_seek::SEEK_SET)?;
-    let result: Result<usize, Fat32Error> = entry.handle.read(buf);
+    let mut n: usize = 0;
+    let result: Result<(), Fat32Error> = loop {
+        if n == buf.len() {
+            break Ok(());
+        }
+        match entry.handle.read(&mut buf[n..]) {
+            Ok(0) => break Ok(()),
+            Ok(count) => n += count,
+            Err(error) => break Err(error),
+        }
+    };
     // Always restore position, even if read failed.
     let _ = entry.handle.seek(saved, file_seek::SEEK_SET);
-    let n: usize = result?;
-    Ok(n as c_size_t)
+    match result {
+        Err(error) if n == 0 => Err(error),
+        _ => Ok(n as c_size_t),
+    }
 }
 
 /// Writes to a VFS file descriptor at a given offset without changing position.

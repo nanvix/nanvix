@@ -1143,6 +1143,68 @@ fn fat_descriptor_reads_fragmented_file() {
     forget_processes(&[pid]);
 }
 
+/// Tests that a positional read fills its buffer across the clusters of a fragmented FAT file,
+/// through a read-only and a read-write descriptor, and returns fewer bytes only at the end of the
+/// file. vfsd serves `read()` with positional reads, and a reply shorter than its buffer ends the
+/// `read()`.
+#[test]
+fn fat_pread_fills_buffer_across_clusters() {
+    // Ends at a cluster boundary, so that the next write to the file allocates a new cluster.
+    const HEAD_SIZE: usize = 2048;
+    const TAIL_SIZE: usize = 2048 + 7;
+
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x742c);
+    set_current_process(pid);
+    let mount: &str = "/fragmented-pread";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+
+    // Interleave the clusters of two files, so that the first one is not contiguous.
+    let data: Vec<u8> = (0..HEAD_SIZE + TAIL_SIZE)
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let create_flags: c_int = file_access_mode::O_WRONLY | file_creation_flags::O_CREAT;
+    let file: c_int = vfs_open("/fragmented-pread/file", create_flags).expect("create file");
+    let other: c_int =
+        vfs_open("/fragmented-pread/other", create_flags).expect("create other file");
+    write_all(file, &data[..HEAD_SIZE]);
+    write_all(other, b"interleaved");
+    write_all(file, &data[HEAD_SIZE..]);
+    vfs_close(other).expect("close other file");
+    vfs_close(file).expect("close file");
+    assert!(!is_contiguous("/fragmented-pread/file"), "file should not be contiguous");
+
+    for flags in [file_access_mode::O_RDONLY, file_access_mode::O_RDWR] {
+        let fd: c_int = vfs_open("/fragmented-pread/file", flags).expect("open file");
+        let mut buf: Vec<u8> = vec![0u8; data.len() + 100];
+        assert_eq!(
+            vfs_pread(fd, &mut buf, 0),
+            Ok(data.len() as c_size_t),
+            "pread should read up to the end of the file (flags={flags:#x})"
+        );
+        assert_eq!(buf[..data.len()], data[..], "pread should read the file (flags={flags:#x})");
+
+        // Start inside a cluster, and cross the gap between the two fragments of the file.
+        let start: usize = HEAD_SIZE - 100;
+        assert_eq!(
+            vfs_pread(fd, &mut buf[..1000], start as off_t),
+            Ok(1000),
+            "pread should fill the buffer (flags={flags:#x})"
+        );
+        assert_eq!(buf[..1000], data[start..start + 1000], "pread should read at the offset");
+        assert_eq!(
+            vfs_lseek(fd, 0, file_seek::SEEK_CUR),
+            Ok(0),
+            "pread should not move the file position (flags={flags:#x})"
+        );
+        vfs_close(fd).expect("close file");
+    }
+
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
 /// Tests that the size of a FAT file seen through a descriptor follows writes and truncations.
 #[test]
 fn fat_descriptor_size_follows_writes() {

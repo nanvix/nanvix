@@ -133,6 +133,8 @@ int main(int argc, const char *argv[])
     test_lseek();           // requires open(), close(), read(), write() and unlink().
     test_posix_fallocate(); // requires open(), close(), lseek and unlink().
     test_readv();           // requires open(), close(), write() and unlink().
+    test_read_multipage();  // requires open(), close(), write(), lseek(), mmap() and unlink().
+    test_read_pipe_pages(); // requires pipe(), fcntl(), write(), alarm() and close().
     test_preadv();          // requires open(), close(), read() and unlink().
     test_writev();          // requires open(), close(), read() and unlink().
     test_pwritev();         // requires open(), close(), read(), lseek() and unlink().
@@ -169,6 +171,7 @@ int main(int argc, const char *argv[])
         test_hostfs_stat_identity(); // requires open(), stat(), lstat(), fstat(), and unlink().
         test_stdio_alias_redirection(); // requires open(), dup2(), stat() and unlink().
         test_select();     // requires open(), close(), write(), read(), and unlink().
+        test_read_multipage_hostfs(); // requires open(), close(), write(), lseek() and unlink().
         test_linkat();     // requires open(), stat() and unlinkat().
         test_link();       // requires open(), stat() and unlinkat().
         test_symlinkat();  // requires open(), stat() and unlinkat().

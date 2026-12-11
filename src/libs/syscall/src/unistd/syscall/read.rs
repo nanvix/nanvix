@@ -7,7 +7,10 @@
 
 use super::{
     cancel::cancel_pipe_operation,
-    util::page_chunk_size,
+    util::{
+        read_chunks,
+        ReadReply,
+    },
 };
 use crate::{
     fdtable::Route,
@@ -53,21 +56,21 @@ use ::sysapi::{
 ///
 /// # Description
 ///
-/// Reads a single page-bounded chunk from a file descriptor via IKC. Sends a ReadRequest,
-/// pulls the chunk data, and receives the ReadResponse.
+/// Reads a single chunk from a file descriptor via IKC. Sends a ReadRequest, pulls the chunk data,
+/// and receives the ReadResponse.
 ///
 /// # Parameters
 ///
 /// - `tid`: Thread identifier of the calling thread.
 /// - `fd`: File descriptor.
-/// - `chunk`: Mutable byte slice to read into (must not cross a page boundary).
+/// - `chunk`: Mutable byte slice to read into (within the scatter/gather limits).
 /// - `backend`: Destination and cancellation policy.
 /// - `initial_epoch`: Signal epoch retained across requests in this operation.
 ///
 /// # Returns
 ///
-/// Returns the number of bytes read and whether a signal interrupted the operation. An
-/// interruption with no progress returns an error instead.
+/// Returns the number of bytes read, whether the backend asked for another request, and whether a
+/// signal interrupted the operation. An interruption with no progress returns an error instead.
 ///
 fn read_chunk(
     tid: ThreadIdentifier,
@@ -75,7 +78,7 @@ fn read_chunk(
     chunk: &mut [u8],
     backend: ReadBackend,
     initial_epoch: &mut Option<u32>,
-) -> Result<(c_size_t, bool), Error> {
+) -> Result<ReadReply, Error> {
     let signal_mask: Option<crate::rpc::SignalMaskGuard> =
         if matches!(backend, ReadBackend::KernelConsole) {
             None
@@ -233,7 +236,11 @@ fn read_chunk(
                 }
             }
 
-            Ok((count as c_size_t, interrupted.is_some()))
+            Ok(ReadReply {
+                count: count as usize,
+                more: resp.more(),
+                interrupted: interrupted.is_some(),
+            })
         },
         header => {
             ::syslog::warn!(
@@ -298,9 +305,10 @@ fn cancel_console_read(
 ///
 /// # Returns
 ///
-/// Upon successful completion, `read()` returns the number of bytes read. A caught signal ends the
-/// read with the count already transferred, or `Interrupted` if no bytes were transferred.
-/// Otherwise, it returns an error.
+/// Upon successful completion, `read()` returns the number of bytes read. A regular file is read
+/// until the buffer is full or the file ends, and a stream returns the bytes available. A caught
+/// signal or an error ends the read with the count already transferred, or returns `Interrupted` or
+/// the error if no bytes were transferred.
 ///
 pub fn read(fd: RawFileDescriptor, buffer: &mut [u8]) -> Result<c_size_t, Error> {
     // Skip logging for stdin to avoid spamming the output.
@@ -347,51 +355,26 @@ pub fn read(fd: RawFileDescriptor, buffer: &mut [u8]) -> Result<c_size_t, Error>
     }
 }
 
-/// Forwards a `read` request via IPC, splitting the buffer into page-aligned chunks.
+/// Forwards a `read` request via IPC, splitting the buffer into scatter/gather chunks.
+///
+/// A regular file is read until the buffer is full or the file ends, while a stream returns the
+/// bytes available after a single request (see [`read_chunks`]).
 fn read_ipc(
     fd: RawFileDescriptor,
     buffer: &mut [u8],
     backend: ReadBackend,
 ) -> Result<c_size_t, Error> {
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
-
-    let mut total_read: c_size_t = 0;
-    let mut offset: usize = 0;
     let mut initial_epoch: Option<u32> = None;
+    let ptr: usize = buffer.as_ptr() as usize;
+    let len: usize = buffer.len();
 
-    while offset < buffer.len() {
-        let chunk_size: usize =
-            page_chunk_size(buffer[offset..].as_ptr() as usize, buffer.len() - offset);
-        let chunk: &mut [u8] = &mut buffer[offset..offset + chunk_size];
+    let total_read: usize = read_chunks(ptr, len, |offset, size| {
+        let chunk: &mut [u8] = &mut buffer[offset..offset + size];
+        super::util::retry_while_in_progress(|| {
+            read_chunk(tid, fd, chunk, backend, &mut initial_epoch)
+        })
+    })?;
 
-        let (count, interrupted): (c_size_t, bool) =
-            match super::util::retry_while_in_progress(|| {
-                read_chunk(tid, fd, chunk, backend, &mut initial_epoch)
-            }) {
-                Ok(result) => result,
-                Err(error) if error.code == ErrorCode::Interrupted && total_read > 0 => break,
-                Err(error) => return Err(error),
-            };
-
-        // EOF or zero-length read.
-        if count == 0 {
-            break;
-        }
-
-        total_read += count;
-        offset += count as usize;
-
-        // A signal or short reply ends the read. Because the chunk never spans more than one page (see
-        // `page_chunk_size`) and the IKC backends deliver up to a full page per request, receiving
-        // fewer bytes than requested means the input is exhausted: end-of-file for a regular file,
-        // or no more bytes currently available for a stream. Continuing here would truncate neither
-        // a multi-page file (the next page is fetched on the following iteration) nor block a
-        // partially-filled stream. Do not switch this loop to multi-page chunks without revisiting
-        // this guard: a capped multi-page reply is indistinguishable from genuine end-of-input.
-        if interrupted || (count as usize) < chunk_size {
-            break;
-        }
-    }
-
-    Ok(total_read)
+    Ok(total_read as c_size_t)
 }

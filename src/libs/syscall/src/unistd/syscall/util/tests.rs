@@ -91,65 +91,189 @@ fn chunk_never_exceeds_segment_budget() {
     }
 }
 
-/// A `page_chunk_size` request that stays within a single page is transferred whole.
-#[test]
-fn page_chunk_within_single_page_is_not_split() {
-    assert_eq!(
-        page_chunk_size(0, 100),
-        100,
-        "a small page-aligned buffer must be transferred whole"
-    );
-    assert_eq!(
-        page_chunk_size(PAGE_SIZE - 10, 5),
-        5,
-        "a small buffer that stays within one page must be transferred whole"
-    );
+//==================================================================================================
+// read_chunks
+//==================================================================================================
+
+/// Address of an unaligned buffer, the worst case for chunking.
+const UNALIGNED_PTR: usize = 3 * PAGE_SIZE + 100;
+
+/// Per-request limit of vfsd before it filled multi-page reads: a single page.
+const PAGE_CAP: usize = PAGE_SIZE;
+
+/// Per-request limit of vfsd for reads of regular files.
+const VFSD_READ_CAP: usize = 64 * 1024;
+
+/// Reads a regular file of `file_len` bytes from its start into a buffer of `len` bytes at `ptr`.
+///
+/// The simulated source transfers at most `cap` bytes per request, and it asks for another request
+/// when it fills a reply if `sets_more` is `true`, as vfsd and hostfs do. Every request is checked
+/// to cover the buffer in order and to fit a single scatter/gather transfer.
+///
+/// Returns the number of bytes read and the number of requests.
+fn read_file(
+    ptr: usize,
+    len: usize,
+    file_len: usize,
+    cap: usize,
+    sets_more: bool,
+) -> (usize, usize) {
+    let mut position: usize = 0;
+    let mut requests: usize = 0;
+    let total: usize = read_chunks(ptr, len, |offset, chunk| {
+        requests += 1;
+        assert_eq!(offset, position, "requests must cover the buffer in order");
+        assert!(
+            chunk > 0 && chunk <= len - offset,
+            "a request must fit the rest of the buffer (offset={offset}, chunk={chunk})"
+        );
+        assert!(
+            pages_spanned(ptr + offset, chunk) <= SG_BULK_MAX_SEGMENTS as usize,
+            "a request must fit a scatter/gather transfer (offset={offset}, chunk={chunk})"
+        );
+        let limit: usize = chunk.min(cap);
+        let count: usize = limit.min(file_len - position);
+        position += count;
+        Ok(ReadReply {
+            count,
+            more: sets_more && count > 0 && count == limit,
+            interrupted: false,
+        })
+    })
+    .expect("reading a regular file must succeed");
+    (total, requests)
 }
 
-/// A `page_chunk_size` request is capped at the end of the page that holds its first byte, so a
-/// chunk never crosses a page boundary. This is the property that lets the read loop treat a
-/// short reply as end-of-input rather than truncating a multi-page transfer.
+/// A read of a regular file whose source caps every request returns the whole file, or a full
+/// buffer, in a single call. A short reply that stops at the source's limit must not end the read
+/// early: a loader that reads a library with one `read()` would get a truncated library.
 #[test]
-fn page_chunk_stops_at_page_boundary() {
-    assert_eq!(
-        page_chunk_size(0, PAGE_SIZE * 4),
-        PAGE_SIZE,
-        "a page-aligned multi-page request must be capped at a single page"
-    );
-    assert_eq!(
-        page_chunk_size(PAGE_SIZE - 100, PAGE_SIZE * 4),
-        100,
-        "an unaligned request must be capped at the bytes left in its first page"
-    );
-}
-
-/// Whatever the alignment and length, a `page_chunk_size` chunk must make forward progress and
-/// must never straddle a page boundary.
-#[test]
-fn page_chunk_never_crosses_a_page() {
-    let offsets: [usize; 6] = [0, 1, 37, PAGE_SIZE / 2, PAGE_SIZE - 100, PAGE_SIZE - 1];
-    let remainings: [usize; 5] = [1, 100, PAGE_SIZE - 1, PAGE_SIZE, PAGE_SIZE * 3 + 7];
-
-    for &offset in &offsets {
-        for &remaining in &remainings {
-            let chunk: usize = page_chunk_size(offset, remaining);
-
-            assert!(
-                chunk > 0,
-                "a non-empty request must make progress (offset={offset}, remaining={remaining})"
+fn capped_regular_file_read_fills_the_buffer() {
+    let file_len: usize = 5 * PAGE_SIZE + 123;
+    for cap in [PAGE_CAP, VFSD_READ_CAP] {
+        for ptr in [0, UNALIGNED_PTR] {
+            assert_eq!(
+                read_file(ptr, file_len + PAGE_SIZE, file_len, cap, true).0,
+                file_len,
+                "a read must return the whole file (cap={cap}, ptr={ptr:#x})"
             );
-            assert!(
-                chunk <= remaining,
-                "a chunk must never exceed the requested length (offset={offset}, \
-                 remaining={remaining}, chunk={chunk})"
-            );
-            let page_offset: usize = offset & (PAGE_SIZE - 1);
-            assert!(
-                page_offset + chunk <= PAGE_SIZE,
-                "a chunk must never cross a page boundary (offset={offset}, \
-                 remaining={remaining}, chunk={chunk})"
+            assert_eq!(
+                read_file(ptr, 3 * PAGE_SIZE + 7, file_len, cap, true).0,
+                3 * PAGE_SIZE + 7,
+                "a read must fill a buffer smaller than the file (cap={cap}, ptr={ptr:#x})"
             );
         }
+    }
+
+    // A file larger than a scatter/gather transfer takes requests from several chunks.
+    let file_len: usize = 2 * SG_BULK_MAX_BYTES + 5;
+    assert_eq!(
+        read_file(UNALIGNED_PTR, file_len + 1, file_len, VFSD_READ_CAP, true).0,
+        file_len,
+        "a read must return a file that spans several scatter/gather transfers"
+    );
+}
+
+/// A read of a regular file takes one request per source limit, plus one at the end of a file that
+/// ends exactly at a limit.
+#[test]
+fn capped_regular_file_read_takes_one_request_per_limit() {
+    let (total, requests): (usize, usize) =
+        read_file(0, 1024 * 1024, 200 * 1024, VFSD_READ_CAP, true);
+    assert_eq!(total, 200 * 1024, "the read must return the whole file");
+    assert_eq!(requests, 4, "a 200 KiB file must take four 64 KiB requests");
+
+    let (total, requests): (usize, usize) =
+        read_file(0, 1024 * 1024, 2 * VFSD_READ_CAP, VFSD_READ_CAP, true);
+    assert_eq!(total, 2 * VFSD_READ_CAP, "the read must return the whole file");
+    assert_eq!(requests, 3, "the end of a file at a limit must take one more request");
+}
+
+/// A source that does not set the flag, as vfsd did before it, gets a single request: the read is
+/// short, but it never asks for more.
+#[test]
+fn source_without_flag_gets_a_single_request() {
+    let (total, requests): (usize, usize) =
+        read_file(UNALIGNED_PTR, 8 * PAGE_SIZE, 5 * PAGE_SIZE, PAGE_CAP, false);
+    assert_eq!(total, PAGE_SIZE, "the read must return the first reply");
+    assert_eq!(requests, 1, "a reply without the flag must end the read");
+}
+
+/// A stream never sets the flag, so a read makes a single request and returns what is available,
+/// even when the reply fills the request. Asking again would block until more data arrives, or
+/// fail with `EAGAIN` and lose the bytes already consumed.
+#[test]
+fn stream_read_makes_a_single_request() {
+    for (len, available) in [
+        (2 * PAGE_SIZE, PAGE_SIZE),
+        (4 * PAGE_SIZE, 2 * PAGE_SIZE),
+        (2 * SG_BULK_MAX_BYTES, SG_BULK_MAX_BYTES),
+    ] {
+        let mut requests: usize = 0;
+        let total: usize = read_chunks(0, len, |_offset, chunk| {
+            requests += 1;
+            Ok(ReadReply {
+                count: chunk.min(available),
+                more: false,
+                interrupted: false,
+            })
+        })
+        .expect("reading a stream must succeed");
+        assert_eq!(total, available, "the read must return the available bytes (len={len})");
+        assert_eq!(requests, 1, "a stream read must make a single request (len={len})");
+    }
+}
+
+/// An error after some bytes were transferred ends the read with those bytes, which were already
+/// consumed from the source. An error before any transfer is returned.
+#[test]
+fn error_after_progress_returns_the_bytes_transferred() {
+    let mut requests: usize = 0;
+    let result: Result<usize, Error> = read_chunks(0, 4 * PAGE_SIZE, |_offset, _chunk| {
+        requests += 1;
+        if requests == 1 {
+            Ok(ReadReply {
+                count: PAGE_SIZE,
+                more: true,
+                interrupted: false,
+            })
+        } else {
+            Err(Error::new(ErrorCode::TryAgain, "no data available"))
+        }
+    });
+    assert_eq!(result.expect("a partial read must succeed"), PAGE_SIZE);
+    assert_eq!(requests, 2, "the failed request must end the read");
+
+    let result: Result<usize, Error> = read_chunks(0, PAGE_SIZE, |_offset, _chunk| {
+        Err(Error::new(ErrorCode::TryAgain, "no data available"))
+    });
+    let error: Error = result.expect_err("an error before any transfer must be returned");
+    assert_eq!(error.code, ErrorCode::TryAgain, "the original error must be preserved");
+}
+
+/// A signal or the end of the input ends the read, even if the reply asks for another request.
+#[test]
+fn signal_or_end_of_input_ends_the_read() {
+    for reply in [
+        ReadReply {
+            count: 100,
+            more: true,
+            interrupted: true,
+        },
+        ReadReply {
+            count: 0,
+            more: true,
+            interrupted: false,
+        },
+    ] {
+        let mut requests: usize = 0;
+        let total: usize = read_chunks(0, 4 * PAGE_SIZE, |_offset, _chunk| {
+            requests += 1;
+            Ok(reply)
+        })
+        .expect("the read must succeed");
+        assert_eq!(total, reply.count, "the read must return the reply ({reply:?})");
+        assert_eq!(requests, 1, "the reply must end the read ({reply:?})");
     }
 }
 

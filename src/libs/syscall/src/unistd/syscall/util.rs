@@ -168,32 +168,70 @@ pub fn sg_chunk_size(ptr: usize, remaining: usize) -> usize {
 ///
 /// # Description
 ///
-/// Computes the number of bytes that can be transferred starting at `ptr` without crossing a page
-/// boundary.
+/// Outcome of one read request.
 ///
-/// Unlike [`sg_chunk_size`], this caps a chunk at a single page. The read path uses it because the
-/// IKC backends deliver at most one page per request: vfsd reads into a one-page bulk buffer, and
-/// the standalone stdin bridge returns only the bytes currently available. With page-sized requests
-/// a short reply unambiguously signals end-of-input -- true EOF for files, "no more bytes ready"
-/// for streams -- so the read loop can stop without truncating a multi-page file or blocking a
-/// partially-filled stream. A multi-page request would instead be capped by the backend, and the
-/// resulting short reply would be indistinguishable from EOF. The write path has no such ambiguity
-/// (the whole source buffer is already available, so it loops until interrupted or no forward
-/// progress is made) and therefore keeps using [`sg_chunk_size`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadReply {
+    /// Number of bytes that the request transferred, at most the requested number.
+    pub count: usize,
+    /// Whether the source asked for another request: it is a regular file that filled the reply up
+    /// to its own per-request limit, so it may hold more data.
+    pub more: bool,
+    /// Whether a caught signal interrupted the request.
+    pub interrupted: bool,
+}
+
+///
+/// # Description
+///
+/// Reads into a buffer by issuing one request per scatter/gather chunk, until the buffer is full or
+/// a reply ends the read.
+///
+/// A reply ends the read unless it transferred some bytes and its source asked for another
+/// request, as a regular file does when it stops at its own per-request limit. A stream (a pipe, a
+/// terminal, or the console) never asks, so a read from it makes a single request and returns the
+/// bytes that were available, instead of waiting for more or failing after it consumed them. A
+/// signal or an error after some bytes were transferred ends the read with those bytes, so that
+/// they are not lost. A persistent error is then reported by the next read.
 ///
 /// # Parameters
 ///
 /// - `ptr`: Start address of the buffer.
-/// - `remaining`: Total number of bytes remaining to transfer.
+/// - `len`: Length of the buffer, in bytes.
+/// - `request`: Issues one request for the chunk at the given offset in the buffer and of the given
+///   length, and returns its outcome.
 ///
 /// # Returns
 ///
-/// The number of bytes that fit within the current page.
+/// Upon successful completion, the number of bytes read is returned. Otherwise, the error of the
+/// first request is returned instead.
 ///
-pub fn page_chunk_size(ptr: usize, remaining: usize) -> usize {
-    let page_offset: usize = ptr & (PAGE_SIZE - 1);
-    let available: usize = PAGE_SIZE - page_offset;
-    cmp::min(available, remaining)
+pub fn read_chunks(
+    ptr: usize,
+    len: usize,
+    mut request: impl FnMut(usize, usize) -> Result<ReadReply, Error>,
+) -> Result<usize, Error> {
+    let mut total: usize = 0;
+    while total < len {
+        let chunk: usize = sg_chunk_size(ptr.wrapping_add(total), len - total);
+        let reply: ReadReply = match request(total, chunk) {
+            Ok(reply) => reply,
+            Err(_error) if total > 0 => {
+                #[cfg(feature = "syscall")]
+                ::syslog::warn!(
+                    "read_chunks(): ending a partial read (total={total}, error={_error:?})"
+                );
+                break;
+            },
+            Err(error) => return Err(error),
+        };
+        total += cmp::min(reply.count, chunk);
+        if reply.count == 0 || !reply.more || reply.interrupted {
+            break;
+        }
+    }
+
+    Ok(total)
 }
 
 //==================================================================================================

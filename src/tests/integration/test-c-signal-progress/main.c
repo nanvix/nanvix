@@ -104,11 +104,15 @@ static void test_read(size_t available)
     errno = 0;
     ssize_t count = read(pipefd[0], buffer, sizeof(buffer));
     int read_errno = errno;
-    check_alarm(&start);
     if (available == 0) {
+        check_alarm(&start);
         assert(count == -1);
         assert(read_errno == EINTR);
     } else {
+        // The bytes available are returned at once, before the alarm, instead of after a wait for
+        // more data that fills the rest of the buffer.
+        alarm(RETURN_BOUND_SECONDS);
+        assert(alarm_count == 0);
         assert(count == (ssize_t)available);
         assert(memcmp(buffer, filler, available) == 0);
         assert(buffer[available] == 0);

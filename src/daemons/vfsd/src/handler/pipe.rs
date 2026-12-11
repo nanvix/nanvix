@@ -66,11 +66,17 @@ use ::vfs::{
 // Constants
 //==================================================================================================
 
-/// Maximum number of bytes transferred in a single pipe read/write request.
+/// Maximum number of bytes transferred in a single pipe write request.
 ///
-/// Matches the page-aligned chunk size the syscall layer uses, so a single request never exceeds
-/// this. It must stay within `PIPE_BUF` so that each request is performed atomically.
+/// Larger requests are capped to this size. It must stay within `PIPE_BUF` so that each request is
+/// performed atomically.
 const PIPE_BULK_SIZE: usize = PAGE_SIZE;
+
+/// Maximum number of bytes transferred in a single pipe read request.
+///
+/// A `read()` from a pipe makes a single request and returns the bytes available, instead of
+/// waiting for more, so a request may take everything that a pipe holds.
+const PIPE_READ_SIZE: usize = ::vfs::pipe::PIPE_CAPACITY;
 
 /// Revive pushes are non-blocking probes; callers without a registered pull stay queued for retry.
 const PIPE_REVIVE_PUSH_TIMEOUT: Duration = Duration::ZERO;
@@ -86,12 +92,15 @@ const PIPE_REQUEST_PULL_TIMEOUT: Duration = Duration::from_millis(100);
 /// ever exceeds `PIPE_BUF`, raise `PIPE_BUF` rather than relaxing this bound.
 const _: () = assert!(PIPE_BULK_SIZE <= ::vfs::pipe::PIPE_BUF);
 
-/// Static buffer used for pipe data transfers.
+/// Compile-time guarantee that every pipe request fits in [`PIPE_BULK_BUFFER`].
+const _: () = assert!(PIPE_BULK_SIZE <= PIPE_READ_SIZE);
+
+/// Static buffer used for pipe data transfers, sized for the largest one, a read.
 ///
 /// Safety: vfsd is single-threaded (one message at a time), so there is never concurrent access.
 /// Each access below is a momentary borrow that is released before any callee that also touches the
 /// buffer runs.
-static mut PIPE_BULK_BUFFER: [u8; PIPE_BULK_SIZE] = [0u8; PIPE_BULK_SIZE];
+static mut PIPE_BULK_BUFFER: [u8; PIPE_READ_SIZE] = [0u8; PIPE_READ_SIZE];
 
 //==================================================================================================
 // Helpers
@@ -141,14 +150,11 @@ fn push_empty(
 }
 
 /// Builds a `ReadResponse` carrying `n` (the bytes already pushed to the caller).
+///
+/// A pipe is a stream, so the reply never asks the caller for another request: a `read()` returns
+/// the bytes available now instead of waiting for more.
 fn read_response(tid: ThreadIdentifier, n: usize) -> Message {
-    ReadResponse::build(
-        tid,
-        n as i32,
-        [0u8; ReadResponse::BUFFER_SIZE],
-        ProcessIdentifier::VFSD,
-        MessageType::Ipc,
-    )
+    ReadResponse::build(tid, n as i32, false, ProcessIdentifier::VFSD, MessageType::Ipc)
 }
 
 /// Builds a `WriteResponse` carrying `n` (the bytes accepted into the pipe).
@@ -187,7 +193,7 @@ fn try_serve_reader(
     request_id: RequestIdentifier,
     reviving: bool,
 ) -> ServeOutcome {
-    let cap: usize = count.min(PIPE_BULK_SIZE);
+    let cap: usize = count.min(PIPE_READ_SIZE);
     // SAFETY: single-threaded; the borrow is released when this function returns, and the only
     // callee touched while it is held (`__kcall_push`) does not access the buffer itself.
     let buf: &mut [u8] = unsafe { &mut PIPE_BULK_BUFFER[..cap] };

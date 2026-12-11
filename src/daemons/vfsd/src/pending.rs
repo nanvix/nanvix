@@ -1529,10 +1529,14 @@ fn complete_read(pending: &PendingOp) -> bool {
         return true;
     }
     update_hostfs_offset(*fd, *remote_fd, *offset, offset.saturating_add(n as i64));
+    // hostfsd reads a host file at an offset, which streams such as pipes and terminals do not
+    // support, and fills the inline reply up to the end of the file. A full reply may thus be
+    // followed by more data, which the caller may request at once.
+    let more: bool = n > 0 && n == *count;
     let msg: Message = SyscallReadResponse::build(
         source_tid,
         n as i32,
-        [0u8; SyscallReadResponse::BUFFER_SIZE],
+        more,
         ProcessIdentifier::VFSD,
         MessageType::Ipc,
     );

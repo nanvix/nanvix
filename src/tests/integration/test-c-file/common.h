@@ -139,6 +139,15 @@ extern void test_realpath_hostfs(void);
 // Tests whether we can read from a file using vectorized I/O.
 extern void test_readv(void);
 
+// Tests whether one read() returns every byte of a regular file that fits in its buffer.
+extern void test_read_multipage(void);
+
+// Tests whether one read() returns every byte of a host file that fits in its buffer.
+extern void test_read_multipage_hostfs(void);
+
+// Tests whether one read() returns whole pages that a pipe holds, without waiting for more data.
+extern void test_read_pipe_pages(void);
+
 // Tests whether we can rename a file.
 extern void test_renameat(void);
 

@@ -121,14 +121,19 @@ The `test-rust-kill` suite verifies that a signal queued while caught and blocke
 to a terminate/core default, prevents that receive from sleeping. A parent-side alarm bounds
 both child-termination regressions.
 The `posix/test-c-signal-progress` suite uses `alarm()` with a handler without `SA_RESTART` to
-bound empty-pipe reads and full-pipe writes. It checks `EINTR` without progress, exact partial counts
-after one page is transferred, byte integrity, and cancellation of the remaining operation.
+bound empty-pipe reads and full-pipe writes. It checks `EINTR` without progress, that a read returns
+the page that a pipe holds at once instead of waiting for more, exact partial counts after a write
+transferred one page, byte integrity, and cancellation of the remaining operation.
 Cleanup probes remain under a fatal watchdog. Additional synchronized read/write cases use
 `SA_RESTART` to suppress `EINTR`: another thread signals after one page of progress and releases
-one more page, verifying that a caught handler ends the compound operation even when kernel
-calls succeed.
+one more page, verifying that a caught handler ends a compound write even when kernel calls
+succeed, and that a read returns the page that it consumed.
 A non-restarting variant leaves the pipe full after the handler, checking that the completion
 wait cancels a parked write without a reader freeing space.
+The `posix/test-c-file` suite checks that one `read()` returns every byte of a regular file that
+fits in its buffer, from a contiguous, a fragmented, and a read-write descriptor, and that a read
+that fails after it transferred bytes returns them. It also checks that a `read()` returns at once
+the whole pages that a pipe holds, in blocking mode under an `alarm()` and with `O_NONBLOCK`.
 The existing `posix/test-c-signal-rpc` suite additionally checks nested handler RPCs and mailbox
 correlation.
 The `posix/test-c-signal-exec` suite calls `execv()` from a `SIGCHLD` handler without `SA_RESTART`
