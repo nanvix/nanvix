@@ -236,6 +236,11 @@ pub fn main() {
                         ::syscall::SystemCallMessage::try_from_bytes(message.payload)
                     {
                         let header: SystemCallMessageKind = syscall_msg.kind();
+                        if header.is_hostfs_response() || header.is_hostfs_multipart_response() {
+                            // Any reply shows that hostfsd makes progress, so the watchdog does
+                            // not declare it lost.
+                            pending.note_reply();
+                        }
                         if header == SystemCallMessageKind::ConsoleInputAvailable {
                             let source: ::sys::ipc::MessageSender = message.source;
                             if source != ::sys::ipc::MessageSender::KERNEL {

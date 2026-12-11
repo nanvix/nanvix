@@ -9,12 +9,15 @@
 //! in the main event loop, the pending operation is completed and the result is
 //! sent back to the original guest caller.
 //!
-//! # Preconditions
+//! # Recovery
 //!
-//! Pending entries have no timeout. If `hostfs::enable()` is called without a
-//! hostfsd worker actively servicing IKC requests, entries will accumulate
-//! indefinitely and callers will deadlock waiting for responses. The mount handler
-//! documents this precondition; see [`super::handler::mount_handler::handle_mount`].
+//! The records live in an [`OperationTable`], which bounds them and recovers them when replies do
+//! not arrive. An operation whose caller exits, execs, or cancels a read leaves a tombstone for
+//! [`TOMBSTONE_WINDOW`], so that its late reply is dropped (or, for a successful open, closed
+//! remotely) instead of completing another operation. If callers wait on hostfsd for
+//! [`BACKEND_STALL_TIMEOUT`] without any reply, the backend is declared lost: the waiting callers
+//! fail with `IoErr`, their identifiers are quarantined as tombstones, and hostfs operations fail
+//! with `IoErr` until hostfs is mounted again. vfsd never reconnects by itself.
 
 extern crate alloc;
 
@@ -43,11 +46,15 @@ use ::core::{
     time::Duration,
 };
 use ::hostfs_api::{
+    LateReply,
     LstatResponse,
     OpenResponse,
     OperationId,
-    OperationIdAllocator,
+    OperationTable,
+    Refusal,
     StatTimesResponse,
+    TrackedOperation,
+    Watchdog,
     file_kind,
 };
 use ::sys::{
@@ -249,14 +256,40 @@ fn pending_io_remote_fd(kind: &PendingOpKind) -> Option<i32> {
     }
 }
 
+impl TrackedOperation for PendingOp {
+    fn late_reply(&self) -> Option<LateReply> {
+        match &self.kind {
+            PendingOpKind::Open { .. } => Some(LateReply::CloseOpened),
+            // A read that holds a response or a delivery error already got its reply.
+            PendingOpKind::Read {
+                response: Some(_), ..
+            }
+            | PendingOpKind::Read {
+                delivery_error: Some(_),
+                ..
+            } => None,
+            kind => Some(pending_io_remote_fd(kind).map_or(LateReply::Discard, LateReply::Io)),
+        }
+    }
+}
+
 //==================================================================================================
 // Pending Operation Queue
 //==================================================================================================
 
-/// Maximum number of pending operations before new requests are rejected.
+/// Maximum number of pending operations and tombstones before new requests are rejected.
 ///
 /// This prevents unbounded growth if hostfsd is unavailable or unresponsive.
 const MAX_PENDING_OPS: usize = 64;
+
+/// Time without any hostfsd reply after which waiting callers fail and the mount is dead.
+const BACKEND_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Time during which an abandoned or failed operation keeps its identifier reserved.
+const TOMBSTONE_WINDOW: Duration = Duration::from_secs(30);
+
+/// Timer key of the backend watchdog, an identifier that the allocator never issues.
+const WATCHDOG_TIMER: OperationId = OperationId::INVALID;
 
 /// Maximum number of timed attempts to deliver a completed HostFS read.
 const MAX_READ_DELIVERY_RETRIES: u8 = 6;
@@ -264,7 +297,8 @@ const MAX_READ_DELIVERY_RETRIES: u8 = 6;
 /// Timeout for the first completed-read delivery retry.
 const READ_DELIVERY_RETRY_BASE_DELAY: Duration = Duration::from_millis(5);
 
-/// Completed HostFS reads waiting for their next delivery attempt.
+/// Deadlines of the HostFS timers: completed reads waiting for their next delivery attempt, and the
+/// end of the current backend watchdog period under [`WATCHDOG_TIMER`].
 static READ_RETRY_SCHEDULE: ::spin::Mutex<BTreeMap<OperationId, SystemTime>> =
     ::spin::Mutex::new(BTreeMap::new());
 
@@ -308,80 +342,81 @@ const STAT_NLINK_FILE: u64 = 1;
 /// that hostfsd echoes back in its response. The main event loop extracts the `op_id`
 /// from the response and looks up the corresponding [`PendingOp`] to complete it.
 ///
-/// # Limitations
-///
-/// There is currently no timeout mechanism for pending operations. If the hostfsd worker
-/// crashes or the IKC channel is severed, callers will remain blocked indefinitely.
-/// TODO(#hostfs-timeout): implement a tick-based watchdog that drains stale entries after
-/// a configurable deadline (e.g., 5 seconds without a response).
+/// The module documentation describes tombstones and the backend watchdog.
 pub(crate) struct PendingQueue {
-    ops: BTreeMap<OperationId, PendingOp>,
-    abandoned_ops: BTreeSet<OperationId>,
-    abandoned_opens: BTreeSet<OperationId>,
-    abandoned_io: BTreeMap<OperationId, i32>,
+    /// Pending operations, tombstones, and backend liveness.
+    table: OperationTable<PendingOp>,
+    /// Completed reads with a scheduled delivery retry.
     read_retries: BTreeSet<OperationId>,
-    id_alloc: OperationIdAllocator,
 }
 
 impl PendingQueue {
     /// Creates an empty pending queue.
     pub fn new() -> Self {
         Self {
-            ops: BTreeMap::new(),
-            abandoned_ops: BTreeSet::new(),
-            abandoned_opens: BTreeSet::new(),
-            abandoned_io: BTreeMap::new(),
+            table: OperationTable::new(MAX_PENDING_OPS, TOMBSTONE_WINDOW),
             read_retries: BTreeSet::new(),
-            id_alloc: OperationIdAllocator::new(),
         }
     }
 
     /// Returns whether an offset-sensitive operation is active for `remote_fd`.
     pub fn has_active_io(&self, remote_fd: i32) -> bool {
-        self.ops
-            .values()
-            .any(|op| pending_io_remote_fd(&op.kind) == Some(remote_fd))
-            || self
-                .abandoned_io
-                .values()
-                .any(|active| *active == remote_fd)
+        self.table
+            .operations()
+            .any(|(_, op)| pending_io_remote_fd(&op.kind) == Some(remote_fd))
+            || self.table.has_io_tombstone(remote_fd, monotonic_now)
     }
 
     /// Allocates the next unique operation identifier.
     ///
-    /// The returned ID is guaranteed not to collide with any currently pending operation.
+    /// The returned ID is guaranteed not to collide with any pending or abandoned operation.
     /// Callers should use this ID when sending the IKC request so that the response can
     /// be matched back via [`remove`](Self::remove).
     pub fn alloc_op_id(&mut self) -> OperationId {
-        self.id_alloc
-            .alloc(|id| self.ops.contains_key(id) || self.abandoned_ops.contains(id))
+        self.table.allocate()
     }
 
     /// Inserts a pending operation under the given operation identifier.
     ///
     /// Returns `Err(ErrorCode::ResourceBusy)` if the queue is full, so the caller
-    /// can propagate the error without crashing vfsd.
+    /// can propagate the error without crashing vfsd. The first caller that waits on hostfsd
+    /// starts a watchdog period; if it cannot be scheduled, the operation is refused with the same
+    /// error, and its identifier stays reserved in case its request was already sent.
     pub fn insert(&mut self, op_id: OperationId, op: PendingOp) -> Result<(), ErrorCode> {
-        if self.ops.len() + self.abandoned_ops.len() >= MAX_PENDING_OPS {
+        self.table
+            .insert(op_id, op)
+            .map_err(|_| ErrorCode::ResourceBusy)?;
+        if self.table.arm_watchdog() && !self.schedule_watchdog(Some(op_id)) {
             return Err(ErrorCode::ResourceBusy);
         }
-        self.ops.insert(op_id, op);
         Ok(())
     }
 
-    /// Returns `true` if the queue has capacity for at least one more operation.
+    /// Checks whether a new hostfs operation may be forwarded.
     ///
     /// Callers should check this BEFORE sending an IKC request to avoid orphaned
     /// responses when the queue is full.
-    pub fn has_capacity(&self) -> bool {
-        self.ops.len() + self.abandoned_ops.len() < MAX_PENDING_OPS
+    ///
+    /// # Errors
+    ///
+    /// Returns `IoErr` while the hostfs backend is lost, and `ResourceBusy` if the queue is full.
+    pub fn admit(&mut self) -> Result<(), ErrorCode> {
+        self.table
+            .admit(monotonic_now)
+            .map_err(|refusal| match refusal {
+                Refusal::Lost => ErrorCode::IoErr,
+                Refusal::Full => ErrorCode::ResourceBusy,
+            })
     }
 
     /// Removes and returns the pending operation associated with the given `op_id`.
     pub fn remove(&mut self, op_id: OperationId) -> Option<PendingOp> {
-        self.read_retries.remove(&op_id);
-        cancel_scheduled_read_retry(op_id);
-        self.ops.remove(&op_id)
+        // Responses carry unchecked identifiers, so cancel only a retry that this queue scheduled:
+        // `OperationId::INVALID` also keys the watchdog timer.
+        if self.read_retries.remove(&op_id) {
+            cancel_scheduled_read_retry(op_id);
+        }
+        self.table.remove(op_id)
     }
 
     /// Returns a mutable reference to the pending operation for the given `op_id`.
@@ -389,7 +424,7 @@ impl PendingQueue {
     /// Used by multi-round-trip operations (e.g. getdents) that mutate buffered state
     /// in place across IKC responses without removing the op until the sweep completes.
     pub fn get_mut(&mut self, op_id: OperationId) -> Option<&mut PendingOp> {
-        self.ops.get_mut(&op_id)
+        self.table.get_mut(op_id)
     }
 
     /// Retains a completed read and schedules another nonblocking delivery attempt.
@@ -409,13 +444,13 @@ impl PendingQueue {
                 return;
             },
         };
-        self.ops.insert(op_id, op);
+        self.table.restore(op_id, op);
         if !self.read_retries.insert(op_id) {
             return;
         }
         if let Err(error) = schedule_read_retry(op_id, delay) {
             self.read_retries.remove(&op_id);
-            if let Some(op) = self.ops.remove(&op_id) {
+            if let Some(op) = self.table.remove(op_id) {
                 ::syslog::error!(
                     "failed to schedule HostFS read retry (op_id={}, error={:?})",
                     op_id,
@@ -426,10 +461,25 @@ impl PendingQueue {
         }
     }
 
+    /// Handles an expired HostFS timer: a read delivery retry or the end of a watchdog period.
+    pub fn handle_timer(&mut self, op_id: OperationId) {
+        if op_id != WATCHDOG_TIMER {
+            self.retry_read_delivery(op_id);
+            return;
+        }
+        match self.table.check_watchdog() {
+            Watchdog::Idle => {},
+            Watchdog::Rearm => {
+                self.schedule_watchdog(None);
+            },
+            Watchdog::Stalled => self.fail_backend(),
+        }
+    }
+
     /// Retries one retained HostFS read delivery.
-    pub fn retry_read_delivery(&mut self, op_id: OperationId) {
+    fn retry_read_delivery(&mut self, op_id: OperationId) {
         self.read_retries.remove(&op_id);
-        let Some(mut op): Option<PendingOp> = self.ops.remove(&op_id) else {
+        let Some(mut op): Option<PendingOp> = self.table.remove(op_id) else {
             return;
         };
         ::vfs::fd::set_current_process(op.source_pid);
@@ -477,7 +527,7 @@ impl PendingQueue {
         tid: ThreadIdentifier,
         request_id: ::sys::ipc::RequestIdentifier,
     ) -> bool {
-        let op_id: Option<OperationId> = self.ops.iter().find_map(|(op_id, op)| {
+        let op_id: Option<OperationId> = self.table.operations().find_map(|(op_id, op)| {
             (op.source_pid == pid
                 && op.source_tid == tid
                 && op.response_context.request_id() == request_id
@@ -487,16 +537,7 @@ impl PendingQueue {
         if let Some(op_id) = op_id {
             self.read_retries.remove(&op_id);
             cancel_scheduled_read_retry(op_id);
-            if let Some(op) = self.ops.remove(&op_id) {
-                let response_pending: bool =
-                    matches!(&op.kind, PendingOpKind::Read { response: None, .. });
-                if response_pending {
-                    if let Some(remote_fd) = pending_io_remote_fd(&op.kind) {
-                        self.abandoned_io.insert(op_id, remote_fd);
-                    }
-                    self.abandoned_ops.insert(op_id);
-                }
-            }
+            self.table.abandon(op_id, monotonic_now());
             true
         } else {
             match ::sys::kcall::ipc::__kcall_cancel_tagged_deferred_push(pid, tid, request_id) {
@@ -519,35 +560,23 @@ impl PendingQueue {
     /// Removes pending operations owned by `pid`, retaining IDs until late responses drain.
     pub fn purge_pid(&mut self, pid: ProcessIdentifier) {
         let op_ids: ::alloc::vec::Vec<OperationId> = self
-            .ops
-            .iter()
+            .table
+            .operations()
             .filter_map(|(op_id, op)| (op.source_pid == pid).then_some(*op_id))
             .collect();
+        if op_ids.is_empty() {
+            return;
+        }
+        let now: SystemTime = monotonic_now();
         for op_id in op_ids {
             self.read_retries.remove(&op_id);
             cancel_scheduled_read_retry(op_id);
-            if let Some(op) = self.ops.remove(&op_id) {
-                let response_pending: bool = !matches!(
-                    &op.kind,
-                    PendingOpKind::Read {
-                        response: Some(_),
-                        ..
-                    }
-                );
-                if response_pending {
-                    self.abandoned_ops.insert(op_id);
-                    if matches!(&op.kind, PendingOpKind::Open { .. }) {
-                        self.abandoned_opens.insert(op_id);
-                    }
-                    if let Some(remote_fd) = pending_io_remote_fd(&op.kind) {
-                        self.abandoned_io.insert(op_id, remote_fd);
-                    }
-                }
-            }
+            self.table.abandon(op_id, now);
         }
     }
 
-    /// Handles a late response for an operation abandoned by cancellation, exit, or exec.
+    /// Handles a late response for an operation abandoned by cancellation, exit, exec, or the loss
+    /// of the backend.
     ///
     /// A successful abandoned open is closed remotely; other responses are discarded.
     pub fn complete_abandoned_operation(
@@ -555,12 +584,10 @@ impl PendingQueue {
         op_id: OperationId,
         response_payload: &[u8; Message::PAYLOAD_SIZE],
     ) -> bool {
-        if !self.abandoned_ops.remove(&op_id) {
-            return false;
-        }
-        self.abandoned_io.remove(&op_id);
-        if !self.abandoned_opens.remove(&op_id) {
-            return true;
+        match self.table.take_tombstone(op_id) {
+            None => return false,
+            Some(LateReply::CloseOpened) => {},
+            Some(LateReply::Discard | LateReply::Io(_)) => return true,
         }
 
         let header_raw: u16 = u16::from_ne_bytes([response_payload[0], response_payload[1]]);
@@ -593,36 +620,71 @@ impl PendingQueue {
 
     /// Discards a completed multipart response for an abandoned operation.
     pub fn discard_abandoned_operation(&mut self, op_id: OperationId) -> bool {
-        if !self.abandoned_ops.remove(&op_id) {
-            return false;
+        self.table.take_tombstone(op_id).is_some()
+    }
+
+    /// Records a reply from hostfsd, which shows that the backend makes progress.
+    pub fn note_reply(&mut self) {
+        self.table.note_reply();
+    }
+
+    /// Returns whether the hostfs backend was declared lost and hostfs was not mounted since.
+    pub fn is_lost(&self) -> bool {
+        self.table.is_lost()
+    }
+
+    /// Accepts hostfs operations again because hostfs is mounted.
+    pub fn revive(&mut self) {
+        if self.table.revive() {
+            ::syslog::info!("hostfs backend revived by remount");
         }
-        self.abandoned_opens.remove(&op_id);
-        self.abandoned_io.remove(&op_id);
-        true
     }
 
-    /// Returns true if there are no pending operations.
-    #[allow(dead_code)]
-    pub fn is_empty(&self) -> bool {
-        self.ops.is_empty()
-    }
-
-    /// Drains all pending operations, sending an error response to each waiting caller.
+    /// Schedules the end of the current watchdog period, and returns whether it succeeded.
     ///
-    /// This is used for recovery scenarios (e.g., channel loss) where all pending
-    /// callers must be unblocked with an error.
-    #[allow(dead_code)]
-    pub fn drain_with_error(&mut self) {
-        self.read_retries.clear();
-        READ_RETRY_SCHEDULE.lock().clear();
-        for (_, op) in core::mem::take(&mut self.ops) {
-            ::syslog::error!(
-                "hostfs pending queue drain: failing pending op for tid={:?}",
-                op.source_tid
-            );
+    /// No caller may wait on hostfsd without a scheduled period. On failure, the waiting operations
+    /// are abandoned, and their callers fail with `IoErr`, except the caller of `refused`, which
+    /// [`insert`](Self::insert) refuses instead.
+    fn schedule_watchdog(&mut self, refused: Option<OperationId>) -> bool {
+        let Err(error) = schedule_read_retry(WATCHDOG_TIMER, BACKEND_STALL_TIMEOUT) else {
+            return true;
+        };
+        let abandoned: Vec<(OperationId, PendingOp)> = self.table.abandon_waiting(monotonic_now());
+        ::syslog::error!(
+            "failed to schedule HostFS watchdog (abandoned={}, error={:?})",
+            abandoned.len(),
+            error
+        );
+        for (op_id, op) in abandoned {
+            if Some(op_id) != refused {
+                cancel_pending_op(op, ErrorCode::IoErr);
+            }
+        }
+        false
+    }
+
+    /// Fails the callers that wait on a stalled backend and marks the mount dead.
+    fn fail_backend(&mut self) {
+        let failed: Vec<(OperationId, PendingOp)> = self.table.fail_all(monotonic_now());
+        ::syslog::error!(
+            "hostfs backend lost: no reply for {:?} (failed={}); {} is dead until remounted",
+            BACKEND_STALL_TIMEOUT,
+            failed.len(),
+            hostfs::HOSTFS_MOUNT_PATH
+        );
+        for (_, op) in failed {
             cancel_pending_op(op, ErrorCode::IoErr);
         }
     }
+}
+
+/// Returns the current monotonic time, or the epoch if the clock cannot be read.
+fn monotonic_now() -> SystemTime {
+    let mut now: SystemTime = SystemTime::default();
+    if let Err(error) = ::sys::kcall::pm::__kcall_getmonotonic(&mut now) {
+        ::syslog::error!("failed to read the monotonic clock (error={:?})", error);
+    }
+    now
 }
 
 /// Sends an error response to a pending op's caller without consulting any IKC

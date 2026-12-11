@@ -53,6 +53,7 @@ mod rename;
 mod rmdir;
 mod stat;
 mod stat_times;
+mod table;
 mod truncate;
 mod unlink;
 mod update_times;
@@ -103,6 +104,13 @@ pub use self::{
     stat_times::{
         StatTime,
         StatTimesResponse,
+    },
+    table::{
+        LateReply,
+        OperationTable,
+        Refusal,
+        TrackedOperation,
+        Watchdog,
     },
     truncate::TruncateRequest,
     unlink::UnlinkRequest,
