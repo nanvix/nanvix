@@ -114,8 +114,7 @@ pub fn munmap(base: VirtualAddress, length: usize) -> Result<(), Error> {
     // Release the lock, and restore the signal mask, before unmapping the pages of the removed
     // segments one at a time. The range of each segment is released only once its pages are
     // unmapped, so no other mapping can overlap them while they are unmapped.
-    drop(segments);
-    discard(removed);
+    discard(segments, removed);
 
     Ok(())
 }

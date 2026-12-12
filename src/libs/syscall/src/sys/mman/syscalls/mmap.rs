@@ -9,9 +9,9 @@ use crate::{
     safe::mem::segment::MemorySegment,
     sys::mman::{
         syscalls::{
-            discard,
             lock_segments,
             mmap_reserve,
+            unmap_and_release,
             LockedSegments,
         },
         MemoryMapProtectionFlags,
@@ -83,7 +83,7 @@ pub fn mmap(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddr
     let mut segments: LockedSegments = match lock_segments() {
         Ok(segments) => segments,
         Err(error) => {
-            discard([segment]);
+            unmap_and_release(segment);
             return Err(error);
         },
     };

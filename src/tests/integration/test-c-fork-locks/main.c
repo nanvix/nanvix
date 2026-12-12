@@ -4,7 +4,8 @@
  */
 
 /*
- * Regression tests: fork() must not hand a child a lock that another thread of the parent holds.
+ * Regression tests: fork() must not hand a child a lock that another thread of the parent holds,
+ * nor memory that another thread of the parent is unmapping.
  *
  * The child of fork() has a single thread, so a lock that another thread of the parent held when
  * the kernel duplicated the process would stay held in the child, with no thread left to release
@@ -21,6 +22,11 @@
  *      and the main thread sends it signals whose handler forks a child. The handler must not run
  *      while its thread holds the lock of the mapped segments or of the address space allocator,
  *      which its fork() takes.
+ *   4. A thread unmaps the 4 MiB tail of a mapping, with munmap() and mremap() in turn, and grows
+ *      the mapping back over it in place, back to back. Both unmap the tail with the lock of the
+ *      mapped segments released, one kernel call per page, so a child may be duplicated while
+ *      the tail is half unmapped. The main thread forks children that grow the mapping back over
+ *      its tail, which needs all the pages and addresses of the tail, and write to each page.
  *
  * Every wait is bounded, so that a regression fails instead of hanging: children are polled with
  * waitpid(WNOHANG) until a deadline and killed if they hang, and alarm() bounds the whole run. The
@@ -50,6 +56,9 @@
 /* Length of the mapping that each child makes. */
 #define PAGE_LENGTH 4096u
 
+/* Length of the part of the mapping of case 4 that stays mapped while its tail is unmapped. */
+#define HEAD_LENGTH PAGE_LENGTH
+
 /* Number of children that a case forks, or of signals that it sends. */
 #define ROUNDS 32
 
@@ -71,6 +80,8 @@
 /* Exit statuses of a child that fails. */
 #define CHILD_MMAP_FAILED 1   /* mmap() failed. */
 #define CHILD_THREAD_FAILED 2 /* pthread_create() or pthread_join() failed. */
+#define CHILD_MUNMAP_FAILED 3 /* munmap() failed. */
+#define CHILD_MREMAP_FAILED 4 /* mremap() could not grow a mapping in place. */
 
 /* Number of the case that runs. */
 static volatile sig_atomic_t current_case;
@@ -89,6 +100,9 @@ static atomic_uint signals_handled;
 
 /* First failure that the handler of case 3 met, or zero. */
 static atomic_int handler_failure;
+
+/* Mapping of case 4, whose tail the busy thread unmaps and maps again. */
+static unsigned char *regrown_region;
 
 /* Prints a formatted message on the standard output, without buffering it. */
 static void report(const char *format, ...)
@@ -178,6 +192,26 @@ static int create_thread_and_map_page(void)
     return (map_page());
 }
 
+/*
+ * Unmaps the tail of the mapping of case 4, if the child has it, grows the mapping back over it in
+ * place, which needs all the pages and addresses of the tail, and writes to each page of the tail.
+ * Runs in a child.
+ */
+static int regrow_tail(void)
+{
+    unsigned char *region = regrown_region;
+    if (munmap(region + HEAD_LENGTH, REGION_LENGTH) != 0) {
+        return (CHILD_MUNMAP_FAILED);
+    }
+    if (mremap(region, HEAD_LENGTH, HEAD_LENGTH + REGION_LENGTH, 0) != region) {
+        return (CHILD_MREMAP_FAILED);
+    }
+    for (size_t offset = HEAD_LENGTH; offset < (HEAD_LENGTH + REGION_LENGTH); offset += PAGE_LENGTH) {
+        region[offset] = 1;
+    }
+    return (0);
+}
+
 /* Changes the protection of a mapping back to back, which keeps the lock of the segments busy. */
 static void *toggle_protection(void *region)
 {
@@ -230,6 +264,28 @@ static void *churn_threads(void *argument)
         atomic_fetch_add(&busy_iterations, 1);
     }
     (void)pthread_attr_destroy(&attributes);
+    return (NULL);
+}
+
+/*
+ * Unmaps the tail of a mapping and grows the mapping back over it in place, back to back. Every
+ * other iteration shrinks the mapping with mremap() instead of unmapping its tail with munmap().
+ */
+static void *shrink_and_regrow(void *argument)
+{
+    unsigned char *region = argument;
+    for (unsigned int iteration = 0; !atomic_load(&stop_busy_thread); iteration++) {
+        int shrunk =
+            ((iteration % 2) == 0)
+                ? munmap(region + HEAD_LENGTH, REGION_LENGTH)
+                : ((mremap(region, HEAD_LENGTH + REGION_LENGTH, HEAD_LENGTH, 0) == region) ? 0 : -1);
+        if ((shrunk != 0) ||
+            (mremap(region, HEAD_LENGTH, HEAD_LENGTH + REGION_LENGTH, 0) != region)) {
+            atomic_store(&busy_thread_failed, 1);
+            break;
+        }
+        atomic_fetch_add(&busy_iterations, 1);
+    }
     return (NULL);
 }
 
@@ -375,6 +431,31 @@ static int test_thread_registry(void)
     return ((failure != 0) ? failure : stopped);
 }
 
+/* Case 4: forks children that grow a mapping back over its tail while a thread unmaps the tail. */
+static int test_unmapping(void)
+{
+    void *region = mmap(NULL, HEAD_LENGTH + REGION_LENGTH, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (region == MAP_FAILED) {
+        report("mmap() failed (errno=%d)\n", errno);
+        return (FAILURE_SETUP);
+    }
+    regrown_region = region;
+
+    pthread_t thread;
+    int failure = start_busy_thread(&thread, shrink_and_regrow, region);
+    if (failure != 0) {
+        return (failure);
+    }
+    failure = fork_children(regrow_tail);
+    int stopped = stop_busy_thread_and_join(thread);
+    if ((munmap(region, HEAD_LENGTH + REGION_LENGTH) != 0) && (stopped == 0)) {
+        report("munmap() failed (errno=%d)\n", errno);
+        stopped = FAILURE_SETUP;
+    }
+    return ((failure != 0) ? failure : stopped);
+}
+
 /* Forks a child that exits at once, and waits for it. Handles the signals of case 3. */
 static void fork_in_handler(int signum)
 {
@@ -488,6 +569,7 @@ int main(void)
     int status = 0;
     status = run_case(1, "segments", test_segments, status);
     status = run_case(2, "thread registry", test_thread_registry, status);
+    status = run_case(4, "unmapping", test_unmapping, status);
     /* Runs last: a handler that hangs keeps the locks of fork(), so it aborts the run. */
     status = run_case(3, "fork in signal handler", test_fork_in_handler, status);
 
