@@ -714,17 +714,75 @@ pub(crate) fn handle_fstatat_with_hostfs(
 
 /// hostfs-aware `statvfs`.
 ///
-/// Only hostfsd has the statistics of the host filesystem, which it does not report: a path routed
-/// to it fails with `OperationNotSupported`. Other paths are served by the local VFS.
+/// The statistics of a path routed to hostfsd, or of a standard-descriptor alias of a host
+/// descriptor, are those of the host filesystem, so the request is forwarded to hostfsd. Other
+/// paths are served by the local VFS.
 pub(crate) fn handle_statvfs_with_hostfs(
-    source: ThreadIdentifier,
+    response_context: ResponseContext,
     request: FileSystemStatAtRequest,
-) -> Vec<Message> {
+    pending: &mut PendingQueue,
+) -> Option<Vec<Message>> {
+    let source: ThreadIdentifier = response_context.source_tid();
     match resolve_path(request.dirfd, &request.path) {
-        Ok(RoutedPath::Local(local)) => long::handle_statvfs(source, local),
-        Ok(RoutedPath::Host(_)) => vec![build_error(source, ErrorCode::OperationNotSupported)],
-        Err(error) => vec![build_error(source, error)],
+        Ok(RoutedPath::Local(local)) => {
+            match ::vfs::fd::vfs_descriptor_alias_hostfs_remote_fd(&local) {
+                Some(remote_fd) => forward_hostfs_statvfs(response_context, pending, |op_id| {
+                    hostfs::send_statvfs_request(remote_fd, op_id)
+                }),
+                None => Some(long::handle_statvfs(source, local)),
+            }
+        },
+        Ok(RoutedPath::Host(host)) => forward_hostfs_statvfs(response_context, pending, |op_id| {
+            hostfs::send_path_statvfs_request(host.host_path(), op_id)
+        }),
+        Err(error) => Some(vec![build_error(source, error)]),
     }
+}
+
+/// hostfs-aware `fstatvfs`.
+///
+/// The statistics of a host descriptor are those of the host filesystem, so the request is
+/// forwarded to hostfsd.
+pub(crate) fn handle_fstatvfs_with_hostfs(
+    response_context: ResponseContext,
+    msg: SystemCallMessage,
+    pending: &mut PendingQueue,
+) -> Option<Vec<Message>> {
+    let req: FileSystemStatRequest = FileSystemStatRequest::from_bytes(msg.payload);
+    match ::vfs::fd::vfs_hostfs_remote_fd(req.fd) {
+        Some(remote_fd) => forward_hostfs_statvfs(response_context, pending, |op_id| {
+            hostfs::send_statvfs_request(remote_fd, op_id)
+        }),
+        None => Some(long::handle_fstatvfs(response_context.source_tid(), msg)),
+    }
+}
+
+/// Forwards a file-system statistics request to hostfsd with `send`, and defers the reply.
+///
+/// Returns `None` once the request is pending, or the error reply to send immediately.
+fn forward_hostfs_statvfs(
+    response_context: ResponseContext,
+    pending: &mut PendingQueue,
+    send: impl FnOnce(::hostfs_api::OperationId) -> Result<(), ErrorCode>,
+) -> Option<Vec<Message>> {
+    let source: ThreadIdentifier = response_context.source_tid();
+    if let Err(error) = pending.admit() {
+        return Some(vec![build_error(source, error)]);
+    }
+    let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
+    if let Err(error) = send(op_id) {
+        return Some(vec![build_error(source, error)]);
+    }
+    let op: PendingOp = PendingOp {
+        response_context,
+        source_tid: source,
+        source_pid: response_context.source_pid(),
+        kind: PendingOpKind::StatVfs,
+    };
+    if pending.insert(op_id, op).is_err() {
+        return Some(vec![build_error(source, ErrorCode::ResourceBusy)]);
+    }
+    None
 }
 
 /// hostfs-aware `chdir`.
@@ -975,7 +1033,10 @@ use ::syscall::{
             UpdateFileAccessTimeAtRequest,
             UpdateFileAccessTimeRequest,
         },
-        statvfs::message::FileSystemStatAtRequest,
+        statvfs::message::{
+            FileSystemStatAtRequest,
+            FileSystemStatRequest,
+        },
     },
     unistd::message::{
         FileAccessAtRequest,

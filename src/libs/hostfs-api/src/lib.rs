@@ -53,6 +53,7 @@ mod rename;
 mod rmdir;
 mod stat;
 mod stat_times;
+mod statvfs;
 mod table;
 mod truncate;
 mod unlink;
@@ -104,6 +105,11 @@ pub use self::{
     stat_times::{
         StatTime,
         StatTimesResponse,
+    },
+    statvfs::{
+        StatVfsFilesResponse,
+        StatVfsResponse,
+        STATVFS_READ_ONLY,
     },
     table::{
         LateReply,

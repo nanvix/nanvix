@@ -1020,6 +1020,81 @@ fn test_stat_invalid_fd() {
 }
 
 //==================================================================================================
+// Tests: File-System Statistics
+//==================================================================================================
+
+/// Builds a descriptor-based file-system statistics request payload.
+fn make_statvfs_request(fd: i32) -> [u8; Message::PAYLOAD_SIZE] {
+    let req: StatRequest = StatRequest { fd };
+    req.serialize(SystemCallMessageKind::HostFsStatVfsRequest as u16, OperationId::from_raw(21))
+}
+
+/// Builds the parts of a path-based file-system statistics request.
+fn make_long_statvfs_parts(path: &str, op_id: OperationId) -> Vec<[u8; Message::PAYLOAD_SIZE]> {
+    let data: Vec<u8> = long_msg::serialize_long_lstat_request(op_id, path.as_bytes())
+        .expect("test path fits in a long request");
+    split_into_parts(SystemCallMessageKind::HostFsStatVfsRequestPart, &data)
+}
+
+/// Decodes a successful statistics response and the file-node counts that follow it.
+fn take_statvfs(
+    handler: &mut HostFsHandler,
+    response: &[u8; Message::PAYLOAD_SIZE],
+) -> (StatVfsResponse, StatVfsFilesResponse) {
+    let blocks: StatVfsResponse = StatVfsResponse::decode(response);
+    assert_eq!(blocks.status, 0, "statvfs should succeed");
+    let files: [u8; Message::PAYLOAD_SIZE] = handler
+        .take_next_response_part()
+        .expect("missing file-node counts");
+    let kind: u16 = u16::from_ne_bytes([files[0], files[1]]);
+    assert_eq!(kind, SystemCallMessageKind::HostFsStatVfsFilesResponse as u16);
+    assert_eq!(get_op_id(&files), get_op_id(response));
+    assert!(handler.take_next_response_part().is_none());
+    (blocks, StatVfsFilesResponse::decode(&files))
+}
+
+#[test]
+fn test_statvfs_reports_host_file_system() {
+    let (mut handler, tmp) = setup();
+    fs::write(tmp.path().join("statvfs.txt"), b"data").unwrap();
+    let fd: i32 = open_file(&mut handler, "statvfs.txt", O_RDONLY);
+
+    let response: [u8; Message::PAYLOAD_SIZE] =
+        handler.handle_request(&make_statvfs_request(fd)).unwrap();
+    let (blocks, files): (StatVfsResponse, StatVfsFilesResponse) =
+        take_statvfs(&mut handler, &response);
+    assert!(blocks.frsize > 0 && blocks.blocks > 0);
+    assert!(blocks.bavail <= blocks.bfree && blocks.bfree <= blocks.blocks);
+    assert!(files.ffree <= files.files && files.bsize > 0 && files.namemax > 0);
+    assert_eq!(files.flags & STATVFS_READ_ONLY, 0);
+
+    let parts = make_long_statvfs_parts("statvfs.txt", OperationId::from_raw(22));
+    let response: [u8; Message::PAYLOAD_SIZE] = feed_parts(&mut handler, &parts);
+    let (path_blocks, path_files): (StatVfsResponse, StatVfsFilesResponse) =
+        take_statvfs(&mut handler, &response);
+    assert_eq!((path_blocks.frsize, path_blocks.blocks), (blocks.frsize, blocks.blocks));
+    assert_eq!((path_files.bsize, path_files.namemax), (files.bsize, files.namemax));
+}
+
+#[test]
+fn test_statvfs_rejects_missing_files() {
+    let (mut handler, tmp) = setup();
+    fs::write(tmp.path().join("statvfs.txt"), b"data").unwrap();
+
+    let response: [u8; Message::PAYLOAD_SIZE] =
+        handler.handle_request(&make_statvfs_request(999)).unwrap();
+    assert_eq!(StatVfsResponse::decode(&response).status, HOSTFS_ERR_BAD_FD);
+    let parts = make_long_statvfs_parts("missing.txt", OperationId::from_raw(23));
+    let response: [u8; Message::PAYLOAD_SIZE] = feed_parts(&mut handler, &parts);
+    assert_eq!(StatVfsResponse::decode(&response).status, HOSTFS_ERR_NOT_FOUND);
+    // A trailing separator requires a directory.
+    let parts = make_long_statvfs_parts("statvfs.txt/", OperationId::from_raw(24));
+    let response: [u8; Message::PAYLOAD_SIZE] = feed_parts(&mut handler, &parts);
+    assert_eq!(StatVfsResponse::decode(&response).status, HOSTFS_ERR_NOT_DIR);
+    assert!(handler.take_next_response_part().is_none());
+}
+
+//==================================================================================================
 // Tests: Mkdir / Rmdir
 //==================================================================================================
 
