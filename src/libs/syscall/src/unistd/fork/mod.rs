@@ -5,6 +5,7 @@
 // Imports
 //==================================================================================================
 
+use crate::fork_handlers::AtforkHandlers;
 use ::proc::{
     fork_sync_request,
     ForkSyncAckMessage,
@@ -237,18 +238,43 @@ fn restore_signal_mask(previous: &::sys::pm::SigSet) -> Result<(), Error> {
 /// takes them. The child has a single thread, so a lock that another thread of the parent held
 /// during the copy would stay held in the child forever. `fork()` thus waits for the operations of
 /// other threads that hold these locks, and the operations that hold them across kernel calls let a
-/// pending `fork()` go first.
+/// pending `fork()` go first. The fork handlers that the application registered with
+/// `pthread_atfork()` run before and after, as POSIX specifies.
 ///
 /// # Returns
 ///
 /// On success, the child's process identifier is returned in the parent and `0` is returned in the
 /// child. On failure, an error code is returned (only in the parent).
 ///
-// `#[inline(never)]` keeps `do_fork` a distinct stack frame so that the register/stack state
+pub fn do_fork() -> Result<pid_t, ErrorCode> {
+    // The `prepare` handlers run before fork processing starts, and the `parent` or `child`
+    // handlers once it completed, in the parent whether it succeeded or not.
+    let atfork: AtforkHandlers = AtforkHandlers::prepare();
+    let result: Result<pid_t, ErrorCode> = fork_and_sync();
+    if matches!(result, Ok(0)) {
+        atfork.child();
+    } else {
+        atfork.parent();
+    }
+    result
+}
+
+///
+/// # Description
+///
+/// Duplicates the calling process, and synchronizes the parent and the child with the process
+/// manager daemon, on behalf of [`do_fork()`].
+///
+/// # Returns
+///
+/// On success, the child's process identifier is returned in the parent and `0` is returned in the
+/// child. On failure, an error code is returned (only in the parent).
+///
+// `#[inline(never)]` keeps `fork_and_sync` a distinct stack frame so that the register/stack state
 // captured by `__kcall_fork()` is well defined and identical for the parent and the freshly
 // duplicated child, which both resume at the kernel-call return site within this frame.
 #[inline(never)]
-pub fn do_fork() -> Result<pid_t, ErrorCode> {
+fn fork_and_sync() -> Result<pid_t, ErrorCode> {
     // Prevent a signal handler from entering the request matcher between duplication and the
     // child's request-state rebind. The original mask is restored in both processes immediately
     // after their request state is ready.

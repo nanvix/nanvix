@@ -99,6 +99,11 @@ and the suite reports the latency of `fork()`. A last case has a signal handler 
 changes protections and maps pages back to back. Children are polled until a deadline and killed if
 they hang, and `alarm()` bounds the run, so that a child that inherits a held lock fails the suite
 instead of hanging it.
+The `posix/test-c-pthread-atfork` suite checks that `fork()` calls the `pthread_atfork()` handlers
+in the order that POSIX specifies, in the parent, a child, and a grandchild, and that handlers can
+lock mutexes, allocate memory, and write to a descriptor while `fork()` runs them.
+A last case closes a library whose constructor registered handlers (`lib/libatfork.so`, from the
+suite's own RAMFS image) and then forks: the handlers still run, as `dlclose()` keeps it loaded.
 Kernel signal-state tests also check that the alarm deadline survives `exec()`.
 The `test-rust-kernel` signal-checkpoint tests verify caught-signal delivery alongside successful
 kernel calls, nested handlers, pending and ignored signals, unsigned kernel-call results, and

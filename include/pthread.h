@@ -113,6 +113,7 @@ extern int pthread_getcpuclockid(pthread_t thread, clockid_t *clock_id);
 extern int pthread_setcancelstate(int state, int *oldstate);
 extern int pthread_setcanceltype(int type_, int *oldtype);
 extern void pthread_testcancel(void);
+extern int pthread_atfork(void (*prepare)(void), void (*parent)(void), void (*child)(void));
 
 /*==================================================================================================
  * Thread Attributes

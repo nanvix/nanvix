@@ -16,6 +16,7 @@ cfg_if::cfg_if! {
         pub use syscall::dlinit;
         pub use syscall::dllink_executable;
         pub use syscall::dlfini_executable;
+        pub(crate) use syscall::pin_libraries_containing;
     }
 }
 

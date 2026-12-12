@@ -14,7 +14,12 @@
 //! - `child` releases the lock in the child, or reinitializes the state that it protects.
 //!
 //! `fork()` runs the `prepare` handlers in the reverse order of registration, and then the `parent`
-//! or `child` handlers in the order of registration, as POSIX specifies for `pthread_atfork()`.
+//! or `child` handlers in the order of registration, as POSIX specifies for `pthread_atfork()`. The
+//! handlers that `pthread_atfork()` registers count as registered after those of the library: their
+//! `prepare` handlers run before `fork()` takes any lock of the library, and their `parent` and
+//! `child` handlers once it released them all, so they may call any function of the library. These
+//! handlers cannot be unregistered, so `pthread_atfork()` first pins the loaded libraries that
+//! contain them, which `dlclose()` then never unloads.
 //!
 //! # Lock Order
 //!
@@ -40,6 +45,31 @@
 //! often to block signals around them.
 
 //==================================================================================================
+// Imports
+//==================================================================================================
+
+use ::core::sync::atomic::{
+    AtomicUsize,
+    Ordering,
+};
+use ::spin::{
+    Mutex,
+    MutexGuard,
+};
+use ::sys::error::{
+    Error,
+    ErrorCode,
+};
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Maximum number of sets of fork handlers that `pthread_atfork()` registers.
+#[cfg(feature = "syscall")]
+const ATFORK_MAX: usize = 64;
+
+//==================================================================================================
 // Structures
 //==================================================================================================
 
@@ -51,6 +81,42 @@ struct ForkHandlers {
     parent: unsafe fn(),
     /// Releases the lock in the child, or reinitializes the state that it protects.
     child: unsafe fn(),
+}
+
+/// Fork handlers that `pthread_atfork()` registered, each stored as the address of the function, or
+/// zero if there is none.
+struct AtforkEntry {
+    /// Address of the `prepare` handler.
+    prepare: AtomicUsize,
+    /// Address of the `parent` handler.
+    parent: AtomicUsize,
+    /// Address of the `child` handler.
+    child: AtomicUsize,
+}
+
+/// Table of the fork handlers that `pthread_atfork()` registered, in the order of registration.
+///
+/// The table only grows. A thread fills the first free entry while it holds `lock`, and publishes
+/// the entry by incrementing `length`, which it never decrements. `fork()` thus reads the published
+/// entries without taking any lock, so it neither waits for a registration nor holds a lock while
+/// the handlers run. As entries are never removed, the libraries that contain the handlers must stay
+/// loaded (see [`register_atfork()`]).
+struct AtforkTable<const N: usize> {
+    /// Entries of the table.
+    entries: [AtforkEntry; N],
+    /// Number of published entries.
+    length: AtomicUsize,
+    /// Lock that serializes registrations.
+    lock: Mutex<()>,
+}
+
+/// Fork handlers that `pthread_atfork()` registered before `fork()` ran their `prepare` handlers.
+/// `fork()` runs the `parent` or `child` handlers of the same entries, even if more were registered
+/// meanwhile.
+#[cfg(feature = "syscall")]
+pub(crate) struct AtforkHandlers {
+    /// Number of entries whose `prepare` handlers ran.
+    length: usize,
 }
 
 //==================================================================================================
@@ -88,6 +154,10 @@ static REGISTRY: &[ForkHandlers] = &[
     },
 ];
 
+/// Fork handlers that `pthread_atfork()` registered.
+#[cfg(feature = "syscall")]
+static ATFORK: AtforkTable<ATFORK_MAX> = AtforkTable::new();
+
 //==================================================================================================
 // Implementations
 //==================================================================================================
@@ -103,9 +173,135 @@ impl ForkHandlers {
     }
 }
 
+impl AtforkEntry {
+    /// Creates an empty entry.
+    const fn new() -> Self {
+        Self {
+            prepare: AtomicUsize::new(0),
+            parent: AtomicUsize::new(0),
+            child: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl<const N: usize> AtforkTable<N> {
+    /// Creates an empty table.
+    const fn new() -> Self {
+        Self {
+            entries: [const { AtforkEntry::new() }; N],
+            length: AtomicUsize::new(0),
+            lock: Mutex::new(()),
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Registers fork handlers in the first free entry of the table.
+    ///
+    /// # Parameters
+    ///
+    /// - `prepare`: Handler to run before the process is duplicated, if any.
+    /// - `parent`: Handler to run in the parent, if any.
+    /// - `child`: Handler to run in the child, if any.
+    ///
+    /// # Returns
+    ///
+    /// On success, empty is returned. On failure, an error is returned instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::OutOfMemory`]: The table is full.
+    ///
+    fn register(
+        &self,
+        prepare: Option<extern "C" fn()>,
+        parent: Option<extern "C" fn()>,
+        child: Option<extern "C" fn()>,
+    ) -> Result<(), Error> {
+        let _guard: MutexGuard<'_, ()> = self.lock.lock();
+        let length: usize = self.length.load(Ordering::Relaxed);
+        let Some(entry) = self.entries.get(length) else {
+            return Err(Error::new(ErrorCode::OutOfMemory, "too many fork handlers"));
+        };
+        entry.prepare.store(address_of(prepare), Ordering::Relaxed);
+        entry.parent.store(address_of(parent), Ordering::Relaxed);
+        entry.child.store(address_of(child), Ordering::Relaxed);
+        self.length.store(length + 1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Runs the `prepare` handlers of the published entries in the reverse order of registration,
+    /// and returns the number of these entries.
+    fn prepare(&self) -> usize {
+        let length: usize = self.length.load(Ordering::Acquire);
+        for entry in self.entries.iter().take(length).rev() {
+            call(entry.prepare.load(Ordering::Relaxed));
+        }
+        length
+    }
+
+    /// Runs the `parent` handlers of the first `length` entries in the order of registration.
+    fn parent(&self, length: usize) {
+        for entry in self.entries.iter().take(length) {
+            call(entry.parent.load(Ordering::Relaxed));
+        }
+    }
+
+    /// Runs the `child` handlers of the first `length` entries in the order of registration. The
+    /// child has a single thread, so it first releases the lock of registrations, which another
+    /// thread of the parent may have held.
+    fn child(&self, length: usize) {
+        // SAFETY: the thread that held the lock, if any, does not exist in the child, and the entry
+        // that it was filling is not published.
+        unsafe {
+            self.lock.force_unlock();
+        }
+        for entry in self.entries.iter().take(length) {
+            call(entry.child.load(Ordering::Relaxed));
+        }
+    }
+}
+
+#[cfg(feature = "syscall")]
+impl AtforkHandlers {
+    /// Runs the `prepare` handlers that `pthread_atfork()` registered, in the reverse order of
+    /// registration.
+    pub(crate) fn prepare() -> Self {
+        Self {
+            length: ATFORK.prepare(),
+        }
+    }
+
+    /// Runs the `parent` handlers of the same entries, in the order of registration.
+    pub(crate) fn parent(self) {
+        ATFORK.parent(self.length);
+    }
+
+    /// Runs the `child` handlers of the same entries, in the order of registration.
+    pub(crate) fn child(self) {
+        ATFORK.child(self.length);
+    }
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+/// Returns the address of a handler, or zero if there is none.
+fn address_of(handler: Option<extern "C" fn()>) -> usize {
+    handler.map_or(0, |handler| handler as usize)
+}
+
+/// Calls the handler at an address that [`address_of()`] returned, if there is one.
+fn call(address: usize) {
+    if address != 0 {
+        // SAFETY: a non-zero address was converted from an `extern "C" fn()` by `address_of()`.
+        let handler: extern "C" fn() =
+            unsafe { ::core::mem::transmute::<usize, extern "C" fn()>(address) };
+        handler();
+    }
+}
 
 /// Runs the `prepare` handlers of `handlers`, in the reverse order.
 ///
@@ -192,6 +388,46 @@ pub(crate) unsafe fn parent() {
 pub(crate) unsafe fn child() {
     // SAFETY: the caller guarantees that `prepare()` took the locks in the parent.
     unsafe { run_child(REGISTRY) };
+}
+
+///
+/// # Description
+///
+/// Registers fork handlers on behalf of `pthread_atfork()`. The handlers cannot be unregistered, so
+/// `fork()` calls them for the lifetime of the process: the loaded libraries that contain them are
+/// first pinned, so that `dlclose()` never unloads them. If the table is full, they stay pinned.
+///
+/// # Parameters
+///
+/// - `prepare`: Handler to run before the process is duplicated, if any.
+/// - `parent`: Handler to run in the parent, if any.
+/// - `child`: Handler to run in the child, if any.
+///
+/// # Returns
+///
+/// On success, empty is returned. On failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::OutOfMemory`]: Too many fork handlers are registered, or there is not enough
+///   memory to pin a library that contains one.
+///
+#[cfg(feature = "syscall")]
+pub(crate) fn register_atfork(
+    prepare: Option<extern "C" fn()>,
+    parent: Option<extern "C" fn()>,
+    child: Option<extern "C" fn()>,
+) -> Result<(), Error> {
+    #[cfg(feature = "dlfcn")]
+    crate::dlfcn::pin_libraries_containing(&[
+        address_of(prepare),
+        address_of(parent),
+        address_of(child),
+    ])?;
+    ATFORK.register(prepare, parent, child).map_err(|error| {
+        ::syslog::warn!("register_atfork(): {error:?} (max={ATFORK_MAX})");
+        error
+    })
 }
 
 //==================================================================================================
