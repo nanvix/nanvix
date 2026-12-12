@@ -12,6 +12,7 @@ ALL_GUEST_RUST_LIBS_TEST_LIST := \
 	cache \
 	cmdline \
 	config \
+	csprng \
 	elf \
 	error \
 	fat32 \

@@ -276,6 +276,17 @@ impl Emulator {
                         }
                     }
                 },
+                // Seed request. The guest writes the address of a buffer that receives a seed for
+                // its CSPRNG, which thus never sits in memory that processes can map.
+                ::config::microvm::DEFAULT_ENTROPY_PORT => {
+                    if *width != PmioWidth::Dword {
+                        let reason: String =
+                            format!("invalid entropy request size (size={width:?})");
+                        error!("handle_pmio_access(): {reason}");
+                        anyhow::bail!(reason);
+                    }
+                    super::entropy::supply_seed(&mut self.vmem.blocking_lock(), *data)?;
+                },
                 // Write to the virtual machine monitor port.
                 ::config::microvm::DEFAULT_VMM_PORT => match (*data >> 16) as u16 {
                     ::config::microvm::DEFAULT_VMM_SHUTDOWN_CMD => {

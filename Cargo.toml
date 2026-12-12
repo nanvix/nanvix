@@ -23,6 +23,7 @@ members = [
         "src/libs/bump_allocator",
         "src/libs/build-utils",
         "src/libs/config",
+        "src/libs/csprng",
         "src/libs/elf",
         "src/libs/error",
         "src/libs/fat32",
@@ -196,6 +197,7 @@ clap = { version = "4.6.1", default-features = false, features = [
 compiler_builtins = "0.1.160"
 config = { path = "src/libs/config", default-features = false }
 containerd-shim-protos = { version = "0.12.0", features = ["async", "sandbox"] }
+csprng = { path = "src/libs/csprng", default-features = false }
 elf = { path = "src/libs/elf", default-features = false }
 env_logger = "0.11.10"
 error = { path = "src/libs/error", default-features = false }
@@ -208,6 +210,7 @@ fs-core = { path = "src/libs/fs-core", default-features = false }
 globset = { version = "0.4.18", default-features = false }
 gdbstub = { version = "0.7", default-features = false, features = ["std"] }
 gdbstub_arch = { version = "0.3", default-features = false }
+getrandom = "0.4.3"
 goblin = { version = "0.10.7", default-features = false }
 indicatif = "0.18.4"
 http = "1.4.2"
@@ -247,6 +250,9 @@ protobuf = "3.7"
 portpicker = "0.1"
 proc = { path = "src/libs/proc", default-features = false }
 rand = "0.10.1"
+# rand_chacha: its ChaCha implementation picks SIMD code from the compile-time target features only,
+# so it stays portable on the soft-float kernel targets.
+rand_chacha = { version = "0.9.0", default-features = false }
 range-allocator = { path = "src/libs/range-allocator", default-features = false }
 raw-array = { path = "src/libs/raw-array", default-features = false }
 reqwest = { version = "0.13", default-features = false }

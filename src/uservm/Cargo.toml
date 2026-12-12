@@ -26,6 +26,7 @@ config = { workspace = true }
 elf = { workspace = true, features = ["std"] }
 gdbstub = { workspace = true, optional = true }
 gdbstub_arch = { workspace = true, optional = true }
+getrandom = { workspace = true }
 hostfs-api = { workspace = true }
 hostfsd = { workspace = true }
 koptions = { workspace = true, features = ["std"] }
