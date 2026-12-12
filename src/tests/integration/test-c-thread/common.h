@@ -120,6 +120,12 @@ extern void test_pthread_detach_stack(void);
 // Tests if a child that fork() created releases the stacks of the other threads of its parent.
 extern void test_pthread_fork_stack(void);
 
+// Tests if threads get guard areas of the sizes that their attributes request.
+extern void test_pthread_create_guardsize(void);
+
+// Tests if a thread that accesses the guard area of its stack faults.
+extern void test_pthread_guard_fault(void);
+
 // Tests if statically initialized read-write locks can synchronize multiple readers.
 extern void test_pthread_rwlock_static_init(void);
 

@@ -230,7 +230,7 @@ fn restore_signals(mask: Option<SigSet>) {
 ///
 /// # Description
 ///
-/// Creates a new thread.
+/// Creates a new thread, with a guard area of the default size below its stack.
 ///
 /// # Parameters
 ///
@@ -248,8 +248,41 @@ pub fn pthread_create(
     arg: usize,
     stack_size: usize,
 ) -> Result<pthread_t, Error> {
+    pthread_create_with_guard(
+        func,
+        arg,
+        stack_size,
+        ::config::memory_layout::USER_THREAD_GUARD_SIZE,
+    )
+}
+
+///
+/// # Description
+///
+/// Creates a new thread, with an inaccessible guard area below its stack. The guard size is
+/// rounded up to whole pages, and the guard area takes no space from the stack.
+///
+/// # Parameters
+///
+/// - `start_routine`: Function to be executed by the thread.
+/// - `arg`: Argument passed to the thread function.
+/// - `stack_size`: Size of the stack for the new thread.
+/// - `guard_size`: Size of the guard area. If zero, the new thread gets no guard area.
+///
+/// # Return Value
+///
+/// On successful completion, this function returns an identifier for the newly created thread. On
+/// failure, this function returns an error that contains the reason for the failure.
+///
+pub fn pthread_create_with_guard(
+    func: extern "C" fn(usize) -> usize,
+    arg: usize,
+    stack_size: usize,
+    guard_size: usize,
+) -> Result<pthread_t, Error> {
     ::syslog::trace!(
-        "pthread_create(): func={:?}, arg={arg:?}, stack_size={stack_size}",
+        "pthread_create_with_guard(): func={:?}, arg={arg:?}, stack_size={stack_size}, \
+         guard_size={guard_size}",
         ::core::ptr::addr_of!(func)
     );
 
@@ -261,13 +294,13 @@ pub fn pthread_create(
     // thread-create path would receive an invalid `user_stack_size`.
     if stack_size < ::config::memory_layout::USER_STACK_MIN_SIZE {
         let reason: &'static str = "stack size is smaller than the minimum thread stack size";
-        ::syslog::warn!("pthread_create(): {reason} (stack_size={stack_size})");
+        ::syslog::warn!("pthread_create_with_guard(): {reason} (stack_size={stack_size})");
         return Err(Error::new(ErrorCode::InvalidArgument, reason));
     }
 
-    // Create a new stack.
+    // Create a new stack, right above its guard area.
     // NOTE: The stack is automatically released if this object is dropped.
-    let stack: Stack = Stack::new(stack_size)?;
+    let stack: Stack = Stack::with_guard(stack_size, guard_size)?;
 
     let user_tda_ptr: Option<*mut u8> = ::sysalloc::tda::alloc()?;
     let user_tda: Option<VirtualAddress> =
@@ -307,7 +340,8 @@ pub fn pthread_create(
             if let Some(tda_ptr) = user_tda_ptr {
                 if let Err(cleanup_error) = unsafe { ::sysalloc::tda::dealloc(tda_ptr) } {
                     ::syslog::warn!(
-                        "pthread_create(): failed to cleanup thread data area ({cleanup_error:?})"
+                        "pthread_create_with_guard(): failed to cleanup thread data area \
+                         ({cleanup_error:?})"
                     );
                 }
             }
@@ -320,7 +354,7 @@ pub fn pthread_create(
             // The kernel call only returns non-negative thread identifiers, so conversion to
             // `pthread_t` cannot fail. Retain the live thread's stack if this invariant is broken.
             ::core::mem::forget(stack);
-            unreachable!("pthread_create(): invalid thread identifier ({error:?})");
+            unreachable!("pthread_create_with_guard(): invalid thread identifier ({error:?})");
         },
     };
 

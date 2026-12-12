@@ -295,14 +295,14 @@ pub(super) fn register(thread: pthread_t, tid: ThreadIdentifier, stack: Stack) {
 ///
 /// # Return Value
 ///
-/// The base address and size of the stack of the thread, or `None` if the thread is not
-/// registered.
+/// The base address and size of the stack of the thread, and the size of the guard area below
+/// it, or `None` if the thread is not registered.
 ///
-pub(super) fn stack_of(thread: pthread_t) -> Option<(VirtualAddress, usize)> {
+pub(super) fn stack_of(thread: pthread_t) -> Option<(VirtualAddress, usize, usize)> {
     lock()
         .records
         .get(&thread)
-        .map(|record| (record.stack.base(), record.stack.size()))
+        .map(|record| (record.stack.base(), record.stack.size(), record.stack.guard_size()))
 }
 
 ///

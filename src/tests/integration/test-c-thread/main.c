@@ -150,6 +150,8 @@ int main(int argc, const char *argv[])
     test_pthread_attr_setstacksize();
     test_pthread_fork_stack();
     test_pthread_detach_stack();
+    test_pthread_create_guardsize();
+    test_pthread_guard_fault();
     test_pthread_getattr_np_destroy();
     test_pthread_getschedparam();
     test_pthread_create_join();

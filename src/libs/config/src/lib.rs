@@ -216,6 +216,20 @@ pub mod memory_layout {
     ///
     /// # Description
     ///
+    /// Default size of the guard area below the stacks of spawned threads.
+    ///
+    /// The pages of a guard area are never mapped, so that a stack overflow faults instead of
+    /// corrupting the memory below the stack. Spawned threads get no guard area by default.
+    ///
+    /// # Notes:
+    ///
+    /// - This size should be a multiple of a page size.
+    ///
+    pub const USER_THREAD_GUARD_SIZE: usize = 0;
+
+    ///
+    /// # Description
+    ///
     /// Base address for the unified mmap region.
     ///
     /// All dynamic memory allocations (heap, shared libraries, and explicit memory mappings) are

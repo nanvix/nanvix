@@ -28,12 +28,16 @@ use ::sys::{
 ///
 /// The stack occupies a range of the unified mmap region of its own, outside of the heap, so that
 /// dropping it returns its pages to the kernel and its range to the virtual address allocator,
-/// regardless of how long-lived heap allocations are laid out.
+/// regardless of how long-lived heap allocations are laid out. The range may start with a guard
+/// area right below the stack, whose pages are never mapped, so that a stack overflow faults
+/// instead of corrupting the range below.
 pub struct Stack {
     /// Base address of the stack.
     base: VirtualAddress,
     /// Size of the stack.
     size: usize,
+    /// Size of the guard area below the stack.
+    guard_size: usize,
 }
 
 //==================================================================================================
@@ -44,8 +48,9 @@ impl Stack {
     ///
     /// # Description
     ///
-    /// Creates a new user stack of at least the specified size. The size is rounded up to a whole
-    /// number of pages, and the stack is page-aligned. All pages of the stack are mapped upfront.
+    /// Creates a new user stack of at least the specified size, with no guard area. The size is
+    /// rounded up to a whole number of pages, and the stack is page-aligned. All pages of the stack
+    /// are mapped upfront.
     ///
     /// # Parameters
     ///
@@ -64,33 +69,65 @@ impl Stack {
     ///   virtual address space.
     ///
     pub fn new(size: usize) -> Result<Self, Error> {
-        ::syslog::trace!("new(): size={size:?}");
+        Self::with_guard(size, 0)
+    }
 
-        // Round the size up to whole pages, which is the granularity of mappings.
-        let size: usize = match mm::align_up(size, PAGE_ALIGNMENT) {
-            Some(size) if size != 0 => size,
-            _ => {
-                let reason: &str = "invalid user stack size";
-                ::syslog::warn!("new(): {reason:?} (size={size:?})");
-                return Err(Error::new(ErrorCode::InvalidArgument, reason));
-            },
-        };
+    ///
+    /// # Description
+    ///
+    /// Creates a new user stack of at least the specified size, right above an inaccessible guard
+    /// area of at least the specified size. Both sizes are rounded up to whole numbers of pages,
+    /// and the stack is page-aligned. All pages of the stack are mapped upfront, and the pages of
+    /// the guard area are never mapped, so that an access to them faults.
+    ///
+    /// # Parameters
+    ///
+    /// - `size`: Minimum size of the stack to be created.
+    /// - `guard_size`: Minimum size of the guard area. If zero, the stack has no guard area.
+    ///
+    /// # Return Value
+    ///
+    /// On successful completion, this function returns the newly created stack. On failure, this
+    /// function returns an error that contains the reason for the failure.
+    ///
+    /// # Errors
+    ///
+    /// This function fails with the following errors codes:
+    /// - [`ErrorCode::InvalidArgument`]: `size` is zero, or the sizes are too large to be rounded
+    ///   up to pages and added.
+    /// - [`ErrorCode::OutOfMemory`]: The stack cannot be allocated due to insufficient memory or
+    ///   virtual address space.
+    ///
+    pub fn with_guard(size: usize, guard_size: usize) -> Result<Self, Error> {
+        ::syslog::trace!("with_guard(): size={size:?}, guard_size={guard_size:?}");
 
-        // TODO (#2932): Reserve an inaccessible guard area below the stack, so that a stack overflow
-        // faults instead of corrupting the range below.
-        let base: VirtualAddress = ::sysalloc::vaddr::reserve(size)?;
+        // The sum does not overflow, as `layout()` checks.
+        let (size, guard_size): (usize, usize) = layout(size, guard_size)?;
+        let range_size: usize = guard_size + size;
+
+        // Reserve the guard area together with the stack, so that no other range is placed there.
+        let guard_base: VirtualAddress = ::sysalloc::vaddr::reserve(range_size)?;
+        let base: VirtualAddress = VirtualAddress::new(guard_base.into_raw_value() + guard_size);
 
         // TODO (#1699): Map the pages of the stack on demand, instead of committing them upfront.
         if let Err(error) = map(base, size) {
-            ::syslog::warn!("new(): failed to map user stack (base={base:?}, size={size:?})");
+            ::syslog::warn!(
+                "with_guard(): failed to map user stack (base={base:?}, size={size:?})"
+            );
             // Nothing is mapped, because the kernel rolls back a mapping that fails part-way.
-            if let Err(_error) = ::sysalloc::vaddr::release(base, size) {
-                ::syslog::warn!("new(): failed to release user stack range (error={_error:?})");
+            if let Err(_error) = ::sysalloc::vaddr::release(guard_base, range_size) {
+                ::syslog::warn!(
+                    "with_guard(): failed to release user stack range (error={_error:?})"
+                );
             }
             return Err(error);
         }
 
-        Ok(Self { base, size })
+        Ok(Self {
+            base,
+            size,
+            guard_size,
+        })
     }
 
     ///
@@ -118,17 +155,38 @@ impl Stack {
     pub fn size(&self) -> usize {
         self.size
     }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the size of the guard area below the stack.
+    ///
+    /// # Return Value
+    ///
+    /// The size of the guard area in bytes as a `usize`, which is zero if the stack has none.
+    ///
+    pub fn guard_size(&self) -> usize {
+        self.guard_size
+    }
 }
 
 impl Drop for Stack {
     fn drop(&mut self) {
-        ::syslog::trace!("drop(): base={:#x}, size={:?}", self.base.into_raw_value(), self.size);
+        ::syslog::trace!(
+            "drop(): base={:#x}, size={:?}, guard_size={:?}",
+            self.base.into_raw_value(),
+            self.size,
+            self.guard_size
+        );
 
-        // Unmap the pages of the stack, and release its range only if all of them were unmapped: a
-        // page that is still mapped must not be handed out again.
+        // Unmap the pages of the stack, and release its range, guard area included, only if all of
+        // them were unmapped: a page that is still mapped must not be handed out again.
         match unmap(self.base, self.size) {
             Ok(()) => {
-                if let Err(_error) = ::sysalloc::vaddr::release(self.base, self.size) {
+                let guard_base: VirtualAddress =
+                    VirtualAddress::new(self.base.into_raw_value() - self.guard_size);
+                let range_size: usize = self.guard_size + self.size;
+                if let Err(_error) = ::sysalloc::vaddr::release(guard_base, range_size) {
                     ::syslog::warn!("drop(): failed to release user stack range ({_error:?})");
                 }
             },
@@ -142,6 +200,43 @@ impl Drop for Stack {
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Rounds the sizes of a user stack and of its guard area up to whole pages, which is the
+/// granularity of mappings.
+///
+/// # Parameters
+///
+/// - `size`: Minimum size of the stack.
+/// - `guard_size`: Minimum size of the guard area.
+///
+/// # Return Value
+///
+/// On success, the rounded sizes of the stack and of its guard area are returned, and their sum
+/// does not overflow. On failure, an error that contains the reason for the failure is returned
+/// instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: `size` is zero, or the sizes are too large to be rounded up
+///   to pages and added.
+///
+fn layout(size: usize, guard_size: usize) -> Result<(usize, usize), Error> {
+    match (mm::align_up(size, PAGE_ALIGNMENT), mm::align_up(guard_size, PAGE_ALIGNMENT)) {
+        (Some(rounded_size), Some(rounded_guard_size))
+            if rounded_size != 0 && rounded_size.checked_add(rounded_guard_size).is_some() =>
+        {
+            Ok((rounded_size, rounded_guard_size))
+        },
+        _ => {
+            let reason: &str = "invalid user stack or guard area size";
+            ::syslog::warn!("layout(): {reason:?} (size={size:?}, guard_size={guard_size:?})");
+            Err(Error::new(ErrorCode::InvalidArgument, reason))
+        },
+    }
+}
 
 ///
 /// # Description
