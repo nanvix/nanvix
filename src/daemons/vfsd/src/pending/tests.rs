@@ -13,6 +13,19 @@ use ::sys::ipc::{
 use ::syscall::SystemCallMessageKind;
 use ::vfs::path::vfs_resolve_path;
 
+/// Stands in for the monotonic clock of the guest kernel.
+pub(super) fn monotonic_now() -> SystemTime {
+    SystemTime::default()
+}
+
+/// Stands in for the HostFS timer thread of the guest, which accepts every deadline.
+pub(super) fn schedule_read_retry(
+    _op_id: OperationId,
+    _delay: Duration,
+) -> Result<(), ::sys::error::Error> {
+    Ok(())
+}
+
 fn pending(kind: PendingOpKind) -> PendingOp {
     let process = ProcessIdentifier::from(10);
     let thread = ThreadIdentifier::from(20);

@@ -51,6 +51,9 @@ fn main() {
     // Link Archive
     //==============================================================================================
 
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "x86".to_string());
-    println!("cargo::rustc-link-arg=-Tbuild/user/linker/{target_arch}/user.ld");
+    // Host builds, which run the unit tests of guest binaries, keep the host's default layout.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("nanvix") {
+        let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "x86".to_string());
+        println!("cargo::rustc-link-arg=-Tbuild/user/linker/{target_arch}/user.ld");
+    }
 }

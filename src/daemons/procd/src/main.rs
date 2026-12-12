@@ -2,15 +2,18 @@
 // Licensed under the MIT License.
 
 #![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 
 //==================================================================================================
 // Imports
 //==================================================================================================
 
 extern crate alloc;
+#[cfg(target_os = "nanvix")]
 extern crate libc_string;
+#[cfg(target_os = "nanvix")]
 extern crate nvx;
+#[cfg(target_os = "nanvix")]
 extern crate nvx_crt0;
 
 use ::proc::ProcessDaemon;
@@ -20,7 +23,7 @@ use ::sys::error::Error;
 // Standalone Functions
 //==================================================================================================
 
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub fn main() -> Result<(), Error> {
     let mut procd: ProcessDaemon = match ProcessDaemon::init() {
         Ok(procd) => procd,
