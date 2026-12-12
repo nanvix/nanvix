@@ -894,11 +894,14 @@ expected_output = "GETENV:HOME=(null) NVX_GETENV_A=(null) NVX_GETENV_B=(null) NV
 # Snapshot Save / Restore Tests
 #===================================================================================================
 
+# Each cold boot prints entropy before taking its snapshot, and each restore prints entropy after
+# resuming. Cold boots and restores of the same snapshot must not share a random stream.
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "snapshot-restore"
 program = "./bin/test-rust-snapshot-test.elf"
-iterations = 1
+iterations = 2
+distinct_output = true
 expected_exit_code = 32
 
 # Asserts that the host nanvixd process exits on its own after the snapshot artifacts are
