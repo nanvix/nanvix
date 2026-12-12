@@ -195,6 +195,12 @@ holds another value or handler. The child and a grandchild read the value of the
 forked, a thread that the child creates reads none, and the child runs only the cleanup handler of
 the thread that forked. Children are polled until a deadline and killed if they hang, and `alarm()`
 bounds the run.
+The `posix/test-c-semaphore` suite covers named semaphores: creating and reopening them at the
+same address, the references that `sem_close()` releases, persistence until `sem_unlink()`,
+invalid names and values, use after `sem_unlink()`, inheritance across `fork()` with blocking
+waits that another process ends, a `sem_wait()` interrupted by a signal, `sem_timedwait()`
+timeouts, and cleanup at process exit. It also covers `sem_trywait()`, `sem_timedwait()`, and
+`sem_getvalue()` on unnamed semaphores.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges

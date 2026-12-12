@@ -20,6 +20,7 @@ the protocols used at its boundaries, and the state machines observed by clients
   explicitly mounted.
 - Tracking deferred HostFS requests until their IKC responses arrive.
 - Parking and reviving blocking console and pipe operations.
+- Keeping the namespace of POSIX named semaphores and parking blocked `sem_wait()` calls.
 - Cloning and reclaiming filesystem state on fork, exec, and process exit.
 - Tracking socket descriptors in the flat descriptor table and forwarding final endpoint closes to
   `networkd`.
@@ -134,6 +135,7 @@ The daemon keeps protocol state separate from filesystem object state:
 | Pipe wait table       | Stable pipe ID    | FIFO readers, FIFO writers, and read-retry marker.      |
 | Console wait table    | Global FIFO       | Blocked reads, input token, and delivery-retry marker.  |
 | Long HostFS responses | One slot per kind | In-progress readlink or readdir response stream.        |
+| Named semaphores      | Name, or PID and `sem_t` address | Value, FIFO waiters, and references.        |
 
 Pipe bytes and endpoint reference counts live in the VFS library, not in the wait table. File
 descriptor slots reference shared open-file descriptions, so duplicated and inherited descriptors
@@ -214,6 +216,7 @@ Multipart guest requests cover:
   `linkat`, and `readlinkat`.
 - Path metadata operations: `fstatat`, `statvfs`, `utimensat`, `fchownat`, and `fchmodat`.
 - `mount`, `umount`, and `poll`.
+- `sem_open` and `sem_unlink`.
 
 Multipart responses use the same framing for `fstat`, `fstatat`, `fstatvfs`, `statvfs`, `getcwd`,
 `getdents`, `readlinkat`, and `poll`. A client sends all request parts before waiting and receives
@@ -440,6 +443,42 @@ daemon removes operations matching the kernel-attested PID/TID and request ID, t
 may race with cancellation, so the client drains matching `ReadResponse` or `WriteResponse`
 messages until it receives the cancellation acknowledgement.
 
+### Named Semaphore Protocol
+
+`vfsd` keeps POSIX named semaphores in the `SemaphoreTable` of the VFS library. A semaphore has a
+value, a FIFO of parked waiters, and the processes that have it open. It persists, even while no
+process has it open, until `sem_unlink()` removes its name and no process has it open.
+
+`sem_open()` and `sem_unlink()` send the name, without its leading slashes, in multipart requests.
+`sem_open()` also sends `O_CREAT` and `O_EXCL`, the initial value, and the address of a `sem_t` that
+the client allocated. If the process has the semaphore open already, `vfsd` adds a reference and
+returns the address of the earlier `sem_t`, and the client frees the new one. Otherwise the process
+gets the semaphore under the new address. The other requests (`sem_close()`, `sem_post()`,
+`sem_wait()`, `sem_trywait()`, and `sem_getvalue()`) name the semaphore by that address, which
+`vfsd` resolves for the kernel-attested caller PID. The `sem_t` of a named semaphore only holds the
+mark that routes these calls to `vfsd`: 0 in `__lock`, which `sem_init()` sets to
+`PTHREAD_MUTEX_INITIALIZER` for an unnamed semaphore. The C library thus keeps no table of its own.
+
+A `sem_wait()` follows the pipe-style parking:
+
+1. Client blocks catchable signals, sends `SemaphoreWaitRequest`, and calls a tagged pull that
+   restores its signal mask, bounded by the deadline of `sem_timedwait()`.
+2. `vfsd` decrements a positive value at once, or queues the caller.
+3. A post hands the semaphore to the first queued waiter instead of incrementing the value: `vfsd`
+   registers a deferred empty push for the waiter, then sends `SemaphoreWaitResponse`. A waiter
+   whose thread is gone is skipped.
+4. Client completes its pull and receives the response.
+
+If a signal or the deadline ends the pull, the client sends `SemaphoreWaitCancelRequest`. If `vfsd`
+still has the wait queued, it removes it and the call fails with `EINTR` or `ETIMEDOUT`. Otherwise
+the semaphore was granted first: the client completes its pull and takes the response.
+
+`fork()` gives the child the references of the parent under the same addresses. The fork clone
+comes after the kernel duplicated the parent, so the C library keeps the other threads of the
+parent from opening or closing named semaphores until `vfsd` acknowledged it. `exec()` and
+process exit close every semaphore that the process has open and drop its queued waits. A thread
+that still waits for a semaphore when it is destroyed fails with `EINVAL`.
+
 ### Process-Management Protocol
 
 Process-management messages are nested under `SystemMessageHeader::ProcessManagement`. Only IPC
@@ -462,7 +501,8 @@ request ID is echoed in each acknowledgement, so a stale acknowledgement cannot 
 barrier for the same process.
 
 Exec and process exit purge incomplete request assemblers, pending HostFS operations, and parked
-console and pipe operations for the affected process.
+console and pipe operations for the affected process. They also close its named semaphores, and a
+successful fork clone gives the child those of its parent.
 
 `vfsd` also sends fire-and-forget terminal-access and terminal-signal notifications to `procd` for
 job-control policy and delivery.

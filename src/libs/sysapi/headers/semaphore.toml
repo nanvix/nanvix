@@ -10,7 +10,7 @@ Declares the POSIX semaphore type and operations. An unnamed semaphore is built
 on top of the kernel mutex and condition variable primitives; its layout mirrors
 the Rust definition in the sysapi crate (sys_types.rs). A named semaphore lives
 in the VFS daemon, which identifies it by its address in the process.'''
-includes = ["sys/types.h"]
+includes = ["sys/types.h", "time.h"]
 guard = "_NANVIX_SEMAPHORE_H"
 scan_crates = ["syscall"]
 
@@ -30,7 +30,15 @@ typedef struct {
 
 [[sections]]
 title = "Semaphores"
-functions = ["sem_init", "sem_destroy", "sem_post", "sem_wait"]
+functions = [
+    "sem_init",
+    "sem_destroy",
+    "sem_post",
+    "sem_wait",
+    "sem_trywait",
+    "sem_timedwait",
+    "sem_getvalue",
+]
 
 [[sections]]
 title = "Named Semaphores"

@@ -34,7 +34,10 @@ cfg_if::cfg_if! {
         pub use syscall::pthread_rwlock_unlock;
         pub use syscall::sem_init;
         pub use syscall::sem_destroy;
+        pub use syscall::sem_getvalue;
         pub use syscall::sem_post;
+        pub use syscall::sem_timedwait;
+        pub use syscall::sem_trywait;
         pub use syscall::sem_wait;
         pub use syscall::pthread_cond_broadcast;
         pub use syscall::pthread_cond_destroy;

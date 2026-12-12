@@ -16,8 +16,10 @@ cfg_if::cfg_if! {
         pub use self::syscall::{
             is_named,
             sem_close,
+            sem_getvalue,
             sem_open,
             sem_post,
+            sem_trywait,
             sem_unlink,
             sem_wait,
         };
