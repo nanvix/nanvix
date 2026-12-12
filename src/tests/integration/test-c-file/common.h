@@ -114,7 +114,7 @@ extern void test_mknod(void);
 // Tests whether we can use posix_fadvise on a file.
 extern void test_posix_fadvise(void);
 
-// Tests whether we can use posix_fallocate on a file.
+// Tests whether we can use posix_fallocate on a file, and whether it fails invalid ranges.
 extern void test_posix_fallocate(void);
 
 // Tests whether we can read from a file using pread.

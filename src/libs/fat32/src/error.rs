@@ -43,6 +43,7 @@ use ::error::ErrorCode;
 /// | NoDevice | `NoSuchDeviceOrAddress` (ENXIO) |
 /// | PermissionDenied | `PermissionDenied` (EACCES) |
 /// | ValueOverflow | `ValueOverflow` (EOVERFLOW) |
+/// | FileTooLarge | `FileTooLarge` (EFBIG) |
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fat32Error {
     /// File or directory not found.
@@ -85,6 +86,8 @@ pub enum Fat32Error {
     PermissionDenied,
     /// Value too large for its data type (e.g., a file offset that overflows).
     ValueOverflow,
+    /// File too large (e.g., a file that would grow past the largest size of a file).
+    FileTooLarge,
 }
 
 //==================================================================================================
@@ -114,6 +117,7 @@ impl From<Fat32Error> for ErrorCode {
             Fat32Error::NoDevice => ErrorCode::NoSuchDeviceOrAddress,
             Fat32Error::PermissionDenied => ErrorCode::PermissionDenied,
             Fat32Error::ValueOverflow => ErrorCode::ValueOverflow,
+            Fat32Error::FileTooLarge => ErrorCode::FileTooLarge,
         }
     }
 }
@@ -141,6 +145,7 @@ impl fmt::Display for Fat32Error {
             Fat32Error::NoDevice => write!(f, "no device associated with caller"),
             Fat32Error::PermissionDenied => write!(f, "permission denied"),
             Fat32Error::ValueOverflow => write!(f, "value too large for its data type"),
+            Fat32Error::FileTooLarge => write!(f, "file too large"),
         }
     }
 }
