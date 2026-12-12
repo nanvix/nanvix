@@ -3853,11 +3853,11 @@ impl ProcessManager {
     ///
     /// # Description
     ///
-    /// Prepares a memory region in the user space of a process to be written through the physical
-    /// frames that back it, as the host I/O backend writes the reply of a bulk pull: checks that
-    /// the region is mapped and writable (see [`Vmem::is_user_region_writable`]), and gives its
-    /// copy-on-write pages frames of their own, so that the write changes neither a read-only page
-    /// nor a page that the process shares with another one.
+    /// Prepares a memory region in the user space of a process to be written by the kernel, as the
+    /// host I/O backend writes the reply of a bulk pull, or a kernel call writes an output buffer:
+    /// checks that the region is mapped and writable (see [`Vmem::is_user_region_writable`]), and
+    /// gives its copy-on-write pages frames of their own, so that the write changes neither a
+    /// read-only page nor a page that the process shares with another one.
     ///
     /// # Parameters
     ///
@@ -3877,7 +3877,6 @@ impl ProcessManager {
     /// - Any error of [`Vmem::resolve_cow_for_region`] (for example, when a copy-on-write page of
     ///   the region cannot be resolved for lack of memory).
     ///
-    #[cfg(feature = "stdio")]
     pub fn prepare_user_region_for_write(
         &mut self,
         pid: ProcessIdentifier,
