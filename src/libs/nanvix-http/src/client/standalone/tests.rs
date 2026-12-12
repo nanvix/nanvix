@@ -6,8 +6,26 @@ use ::nanvix_sandbox_config::{
     HostFilter,
     NetworkingMode,
 };
-use ::std::path::PathBuf;
+use ::std::{
+    path::PathBuf,
+    time::Duration,
+};
 use ::tempfile::TempDir;
+use ::tokio::{
+    io::{
+        DuplexStream,
+        ReadHalf,
+        WriteHalf,
+    },
+    sync::mpsc,
+    time::{
+        error::Elapsed,
+        timeout,
+    },
+};
+
+/// Time after which a gateway bridge is deemed to keep relaying input.
+const INPUT_RELAY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[tokio::test]
 async fn gateway_endpoint_path_removes_socket_on_drop() {
@@ -49,6 +67,30 @@ async fn gateway_endpoint_path_leaves_replaced_socket_alone() {
     assert!(!path.exists(), "gateway socket should be removed along with its path");
     drop(old_endpoint);
     drop(new_endpoint);
+}
+
+#[tokio::test]
+async fn cancelled_bridge_stops_relaying_input() {
+    let (mut consumer, endpoint): (DuplexStream, DuplexStream) = ::tokio::io::duplex(64);
+    let (reader, writer): (ReadHalf<DuplexStream>, WriteHalf<DuplexStream>) =
+        ::tokio::io::split(endpoint);
+    let (output_tx, output_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) = mpsc::channel(1);
+    let (input_tx, mut input_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
+        mpsc::channel(1);
+    let bridge: JoinHandle<()> = tokio::spawn(run_bridge(reader, writer, output_rx, input_tx));
+
+    // Once the consumer gets the output of the guest, the bridge relays both directions.
+    assert!(output_tx.send(b"hi".to_vec()).await.is_ok());
+    let mut output: [u8; 2] = [0u8; 2];
+    assert!(consumer.read_exact(&mut output).await.is_ok());
+
+    // Aborting the bridge, as tearing the VM down does, while the consumer and the guest keep their
+    // ends open must stop the input relay all the same, which closes the connection.
+    bridge.abort();
+    assert!(bridge.await.is_err_and(|error| error.is_cancelled()));
+    let input: Result<Option<Vec<u8>>, Elapsed> =
+        timeout(INPUT_RELAY_TIMEOUT, input_rx.recv()).await;
+    assert!(matches!(input, Ok(None)), "input relay should stop with the bridge: {input:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
