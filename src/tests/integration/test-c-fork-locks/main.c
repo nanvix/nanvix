@@ -21,13 +21,29 @@
  *      and the main thread sends it signals whose handler forks a child. The handler must not run
  *      while its thread holds the lock of the mapped segments or of the address space allocator,
  *      which its fork() takes.
+ *   4. A thread duplicates and closes a descriptor back to back, which keeps the descriptor cache
+ *      busy. The main thread forks children that duplicate and close a descriptor, as a child
+ *      does with dup2() and close() before it calls execv(). fork() fails with EAGAIN while a
+ *      reply to the thread waits in the mailbox of the process, so the cases retry it.
+ *   5. A thread creates, uses, and destroys a mutex, a condition variable, a read-write lock, a
+ *      key of thread-specific data, and a cleanup handler back to back, which keeps the registries
+ *      of the threads library busy. The main thread forks children that do the same once.
+ *   6. A thread opens a shared library, looks up a symbol and its object, and closes the library
+ *      back to back, which keeps the locks of the dynamic loader busy. The main thread forks
+ *      children that do the same once.
+ *   7. A thread fills buffers with getentropy() back to back, which keeps the state of its
+ *      generator busy. The main thread forks children that fill a buffer.
+ *   8. A thread fills buffers with getentropy() and locks a mutex back to back, and the main
+ *      thread sends it signals whose handler forks a child, as in case 3. The handler must not run
+ *      while its thread holds the lock of the generator or of the registry of mutexes.
  *
  * Every wait is bounded, so that a regression fails instead of hanging: children are polled with
  * waitpid(WNOHANG) until a deadline and killed if they hang, and alarm() bounds the whole run. The
- * cases run in turn, and the program exits with the status of the first failure, whose tens tell
- * the case and whose units tell the kind of failure.
+ * cases run in turn, those whose signal handlers fork last, and the program exits with the status
+ * of the first failure, whose tens tell the case and whose units tell the kind of failure.
  */
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
@@ -56,8 +72,11 @@
 /* How long a child, a signal handler, or a busy thread may take to make progress. */
 #define DEADLINE_NS (10LL * NANOSECONDS_PER_SECOND)
 
+/* How long fork() may keep failing with EAGAIN before a case gives up. */
+#define FORK_RETRY_DEADLINE_NS (30LL * NANOSECONDS_PER_SECOND)
+
 /* How long the whole run may take. */
-#define WATCHDOG_SECONDS 200
+#define WATCHDOG_SECONDS 300
 
 /* Kinds of failure, which ten times the number of the case is added to. */
 #define FAILURE_SETUP 1 /* A setup step failed. */
@@ -69,8 +88,19 @@
 #define STATUS_WATCHDOG 99
 
 /* Exit statuses of a child that fails. */
-#define CHILD_MMAP_FAILED 1   /* mmap() failed. */
-#define CHILD_THREAD_FAILED 2 /* pthread_create() or pthread_join() failed. */
+#define CHILD_MMAP_FAILED 1           /* mmap() failed. */
+#define CHILD_THREAD_FAILED 2         /* pthread_create() or pthread_join() failed. */
+#define CHILD_DESCRIPTOR_FAILED 3     /* dup() or close() failed. */
+#define CHILD_THREAD_OBJECTS_FAILED 4 /* An operation of the threads library failed. */
+#define CHILD_LIBRARY_FAILED 5        /* dlopen(), dlsym(), dladdr() or dlclose() failed. */
+#define CHILD_ENTROPY_FAILED 6        /* getentropy() failed. */
+
+/* Shared library that case 6 opens, and a symbol that it defines. */
+#define LIBRARY_PATH "lib/libmul.so"
+#define LIBRARY_SYMBOL "add"
+
+/* Number of random bytes that the operation of case 7 requests. */
+#define ENTROPY_LENGTH 256
 
 /* Number of the case that runs. */
 static volatile sig_atomic_t current_case;
@@ -84,10 +114,16 @@ static atomic_uint busy_iterations;
 /* Whether an operation of the busy thread failed. */
 static atomic_int busy_thread_failed;
 
-/* Number of signals that the handler of case 3 served. */
+/* Operation that the busy thread of cases 4 to 8 runs back to back. */
+static int (*busy_operation)(void);
+
+/* Mutex that the busy thread of case 8 locks. */
+static pthread_mutex_t busy_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Number of signals that the handler of cases 3 and 8 served. */
 static atomic_uint signals_handled;
 
-/* First failure that the handler of case 3 met, or zero. */
+/* First failure that the handler of cases 3 and 8 met, or zero. */
 static atomic_int handler_failure;
 
 /* Prints a formatted message on the standard output, without buffering it. */
@@ -104,11 +140,13 @@ static void report(const char *format, ...)
     }
 }
 
-/* Ends the run at once, because a thread of the parent hangs, so that no other case can run. */
+/*
+ * Ends the run at once, because a thread of the parent hangs, so that no other case can run. It
+ * writes nothing, because the hung thread may hold the descriptor cache, which write() takes.
+ */
 static void abort_run(int failure)
 {
     int status = (10 * current_case) + failure;
-    report("case %d: FAILED, aborting the run (status=%d)\n", (int)current_case, status);
     _exit(status);
 }
 
@@ -143,13 +181,10 @@ static int wait_for_count(atomic_uint *counter, unsigned int value)
     return (0);
 }
 
-/* Ends the run once the watchdog expires. */
+/* Ends the run once the watchdog expires, without writing anything, as abort_run() does. */
 static void expire(int signum)
 {
     (void)signum;
-    char message[] = "watchdog expired in case ?\n";
-    message[sizeof(message) - 3] = (char)('0' + current_case);
-    (void)write(STDOUT_FILENO, message, sizeof(message) - 1);
     _exit(STATUS_WATCHDOG);
 }
 
@@ -233,6 +268,87 @@ static void *churn_threads(void *argument)
     return (NULL);
 }
 
+/* Duplicates and closes a descriptor, which takes the descriptor cache. */
+static int duplicate_descriptor(void)
+{
+    int fd = dup(STDOUT_FILENO);
+    return (((fd < 0) || (close(fd) != 0)) ? CHILD_DESCRIPTOR_FAILED : 0);
+}
+
+/* Cleanup handler that does nothing. */
+static void ignore(void *argument)
+{
+    (void)argument;
+}
+
+/* Creates, uses, and destroys objects of the threads library, which takes its registries. */
+static int use_thread_objects(void)
+{
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    pthread_rwlock_t rwlock;
+    pthread_key_t key;
+    int value = 0;
+    if ((pthread_mutex_init(&mutex, NULL) != 0) || (pthread_mutex_lock(&mutex) != 0) ||
+        (pthread_mutex_unlock(&mutex) != 0) || (pthread_mutex_destroy(&mutex) != 0) ||
+        (pthread_cond_init(&cond, NULL) != 0) || (pthread_cond_signal(&cond) != 0) ||
+        (pthread_cond_destroy(&cond) != 0) || (pthread_rwlock_init(&rwlock, NULL) != 0) ||
+        (pthread_rwlock_rdlock(&rwlock) != 0) || (pthread_rwlock_unlock(&rwlock) != 0) ||
+        (pthread_rwlock_destroy(&rwlock) != 0) || (pthread_key_create(&key, NULL) != 0)) {
+        return (CHILD_THREAD_OBJECTS_FAILED);
+    }
+    int stored = (pthread_setspecific(key, &value) == 0) && (pthread_getspecific(key) == &value);
+    if ((pthread_key_delete(key) != 0) || !stored) {
+        return (CHILD_THREAD_OBJECTS_FAILED);
+    }
+    _pthread_cleanup_push(ignore, NULL);
+    _pthread_cleanup_pop(0);
+    return (0);
+}
+
+/* Opens the shared library, looks up a symbol and its object, and closes the library. */
+static int use_library(void)
+{
+    void *handle = dlopen(LIBRARY_PATH, RTLD_NOW);
+    if (handle == NULL) {
+        return (CHILD_LIBRARY_FAILED);
+    }
+    Dl_info_t info;
+    void *symbol = dlsym(handle, LIBRARY_SYMBOL);
+    int failed = (symbol == NULL) || (dladdr(symbol, &info) != 0);
+    return (((dlclose(handle) != 0) || failed) ? CHILD_LIBRARY_FAILED : 0);
+}
+
+/* Fills a buffer with random bytes, which takes the state of the generator of getentropy(). */
+static int fill_entropy(void)
+{
+    unsigned char buffer[ENTROPY_LENGTH];
+    return ((getentropy(buffer, sizeof(buffer)) != 0) ? CHILD_ENTROPY_FAILED : 0);
+}
+
+/* Fills a buffer with random bytes, and locks and unlocks a mutex. */
+static int fill_entropy_and_lock(void)
+{
+    if ((pthread_mutex_lock(&busy_mutex) != 0) || (pthread_mutex_unlock(&busy_mutex) != 0)) {
+        return (CHILD_THREAD_OBJECTS_FAILED);
+    }
+    return (fill_entropy());
+}
+
+/* Runs the busy operation back to back, which keeps the locks that it takes busy. */
+static void *churn(void *argument)
+{
+    (void)argument;
+    while (!atomic_load(&stop_busy_thread)) {
+        if (busy_operation() != 0) {
+            atomic_store(&busy_thread_failed, 1);
+            break;
+        }
+        atomic_fetch_add(&busy_iterations, 1);
+    }
+    return (NULL);
+}
+
 /* Starts a busy thread, and waits until it completed an iteration. */
 static int start_busy_thread(pthread_t *thread, void *(*routine)(void *), void *argument)
 {
@@ -244,8 +360,7 @@ static int start_busy_thread(pthread_t *thread, void *(*routine)(void *), void *
         return (FAILURE_SETUP);
     }
     if (wait_for_count(&busy_iterations, 0) != 0) {
-        report("busy thread made no progress (failed=%d)\n", atomic_load(&busy_thread_failed));
-        abort_run(FAILURE_HUNG);
+        abort_run(atomic_load(&busy_thread_failed) ? FAILURE_SETUP : FAILURE_HUNG);
     }
     return (0);
 }
@@ -294,15 +409,32 @@ static int reap(pid_t pid)
     }
 }
 
+/*
+ * Forks, and retries while fork() fails with EAGAIN, until a deadline. The kernel does not duplicate
+ * a process whose mailbox holds a message that a thread did not receive yet, such as the reply to a
+ * descriptor operation of a busy thread.
+ */
+static pid_t fork_retrying(unsigned int *retries)
+{
+    long long deadline = now_ns() + FORK_RETRY_DEADLINE_NS;
+    pid_t pid;
+    while (((pid = fork()) < 0) && (errno == EAGAIN) && (now_ns() < deadline)) {
+        (*retries)++;
+        pause_briefly();
+    }
+    return (pid);
+}
+
 /* Forks children that run a routine while the busy thread runs, and reports the fork() latency. */
 static int fork_children(int (*routine)(void))
 {
     long long minimum = LLONG_MAX;
     long long maximum = 0;
     long long total = 0;
+    unsigned int retries = 0;
     for (int round = 0; round < ROUNDS; round++) {
         long long start = now_ns();
-        pid_t pid = fork();
+        pid_t pid = fork_retrying(&retries);
         if (pid == 0) {
             _exit(routine());
         }
@@ -323,9 +455,10 @@ static int fork_children(int (*routine)(void))
         }
     }
 
-    report("fork() latency: min=%lld us, avg=%lld us, max=%lld us (rounds=%d, busy iterations=%u)\n",
+    report("fork() latency: min=%lld us, avg=%lld us, max=%lld us (rounds=%d, retries=%u, busy "
+           "iterations=%u)\n",
            minimum / NANOSECONDS_PER_MICROSECOND, (total / ROUNDS) / NANOSECONDS_PER_MICROSECOND,
-           maximum / NANOSECONDS_PER_MICROSECOND, ROUNDS, atomic_load(&busy_iterations));
+           maximum / NANOSECONDS_PER_MICROSECOND, ROUNDS, retries, atomic_load(&busy_iterations));
     return (0);
 }
 
@@ -375,7 +508,58 @@ static int test_thread_registry(void)
     return ((failure != 0) ? failure : stopped);
 }
 
-/* Forks a child that exits at once, and waits for it. Handles the signals of case 3. */
+/* Forks children that run an operation while a thread runs it back to back. */
+static int fork_while_busy(int (*operation)(void))
+{
+    pthread_t thread;
+    busy_operation = operation;
+    int failure = start_busy_thread(&thread, churn, NULL);
+    if (failure != 0) {
+        return (failure);
+    }
+    failure = fork_children(operation);
+    int stopped = stop_busy_thread_and_join(thread);
+    return ((failure != 0) ? failure : stopped);
+}
+
+/* Case 4: forks children that duplicate a descriptor while a thread duplicates descriptors. */
+static int test_descriptor_cache(void)
+{
+    return (fork_while_busy(duplicate_descriptor));
+}
+
+/* Case 5: forks children that use objects of the threads library while a thread uses others. */
+static int test_thread_objects(void)
+{
+    return (fork_while_busy(use_thread_objects));
+}
+
+/*
+ * Case 6: forks children that use a shared library while a thread uses it. The library stays open
+ * meanwhile, so that its constructors ran before the first fork.
+ */
+static int test_dynamic_loader(void)
+{
+    void *handle = dlopen(LIBRARY_PATH, RTLD_NOW);
+    if (handle == NULL) {
+        report("dlopen() failed (path=%s)\n", LIBRARY_PATH);
+        return (FAILURE_SETUP);
+    }
+    int failure = fork_while_busy(use_library);
+    if ((dlclose(handle) != 0) && (failure == 0)) {
+        report("dlclose() failed\n");
+        failure = FAILURE_SETUP;
+    }
+    return (failure);
+}
+
+/* Case 7: forks children that call getentropy() while a thread calls it. */
+static int test_entropy(void)
+{
+    return (fork_while_busy(fill_entropy));
+}
+
+/* Forks a child that exits at once, and waits for it. Handles the signals of cases 3 and 8. */
 static void fork_in_handler(int signum)
 {
     (void)signum;
@@ -427,7 +611,6 @@ static int test_fork_in_handler(void)
     for (unsigned int round = 0; (round < ROUNDS) && (failure == 0); round++) {
         /* Let the thread go back to its loop, so that the signal interrupts it there. */
         if (wait_for_count(&busy_iterations, atomic_load(&busy_iterations)) != 0) {
-            report("busy thread made no progress before signal %u\n", round);
             abort_run(FAILURE_HUNG);
         }
         if (pthread_kill(thread, SIGUSR1) != 0) {
@@ -436,7 +619,6 @@ static int test_fork_in_handler(void)
             break;
         }
         if (wait_for_count(&signals_handled, round) != 0) {
-            report("handler of signal %u hung\n", round);
             abort_run(FAILURE_HUNG);
         }
         failure = atomic_load(&handler_failure);
@@ -450,6 +632,54 @@ static int test_fork_in_handler(void)
         report("munmap() failed (errno=%d)\n", errno);
         stopped = FAILURE_SETUP;
     }
+    if (failure == 0) {
+        report("signals handled: %u (busy iterations=%u)\n", atomic_load(&signals_handled),
+               atomic_load(&busy_iterations));
+    }
+    return ((failure != 0) ? failure : stopped);
+}
+
+/*
+ * Case 8: a signal handler forks while its thread fills buffers with getentropy() and locks a
+ * mutex. If the handler hangs, its thread keeps the locks of fork(), so the run is aborted.
+ */
+static int test_fork_in_handler_registries(void)
+{
+    struct sigaction action = {0};
+    action.sa_handler = fork_in_handler;
+    if ((sigemptyset(&action.sa_mask) != 0) || (sigaction(SIGUSR1, &action, NULL) != 0)) {
+        report("sigaction() failed (errno=%d)\n", errno);
+        return (FAILURE_SETUP);
+    }
+
+    pthread_t thread;
+    busy_operation = fill_entropy_and_lock;
+    int failure = start_busy_thread(&thread, churn, NULL);
+    if (failure != 0) {
+        return (failure);
+    }
+    atomic_store(&signals_handled, 0);
+    atomic_store(&handler_failure, 0);
+    for (unsigned int round = 0; (round < ROUNDS) && (failure == 0); round++) {
+        /* Let the thread go back to its loop, so that the signal interrupts it there. */
+        if (wait_for_count(&busy_iterations, atomic_load(&busy_iterations)) != 0) {
+            abort_run(FAILURE_HUNG);
+        }
+        if (pthread_kill(thread, SIGUSR1) != 0) {
+            report("pthread_kill() failed (round=%u)\n", round);
+            failure = FAILURE_SETUP;
+            break;
+        }
+        if (wait_for_count(&signals_handled, round) != 0) {
+            abort_run(FAILURE_HUNG);
+        }
+        failure = atomic_load(&handler_failure);
+    }
+    if (failure != 0) {
+        report("handler failed\n");
+    }
+
+    int stopped = stop_busy_thread_and_join(thread);
     if (failure == 0) {
         report("signals handled: %u (busy iterations=%u)\n", atomic_load(&signals_handled),
                atomic_load(&busy_iterations));
@@ -488,8 +718,14 @@ int main(void)
     int status = 0;
     status = run_case(1, "segments", test_segments, status);
     status = run_case(2, "thread registry", test_thread_registry, status);
-    /* Runs last: a handler that hangs keeps the locks of fork(), so it aborts the run. */
+    status = run_case(4, "descriptor cache", test_descriptor_cache, status);
+    status = run_case(5, "thread objects", test_thread_objects, status);
+    status = run_case(6, "dynamic loader", test_dynamic_loader, status);
+    status = run_case(7, "getentropy", test_entropy, status);
+    /* Run last: a handler that hangs keeps the locks of fork(), so it aborts the run. */
     status = run_case(3, "fork in signal handler", test_fork_in_handler, status);
+    status = run_case(8, "fork in signal handler, registries", test_fork_in_handler_registries,
+                      status);
 
     (void)alarm(0);
     if (status != 0) {

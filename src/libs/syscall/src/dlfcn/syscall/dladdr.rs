@@ -5,24 +5,27 @@
 // Imports
 //===================================================================================================
 
-use crate::dlfcn::{
-    syscall::{
-        dynlib::{
-            DlHandle,
-            DynamicLibrary,
+use crate::{
+    dlfcn::{
+        syscall::{
+            dynlib::{
+                DlHandle,
+                DynamicLibrary,
+            },
+            DYNAMIC_LIBRARY_REGISTRY,
         },
-        DYNAMIC_LIBRARY_REGISTRY,
+        DlInfo,
     },
-    DlInfo,
+    fork_handlers::{
+        lock_masked,
+        MaskedGuard,
+    },
 };
 use ::alloc::{
     collections::btree_map::BTreeMap,
     sync::Arc,
 };
-use ::spin::{
-    Mutex,
-    MutexGuard,
-};
+use ::spin::Mutex;
 use ::sys::{
     error::{
         Error,
@@ -42,8 +45,8 @@ use ::sysapi::ffi::c_void;
 /// Returns information about the symbol at the given address.
 pub fn dladdr(addr: VirtualAddress, dlinfo: &mut DlInfo) -> Result<(), Error> {
     ::syslog::trace!("dladdr(): addr={:#x?}", addr);
-    let registry: MutexGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
-        DYNAMIC_LIBRARY_REGISTRY.lock();
+    let registry: MaskedGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
+        lock_masked(&DYNAMIC_LIBRARY_REGISTRY);
 
     for library in registry.values() {
         let library = library.lock();

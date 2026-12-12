@@ -24,6 +24,10 @@
 #[cfg(test)]
 use self::tests::resolve_via_vfsd;
 pub(crate) use crate::fd_route::Route;
+use crate::fork_handlers::{
+    lock_masked,
+    MaskedGuard,
+};
 use ::alloc::collections::BTreeMap;
 use ::core::sync::atomic::{
     AtomicU64,
@@ -101,7 +105,8 @@ enum VfsdResolution {
 ///
 /// Guarded by a [`spin::Mutex`] held only for the duration of a single map operation so the hot
 /// `read`/`write` path is never blocked on anything but a peer lookup, and never allocates on a
-/// resolve.
+/// resolve. `fork()` takes the lock, so its holders block the signals that they could catch (see
+/// [`lock_masked()`]).
 static CACHE: Mutex<BTreeMap<i32, CacheEntry>> = Mutex::new(BTreeMap::new());
 
 /// The newest `vfsd` table generation this process has observed.
@@ -157,7 +162,7 @@ pub(crate) fn resolve_result(fd: i32) -> Result<Option<Resolution>, Error> {
 /// Resolves a descriptor for `poll()`, preserving errors and direct-console fallback routing.
 pub(crate) fn resolve_for_poll(fd: i32) -> Result<Option<(Resolution, bool)>, Error> {
     {
-        let cache: ::spin::MutexGuard<'_, BTreeMap<i32, CacheEntry>> = CACHE.lock();
+        let cache: MaskedGuard<'_, BTreeMap<i32, CacheEntry>> = lock_masked(&CACHE);
         if let Some(entry) = cache.get(&fd) {
             if is_coherent(entry.epoch) {
                 return Ok(Some((
@@ -182,7 +187,7 @@ pub(crate) fn resolve_for_poll(fd: i32) -> Result<Option<(Resolution, bool)>, Er
 /// Resolves `fd` for console I/O and reports whether vfsd owns the descriptor slot.
 pub(crate) fn resolve_console(fd: i32) -> Result<ConsoleLookup, Error> {
     {
-        let cache: ::spin::MutexGuard<'_, BTreeMap<i32, CacheEntry>> = CACHE.lock();
+        let cache: MaskedGuard<'_, BTreeMap<i32, CacheEntry>> = lock_masked(&CACHE);
         if let Some(entry) = cache.get(&fd) {
             if is_coherent(entry.epoch) {
                 return Ok(if entry.route == Route::Console {
@@ -335,7 +340,7 @@ pub(crate) fn resolve_tty(fd: i32, syscall_name: &str) -> Result<i32, Error> {
 /// table state that produced it. An existing entry for `fd` is replaced.
 pub(crate) fn record(fd: i32, route: Route, backend_fd: i32, epoch: u64) {
     observe_epoch(epoch);
-    CACHE.lock().insert(
+    lock_masked(&CACHE).insert(
         fd,
         CacheEntry {
             route,
@@ -439,7 +444,24 @@ fn resolve_via_vfsd(fd: i32) -> Result<VfsdResolution, Error> {
 /// Called when a descriptor is destroyed (`close`) so a number later reused by a different backend
 /// cannot be answered from a stale entry.
 pub(crate) fn invalidate(fd: i32) {
-    CACHE.lock().remove(&fd);
+    lock_masked(&CACHE).remove(&fd);
+}
+
+/// Takes the lock of the cache before the calling process is duplicated. This is the `prepare`
+/// fork handler of the cache.
+pub(crate) fn lock_for_fork() {
+    crate::fork_handlers::lock_for_fork(&CACHE);
+}
+
+/// Releases the lock of the cache that [`lock_for_fork()`] took. This is the `parent` and `child`
+/// fork handler of the cache.
+///
+/// # Safety
+///
+/// [`lock_for_fork()`] must have taken the lock in the calling process, or in its parent.
+pub(crate) unsafe fn unlock_after_fork() {
+    // SAFETY: the caller guarantees that `lock_for_fork()` took the lock.
+    unsafe { crate::fork_handlers::unlock_after_fork(&CACHE) };
 }
 
 //==================================================================================================

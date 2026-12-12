@@ -17,6 +17,9 @@ cfg_if::cfg_if! {
         pub use syscall::dllink_executable;
         pub use syscall::dlfini_executable;
         pub(crate) use syscall::pin_libraries_containing;
+        pub(crate) use syscall::lock_for_fork;
+        pub(crate) use syscall::unlock_in_parent;
+        pub(crate) use syscall::unlock_in_child;
     }
 }
 

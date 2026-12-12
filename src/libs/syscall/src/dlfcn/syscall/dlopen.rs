@@ -10,7 +10,13 @@ use super::dynlib::{
     DynamicLibrary,
     InitState,
 };
-use crate::dlfcn::syscall::DYNAMIC_LIBRARY_REGISTRY;
+use crate::{
+    dlfcn::syscall::DYNAMIC_LIBRARY_REGISTRY,
+    fork_handlers::{
+        lock_masked,
+        MaskedGuard,
+    },
+};
 use ::alloc::{
     collections::{
         btree_map::BTreeMap,
@@ -62,8 +68,8 @@ pub fn dlopen(filename: &str, global: bool) -> Result<DlHandle, Error> {
     let resolved: String = super::resolve_library_path(filename, None);
     let filename: &str = resolved.as_str();
 
-    let mut registry: MutexGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
-        DYNAMIC_LIBRARY_REGISTRY.lock();
+    let mut registry: MaskedGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
+        lock_masked(&DYNAMIC_LIBRARY_REGISTRY);
 
     // Check if dynamic library is already opened.
     let mut already_loaded: Option<(DlHandle, Arc<Mutex<DynamicLibrary>>)> = None;
@@ -190,7 +196,7 @@ pub fn dlopen(filename: &str, global: bool) -> Result<DlHandle, Error> {
     // `dlsym` re-locks the same library to look up symbols.
     for dlfile in init_order.iter() {
         let (descriptor, name, init_state): (Option<(usize, usize)>, String, Arc<InitState>) = {
-            let lib: MutexGuard<'_, DynamicLibrary> = dlfile.lock();
+            let lib: MaskedGuard<'_, DynamicLibrary> = lock_masked(&**dlfile);
             (lib.init_array_descriptor(), String::from(lib.name()), lib.init_state())
         };
         // SAFETY: `descriptor` was produced under the per-library lock for

@@ -5,6 +5,10 @@
 // Imports
 //==================================================================================================
 
+use crate::fork_handlers::{
+    lock_masked,
+    MaskedGuard,
+};
 use ::alloc::{
     boxed::Box,
     collections::btree_map::{
@@ -52,7 +56,7 @@ use ::sysapi::{
 
 /// Runtime state stored for each read-write lock.
 #[derive(Debug)]
-struct ReadWriteLockState {
+pub(super) struct ReadWriteLockState {
     /// User-provided (or default) attributes.
     _attr: pthread_rwlockattr_t,
     /// Number of readers currently holding the lock.
@@ -131,13 +135,35 @@ type ReadWriteLock = Arc<Mutex<ReadWriteLockState>>;
 // Global Variables
 //==================================================================================================
 
-/// Global map of read-write locks keyed by address of the user-space object.
-static RWLOCKS: Lazy<Mutex<BTreeMap<usize, ReadWriteLock>>> =
+/// Global map of read-write locks keyed by address of the user-space object. `fork()` takes the
+/// lock, so its holders block the signals that they could catch (see [`lock_masked()`]).
+pub(super) static RWLOCKS: Lazy<Mutex<BTreeMap<usize, ReadWriteLock>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Releases, in a child that `fork()` created, the lock of the map of read-write locks, which
+/// `fork()` took, and the lock of the state of each read-write lock, which other threads of the
+/// parent may have held, because its holders do not hold the lock of the map.
+///
+/// # Safety
+///
+/// The calling process must be a child, which has a single thread, of a process whose thread that
+/// called `fork()` took the lock of the map.
+///
+pub(super) unsafe fn unlock_in_child() {
+    // SAFETY: the caller guarantees that `fork()` took the lock in the parent.
+    unsafe { crate::fork_handlers::unlock_after_fork(&RWLOCKS) };
+    for state in RWLOCKS.lock().values() {
+        // SAFETY: the threads that held the lock of the state, if any, do not exist in the child.
+        unsafe { state.force_unlock() };
+    }
+}
 
 ///
 /// # Description
@@ -187,9 +213,8 @@ pub fn pthread_rwlock_init(
     }
 
     // Register read-write lock if it is not yet registered.
-    if let Entry::Vacant(entry) = RWLOCKS
-        .lock()
-        .entry(rwlock as *const pthread_rwlock_t as usize)
+    if let Entry::Vacant(entry) =
+        lock_masked(&RWLOCKS).entry(rwlock as *const pthread_rwlock_t as usize)
     {
         // Register read-write lock.
         entry.insert(Arc::new(Mutex::new(ReadWriteLockState::new(*attr))));
@@ -216,7 +241,7 @@ pub fn pthread_rwlock_init(
 /// for the failure.
 ///
 pub fn pthread_rwlock_destroy(rwlock: &mut pthread_rwlock_t) -> Result<(), Error> {
-    let mut rwlocks: MutexGuard<'_, BTreeMap<usize, ReadWriteLock>> = RWLOCKS.lock();
+    let mut rwlocks: MaskedGuard<'_, BTreeMap<usize, ReadWriteLock>> = lock_masked(&RWLOCKS);
 
     // Check if read-write lock was not registered.
     if let Some(runtime) = rwlocks.get(&(rwlock as *const pthread_rwlock_t as usize)) {
@@ -462,7 +487,7 @@ pub fn pthread_rwlock_unlock(rwlock: &mut pthread_rwlock_t) -> Result<(), Error>
 /// it returns an error describing the reason for the failure.
 ///
 fn get_runtime_rwlock(rwlock: &pthread_rwlock_t) -> Result<ReadWriteLock, Error> {
-    let mut rwlocks: MutexGuard<'_, BTreeMap<usize, ReadWriteLock>> = RWLOCKS.lock();
+    let mut rwlocks: MaskedGuard<'_, BTreeMap<usize, ReadWriteLock>> = lock_masked(&RWLOCKS);
     let runtime_ptr: usize = rwlock as *const pthread_rwlock_t as usize;
     if let Entry::Vacant(entry) = rwlocks.entry(runtime_ptr) {
         if *rwlock == PTHREAD_RWLOCK_INITIALIZER {

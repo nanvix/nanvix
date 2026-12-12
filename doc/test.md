@@ -95,10 +95,13 @@ and delivery to an unmasked sleeping thread while its masked sibling remains run
 The `posix/test-c-fork-locks` suite forks while another thread keeps a lock that a child needs busy:
 the thread changes the protection of a 4 MiB mapping back to back, or creates and joins threads with
 4 MiB stacks back to back. Each child must map a page, or create a thread and map a page, and exit,
-and the suite reports the latency of `fork()`. A last case has a signal handler fork while its thread
-changes protections and maps pages back to back. Children are polled until a deadline and killed if
-they hang, and `alarm()` bounds the run, so that a child that inherits a held lock fails the suite
-instead of hanging it.
+and the suite reports the latency of `fork()`. Further cases keep busy the descriptor cache, the
+registries of the threads library, the locks of the dynamic loader (with `lib/libmul.so` from
+`posix-tests-ramfs.img`), and the state of `getentropy()`, and their children take the same locks.
+Two last cases have a signal handler fork while its thread changes protections and maps pages, or
+calls `getentropy()` and locks a mutex, back to back. Children are polled until a deadline and
+killed if they hang, and `alarm()` bounds the run, so that a child that inherits a held lock fails
+the suite instead of hanging it.
 The `posix/test-c-pthread-atfork` suite checks that `fork()` calls the `pthread_atfork()` handlers
 in the order that POSIX specifies, in the parent, a child, and a grandchild, and that handlers can
 lock mutexes, allocate memory, and write to a descriptor while `fork()` runs them.
