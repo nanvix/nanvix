@@ -312,8 +312,9 @@ as a working directory, and their timestamps cannot be changed.
 fields that the C library fits into `struct statvfs`. A FAT mount reports its clusters as blocks,
 all free blocks as available, and no file nodes. Devices, pipes, sockets, and console streams report
 4096-byte blocks and zero counts. Every file system sets `ST_NOSUID`, a read-only mount also
-`ST_RDONLY`, and `f_fsid` is the `st_dev` that `stat` reports. Paths routed to HostFS and HostFS
-descriptors fail with `ENOTSUP`.
+`ST_RDONLY`, and `f_fsid` is the `st_dev` that `stat` reports. Paths routed to HostFS, HostFS
+descriptors, and aliases of HostFS descriptors report the statistics of the host file system, which
+`vfsd` asks `hostfsd` for.
 
 ### HostFS Protocol
 
@@ -345,8 +346,14 @@ returns. Close reserves its pending entry before sending and removes it if the s
 
 The protocol supports open, close, read, write, seek, flush, truncate, timestamp and ownership
 updates, permission and access checks, hard links, mkdir, rmdir, unlink, rename, stat variants,
-symlink, readlink, and directory iteration. Variable-length HostFS path requests use the same
-multipart framing as guest long messages, with the operation ID at the start of the assembled body.
+file-system statistics, symlink, readlink, and directory iteration. Variable-length HostFS path
+requests use the same multipart framing as guest long messages, with the operation ID at the start
+of the assembled body.
+
+A successful stat answers with two messages: its metadata, then a continuation with its timestamps.
+File-system statistics also answer with two messages: the block counts, then a continuation with the
+file-node counts, flags, and maximum name length. Windows hosts report no file-node counts, so they
+report zero, as FAT does.
 
 `getdents` is a multi-round-trip operation. `hostfsd` returns one directory entry for each
 `HostFsReadDirRequest`; `vfsd` retains the pending operation, appends the entry, and sends another

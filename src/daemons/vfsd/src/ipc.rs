@@ -612,8 +612,12 @@ pub(crate) fn handle_ipc_message(
             }
         },
         SystemCallMessageKind::FileSystemStatRequest => {
-            for response in handler::handle_fstatvfs(source_tid, syscall_msg) {
-                response_context.send(&response);
+            if let Some(responses) =
+                handler::handle_fstatvfs_with_hostfs(response_context, syscall_msg, pending)
+            {
+                for response in responses {
+                    response_context.send(&response);
+                }
             }
         },
         SystemCallMessageKind::GetCurrentWorkingDirectoryRequest => {

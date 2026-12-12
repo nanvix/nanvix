@@ -52,7 +52,10 @@ use ::hostfs_api::{
     OperationId,
     OperationTable,
     Refusal,
+    STATVFS_READ_ONLY,
     StatTimesResponse,
+    StatVfsFilesResponse,
+    StatVfsResponse,
     TrackedOperation,
     Watchdog,
     file_kind,
@@ -189,6 +192,13 @@ pub(crate) enum PendingOpKind {
     Stat,
     /// stat/fstat — metadata arrived; waiting for timestamps.
     StatTimes {
+        /// First response payload.
+        metadata: [u8; Message::PAYLOAD_SIZE],
+    },
+    /// statvfs/fstatvfs — waiting for the block counts.
+    StatVfs,
+    /// statvfs/fstatvfs — block counts arrived; waiting for the file-node counts.
+    StatVfsFiles {
         /// First response payload.
         metadata: [u8; Message::PAYLOAD_SIZE],
     },
@@ -786,6 +796,7 @@ pub(crate) fn stage_stat_metadata(
     let metadata: [u8; Message::PAYLOAD_SIZE] = *response_payload;
     pending.kind = match &pending.kind {
         PendingOpKind::Stat => PendingOpKind::StatTimes { metadata },
+        PendingOpKind::StatVfs => PendingOpKind::StatVfsFiles { metadata },
         PendingOpKind::Lstat => PendingOpKind::LstatTimes { metadata },
         PendingOpKind::PathStat => PendingOpKind::PathStatTimes { metadata },
         PendingOpKind::Chdir { path } => PendingOpKind::ChdirTimes {
@@ -797,12 +808,40 @@ pub(crate) fn stage_stat_metadata(
     StatMetadataStep::Wait
 }
 
-/// Completes a staged stat operation with its timestamp continuation.
-pub(crate) fn complete_stat_times(
+/// Tells whether a staged stat operation waits for a continuation of kind `header`.
+pub(crate) fn awaits_continuation(
+    kind: &PendingOpKind,
+    header: ::syscall::SystemCallMessageKind,
+) -> bool {
+    use ::syscall::SystemCallMessageKind;
+
+    match header {
+        SystemCallMessageKind::HostFsStatTimesResponse => matches!(
+            kind,
+            PendingOpKind::StatTimes { .. }
+                | PendingOpKind::LstatTimes { .. }
+                | PendingOpKind::PathStatTimes { .. }
+                | PendingOpKind::ChdirTimes { .. }
+        ),
+        SystemCallMessageKind::HostFsStatVfsFilesResponse => {
+            matches!(kind, PendingOpKind::StatVfsFiles { .. })
+        },
+        _ => false,
+    }
+}
+
+/// Completes a staged stat operation with its continuation: the timestamps of a stat, or the
+/// file-node counts of a statvfs.
+pub(crate) fn complete_stat_continuation(
     pending: PendingOp,
     response_payload: &[u8; Message::PAYLOAD_SIZE],
 ) {
     ::vfs::fd::set_current_process(pending.source_pid);
+    if let PendingOpKind::StatVfsFiles { metadata } = &pending.kind {
+        let files: StatVfsFilesResponse = StatVfsFilesResponse::decode(response_payload);
+        complete_statvfs(pending.response_context, metadata, Some(files));
+        return;
+    }
     let Some(times) = StatTimesResponse::decode(response_payload) else {
         ::syslog::error!("invalid stat timestamp continuation");
         pending
@@ -927,6 +966,7 @@ pub(crate) fn complete_pending_op(
         },
         PendingOpKind::Link => complete_status(response_context, response_payload, OpGroup::Link),
         PendingOpKind::Stat => complete_stat(response_context, response_payload, None),
+        PendingOpKind::StatVfs => complete_statvfs(response_context, response_payload, None),
         PendingOpKind::Symlink => {
             complete_status(response_context, response_payload, OpGroup::Symlink)
         },
@@ -937,6 +977,7 @@ pub(crate) fn complete_pending_op(
         PendingOpKind::PathStat => complete_lstat(response_context, response_payload, None),
         PendingOpKind::Chdir { path } => complete_chdir(response_context, response_payload, path),
         PendingOpKind::StatTimes { .. }
+        | PendingOpKind::StatVfsFiles { .. }
         | PendingOpKind::LstatTimes { .. }
         | PendingOpKind::PathStatTimes { .. }
         | PendingOpKind::ChdirTimes { .. } => {
@@ -1372,6 +1413,7 @@ fn validate_response_header(kind: &PendingOpKind, payload: &[u8; Message::PAYLOA
             | (PendingOpKind::ChownAt, SystemCallMessageKind::HostFsChownResponse)
             | (PendingOpKind::Link, SystemCallMessageKind::HostFsLinkResponse)
             | (PendingOpKind::Stat, SystemCallMessageKind::HostFsStatResponse)
+            | (PendingOpKind::StatVfs, SystemCallMessageKind::HostFsStatVfsResponse)
             | (PendingOpKind::Symlink, SystemCallMessageKind::HostFsSymlinkResponse)
             | (PendingOpKind::Readlink { .. }, SystemCallMessageKind::HostFsReadlinkResponse)
             | (PendingOpKind::Lstat, SystemCallMessageKind::HostFsLstatResponse)
@@ -2008,6 +2050,56 @@ fn complete_stat(
             ::syslog::error!("complete_stat: into_parts failed (error={:?})", e);
             response_context.send(&build_error(source_tid, ErrorCode::IoErr));
         },
+    }
+}
+
+/// Completes a statvfs with the block counts of its first response and, after a success, the
+/// file-node counts of its continuation.
+fn complete_statvfs(
+    response_context: ResponseContext,
+    response_payload: &[u8; Message::PAYLOAD_SIZE],
+    files: Option<StatVfsFilesResponse>,
+) {
+    use ::sysapi::sys_statvfs::{
+        FileSystemStatistics,
+        ST_NOSUID,
+        ST_RDONLY,
+    };
+
+    let source_tid: ThreadIdentifier = response_context.source_tid();
+    let blocks: StatVfsResponse = StatVfsResponse::decode(response_payload);
+    if blocks.status < 0 {
+        response_context.send(&build_error(source_tid, hostfs_error_to_code(blocks.status)));
+        return;
+    }
+    let Some(files): Option<StatVfsFilesResponse> = files else {
+        ::syslog::error!("successful statvfs response missing file-node counts");
+        response_context.send(&build_error(source_tid, ErrorCode::IoErr));
+        return;
+    };
+    // Nanvix has no set-user-ID or set-group-ID semantics, so every file system ignores the bits.
+    // The casts widen `c_ulong` (u32) on x86 but are identity casts on x86_64 (c_ulong = u64).
+    #[cfg_attr(target_arch = "x86_64", allow(clippy::unnecessary_cast))]
+    let f_flag: u64 = if files.flags & STATVFS_READ_ONLY != 0 {
+        (ST_NOSUID | ST_RDONLY) as u64
+    } else {
+        ST_NOSUID as u64
+    };
+    let stats: FileSystemStatistics = FileSystemStatistics {
+        f_bsize: u64::from(files.bsize),
+        f_frsize: blocks.frsize,
+        f_blocks: blocks.blocks,
+        f_bfree: blocks.bfree,
+        f_bavail: blocks.bavail,
+        f_files: files.files,
+        f_ffree: files.ffree,
+        f_favail: files.favail,
+        f_fsid: FilesystemDeviceId::HostFs.into(),
+        f_flag,
+        f_namemax: u64::from(files.namemax),
+    };
+    for response in crate::handler::build_statvfs_response(source_tid, stats) {
+        response_context.send(&response);
     }
 }
 

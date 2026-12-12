@@ -182,6 +182,7 @@ The following file operations are supported on hostfs-mounted paths (`/mnt/...`)
 | Write          | `write()` / `pwrite()`   | Positional writes supported; data clamped per IKC round-trip; caller handles short writes  |
 | Seek           | `lseek()`                | `SEEK_SET`, `SEEK_CUR`, `SEEK_END`; vfsd serves directory seeks, and `SEEK_SET` 0 rewinds  |
 | Stat           | `fstat()`                | Returns size, mode (POSIX permissions on Unix, synthetic on Windows), and type             |
+| Statistics     | `statvfs()`/`fstatvfs()` | Block counts of the host volume; file-node counts on Unix hosts, zero on Windows hosts     |
 | Truncate       | `ftruncate()`            | Truncates to specified length; rejected on directories                                     |
 | Sync           | `fsync()`                | Flushes host-side file buffers                                                             |
 | Read Directory | `getdents()`             | Offset-based iteration via cached directory listing                                        |
@@ -189,6 +190,13 @@ The following file operations are supported on hostfs-mounted paths (`/mnt/...`)
 | Rmdir          | `unlinkat(AT_REMOVEDIR)` | Removes empty directory on host                                                            |
 | Unlink         | `unlinkat()`             | Removes file on host                                                                       |
 | Rename         | `renameat()`             | Both paths must resolve within the sandbox                                                 |
+
+`statvfs()` and `fstatvfs()` report the statistics of the host volume that holds a file: on Unix
+hosts, those of the host's `statvfs()`; on Windows hosts, the cluster size as the block size, the
+byte totals of `GetDiskFreeSpaceExW()` in clusters, the maximum name length of the volume, and zero
+file-node counts, as Windows does not count file nodes. They set `ST_NOSUID`, and `ST_RDONLY` for a
+read-only host volume, and `f_fsid` is the `st_dev` of hostfs files. A missing path fails with
+`ENOENT`.
 
 `O_NOFOLLOW` rejects a final symbolic link with `ELOOP`, including dangling links.
 Intermediate links are still followed, and a trailing slash requires directory traversal.

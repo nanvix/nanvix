@@ -12,6 +12,10 @@ use crate::{
         FdTable,
     },
     sandbox::Sandbox,
+    statvfs::{
+        self,
+        HostStatVfs,
+    },
 };
 use ::hostfs_api::{
     long_msg,
@@ -435,7 +439,8 @@ impl HostFsHandler {
             | SystemCallMessageKind::HostFsChownAtRequestPart
             | SystemCallMessageKind::HostFsUpdateTimesAtRequestPart
             | SystemCallMessageKind::HostFsChmodRequestPart
-            | SystemCallMessageKind::HostFsAccessRequestPart => self.handle_long_part(
+            | SystemCallMessageKind::HostFsAccessRequestPart
+            | SystemCallMessageKind::HostFsStatVfsRequestPart => self.handle_long_part(
                 syscall_msg.kind(),
                 OperationId::from_le_bytes(syscall_msg.request_id().raw().to_le_bytes()),
                 &syscall_msg.payload,
@@ -467,6 +472,7 @@ impl HostFsHandler {
             SystemCallMessageKind::HostFsPathStatRequest => run(self, Self::handle_pathstat),
             SystemCallMessageKind::HostFsChownRequest => run(self, Self::handle_chown),
             SystemCallMessageKind::HostFsFchmodRequest => run(self, Self::handle_fchmod),
+            SystemCallMessageKind::HostFsStatVfsRequest => run(self, Self::handle_statvfs),
             other => {
                 log::error!("hostfsd: unexpected message header: {:?}", other);
                 let mut response = [0u8; Message::PAYLOAD_SIZE];
@@ -695,6 +701,15 @@ impl HostFsHandler {
                     self.handle_long_access(req, &mut response);
                 } else {
                     set_kind(&mut response, SystemCallMessageKind::HostFsAccessResponse as u16);
+                    set_payload_data(&mut response, &HOSTFS_ERR_INVALID.to_le_bytes());
+                }
+            },
+            SystemCallMessageKind::HostFsStatVfsRequestPart => {
+                if let Some(req) = long_msg::deserialize_long_lstat(&assembled) {
+                    self.handle_long_statvfs(req, &mut response);
+                } else {
+                    log::error!("hostfsd: failed to deserialize long statvfs request");
+                    set_kind(&mut response, SystemCallMessageKind::HostFsStatVfsResponse as u16);
                     set_payload_data(&mut response, &HOSTFS_ERR_INVALID.to_le_bytes());
                 }
             },
@@ -2187,6 +2202,83 @@ impl HostFsHandler {
         set_op_id(&mut response, op_id);
         times.encode(&mut response);
         self.extra_responses.push_back(response);
+    }
+
+    /// Handles a descriptor-based file-system statistics request.
+    fn handle_statvfs(
+        &mut self,
+        payload: &[u8; Message::PAYLOAD_SIZE],
+        response: &mut [u8; Message::PAYLOAD_SIZE],
+    ) {
+        let req: StatRequest = StatRequest::decode(payload);
+        let stats: Result<HostStatVfs, i32> = match self.fd_table.get(req.fd) {
+            Some(entry) => statvfs::of_file(&entry.file, Path::new(&entry.path))
+                .map_err(|error| io_error_to_code(&error)),
+            None => Err(HOSTFS_ERR_BAD_FD),
+        };
+        self.answer_statvfs(get_op_id(payload), stats, response);
+    }
+
+    /// Handles a fully assembled path-based file-system statistics request.
+    ///
+    /// Reuses the lstat wire format ([`long_msg::LongLstatRequest`]), as the request carries a path
+    /// only.
+    fn handle_long_statvfs(
+        &mut self,
+        req: long_msg::LongLstatRequest,
+        response: &mut [u8; Message::PAYLOAD_SIZE],
+    ) {
+        let Some(path) =
+            check_path(req.path, SystemCallMessageKind::HostFsStatVfsResponse, response)
+        else {
+            return;
+        };
+        let stats: Result<HostStatVfs, i32> = self.path_statvfs(&path);
+        self.answer_statvfs(req.op_id, stats, response);
+    }
+
+    /// Gets the statistics of the file system that holds a path, which must name an entry.
+    ///
+    /// The path is resolved as a following stat resolves it. A trailing separator, `.` or `..`
+    /// requires a directory, which the sandbox does not check on Windows.
+    fn path_statvfs(&self, path: &HostResolvedPath) -> Result<HostStatVfs, i32> {
+        let host_path: PathBuf = self
+            .sandbox
+            .resolve(path)
+            .map_err(|error| io_error_to_code(&error))?;
+        let metadata: fs::Metadata =
+            fs::metadata(&host_path).map_err(|error| io_error_to_code(&error))?;
+        let final_name: &str = path.as_str().rsplit('/').next().unwrap_or("");
+        if matches!(final_name, "" | "." | "..") && !metadata.is_dir() {
+            return Err(HOSTFS_ERR_NOT_DIR);
+        }
+        statvfs::of_path(&host_path).map_err(|error| io_error_to_code(&error))
+    }
+
+    /// Answers a file-system statistics request, and queues the file-node counts after a success.
+    fn answer_statvfs(
+        &mut self,
+        op_id: OperationId,
+        stats: Result<HostStatVfs, i32>,
+        response: &mut [u8; Message::PAYLOAD_SIZE],
+    ) {
+        set_kind(response, SystemCallMessageKind::HostFsStatVfsResponse as u16);
+        match stats {
+            Ok((blocks, files)) => {
+                blocks.encode(response);
+                let mut continuation: [u8; Message::PAYLOAD_SIZE] = [0; Message::PAYLOAD_SIZE];
+                let kind: SystemCallMessageKind = SystemCallMessageKind::HostFsStatVfsFilesResponse;
+                set_kind(&mut continuation, kind as u16);
+                set_op_id(&mut continuation, op_id);
+                files.encode(&mut continuation);
+                self.extra_responses.push_back(continuation);
+            },
+            Err(status) => StatVfsResponse {
+                status,
+                ..StatVfsResponse::default()
+            }
+            .encode(response),
+        }
     }
 
     fn handle_readdir(
