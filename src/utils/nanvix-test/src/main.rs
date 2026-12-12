@@ -498,7 +498,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             program_env,
             program_args_padding_len,
             signal,
-            kill_in_flight,
+            wait_in_flight,
         } = test_config;
 
         // When program_args_padding_len is set, generate a synthetic argument string.
@@ -533,7 +533,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
         debug!(
             "main(): running test (executor={}, name={}, iterations={}, program={:?}, \
              program_args={:?}, program_env={:?}, expected_output={:?}, expect_empty_output={}, \
-             expected_exit_code={:?}, extra_nanvixd_args={:?}, signal={:?}, kill_in_flight={})",
+             expected_exit_code={:?}, extra_nanvixd_args={:?}, signal={:?}, wait_in_flight={})",
             executor,
             name,
             iterations,
@@ -545,7 +545,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             expected_exit_code,
             extra_nanvixd_args,
             signal,
-            kill_in_flight
+            wait_in_flight
         );
 
         let executor_name: ExecutorName = ExecutorName::from_str(executor.as_str())?;
@@ -637,8 +637,8 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
 
                 // Each kind of signal test gets its own log directory, as tests usually share
                 // their program.
-                let log_label: String = if kill_in_flight {
-                    format!("{signal_name}-kill-in-flight")
+                let log_label: String = if wait_in_flight {
+                    format!("{signal_name}-wait-in-flight")
                 } else {
                     signal_name.to_string()
                 };
@@ -662,15 +662,15 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     &runner_config,
                     iterations,
                     workload,
-                    SignalSpec::new(signal_name, kill_in_flight),
+                    SignalSpec::new(signal_name, wait_in_flight),
                     &log_layout,
                     &extra_nanvixd_args,
                     cancellation_token.clone(),
                 )
                 .await?;
                 let context: String = format!(
-                    "signal executor completed (program={}, signal={}, kill_in_flight={}, test={})",
-                    program_path, signal_name, kill_in_flight, executor
+                    "signal executor completed (program={}, signal={}, wait_in_flight={}, test={})",
+                    program_path, signal_name, wait_in_flight, executor
                 );
                 warning::fail_if_triggered(context.as_str())?;
             },

@@ -93,7 +93,7 @@ fn validate_accepts_expected_exit_code() -> Result<()> {
         program_env: None,
         program_args_padding_len: None,
         signal: None,
-        kill_in_flight: false,
+        wait_in_flight: false,
     };
     config.validate(0)?;
     Ok(())
@@ -119,7 +119,7 @@ fn validate_accepts_absent_expected_exit_code() -> Result<()> {
         program_env: None,
         program_args_padding_len: None,
         signal: None,
-        kill_in_flight: false,
+        wait_in_flight: false,
     };
     config.validate(0)?;
     Ok(())
@@ -213,7 +213,7 @@ fn validate_rejects_both_program_args_and_padding_len() {
         program_env: None,
         program_args_padding_len: Some(100),
         signal: None,
-        kill_in_flight: false,
+        wait_in_flight: false,
     };
     let result = config.validate(0);
     assert!(
@@ -242,7 +242,7 @@ fn config_with_build_modes(build_modes: Vec<String>) -> TestCaseConfig {
         program_env: None,
         program_args_padding_len: None,
         signal: None,
-        kill_in_flight: false,
+        wait_in_flight: false,
     }
 }
 
@@ -456,29 +456,29 @@ fn validate_rejects_signal_for_other_executors() {
 }
 
 #[test]
-fn from_table_parses_kill_in_flight() -> Result<()> {
+fn from_table_parses_wait_in_flight() -> Result<()> {
     let mut table: Table = build_test_table("signal", None);
     table.insert("program".to_string(), Value::String("./bin/test-program".to_string()));
     table.insert("signal".to_string(), Value::String("SIGTERM".to_string()));
-    table.insert("kill_in_flight".to_string(), Value::Boolean(true));
+    table.insert("wait_in_flight".to_string(), Value::Boolean(true));
     let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
-    assert!(config.kill_in_flight);
+    assert!(config.wait_in_flight);
     config.validate(0)?;
     Ok(())
 }
 
 #[test]
-fn from_table_defaults_kill_in_flight_to_false() -> Result<()> {
+fn from_table_defaults_wait_in_flight_to_false() -> Result<()> {
     let table: Table = build_test_table("empty", None);
     let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
-    assert!(!config.kill_in_flight);
+    assert!(!config.wait_in_flight);
     Ok(())
 }
 
 #[test]
-fn validate_rejects_kill_in_flight_for_other_executors() {
+fn validate_rejects_wait_in_flight_for_other_executors() {
     let mut config: TestCaseConfig = config_with_signal("http", None);
-    config.kill_in_flight = true;
+    config.wait_in_flight = true;
     let result: Result<()> = config.validate(0);
-    assert!(result.is_err(), "validate() must reject 'kill_in_flight' for other executors");
+    assert!(result.is_err(), "validate() must reject 'wait_in_flight' for other executors");
 }
