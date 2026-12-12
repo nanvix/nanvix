@@ -22,12 +22,10 @@ use crate::{
         WritePermission,
     },
     mm::{
-        phys::UserFrame,
         VirtMemoryManager,
         Vmem,
     },
 };
-use ::alloc::vec::Vec;
 use ::arch::{
     mem,
     mem::PAGE_ALIGNMENT,
@@ -81,13 +79,6 @@ use ::sys::{
 // overlap detection algorithm: it performs an O(segments) scan per page, which is only
 // efficient for small segment counts.
 const MAX_LOAD_SEGMENTS: usize = 16;
-
-// Maximum number of pages allocated by one ELF loader batch. Keeping this bounded allows the
-// temporary UserFrame vector to fit in the kernel heap's largest slab on all supported targets.
-const ELF_LOAD_BATCH_SIZE: usize = 32;
-::static_assert::assert_eq!(
-    ELF_LOAD_BATCH_SIZE * ::core::mem::size_of::<UserFrame>() <= ::config::kernel::MAX_SLAB_SIZE
-);
 
 //==================================================================================================
 // Standalone Functions
@@ -578,11 +569,6 @@ fn do_elf32_load(
         );
 
         if !dry_run {
-            let (mut uframe_buf, load_batch_size): (Vec<UserFrame>, usize) =
-                match crate::mm::try_vec_with_capacity(ELF_LOAD_BATCH_SIZE) {
-                    Ok(uframes) => (uframes, ELF_LOAD_BATCH_SIZE),
-                    Err(_) => (crate::mm::try_vec_with_capacity(1)?, 1),
-                };
             let mut batch_start: Option<usize> = None;
             let mut batch_count: usize = 0;
             let mut batch_clear: bool = false;
@@ -591,11 +577,10 @@ fn do_elf32_load(
                                vmem: &mut Vmem,
                                start: usize,
                                count: usize,
-                               clear: bool,
-                               uframes: &mut Vec<UserFrame>|
+                               clear: bool|
              -> Result<(), Error> {
                 let start_vaddr: PageAligned<VirtualAddress> = PageAligned::from_raw_value(start)?;
-                mm.alloc_upages(vmem, start_vaddr, access, clear, count, uframes)
+                mm.alloc_upages_contiguous(vmem, start_vaddr, access, clear, count)
             };
 
             for page_addr in (virt_addr_base..virt_addr_end).step_by(mem::PAGE_SIZE) {
@@ -619,7 +604,7 @@ fn do_elf32_load(
 
                 if already_mapped {
                     if let Some(start) = batch_start.take() {
-                        flush_batch(mm, vmem, start, batch_count, batch_clear, &mut uframe_buf)?;
+                        flush_batch(mm, vmem, start, batch_count, batch_clear)?;
                         batch_count = 0;
                     }
 
@@ -661,15 +646,8 @@ fn do_elf32_load(
                     let needs_clear: bool = page_lies_in_bss || page_is_partially_covered;
 
                     if let Some(start) = batch_start {
-                        if batch_clear != needs_clear || batch_count == load_batch_size {
-                            flush_batch(
-                                mm,
-                                vmem,
-                                start,
-                                batch_count,
-                                batch_clear,
-                                &mut uframe_buf,
-                            )?;
+                        if batch_clear != needs_clear {
+                            flush_batch(mm, vmem, start, batch_count, batch_clear)?;
                             batch_start = None;
                             batch_count = 0;
                         }
@@ -684,7 +662,7 @@ fn do_elf32_load(
             }
 
             if let Some(start) = batch_start {
-                flush_batch(mm, vmem, start, batch_count, batch_clear, &mut uframe_buf)?;
+                flush_batch(mm, vmem, start, batch_count, batch_clear)?;
             }
         }
 

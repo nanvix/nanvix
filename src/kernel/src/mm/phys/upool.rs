@@ -9,8 +9,12 @@ use crate::{
     hal::mem::FrameAddress,
     mm::phys::frame,
 };
+use ::arch::mem;
 use ::core::mem::ManuallyDrop;
-use ::sys::error::Error;
+use ::sys::error::{
+    Error,
+    ErrorCode,
+};
 
 //==================================================================================================
 // User Frame
@@ -117,6 +121,88 @@ impl Drop for UserFrame {
 }
 
 //==================================================================================================
+// User Frame Range
+//==================================================================================================
+
+///
+/// # Description
+///
+/// A type that represents a run of physically contiguous user frames. Dropping the run frees every
+/// frame that it owns.
+///
+#[derive(Debug)]
+pub struct UserFrameRange {
+    /// Address of the first frame.
+    base: FrameAddress,
+    /// Number of frames.
+    count: usize,
+}
+
+impl UserFrameRange {
+    /// Returns the number of frames in the target run.
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    /// Returns the address of the `index`-th frame of the target run, or `None` if the run has no
+    /// such frame.
+    pub fn frame(&self, index: usize) -> Option<FrameAddress> {
+        if index >= self.count {
+            return None;
+        }
+        FrameAddress::from_raw_value(self.base.into_raw_value() + index * mem::FRAME_SIZE).ok()
+    }
+
+    /// Clears every frame of the target run with a single fill.
+    pub fn clear(&mut self) -> Result<(), Error> {
+        let base: *mut u8 = self.base.into_raw_value() as *mut u8;
+        crate::mm::virt::memset(base, 0, self.count * mem::FRAME_SIZE)
+            .inspect_err(|e| error!("memset failed: {e:?}"))
+    }
+
+    /// Removes `count` frames from the front of the target run without freeing them. The caller
+    /// takes over the ownership of these frames, as with [`UserFrame::leak`].
+    pub fn leak_front(&mut self, count: usize) {
+        // The run is left empty if no frame follows the removed ones.
+        self.base = self.frame(count).unwrap_or(self.base);
+        self.count = self.count.saturating_sub(count);
+    }
+
+    /// Appends `frame` to the target run, taking over its ownership, if it directly follows the last
+    /// frame of the run. Otherwise, `frame` is handed back.
+    pub fn try_push(&mut self, frame: UserFrame) -> Result<(), UserFrame> {
+        let next: usize = self.base.into_raw_value() + self.count * mem::FRAME_SIZE;
+        if frame.address().into_raw_value() != next {
+            return Err(frame);
+        }
+        frame.leak();
+        self.count += 1;
+        Ok(())
+    }
+}
+
+impl From<UserFrame> for UserFrameRange {
+    fn from(frame: UserFrame) -> Self {
+        Self {
+            base: frame.leak(),
+            count: 1,
+        }
+    }
+}
+
+impl Drop for UserFrameRange {
+    fn drop(&mut self) {
+        for index in 0..self.count {
+            if let Some(addr) = self.frame(index) {
+                if let Err(e) = frame::free(addr) {
+                    error!("failed to free user frame: {:?}", e);
+                }
+            }
+        }
+    }
+}
+
+//==================================================================================================
 // User Frame Pool
 //==================================================================================================
 
@@ -158,5 +244,43 @@ impl Upool {
     pub fn alloc(&mut self) -> Result<UserFrame, Error> {
         let addr: FrameAddress = frame::alloc()?;
         Ok(UserFrame::new(addr))
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Allocates a run of `count` physically contiguous user frames from the user frame pool. The run
+    /// starts at the frame that [`Self::alloc`] would allocate, the lowest free frame past the
+    /// allocation hint, and the rest of it is allocated with a single scan of the frame bitmap.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, `Ok(Some(frames))` is returned. If the frames that follow the first one are not
+    /// free, `Ok(None)` is returned instead, and no frame is kept: the caller should allocate the
+    /// frames one by one, which reuses the free frames that a run elsewhere would skip, rather than
+    /// fresh frames, whose first touch is expensive in a virtual machine. Upon failure, an error is
+    /// returned instead.
+    ///
+    pub fn alloc_contiguous(&mut self, count: usize) -> Result<Option<UserFrameRange>, Error> {
+        let mut run: UserFrameRange = UserFrameRange::from(self.alloc()?);
+        if count > 1 {
+            let next: usize = run.base.into_raw_value() + mem::FRAME_SIZE;
+            match frame::alloc_contiguous(count - 1) {
+                Ok(base) if base.into_raw_value() == next => run.count = count,
+                // Free the rest before the first frame, which moves the allocation hint back to it.
+                Ok(base) => drop(UserFrameRange {
+                    base,
+                    count: count - 1,
+                }),
+                Err(error) if error.code == ErrorCode::OutOfMemory => {
+                    warn!("physical memory is fragmented (count={count})");
+                },
+                Err(error) => return Err(error),
+            }
+            if run.count != count {
+                return Ok(None);
+            }
+        }
+        Ok(Some(run))
     }
 }

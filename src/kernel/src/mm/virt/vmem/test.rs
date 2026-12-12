@@ -4,6 +4,7 @@
 #![allow(clippy::expect_used)]
 
 use super::*;
+use ::alloc::vec::Vec;
 
 /// Page-table storage deliberately offset from a page boundary.
 #[repr(C, align(4096))]
@@ -612,6 +613,135 @@ fn test_copy_to_user_checks_destination(root: &Vmem) -> bool {
     true
 }
 
+/// Allocates a run of contiguous user frames for the mapping tests. The free frames below the run
+/// are held until the returned vector is dropped.
+fn alloc_run(count: usize) -> (UserFrameRange, Vec<UserFrameRange>) {
+    let held: Vec<UserFrameRange> =
+        crate::mm::phys::test::hold_frames_below_run(count).expect("failed to hold free frames");
+    // SAFETY: the physical memory manager is initialized and access is exclusive.
+    let frames: UserFrameRange = unsafe { PhysMemoryManager::get_mut() }
+        .alloc_contiguous_user_frames(count, 0)
+        .expect("failed to allocate test frame run")
+        .expect("physical memory is too fragmented for the test frame run");
+    (frames, held)
+}
+
+/// Maps a run of frames across three page tables, the first of which already exists, and checks
+/// that the two missing tables are counted and that each table is filled with the matching frames.
+fn test_map_range_across_page_tables(root: &Vmem) -> bool {
+    // The run covers the last page of a table, all pages of the next one, and a page of a third.
+    const COUNT: usize = PAGE_TABLE_LENGTH + 2;
+
+    // SAFETY: the memory managers are initialized and these tests run sequentially.
+    let pgdir_page: KernelPage = unsafe { VirtMemoryManager::get_mut() }
+        .alloc_kpage(true)
+        .expect("failed to allocate test page directory");
+    let mut vmem: Vmem = Vmem::clone(root, pgdir_page).expect("failed to clone root address space");
+    let base: usize = config::memory_layout::USER_BASE.into_raw_value();
+    let page = |address: usize| -> PageAligned<VirtualAddress> {
+        PageAligned::from_raw_value(address).expect("invalid test user address")
+    };
+    // SAFETY: the physical memory manager is initialized and access is exclusive.
+    let owner: UserFrame = unsafe { PhysMemoryManager::get_mut() }
+        .alloc_user_frame()
+        .expect("failed to allocate test user frame");
+    vmem.map(owner, page(base), AccessPermission::RDWR)
+        .expect("failed to map test user frame");
+
+    let (frames, _held): (UserFrameRange, Vec<UserFrameRange>) = alloc_run(COUNT);
+    let first_frame: usize = frames
+        .frame(0)
+        .expect("missing first frame of the run")
+        .into_raw_value();
+    let start: usize = base + mem::PGTAB_SIZE - mem::PAGE_SIZE;
+    let missing: usize = vmem
+        .check_unmapped_user_range(page(start), COUNT)
+        .expect("test range is not free");
+    assert_eq!(missing, 2, "unexpected count of missing user tables");
+    vmem.map_range(frames, page(start), AccessPermission::RDWR)
+        .expect("failed to map test frame run");
+
+    assert_eq!(vmem.user_page_tables.len(), 3, "unexpected user table count");
+    for (index, nmapped) in [(0, 2), (1, PAGE_TABLE_LENGTH), (2, 1)] {
+        let pt_vaddr: PageTableAddress = PageTableAddress::new(
+            PageTableAligned::from_raw_value(base + index * mem::PGTAB_SIZE)
+                .expect("invalid test table address"),
+        );
+        assert!(
+            vmem.pgdir
+                .read_pde(pt_vaddr)
+                .expect("missing test user PDE")
+                .is_present(),
+            "user table {index} is not in the page directory"
+        );
+        let page_table: &mut PageTable<PageTableStorage> = vmem
+            .lookup_user_page_table(pt_vaddr)
+            .expect("missing test user table");
+        assert_eq!(page_table.nmapped(), nmapped, "unexpected page count in table {index}");
+    }
+    for index in 0..COUNT {
+        let pte: PageTableEntry = vmem
+            .try_find_user_pte(page(start + index * mem::PAGE_SIZE))
+            .expect("failed to find test user PTE")
+            .expect("page of the run is not mapped");
+        assert_eq!(pte.frame_address(), first_frame + index * mem::PAGE_SIZE, "wrong frame");
+        assert!(pte.flags().is_user() && pte.flags().is_writable(), "wrong user permissions");
+    }
+
+    vmem.clear_user_space()
+        .expect("failed to reclaim test user mappings");
+    info!("passed: test_map_range_across_page_tables");
+    true
+}
+
+/// Fails to map a run that collides with a mapped page in its second page table, and checks that
+/// the pages and the page table mapped before the collision are rolled back.
+fn test_map_range_rolls_back(root: &Vmem) -> bool {
+    // SAFETY: the memory managers are initialized and these tests run sequentially.
+    let pgdir_page: KernelPage = unsafe { VirtMemoryManager::get_mut() }
+        .alloc_kpage(true)
+        .expect("failed to allocate test page directory");
+    let mut vmem: Vmem = Vmem::clone(root, pgdir_page).expect("failed to clone root address space");
+    let base: usize = config::memory_layout::USER_BASE.into_raw_value();
+    let busy: PageAligned<VirtualAddress> =
+        PageAligned::from_raw_value(base + mem::PGTAB_SIZE).expect("invalid test user address");
+    // SAFETY: the physical memory manager is initialized and access is exclusive.
+    let owner: UserFrame = unsafe { PhysMemoryManager::get_mut() }
+        .alloc_user_frame()
+        .expect("failed to allocate test user frame");
+    vmem.map(owner, busy, AccessPermission::RDONLY)
+        .expect("failed to map test user frame");
+    let busy_pte: PteWord = vmem
+        .try_find_user_pte(busy)
+        .expect("failed to find busy PTE")
+        .expect("missing busy PTE")
+        .into_raw_value();
+
+    // The run fills the last two pages of the first table, and then reaches the busy page.
+    let start: PageAligned<VirtualAddress> =
+        PageAligned::from_raw_value(busy.into_raw_value() - 2 * mem::PAGE_SIZE)
+            .expect("invalid test user address");
+    let (frames, _held): (UserFrameRange, Vec<UserFrameRange>) = alloc_run(4);
+    let error: Error = vmem
+        .map_range(frames, start, AccessPermission::RDWR)
+        .expect_err("mapping a run over a mapped page must fail");
+    assert_eq!(error.code, ErrorCode::ResourceBusy, "unexpected mapping error");
+    assert_eq!(vmem.user_page_tables.len(), 1, "failed mapping retained a new page table");
+    assert_eq!(
+        vmem.try_find_user_pte(busy)
+            .expect("failed to find busy PTE after mapping")
+            .expect("failed mapping unmapped the busy page")
+            .into_raw_value(),
+        busy_pte,
+        "failed mapping changed the busy page"
+    );
+
+    vmem.clear_user_space()
+        .expect("failed to reclaim test user mappings");
+    info!("passed: test_map_range_rolls_back");
+    true
+}
+
 /// Runs the virtual address space mapping regression tests.
 pub fn test(root: &Vmem) -> bool {
     let mut passed: bool = true;
@@ -622,6 +752,8 @@ pub fn test(root: &Vmem) -> bool {
     passed &= test_map_kpage_success(root);
     passed &= test_map_user_pages(root);
     passed &= test_copy_to_user_checks_destination(root);
+    passed &= test_map_range_across_page_tables(root);
+    passed &= test_map_range_rolls_back(root);
     passed
 }
 

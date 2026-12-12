@@ -13,6 +13,7 @@ use crate::{
         upool::{
             Upool,
             UserFrame,
+            UserFrameRange,
         },
     },
 };
@@ -198,6 +199,40 @@ impl PhysMemoryManager {
     pub fn alloc_user_frame(&mut self) -> Result<UserFrame, Error> {
         Self::check_user_watermark(1)?;
         self.upool.alloc()
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Allocates a run of `count` physically contiguous user frames with
+    /// [`Upool::alloc_contiguous`], applying the same kernel watermark check as
+    /// [`Self::alloc_many_user_frames`].
+    ///
+    /// # Parameters
+    ///
+    /// - `count`: Number of frames to allocate.
+    /// - `reserve`: Number of kernel frames that the caller allocates along with the run, such as the
+    ///   page tables that map it. The watermark check accounts for them as well.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, `Ok(Some(frames))` is returned. If enough frames are free, but the lowest free
+    /// ones do not form a run of `count` frames, `Ok(None)` is returned instead, so that the caller
+    /// can allocate the frames one by one. Upon failure, an error is returned instead.
+    ///
+    pub fn alloc_contiguous_user_frames(
+        &mut self,
+        count: usize,
+        reserve: usize,
+    ) -> Result<Option<UserFrameRange>, Error> {
+        if count == 0 {
+            let reason: &str = "zero-length user frame run";
+            error!("{reason}");
+            return Err(Error::new(ErrorCode::InvalidArgument, reason));
+        }
+
+        Self::check_user_watermark(count.saturating_add(reserve))?;
+        self.upool.alloc_contiguous(count)
     }
 
     ///
