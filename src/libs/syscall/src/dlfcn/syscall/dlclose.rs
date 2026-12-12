@@ -222,8 +222,8 @@ pub fn dlclose(handle: &DlHandle) -> Result<(), Error> {
     }
 
     // Drop the libraries now that all destructors have run and they have been
-    // removed from the registry, unmapping their segments and releasing their
-    // file descriptors. The registry lock is not held here.
+    // removed from the registry, unmapping their segments, and releasing their
+    // address ranges and file descriptors. The registry lock is not held here.
     drop(fini_order);
 
     Ok(())
