@@ -17,6 +17,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -25,7 +26,7 @@
 // Standalone Functions
 //==================================================================================================
 
-// Tests whether we can use posix_fallocate on a file.
+// Tests whether we can use posix_fallocate on a file, and whether it fails invalid ranges.
 void test_posix_fallocate(void)
 {
     fprintf(stderr, "testing posix_fallocate() ... ");
@@ -44,6 +45,16 @@ void test_posix_fallocate(void)
     // Verify the file size.
     off_t file_size = lseek(fd, 0, SEEK_END);
     assert(file_size == file_length);
+
+    // Fail ranges with a negative offset or a length that is not positive, and ranges that end
+    // past the largest offset. posix_fallocate() returns the error instead of setting errno.
+    assert(posix_fallocate(fd, -1, 1) == EINVAL);
+    assert(posix_fallocate(fd, 0, 0) == EINVAL);
+    assert(posix_fallocate(fd, 0, -1) == EINVAL);
+    assert(posix_fallocate(fd, INT64_MAX, 1) == EFBIG);
+
+    // Verify that the failed requests left the file size unchanged.
+    assert(lseek(fd, 0, SEEK_END) == file_length);
 
     // Close the file.
     assert(close(fd) == 0);
