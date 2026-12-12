@@ -2554,6 +2554,38 @@ fn test_retained_interruption_does_not_hide_timer_recipient() -> bool {
     false
 }
 
+/// Verifies that operations on timers neither see nor leave due timers: the timers expire before
+/// and after the operation, and each expiration takes its effects on job control in turn.
+fn test_with_timers_expires_timers() -> bool {
+    // A SIGTSTP timer expires before the operation, which makes a SIGCONT timer due: the SIGCONT
+    // expires after the SIGTSTP, so it discards the SIGTSTP and continues the stopped process.
+    let blocked: SigSet = signal_bit(SIGCONT) | signal_bit(SIGTSTP);
+    let Some(mut manager) = stopped_timer_process(blocked, 0, &[SIGTSTP]) else {
+        return false;
+    };
+    let pid: ProcessIdentifier = manager.get_pid();
+    for signum in [SIGCONT, SIGTSTP] {
+        let signals: &mut SignalControl = manager.get_running_mut().state_mut().signals_mut();
+        signals.set_disposition(signum, caught_disposition());
+    }
+    let mut seen: SigSet = 0;
+    let result: Result<(), Error> = manager.with_timers(pid, |signals, _| {
+        seen = signals.pending();
+        arm_expired_timers(signals, &[SIGCONT])
+            .ok_or_else(|| Error::new(ErrorCode::TryAgain, "failed to arm a timer"))
+    });
+    let running: &mut RunningProcess = manager.get_running_mut();
+    if result.is_err()
+        || seen != signal_bit(SIGTSTP)
+        || running.state().signals().pending() != signal_bit(SIGCONT)
+        || running.state().is_stopped()
+    {
+        error!("operations on timers did not expire them in turn (seen={seen:#x})");
+        return false;
+    }
+    true
+}
+
 /// Verifies that mask restoration handles pending defaults before a rendezvous can sleep.
 fn test_rendezvous_mask_reconciles_pending_defaults() -> bool {
     for signum in [SIGTERM, SIGTSTP] {
@@ -3685,6 +3717,7 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_timer_sigcont_precedes_stop_timers);
     passed &= run_test!(test_default_job_control_timers_keep_sleepers);
     passed &= run_test!(test_retained_interruption_does_not_hide_timer_recipient);
+    passed &= run_test!(test_with_timers_expires_timers);
     passed &= run_test!(test_rendezvous_mask_reconciles_pending_defaults);
     passed &= super::signal::test();
     passed &= run_test!(test_ipc_precedes_newer_lifecycle);

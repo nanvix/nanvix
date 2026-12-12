@@ -83,7 +83,9 @@ use crate::{
             signal::{
                 default_action,
                 DefaultAction,
+                SignalControl,
                 SignalDisposition,
+                TimerNow,
                 UNBLOCKABLE,
             },
             ProcessRefMut,
@@ -272,6 +274,37 @@ impl ProcessManager {
             .state_mut()
             .signals_mut()
             .set_alarm(seconds, clock::now())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Runs an operation on the timers of a process. The timers that are due expire before and
+    /// after the operation, so that it sees and leaves no expired timer. Each expiration applies
+    /// the effects of the signals that it generates, in turn (see
+    /// [`ProcessRefMut::expire_posix_timers`]).
+    ///
+    /// # Parameters
+    ///
+    /// - `pid`: Identifier of the process.
+    /// - `operation`: Operation to run, given the signal control block of the process, which holds
+    ///   its timers, and the current times of the timer clocks.
+    ///
+    /// # Returns
+    ///
+    /// The result of `operation`, or an error if the process does not exist.
+    ///
+    pub fn with_timers<T>(
+        &mut self,
+        pid: ProcessIdentifier,
+        operation: impl FnOnce(&mut SignalControl, &TimerNow) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let now: TimerNow = TimerNow::new(clock::now(), clock::monotonic());
+        let mut process: ProcessRefMut = self.find_process_mut(pid)?;
+        process.expire_posix_timers(&now);
+        let result: Result<T, Error> = operation(process.state_mut().signals_mut(), &now);
+        process.expire_posix_timers(&now);
+        result
     }
 
     ///

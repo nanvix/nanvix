@@ -27,3 +27,19 @@ fn test_signal_kcall_numbers_round_trip() {
         assert_eq!(KcallNumber::from(number), kcall);
     }
 }
+
+#[test]
+fn test_timer_kcall_numbers_round_trip() {
+    let timer_kcalls: [(KcallNumber, u32); 5] = [
+        (KcallNumber::TimerCreate, 56),
+        (KcallNumber::TimerSettime, 57),
+        (KcallNumber::TimerGettime, 58),
+        (KcallNumber::TimerDelete, 59),
+        (KcallNumber::TimerGetoverrun, 60),
+    ];
+
+    for (kcall, number) in timer_kcalls {
+        assert_eq!(u32::from(kcall), number, "unexpected number for {kcall:?}");
+        assert_eq!(KcallNumber::from(number), kcall, "unexpected kernel call for {number}");
+    }
+}

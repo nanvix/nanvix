@@ -31,6 +31,7 @@ mod sigreturn;
 mod sigsuspend;
 mod sleep;
 mod terminate;
+mod timer;
 mod unlock_mutex;
 mod wait_cond;
 
@@ -73,5 +74,12 @@ pub use sigreturn::sigreturn;
 pub use sigsuspend::sigsuspend;
 pub use sleep::sleep;
 pub use terminate::terminate;
+pub use timer::{
+    timer_create,
+    timer_delete,
+    timer_getoverrun,
+    timer_gettime,
+    timer_settime,
+};
 pub use unlock_mutex::unlock_mutex;
 pub use wait_cond::wait_cond;
