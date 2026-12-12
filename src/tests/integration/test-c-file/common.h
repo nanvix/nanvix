@@ -17,9 +17,9 @@ extern void test_chdir(void);
 // Tests system calls on directory entries.
 extern void test_dirent(void);
 
-// Tests fdopendir(), dirfd(), rewinddir(), and closedir() in the working directory, on hostfs if
-// host is true.
-extern void test_dirent_streams(bool host);
+// Tests fdopendir(), dirfd(), rewinddir(), closedir(), and directory seeks in the working
+// directory.
+extern void test_dirent_streams(void);
 
 // Tests whether we can open and close a file.
 extern void test_open_close(void);
@@ -89,6 +89,9 @@ extern void test_linkat(void);
 
 // Tests whether we can manipulate file offsets using lseek.
 extern void test_lseek(void);
+
+// Tests whether lseek() fails with EOVERFLOW when the resulting file offset would overflow.
+extern void test_lseek_overflow(void);
 
 // Tests whether we can update file timestamps with `futimens()`.
 extern void test_futimens(void);

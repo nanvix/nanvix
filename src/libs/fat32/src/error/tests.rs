@@ -26,6 +26,7 @@ fn error_code_mapping_is_exhaustive() {
         (Fat32Error::FileLocked, ErrorCode::TryAgain),
         (Fat32Error::NoDevice, ErrorCode::NoSuchDeviceOrAddress),
         (Fat32Error::PermissionDenied, ErrorCode::PermissionDenied),
+        (Fat32Error::ValueOverflow, ErrorCode::ValueOverflow),
     ];
 
     for (fat_err, expected_code) in cases {
@@ -57,6 +58,7 @@ fn display_strings_are_non_empty() {
         Fat32Error::FileLocked,
         Fat32Error::NoDevice,
         Fat32Error::PermissionDenied,
+        Fat32Error::ValueOverflow,
     ];
 
     for variant in variants {

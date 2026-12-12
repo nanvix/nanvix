@@ -1242,6 +1242,49 @@ fn fat_descriptor_size_follows_writes() {
     forget_processes(&[pid]);
 }
 
+/// Tests that a seek past the largest file position fails with [`Fat32Error::ValueOverflow`] and
+/// leaves the position unchanged, on files, directories, and host directories.
+#[test]
+fn lseek_rejects_overflowing_positions() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x742d);
+    set_current_process(pid);
+    let mount: &str = "/seek-overflow";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+
+    let create_flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let file: c_int = vfs_open("/seek-overflow/file", create_flags).expect("create file");
+    assert_eq!(vfs_write(file, b"data"), Ok(4));
+    let directory: c_int = vfs_open(mount, file_access_mode::O_RDONLY).expect("open directory");
+    let host: c_int =
+        vfs_alloc_hostfs(77, true, Some(String::from("/host-seek")), file_access_mode::O_RDONLY)
+            .expect("allocate host directory");
+
+    for fd in [file, directory, host] {
+        assert_eq!(vfs_lseek(fd, off_t::MAX, file_seek::SEEK_SET), Ok(off_t::MAX));
+        assert_eq!(vfs_lseek(fd, 1, file_seek::SEEK_CUR), Err(Fat32Error::ValueOverflow));
+        assert_eq!(
+            vfs_lseek(fd, 0, file_seek::SEEK_CUR),
+            Ok(off_t::MAX),
+            "position should be unchanged"
+        );
+    }
+
+    // From the end of the file, 4 bytes in, an offset fits only up to `off_t::MAX - 4`.
+    assert_eq!(vfs_lseek(file, 0, file_seek::SEEK_SET), Ok(0));
+    assert_eq!(vfs_lseek(file, off_t::MAX, file_seek::SEEK_END), Err(Fat32Error::ValueOverflow));
+    assert_eq!(vfs_lseek(file, 0, file_seek::SEEK_CUR), Ok(0), "position should be unchanged");
+    assert_eq!(vfs_lseek(file, off_t::MAX - 4, file_seek::SEEK_END), Ok(off_t::MAX));
+
+    for fd in [host, directory, file] {
+        vfs_close(fd).expect("close descriptor");
+    }
+    vfs_unlink("/seek-overflow/file").expect("unlink file");
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
 /// Tests that data written through a FAT descriptor is visible to `stat()` and to descriptors
 /// opened afterwards, while the writing descriptor is still open.
 #[test]

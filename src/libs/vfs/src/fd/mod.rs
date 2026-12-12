@@ -1548,6 +1548,10 @@ pub fn vfs_write(fd: c_int, buf: &[u8]) -> Result<c_size_t, Fat32Error> {
 /// `getdents` lists the directory from its first entry and reflects its current contents. This is
 /// how `rewinddir()` resets a directory stream. Other seeks of a directory move only its virtual
 /// position.
+///
+/// A seek whose new position would not fit in an [`off_t`] fails with
+/// [`Fat32Error::ValueOverflow`], and one whose new position would be negative fails with
+/// [`Fat32Error::InvalidSeek`]. Either leaves the position unchanged.
 pub fn vfs_lseek(fd: c_int, offset: off_t, whence: c_int) -> Result<off_t, Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
@@ -1558,12 +1562,14 @@ pub fn vfs_lseek(fd: c_int, offset: off_t, whence: c_int) -> Result<off_t, Fat32
     }
 
     let size: i64 = entry.handle.size()? as i64;
-    let new_pos: i64 = match whence {
-        file_seek::SEEK_SET => offset,
-        file_seek::SEEK_CUR => entry.virtual_pos + offset,
-        file_seek::SEEK_END => size + offset,
+    let base: i64 = match whence {
+        file_seek::SEEK_SET => 0,
+        file_seek::SEEK_CUR => entry.virtual_pos,
+        file_seek::SEEK_END => size,
         _ => return Err(Fat32Error::InvalidArgument),
     };
+    // The caller chooses the offset, so the new position may overflow.
+    let new_pos: i64 = base.checked_add(offset).ok_or(Fat32Error::ValueOverflow)?;
     if new_pos < 0 {
         return Err(Fat32Error::InvalidSeek);
     }

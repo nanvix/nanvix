@@ -8,8 +8,10 @@
 //==================================================================================================
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -74,6 +76,41 @@ void test_lseek(void)
     assert(close(fd) == 0);
 
     // Remove the test file.
+    assert(unlink(filename) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+// Tests whether lseek() fails with EOVERFLOW, leaving the file offset unchanged, when the
+// resulting file offset would overflow.
+void test_lseek_overflow(void)
+{
+    fprintf(stderr, "testing lseek() overflow ... ");
+
+    const char *filename = "testfile_overflow.tmp";
+    assert(strlen(filename) <= NAME_MAX);
+
+    // Create a test file that is not empty, so that its end is past its start.
+    const char *data = "Nanvix";
+    size_t data_len = strlen(data);
+    int fd = open(filename, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
+    assert(fd != -1);
+    assert(write(fd, data, data_len) == (ssize_t)data_len);
+
+    // Seek past the largest offset from the current offset.
+    assert(lseek(fd, INT64_MAX, SEEK_SET) == INT64_MAX);
+    errno = 0;
+    assert(lseek(fd, 1, SEEK_CUR) == -1);
+    assert(errno == EOVERFLOW);
+    assert(lseek(fd, 0, SEEK_CUR) == INT64_MAX);
+
+    // Seek past the largest offset from the end of the file.
+    errno = 0;
+    assert(lseek(fd, INT64_MAX, SEEK_END) == -1);
+    assert(errno == EOVERFLOW);
+    assert(lseek(fd, 0, SEEK_CUR) == INT64_MAX);
+
+    assert(close(fd) == 0);
     assert(unlink(filename) == 0);
 
     fprintf(stderr, "passed\n");

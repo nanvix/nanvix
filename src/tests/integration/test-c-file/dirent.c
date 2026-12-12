@@ -11,7 +11,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -291,9 +290,9 @@ void test_dirent(void)
     test_readdir(dirname);
 }
 
-// Tests fdopendir(), dirfd(), rewinddir(), and closedir() on a scratch directory that it creates in
-// the working directory, which is on hostfs if @p host is true.
-void test_dirent_streams(bool host)
+// Tests fdopendir(), dirfd(), rewinddir(), closedir(), and directory seeks on a scratch directory
+// that it creates in the working directory.
+void test_dirent_streams(void)
 {
     assert(mkdir(STREAM_DIRNAME, S_IRWXU) == 0);
     const int dir = open(STREAM_DIRNAME, O_RDONLY | O_DIRECTORY);
@@ -306,11 +305,7 @@ void test_dirent_streams(bool host)
     test_fdopendir_errors();
     test_fdopendir_position();
     test_rewinddir();
-
-    // The local file systems do not check seek offsets for overflow.
-    if (host) {
-        test_directory_seek_overflow();
-    }
+    test_directory_seek_overflow();
 
     // Remove the scratch directory.
     for (size_t i = 0; i < STREAM_FILES_COUNT; i++) {
