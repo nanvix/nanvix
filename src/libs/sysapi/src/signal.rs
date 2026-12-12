@@ -98,6 +98,22 @@ impl Default for sigaction_t {
     }
 }
 
+/// Notification of an asynchronous event, such as the expiration of a per-process timer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct sigevent {
+    /// Value that accompanies the notification.
+    pub sigev_value: sigval,
+    /// Signal posted by a [`SIGEV_SIGNAL`] notification.
+    pub sigev_signo: c_int,
+    /// Notification method: [`SIGEV_NONE`], [`SIGEV_SIGNAL`], or [`SIGEV_THREAD`].
+    pub sigev_notify: c_int,
+    /// Function that a [`SIGEV_THREAD`] notification calls in a new thread.
+    pub sigev_notify_function: Option<extern "C" fn(sigval)>,
+    /// Attributes (a `pthread_attr_t`) of the thread of a [`SIGEV_THREAD`] notification, or null.
+    pub sigev_notify_attributes: *mut c_void,
+}
+
 //==================================================================================================
 // Constants
 //==================================================================================================

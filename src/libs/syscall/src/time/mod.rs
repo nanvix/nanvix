@@ -14,6 +14,11 @@ cfg_if::cfg_if! {
             clock_gettime,
             clock_nanosleep,
             nanosleep,
+            timer_create,
+            timer_delete,
+            timer_getoverrun,
+            timer_gettime,
+            timer_settime,
         };
         pub mod bindings;
     }

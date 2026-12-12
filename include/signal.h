@@ -44,8 +44,8 @@ union sigval {
  * @brief Information passed to an SA_SIGINFO signal handler.
  *
  * Minimal POSIX subset: only the members common to every signal are provided.
- * The guest does not yet populate this structure because asynchronous signal
- * delivery is not implemented.
+ * The kernel fills si_signo, and also si_code (SI_TIMER) and si_value for a
+ * signal that a timer generated; the other members are zero.
  */
 typedef struct {
     int si_signo;          /**< Signal number.                        */
@@ -60,6 +60,15 @@ struct sigaction {
     sigset_t sa_mask;        /**< Signals to block in handler. */
     int sa_flags;            /**< Action flags.                */
     void (*sa_sigaction)(int, siginfo_t *, void *); /**< Handler used with SA_SIGINFO. */
+};
+
+/** @brief Notification of an asynchronous event, such as a timer expiration. */
+struct sigevent {
+    union sigval sigev_value; /**< Value that accompanies the notification. */
+    int sigev_signo;          /**< Signal posted by SIGEV_SIGNAL.           */
+    int sigev_notify;         /**< Notification method (one of SIGEV_*).    */
+    void (*sigev_notify_function)(union sigval); /**< Function of SIGEV_THREAD. */
+    void *sigev_notify_attributes; /**< Thread attributes (pthread_attr_t *).  */
 };
 
 /*==================================================================================================
@@ -90,6 +99,11 @@ struct sigaction {
 #define SI_TIMER (-2)
 #define SI_MESGQ (-3)
 #define SI_ASYNCIO (-4)
+
+/* `sigev_notify` values carried by struct sigevent. */
+#define SIGEV_SIGNAL 0
+#define SIGEV_NONE 1
+#define SIGEV_THREAD 2
 
 /*==================================================================================================
  * Signal Numbers

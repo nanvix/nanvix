@@ -10,6 +10,7 @@ mod clock_gettime;
 mod clock_nanosleep;
 pub(crate) mod cpu_clock;
 mod nanosleep;
+mod timer;
 
 //==================================================================================================
 // Exports
@@ -20,4 +21,11 @@ pub use self::{
     clock_gettime::clock_gettime,
     clock_nanosleep::clock_nanosleep,
     nanosleep::nanosleep,
+    timer::{
+        timer_create,
+        timer_delete,
+        timer_getoverrun,
+        timer_gettime,
+        timer_settime,
+    },
 };
