@@ -82,10 +82,29 @@ struct tm {
 struct timespec {
     time_t tv_sec; /**< Seconds.     */
     long tv_nsec;  /**< Nanoseconds. */
-};'''
+};
+
+/** @brief Setting of a per-process timer. */
+struct itimerspec {
+    struct timespec it_interval; /**< Timer period.     */
+    struct timespec it_value;    /**< Timer expiration. */
+};
+
+/** @brief Notification of an event, described in <signal.h>. */
+struct sigevent;'''
 
 [[rust_types]]
 path = "sysapi::time::timespec"
+style = "tag"
+emit = false
+
+[[rust_types]]
+path = "sysapi::time::itimerspec"
+style = "tag"
+emit = false
+
+[[rust_types]]
+path = "sysapi::signal::sigevent"
 style = "tag"
 emit = false
 

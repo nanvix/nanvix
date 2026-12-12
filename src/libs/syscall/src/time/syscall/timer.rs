@@ -1,0 +1,310 @@
+// Copyright(c) The Maintainers of Nanvix.
+// Licensed under the MIT License.
+
+//!
+//! # Per-Process Timers
+//!
+//! POSIX timers are kernel objects of the calling process. A timer ID (`timer_t`) carries the
+//! identifier that the kernel assigns to the timer, between one and `TIMER_MAX`, so it is never
+//! null. Timers measure `CLOCK_REALTIME` or `CLOCK_MONOTONIC`, and they notify their expirations
+//! with a signal (`SIGEV_SIGNAL`) or not at all (`SIGEV_NONE`).
+//!
+
+//==================================================================================================
+// Imports
+//==================================================================================================
+
+use crate::time::cpu_clock;
+use ::core::ptr;
+use ::sys::{
+    error::{
+        Error,
+        ErrorCode,
+    },
+    kcall::timer::{
+        __kcall_timer_create,
+        __kcall_timer_delete,
+        __kcall_timer_getoverrun,
+        __kcall_timer_gettime,
+        __kcall_timer_settime,
+    },
+    pm::{
+        TimerEvent,
+        TimerSpec,
+    },
+    time::SystemTime,
+};
+use ::sysapi::{
+    ffi::{
+        c_int,
+        c_long,
+    },
+    signal::{
+        sigevent,
+        sigval,
+        SIGEV_NONE,
+        SIGEV_SIGNAL,
+    },
+    sys_types::{
+        clockid_t,
+        time_t,
+        timer_t,
+    },
+    time::{
+        clock_ids::{
+            CLOCK_MONOTONIC,
+            CLOCK_REALTIME,
+        },
+        itimerspec,
+        timespec,
+        TIMER_ABSTIME,
+    },
+};
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Creates a per-process timer. The timer starts disarmed.
+///
+/// # Parameters
+///
+/// - `clock_id`: Clock that the timer measures.
+/// - `event`: Notification of the expirations of the timer, or `None` to post `SIGALRM` with the
+///   timer ID as its value.
+///
+/// # Returns
+///
+/// Upon success, the ID of the timer is returned. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::TryAgain`] if the calling process already has `TIMER_MAX` timers.
+/// - [`ErrorCode::InvalidArgument`] if `clock_id` names an unknown clock, or if `event` requests
+///   another notification method than `SIGEV_NONE` and `SIGEV_SIGNAL` (`SIGEV_THREAD` is not
+///   supported), or an invalid signal.
+/// - [`ErrorCode::OperationNotSupported`] if `clock_id` names a CPU-time clock.
+///
+pub fn timer_create(clock_id: clockid_t, event: Option<&sigevent>) -> Result<timer_t, Error> {
+    ::syslog::trace!("timer_create(): clock_id={clock_id:?}, has_event={}", event.is_some());
+
+    check_clock(clock_id)?;
+    let event: Option<TimerEvent<sigval>> = event.map(to_timer_event).transpose()?;
+    let id: u32 = __kcall_timer_create(clock_id, event.as_ref())?;
+    Ok(ptr::without_provenance_mut(id as usize))
+}
+
+///
+/// # Description
+///
+/// Arms or disarms a per-process timer.
+///
+/// # Parameters
+///
+/// - `timer`: ID of the timer.
+/// - `flags`: `TIMER_ABSTIME` if the value of `setting` is an absolute time of the clock of the
+///   timer, or zero if it is an interval relative to the current time. Other bits are ignored.
+/// - `setting`: New setting. A zero value disarms the timer; otherwise, the timer expires once the
+///   value elapses (or is reached), and then once per interval, unless the interval is zero.
+///
+/// # Returns
+///
+/// Upon success, the previous setting of the timer is returned. Upon failure, an error is returned
+/// instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`] if `timer` names no timer of the calling process, or if
+///   `setting` has a negative number of seconds, a number of nanoseconds outside
+///   `[0, 1_000_000_000)`, or an expiration out of the range of the clock.
+///
+pub fn timer_settime(
+    timer: timer_t,
+    flags: c_int,
+    setting: &itimerspec,
+) -> Result<itimerspec, Error> {
+    ::syslog::trace!("timer_settime(): timer={timer:?}, flags={flags:?}, setting={setting:?}");
+
+    let new_setting: TimerSpec = TimerSpec {
+        interval: to_system_time(&setting.it_interval)?,
+        value: to_system_time(&setting.it_value)?,
+    };
+    let mut old_setting: TimerSpec = TimerSpec::default();
+    __kcall_timer_settime(
+        to_timer_id(timer)?,
+        flags & TIMER_ABSTIME,
+        &new_setting,
+        Some(&mut old_setting),
+    )?;
+    Ok(to_itimerspec(&old_setting))
+}
+
+///
+/// # Description
+///
+/// Gets the time until the next expiration of a per-process timer, which is zero for a disarmed
+/// timer, and its interval.
+///
+/// # Parameters
+///
+/// - `timer`: ID of the timer.
+///
+/// # Returns
+///
+/// Upon success, the setting of the timer is returned. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`] if `timer` names no timer of the calling process.
+///
+pub fn timer_gettime(timer: timer_t) -> Result<itimerspec, Error> {
+    ::syslog::trace!("timer_gettime(): timer={timer:?}");
+
+    let mut setting: TimerSpec = TimerSpec::default();
+    __kcall_timer_gettime(to_timer_id(timer)?, &mut setting)?;
+    Ok(to_itimerspec(&setting))
+}
+
+///
+/// # Description
+///
+/// Deletes a per-process timer. A signal that the timer posted and that is still pending stays
+/// pending.
+///
+/// # Parameters
+///
+/// - `timer`: ID of the timer.
+///
+/// # Returns
+///
+/// Upon success, empty is returned. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`] if `timer` names no timer of the calling process.
+///
+pub fn timer_delete(timer: timer_t) -> Result<(), Error> {
+    ::syslog::trace!("timer_delete(): timer={timer:?}");
+
+    __kcall_timer_delete(to_timer_id(timer)?)
+}
+
+///
+/// # Description
+///
+/// Gets the overrun count of a per-process timer: the number of extra expirations of the timer
+/// between the generation and the delivery of its last signal that was delivered, up to
+/// `DELAYTIMER_MAX`.
+///
+/// # Parameters
+///
+/// - `timer`: ID of the timer.
+///
+/// # Returns
+///
+/// Upon success, the overrun count is returned. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`] if `timer` names no timer of the calling process.
+///
+pub fn timer_getoverrun(timer: timer_t) -> Result<c_int, Error> {
+    ::syslog::trace!("timer_getoverrun(): timer={timer:?}");
+
+    let overrun: u32 = __kcall_timer_getoverrun(to_timer_id(timer)?)?;
+    c_int::try_from(overrun)
+        .map_err(|_| Error::new(ErrorCode::ValueOutOfRange, "overrun count out of range"))
+}
+
+/// Checks that timers can measure the clock that `clock_id` names.
+fn check_clock(clock_id: clockid_t) -> Result<(), Error> {
+    if clock_id == CLOCK_REALTIME || clock_id == CLOCK_MONOTONIC {
+        return Ok(());
+    }
+
+    // The CPU-time clocks of the caller, and those of other processes and threads, which
+    // `cpu_clock::resolve()` rejects, are all defined but unsupported.
+    let (code, reason): (ErrorCode, &str) = match cpu_clock::resolve(clock_id) {
+        Ok(None) => (ErrorCode::InvalidArgument, "invalid clock id"),
+        Ok(Some(_)) | Err(_) => {
+            (ErrorCode::OperationNotSupported, "timers cannot measure CPU-time clocks")
+        },
+    };
+    ::syslog::warn!("timer_create(): {reason} (clock_id={clock_id:?})");
+    Err(Error::new(code, reason))
+}
+
+/// Converts the notification of a new timer into its kernel representation. A `SIGEV_SIGNAL`
+/// notification keeps its value as is: the caller may have set any member of the union, and only
+/// that one, so the value is copied as a whole and never read. A `SIGEV_NONE` notification delivers
+/// no value, which the caller need not set, so it is replaced by a null one.
+fn to_timer_event(event: &sigevent) -> Result<TimerEvent<sigval>, Error> {
+    match event.sigev_notify {
+        SIGEV_NONE => Ok(TimerEvent {
+            notify: SIGEV_NONE,
+            signo: 0,
+            value: sigval {
+                sival_ptr: ptr::null_mut(),
+            },
+        }),
+        SIGEV_SIGNAL => Ok(TimerEvent {
+            notify: SIGEV_SIGNAL,
+            signo: event.sigev_signo,
+            value: event.sigev_value,
+        }),
+        // `SIGEV_THREAD` is not supported: it needs a helper thread that waits for the signals of
+        // the timers and calls their notification functions.
+        notify => {
+            let reason: &str = "unsupported notification method";
+            ::syslog::warn!("timer_create(): {reason} (notify={notify:?})");
+            Err(Error::new(ErrorCode::InvalidArgument, reason))
+        },
+    }
+}
+
+/// Converts a timer ID into the identifier of the timer in the kernel.
+fn to_timer_id(timer: timer_t) -> Result<u32, Error> {
+    u32::try_from(timer.addr()).map_err(|_| {
+        let reason: &str = "invalid timer id";
+        ::syslog::warn!("to_timer_id(): {reason} (timer={timer:?})");
+        Error::new(ErrorCode::InvalidArgument, reason)
+    })
+}
+
+/// Converts a time of a timer setting into a system time, checking that it is valid.
+fn to_system_time(time: &timespec) -> Result<SystemTime, Error> {
+    // Negative values do not fit in unsigned integers, and `SystemTime::new()` rejects a number of
+    // nanoseconds that is not below one second.
+    if let (Ok(seconds), Ok(nanoseconds)) =
+        (u64::try_from(time.tv_sec), u32::try_from(time.tv_nsec))
+    {
+        if let Some(time) = SystemTime::new(seconds, nanoseconds) {
+            return Ok(time);
+        }
+    }
+
+    let reason: &str = "invalid timer setting";
+    ::syslog::warn!("to_system_time(): {reason} (time={time:?})");
+    Err(Error::new(ErrorCode::InvalidArgument, reason))
+}
+
+/// Converts a setting of a timer into an `itimerspec` structure.
+fn to_itimerspec(setting: &TimerSpec) -> itimerspec {
+    itimerspec {
+        it_interval: to_timespec(&setting.interval),
+        it_value: to_timespec(&setting.value),
+    }
+}
+
+/// Converts a time into a `timespec` structure, saturating its number of seconds to `time_t`.
+fn to_timespec(time: &SystemTime) -> timespec {
+    timespec {
+        tv_sec: time_t::try_from(time.seconds()).unwrap_or(time_t::MAX),
+        // The cast is lossless, because the number of nanoseconds is below one billion, which fits
+        // in `c_long`.
+        tv_nsec: time.nanoseconds() as c_long,
+    }
+}

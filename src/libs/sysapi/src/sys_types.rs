@@ -120,6 +120,9 @@ pub type suseconds_t = c_long;
 /// Used for time in seconds.
 pub type time_t = c_longlong;
 
+/// Used for timer IDs returned by `timer_create()`.
+pub type timer_t = *mut c_void;
+
 /// Used for user IDs.
 pub type uid_t = c_uint;
 
