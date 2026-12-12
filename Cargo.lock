@@ -1484,7 +1484,6 @@ dependencies = [
 name = "libc_dlfcn"
 version = "0.24.314"
 dependencies = [
- "spin",
  "sys",
  "sysapi",
  "syscall",
@@ -1653,6 +1652,7 @@ dependencies = [
  "rustc-std-workspace-core",
  "spin",
  "static_assert",
+ "sys",
  "sysapi",
  "syslog",
 ]

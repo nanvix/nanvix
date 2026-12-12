@@ -167,6 +167,12 @@ impl DlHandle {
 /// The state lives behind an [`Arc`] so a waiting `dlopen` can hold on to it and
 /// poll it after dropping every dlfcn lock.
 ///
+/// The child of `fork()` has a single thread, the one that forked, which keeps
+/// running the constructors that it was running. No thread finishes those that
+/// other threads of the parent were running, so they are interrupted, and the
+/// child fails to open their libraries (see
+/// [`forget_other_threads`](Self::forget_other_threads)).
+///
 pub struct InitState {
     /// Set to `true` once this library's `.init_array` constructors have
     /// finished running. Observed with `Acquire` ordering by a concurrent
@@ -174,7 +180,8 @@ pub struct InitState {
     constructors_done: AtomicBool,
     /// Raw identifier of the thread that is running (or is about to run) this
     /// library's constructors. Valid only while `constructors_done` is `false`;
-    /// initialized to [`Self::NO_THREAD`] when no owner is known.
+    /// initialized to [`Self::NO_THREAD`] when no owner is known, and set to
+    /// [`Self::INTERRUPTED`] when no thread can finish them.
     constructor_tid: AtomicI32,
 }
 
@@ -182,6 +189,10 @@ impl InitState {
     /// Sentinel meaning "no constructing thread recorded yet". Distinct from
     /// every real (non-negative) thread identifier.
     const NO_THREAD: i32 = -1;
+
+    /// Sentinel meaning that the constructors were interrupted by `fork()`:
+    /// another thread of the parent was running them, or about to.
+    const INTERRUPTED: i32 = -2;
 
     /// Creates a fresh state for a library whose constructors have not run.
     fn new() -> Self {
@@ -206,26 +217,71 @@ impl InitState {
         self.constructors_done.store(true, Ordering::Release);
     }
 
-    /// Blocks until this library's constructors have finished.
+    /// Updates this state in the child of `fork()`, if the constructors are not
+    /// finished. The thread that forked keeps running them in the child, under
+    /// the identifier that it has there, if it was running them in the parent;
+    /// otherwise they are interrupted.
     ///
-    /// Returns immediately if the constructors are already done, or if the
-    /// calling thread (`current_tid`) is the very thread running them — a
-    /// re-entrant `dlopen` from a constructor must not wait on itself.
-    /// Otherwise it spins, yielding the CPU so the constructing thread is
-    /// scheduled, until the constructors complete.
-    pub fn wait_until_constructed(&self, current_tid: i32) {
+    /// # Parameters
+    ///
+    /// - `forking_tid`: Identifier of the thread that forked, in the parent.
+    /// - `child_tid`: Identifier of the same thread, in the child.
+    pub fn forget_other_threads(&self, forking_tid: Option<i32>, child_tid: Option<i32>) {
         if self.constructors_done.load(Ordering::Acquire) {
             return;
         }
-        if self.constructor_tid.load(Ordering::Relaxed) == current_tid {
-            return;
+        let constructor_tid: i32 = self.constructor_tid.load(Ordering::Relaxed);
+        let owner: i32 = match (forking_tid, child_tid) {
+            (Some(forking_tid), Some(child_tid)) if constructor_tid == forking_tid => child_tid,
+            _ => Self::INTERRUPTED,
+        };
+        self.constructor_tid.store(owner, Ordering::Relaxed);
+    }
+
+    /// Checks that the constructors can still finish.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::UnrecoverableState`]: The constructors were interrupted by
+    ///   `fork()` (see [`forget_other_threads`](Self::forget_other_threads)).
+    pub fn check_not_interrupted(&self) -> Result<(), Error> {
+        if !self.constructors_done.load(Ordering::Acquire)
+            && self.constructor_tid.load(Ordering::Relaxed) == Self::INTERRUPTED
+        {
+            let reason: &str = "constructors interrupted by fork()";
+            ::syslog::warn!("check_not_interrupted(): {reason}");
+            return Err(Error::new(ErrorCode::UnrecoverableState, reason));
         }
+        Ok(())
+    }
+
+    /// Blocks until this library's constructors have finished.
+    ///
+    /// Returns immediately if the constructors are already done, or if the
+    /// calling thread is the very thread running them — a re-entrant `dlopen`
+    /// from a constructor must not wait on itself. Otherwise it spins, yielding
+    /// the CPU so the constructing thread is scheduled, until the constructors
+    /// complete. The calling thread is identified again at each check, because
+    /// a signal handler may fork meanwhile, and the thread has another
+    /// identifier in the child.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::UnrecoverableState`]: The constructors were interrupted by
+    ///   `fork()`, as the calling thread forked from a signal handler.
+    /// - Any error of `current_tid()`, which identifies the calling thread.
+    pub fn wait_until_constructed(&self) -> Result<(), Error> {
         while !self.constructors_done.load(Ordering::Acquire) {
+            if self.constructor_tid.load(Ordering::Relaxed) == super::dlopen::current_tid()? {
+                break;
+            }
+            self.check_not_interrupted()?;
             // Yield so the constructing thread makes progress; fall back to a
             // spin hint if the scheduler kernel call is unavailable.
             let _ = ::sys::kcall::sched::__kcall_sched_yield();
             ::core::hint::spin_loop();
         }
+        Ok(())
     }
 }
 

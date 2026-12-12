@@ -23,6 +23,8 @@ fs-core = { workspace = true }
 log = { workspace = true, optional = true }
 spin = { workspace = true, features = ["lazy", "spin_mutex"] }
 static_assert = { workspace = true }
+# Blocks signals while a lock that `fork()` takes is held (see `src/fork_lock.rs`).
+sys = { workspace = true, features = ["kcall"] }
 sysapi = { workspace = true }
 # Only used by `no_std` builds, but the `std` and `rustc-dep-of-std` features forward to it;
 # `src/lib.rs` marks it as used for `std` builds.
@@ -43,6 +45,7 @@ rustc-dep-of-std = [
     "fs-core/rustc-dep-of-std",
     "spin/rustc-dep-of-std",
     "static_assert/rustc-dep-of-std",
+    "sys/rustc-dep-of-std",
     "sysapi/rustc-dep-of-std",
     "syslog/rustc-dep-of-std",
 ]

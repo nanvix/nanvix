@@ -5,15 +5,16 @@
 // Imports
 //==================================================================================================
 
+use crate::fork_lock::{
+    lock_masked,
+    MaskedGuard,
+};
 use ::alloc::{
     string::String,
     vec::Vec,
 };
 use ::core::ffi;
-use ::spin::{
-    Lazy,
-    Mutex,
-};
+use ::spin::Mutex;
 use ::sysapi::ffi::c_char;
 
 //==================================================================================================
@@ -48,11 +49,12 @@ enum EnvStorage {
 // Global State
 //==================================================================================================
 
-/// Process-local environment variable table.
-static ENV_TABLE: Lazy<Mutex<Vec<EnvEntry>>> = Lazy::new(|| Mutex::new(Vec::new()));
+/// Process-local environment variable table. `fork()` takes the locks of the environment, so their
+/// holders block the signals that they could catch (see [`lock_masked()`]).
+static ENV_TABLE: Mutex<Vec<EnvEntry>> = Mutex::new(Vec::new());
 
 /// Optional callback invoked after a successful `set()` that writes a new or updated value.
-static SETENV_CALLBACK: Lazy<Mutex<Option<SetenvCallback>>> = Lazy::new(|| Mutex::new(None));
+static SETENV_CALLBACK: Mutex<Option<SetenvCallback>> = Mutex::new(None);
 
 /// Null-terminated array of pointers that backs the C-visible `environ` global.
 ///
@@ -62,7 +64,7 @@ static SETENV_CALLBACK: Lazy<Mutex<Option<SetenvCallback>>> = Lazy::new(|| Mutex
 /// address. It is rebuilt by [`sync_environ`] after every mutation and the `environ` global is
 /// repointed at its buffer, so C code reading `extern char **environ` always observes the current
 /// environment.
-static ENVIRON_ARRAY: Lazy<Mutex<Vec<usize>>> = Lazy::new(|| Mutex::new(Vec::new()));
+static ENVIRON_ARRAY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 //==================================================================================================
 // Standalone Functions
@@ -89,7 +91,7 @@ static ENVIRON_ARRAY: Lazy<Mutex<Vec<usize>>> = Lazy::new(|| Mutex::new(Vec::new
 /// - Each string in the array remains valid for the duration of this call.
 ///
 pub unsafe fn init_from_raw(envp: *const *const c_char) {
-    let mut table: spin::MutexGuard<'_, Vec<EnvEntry>> = ENV_TABLE.lock();
+    let mut table: MaskedGuard<'_, Vec<EnvEntry>> = lock_masked(&ENV_TABLE);
     table.clear();
 
     if envp.is_null() {
@@ -146,7 +148,7 @@ pub unsafe fn init_from_raw(envp: *const *const c_char) {
 /// semantics, which are inherently not thread-safe.
 ///
 pub fn get(key: &str) -> *const c_char {
-    let table: spin::MutexGuard<'_, Vec<EnvEntry>> = ENV_TABLE.lock();
+    let table: MaskedGuard<'_, Vec<EnvEntry>> = lock_masked(&ENV_TABLE);
     for entry in table.iter() {
         if let Some(value_ptr) = entry.value_ptr_if_key(key) {
             return value_ptr;
@@ -179,7 +181,7 @@ pub fn set(key: &str, value: &[u8], overwrite: bool) -> Result<bool, ()> {
         return Err(());
     }
 
-    let mut table: spin::MutexGuard<'_, Vec<EnvEntry>> = ENV_TABLE.lock();
+    let mut table: MaskedGuard<'_, Vec<EnvEntry>> = lock_masked(&ENV_TABLE);
 
     // Locate an existing entry by index so the table can be reborrowed for `sync_environ` after the
     // mutation without holding a `iter_mut()` borrow across the call.
@@ -211,7 +213,7 @@ pub fn set(key: &str, value: &[u8], overwrite: bool) -> Result<bool, ()> {
 /// - `key`: The variable name to remove.
 ///
 pub fn unset(key: &str) {
-    let mut table: spin::MutexGuard<'_, Vec<EnvEntry>> = ENV_TABLE.lock();
+    let mut table: MaskedGuard<'_, Vec<EnvEntry>> = lock_masked(&ENV_TABLE);
     table.retain(|entry| !entry.matches_key(key));
     sync_environ(&table);
 }
@@ -222,7 +224,7 @@ pub fn unset(key: &str) {
 /// Removes every variable from the environment table, leaving it empty.
 ///
 pub fn clear() {
-    let mut table: spin::MutexGuard<'_, Vec<EnvEntry>> = ENV_TABLE.lock();
+    let mut table: MaskedGuard<'_, Vec<EnvEntry>> = lock_masked(&ENV_TABLE);
     table.clear();
     sync_environ(&table);
 }
@@ -258,7 +260,7 @@ pub unsafe fn put_raw(string: *mut c_char) -> Result<(), ()> {
     let key: &str = ::core::str::from_utf8(&bytes[..eq_pos]).map_err(|_| ())?;
     let value: &[u8] = &bytes[eq_pos + 1..];
 
-    let mut table: spin::MutexGuard<'_, Vec<EnvEntry>> = ENV_TABLE.lock();
+    let mut table: MaskedGuard<'_, Vec<EnvEntry>> = lock_masked(&ENV_TABLE);
     let existing: Option<usize> = table.iter().position(|entry| entry.matches_key(key));
     match existing {
         Some(idx) => table[idx] = EnvEntry::borrowed(string),
@@ -288,7 +290,7 @@ pub unsafe fn put_raw(string: *mut c_char) -> Result<(), ()> {
 /// A vector of `KEY=VALUE` strings, one per environment variable, in table order.
 ///
 pub fn snapshot() -> Vec<String> {
-    let table: spin::MutexGuard<'_, Vec<EnvEntry>> = ENV_TABLE.lock();
+    let table: MaskedGuard<'_, Vec<EnvEntry>> = lock_masked(&ENV_TABLE);
     let mut out: Vec<String> = Vec::with_capacity(table.len());
     for entry in table.iter() {
         // `raw` is a NUL-terminated "KEY=VALUE" C string; drop the trailing NUL before decoding.
@@ -313,16 +315,47 @@ pub fn snapshot() -> Vec<String> {
 /// - `cb`: The callback function to register.
 ///
 pub fn register_setenv_callback(cb: SetenvCallback) {
-    let mut guard: spin::MutexGuard<'_, Option<SetenvCallback>> = SETENV_CALLBACK.lock();
+    let mut guard: MaskedGuard<'_, Option<SetenvCallback>> = lock_masked(&SETENV_CALLBACK);
     *guard = Some(cb);
 }
 
 /// Invokes the registered setenv callback, if any.
 fn invoke_setenv_callback(key: &str, value: &[u8]) {
     // Copy the callback out first, so that the lock is released before it runs.
-    let callback: Option<SetenvCallback> = *SETENV_CALLBACK.lock();
+    let callback: Option<SetenvCallback> = *lock_masked(&SETENV_CALLBACK);
     if let Some(cb) = callback {
         cb(key, value);
+    }
+}
+
+///
+/// # Description
+///
+/// Takes the locks of the environment, in their order: the table, the array of `environ`, and the
+/// callback of `setenv()`. This is the `prepare` fork handler of the environment.
+///
+pub fn lock_for_fork() {
+    ::core::mem::forget(ENV_TABLE.lock());
+    ::core::mem::forget(ENVIRON_ARRAY.lock());
+    ::core::mem::forget(SETENV_CALLBACK.lock());
+}
+
+///
+/// # Description
+///
+/// Releases the locks of the environment that [`lock_for_fork()`] took. This is the `parent` and
+/// `child` fork handler of the environment.
+///
+/// # Safety
+///
+/// [`lock_for_fork()`] must have taken the locks in the calling process, or in its parent.
+///
+pub unsafe fn unlock_after_fork() {
+    // SAFETY: the caller guarantees that `lock_for_fork()` took the locks and forgot their guards.
+    unsafe {
+        SETENV_CALLBACK.force_unlock();
+        ENVIRON_ARRAY.force_unlock();
+        ENV_TABLE.force_unlock();
     }
 }
 
@@ -336,7 +369,8 @@ fn invoke_setenv_callback(key: &str, value: &[u8]) {
 /// The caller must hold the [`ENV_TABLE`] lock and pass the live entries, so this runs while the
 /// table is quiesced and the rebuilt pointer array is always consistent with it. Each surviving
 /// entry contributes the address of its `KEY=VALUE` C string; a trailing `0` terminates the array,
-/// matching the `char **environ` contract.
+/// matching the `char **environ` contract. The guard of the table keeps the signals that the
+/// calling thread could catch blocked, so the array is locked without blocking them again.
 ///
 /// In a hosted (unit-test) build there is no C `environ` symbol to publish, so the array is still
 /// maintained — letting the table logic be exercised directly — but the global write is compiled

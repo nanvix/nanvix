@@ -83,6 +83,7 @@ mod clearenv;
 mod div_fn;
 pub mod env_table;
 mod exit;
+mod fork_lock;
 mod free;
 mod getenv;
 mod labs;
@@ -163,6 +164,8 @@ pub use atexit::{
     __cxa_finalize,
     atexit,
     call_atexit_handlers,
+    lock_atexit_for_fork,
+    unlock_atexit_after_fork,
 };
 pub use atof::atof;
 pub use atoi::atoi;

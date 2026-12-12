@@ -80,6 +80,11 @@ pub fn dlopen(filename: &str, global: bool) -> Result<DlHandle, Error> {
         }
     }
     if let Some((dlhandle, dlfile)) = already_loaded {
+        // A child of `fork()` cannot finish constructors that another thread of
+        // its parent was running, so it fails to open their library.
+        let init_state: Arc<InitState> = dlfile.lock().init_state();
+        init_state.check_not_interrupted()?;
+
         // If the caller requests RTLD_GLOBAL on a library that was
         // previously loaded without it, promote it to global scope now.
         if global {
@@ -101,10 +106,11 @@ pub fn dlopen(filename: &str, global: bool) -> Result<DlHandle, Error> {
         // holding it here would deadlock them. A re-entrant open from the
         // constructing thread itself does not wait — see
         // `InitState::wait_until_constructed`.
-        let tid: i32 = current_tid()?;
-        let init_state: Arc<InitState> = dlfile.lock().init_state();
         drop(registry);
-        init_state.wait_until_constructed(tid);
+        if let Err(error) = init_state.wait_until_constructed() {
+            lock_masked(&*dlfile).decrement_open_count();
+            return Err(error);
+        }
         return Ok(dlhandle);
     }
 
@@ -225,7 +231,7 @@ pub fn dlopen(filename: &str, global: bool) -> Result<DlHandle, Error> {
 /// call would block forever in [`InitState::wait_until_constructed`] waiting for
 /// constructors that cannot finish until this very call returns. A lookup
 /// failure is therefore propagated to the caller rather than silently ignored.
-fn current_tid() -> Result<i32, Error> {
+pub(super) fn current_tid() -> Result<i32, Error> {
     Ok(i32::from(::sys::kcall::pm::__kcall_gettid()?))
 }
 

@@ -28,13 +28,14 @@
 //! holds one of these locks only takes locks that come after it.
 //!
 //! 1. The dynamic loader: the registry of libraries, then the libraries pinned in the global scope,
-//!    then the global symbol table, then the search paths. The holders of the registry load and
-//!    unload libraries, which takes the lock of each library, the descriptor cache, the virtual
-//!    address allocator, the request state and the heap. `fork()` does not take the lock of each
-//!    library: only the holders of the registry change a library, and other threads only read it,
-//!    so the child unlocks every library. The libraries pinned for their fork handlers come right
-//!    after those pinned in the global scope. A holder of the registry may wait for the lock of a
-//!    library, so the threads that lock a library without the registry block signals too.
+//!    then the global symbol table, then the search paths, then the error that `dlerror()` reports.
+//!    The holders of the registry load and unload libraries, which takes the lock of each library,
+//!    the descriptor cache, the environment, the virtual address allocator, the request state and
+//!    the heap. `fork()` does not take the lock of each library: only the holders of the registry
+//!    change a library, and other threads only read it, so the child unlocks every library. The
+//!    libraries pinned for their fork handlers come right after those pinned in the global scope. A
+//!    holder of the registry may wait for the lock of a library, so the threads that lock a library
+//!    without the registry block signals too. The holders of the error take no other lock.
 //! 2. The registries of the threads library: those of the cleanup handlers, of the condition
 //!    variables, of the mutexes, of the read-write locks, and of the thread-specific data. Their
 //!    holders allocate memory. `fork()` does not take the lock of the state of each read-write
@@ -42,18 +43,21 @@
 //!    lock that another thread of the parent was taking or releasing is undefined in the child, as
 //!    POSIX allows for any lock that another thread holds.
 //! 3. The descriptor cache. Its holders allocate memory.
-//! 4. The fork gate, which is not a lock (see `crate::fork_gate`). `fork()` announces itself only
+//! 4. The environment of the C library: its table, then the array of `environ`, then the callback
+//!    of `setenv()`. The holders of the table allocate memory.
+//! 5. The registry of the handlers of `atexit()`. Its holders take no other lock.
+//! 6. The fork gate, which is not a lock (see `crate::fork_gate`). `fork()` announces itself only
 //!    once it holds the locks that come before the gate, so that no thread waits at the gate while
 //!    it holds one of them.
-//! 5. The thread registry. Its holders release the stacks of threads, which takes the virtual
+//! 7. The thread registry. Its holders release the stacks of threads, which takes the virtual
 //!    address allocator, and allocate memory.
-//! 6. The map of memory segments. Its holders reserve address space, which takes the virtual
+//! 8. The map of memory segments. Its holders reserve address space, which takes the virtual
 //!    address allocator, and allocate memory. Its `child` handler also finishes the unmapping of the
 //!    ranges that other threads of the parent were unmapping, which takes the virtual address
 //!    allocator and the heap, whose `child` handlers run before it.
-//! 7. The virtual address allocator. Its holders take no other lock.
-//! 8. The request state. Its holders allocate memory.
-//! 9. The heap. Its holders take no other lock.
+//! 9. The virtual address allocator. Its holders take no other lock.
+//! 10. The request state. Its holders allocate memory.
+//! 11. The heap. Its holders take no other lock.
 //!
 //! Before all of them, `fork()` takes the lock on the named semaphores of the process (see
 //! `crate::semaphore`), which it holds until the filesystem daemon copied them to the child.
@@ -205,6 +209,14 @@ static REGISTRY: &[ForkHandlers] = &[
         parent: crate::fork_gate::withdraw,
         child: crate::fork_gate::reset,
     },
+    ForkHandlers::releasing_alike(
+        ::libc_stdlib::lock_atexit_for_fork,
+        ::libc_stdlib::unlock_atexit_after_fork,
+    ),
+    ForkHandlers::releasing_alike(
+        ::libc_stdlib::env_table::lock_for_fork,
+        ::libc_stdlib::env_table::unlock_after_fork,
+    ),
     ForkHandlers::releasing_alike(crate::fdtable::lock_for_fork, crate::fdtable::unlock_after_fork),
     ForkHandlers {
         prepare: crate::pthread::lock_registries_for_fork,

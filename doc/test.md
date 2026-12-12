@@ -117,13 +117,19 @@ The `posix/test-c-fork-locks` suite forks while another thread keeps a lock that
 the thread changes the protection of a 4 MiB mapping back to back, or creates and joins threads with
 4 MiB stacks back to back. Each child must map a page, or create a thread and map a page, and exit,
 and the suite reports the latency of `fork()`. Further cases keep busy the descriptor cache, the
-registries of the threads library, and the locks of the dynamic loader (with `lib/libmul.so` from
-`posix-tests-ramfs.img`), and their children take the same locks; another has a thread and children
-call `getentropy()`, which the kernel serves without a lock of the library.
-Two last cases have a signal handler fork while its thread changes protections and maps pages, or
-calls `getentropy()` and locks a mutex, back to back. Children are polled until a deadline and
-killed if they hang, and `alarm()` bounds the run, so that a child that inherits a held lock fails
-the suite instead of hanging it.
+registries of the threads library, the locks of the dynamic loader (with `lib/libmul.so` from
+`posix-tests-ramfs.img`), the environment, the registry of the handlers of `atexit()`, and the state
+of `dlerror()`, and their children take the same locks; another has a thread and children call
+`getentropy()`, which the kernel serves without a lock of the library. Three last cases have a
+signal handler fork while its thread changes protections and maps pages, calls `getentropy()` and
+locks a mutex, or uses the environment, `atexit()` and `dlerror()`, back to back. Children are
+polled until a deadline and killed if they hang, and `alarm()` bounds the run, so that a child that
+inherits a held lock fails the suite instead of hanging it. The
+`posix/test-c-dlfcn-init-concurrent` suite also forks while another thread runs the constructor of a
+library: the child must fail to `dlopen()` the library, instead of waiting forever for a constructor
+that no thread of the child finishes. Last, the constructor itself forks, from a signal handler that
+returns in the child too: the thread that forked must finish the constructor in the child, and open
+the library again from it.
 The `posix/test-c-pthread-atfork` suite checks that `fork()` calls the `pthread_atfork()` handlers
 in the order that POSIX specifies, in the parent, a child, and a grandchild, and that handlers can
 lock mutexes, allocate memory, and write to a descriptor while `fork()` runs them.
