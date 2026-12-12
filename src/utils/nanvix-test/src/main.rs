@@ -500,6 +500,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             signal,
             wait_in_flight,
             kill_signal,
+            distinct_output,
         } = test_config;
 
         // When program_args_padding_len is set, generate a synthetic argument string.
@@ -534,7 +535,8 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
         debug!(
             "main(): running test (executor={}, name={}, iterations={}, program={:?}, \
              program_args={:?}, program_env={:?}, expected_output={:?}, expect_empty_output={}, \
-             expected_exit_code={:?}, extra_nanvixd_args={:?}, signal={:?}, wait_in_flight={})",
+             expected_exit_code={:?}, extra_nanvixd_args={:?}, signal={:?}, wait_in_flight={}, \
+             distinct_output={})",
             executor,
             name,
             iterations,
@@ -546,7 +548,8 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             expected_exit_code,
             extra_nanvixd_args,
             signal,
-            wait_in_flight
+            wait_in_flight,
+            distinct_output
         );
 
         let executor_name: ExecutorName = ExecutorName::from_str(executor.as_str())?;
@@ -770,6 +773,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     &runner_config,
                     iterations,
                     workload,
+                    distinct_output,
                     &log_layout,
                     &extra_nanvixd_args,
                     cancellation_token.clone(),

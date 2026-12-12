@@ -39,3 +39,14 @@ where
     }
     Ok(())
 }
+
+/// Reads from an async stream until EOF and returns the bytes. Used to collect daemon stdio
+/// pipes when the executor checks their contents.
+pub(crate) async fn collect_stream<R>(mut reader: R) -> ::std::io::Result<Vec<u8>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let mut bytes: Vec<u8> = Vec::new();
+    reader.read_to_end(&mut bytes).await?;
+    Ok(bytes)
+}

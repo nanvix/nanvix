@@ -556,6 +556,11 @@ pub struct TestCaseConfig {
     /// it to exit. The executor then never closes the input of the workload, so that a workload
     /// that reads its input until the end keeps running. Only supported by the `http` executor.
     pub kill_signal: Option<u32>,
+    /// Flag indicating that every guest run must print a different stdout, as runs that draw
+    /// entropy do. The `snapshot-restore` executor then restores each snapshot twice, so that both
+    /// cold boots and restores of the same snapshot are compared. Only supported by the
+    /// `snapshot-restore` executor.
+    pub distinct_output: bool,
 }
 
 impl TestCaseConfig {
@@ -607,6 +612,7 @@ impl TestCaseConfig {
         let signal_field: String = format!("{entry_prefix}.signal");
         let wait_in_flight_field: String = format!("{entry_prefix}.wait_in_flight");
         let kill_signal_field: String = format!("{entry_prefix}.kill_signal");
+        let distinct_output_field: String = format!("{entry_prefix}.distinct_output");
 
         Ok(Self {
             executor: read_required_string(table, "executor", executor_field.as_str())?,
@@ -667,6 +673,12 @@ impl TestCaseConfig {
                 .map(u32::try_from)
                 .transpose()
                 .map_err(|error| ::anyhow::anyhow!("{kill_signal_field} is too large ({error})"))?,
+            distinct_output: read_bool_with_default(
+                table,
+                "distinct_output",
+                distinct_output_field.as_str(),
+                false,
+            )?,
         })
     }
 
@@ -749,6 +761,15 @@ impl TestCaseConfig {
         if self.kill_signal.is_some() && self.expected_output.as_deref().unwrap_or("").is_empty() {
             let reason: String = format!(
                 "tests[{index}] must set a non-empty 'expected_output' along with 'kill_signal'"
+            );
+            return Err(::anyhow::anyhow!(reason));
+        }
+
+        if self.distinct_output && self.executor != "snapshot-restore" {
+            let reason: String = format!(
+                "tests[{index}] cannot set 'distinct_output' when executor is '{}' (only the \
+                 'snapshot-restore' executor supports it)",
+                self.executor
             );
             return Err(::anyhow::anyhow!(reason));
         }

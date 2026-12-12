@@ -12,7 +12,10 @@ pub mod signal;
 pub mod snapshot_restore;
 pub mod snapshot_save_exit;
 pub mod terminal;
-pub(crate) use self::common::drain_stream;
+pub(crate) use self::common::{
+    collect_stream,
+    drain_stream,
+};
 
 //==================================================================================================
 // Imports
