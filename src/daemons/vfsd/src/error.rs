@@ -100,6 +100,7 @@ pub(crate) fn fat32_to_error_code(e: &::vfs::Fat32Error) -> ErrorCode {
         Fat32Error::NoDevice => ErrorCode::NoSuchDeviceOrAddress,
         Fat32Error::PermissionDenied => ErrorCode::PermissionDenied,
         Fat32Error::ValueOverflow => ErrorCode::ValueOverflow,
+        Fat32Error::FileTooLarge => ErrorCode::FileTooLarge,
     }
 }
 

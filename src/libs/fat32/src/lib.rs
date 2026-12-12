@@ -46,6 +46,7 @@ pub use crate::{
         ReadOnlyFatFile,
         ReadOnlyMemoryStorage,
         FAT_EPOCH_SECS,
+        MAX_FILE_SIZE,
     },
     path::FatResolvedPath,
 };

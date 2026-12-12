@@ -82,6 +82,7 @@ use ::core::sync::atomic::Ordering;
 use ::fat32::{
     Fat32Error,
     FAT_EPOCH_SECS,
+    MAX_FILE_SIZE,
 };
 use ::spin::Mutex;
 use ::sys::pm::{
@@ -2216,14 +2217,33 @@ pub fn vfs_ftruncate(fd: c_int, length: off_t) -> Result<(), Fat32Error> {
 ///
 /// If the file is smaller than the target size, it is extended by writing
 /// zero bytes. The file offset is preserved.
+///
+/// A range with a negative offset or a length that is not positive fails with
+/// [`Fat32Error::InvalidArgument`]. A range fails with [`Fat32Error::FileTooLarge`] if its end does
+/// not fit in an [`off_t`], whatever the file, or if it ends past [`MAX_FILE_SIZE`] and the file is
+/// a FAT file. The largest size of the files of other file systems, such as the host file system,
+/// is not checked here. Either error leaves the file unchanged.
 pub fn vfs_fallocate(fd: c_int, offset: off_t, len: off_t) -> Result<(), Fat32Error> {
     let open_file: OpenFile = entry_arc(fd)?;
     let mut guard = open_file.lock();
     let entry: &mut VfsEntry = &mut guard;
     entry.require_data_access()?;
+    if offset < 0 || len <= 0 {
+        return Err(Fat32Error::InvalidArgument);
+    }
+    // The caller chooses the range, so its end may overflow.
+    let end: off_t = offset.checked_add(len).ok_or(Fat32Error::FileTooLarge)?;
+    let target_size: u64 = end as u64;
     match &mut entry.handle {
+        // A FAT file cannot grow past `MAX_FILE_SIZE` bytes.
+        VfsFileHandle::Fat32(_)
+        | VfsFileHandle::Fat32ReadOnly(_)
+        | VfsFileHandle::DirectRead(_)
+            if target_size > MAX_FILE_SIZE =>
+        {
+            Err(Fat32Error::FileTooLarge)
+        },
         VfsFileHandle::Fat32(file) => {
-            let target_size: u64 = (offset + len) as u64;
             let current_size: u64 = file.size()?;
             if current_size >= target_size {
                 return Ok(());
@@ -2232,7 +2252,8 @@ pub fn vfs_fallocate(fd: c_int, offset: off_t, len: off_t) -> Result<(), Fat32Er
             // Save the current offset.
             let saved: u64 = file.seek(file_seek::SEEK_CUR, 0)?;
 
-            // Seek to end and write zeros in a loop (fatfs writes per-cluster).
+            // Seek to end and write zeros in a loop (fatfs writes per-cluster). The target size is
+            // at most `MAX_FILE_SIZE`, so what remains to write fits in a `usize`.
             file.seek(file_seek::SEEK_END, 0)?;
             let mut remaining: usize = (target_size - current_size) as usize;
             let zeros: [u8; 512] = [0u8; 512];
@@ -2253,7 +2274,6 @@ pub fn vfs_fallocate(fd: c_int, offset: off_t, len: off_t) -> Result<(), Fat32Er
         // The size of a file that can only read never changes, so the request can only hold if the
         // file is already large enough.
         VfsFileHandle::Fat32ReadOnly(file) => {
-            let target_size: u64 = (offset + len) as u64;
             if file.size()? >= target_size {
                 Ok(())
             } else {

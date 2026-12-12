@@ -1285,6 +1285,81 @@ fn lseek_rejects_overflowing_positions() {
     forget_processes(&[pid]);
 }
 
+/// Tests that `posix_fallocate()` fails a range with a negative offset or a length that is not
+/// positive with [`Fat32Error::InvalidArgument`], and one that ends past the largest size of a file
+/// with [`Fat32Error::FileTooLarge`], and that it leaves the file and its position unchanged, on
+/// every kind of handle of a FAT file. The range of a request on a host file is checked too.
+#[test]
+fn fallocate_rejects_invalid_ranges() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x742e);
+    set_current_process(pid);
+    let mount: &str = "/fallocate-ranges";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    mount_image_with_files("/fallocate-ranges-ro", true);
+
+    let create_flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let file: c_int = vfs_open("/fallocate-ranges/file", create_flags).expect("create file");
+    assert_eq!(vfs_write(file, b"data"), Ok(4));
+    let read_only: c_int =
+        vfs_open("/fallocate-ranges-ro/fragmented.bin", file_access_mode::O_RDONLY)
+            .expect("open fragmented file");
+    let direct: c_int = vfs_open("/fallocate-ranges-ro/data.txt", file_access_mode::O_RDONLY)
+        .expect("open data file");
+
+    // A FAT file holds at most `u32::MAX` bytes.
+    let max_size: off_t = off_t::from(u32::MAX);
+    for (fd, kind) in [
+        (file, "Fat32"),
+        (read_only, "Fat32ReadOnly"),
+        (direct, "DirectRead"),
+    ] {
+        assert_eq!(handle_kind(fd), kind);
+        let mut before: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+        vfs_fstat(fd, &mut before).expect("fstat file");
+        assert_eq!(vfs_lseek(fd, 1, file_seek::SEEK_SET), Ok(1));
+        for (offset, len, error) in [
+            (-1, 1, Fat32Error::InvalidArgument),
+            (0, 0, Fat32Error::InvalidArgument),
+            (0, -1, Fat32Error::InvalidArgument),
+            (off_t::MAX, 1, Fat32Error::FileTooLarge),
+            (0, max_size + 1, Fat32Error::FileTooLarge),
+            (1, max_size, Fat32Error::FileTooLarge),
+        ] {
+            assert_eq!(
+                vfs_fallocate(fd, offset, len),
+                Err(error),
+                "fallocate({offset}, {len}) of a {kind} handle"
+            );
+        }
+        let mut after: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+        vfs_fstat(fd, &mut after).expect("fstat file");
+        assert_eq!(after.st_size, before.st_size, "size should be unchanged ({kind})");
+        assert_eq!(
+            vfs_lseek(fd, 0, file_seek::SEEK_CUR),
+            Ok(1),
+            "position should be unchanged ({kind})"
+        );
+    }
+    // A range that ends at the largest size of a file is not too large.
+    assert_eq!(vfs_fallocate(read_only, 0, max_size), Err(Fat32Error::ReadOnly));
+
+    // vfsd does not forward requests on host files, but checks their ranges all the same.
+    let host: c_int =
+        vfs_alloc_hostfs(77, false, None, file_access_mode::O_RDWR).expect("allocate host file");
+    assert_eq!(vfs_fallocate(host, -1, 1), Err(Fat32Error::InvalidArgument));
+    assert_eq!(vfs_fallocate(host, off_t::MAX, 1), Err(Fat32Error::FileTooLarge));
+    assert_eq!(vfs_fallocate(host, 0, max_size + 1), Err(Fat32Error::NotSupported));
+
+    for fd in [host, direct, read_only, file] {
+        vfs_close(fd).expect("close descriptor");
+    }
+    vfs_unlink("/fallocate-ranges/file").expect("unlink file");
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
 /// Tests that data written through a FAT descriptor is visible to `stat()` and to descriptors
 /// opened afterwards, while the writing descriptor is still open.
 #[test]
