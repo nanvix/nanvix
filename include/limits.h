@@ -52,6 +52,7 @@ extern "C" {
 #define ULLONG_MAX (__LONG_LONG_MAX__ * 2ULL + 1ULL)
 
 /* POSIX path, name, and resource limits (sysapi/limits.rs). */
+#define GETENTROPY_MAX 256
 #define HOST_NAME_MAX 255
 #define IOV_MAX 16
 #define NAME_MAX 255

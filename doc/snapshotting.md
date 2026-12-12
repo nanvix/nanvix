@@ -37,6 +37,7 @@ Where `<stem>` is derived from the kernel filename (e.g., `kernel` from `bin/ker
 | --------------------- | --------------------------------------------------------- |
 | Host TSC value        | Host CPU timestamp counter continues independently        |
 | Wall-clock time       | The pvclock wall-clock offset is refreshed from host UTC on restore |
+| Kernel CSPRNG seed    | The kernel requests a fresh seed from the host after restore |
 | IKC channels          | Host-side Tokio mpsc channels are recreated on each spawn |
 | hostfsd worker thread | Host OS thread with open file descriptors; spawned fresh  |
 | Host file descriptors | Kernel fd table entries are per-process, not serialized   |
@@ -134,8 +135,9 @@ When `-snapshot` points to an existing snapshot, the restore path:
 3. Maps the `.vmem` file as guest physical memory (COW on WHP, `MAP_FIXED` on KVM).
 4. Restores vCPU registers, interrupt controller, and timer state from the state file.
 5. Refreshes the pvclock wall-clock offset using host UTC minus the restored monotonic time.
-6. Sets `skip_next_snapshot = true` on KVM to prevent re-triggering.
-7. Resumes execution from the instruction following the snapshot call.
+6. Advances the entropy generation in the control registers.
+7. Sets `skip_next_snapshot = true` on KVM to prevent re-triggering.
+8. Resumes execution from the instruction following the snapshot call.
 
 The guest resumes as if `snapshot()` just returned `Ok(())`.
 
@@ -148,6 +150,12 @@ retain those kernels' clock semantics; create a new snapshot to use separate clo
 
 On WHP, the offset is sampled again when the vCPU run-loop clock starts, so delays between
 snapshot loading and execution (for example, profiler setup) do not leave UTC behind the host.
+
+`getentropy()` draws from a kernel CSPRNG. When the entropy generation changes, the kernel requests
+a fresh seed from the host before it serves the next request, and mixes it into the CSPRNG.
+Restores of the same snapshot therefore draw different random bytes. Randomness that the guest
+drew before the snapshot, such as the state of a user-space generator, is restored as is, so every
+restore of the snapshot shares it.
 
 ### 4.3 The `skip_next_snapshot` Mechanism
 
@@ -251,3 +259,4 @@ latencies.push(start.elapsed());
 - [ ] On restore, the guest must explicitly mount hostfs again.
 - [ ] RAMFS state from before the snapshot is available immediately on restore.
 - [ ] Use `CLOCK_MONOTONIC` for elapsed guest time and `CLOCK_REALTIME` for current host UTC.
+- [ ] Draw randomness that restores must not share with `getentropy()` after the restore.

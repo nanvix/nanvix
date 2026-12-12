@@ -853,6 +853,47 @@ unsafe fn read_control_register(offset: usize) -> u32 {
 ///
 /// # Description
 ///
+/// Returns the entropy generation in the MicroVM control registers. The VMM changes it at boot and
+/// after each snapshot restore, to tell the kernel to request a fresh seed for its CSPRNG.
+///
+/// # Returns
+///
+/// The entropy generation, or zero if the VMM supplies no entropy.
+///
+pub fn entropy_generation() -> u32 {
+    // SAFETY: The control registers are memory-mapped at fixed addresses that are valid and mapped
+    // on the MicroVM platform.
+    unsafe { read_control_register(::config::microvm::DEFAULT_MICROVM_CTRL_ENTROPY_GENERATION) }
+}
+
+///
+/// # Description
+///
+/// Requests a seed of entropy from the host. The VMM writes the seed into the caller's buffer
+/// before it resumes the vCPU, so that the caller holds the only copy and can wipe it.
+///
+/// # Parameters
+///
+/// - `seed`: Buffer that receives the seed.
+///
+pub fn request_entropy_seed(seed: &mut [u8; ::config::microvm::ENTROPY_SEED_SIZE]) {
+    let seed_gpa: usize = gva_to_gpa(seed.as_mut_ptr().expose_provenance());
+    // SAFETY: The port I/O write hands the VMM the address of `seed`, which the VMM fills before it
+    // resumes the vCPU. Unlike `::arch::io::out32()`, this asm block is not `nomem`, so the
+    // compiler assumes that it writes `seed`. The kernel lies below 4 GiB, so the address fits.
+    unsafe {
+        ::core::arch::asm!(
+            "out dx, eax",
+            in("dx") ::config::microvm::DEFAULT_ENTROPY_PORT,
+            in("eax") seed_gpa as u32,
+            options(preserves_flags, nostack)
+        );
+    }
+}
+
+///
+/// # Description
+///
 /// Returns the TSC base frequency in MHz as provided by the VMM via a
 /// microvm control register. Returns `0` when the VMM did not populate
 /// the register.

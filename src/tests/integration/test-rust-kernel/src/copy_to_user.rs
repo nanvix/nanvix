@@ -14,7 +14,7 @@
 //!
 //! 1. `sigprocmask()` and `sigaction()` fail with `EFAULT` when they cannot store the previous mask
 //!    or action, and leave the mask and the disposition unchanged.
-//! 2. `sigpending()` and the clock reads fail with `EFAULT`.
+//! 2. `sigpending()`, the clock reads, and `getentropy()` fail with `EFAULT`.
 //! 3. `recv()` fails with `EFAULT` and leaves the message pending.
 //! 4. `join_thread()` fails with `EFAULT` and leaves the thread joinable.
 //! 5. The kernel leaves the read-only page untouched.
@@ -61,6 +61,7 @@ use ::sys::{
         SigSet,
         ThreadCreateArgs,
         ThreadIdentifier,
+        GETENTROPY_MAX,
         SIGUSR2,
         SIG_DFL,
         SIG_IGN,
@@ -258,6 +259,31 @@ fn test_clock_reads() -> Result<(), Error> {
     Ok(())
 }
 
+/// Verifies that `getentropy()` fails with `EFAULT` when it cannot store the random bytes, and with
+/// `EINVAL` when asked for more than [`GETENTROPY_MAX`] bytes.
+fn test_getentropy() -> Result<(), Error> {
+    const TEST: &str = "getentropy";
+    let length: u32 = to_argument(READ_ONLY_SIZE)?;
+    for (destination, address) in bad_destinations() {
+        // The kernel call is issued directly, because its wrapper only takes valid storage.
+        let result: i64 =
+            ::sys::kcall2!(KcallNumber::GetEntropy.into(), to_argument(address)?, length);
+        expect_bad_address(TEST, destination, to_result(result))?;
+    }
+
+    // The kernel call is issued directly, because its wrapper rejects long buffers itself.
+    let mut buffer: [u8; GETENTROPY_MAX + 1] = [0; GETENTROPY_MAX + 1];
+    let result: i64 = ::sys::kcall2!(
+        KcallNumber::GetEntropy.into(),
+        to_argument(buffer.as_mut_ptr().addr())?,
+        to_argument(buffer.len())?
+    );
+    match to_result(result) {
+        Err(error) if error.code == ErrorCode::InvalidArgument => Ok(()),
+        _ => fail(TEST, "no EINVAL for a request of more than GETENTROPY_MAX bytes"),
+    }
+}
+
 /// Verifies that `recv()` fails with `EFAULT` when it cannot store the message, and leaves the
 /// message pending.
 fn test_recv() -> Result<(), Error> {
@@ -381,6 +407,9 @@ pub fn run() -> Result<(), Error> {
 
     test_clock_reads()?;
     ::syslog::info!("test-kernel: copy_to_user: PASS - clock_reads");
+
+    test_getentropy()?;
+    ::syslog::info!("test-kernel: copy_to_user: PASS - getentropy");
 
     test_recv()?;
     ::syslog::info!("test-kernel: copy_to_user: PASS - recv");

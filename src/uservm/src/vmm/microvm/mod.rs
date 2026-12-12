@@ -12,6 +12,7 @@
 //==================================================================================================
 
 pub mod emulator;
+mod entropy;
 pub mod guest;
 mod pvclock;
 pub mod ramfs;
@@ -736,6 +737,9 @@ impl Vmm {
                 &tsc_freq_mhz.to_le_bytes(),
             )?;
             trace!("ctrl: tsc_freq_mhz={tsc_freq_mhz}");
+
+            // Tell the kernel to seed its CSPRNG with host entropy.
+            entropy::advance_generation(&mut vmem)?;
 
             #[cfg(feature = "profile-time")]
             #[allow(clippy::cast_possible_truncation)]
@@ -1619,6 +1623,9 @@ impl Vmm {
         }
 
         pvclock::refresh_boot_time(&mut *self.vmem.lock().await, vm.get_clock()?.clock)?;
+
+        // Make the kernel reseed its CSPRNG, so that guests restored from this snapshot diverge.
+        entropy::advance_generation(&mut *self.vmem.lock().await)?;
 
         // Mark that the next snapshot command from the guest should be skipped,
         // since KVM will re-execute the `out` instruction that triggered the original snapshot.

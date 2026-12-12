@@ -87,3 +87,10 @@ pub use timer::{
     TIMER_MAX,
 };
 pub use uid::UserIdentifier;
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Maximum number of bytes that a single `getentropy()` request may ask for.
+pub const GETENTROPY_MAX: usize = ::sysapi::limits::GETENTROPY_MAX;

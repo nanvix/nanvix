@@ -17,6 +17,9 @@ use crate::{
 /// Number of bits in a byte.
 pub const CHAR_BIT: usize = 8;
 
+/// Maximum number of bytes that a single call to `getentropy()` may request.
+pub const GETENTROPY_MAX: usize = 256;
+
 /// Maximum number of bytes in a multibyte character for the supported encoding.
 pub const MB_LEN_MAX: usize = 4;
 

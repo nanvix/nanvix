@@ -13,6 +13,7 @@ mod detach_thread;
 mod duplicate;
 mod execv;
 mod get_thread_data_area;
+mod getentropy;
 mod gettime;
 mod join_thread;
 mod kill;
@@ -46,6 +47,7 @@ pub use detach_thread::detach_thread;
 pub use duplicate::duplicate;
 pub use execv::execv;
 pub use get_thread_data_area::get_thread_data_area;
+pub use getentropy::getentropy;
 pub use gettime::{
     gettime,
     ClockSource,

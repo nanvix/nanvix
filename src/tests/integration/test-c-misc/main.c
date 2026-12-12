@@ -65,6 +65,7 @@ int main(int argc, const char *argv[])
     test_uname();
     test_gethostname();
     test_getenv();
+    test_getentropy();
 #ifndef __hyperlight__
     // Runs last, because it waits for children, which other tests assume the process never does.
     test_children_times();

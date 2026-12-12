@@ -312,6 +312,15 @@ pub mod microvm {
     /// per byte on [`DEFAULT_STDOUT_PORT`].
     pub const DEFAULT_KLOG_PORT: u16 = 0xeb;
 
+    /// I/O port used by the kernel to request a seed for its CSPRNG (Dword width). The kernel writes
+    /// the guest physical address of a buffer of [`ENTROPY_SEED_SIZE`] bytes, which the VMM fills
+    /// with entropy from the host before it resumes the vCPU. The seed thus stays in kernel memory,
+    /// out of the pages that processes can map.
+    pub const DEFAULT_ENTROPY_PORT: u16 = 0xec;
+
+    /// Size of a seed that the VMM supplies through [`DEFAULT_ENTROPY_PORT`] (in bytes).
+    pub const ENTROPY_SEED_SIZE: usize = 32;
+
     /// Timer period in microseconds, derived from the kernel timer frequency.
     pub const TIMER_PERIOD_US: u64 =
         (crate::constants::MICROSECONDS_PER_SECOND as u64) / (crate::kernel::TIMER_FREQ as u64);
@@ -353,6 +362,12 @@ pub mod microvm {
     /// The VMM writes the host TSC base frequency (in MHz) here before boot so the kernel
     /// can use RDTSC-based LAPIC timer calibration without requiring CPUID leaf 0x16.
     pub const DEFAULT_MICROVM_CTRL_TSC_FREQ_MHZ: usize = 0x00000014;
+
+    /// Default base address for the entropy generation register (32-bit wide read-only
+    /// register). The VMM increments it, skipping zero, at boot and after each snapshot restore,
+    /// while the vCPU is stopped. When it changes, the kernel requests a fresh seed for its CSPRNG
+    /// through [`DEFAULT_ENTROPY_PORT`]. Zero means that the VMM supplies no entropy.
+    pub const DEFAULT_MICROVM_CTRL_ENTROPY_GENERATION: usize = 0x00000018;
 
     /// Offset of the kernel arguments length field (u16, little-endian).
     pub const DEFAULT_MICROVM_CTRL_KERNEL_ARGS_LEN: usize = 0x00000efc;

@@ -27,6 +27,7 @@ use crate::{
         SigSet,
         ThreadCreateArgs,
         ThreadIdentifier,
+        GETENTROPY_MAX,
     },
     time::SystemTime,
 };
@@ -1254,6 +1255,43 @@ fn gettime(buffer: &mut SystemTime, number: KcallNumber) -> Result<(), Error> {
     // NOTE: errors are unlikely because gettime typically succeeds for a valid buffer.
     if unlikely(result != 0) {
         Err(Error::new(ErrorCode::try_from(result)?, "failed to get time"))
+    } else {
+        Ok(())
+    }
+}
+
+//==================================================================================================
+// Get Entropy
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Fills a buffer with random bytes from the kernel CSPRNG.
+///
+/// # Parameters
+///
+/// - `buffer`: Buffer to fill, at most [`GETENTROPY_MAX`] bytes long.
+///
+/// # Returns
+///
+/// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+///
+#[unsafe(no_mangle)]
+pub fn __kcall_getentropy(buffer: &mut [u8]) -> Result<(), Error> {
+    // Reject long buffers before their length is truncated to a kernel call argument.
+    if buffer.len() > GETENTROPY_MAX {
+        return Err(Error::new(ErrorCode::InvalidArgument, "buffer exceeds GETENTROPY_MAX"));
+    }
+
+    let result: i64 = kcall2!(
+        KcallNumber::GetEntropy.into(),
+        buffer.as_mut_ptr() as usize as u32,
+        buffer.len() as u32
+    );
+
+    if unlikely(result != 0) {
+        Err(Error::new(ErrorCode::try_from(result)?, "failed to get entropy"))
     } else {
         Ok(())
     }
