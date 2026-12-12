@@ -5,7 +5,10 @@
 // Imports
 //==================================================================================================
 
-use crate::sys_types::c_ssize_t;
+use crate::{
+    ffi::c_int,
+    sys_types::c_ssize_t,
+};
 
 //==================================================================================================
 // Constants
@@ -65,3 +68,9 @@ pub const SSIZE_MAX: c_ssize_t = 0x7fffffff;
 
 /// Maximum number of data keys that can be created by a process.
 pub const PTHREAD_KEYS_MAX: usize = _POSIX_THREAD_KEYS_MAX;
+
+/// Maximum number of timers per process.
+pub const TIMER_MAX: usize = 32;
+
+/// Maximum number of timer expiration overruns.
+pub const DELAYTIMER_MAX: c_int = 0x7fffffff;

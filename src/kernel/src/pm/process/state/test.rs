@@ -9,6 +9,7 @@ use super::{
     delivery_test,
     kill_test,
     sigframe,
+    signal,
     signal_test,
     sync_test,
     test_detach,
@@ -24,6 +25,7 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= delivery_test::test();
     passed &= test_detach::test();
     passed &= signal_test::test();
+    passed &= signal::timer_test();
     passed &= sigframe::test();
     passed &= kill_test::test();
     passed &= sync_test::test();

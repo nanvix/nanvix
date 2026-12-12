@@ -2,6 +2,14 @@
 // Licensed under the MIT License.
 
 //==================================================================================================
+// Modules
+//==================================================================================================
+
+// TODO (#2854): Remove this lint allowance once the timer kernel calls use the timer table.
+#[allow(dead_code)]
+mod timer;
+
+//==================================================================================================
 // Imports
 //==================================================================================================
 
@@ -49,6 +57,14 @@ use ::sys::{
     },
     time::SystemTime,
 };
+
+//==================================================================================================
+// Exports
+//==================================================================================================
+
+#[cfg(feature = "test")]
+pub(super) use timer::test as timer_test;
+pub use timer::TimerTable;
 
 //==================================================================================================
 // Constants
@@ -122,8 +138,9 @@ pub struct SignalControl {
     /// Registered by the `SigRestorer` kernel call and read when an asynchronous signal frame is
     /// built, to set the handler's return address.
     restorer: Option<VirtualAddress>,
-    /// One-shot SIGALRM deadline, independent of thread sleep deadlines.
-    alarm: Option<SystemTime>,
+    /// Timers that post signals to the process: the one-shot `SIGALRM` timer of `alarm()`, whose
+    /// deadline is independent of thread sleep deadlines, and the POSIX timers.
+    timers: TimerTable,
 }
 
 //==================================================================================================
@@ -487,7 +504,7 @@ impl SignalControl {
     /// # Parameters
     ///
     /// - `seconds`: Delay in seconds, or zero to cancel.
-    /// - `now`: Current monotonic time.
+    /// - `now`: Current wall-clock time.
     ///
     /// # Returns
     ///
@@ -506,7 +523,7 @@ impl SignalControl {
             )
         };
         self.expire_alarm(now);
-        let remaining: u32 = match self.alarm {
+        let remaining: u32 = match self.timers.alarm() {
             Some(previous) => match previous.checked_sub(&now) {
                 Ok(remaining) => {
                     let seconds: u64 =
@@ -520,7 +537,7 @@ impl SignalControl {
             },
             None => 0,
         };
-        self.alarm = deadline;
+        self.timers.set_alarm(deadline);
         Ok(remaining)
     }
 
@@ -531,17 +548,17 @@ impl SignalControl {
     ///
     /// # Parameters
     ///
-    /// - `now`: Current monotonic time.
+    /// - `now`: Current wall-clock time.
     ///
     /// # Returns
     ///
     /// Whether a signal was posted. Blocked signals remain pending until unmasked.
     ///
     pub fn expire_alarm(&mut self, now: SystemTime) -> bool {
-        if !self.alarm.is_some_and(|deadline| now >= deadline) {
+        if !self.timers.alarm().is_some_and(|deadline| now >= deadline) {
             return false;
         }
-        self.alarm = None;
+        self.timers.set_alarm(None);
         if matches!(self.disposition(SIGALRM), Some(SignalDisposition::Ignore)) {
             return false;
         }
@@ -552,12 +569,42 @@ impl SignalControl {
     ///
     /// # Description
     ///
+    /// Returns the timer table of the process.
+    ///
+    /// # Returns
+    ///
+    /// A reference to the [`TimerTable`] of the process.
+    ///
+    // TODO (#2854): Remove this lint allowance once the timer kernel calls use the timer table.
+    #[allow(dead_code)]
+    pub fn timers(&self) -> &TimerTable {
+        &self.timers
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the timer table of the process, for modification.
+    ///
+    /// # Returns
+    ///
+    /// A mutable reference to the [`TimerTable`] of the process.
+    ///
+    // TODO (#2854): Remove this lint allowance once the timer kernel calls use the timer table.
+    #[allow(dead_code)]
+    pub fn timers_mut(&mut self) -> &mut TimerTable {
+        &mut self.timers
+    }
+
+    ///
+    /// # Description
+    ///
     /// Produces the signal control block a forked child inherits from this (the parent's) one.
     ///
     /// The signal dispositions are copied verbatim, as POSIX requires, and the restorer is inherited
     /// because the child shares the parent's address space (the trampoline lives at the same
     /// address). The pending set is *not* inherited: a freshly forked child starts with no pending
-    /// signals or an alarm.
+    /// signals, no alarm, and no POSIX timers.
     ///
     /// # Returns
     ///
@@ -569,7 +616,7 @@ impl SignalControl {
             dispositions: self.dispositions.clone(),
             pending: 0,
             restorer: self.restorer,
-            alarm: None,
+            timers: TimerTable::default(),
         }
     }
 
@@ -585,7 +632,8 @@ impl SignalControl {
     /// example, `SIGCHLD`) is discarded, whether or not it is blocked, as POSIX requires whenever a
     /// signal action is set to [`SIG_DFL`]. The restorer lives in the outgoing image, so it is
     /// dropped — the freshly loaded image re-registers its own restorer at startup.
-    /// The process alarm deadline survives the image replacement.
+    /// The process alarm deadline survives the image replacement, but the POSIX timers are deleted,
+    /// as POSIX requires.
     ///
     /// # Returns
     ///
@@ -606,6 +654,7 @@ impl SignalControl {
         }
         self.pending &= !ignored;
         self.restorer = None;
+        self.timers.delete_posix_timers();
         ignored
     }
 }
@@ -619,7 +668,7 @@ impl Default for SignalControl {
             ],
             pending: 0,
             restorer: None,
-            alarm: None,
+            timers: TimerTable::default(),
         }
     }
 }

@@ -13,6 +13,7 @@ mod signal;
 mod sync;
 mod thread_create_args;
 mod tid;
+mod timer;
 mod uid;
 
 //==================================================================================================
@@ -72,4 +73,17 @@ pub use sync::{
 };
 pub use thread_create_args::ThreadCreateArgs;
 pub use tid::ThreadIdentifier;
+pub use timer::{
+    TimerEvent,
+    TimerSpec,
+    CLOCK_MONOTONIC,
+    CLOCK_REALTIME,
+    DELAYTIMER_MAX,
+    SIGEV_NONE,
+    SIGEV_SIGNAL,
+    SIGEV_THREAD,
+    SI_TIMER,
+    TIMER_ABSTIME,
+    TIMER_MAX,
+};
 pub use uid::UserIdentifier;
