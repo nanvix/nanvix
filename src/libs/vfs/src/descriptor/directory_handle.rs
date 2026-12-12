@@ -12,6 +12,7 @@ use crate::{
         self,
         DirEntry,
     },
+    mount::MountId,
     path::AnchoredPath,
 };
 use ::alloc::{
@@ -34,6 +35,8 @@ use ::sysapi::fcntl::atflags::AT_FDCWD;
 pub struct DirectoryHandle {
     /// Absolute path of the directory in the VFS.
     path: String,
+    /// The mount that the directory is opened from, if a mount serves it.
+    mount_id: Option<MountId>,
     /// Cached directory entries (populated on first read).
     entries: Option<Vec<DirEntry>>,
     /// Cursor into `entries` for sequential reads.
@@ -49,9 +52,29 @@ impl DirectoryHandle {
     pub fn new(path: String) -> Self {
         Self {
             path,
+            mount_id: None,
             entries: None,
             cursor: 0,
         }
+    }
+
+    /// Records the mount that the directory is opened from.
+    ///
+    /// # Parameters
+    ///
+    /// - `mount_id`: The mount that serves the directory.
+    ///
+    /// # Returns
+    ///
+    /// The handle, which now knows its mount.
+    pub(crate) fn on_mount(mut self, mount_id: MountId) -> Self {
+        self.mount_id = Some(mount_id);
+        self
+    }
+
+    /// Returns the mount that the directory is opened from, or `None` for a directory of devfs.
+    pub(crate) fn mount_id(&self) -> Option<MountId> {
+        self.mount_id
     }
 
     /// Returns the absolute path of this directory.

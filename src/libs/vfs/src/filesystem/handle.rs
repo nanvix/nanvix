@@ -10,9 +10,12 @@
 // Imports
 //==================================================================================================
 
-use crate::state::{
-    self,
-    VfsState,
+use crate::{
+    mount::MountId,
+    state::{
+        self,
+        VfsState,
+    },
 };
 use ::alloc::{
     string::String,
@@ -54,6 +57,8 @@ use ::sysapi::unistd::file_seek;
 pub struct File {
     /// The underlying FAT file handle.
     inner: ManuallyDrop<FatFile<'static>>,
+    /// The mount that the file is opened from.
+    mount_id: MountId,
     /// The path of the mount that counts this file as open, if the mount can be unmounted.
     tracked_mount: Option<String>,
 }
@@ -77,6 +82,8 @@ pub struct File {
 pub struct ReadOnlyFile {
     /// The underlying read-only FAT file handle.
     inner: ManuallyDrop<ReadOnlyFatFile<'static>>,
+    /// The mount that the file is opened from.
+    mount_id: MountId,
 }
 
 //==================================================================================================
@@ -94,11 +101,13 @@ impl File {
     ///
     /// - `state`: The VFS state, whose lock the caller holds.
     /// - `inner`: The underlying FAT file handle.
+    /// - `mount_id`: The mount that the file is opened from.
     /// - `tracked_mount`: The path of the mount that counts this file as open, if the mount can be
     ///   unmounted. The handle uncounts the file when it is dropped.
     pub(super) fn new(
         state: &mut VfsState,
         inner: FatFile<'static>,
+        mount_id: MountId,
         tracked_mount: Option<String>,
     ) -> Self {
         if let Some(mount_path) = &tracked_mount {
@@ -106,8 +115,14 @@ impl File {
         }
         Self {
             inner: ManuallyDrop::new(inner),
+            mount_id,
             tracked_mount,
         }
+    }
+
+    /// Returns the mount that the file is opened from.
+    pub(crate) fn mount_id(&self) -> MountId {
+        self.mount_id
     }
 
     /// Returns true if this file supports writing.
@@ -277,10 +292,17 @@ impl ReadOnlyFile {
     /// # Parameters
     ///
     /// - `inner`: The underlying read-only FAT file handle.
-    pub(super) fn new(inner: ReadOnlyFatFile<'static>) -> Self {
+    /// - `mount_id`: The mount that the file is opened from.
+    pub(super) fn new(inner: ReadOnlyFatFile<'static>, mount_id: MountId) -> Self {
         Self {
             inner: ManuallyDrop::new(inner),
+            mount_id,
         }
+    }
+
+    /// Returns the mount that the file is opened from.
+    pub(crate) fn mount_id(&self) -> MountId {
+        self.mount_id
     }
 
     /// Reads data from the file.
