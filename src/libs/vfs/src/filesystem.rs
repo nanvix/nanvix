@@ -217,6 +217,16 @@ impl VfsResolvedPath {
     fn fat(&self) -> Result<&FatPath, Fat32Error> {
         self.fat.as_ref().map_err(|error| *error)
     }
+
+    /// Returns the identifier of the mount that serves the path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error that the resolution of the path to a mount reported, which is
+    /// [`Fat32Error::NotFound`] if no mount serves the path, as for a path of devfs.
+    pub(crate) fn mount_id(&self) -> Result<MountId, Fat32Error> {
+        self.fat().map(|fat_path: &FatPath| fat_path.mount_id)
+    }
 }
 
 //==================================================================================================
@@ -348,7 +358,7 @@ pub(crate) fn open_readonly_locked(
     // are opened here; otherwise this is unsound. See also `open_locked()`.
     let file: ReadOnlyFatFile<'static> =
         unsafe { core::mem::transmute::<ReadOnlyFatFile<'_>, ReadOnlyFatFile<'static>>(file) };
-    Some(ReadOnlyFile::new(file))
+    Some(ReadOnlyFile::new(file, fat_path.mount_id))
 }
 
 /// Gets file metadata without opening the file.
@@ -931,7 +941,7 @@ pub(crate) fn open_locked(
     // this is unsound.
     let fat_file: FatFile<'static> = unsafe { core::mem::transmute(fat_file) };
 
-    Ok(File::new(state, fat_file, tracked_mount))
+    Ok(File::new(state, fat_file, fat_path.mount_id, tracked_mount))
 }
 
 /// Checks the parts of an open request that need no mount: whether its options go together, and
