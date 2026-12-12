@@ -707,3 +707,32 @@ fn send_waits_until_everything_is_sent() {
     backend.close(stream).expect("close the socket");
     assert_eq!(reader.join().expect("the reader should not panic"), SIZE);
 }
+
+/// Tests that a `connect()` to a Unix listener whose backlog is full, for which the host reports no
+/// event, waits until the listener accepts a connection, and then completes.
+#[cfg(target_os = "linux")]
+#[test]
+fn unix_connect_waits_for_room_in_the_backlog() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let (listener, addr, queued): (i32, sockaddr, i32) =
+        crate::test::full_unix_listener(&backend, 1);
+    let client: i32 = backend
+        .socket(AddressFamily::Unix, SocketType::Stream, Protocol::Ip)
+        .expect("create a socket");
+
+    let connected: mpsc::Receiver<CallResult> =
+        spawn_call(move |backend| backend.connect(client, &addr, SOCKLEN, Some(&WAIT)));
+    thread::sleep(BLOCK_DELAY);
+    assert!(connected.try_recv().is_err(), "connect() should wait while the backlog is full");
+    let (accepted, _): (i32, sockaddr) = backend
+        .accept(listener, Some(&WAIT))
+        .expect("accept the queued connection");
+    let result: CallResult = connected
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("connect() should return promptly");
+    assert!(result.is_ok(), "connect() should complete, got {result:?}");
+
+    for fd in [listener, queued, client, accepted] {
+        backend.close(fd).expect("close the socket");
+    }
+}
