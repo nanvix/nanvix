@@ -6,7 +6,10 @@
 //==================================================================================================
 
 use crate::errno::__errno_location;
-use ::sys::error::ErrorCode;
+use ::sys::error::{
+    Error,
+    ErrorCode,
+};
 use ::sysapi::{
     ffi::c_int,
     sys_types::sem_t,
@@ -20,8 +23,8 @@ use ::syslog::trace_libcall;
 ///
 /// # Description
 ///
-/// Unlocks the unnamed semaphore referred to by `sem`, incrementing its value and waking up a
-/// blocked waiter, if any.
+/// Unlocks the semaphore referred to by `sem`, incrementing its value or waking up a blocked
+/// waiter, if any.
 ///
 /// # Parameters
 ///
@@ -38,7 +41,8 @@ use ::syslog::trace_libcall;
 ///
 /// It is safe to call this function if the following conditions are met:
 ///
-/// - `sem` points to a valid `sem_t` structure that was previously initialized by `sem_init()`.
+/// - `sem` points to a valid `sem_t` structure that was previously initialized by `sem_init()` or
+///   returned by `sem_open()`.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]
@@ -50,7 +54,12 @@ pub unsafe extern "C" fn sem_post(sem: *mut sem_t) -> c_int {
         return -1;
     }
 
-    match crate::pthread::sem_post(&mut *sem) {
+    let result: Result<(), Error> = if crate::semaphore::is_named(sem) {
+        crate::semaphore::sem_post(sem)
+    } else {
+        crate::pthread::sem_post(&mut *sem)
+    };
+    match result {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!("sem_post(): {error:?}");

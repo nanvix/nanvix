@@ -477,6 +477,25 @@ pub fn __kcall_pull_tagged_timed(
     )
 }
 
+/// Pulls tagged data, atomically restores a signal mask, and bounds the rendezvous wait.
+pub fn __kcall_pull_tagged_restoring_signals_timed(
+    sender_pid: ProcessIdentifier,
+    sender_tid: ThreadIdentifier,
+    buffer: &mut [u8],
+    tag: RequestIdentifier,
+    restore_mask: SigSet,
+    timeout: Option<Duration>,
+) -> Result<usize, Error> {
+    pull_with_timeout(
+        sender_pid,
+        sender_tid,
+        buffer,
+        tag,
+        SignalMaskRestore::new(restore_mask),
+        Timeout::from_duration(timeout),
+    )
+}
+
 ///
 /// # Description
 ///

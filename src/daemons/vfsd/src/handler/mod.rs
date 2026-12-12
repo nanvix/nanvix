@@ -11,6 +11,7 @@ mod mount_handler;
 pub(crate) mod pipe;
 mod poll;
 mod readwrite;
+pub(crate) mod semaphore;
 mod short;
 
 //==================================================================================================

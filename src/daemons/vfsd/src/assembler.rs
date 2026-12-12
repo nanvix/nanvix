@@ -38,6 +38,10 @@ use ::syscall::{
         SystemCallMessagePart,
     },
     poll::message::PollRequest,
+    semaphore::message::{
+        SemaphoreOpenRequest,
+        SemaphoreUnlinkRequest,
+    },
     sys::{
         mount::message::{
             MountRequest,
@@ -257,6 +261,12 @@ fn max_capacity_for_header(header: SystemCallMessageKind) -> usize {
         SystemCallMessageKind::PollRequestPart => {
             PollRequest::MAX_SIZE.div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)
         },
+        SystemCallMessageKind::SemaphoreOpenRequestPart => {
+            SemaphoreOpenRequest::MAX_SIZE.div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)
+        },
+        SystemCallMessageKind::SemaphoreUnlinkRequestPart => {
+            SemaphoreUnlinkRequest::MAX_SIZE.div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)
+        },
         // Fallback: generous capacity.
         _ => 64,
     }
@@ -440,6 +450,24 @@ fn dispatch_assembled_request(
                 ::syslog::error!("dispatch: poll from_parts failed (error={:?})", error);
                 vec![build_error(source, ErrorCode::InvalidMessage)]
             },
+        },
+        SystemCallMessageKind::SemaphoreOpenRequestPart => {
+            match SemaphoreOpenRequest::from_parts(parts) {
+                Ok(request) => vec![handler::semaphore::handle_open(response_context, request)],
+                Err(error) => {
+                    ::syslog::error!("dispatch: sem_open from_parts failed (error={:?})", error);
+                    vec![build_error(source, ErrorCode::InvalidMessage)]
+                },
+            }
+        },
+        SystemCallMessageKind::SemaphoreUnlinkRequestPart => {
+            match SemaphoreUnlinkRequest::from_parts(parts) {
+                Ok(request) => vec![handler::semaphore::handle_unlink(response_context, request)],
+                Err(error) => {
+                    ::syslog::error!("dispatch: sem_unlink from_parts failed (error={:?})", error);
+                    vec![build_error(source, ErrorCode::InvalidMessage)]
+                },
+            }
         },
         _ => {
             ::syslog::warn!("dispatch_assembled_request(): unknown header {:?}", header);
