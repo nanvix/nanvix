@@ -5,9 +5,10 @@
 //!
 //! In standalone mode, the HTTP client directly drives User VM instances without going through a
 //! sandbox cache, system VM, control-plane, or gateway. Each NEW request spawns a VM with IKC-based
-//! I/O channels, which a task of its own supervises until the VM exits. WAIT and KILL requests wait
-//! for the VM to exit and return its exit code, and a KILL request then releases the gateway
-//! endpoint of the VM. Guest stdout data is exposed via the I/O channels for gateway stream support.
+//! I/O channels, which a task of its own supervises until the VM exits. A WAIT request waits for the
+//! VM to exit and returns its exit code. A KILL request stops the VM at once, waits for it to exit,
+//! releases its gateway endpoint, and returns its exit code. Guest stdout data is exposed via the
+//! I/O channels for gateway stream support.
 
 //==================================================================================================
 // Imports
@@ -50,6 +51,7 @@ use ::std::{
     future::Future,
     pin::Pin,
     sync::Arc,
+    time::Duration,
 };
 #[cfg(windows)]
 use ::tokio::net::windows::named_pipe::{
@@ -64,10 +66,17 @@ use ::tokio::{
         AsyncWriteExt,
     },
     sync::{
+        mpsc,
+        oneshot,
         watch,
         Mutex,
     },
     task::JoinHandle,
+    time::{
+        sleep_until,
+        timeout,
+        Instant,
+    },
 };
 use ::user_vm_api::UserVmIdentifier;
 use ::uservm::standalone::{
@@ -83,6 +92,20 @@ use ::uservm::standalone::{
 /// Exit code reported for a VM that failed, instead of the exit status of its guest.
 const VM_FAILURE_EXIT_CODE: i32 = -1;
 
+/// Signal of a KILL request that names none (`SIGKILL`).
+const DEFAULT_KILL_SIGNAL: u32 = 9;
+
+/// Largest signal that a KILL request may name (`SIGRTMAX` on Linux).
+const MAX_KILL_SIGNAL: u32 = 64;
+
+/// Base of the exit code of a VM that a KILL request stopped, to which the signal of the request is
+/// added, as shells report a process that a signal terminated.
+const KILLED_EXIT_CODE_BASE: i32 = 128;
+
+/// Time that a VM has to stop through the shutdown path of its orchestrator once a KILL request asks
+/// it to: its supervisor then aborts it, and the KILL requests for it fail.
+const KILL_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
 //==================================================================================================
 // Structures
 //==================================================================================================
@@ -92,19 +115,37 @@ const VM_FAILURE_EXIT_CODE: i32 = -1;
 ///
 /// User VM that runs in standalone mode, or that ran, until a NEW request replaces it.
 ///
-/// A task of its own supervises the VM: it waits for the VM to exit, and reports its exit code to
-/// every request that waits for it. The exit code is kept once the VM exits, so that later requests
-/// get it as well.
+/// A task of its own supervises the VM: it stops the VM when a KILL request asks it to, waits for
+/// the VM to exit, and reports its exit code to every request that waits for it. The exit code is
+/// kept once the VM exits, so that later requests get it as well.
 ///
 struct StandaloneVm {
-    /// Stops the VM.
+    /// Identifier of the VM, as the NEW request that started it returned it.
+    id: UserVmIdentifier,
+    /// Aborts the VM.
     controller: StandaloneVmController,
+    /// Asks the supervisor to stop the VM, with the exit code to report for it.
+    kills: mpsc::Sender<i32>,
     /// Exit code of the VM, once it exits.
-    exit_code: watch::Receiver<Option<i32>>,
+    exit_code: watch::Receiver<Option<VmExit>>,
     /// Task that waits for the VM to exit, and reports its exit code.
     supervisor: JoinHandle<()>,
     /// Gateway endpoint of the VM, until it is released.
     gateway: Option<Gateway>,
+}
+
+///
+/// # Description
+///
+/// Exit of a VM, as its supervisor reports it.
+///
+#[derive(Clone, Copy, Debug)]
+struct VmExit {
+    /// Exit code of the VM.
+    code: i32,
+    /// Whether the supervisor aborted the VM, as it did not stop in time after a KILL request: the
+    /// VM then did not confirm that it stopped.
+    aborted: bool,
 }
 
 ///
@@ -168,7 +209,8 @@ pub struct StandaloneState {
     vm: Mutex<Option<StandaloneVm>>,
 }
 
-/// Fixed User VM identifier used in standalone mode (only one VM at a time).
+/// User VM identifier of the first VM in standalone mode: each NEW request that replaces a VM gives
+/// the new one the next identifier.
 const STANDALONE_VM_ID: UserVmIdentifier = UserVmIdentifier::new(1);
 
 impl StandaloneState {
@@ -220,6 +262,7 @@ impl StandaloneVm {
     ///
     /// # Parameters
     ///
+    /// - `id`: Identifier of the VM.
     /// - `handle`: Handle of the VM.
     /// - `gateway`: Gateway endpoint of the VM.
     ///
@@ -227,16 +270,28 @@ impl StandaloneVm {
     ///
     /// The supervised VM.
     ///
-    fn supervise(handle: StandaloneVmHandle, gateway: Gateway) -> Self {
+    fn supervise(id: UserVmIdentifier, handle: StandaloneVmHandle, gateway: Gateway) -> Self {
         let controller: StandaloneVmController = handle.controller();
+        let stopper: StandaloneVmController = controller.clone();
+        let aborter: StandaloneVmController = controller.clone();
+        // One pending request is enough: the supervisor stops the VM once.
+        let (kills_tx, kills_rx): (mpsc::Sender<i32>, mpsc::Receiver<i32>) = mpsc::channel(1);
         let (exit_code_tx, exit_code_rx): (
-            watch::Sender<Option<i32>>,
-            watch::Receiver<Option<i32>>,
+            watch::Sender<Option<VmExit>>,
+            watch::Receiver<Option<VmExit>>,
         ) = watch::channel(None);
-        let supervisor: JoinHandle<()> =
-            tokio::spawn(report_exit_code(handle.wait(), exit_code_tx));
+        let supervisor: JoinHandle<()> = tokio::spawn(report_exit_code(
+            handle.wait(),
+            move || stopper.request_stop(),
+            move || aborter.abort(),
+            KILL_STOP_TIMEOUT,
+            kills_rx,
+            exit_code_tx,
+        ));
         Self {
+            id,
             controller,
+            kills: kills_tx,
             exit_code: exit_code_rx,
             supervisor,
             gateway: Some(gateway),
@@ -496,7 +551,13 @@ impl super::HttpClient {
         let gateway_bridge: JoinHandle<()> = tokio::spawn(gateway_bridge_task(endpoint, io));
         let gateway_sockaddr: String = gateway_path.as_str().to_string();
 
+        // Each VM gets an identifier of its own, so that a request for the VM that this one
+        // replaces fails instead of reaching this one.
+        let user_vm_id: UserVmIdentifier = guard
+            .as_ref()
+            .map_or(STANDALONE_VM_ID, |vm| UserVmIdentifier::new(u32::from(vm.id).wrapping_add(1)));
         *guard = Some(StandaloneVm::supervise(
+            user_vm_id,
             handle,
             Gateway {
                 bridge: gateway_bridge,
@@ -505,7 +566,7 @@ impl super::HttpClient {
         ));
 
         Ok(message::NewResponse {
-            user_vm_id: STANDALONE_VM_ID,
+            user_vm_id,
             gateway_sockaddr,
         })
     }
@@ -534,9 +595,8 @@ impl super::HttpClient {
         state: Arc<StandaloneState>,
         message: &message::Wait,
     ) -> Result<message::WaitResponse> {
-        let exit_code: watch::Receiver<Option<i32>> =
-            Self::exit_code_of(&state, message.user_vm_id).await?;
-        let exit_code: i32 = Self::wait_for_exit(exit_code).await?;
+        let (exit_code, _) = Self::vm_of(&state, message.user_vm_id).await?;
+        let exit_code: i32 = Self::wait_for_exit(exit_code).await?.code;
         debug!("serve_wait(): VM exited (exit_code={exit_code})");
         Ok(message::WaitResponse { exit_code })
     }
@@ -544,30 +604,37 @@ impl super::HttpClient {
     ///
     /// # Description
     ///
-    /// Handles a KILL request by waiting for the VM to exit, and then releasing its gateway
-    /// endpoint, which removes its gateway socket before the exit code is returned.
+    /// Handles a KILL request by stopping the VM at once, through the shutdown path of its
+    /// orchestrator, whatever the signal that the request names. The request then waits for the VM
+    /// to exit, and releases its gateway endpoint, which removes its gateway socket before the exit
+    /// code is returned.
     ///
-    /// The exit code of the VM is kept, so that later WAIT and KILL requests get it as well, until
-    /// a NEW request replaces the VM.
+    /// A VM that a KILL request stops exits with 128 + the signal of the request, which every
+    /// request that waits for the VM gets. A VM that already exited keeps its own exit code. A VM
+    /// that does not stop in time is aborted (see [`report_exit_code`]), and KILL requests for it
+    /// fail. The exit code of the VM is kept, so that later WAIT and KILL requests get it as well,
+    /// until a NEW request replaces the VM.
     ///
     /// # Parameters
     ///
     /// - `state`: Shared standalone state.
-    /// - `message`: KILL message containing the User VM identifier to terminate.
+    /// - `message`: KILL message containing the User VM identifier to terminate, and the signal.
     ///
     /// # Returns
     ///
-    /// On success, returns the VM's exit code. On failure, returns an error if no VM was started,
-    /// if the identifier is not the one of the VM, or if the supervisor of the VM stopped without
-    /// reporting its exit code.
+    /// On success, returns the VM's exit code. On failure, returns an error if the signal is not
+    /// valid, if no VM was started, if the identifier is not the one of the VM, if the supervisor
+    /// of the VM stopped without reporting its exit code, or if the VM did not stop in time.
     ///
     pub(super) async fn serve_kill(
         state: Arc<StandaloneState>,
         message: &message::Kill,
     ) -> Result<message::KillResponse> {
-        let exit_code_rx: watch::Receiver<Option<i32>> =
-            Self::exit_code_of(&state, message.user_vm_id).await?;
-        let exit_code: i32 = Self::wait_for_exit(exit_code_rx.clone()).await?;
+        let killed_exit_code: i32 = killed_exit_code(message.signal)
+            .ok_or_else(|| anyhow::anyhow!("invalid signal {:?}", message.signal))?;
+        let (exit_code_rx, kills) = Self::vm_of(&state, message.user_vm_id).await?;
+        let exit_code: i32 =
+            Self::kill_vm(exit_code_rx.clone(), kills, killed_exit_code, KILL_STOP_TIMEOUT).await?;
 
         // Release the gateway endpoint of the VM, unless a NEW request replaced the VM meanwhile,
         // which released it.
@@ -586,32 +653,40 @@ impl super::HttpClient {
     ///
     /// # Description
     ///
-    /// Returns the channel through which the supervisor of the VM reports its exit code.
+    /// Asks the supervisor of a VM to stop it, and waits for the VM to exit.
     ///
     /// # Parameters
     ///
-    /// - `state`: Shared standalone state.
-    /// - `user_vm_id`: Identifier of the VM, as a NEW request returned it.
+    /// - `exit_code`: Channel through which the supervisor of the VM reports its exit.
+    /// - `kills`: Queue through which the supervisor of the VM is asked to stop it.
+    /// - `killed_exit_code`: Exit code to report if this request stops the VM.
+    /// - `stop_timeout`: Maximum time to wait for the VM to exit.
     ///
     /// # Returns
     ///
-    /// On success, returns the channel of the VM. On failure, returns an error if no VM was
-    /// started, or if `user_vm_id` is not the identifier of the VM.
+    /// On success, returns the exit code of the VM. On failure, returns an error if the supervisor
+    /// of the VM stopped without reporting its exit code, or if the VM did not exit in time, or was
+    /// aborted for that.
     ///
-    async fn exit_code_of(
-        state: &StandaloneState,
-        user_vm_id: UserVmIdentifier,
-    ) -> Result<watch::Receiver<Option<i32>>> {
-        if user_vm_id != STANDALONE_VM_ID {
-            let reason: String = format!("no VM {user_vm_id} in standalone mode");
-            error!("exit_code_of(): {reason}");
-            return Err(anyhow::anyhow!(reason));
-        }
-        match state.vm.lock().await.as_ref() {
-            Some(vm) => Ok(vm.exit_code.clone()),
-            None => {
-                let reason: &str = "no VM is running in standalone mode";
-                error!("exit_code_of(): {reason}");
+    async fn kill_vm(
+        exit_code: watch::Receiver<Option<VmExit>>,
+        kills: mpsc::Sender<i32>,
+        killed_exit_code: i32,
+        stop_timeout: Duration,
+    ) -> Result<i32> {
+        // The queue of the supervisor is full if another KILL request asked it to stop the VM, and
+        // it is closed once the VM exited.
+        let _ = kills.try_send(killed_exit_code);
+        let exit: Option<VmExit> = timeout(stop_timeout, Self::wait_for_exit(exit_code))
+            .await
+            .ok()
+            .transpose()?;
+        match exit {
+            Some(exit) if !exit.aborted => Ok(exit.code),
+            _ => {
+                let reason: String =
+                    format!("VM did not stop within {stop_timeout:?}, so it is aborted");
+                error!("kill_vm(): {reason}");
                 Err(anyhow::anyhow!(reason))
             },
         }
@@ -620,19 +695,50 @@ impl super::HttpClient {
     ///
     /// # Description
     ///
-    /// Waits for the supervisor of a VM to report its exit code.
+    /// Returns the channel through which the supervisor of the VM reports its exit code, and the
+    /// queue through which it is asked to stop the VM.
     ///
     /// # Parameters
     ///
-    /// - `exit_code`: Channel through which the supervisor of the VM reports its exit code.
+    /// - `state`: Shared standalone state.
+    /// - `user_vm_id`: Identifier of the VM, as a NEW request returned it.
     ///
     /// # Returns
     ///
-    /// On success, returns the exit code of the VM. On failure, returns an error if the supervisor
+    /// On success, returns the channel and queue of the VM. On failure, returns an error if no VM
+    /// was started, or if `user_vm_id` is not the identifier of the VM, as for a VM that another
+    /// one replaced.
+    ///
+    async fn vm_of(
+        state: &StandaloneState,
+        user_vm_id: UserVmIdentifier,
+    ) -> Result<(watch::Receiver<Option<VmExit>>, mpsc::Sender<i32>)> {
+        match state.vm.lock().await.as_ref() {
+            Some(vm) if vm.id == user_vm_id => Ok((vm.exit_code.clone(), vm.kills.clone())),
+            _ => {
+                let reason: String = format!("no VM {user_vm_id} in standalone mode");
+                error!("vm_of(): {reason}");
+                Err(anyhow::anyhow!(reason))
+            },
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Waits for the supervisor of a VM to report its exit.
+    ///
+    /// # Parameters
+    ///
+    /// - `exit_code`: Channel through which the supervisor of the VM reports its exit.
+    ///
+    /// # Returns
+    ///
+    /// On success, returns the exit of the VM. On failure, returns an error if the supervisor
     /// stopped without reporting it.
     ///
-    async fn wait_for_exit(mut exit_code: watch::Receiver<Option<i32>>) -> Result<i32> {
-        let reported: Option<i32> = match exit_code.wait_for(Option::is_some).await {
+    async fn wait_for_exit(mut exit_code: watch::Receiver<Option<VmExit>>) -> Result<VmExit> {
+        let reported: Option<VmExit> = match exit_code.wait_for(Option::is_some).await {
             Ok(reported) => *reported,
             Err(_) => None,
         };
@@ -767,9 +873,23 @@ impl Service<Request<Incoming>> for HttpClient {
                             ));
                         },
                     };
+                    if killed_exit_code(msg.signal).is_none() {
+                        let reason: String = format!(
+                            "invalid signal in KILL message (signal={:?}, expected 1 to \
+                             {MAX_KILL_SIGNAL})",
+                            msg.signal
+                        );
+                        error!("{reason}");
+                        return Ok(Self::error_response(
+                            StatusCode::BAD_REQUEST,
+                            ErrorCode::InvalidKillPayload,
+                            reason,
+                        ));
+                    }
 
                     debug!("serving KILL message:");
                     debug!("- user vm id: {}", msg.user_vm_id);
+                    debug!("- signal: {:?}", msg.signal);
 
                     match Self::serve_kill(state, &msg).await {
                         Ok(response) => message::MessageResponse::Kill(response),
@@ -799,29 +919,100 @@ impl Service<Request<Incoming>> for HttpClient {
 ///
 /// # Description
 ///
-/// Supervises a VM: waits for it to exit, and then reports its exit code.
+/// Supervises a VM: stops it when a KILL request asks to, waits for it to exit, and then reports
+/// its exit code.
+///
+/// The supervisor asks the VM to stop once at most, for the first KILL request. Its orchestrator
+/// acknowledges the request before it stops the VM, and only while the VM runs: a VM that did not
+/// acknowledge it exited on its own, so it keeps its own exit code. If the VM does not exit within
+/// `stop_timeout` of the first KILL request, the supervisor aborts it, even if no request waits for
+/// it anymore.
 ///
 /// # Parameters
 ///
 /// - `wait`: Waits for the VM to exit, and returns the exit status of its guest.
-/// - `exit_code`: Channel through which the exit code of the VM is reported: the exit status of the
-///   guest, or [`VM_FAILURE_EXIT_CODE`] if the VM failed.
+/// - `stop`: Asks the VM to stop, and returns the channel of the acknowledgment, if any (see
+///   [`StandaloneVmController::request_stop`]).
+/// - `abort`: Aborts the VM, which then fails (see [`StandaloneVmController::abort`]).
+/// - `stop_timeout`: Time that the VM has to exit once a KILL request asked it to stop.
+/// - `kills`: Requests to stop the VM, each with the exit code to report if it stops the VM.
+/// - `exit_code`: Channel through which the exit of the VM is reported: the exit code of the KILL
+///   request that stopped the VM, the exit status of the guest, or [`VM_FAILURE_EXIT_CODE`] if the
+///   VM failed, and whether the supervisor aborted the VM.
 ///
 async fn report_exit_code(
     wait: impl Future<Output = Result<u16>>,
-    exit_code: watch::Sender<Option<i32>>,
+    stop: impl Fn() -> Option<oneshot::Receiver<()>>,
+    abort: impl Fn(),
+    stop_timeout: Duration,
+    mut kills: mpsc::Receiver<i32>,
+    exit_code: watch::Sender<Option<VmExit>>,
 ) {
-    let code: i32 = match wait.await {
-        Ok(exit_status) => {
+    ::tokio::pin!(wait);
+    // Request to stop the VM, with the exit code to report if the orchestrator acknowledges it.
+    let mut stop_request: Option<(i32, oneshot::Receiver<()>)> = None;
+    // Time at which the VM is aborted, from the first KILL request on, and whether it was aborted.
+    let mut abort_deadline: Option<Instant> = None;
+    let mut aborted: bool = false;
+    let result: Result<u16> = loop {
+        tokio::select! {
+            result = &mut wait => break result,
+            Some(code) = kills.recv(), if stop_request.is_none() => {
+                stop_request = stop().map(|acknowledged| (code, acknowledged));
+                abort_deadline.get_or_insert_with(|| Instant::now() + stop_timeout);
+            },
+            () = sleep_until(abort_deadline.unwrap_or_else(Instant::now)),
+                if abort_deadline.is_some() && !aborted =>
+            {
+                warn!("report_exit_code(): VM did not stop within {stop_timeout:?}, aborting it");
+                abort();
+                aborted = true;
+            },
+        }
+    };
+    let killed_exit_code: Option<i32> = stop_request
+        .and_then(|(code, mut acknowledged)| acknowledged.try_recv().ok().map(|()| code));
+    // An abort that took effect makes the wait fail: a VM that exited meanwhile confirmed it.
+    let aborted: bool = aborted && result.is_err();
+    let code: i32 = match (killed_exit_code, result) {
+        (Some(code), Ok(_)) => {
+            info!("report_exit_code(): VM stopped (exit_code={code})");
+            code
+        },
+        (None, Ok(exit_status)) => {
             debug!("report_exit_code(): VM exited (exit_status={exit_status})");
             i32::from(exit_status)
         },
-        Err(error) => {
+        (_, Err(error)) => {
             error!("report_exit_code(): VM failed (error={error:?})");
             VM_FAILURE_EXIT_CODE
         },
     };
-    exit_code.send_replace(Some(code));
+    exit_code.send_replace(Some(VmExit { code, aborted }));
+}
+
+///
+/// # Description
+///
+/// Returns the exit code of a VM that a KILL request naming a given signal stops.
+///
+/// # Parameters
+///
+/// - `signal`: Signal that the KILL request names, if any.
+///
+/// # Returns
+///
+/// 128 + the signal, or 128 + [`DEFAULT_KILL_SIGNAL`] if the request names none, or `None` if the
+/// signal is not between 1 and [`MAX_KILL_SIGNAL`].
+///
+fn killed_exit_code(signal: Option<u32>) -> Option<i32> {
+    let signal: u32 = signal.unwrap_or(DEFAULT_KILL_SIGNAL);
+    if !(1..=MAX_KILL_SIGNAL).contains(&signal) {
+        return None;
+    }
+    i32::try_from(signal)
+        .ok()
+        .map(|signal| KILLED_EXIT_CODE_BASE + signal)
 }
 
 /// Size of the I/O buffer used by the gateway bridge for reads from the

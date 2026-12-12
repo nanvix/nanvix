@@ -2,10 +2,12 @@
 // Licensed under the MIT License.
 
 use super::{
+    exit_request,
     http_request,
     kill_exit_status,
     new_request_body,
     CancellationToken,
+    ExitRequest,
     ExitState,
     HttpTimeout,
     KillRequest,
@@ -207,6 +209,22 @@ fn new_request_body_keeps_program_and_arguments() {
     assert_eq!(message["program_args"], program_args, "{body}");
 }
 
+/// The WAIT request of `start()` names the User VM, and the KILL request of `kill()` also names the
+/// signal that containerd sends.
+#[test]
+fn exit_requests_name_user_vm_and_signal() {
+    let body = |request: ExitRequest| -> (&str, serde_json::Value) {
+        let (message_type, body): (&str, String) = exit_request(3, request);
+        (message_type, serde_json::from_str(&body).expect("invalid request body"))
+    };
+    let user_vm_id: serde_json::Value = serde_json::json!({ "value": 3 });
+    assert_eq!(body(ExitRequest::Wait), ("WAIT", serde_json::json!({ "user_vm_id": user_vm_id })));
+    assert_eq!(
+        body(ExitRequest::Kill(SIGTERM)),
+        ("KILL", serde_json::json!({ "user_vm_id": user_vm_id, "signal": 15 }))
+    );
+}
+
 /// `http_request()` fails once its timeout expires if nanvixd accepts a request but never replies to
 /// it, with an error that names the step that timed out.
 #[tokio::test]
@@ -260,7 +278,8 @@ async fn http_request_waits_for_late_reply() {
 }
 
 /// A KILL request of `kill()` that nanvixd rejects while the WAIT request of `start()` waits for the
-/// VM completes neither `wait()` nor `state()`, which then report the exit status of the guest.
+/// VM makes `kill()` fail, but completes neither `wait()` nor `state()`, which then report the exit
+/// status of the guest.
 #[tokio::test]
 async fn rejected_kill_waits_for_exit_status_of_guest() {
     let nanvixd: FakeNanvixd = FakeNanvixd::new().await;
@@ -272,7 +291,7 @@ async fn rejected_kill_waits_for_exit_status_of_guest() {
                 runtime
                     .kill(SIGTERM)
                     .await
-                    .expect("failed to kill the workload")
+                    .expect_err("kill() should fail when nanvixd rejects its KILL request")
             },
             async { send_reply(nanvixd.accept("KILL").await, REJECTED, REJECTED_BODY).await },
         );
@@ -284,7 +303,7 @@ async fn rejected_kill_waits_for_exit_status_of_guest() {
 }
 
 /// A KILL request of `kill()` that nanvixd rejects after the WAIT request of `start()` got the exit
-/// status of the guest does not change it.
+/// status of the guest makes `kill()` fail, but does not change the exit status.
 #[tokio::test]
 async fn rejected_kill_keeps_exit_status_of_guest() {
     let nanvixd: FakeNanvixd = FakeNanvixd::new().await;
@@ -295,7 +314,7 @@ async fn rejected_kill_keeps_exit_status_of_guest() {
             runtime
                 .kill(SIGTERM)
                 .await
-                .expect("failed to kill the workload")
+                .expect_err("kill() should fail when nanvixd rejects its KILL request")
         },
         async {
             let kill: TcpStream = nanvixd.accept("KILL").await;
@@ -374,7 +393,13 @@ async fn timed_out_kill_keeps_waiting_for_vm() {
 
     // Sends the KILL request as kill() does, but with a timeout that the test can wait for.
     let (killed, kill) = tokio::join!(
-        KillRequest::new(&runtime.exit_result).send_within("test", &addr, 0, HTTP_TEST_TIMEOUT),
+        KillRequest::new(&runtime.exit_result).send_within(
+            "test",
+            &addr,
+            0,
+            SIGTERM,
+            HTTP_TEST_TIMEOUT
+        ),
         nanvixd.accept("KILL"),
     );
     killed.expect_err("the KILL request of kill() ended in time");
