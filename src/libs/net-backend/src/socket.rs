@@ -6,7 +6,10 @@
 //==================================================================================================
 
 use crate::{
-    cancel::Cancellation,
+    cancel::{
+        block,
+        Cancellation,
+    },
     error::NetError,
     platform::{
         close_socket,
@@ -14,9 +17,11 @@ use crate::{
         is_interrupted,
         last_socket_error,
         poll_fd,
+        raw_accept,
         raw_poll,
-        raw_set_nonblocking,
         raw_shutdown,
+        raw_socket,
+        raw_socket_option,
         raw_socketpair,
         raw_to_i32,
         sa_data_to_u8,
@@ -34,6 +39,7 @@ use crate::{
         PLATFORM_POLLWRBAND,
         PLATFORM_POLLWRNORM,
         SOCKETPAIR_SUPPORTED,
+        SO_ERROR,
     },
     types::{
         LibcShutdownReason,
@@ -44,7 +50,10 @@ use crate::{
     },
     NetBackend,
 };
-use ::core::mem;
+use ::core::{
+    mem,
+    time::Duration,
+};
 use ::log::{
     debug,
     error,
@@ -140,7 +149,7 @@ impl NetBackend {
             }
             match wait {
                 Some(cancellation) if result == 0 => {
-                    cancellation.wait(sockfd, platform_events)?;
+                    cancellation.wait(sockfd, platform_events, Duration::ZERO)?;
                 },
                 _ => break,
             }
@@ -178,7 +187,8 @@ impl NetBackend {
         Ok(revents)
     }
 
-    /// Creates a new socket.
+    /// Creates a new socket, in non-blocking mode, so that no call on it blocks the host (see
+    /// [`crate::cancel`]).
     pub fn socket(
         &self,
         domain: AddressFamily,
@@ -196,7 +206,7 @@ impl NetBackend {
             typ.inner(),
         );
 
-        let result = unsafe { libc::socket(domain.inner() as i32, typ.inner(), protocol.inner()) };
+        let result = raw_socket(domain.inner() as i32, typ.inner(), protocol.inner());
 
         if socket_failed(result) {
             let errno: i32 = last_socket_error();
@@ -213,7 +223,7 @@ impl NetBackend {
         }
     }
 
-    /// Creates a pair of connected sockets.
+    /// Creates a pair of connected sockets, in non-blocking mode.
     ///
     /// Not supported on Windows — returns `OperationNotSupported`.
     pub fn socketpair(
@@ -290,11 +300,17 @@ impl NetBackend {
     }
 
     /// Connects a socket to an address.
+    ///
+    /// If the connection cannot complete at once, waits until it completes, unless `wait` is
+    /// `None`, which fails the call with an error for which [`NetError::is_in_progress`] returns
+    /// `true`, or until `wait` is cancelled, which fails it with `ECANCELED` (see
+    /// [`crate::cancel`]). A call while another one connects the socket fails with `EALREADY`.
     pub fn connect(
         &self,
         sockfd: i32,
         addr: &sockaddr,
         socklen: socklen_t,
+        wait: Option<&Cancellation>,
     ) -> Result<(), NetError> {
         // Validate that socklen does not exceed the size of the address structure.
         if (socklen as usize) > core::mem::size_of::<libc::sockaddr>() {
@@ -316,20 +332,49 @@ impl NetBackend {
         );
 
         let raw = i32_to_raw(sockfd);
-        match unsafe {
-            libc::connect(raw, &sockaddr.inner() as *const libc::sockaddr, socklen as SocklenT)
-        } {
-            -1 => {
-                let errno: i32 = last_socket_error();
-                if is_interrupted(errno) {
-                    return Err(NetError::Interrupted);
-                }
-                error!("libc::connect(): failed with errno={errno:?}");
-                let error: ErrorCode = connect_errno_to_error_code(errno);
-                Err(NetError::Errno(error))
+        // A Unix socket fails with a would-block error, instead of an in-progress one, while the
+        // backlog of the listener is full: it must try again.
+        let result: Result<(), NetError> = block(sockfd, PLATFORM_POLLOUT, wait, || {
+            match unsafe {
+                libc::connect(raw, &sockaddr.inner() as *const libc::sockaddr, socklen as SocklenT)
+            } {
+                -1 => {
+                    let errno: i32 = last_socket_error();
+                    if is_interrupted(errno) {
+                        return Err(NetError::Interrupted);
+                    }
+                    let error: NetError = NetError::Errno(connect_errno_to_error_code(errno));
+                    if !error.is_would_block() && !error.is_in_progress() {
+                        error!("libc::connect(): failed with errno={errno:?}");
+                    }
+                    Err(error)
+                },
+                _ => Ok(()),
+            }
+        });
+        match (result, wait) {
+            // The connection goes on in the background, and the socket polls as writable once it
+            // completes or fails. Only the call that started it reads its result.
+            (Err(NetError::Errno(ErrorCode::OperationInProgress)), Some(cancellation)) => {
+                cancellation.wait(sockfd, PLATFORM_POLLOUT, Duration::ZERO)?;
+                self.connection_result(sockfd)
             },
-            _ => Ok(()),
+            (result, _) => result,
         }
+    }
+
+    /// Returns the result of the connection that the socket `sockfd` completed in the background:
+    /// the error that the socket reports, if any. A socket without one is connected, unless another
+    /// call consumed the error meanwhile, such as a `recv()` that got `ECONNREFUSED`: the
+    /// connection fails with `ECONNABORTED` then, as on Linux.
+    fn connection_result(&self, sockfd: i32) -> Result<(), NetError> {
+        let error: ErrorCode = match self.socket_option(sockfd, SO_ERROR)? {
+            0 if self.getpeername(sockfd).is_ok() => return Ok(()),
+            0 => ErrorCode::ConnectionAborted,
+            errno => connect_errno_to_error_code(errno),
+        };
+        error!("libc::connect(): failed with {error:?}");
+        Err(NetError::Errno(error))
     }
 
     /// Listens for connections on a socket.
@@ -353,33 +398,42 @@ impl NetBackend {
 
     /// Accepts a connection on a socket.
     ///
-    /// Returns the new socket file descriptor and the peer address.
-    pub fn accept(&self, sockfd: i32) -> Result<(i32, sockaddr), NetError> {
+    /// Returns the new socket file descriptor, in non-blocking mode, and the peer address. If no
+    /// connection is pending, waits for one, unless `wait` is `None`, which fails the call with an
+    /// error for which [`NetError::is_would_block`] returns `true`, or until `wait` is cancelled,
+    /// which fails it with `ECANCELED` (see [`crate::cancel`]).
+    pub fn accept(
+        &self,
+        sockfd: i32,
+        wait: Option<&Cancellation>,
+    ) -> Result<(i32, sockaddr), NetError> {
         let mut address: libc::sockaddr = unsafe { core::mem::zeroed() };
         let mut address_len: SocklenT = core::mem::size_of::<libc::sockaddr>() as SocklenT;
 
         debug!("libc::accept(): sockfd={sockfd:?}");
 
         let raw = i32_to_raw(sockfd);
-        let result = unsafe { libc::accept(raw, &mut address, &mut address_len) };
-
-        if socket_failed(result) {
-            let errno: i32 = last_socket_error();
-            if is_interrupted(errno) {
-                return Err(NetError::Interrupted);
+        let new_sockfd: i32 = block(sockfd, PLATFORM_POLLIN, wait, || {
+            let result = unsafe { raw_accept(raw, &mut address, &mut address_len) };
+            if socket_failed(result) {
+                let errno: i32 = last_socket_error();
+                if is_interrupted(errno) {
+                    return Err(NetError::Interrupted);
+                }
+                let error: NetError = NetError::Errno(errno_to_error_code(errno));
+                if !error.is_would_block() {
+                    error!("libc::accept(): failed with errno={errno:?}");
+                }
+                return Err(error);
             }
-            error!("libc::accept(): failed with errno={errno:?}");
-            let error: ErrorCode = errno_to_error_code(errno);
-            Err(NetError::Errno(error))
-        } else {
-            let new_sockfd = raw_to_i32(result);
-            let addr: sockaddr = sockaddr {
-                sa_len: address_len as u8,
-                sa_family: address.sa_family as u8,
-                sa_data: sa_data_to_u8(address.sa_data),
-            };
-            Ok((new_sockfd, addr))
-        }
+            Ok(raw_to_i32(result))
+        })?;
+        let addr: sockaddr = sockaddr {
+            sa_len: address_len as u8,
+            sa_family: address.sa_family as u8,
+            sa_data: sa_data_to_u8(address.sa_data),
+        };
+        Ok((new_sockfd, addr))
     }
 
     /// Shuts down part of a full-duplex connection.
@@ -426,27 +480,16 @@ impl NetBackend {
         }
     }
 
-    /// Enables or disables non-blocking mode on a socket.
-    ///
-    /// When non-blocking mode is enabled, I/O operations that cannot complete immediately fail with
-    /// an error for which [`NetError::is_would_block`] returns `true`, and a `connect()` that cannot
-    /// complete immediately reports [`NetError::is_in_progress`].
-    pub fn set_nonblocking(&self, sockfd: i32, nonblocking: bool) -> Result<(), NetError> {
-        debug!("set_nonblocking(): sockfd={sockfd:?}, nonblocking={nonblocking:?}");
-
-        let raw = i32_to_raw(sockfd);
-        // SAFETY: `raw` is the platform socket handle supplied by the caller. Invalid handles are
-        // reported by the OS and converted to `NetError` below.
-        match unsafe { raw_set_nonblocking(raw, nonblocking) } {
-            0 => Ok(()),
+    /// Reads the integer option `name` of the socket level of a socket.
+    pub(crate) fn socket_option(&self, sockfd: i32, name: libc::c_int) -> Result<i32, NetError> {
+        let mut value: libc::c_int = 0;
+        // SAFETY: `value` is a valid integer, and the host reports an invalid socket as an error.
+        match unsafe { raw_socket_option(i32_to_raw(sockfd), name, &mut value) } {
+            0 => Ok(value),
             _ => {
                 let errno: i32 = last_socket_error();
-                if is_interrupted(errno) {
-                    return Err(NetError::Interrupted);
-                }
-                error!("set_nonblocking(): failed with errno={errno:?}");
-                let error: ErrorCode = errno_to_error_code(errno);
-                Err(NetError::Errno(error))
+                error!("libc::getsockopt(): failed with errno={errno:?} (name={name})");
+                Err(NetError::Errno(errno_to_error_code(errno)))
             },
         }
     }

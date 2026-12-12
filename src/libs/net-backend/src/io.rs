@@ -6,6 +6,10 @@
 //==================================================================================================
 
 use crate::{
+    cancel::{
+        block,
+        Cancellation,
+    },
     error::NetError,
     platform::{
         i32_to_raw,
@@ -18,6 +22,8 @@ use crate::{
         sa_data_to_u8,
         SocklenT,
         MAX_IO_LEN,
+        PLATFORM_POLLIN,
+        PLATFORM_POLLOUT,
     },
     types::{
         LibcMessageFlags,
@@ -34,7 +40,10 @@ use ::sys::error::{
     errno_to_error_code,
     ErrorCode,
 };
-use ::sysapi::sys_socket::sockaddr;
+use ::sysapi::{
+    netinet_in::message_flags::MSG_OOB,
+    sys_socket::sockaddr,
+};
 
 //==================================================================================================
 // I/O Operations
@@ -43,13 +52,17 @@ use ::sysapi::sys_socket::sockaddr;
 impl NetBackend {
     /// Sends data on a connected socket.
     ///
-    /// Returns the number of bytes sent.
+    /// Returns the number of bytes sent. As a blocking send does, waits until all of them are
+    /// sent, unless `wait` is `None`, which sends what fits at once and fails with a would-block
+    /// error if nothing does, or until `wait` is cancelled, which fails the call with `ECANCELED`
+    /// (see [`crate::cancel`]). An error after some bytes were sent returns the count sent so far.
     pub fn send(
         &self,
         sockfd: i32,
         buf: &[u8],
         count: usize,
         flags: i32,
+        wait: Option<&Cancellation>,
     ) -> Result<isize, NetError> {
         // Validate that count does not exceed buffer length to prevent out-of-bounds reads.
         if count > buf.len() {
@@ -72,31 +85,30 @@ impl NetBackend {
         debug!("libc::send(): sockfd={sockfd:?}, count={count:?}, flags={:?}", flags.inner());
 
         let raw = i32_to_raw(sockfd);
-        let result = unsafe { raw_send(raw, buf.as_ptr(), count, flags.inner()) };
-
-        if result >= 0 {
-            debug!("libc::send(): count={result:?}");
-            Ok(result)
-        } else {
-            let errno: i32 = last_socket_error();
-            if is_interrupted(errno) {
-                return Err(NetError::Interrupted);
+        let result: Result<isize, NetError> = send_all(sockfd, count, wait, |sent| {
+            let data: &[u8] = &buf[sent..count];
+            match unsafe { raw_send(raw, data.as_ptr(), data.len(), flags.inner()) } {
+                result if result >= 0 => Ok(result as usize),
+                _ => Err(last_error("libc::send()")),
             }
-            error!("libc::send(): failed with errno={errno:?}");
-            let error: ErrorCode = errno_to_error_code(errno);
-            Err(NetError::Errno(error))
-        }
+        });
+        debug!("libc::send(): result={result:?}");
+        result
     }
 
     /// Receives data from a connected socket.
     ///
-    /// Returns the number of bytes received.
+    /// Returns the number of bytes received. As a blocking receive does, waits until data arrives,
+    /// unless `wait` is `None`, which fails the call with a would-block error, or until `wait` is
+    /// cancelled, which fails it with `ECANCELED` (see [`crate::cancel`]). As on Linux, a call
+    /// with `MSG_OOB` does not wait.
     pub fn recv(
         &self,
         sockfd: i32,
         buf: &mut [u8],
         count: usize,
         flags: i32,
+        wait: Option<&Cancellation>,
     ) -> Result<isize, NetError> {
         // Validate that count does not exceed buffer length to prevent out-of-bounds writes.
         if count > buf.len() {
@@ -113,31 +125,25 @@ impl NetBackend {
             return Err(NetError::Errno(ErrorCode::InvalidArgument));
         }
 
-        let flags: LibcMessageFlags =
-            LibcMessageFlags::try_from_nanvix(flags).map_err(|e| NetError::Errno(e.code))?;
-
-        debug!("libc::recv(): sockfd={sockfd:?}, len={count:?}, flags={:?}", flags.inner());
+        debug!("libc::recv(): sockfd={sockfd:?}, len={count:?}, flags={flags:?}");
 
         let raw = i32_to_raw(sockfd);
-        let result = unsafe { raw_recv(raw, buf.as_mut_ptr(), count, flags.inner()) };
-
-        if result >= 0 {
-            debug!("libc::recv(): count={result:?}");
-            Ok(result)
-        } else {
-            let errno: i32 = last_socket_error();
-            if is_interrupted(errno) {
-                return Err(NetError::Interrupted);
-            }
-            error!("libc::recv(): failed with errno={errno:?}");
-            let error: ErrorCode = errno_to_error_code(errno);
-            Err(NetError::Errno(error))
-        }
+        let result: Result<isize, NetError> = self
+            .receive(sockfd, flags, wait, |flags| {
+                let data: &mut [u8] = &mut buf[..count];
+                match unsafe { raw_recv(raw, data.as_mut_ptr(), data.len(), flags.inner()) } {
+                    result if result >= 0 => Ok((result as usize, ())),
+                    _ => Err(last_error("libc::recv()")),
+                }
+            })
+            .map(|(received, ())| received as isize);
+        debug!("libc::recv(): result={result:?}");
+        result
     }
 
     /// Sends a datagram on a socket to an explicit destination address.
     ///
-    /// Returns the number of bytes sent.
+    /// Returns the number of bytes sent, and waits as [`NetBackend::send`] does.
     pub fn sendto(
         &self,
         sockfd: i32,
@@ -145,6 +151,7 @@ impl NetBackend {
         count: usize,
         flags: i32,
         addr: &sockaddr,
+        wait: Option<&Cancellation>,
     ) -> Result<isize, NetError> {
         // Validate that count does not exceed buffer length to prevent out-of-bounds reads.
         if count > buf.len() {
@@ -177,40 +184,37 @@ impl NetBackend {
         );
 
         let raw = i32_to_raw(sockfd);
-        let result = unsafe {
-            raw_sendto(
-                raw,
-                buf.as_ptr(),
-                count,
-                flags.inner(),
-                &inner as *const libc::sockaddr,
-                socklen,
-            )
-        };
-
-        if result >= 0 {
-            debug!("libc::sendto(): count={result:?}");
-            Ok(result)
-        } else {
-            let errno: i32 = last_socket_error();
-            if is_interrupted(errno) {
-                return Err(NetError::Interrupted);
+        let result: Result<isize, NetError> = send_all(sockfd, count, wait, |sent| {
+            let data: &[u8] = &buf[sent..count];
+            match unsafe {
+                raw_sendto(
+                    raw,
+                    data.as_ptr(),
+                    data.len(),
+                    flags.inner(),
+                    &inner as *const libc::sockaddr,
+                    socklen,
+                )
+            } {
+                result if result >= 0 => Ok(result as usize),
+                _ => Err(last_error("libc::sendto()")),
             }
-            error!("libc::sendto(): failed with errno={errno:?}");
-            let error: ErrorCode = errno_to_error_code(errno);
-            Err(NetError::Errno(error))
-        }
+        });
+        debug!("libc::sendto(): result={result:?}");
+        result
     }
 
     /// Receives a datagram on a socket and reports the source address.
     ///
-    /// Returns the number of bytes received and the source address.
+    /// Returns the number of bytes received and the source address, and waits as
+    /// [`NetBackend::recv`] does.
     pub fn recvfrom(
         &self,
         sockfd: i32,
         buf: &mut [u8],
         count: usize,
         flags: i32,
+        wait: Option<&Cancellation>,
     ) -> Result<(isize, sockaddr), NetError> {
         // Validate that count does not exceed buffer length to prevent out-of-bounds writes.
         if count > buf.len() {
@@ -227,44 +231,108 @@ impl NetBackend {
             return Err(NetError::Errno(ErrorCode::InvalidArgument));
         }
 
-        let flags: LibcMessageFlags =
-            LibcMessageFlags::try_from_nanvix(flags).map_err(|e| NetError::Errno(e.code))?;
-
-        debug!("libc::recvfrom(): sockfd={sockfd:?}, len={count:?}, flags={:?}", flags.inner());
-
-        let mut address: libc::sockaddr = unsafe { mem::zeroed() };
-        let mut address_len: SocklenT = mem::size_of::<libc::sockaddr>() as SocklenT;
+        debug!("libc::recvfrom(): sockfd={sockfd:?}, len={count:?}, flags={flags:?}");
 
         let raw = i32_to_raw(sockfd);
-        let result = unsafe {
-            raw_recvfrom(
-                raw,
-                buf.as_mut_ptr(),
-                count,
-                flags.inner(),
-                &mut address as *mut libc::sockaddr,
-                &mut address_len as *mut SocklenT,
-            )
-        };
+        let result: Result<(isize, sockaddr), NetError> = self
+            .receive(sockfd, flags, wait, |flags| {
+                let data: &mut [u8] = &mut buf[..count];
+                let mut address: libc::sockaddr = unsafe { mem::zeroed() };
+                let mut address_len: SocklenT = mem::size_of::<libc::sockaddr>() as SocklenT;
+                match unsafe {
+                    raw_recvfrom(
+                        raw,
+                        data.as_mut_ptr(),
+                        data.len(),
+                        flags.inner(),
+                        &mut address as *mut libc::sockaddr,
+                        &mut address_len as *mut SocklenT,
+                    )
+                } {
+                    result if result >= 0 => {
+                        let addr: sockaddr = sockaddr {
+                            sa_len: address_len as u8,
+                            sa_family: address.sa_family as u8,
+                            sa_data: sa_data_to_u8(address.sa_data),
+                        };
+                        Ok((result as usize, addr))
+                    },
+                    _ => Err(last_error("libc::recvfrom()")),
+                }
+            })
+            .map(|(received, addr)| (received as isize, addr));
+        debug!("libc::recvfrom(): result={result:?}");
+        result
+    }
 
-        if result >= 0 {
-            debug!("libc::recvfrom(): count={result:?}");
-            let addr: sockaddr = sockaddr {
-                sa_len: address_len as u8,
-                sa_family: address.sa_family as u8,
-                sa_data: sa_data_to_u8(address.sa_data),
-            };
-            Ok((result, addr))
-        } else {
-            let errno: i32 = last_socket_error();
-            if is_interrupted(errno) {
-                return Err(NetError::Interrupted);
-            }
-            error!("libc::recvfrom(): failed with errno={errno:?}");
-            let error: ErrorCode = errno_to_error_code(errno);
-            Err(NetError::Errno(error))
+    ///
+    /// # Description
+    ///
+    /// Receives from the socket `sockfd` with `receive`, which receives with the given host flags,
+    /// and returns how many bytes arrived and where from, for a call with the guest `flags` and
+    /// `wait` (see [`crate::cancel`]). As on Linux, a call with `MSG_OOB` does not wait, but it
+    /// still fails at once, without receiving, if `wait` is cancelled.
+    ///
+    fn receive<A>(
+        &self,
+        sockfd: i32,
+        flags: i32,
+        wait: Option<&Cancellation>,
+        mut receive: impl FnMut(&LibcMessageFlags) -> Result<(usize, A), NetError>,
+    ) -> Result<(usize, A), NetError> {
+        let host: LibcMessageFlags =
+            LibcMessageFlags::try_from_nanvix(flags).map_err(|e| NetError::Errno(e.code))?;
+        let wait: Option<&Cancellation> = match wait {
+            Some(cancellation) if flags & MSG_OOB != 0 => {
+                cancellation.check()?;
+                None
+            },
+            wait => wait,
+        };
+        block(sockfd, PLATFORM_POLLIN, wait, || receive(&host))
+    }
+}
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+/// Sends the first `count` bytes of a buffer on the socket `sockfd` with `send`, which sends from
+/// the offset that it gets and returns how many bytes it sent, until all of them are sent, unless
+/// `wait` is `None` (see [`crate::cancel`]). An error after some bytes were sent returns the count
+/// sent so far: the next call reports it, as on the host. A datagram is sent whole at once.
+fn send_all(
+    sockfd: i32,
+    count: usize,
+    wait: Option<&Cancellation>,
+    mut send: impl FnMut(usize) -> Result<usize, NetError>,
+) -> Result<isize, NetError> {
+    let mut sent: usize = 0;
+    loop {
+        match block(sockfd, PLATFORM_POLLOUT, wait, || send(sent)) {
+            Ok(more) if more > 0 && sent + more < count && wait.is_some() => sent += more,
+            Ok(more) => return Ok((sent + more) as isize),
+            Err(error) if sent > 0 => {
+                debug!("send_all(): stopped after {sent} bytes ({error:?})");
+                return Ok(sent as isize);
+            },
+            Err(error) => return Err(error),
         }
     }
+}
+
+/// Returns the error of the host call `call` that just failed, which it logs, unless the call would
+/// block.
+fn last_error(call: &str) -> NetError {
+    let errno: i32 = last_socket_error();
+    if is_interrupted(errno) {
+        return NetError::Interrupted;
+    }
+    let error: NetError = NetError::Errno(errno_to_error_code(errno));
+    if !error.is_would_block() {
+        error!("{call}: failed with errno={errno:?}");
+    }
+    error
 }
 
 //==================================================================================================
