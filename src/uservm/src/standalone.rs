@@ -74,7 +74,10 @@ use ::syscall::{
     },
 };
 use ::tokio::{
-    sync::mpsc,
+    sync::{
+        mpsc,
+        oneshot,
+    },
     task::{
         AbortHandle,
         JoinHandle,
@@ -309,6 +312,8 @@ pub struct StandaloneVmHandle {
 ///
 #[derive(Clone)]
 pub struct StandaloneVmController {
+    /// Sends control commands to the orchestrator of the VM.
+    io_cmd_tx: mpsc::Sender<IoControlCommand>,
     /// Aborts the task running the VM.
     vmm_aborter: AbortHandle,
     /// Aborts the task processing IKC messages.
@@ -472,6 +477,7 @@ impl StandaloneVmHandle {
     ///
     pub fn controller(&self) -> StandaloneVmController {
         StandaloneVmController {
+            io_cmd_tx: self._io_cmd_tx.clone(),
             vmm_aborter: self.vmm_handle.abort_handle(),
             io_aborter: self.io_handle.abort_handle(),
             watchdog_aborter: self.watchdog_handle.abort_handle(),
@@ -576,6 +582,33 @@ impl StandaloneVmHandle {
 }
 
 impl StandaloneVmController {
+    ///
+    /// # Description
+    ///
+    /// Asks the orchestrator to shut the VM down, as [`StandaloneVmHandle::shutdown`] does, without
+    /// waiting for the VM to stop.
+    ///
+    /// # Returns
+    ///
+    /// A channel that gets an acknowledgment once the orchestrator starts shutting the VM down, or
+    /// `None` if the request cannot be queued. The orchestrator acknowledges the request only while
+    /// the VM runs: the channel closes without an acknowledgment if the VM shut down first.
+    ///
+    pub fn request_stop(&self) -> Option<oneshot::Receiver<()>> {
+        let (acknowledgment, acknowledged): (oneshot::Sender<()>, oneshot::Receiver<()>) =
+            oneshot::channel();
+        match self
+            .io_cmd_tx
+            .try_send(IoControlCommand::Stop(acknowledgment))
+        {
+            Ok(()) => Some(acknowledged),
+            Err(error) => {
+                debug!("request_stop(): failed to queue the request (error={error})");
+                None
+            },
+        }
+    }
+
     ///
     /// # Description
     ///

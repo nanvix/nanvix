@@ -306,12 +306,14 @@ waits.
 
 ### Killing an Application (KILL)
 
-Send a `POST` request with `X-NVX-Message-Type: KILL` to terminate an application:
+Send a `POST` request with `X-NVX-Message-Type: KILL` to terminate an application. `nanvixd` stops
+the application at once, and replies with exit status 128 + the signal that the request names
+(`143` for `SIGTERM` below), or `137` (`SIGKILL`) if it names none:
 
 ```bash
 KILL_JSON=$(jq -n \
     --argjson user_vm_id "${APP_ID}" \
-    '{user_vm_id: $user_vm_id}'
+    '{user_vm_id: $user_vm_id, signal: 15}'
 )
 curl \
     --silent \
@@ -378,9 +380,9 @@ replaces an application that exited. `WAIT` and `KILL` requests name the applica
 
 **Success response (200):** sent once the application exits.
 
-| Field       | Type    | Description                                                    |
-| ----------- | ------- | -------------------------------------------------------------- |
-| `exit_code` | integer | Exit status of the application, or `-1` if its User VM failed. |
+| Field       | Type    | Description                                                |
+| ----------- | ------- | ---------------------------------------------------------- |
+| `exit_code` | integer | Exit status of the application, as for `KILL` (see below). |
 
 Any number of `WAIT` requests may wait for an application at the same time. Once the application
 exited, `nanvixd` keeps its exit status until a `NEW` request replaces it, so later `WAIT` and `KILL`
@@ -393,17 +395,27 @@ place, so that a consumer can still read the output of the application.
 
 **Request body:**
 
-| Field        | Type   | Required | Description                                         |
-| ------------ | ------ | -------- | --------------------------------------------------- |
-| `user_vm_id` | object | yes      | Identifier of the application, as `NEW` returns it. |
+| Field        | Type    | Required | Description                                         |
+| ------------ | ------- | -------- | --------------------------------------------------- |
+| `user_vm_id` | object  | yes      | Identifier of the application, as `NEW` returns it. |
+| `signal`     | integer | no       | Signal from 1 to 64 (default `9`, `SIGKILL`).       |
 
 **Success response (200):**
 
-| Field       | Type    | Description                                                    |
-| ----------- | ------- | -------------------------------------------------------------- |
-| `exit_code` | integer | Exit status of the application, or `-1` if its User VM failed. |
+| Field       | Type    | Description                                 |
+| ----------- | ------- | ------------------------------------------- |
+| `exit_code` | integer | Exit status of the application (see below). |
 
-`nanvixd` removes the gateway socket of the application before it replies.
+`KILL` is always a hard stop: `nanvixd` stops the User VM at once, whatever the signal, and waits
+for it to exit. If the User VM does not stop within 10 seconds, `nanvixd` aborts it, and the request
+fails, as the abort does not confirm that the User VM stopped. `nanvixd` does not deliver the
+signal to the application (see [#3550](https://github.com/nanvix/nanvix/issues/3550)), so the
+application cannot handle it.
+
+The exit status of an application is 128 + the signal of the `KILL` request that stopped it (`137`
+for `SIGKILL`), the exit status that the application chose if it exited on its own, or `-1` if its
+User VM failed. A `KILL` request for an application that already exited replies with its exit
+status. `nanvixd` removes the gateway socket of the application before it replies.
 
 ### HTTP Error Codes
 
@@ -418,7 +430,7 @@ human-readable `message`. Callers should branch on `code` and relay `message` fo
 | `NEW_REQUEST_FAILED`   | 500         | Application creation failed.       |
 | `INVALID_WAIT_PAYLOAD` | 400         | Invalid JSON for a `WAIT` request. |
 | `WAIT_REQUEST_FAILED`  | 500         | No application to wait for.        |
-| `INVALID_KILL_PAYLOAD` | 400         | Invalid JSON for a `KILL` request. |
+| `INVALID_KILL_PAYLOAD` | 400         | Invalid JSON or signal for `KILL`. |
 | `KILL_REQUEST_FAILED`  | 500         | Application termination failed.    |
 
 **Example error response:**

@@ -91,8 +91,16 @@ async fn serve_kill_removes_gateway_socket() {
         .expect("failed to start VM");
     assert!(gateway_path.exists(), "gateway socket should exist while the VM is running");
 
+    // A KILL request stops a VM that still runs, so wait for this VM to fail on its own first.
+    let wait_message: message::Wait = message::Wait {
+        user_vm_id: new_response.user_vm_id,
+    };
+    HttpClient::serve_wait(state.clone(), &wait_message)
+        .await
+        .expect("failed to wait for VM");
     let kill_message: message::Kill = message::Kill {
         user_vm_id: new_response.user_vm_id,
+        signal: None,
     };
     let kill_response: message::KillResponse = HttpClient::serve_kill(state.clone(), &kill_message)
         .await
@@ -172,6 +180,7 @@ async fn serve_wait_keeps_vm_until_kill() {
         .is_err());
     let kill_other: message::Kill = message::Kill {
         user_vm_id: other_vm_id,
+        signal: None,
     };
     assert!(HttpClient::serve_kill(state.clone(), &kill_other)
         .await
@@ -181,6 +190,7 @@ async fn serve_wait_keeps_vm_until_kill() {
 
     let kill_message: message::Kill = message::Kill {
         user_vm_id: new_response.user_vm_id,
+        signal: None,
     };
     let kill_response: message::KillResponse = HttpClient::serve_kill(state.clone(), &kill_message)
         .await
@@ -245,7 +255,9 @@ async fn requests_share_exit_code_of_running_vm() {
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("fake VM vanished")))
     };
-    let supervisor: JoinHandle<()> = tokio::spawn(report_exit_code(wait, exit_code_tx));
+    let (_kills_tx, kills_rx): (mpsc::Sender<i32>, mpsc::Receiver<i32>) = mpsc::channel(1);
+    let supervisor: JoinHandle<()> =
+        tokio::spawn(report_exit_code(wait, || None, kills_rx, exit_code_tx));
 
     // Three requests wait for the VM, which still runs. Cancelling one of them, as closing its
     // connection does, leaves the VM and the other requests alone.
@@ -263,4 +275,107 @@ async fn requests_share_exit_code_of_running_vm() {
             .expect("request failed");
         assert_eq!(code, 3, "every request should get the exit code of the VM");
     }
+}
+
+/// Shared sender that makes a fake VM exit, until the VM exits.
+type FakeVmExit = Arc<::std::sync::Mutex<Option<oneshot::Sender<Result<u16>>>>>;
+
+/// Fake VM under supervision: the queue of KILL requests of its supervisor, the sender that makes
+/// it exit, a queue that gets each request to stop it, and the channel of its exit code.
+type FakeVm =
+    (mpsc::Sender<i32>, FakeVmExit, mpsc::UnboundedReceiver<()>, watch::Receiver<Option<i32>>);
+
+/// Starts supervising a fake VM, which exits with what is sent through its exit sender. Once
+/// acknowledged, a request to stop it makes it exit with `stopped`, as the shutdown path of its
+/// orchestrator does, unless it already exited: the request then stays unacknowledged, as when the
+/// orchestrator cleans up after the guest exited.
+fn supervise_fake_vm(stopped: fn() -> Result<u16>) -> FakeVm {
+    let (exit_tx, exit_rx): (oneshot::Sender<Result<u16>>, oneshot::Receiver<Result<u16>>) =
+        oneshot::channel();
+    let exit: FakeVmExit = Arc::new(::std::sync::Mutex::new(Some(exit_tx)));
+    let stopper: FakeVmExit = exit.clone();
+    let (stops_tx, stops_rx): (mpsc::UnboundedSender<()>, mpsc::UnboundedReceiver<()>) =
+        mpsc::unbounded_channel();
+    let wait = async move {
+        exit_rx
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("fake VM vanished")))
+    };
+    let stop = move || {
+        let (acknowledgment, acknowledged): (oneshot::Sender<()>, oneshot::Receiver<()>) =
+            oneshot::channel();
+        if let Some(exit) = stopper.lock().expect("fake VM lock poisoned").take() {
+            let _ = acknowledgment.send(());
+            let _ = exit.send(stopped());
+        }
+        let _ = stops_tx.send(());
+        Some(acknowledged)
+    };
+    let (kills_tx, kills_rx): (mpsc::Sender<i32>, mpsc::Receiver<i32>) = mpsc::channel(1);
+    let (exit_code_tx, exit_code_rx): (watch::Sender<Option<i32>>, watch::Receiver<Option<i32>>) =
+        watch::channel(None);
+    tokio::spawn(report_exit_code(wait, stop, kills_rx, exit_code_tx));
+    (kills_tx, exit, stops_rx, exit_code_rx)
+}
+
+#[tokio::test]
+async fn kill_reports_signal_of_first_request_that_stops_vm() {
+    let (kills, _exit, _stops, exit_code) = supervise_fake_vm(|| Ok(0));
+    kills
+        .send(143)
+        .await
+        .expect("supervisor should take the request");
+    // A later request does not change the exit code of the VM.
+    let _ = kills.try_send(137);
+    let code: i32 = HttpClient::wait_for_exit(exit_code)
+        .await
+        .expect("supervisor should report the exit code");
+    assert_eq!(code, 143, "KILL should report 128 + the signal of the request that stopped the VM");
+}
+
+#[tokio::test]
+async fn kill_keeps_exit_status_of_vm_that_shut_down() {
+    let (kills, exit, mut stops, exit_code) = supervise_fake_vm(|| Ok(0));
+    // The guest exits on its own, and its orchestrator, which cleans up, never takes the request to
+    // stop the VM that a KILL request makes meanwhile.
+    let exit_tx: oneshot::Sender<Result<u16>> = exit
+        .lock()
+        .expect("fake VM lock poisoned")
+        .take()
+        .expect("fake VM already exited");
+    kills
+        .send(143)
+        .await
+        .expect("supervisor should take the request");
+    stops
+        .recv()
+        .await
+        .expect("supervisor should ask the VM to stop");
+    assert!(exit_tx.send(Ok(3)).is_ok(), "supervisor should wait for the VM");
+    let code: i32 = HttpClient::wait_for_exit(exit_code)
+        .await
+        .expect("supervisor should report the exit code");
+    assert_eq!(code, 3, "a VM that exited on its own should keep its exit status");
+}
+
+#[tokio::test]
+async fn kill_reports_failure_of_vm_that_fails_to_stop() {
+    let (kills, _exit, _stops, exit_code) = supervise_fake_vm(|| Err(anyhow::anyhow!("aborted")));
+    kills
+        .send(143)
+        .await
+        .expect("supervisor should take the request");
+    let code: i32 = HttpClient::wait_for_exit(exit_code)
+        .await
+        .expect("supervisor should report the exit code");
+    assert_eq!(code, VM_FAILURE_EXIT_CODE, "a VM that failed to stop should report a failure");
+}
+
+#[test]
+fn killed_exit_code_adds_signal_to_128() {
+    assert_eq!(killed_exit_code(None), Some(137), "KILL should default to SIGKILL");
+    assert_eq!(killed_exit_code(Some(15)), Some(143));
+    assert_eq!(killed_exit_code(Some(MAX_KILL_SIGNAL)), Some(192));
+    assert_eq!(killed_exit_code(Some(0)), None, "0 is not a signal");
+    assert_eq!(killed_exit_code(Some(MAX_KILL_SIGNAL + 1)), None);
 }

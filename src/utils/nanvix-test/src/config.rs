@@ -551,6 +551,11 @@ pub struct TestCaseConfig {
     /// nanvixd, as the containerd shim does to learn the exit code of the workload. Only
     /// supported by the `signal` executor.
     pub wait_in_flight: bool,
+    /// Number of the signal (e.g., 15 for `SIGTERM`) of a KILL request with which the `http`
+    /// executor stops the workload once it produced its expected output, instead of waiting for
+    /// it to exit. The executor then never closes the input of the workload, so that a workload
+    /// that reads its input until the end keeps running. Only supported by the `http` executor.
+    pub kill_signal: Option<u32>,
 }
 
 impl TestCaseConfig {
@@ -601,6 +606,7 @@ impl TestCaseConfig {
             format!("{entry_prefix}.program_args_padding_len");
         let signal_field: String = format!("{entry_prefix}.signal");
         let wait_in_flight_field: String = format!("{entry_prefix}.wait_in_flight");
+        let kill_signal_field: String = format!("{entry_prefix}.kill_signal");
 
         Ok(Self {
             executor: read_required_string(table, "executor", executor_field.as_str())?,
@@ -657,6 +663,10 @@ impl TestCaseConfig {
                 wait_in_flight_field.as_str(),
                 false,
             )?,
+            kill_signal: read_optional_usize(table, "kill_signal", kill_signal_field.as_str())?
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|error| ::anyhow::anyhow!("{kill_signal_field} is too large ({error})"))?,
         })
     }
 
@@ -720,6 +730,15 @@ impl TestCaseConfig {
             let reason: String = format!(
                 "tests[{index}] cannot set 'wait_in_flight' when executor is '{}' (only the \
                  'signal' executor supports it)",
+                self.executor
+            );
+            return Err(::anyhow::anyhow!(reason));
+        }
+
+        if self.kill_signal.is_some() && self.executor != "http" {
+            let reason: String = format!(
+                "tests[{index}] cannot set 'kill_signal' when executor is '{}' (only the 'http' \
+                 executor supports it)",
                 self.executor
             );
             return Err(::anyhow::anyhow!(reason));

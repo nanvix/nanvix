@@ -65,6 +65,36 @@ async fn controller_aborts_vm_while_handle_waits() {
     assert!(result.is_err(), "an aborted VM must not report an exit status");
 }
 
+#[tokio::test]
+async fn controller_stop_is_acknowledged_only_while_orchestrator_runs() {
+    let (io_cmd_tx, mut io_cmd_rx) = mpsc::channel(1);
+    let (_io_resp_tx, io_resp_rx) = mpsc::channel(1);
+    let handle: StandaloneVmHandle = StandaloneVmHandle {
+        vmm_handle: tokio::spawn(async { Ok(0) }),
+        io_handle: tokio::spawn(async {}),
+        watchdog_handle: tokio::spawn(async {}),
+        _io_cmd_tx: io_cmd_tx,
+        _io_resp_rx: io_resp_rx,
+        #[cfg(feature = "profile-time")]
+        perf_timings: PerfTimings::new(),
+    };
+    let controller: StandaloneVmController = handle.controller();
+
+    // A running orchestrator takes the request, and acknowledges it.
+    let acknowledged: oneshot::Receiver<()> = controller.request_stop().expect("request queued");
+    if let Ok(IoControlCommand::Stop(acknowledgment)) = io_cmd_rx.try_recv() {
+        let _ = acknowledgment.send(());
+    }
+    assert!(acknowledged.await.is_ok(), "the orchestrator must get the request");
+
+    // An orchestrator that shut down drops the requests that it did not take, unacknowledged.
+    let acknowledged: oneshot::Receiver<()> = controller.request_stop().expect("request queued");
+    drop(io_cmd_rx);
+    assert!(acknowledged.await.is_err(), "a VM that has shut down cannot be stopped");
+    assert!(controller.request_stop().is_none(), "the orchestrator no longer takes requests");
+    drop(handle);
+}
+
 fn test_pid() -> ProcessIdentifier {
     ProcessIdentifier::from(10)
 }

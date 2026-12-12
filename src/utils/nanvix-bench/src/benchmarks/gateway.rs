@@ -326,7 +326,10 @@ impl NanvixdSession {
 
     /// Sends a KILL request and returns the User VM exit code.
     async fn kill_vm(&self, user_vm_id: ::user_vm_api::UserVmIdentifier) -> Result<i32> {
-        let message: Kill = Kill { user_vm_id };
+        let message: Kill = Kill {
+            user_vm_id,
+            signal: None,
+        };
         let response: ::reqwest::Response = self
             .client
             .post(&self.request_url)
