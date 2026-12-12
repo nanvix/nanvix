@@ -8,9 +8,15 @@
 use crate::{
     rpc::SignalMaskGuard,
     safe::mem::segment::MemorySegment,
-    sys::mman::segments::Segment,
+    sys::mman::segments::{
+        unmap_remaining_pages,
+        Segment,
+    },
 };
-use ::alloc::collections::BTreeMap;
+use ::alloc::{
+    collections::BTreeMap,
+    vec::Vec,
+};
 use ::core::ops::{
     Deref,
     DerefMut,
@@ -25,10 +31,12 @@ use ::sys::{
         Error,
         ErrorCode,
     },
+    kcall::mm::__kcall_munmap,
     mm::{
         Address,
         VirtualAddress,
     },
+    pm::ProcessIdentifier,
 };
 use ::sysalloc::vaddr;
 
@@ -56,24 +64,79 @@ pub use ::sysalloc::vaddr::reserve as mmap_reserve;
 // Global Variables
 //==================================================================================================
 
-/// Map of memory segments that are currently mapped, keyed by base address. Segments do not
-/// overlap, and each page that `mmap()` or `mremap()` mapped and that is not unmapped yet is owned
-/// by exactly one segment. Lock it with [`lock_segments()`].
-static MMAP_SEGMENTS: Lazy<Mutex<BTreeMap<VirtualAddress, MemorySegment>>> =
-    Lazy::new(|| Mutex::new(BTreeMap::new()));
+/// Memory segments that are mapped, and ranges of segments that are being unmapped. Lock them with
+/// [`lock_segments()`].
+static MMAP_SEGMENTS: Lazy<Mutex<Segments>> = Lazy::new(|| {
+    Mutex::new(Segments {
+        mapped: BTreeMap::new(),
+        unmapping: Vec::new(),
+    })
+});
 
 //==================================================================================================
 // Structures
 //==================================================================================================
+
+/// Memory segments that are mapped, and ranges of segments that are being unmapped.
+struct Segments {
+    /// Map of memory segments that are currently mapped, keyed by base address. Segments do not
+    /// overlap, and each page that `mmap()` or `mremap()` mapped and that is not unmapped yet is
+    /// owned by exactly one segment.
+    mapped: BTreeMap<VirtualAddress, MemorySegment>,
+    /// Base address and size of the segments that were removed from the map, and whose pages a
+    /// thread unmaps with the map unlocked. Each range stays reserved until its record is removed,
+    /// under the lock, so that the child of a `fork()` that duplicates the process meanwhile can
+    /// finish unmapping it (see [`unlock_segments_in_child()`]). A removed record leaves an empty
+    /// slot, and only the empty slots at the end of the list are dropped, so that each record keeps
+    /// its index.
+    unmapping: Vec<Option<(VirtualAddress, usize)>>,
+}
 
 /// Map of memory segments that the calling thread locked, which keeps the signals that the thread
 /// could catch blocked until the map is unlocked.
 struct LockedSegments {
     /// Guard of the map. It is declared first so that it is dropped first: the map is unlocked
     /// before the signal mask is restored.
-    segments: MutexGuard<'static, BTreeMap<VirtualAddress, MemorySegment>>,
+    segments: MutexGuard<'static, Segments>,
     /// Guard of the signal mask of the calling thread.
     _signal_mask: SignalMaskGuard,
+}
+
+//==================================================================================================
+// Implementations
+//==================================================================================================
+
+impl LockedSegments {
+    /// Returns the records of the ranges of the segments that are being unmapped.
+    fn unmapping(&mut self) -> &mut Vec<Option<(VirtualAddress, usize)>> {
+        &mut self.segments.unmapping
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Removes the record of a range that is being unmapped.
+    ///
+    /// # Parameters
+    ///
+    /// - `index`: Index of the record.
+    /// - `base`: Base address of the range.
+    ///
+    /// # Returns
+    ///
+    /// Whether the record was still there, in which case the caller owns the range.
+    ///
+    fn forget_unmapping(&mut self, index: usize, base: VirtualAddress) -> bool {
+        let unmapping: &mut Vec<Option<(VirtualAddress, usize)>> = self.unmapping();
+        if !matches!(unmapping.get(index), Some(Some((record_base, _))) if *record_base == base) {
+            return false;
+        }
+        unmapping[index] = None;
+        while matches!(unmapping.last(), Some(None)) {
+            unmapping.pop();
+        }
+        true
+    }
 }
 
 //==================================================================================================
@@ -84,13 +147,13 @@ impl Deref for LockedSegments {
     type Target = BTreeMap<VirtualAddress, MemorySegment>;
 
     fn deref(&self) -> &Self::Target {
-        &self.segments
+        &self.segments.mapped
     }
 }
 
 impl DerefMut for LockedSegments {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.segments
+        &mut self.segments.mapped
     }
 }
 
@@ -121,12 +184,13 @@ impl Segment for MemorySegment {
 /// # Safety
 ///
 /// Signal delivery must be blocked, and the caller must not map, unmap, or change the protection of
-/// memory until [`unlock_segments_after_fork()`] runs in both the parent and child.
+/// memory until [`unlock_segments_after_fork()`] runs in the parent, and
+/// [`unlock_segments_in_child()`] in the child.
 ///
 pub(crate) unsafe fn lock_segments_for_fork() {
     // Complete the initialization of the map first, so that no initialization is in progress when
     // the process is duplicated.
-    let segments: &Mutex<BTreeMap<VirtualAddress, MemorySegment>> = Lazy::force(&MMAP_SEGMENTS);
+    let segments: &Mutex<Segments> = Lazy::force(&MMAP_SEGMENTS);
     ::core::mem::forget(segments.lock());
 }
 
@@ -134,7 +198,7 @@ pub(crate) unsafe fn lock_segments_for_fork() {
 /// # Description
 ///
 /// Unlocks the map of memory segments that [`lock_segments_for_fork()`] locked. This is the
-/// `parent` and `child` fork handler of the map.
+/// `parent` fork handler of the map.
 ///
 /// # Safety
 ///
@@ -142,10 +206,66 @@ pub(crate) unsafe fn lock_segments_for_fork() {
 ///
 pub(crate) unsafe fn unlock_segments_after_fork() {
     // SAFETY: `lock_segments_for_fork()` forgot the unique guard that locked this process's copy.
-    // After fork, the parent and child each unlock their own private copy exactly once.
     unsafe {
         MMAP_SEGMENTS.force_unlock();
     }
+}
+
+///
+/// # Description
+///
+/// Finishes, in the child, the unmapping of the ranges that threads of the parent were unmapping
+/// when the process was duplicated, and then unlocks the map of memory segments that
+/// [`lock_segments_for_fork()`] locked. These threads do not exist in the child, whose map no
+/// longer tracks these ranges, so nothing else would unmap them. The pages of each range that are
+/// still mapped are unmapped, and the range is released to the virtual address allocator, unless
+/// one of its pages could not be unmapped. This is the `child` fork handler of the map.
+///
+/// # Safety
+///
+/// [`lock_segments_for_fork()`] must have locked the map in the parent of the calling process,
+/// which has a single thread. The `child` fork handlers of the virtual address allocator and of the
+/// heap must have run already.
+///
+pub(crate) unsafe fn unlock_segments_in_child() {
+    // SAFETY: `lock_segments_for_fork()` forgot the unique guard that locked the map of the parent,
+    // and no other thread exists in the child to hold the copy of the child.
+    unsafe {
+        MMAP_SEGMENTS.force_unlock();
+    }
+    let mut segments: MutexGuard<'static, Segments> = MMAP_SEGMENTS.lock();
+    let unmapping: Vec<Option<(VirtualAddress, usize)>> =
+        ::core::mem::take(&mut segments.unmapping);
+    if unmapping.is_empty() {
+        return;
+    }
+
+    // The cached getpid() is correct in a child, because every fork path invalidates it.
+    let pid: ProcessIdentifier = match ::sys::kcall::pm::getpid() {
+        Ok(pid) => pid,
+        Err(_error) => {
+            ::syslog::warn!(
+                "unlock_segments_in_child(): failed to get pid, leaking ranges (count={}, \
+                 error={_error:?})",
+                unmapping.iter().flatten().count()
+            );
+            return;
+        },
+    };
+    for (base, size) in unmapping.into_iter().flatten() {
+        if !unmap_remaining_pages(base, size, |page| __kcall_munmap(pid, page)) {
+            ::syslog::warn!(
+                "unlock_segments_in_child(): failed to unmap range, leaking it (base={base:?}, \
+                 size={size})"
+            );
+        } else if let Err(_error) = vaddr::release(base, size) {
+            ::syslog::warn!(
+                "unlock_segments_in_child(): failed to release range (base={base:?}, size={size}, \
+                 error={_error:?})"
+            );
+        }
+    }
+    drop(segments);
 }
 
 ///
@@ -181,29 +301,111 @@ fn lock_segments() -> Result<LockedSegments, Error> {
 ///
 /// # Description
 ///
-/// Unmaps memory segments that are not in the map of memory segments, and releases the range of
-/// each of them to the virtual address allocator once all of its pages are unmapped. The range of a
-/// segment with a page that could not be unmapped stays reserved: the allocator must not hand out a
-/// page that is still mapped, because the next owner of the page expects to map it.
+/// Unmaps memory segments that were removed from the map of memory segments, and releases the range
+/// of each of them to the virtual address allocator once all of its pages are unmapped. The range of
+/// a segment with a page that could not be unmapped stays reserved: the allocator must not hand out
+/// a page that is still mapped, because the next owner of the page expects to map it.
+///
+/// The pages are unmapped with the map unlocked, and the signal mask restored, so that other threads
+/// and signal handlers do not wait for the whole unmapping. The ranges are recorded as being
+/// unmapped before the map is unlocked, and each one leaves the record, and is released, in a single
+/// critical section once its pages are unmapped. So `fork()`, which locks the map, duplicates the
+/// process either before both, and the child finishes the unmapping (see
+/// [`unlock_segments_in_child()`]), or after both.
+///
+/// The pages are unmapped from the process whose identifier is resolved before the ranges are
+/// recorded. So if a signal handler of the calling thread forks meanwhile, the unmapping that
+/// resumes in the child once the handler returns targets the parent, which the kernel rejects,
+/// unless the child may manage the memory of other processes, and the child keeps the mappings that
+/// it made meanwhile, even at the addresses of these ranges.
 ///
 /// # Parameters
 ///
-/// - `segments`: Segments to unmap, whose ranges are reserved.
+/// - `segments`: Locked map, from which the segments were removed. It is unlocked here.
+/// - `removed`: Segments to unmap, whose ranges are reserved.
 ///
-fn discard(segments: impl IntoIterator<Item = MemorySegment>) {
-    for segment in segments {
+fn discard(mut segments: LockedSegments, removed: Vec<MemorySegment>) {
+    let pid: ProcessIdentifier = match ::sys::kcall::pm::getpid() {
+        Ok(pid) if segments.unmapping().try_reserve(removed.len()).is_ok() => pid,
+        _ => {
+            // Without a record, the child of a fork() could not find the ranges, so they are
+            // unmapped before the map is unlocked, which keeps fork() from duplicating the process
+            // meanwhile.
+            ::syslog::warn!("discard(): cannot record ranges, unmapping them with the map locked");
+            removed.into_iter().for_each(unmap_and_release);
+            return;
+        },
+    };
+    let first: usize = segments.unmapping().len();
+    segments.unmapping().extend(
+        removed
+            .iter()
+            .map(|segment| Some((segment.base(), segment.capacity()))),
+    );
+    drop(segments);
+
+    for (index, segment) in (first..).zip(removed) {
         let base: VirtualAddress = segment.base();
         let size: usize = segment.capacity();
-        if let Err(_error) = segment.unmap() {
-            ::syslog::warn!(
-                "discard(): failed to unmap segment, leaking its range (base={base:?}, \
-                 size={size}, error={_error:?})"
-            );
-        } else if let Err(_error) = vaddr::release(base, size) {
-            ::syslog::warn!(
-                "discard(): failed to release range (base={base:?}, size={size}, error={_error:?})"
-            );
+        let unmapped: bool = match segment.unmap_from(pid) {
+            Ok(()) => true,
+            Err(_error) => {
+                ::syslog::warn!(
+                    "discard(): failed to unmap segment, leaking its range (base={base:?}, \
+                     size={size}, error={_error:?})"
+                );
+                false
+            },
+        };
+
+        let mut segments: LockedSegments = match lock_segments() {
+            Ok(segments) => segments,
+            Err(_error) => {
+                ::syslog::warn!(
+                    "discard(): failed to lock map, leaking range (base={base:?}, size={size}, \
+                     error={_error:?})"
+                );
+                continue;
+            },
+        };
+
+        // The range is released by whoever removes its record: the child of a fork() that a signal
+        // handler of this thread made has removed it already.
+        if segments.forget_unmapping(index, base) && unmapped {
+            if let Err(_error) = vaddr::release(base, size) {
+                ::syslog::warn!(
+                    "discard(): failed to release range (base={base:?}, size={size}, \
+                     error={_error:?})"
+                );
+            }
         }
+    }
+}
+
+///
+/// # Description
+///
+/// Unmaps a memory segment that is not in the map of memory segments, and releases its range to the
+/// virtual address allocator once all of its pages are unmapped. Unlike [`discard()`], it records
+/// nothing for the child of a `fork()`.
+///
+/// # Parameters
+///
+/// - `segment`: Segment to unmap, whose range is reserved.
+///
+fn unmap_and_release(segment: MemorySegment) {
+    let base: VirtualAddress = segment.base();
+    let size: usize = segment.capacity();
+    if let Err(_error) = segment.unmap() {
+        ::syslog::warn!(
+            "unmap_and_release(): failed to unmap segment, leaking its range (base={base:?}, \
+             size={size}, error={_error:?})"
+        );
+    } else if let Err(_error) = vaddr::release(base, size) {
+        ::syslog::warn!(
+            "unmap_and_release(): failed to release range (base={base:?}, size={size}, \
+             error={_error:?})"
+        );
     }
 }
 

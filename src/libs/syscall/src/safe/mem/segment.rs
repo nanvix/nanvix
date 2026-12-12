@@ -398,14 +398,18 @@ impl MemorySegment {
     ///
     /// # Description
     ///
-    /// Unmaps the pages of the memory segment, as dropping it does. Unlike dropping it, this
-    /// reports whether every page was unmapped, so that the caller can release the range of the
-    /// segment only when none of its pages is still mapped.
+    /// Unmaps the pages of the memory segment, from the lowest one up. Unlike dropping the segment,
+    /// this stops at the first page that cannot be unmapped, so that the pages that are still mapped
+    /// are always the highest ones of the segment, and it reports whether every page was unmapped,
+    /// so that the caller can release the range of the segment only when none of its pages is still
+    /// mapped. The child of a `fork()` relies on the former to finish unmapping a segment that
+    /// another thread of its parent was unmapping.
     ///
     /// # Returns
     ///
     /// On success, this function returns empty. On failure, it returns an `Error` indicating the
-    /// reason for the failure, and some pages of the segment may still be mapped.
+    /// reason for the failure, and the pages from the one that could not be unmapped up are still
+    /// mapped.
     ///
     pub fn unmap(self) -> Result<(), Error> {
         // The pages are unmapped here, so dropping the segment must not unmap them again.
@@ -414,11 +418,42 @@ impl MemorySegment {
         // Resolve the owning pid; see new() for the rationale.
         let pid: ProcessIdentifier = kcall::pm::getpid()?;
 
-        unmap_range(
-            pid,
-            segment.base,
-            VirtualAddress::from_raw_value(segment.base.into_raw_value() + segment.capacity),
-        )
+        ManuallyDrop::into_inner(segment).unmap_from(pid)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Unmaps the pages of the memory segment from the address space of a given process, as
+    /// [`MemorySegment::unmap()`] does from the calling process.
+    ///
+    /// # Parameters
+    ///
+    /// - `pid`: Identifier of the process that owns the segment.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns empty. On failure, it returns an `Error` indicating the
+    /// reason for the failure, and the pages from the one that could not be unmapped up are still
+    /// mapped.
+    ///
+    pub fn unmap_from(self, pid: ProcessIdentifier) -> Result<(), Error> {
+        // The pages are unmapped here, so dropping the segment must not unmap them again.
+        let segment: ManuallyDrop<MemorySegment> = ManuallyDrop::new(self);
+
+        let start: usize = segment.base.into_raw_value();
+        for vaddr in (start..start + segment.capacity).step_by(PAGE_SIZE) {
+            let vaddr: VirtualAddress = VirtualAddress::from_raw_value(vaddr);
+            if let Err(error) = __kcall_munmap(pid, vaddr) {
+                ::syslog::warn!(
+                    "unmap_from(): failed to unmap page at {vaddr:X?} (pid={pid:?}, \
+                     error={error:?})"
+                );
+                return Err(error);
+            }
+        }
+
+        Ok(())
     }
 }
 

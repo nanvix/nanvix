@@ -122,8 +122,7 @@ pub fn mremap(
         let new_end: VirtualAddress =
             VirtualAddress::from_raw_value(base.into_raw_value() + new_size);
         let removed: Vec<MemorySegment> = remove_range(&mut segments, new_end, end)?;
-        drop(segments);
-        discard(removed);
+        discard(segments, removed);
         return Ok(base);
     }
 
@@ -221,8 +220,7 @@ fn relocate(
                         );
                     }
                 }
-                drop(segments);
-                discard(pieces);
+                discard(segments, pieces);
                 return Err(error);
             },
         };
@@ -232,8 +230,7 @@ fn relocate(
     }
 
     // Release the lock, and restore the signal mask, before unmapping the old pages.
-    drop(segments);
-    discard(removed);
+    discard(segments, removed);
 
     Ok(new_base)
 }
