@@ -49,6 +49,9 @@ pub(crate) const PLATFORM_POLLRDBAND: libc::c_short = 0x0200;
 pub(crate) const PLATFORM_POLLWRNORM: libc::c_short = 0x0010;
 // The Microsoft Winsock provider rejects this request bit with WSAEINVAL.
 pub(crate) const PLATFORM_POLLWRBAND: Option<libc::c_short> = None;
+/// Events of urgent data, which may bring a stream socket to its urgent mark: none, since there is
+/// no mark to stop at (see [`raw_at_mark()`]).
+pub(crate) const PLATFORM_POLLMARK: libc::c_short = 0;
 
 //==================================================================================================
 // Shutdown Constants
@@ -261,7 +264,8 @@ pub(crate) unsafe fn raw_send(
     winsock::send(fd, buf as *const libc::c_char, count as libc::c_int, flags) as isize
 }
 
-/// Raw recv operation (calls Winsock `recv`).
+/// Raw recv operation (calls Winsock `recv`), which also tells in `ancillary` whether ancillary
+/// data came with the data: never, since Windows stream sockets carry none.
 ///
 /// # Safety
 ///
@@ -273,7 +277,9 @@ pub(crate) unsafe fn raw_recv(
     buf: *mut u8,
     count: usize,
     flags: libc::c_int,
+    ancillary: &mut bool,
 ) -> isize {
+    *ancillary = false;
     winsock::recv(fd, buf as *mut libc::c_char, count as libc::c_int, flags) as isize
 }
 
@@ -297,7 +303,8 @@ pub(crate) unsafe fn raw_sendto(
         as isize
 }
 
-/// Raw recvfrom operation (calls Winsock `recvfrom`).
+/// Raw recvfrom operation (calls Winsock `recvfrom`), which also tells in `ancillary` whether
+/// ancillary data came with the data: never, since Windows stream sockets carry none.
 ///
 /// # Safety
 ///
@@ -312,7 +319,9 @@ pub(crate) unsafe fn raw_recvfrom(
     flags: libc::c_int,
     addr: *mut libc::sockaddr,
     addrlen: *mut SocklenT,
+    ancillary: &mut bool,
 ) -> isize {
+    *ancillary = false;
     winsock::recvfrom(fd, buf as *mut libc::c_char, count as libc::c_int, flags, addr, addrlen)
         as isize
 }
@@ -380,6 +389,18 @@ unsafe fn nonblocking(socket: RawSocket) -> RawSocket {
 
 /// Option of the socket level that reports and clears the pending error of a socket.
 pub(crate) const SO_ERROR: libc::c_int = 0x1007;
+
+/// Option of the socket level that reports the type of a socket.
+pub(crate) const SO_TYPE: libc::c_int = 0x1008;
+
+/// Returns whether the stream socket `fd` is at its urgent mark, where a receive that already got
+/// data ends on Linux: never, since receives cross the mark on Windows. With `ab`, an urgent byte
+/// and `cd` queued, a `recv()` of four bytes returns `abcd`, and a blocking one with `MSG_WAITALL`
+/// and only `ab` and the urgent byte queued waits for `cd`.
+#[inline]
+pub(crate) fn raw_at_mark(_fd: RawSocket) -> bool {
+    false
+}
 
 /// Raw operation to read the integer option `name` of the socket level into `value`. Returns 0 on
 /// success and `SOCKET_ERROR` (-1) on failure, with the error retrievable via `WSAGetLastError`.

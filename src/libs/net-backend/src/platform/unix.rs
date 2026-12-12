@@ -46,6 +46,9 @@ pub(crate) const PLATFORM_POLLRDNORM: libc::c_short = libc::POLLRDNORM;
 pub(crate) const PLATFORM_POLLRDBAND: libc::c_short = libc::POLLRDBAND;
 pub(crate) const PLATFORM_POLLWRNORM: libc::c_short = libc::POLLWRNORM;
 pub(crate) const PLATFORM_POLLWRBAND: Option<libc::c_short> = Some(libc::POLLWRBAND);
+/// Events of urgent data, which may bring a stream socket to its urgent mark (see
+/// [`raw_at_mark()`]).
+pub(crate) const PLATFORM_POLLMARK: libc::c_short = libc::POLLPRI;
 
 //==================================================================================================
 // Shutdown Constants
@@ -207,15 +210,17 @@ pub(crate) unsafe fn raw_send(
     libc::send(fd, buf as *const libc::c_void, count as _, flags) as isize
 }
 
-/// Raw recv operation.
+/// Raw recv operation, which also tells in `ancillary` whether ancillary data came with the data
+/// (see [`raw_recvfrom()`]).
 #[inline]
 pub(crate) unsafe fn raw_recv(
     fd: RawSocket,
     buf: *mut u8,
     count: usize,
     flags: libc::c_int,
+    ancillary: &mut bool,
 ) -> isize {
-    libc::recv(fd, buf as *mut libc::c_void, count as _, flags) as isize
+    raw_recvfrom(fd, buf, count, flags, core::ptr::null_mut(), core::ptr::null_mut(), ancillary)
 }
 
 /// Raw sendto operation.
@@ -231,7 +236,10 @@ pub(crate) unsafe fn raw_sendto(
     libc::sendto(fd, buf as *const libc::c_void, count as _, flags, addr, addrlen) as isize
 }
 
-/// Raw recvfrom operation.
+/// Raw recvfrom operation, through `recvmsg()`, which also tells in `ancillary` whether ancillary
+/// data, such as descriptors, came with the data: the call discards it, since it takes none, and
+/// Linux ends a receive after the data that carries it, even one with `MSG_WAITALL`. `addr` and
+/// `addrlen` may be null.
 #[inline]
 pub(crate) unsafe fn raw_recvfrom(
     fd: RawSocket,
@@ -240,8 +248,27 @@ pub(crate) unsafe fn raw_recvfrom(
     flags: libc::c_int,
     addr: *mut libc::sockaddr,
     addrlen: *mut SocklenT,
+    ancillary: &mut bool,
 ) -> isize {
-    libc::recvfrom(fd, buf as *mut libc::c_void, count as _, flags, addr, addrlen) as isize
+    let mut iov: libc::iovec = libc::iovec {
+        iov_base: buf.cast(),
+        iov_len: count,
+    };
+    let mut msg: libc::msghdr = core::mem::zeroed();
+    if !addrlen.is_null() {
+        msg.msg_name = addr.cast();
+        msg.msg_namelen = *addrlen;
+    }
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    let result: isize = libc::recvmsg(fd, &mut msg, flags);
+    if result >= 0 {
+        if !addrlen.is_null() {
+            *addrlen = msg.msg_namelen;
+        }
+        *ancillary = msg.msg_flags & libc::MSG_CTRUNC != 0;
+    }
+    result
 }
 
 /// Raw shutdown operation.
@@ -285,6 +312,21 @@ pub(crate) unsafe fn raw_accept(
 
 /// Option of the socket level that reports and clears the pending error of a socket.
 pub(crate) const SO_ERROR: libc::c_int = libc::SO_ERROR;
+
+/// Option of the socket level that reports the type of a socket.
+pub(crate) const SO_TYPE: libc::c_int = libc::SO_TYPE;
+
+/// Returns whether the stream socket `fd` is at its urgent mark, where a receive that already got
+/// data ends on Linux: whether its next byte is the urgent byte. A socket for which the host cannot
+/// tell is taken as not at the mark.
+#[inline]
+pub(crate) fn raw_at_mark(fd: RawSocket) -> bool {
+    /// Request of `ioctl()` that tells whether a socket is at its urgent mark.
+    const SIOCATMARK: libc::Ioctl = 0x8905;
+    let mut at_mark: libc::c_int = 0;
+    // SAFETY: `at_mark` is a valid integer, and the host reports an invalid socket as an error.
+    unsafe { libc::ioctl(fd, SIOCATMARK, &mut at_mark) == 0 && at_mark != 0 }
+}
 
 /// Raw operation to read the integer option `name` of the socket level into `value`. Returns 0 on
 /// success and -1 on failure, with the platform errno set.
