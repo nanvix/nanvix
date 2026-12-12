@@ -19,6 +19,8 @@ nvx-crt0 = { workspace = true, features = ["rust-main", "provides-allocator"] }
 sysalloc = { workspace = true }
 libc_string = { workspace = true }
 sys = { workspace = true, features = ["kcall"] }
+sysapi = { workspace = true }
+syscall = { workspace = true, features = ["syscall"] }
 
 [features]
 default = ["panic"]

@@ -9,6 +9,7 @@ use crate::{
     config::RunnerConfig,
     executor::{
         WorkloadSpec,
+        collect_stream,
         combine_args_env,
         drain_stream,
     },
@@ -60,6 +61,8 @@ const BIN_DIR: &str = "bin";
 const KERNEL_ELF_FILENAME: &str = "kernel.elf";
 /// Flag passed to the guest workload to trigger snapshot capture during phase 1.
 const SNAPSHOT_WORKLOAD_FLAG: &str = "--snapshot";
+/// Number of times each snapshot is restored when every guest run must print distinct output.
+const DISTINCT_OUTPUT_RESTORES: usize = 2;
 
 //==================================================================================================
 // Standalone Functions
@@ -82,6 +85,10 @@ const SNAPSHOT_WORKLOAD_FLAG: &str = "--snapshot";
 /// coverage for issue #2434 (warm-restore guest panic): under the broken vCPU / IRQ chip
 /// restore ordering, phase 2 panics on resume rather than completing the workload.
 ///
+/// When `distinct_output` is set, phase 2 runs twice per snapshot, and the test also fails when any
+/// two phases of any iteration print the same stdout. Cold boots and restores of the same snapshot
+/// must then diverge, as they do when the guest prints fresh entropy.
+///
 /// The executor does not currently support workloads that configure `input`,
 /// `expected_output`, or `expect_empty_output`; such workloads are rejected up-front to
 /// avoid silently ignoring the configuration.
@@ -92,6 +99,7 @@ const SNAPSHOT_WORKLOAD_FLAG: &str = "--snapshot";
 /// - `iterations`: Number of save / restore cycles to perform.
 /// - `workload`: Workload specification; `program_path` is the user binary to snapshot and the
 ///   expected exit code is asserted against both phases.
+/// - `distinct_output`: Whether every phase must print a different stdout.
 /// - `log_layout`: Layout that defines the target directory for component logs.
 /// - `extra_nanvixd_args`: Additional command-line arguments forwarded to `nanvixd`.
 /// - `cancellation_token`: Token to abort test execution on shutdown.
@@ -104,6 +112,7 @@ pub async fn test_with_snapshot_restore_executor(
     runner_config: &RunnerConfig,
     iterations: usize,
     workload: WorkloadSpec<'_>,
+    distinct_output: bool,
     log_layout: &TestLogLayout,
     extra_nanvixd_args: &[String],
     cancellation_token: CancellationToken,
@@ -113,6 +122,7 @@ pub async fn test_with_snapshot_restore_executor(
             runner_config,
             iterations,
             workload,
+            distinct_output,
             log_layout,
             extra_nanvixd_args,
         ) => result,
@@ -127,11 +137,12 @@ async fn run_iterations(
     runner_config: &RunnerConfig,
     iterations: usize,
     workload: WorkloadSpec<'_>,
+    distinct_output: bool,
     log_layout: &TestLogLayout,
     extra_nanvixd_args: &[String],
 ) -> Result<()> {
-    // Reject configurations whose expectations this executor cannot honour. Both phases
-    // discard stdout/stderr and close stdin, so silently accepting these fields would let
+    // Reject configurations whose expectations this executor cannot honour. Both phases close
+    // stdin and check stdout only for distinct output, so silently accepting these fields would let
     // misconfigured tests pass for the wrong reason.
     if workload.input().is_some() {
         let reason: String = "snapshot-restore executor does not support workloads with 'input' \
@@ -220,11 +231,22 @@ async fn run_iterations(
     let log_root: &Path = Path::new(runner_config.log_directory.as_str());
     let guest_log_tracker: GuestLogTracker = GuestLogTracker::capture(log_root)?;
 
+    // Each iteration runs one save phase and, unless the workload requires distinct output, one
+    // restore phase. Phases are numbered across iterations, which also tags their logs.
+    let restores: usize = if distinct_output {
+        DISTINCT_OUTPUT_RESTORES
+    } else {
+        1
+    };
+    let phases_per_iteration: usize = restores.saturating_add(1);
+    let mut outputs: Vec<Vec<u8>> = Vec::new();
+
     for iteration in 0..iterations {
         debug!(
             "run_iterations(): starting iteration {iteration} of {iterations} \
              (program={snapshot_program})"
         );
+        let save_phase: usize = iteration.saturating_mul(phases_per_iteration);
 
         // Phase 1: cold-boot the guest with `--snapshot` to produce a snapshot artifact.
         let save_extra: Vec<String> = build_extra_args(
@@ -234,7 +256,7 @@ async fn run_iterations(
                 ::koptions::SNAPSHOT_TOKEN.to_string(),
             ],
         );
-        let save_exit: i32 = spawn_nanvixd(
+        let (save_exit, save_output): (i32, Vec<u8>) = spawn_nanvixd(
             runner_config,
             snapshot_program.as_str(),
             save_combined_args.as_slice(),
@@ -249,10 +271,9 @@ async fn run_iterations(
             error
         })?;
         // Migrate the save-phase guest component logs into the test directory and normalize
-        // their filenames with a phase-specific iteration token so the restore phase does not
-        // overwrite them. The phase token is `iteration * 2` for save.
+        // their filenames with a phase-specific token so the restore phases do not overwrite them.
         guest_log_tracker.move_new_logs(log_layout.test_directory())?;
-        log_layout.normalize_component_logs(iteration.saturating_mul(2))?;
+        log_layout.normalize_component_logs(save_phase)?;
         // The save phase exits as soon as the VMM persists the snapshot artifacts (status 0):
         // the guest never resumes past `pm::snapshot()` in this phase, so the workload's
         // configured `expected_exit_code` only applies to the restore phase below.
@@ -265,6 +286,7 @@ async fn run_iterations(
             error!("run_iterations(): {reason}");
             return Err(anyhow!(reason));
         }
+        outputs.push(save_output);
 
         sleep(Duration::from_millis(SNAPSHOT_AGE_DURATION_MS)).await;
 
@@ -277,36 +299,75 @@ async fn run_iterations(
                 kernel_filename.to_string_lossy().into_owned(),
             ],
         );
-        let restore_exit: i32 = spawn_nanvixd(
-            runner_config,
-            snapshot_program.as_str(),
-            restore_combined_args.as_slice(),
-            log_directory.as_path(),
-            restore_extra.as_slice(),
-        )
-        .await
-        .map_err(|error| {
-            error!(
-                "run_iterations(): snapshot restore phase failed (iteration={iteration}): \
-                 {error:?}"
-            );
-            error
-        })?;
-        // Migrate restore-phase logs with a distinct token (`iteration * 2 + 1`).
-        guest_log_tracker.move_new_logs(log_layout.test_directory())?;
-        log_layout.normalize_component_logs(iteration.saturating_mul(2).saturating_add(1))?;
-        if restore_exit != expected_exit_code {
-            let reason: String = format!(
-                "snapshot restore phase exited with status {restore_exit}, expected \
-                 {expected_exit_code} (iteration={iteration})"
-            );
-            error!("run_iterations(): {reason}");
-            return Err(anyhow!(reason));
+        for restore in 0..restores {
+            let (restore_exit, restore_output): (i32, Vec<u8>) = spawn_nanvixd(
+                runner_config,
+                snapshot_program.as_str(),
+                restore_combined_args.as_slice(),
+                log_directory.as_path(),
+                restore_extra.as_slice(),
+            )
+            .await
+            .map_err(|error| {
+                error!(
+                    "run_iterations(): snapshot restore phase failed (iteration={iteration}, \
+                     restore={restore}): {error:?}"
+                );
+                error
+            })?;
+            // Migrate restore-phase logs with the token of this phase.
+            guest_log_tracker.move_new_logs(log_layout.test_directory())?;
+            log_layout
+                .normalize_component_logs(save_phase.saturating_add(restore).saturating_add(1))?;
+            if restore_exit != expected_exit_code {
+                let reason: String = format!(
+                    "snapshot restore phase exited with status {restore_exit}, expected \
+                     {expected_exit_code} (iteration={iteration}, restore={restore})"
+                );
+                error!("run_iterations(): {reason}");
+                return Err(anyhow!(reason));
+            }
+            outputs.push(restore_output);
         }
 
         sleep(Duration::from_millis(CLEANUP_SLEEP_DURATION_MS)).await;
     }
 
+    if distinct_output {
+        check_distinct_outputs(&outputs)?;
+    }
+
+    Ok(())
+}
+
+///
+/// # Description
+///
+/// Checks that no two phases printed the same stdout.
+///
+/// # Parameters
+///
+/// - `outputs`: Stdout of each phase, indexed by phase number.
+///
+/// # Return Value
+///
+/// Returns `Ok(())` when all outputs differ; returns an error naming the first two phases that
+/// printed the same output otherwise.
+///
+fn check_distinct_outputs(outputs: &[Vec<u8>]) -> Result<()> {
+    for (later, output) in outputs.iter().enumerate() {
+        if let Some(earlier) = outputs[..later]
+            .iter()
+            .position(|previous| previous == output)
+        {
+            let reason: String = format!(
+                "phases {earlier} and {later} printed the same output ({:?})",
+                String::from_utf8_lossy(output)
+            );
+            error!("check_distinct_outputs(): {reason}");
+            return Err(anyhow!(reason));
+        }
+    }
     Ok(())
 }
 
@@ -354,8 +415,8 @@ fn build_extra_args(base: &[String], phase: &[String]) -> Vec<String> {
 ///
 /// # Description
 ///
-/// Spawns a single Nanvix Daemon subprocess, drains its stdout/stderr pipes, waits for exit, and
-/// returns the daemon's exit code.
+/// Spawns a single Nanvix Daemon subprocess, collects its stdout, drains its stderr, waits for
+/// exit, and returns the daemon's exit code along with the collected stdout.
 ///
 /// # Parameters
 ///
@@ -367,8 +428,8 @@ fn build_extra_args(base: &[String], phase: &[String]) -> Vec<String> {
 ///
 /// # Return Value
 ///
-/// Returns the daemon process exit code on success; returns an error when the daemon cannot be
-/// spawned or waited upon.
+/// Returns the daemon process exit code and stdout on success; returns an error when the daemon
+/// cannot be spawned or waited upon.
 ///
 async fn spawn_nanvixd(
     runner_config: &RunnerConfig,
@@ -376,7 +437,7 @@ async fn spawn_nanvixd(
     program_args: &[String],
     log_directory: &Path,
     extra_nanvixd_args: &[String],
-) -> Result<i32> {
+) -> Result<(i32, Vec<u8>)> {
     let nanvixd_args: NanvixdTerminalArgs =
         NanvixdTerminalArgs::new(program_path, program_args, log_directory, extra_nanvixd_args)?;
 
@@ -386,27 +447,30 @@ async fn spawn_nanvixd(
     // closes the pipe and signals EOF to the daemon if it ever reads.
     drop(nanvixd.take_stdin());
 
-    // Drain stdout and stderr concurrently so that the daemon does not block on a full pipe
-    // buffer. The captured bytes are discarded; failures are reported as test errors.
-    let stdout_drain: Option<JoinHandle<::std::io::Result<()>>> = nanvixd
+    // Read stdout and stderr concurrently so that the daemon does not block on a full pipe
+    // buffer. Stdout is kept for distinct-output checks, while stderr is discarded; failures are
+    // reported as test errors.
+    let stdout_collector: Option<JoinHandle<::std::io::Result<Vec<u8>>>> = nanvixd
         .take_stdout()
-        .map(|pipe| ::tokio::spawn(drain_stream(pipe)));
+        .map(|pipe| ::tokio::spawn(collect_stream(pipe)));
     let stderr_drain: Option<JoinHandle<::std::io::Result<()>>> = nanvixd
         .take_stderr()
         .map(|pipe| ::tokio::spawn(drain_stream(pipe)));
 
     let exit_code: i32 = nanvixd.wait_exit_code().await?;
 
-    if let Some(handle) = stdout_drain {
+    let mut stdout: Vec<u8> = Vec::new();
+    if let Some(handle) = stdout_collector {
         match handle.await {
-            Ok(Ok(())) => {},
+            Ok(Ok(bytes)) => stdout = bytes,
             Ok(Err(error)) => {
-                let reason: String = format!("error draining nanvixd stdout: {error}");
+                let reason: String = format!("error collecting nanvixd stdout: {error}");
                 error!("spawn_nanvixd(): {reason}");
                 return Err(anyhow!(reason));
             },
             Err(error) => {
-                let reason: String = format!("nanvixd stdout drain task join failed: {error:?}");
+                let reason: String =
+                    format!("nanvixd stdout collection task join failed: {error:?}");
                 error!("spawn_nanvixd(): {reason}");
                 return Err(anyhow!(reason));
             },
@@ -428,5 +492,12 @@ async fn spawn_nanvixd(
         }
     }
 
-    Ok(exit_code)
+    Ok((exit_code, stdout))
 }
+
+//==================================================================================================
+// Unit Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

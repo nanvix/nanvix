@@ -551,6 +551,11 @@ pub struct TestCaseConfig {
     /// nanvixd, as the containerd shim does to learn the exit code of the workload. Only
     /// supported by the `signal` executor.
     pub kill_in_flight: bool,
+    /// Flag indicating that every guest run must print a different stdout, as runs that draw
+    /// entropy do. The `snapshot-restore` executor then restores each snapshot twice, so that both
+    /// cold boots and restores of the same snapshot are compared. Only supported by the
+    /// `snapshot-restore` executor.
+    pub distinct_output: bool,
 }
 
 impl TestCaseConfig {
@@ -601,6 +606,7 @@ impl TestCaseConfig {
             format!("{entry_prefix}.program_args_padding_len");
         let signal_field: String = format!("{entry_prefix}.signal");
         let kill_in_flight_field: String = format!("{entry_prefix}.kill_in_flight");
+        let distinct_output_field: String = format!("{entry_prefix}.distinct_output");
 
         Ok(Self {
             executor: read_required_string(table, "executor", executor_field.as_str())?,
@@ -655,6 +661,12 @@ impl TestCaseConfig {
                 table,
                 "kill_in_flight",
                 kill_in_flight_field.as_str(),
+                false,
+            )?,
+            distinct_output: read_bool_with_default(
+                table,
+                "distinct_output",
+                distinct_output_field.as_str(),
                 false,
             )?,
         })
@@ -720,6 +732,15 @@ impl TestCaseConfig {
             let reason: String = format!(
                 "tests[{index}] cannot set 'kill_in_flight' when executor is '{}' (only the \
                  'signal' executor supports it)",
+                self.executor
+            );
+            return Err(::anyhow::anyhow!(reason));
+        }
+
+        if self.distinct_output && self.executor != "snapshot-restore" {
+            let reason: String = format!(
+                "tests[{index}] cannot set 'distinct_output' when executor is '{}' (only the \
+                 'snapshot-restore' executor supports it)",
                 self.executor
             );
             return Err(::anyhow::anyhow!(reason));

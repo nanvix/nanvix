@@ -18,7 +18,9 @@ extern crate libc_string;
 extern crate nvx;
 extern crate nvx_crt0;
 
+use ::alloc::string::String;
 use ::core::{
+    fmt::Write,
     sync::atomic::Ordering,
     time::Duration,
 };
@@ -28,6 +30,17 @@ use ::sys::{
         ErrorCode,
     },
     time::SystemTime,
+};
+use ::sysapi::{
+    ffi::{
+        c_int,
+        c_void,
+    },
+    unistd::STDOUT_FILENO,
+};
+use ::syscall::unistd::{
+    self,
+    bindings::getentropy::getentropy,
 };
 
 //==================================================================================================
@@ -49,6 +62,9 @@ const NO_EXIT_FLAG: &[u8] = b"--no-exit";
 
 /// The snapshot-restore executor waits two seconds before restoring.
 const MIN_SNAPSHOT_AGE: Duration = Duration::from_secs(1);
+
+/// Number of random bytes that the workload prints before the snapshot and after each restore.
+const ENTROPY_SAMPLE_SIZE: usize = 32;
 
 //==================================================================================================
 // Standalone Functions
@@ -108,12 +124,17 @@ fn has_flag(flag: &[u8]) -> bool {
 /// decreased and that wall-clock time includes the delay imposed by the snapshot-restore executor,
 /// then exits with the sentinel.
 ///
+/// The workload prints a sample of `getentropy()` output before the snapshot and after each
+/// restore, so that the executor can check that cold boots and restores of the same snapshot do
+/// not share a random stream.
+///
 #[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
     if !should_snapshot() {
         return Ok(());
     }
 
+    print_entropy_sample()?;
     let (before, monotonic_before): (SystemTime, SystemTime) = sample_clocks()?;
     ::sys::kcall::pm::snapshot()?;
 
@@ -124,6 +145,7 @@ pub fn main() -> Result<(), Error> {
         }
     }
 
+    print_entropy_sample()?;
     let (after, monotonic_after): (SystemTime, SystemTime) = sample_clocks()?;
     let elapsed: Duration = after
         .checked_sub(&before)
@@ -149,4 +171,22 @@ fn sample_clocks() -> Result<(SystemTime, SystemTime), Error> {
         alloc::format!("snapshot clocks: realtime={realtime:?}, monotonic={monotonic:?}\n");
     ::sys::kcall::debug::__kcall_debug(message.as_ptr(), message.len())?;
     Ok((realtime, monotonic))
+}
+
+/// Prints `getentropy()` output in hexadecimal to stdout, for host-side comparison between runs.
+fn print_entropy_sample() -> Result<(), Error> {
+    let mut sample: [u8; ENTROPY_SAMPLE_SIZE] = [0; ENTROPY_SAMPLE_SIZE];
+    // SAFETY: `sample` is a valid and writable buffer of `ENTROPY_SAMPLE_SIZE` bytes.
+    let status: c_int = unsafe { getentropy(sample.as_mut_ptr().cast::<c_void>(), sample.len()) };
+    if status != 0 {
+        return Err(Error::new(ErrorCode::IoErr, "getentropy() failed"));
+    }
+
+    let mut line: String = String::from("getentropy: ");
+    for byte in sample {
+        write!(line, "{byte:02x}").map_err(|_| Error::new(ErrorCode::IoErr, "format failed"))?;
+    }
+    line.push('\n');
+    unistd::write(STDOUT_FILENO, line.as_bytes())?;
+    Ok(())
 }
