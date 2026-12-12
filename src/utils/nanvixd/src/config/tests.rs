@@ -109,6 +109,25 @@ fn config_file_rejects_invalid_options() {
 }
 
 #[test]
+fn config_file_validates_host_rules() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+    let config_path: PathBuf = write_config_file(
+        tmp_dir.path(),
+        "allow_hosts = [\"tcp:127.0.0.1:8080\", \"10.0.0.1:22\"]",
+    );
+    ConfigFile::load(&config_path).expect("failed to load configuration file");
+
+    for entry in ["tcp:127.0.0.1:0", "sctp:127.0.0.1", "127.0.0.1:http"] {
+        let contents: String = format!("block_hosts = [\"{entry}\"]\n");
+        let config_path: PathBuf = write_config_file(tmp_dir.path(), &contents);
+        let error: ::anyhow::Error = ConfigFile::load(&config_path).expect_err("invalid host rule");
+        let message: String = error.to_string();
+        assert!(message.contains("invalid block_hosts entry"), "unexpected error: {message}");
+        assert!(message.contains(entry), "unexpected error: {message}");
+    }
+}
+
+#[test]
 fn config_file_reports_missing_file() {
     let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
     let config_path: PathBuf = tmp_dir.path().join("missing.toml");
