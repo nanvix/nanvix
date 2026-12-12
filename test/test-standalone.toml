@@ -187,7 +187,7 @@ expected_output = "ok"
 # Each test signals nanvixd while a workload is running, and checks that nanvixd shuts down
 # gracefully: it must exit successfully and remove the gateway socket of the workload. The echo
 # workload keeps running after it echoes the input, waiting for more input that never arrives. With
-# kill_in_flight, a KILL request waits for the workload to exit when nanvixd is signaled, as the
+# wait_in_flight, a WAIT request waits for the workload to exit when nanvixd is signaled, as the
 # containerd shim does to learn the exit code of the workload, and nanvixd must cancel it.
 
 [[tests]]
@@ -234,12 +234,12 @@ signal = "SIGQUIT"
 build_modes = ["debug", "release"]
 executor = "signal"
 hosts = ["linux"]
-name = "signal/SIGTERM-kill-in-flight"
+name = "signal/SIGTERM-wait-in-flight"
 program = "./bin/echo-rust-nostd.initrd"
 input = "hello world!\n"
 expected_output = "hello world!"
 signal = "SIGTERM"
-kill_in_flight = true
+wait_in_flight = true
 
 #===================================================================================================
 # Terminal Executor Tests (Interactive Mode)

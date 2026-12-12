@@ -49,7 +49,7 @@ const OK: &str = "HTTP/1.1 200 OK";
 /// Status line of a reply of nanvixd to a KILL request that it rejects.
 const REJECTED: &str = "HTTP/1.1 500 Internal Server Error";
 
-/// Body of a reply of nanvixd to a KILL request that it rejects, because another one took the VM.
+/// Body of a reply of nanvixd to a KILL request that it rejects, as when no VM was started.
 const REJECTED_BODY: &str =
     r#"{"code":"KILL_REQUEST_FAILED","message":"no VM is running in standalone mode"}"#;
 
@@ -127,12 +127,12 @@ async fn send_reply(mut stream: TcpStream, status_line: &str, body: &str) {
         .expect("failed to send reply");
 }
 
-/// Replies to the KILL request that took the VM with the exit status of the guest.
+/// Replies to a WAIT or KILL request with the exit status of the guest.
 async fn reply_exit_status(stream: TcpStream, exit_status: u32) {
     send_reply(stream, OK, &format!(r#"{{"exit_code":{exit_status}}}"#)).await;
 }
 
-/// Starts a workload on a fake nanvixd, and returns its runtime and the connection of the KILL
+/// Starts a workload on a fake nanvixd, and returns its runtime and the connection of the WAIT
 /// request that `start()` sends to collect the exit status of the guest.
 async fn start_workload(nanvixd: &FakeNanvixd) -> (StandaloneRuntime, TcpStream) {
     let runtime: StandaloneRuntime =
@@ -155,7 +155,7 @@ async fn start_workload(nanvixd: &FakeNanvixd) -> (StandaloneRuntime, TcpStream)
     });
     started.expect("failed to start the workload");
 
-    let collector: TcpStream = nanvixd.accept("KILL").await;
+    let collector: TcpStream = nanvixd.accept("WAIT").await;
     (runtime, collector)
 }
 
@@ -175,9 +175,9 @@ fn kill_exit_status_reports_failed_vm_as_failure() {
     assert_eq!(kill_exit_status(&reply), Some(UNKNOWN_EXIT_STATUS));
 }
 
-/// A reply to the KILL request that took the VM without the exit status of the guest (a body without
-/// an exit code, or that is not JSON) is reported as a failure. A KILL request that nanvixd rejects,
-/// or does not reply to, yields no exit status.
+/// A reply to a WAIT or KILL request without the exit status of the guest (a body without an exit
+/// code, or that is not JSON) is reported as a failure. A request that nanvixd rejects, or does not
+/// reply to, yields no exit status.
 #[test]
 fn kill_exit_status_reports_unexpected_replies_as_failures() {
     for (reply, expected) in [
@@ -233,7 +233,7 @@ async fn http_request_fails_without_reply() {
     );
 }
 
-/// The reply to a request whose timeout bounds only sending it, as the KILL request that waits for
+/// The reply to a request whose timeout bounds only sending it, as the WAIT request that waits for
 /// the VM to exit, may arrive once the timeout has expired.
 #[tokio::test]
 async fn http_request_waits_for_late_reply() {
@@ -259,7 +259,7 @@ async fn http_request_waits_for_late_reply() {
     assert_eq!(kill_exit_status(&reply), Some(3), "{reply:?}");
 }
 
-/// A KILL request of `kill()` that nanvixd rejects while the KILL request of `start()` waits for the
+/// A KILL request of `kill()` that nanvixd rejects while the WAIT request of `start()` waits for the
 /// VM completes neither `wait()` nor `state()`, which then report the exit status of the guest.
 #[tokio::test]
 async fn rejected_kill_waits_for_exit_status_of_guest() {
@@ -283,7 +283,7 @@ async fn rejected_kill_waits_for_exit_status_of_guest() {
     assert_eq!(exit_status, 3);
 }
 
-/// A KILL request of `kill()` that nanvixd rejects after the KILL request of `start()` got the exit
+/// A KILL request of `kill()` that nanvixd rejects after the WAIT request of `start()` got the exit
 /// status of the guest does not change it.
 #[tokio::test]
 async fn rejected_kill_keeps_exit_status_of_guest() {
@@ -308,7 +308,7 @@ async fn rejected_kill_keeps_exit_status_of_guest() {
     assert!(matches!(state, WorkloadState::Stopped { exit_code: 3, .. }), "{state:?}");
 }
 
-/// The KILL request of `start()` failing while nanvixd keeps serving, here because its connection is
+/// The WAIT request of `start()` failing while nanvixd keeps serving, here because its connection is
 /// reset, completes `wait()` with the unknown exit status.
 #[tokio::test]
 async fn failed_kill_completes_wait() {
@@ -325,8 +325,8 @@ async fn failed_kill_completes_wait() {
     assert_eq!(exit_status, UNKNOWN_EXIT_STATUS);
 }
 
-/// `kill()` fails if its KILL request fails, here because its connection is reset. The KILL request
-/// of `start()`, which waits for the VM, still gets the exit status of the guest.
+/// `kill()` fails if its KILL request fails, here because its connection is reset. The WAIT request
+/// of `start()` still gets the exit status of the guest.
 #[tokio::test]
 async fn kill_fails_if_its_kill_request_fails() {
     let nanvixd: FakeNanvixd = FakeNanvixd::new().await;
@@ -344,8 +344,7 @@ async fn kill_fails_if_its_kill_request_fails() {
 }
 
 /// `kill()` fails if nanvixd closes the connection of its KILL request without replying, in an
-/// orderly way. The KILL request of `start()`, which waits for the VM, still gets the exit status of
-/// the guest.
+/// orderly way. The WAIT request of `start()` still gets the exit status of the guest.
 #[tokio::test]
 async fn kill_fails_if_its_kill_request_gets_no_reply() {
     let nanvixd: FakeNanvixd = FakeNanvixd::new().await;
@@ -361,9 +360,8 @@ async fn kill_fails_if_its_kill_request_gets_no_reply() {
     assert_eq!(exit_status, 3);
 }
 
-/// A KILL request of `kill()` that does not end in time makes `kill()` fail, but keeps waiting: if
-/// nanvixd gave it the VM, rather than the KILL request of `start()`, it still gets the exit status
-/// of the guest.
+/// A KILL request of `kill()` that does not end in time makes `kill()` fail, but keeps waiting: it
+/// still gets the exit status of the guest, which matters if the WAIT request of `start()` fails.
 #[tokio::test]
 async fn timed_out_kill_keeps_waiting_for_vm() {
     let nanvixd: FakeNanvixd = FakeNanvixd::new().await;
@@ -381,7 +379,7 @@ async fn timed_out_kill_keeps_waiting_for_vm() {
     );
     killed.expect_err("the KILL request of kill() ended in time");
 
-    // nanvixd gave the VM to the KILL request of kill(), and rejects the one of start().
+    // The WAIT request of start() fails, and the KILL request of kill() gets the exit status.
     send_reply(collector, REJECTED, REJECTED_BODY).await;
     reply_exit_status(kill, 3).await;
     let (exit_status, _) = tokio::time::timeout(WAIT_TIMEOUT, runtime.wait())
@@ -390,8 +388,28 @@ async fn timed_out_kill_keeps_waiting_for_vm() {
     assert_eq!(exit_status, 3);
 }
 
-/// The exit of nanvixd, and a KILL request that is dropped without a reply (when the task that sends
-/// it is cancelled), leave the exit status unknown while a KILL request is in flight, and complete it
+/// `cleanup()` releases the gateway endpoint of the VM with a KILL request before it stops nanvixd,
+/// as the WAIT request of `start()` leaves it in place.
+#[tokio::test]
+async fn cleanup_releases_gateway_of_vm() {
+    let nanvixd: FakeNanvixd = FakeNanvixd::new().await;
+    let (runtime, collector) = start_workload(&nanvixd).await;
+    reply_exit_status(collector, 0).await;
+
+    let cleanup = async {
+        let (cleaned, ()) = tokio::join!(runtime.cleanup(), async {
+            reply_exit_status(nanvixd.accept("KILL").await, 0).await;
+        });
+        cleaned
+    };
+    tokio::time::timeout(WAIT_TIMEOUT, cleanup)
+        .await
+        .expect("cleanup() sent no KILL request")
+        .expect("cleanup() failed");
+}
+
+/// The exit of nanvixd, and a request that is dropped without a reply (when the task that sends it is
+/// cancelled), leave the exit status unknown while a request is in flight, and complete it
 /// afterwards. The exit status then never changes.
 #[test]
 fn exit_state_completes_once_no_kill_is_in_flight() {
