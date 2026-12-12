@@ -1065,7 +1065,7 @@ endif
 	@$(MAKE) run-posix-tests
 endif
 
-run-unit-tests: all-nanvix test-guest-rlibs
+run-unit-tests: all-nanvix test-guest-rlibs test-guest-daemons
 
 # Python unit tests for the build backend (z.py). Linux-only (venv not available on Windows).
 ifneq ($(IS_WINDOWS),yes)

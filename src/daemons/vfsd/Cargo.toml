@@ -18,17 +18,25 @@ arch = { workspace = true }
 config = { workspace = true }
 hostfs-api = { workspace = true }
 sys = { workspace = true }
-nvx = { workspace = true }
-nvx-crt0 = { workspace = true, features = ["rust-main", "provides-allocator"] }
-sysalloc = { workspace = true }
 proc = { workspace = true, features = ["syscall"] }
 vfs = { workspace = true }
 multiimage = { workspace = true }
 syscall = { workspace = true }
 sysapi = { workspace = true }
-libc_string = { workspace = true }
 syslog = { workspace = true, default-features = true }
 spin = { workspace = true, features = ["spin_mutex"] }
+
+# Guest runtime (entry point, allocator, panic handler, C string functions, and POSIX threads),
+# which the host build of the unit tests leaves out.
+[target.'cfg(target_os = "nanvix")'.dependencies]
+nvx = { workspace = true }
+nvx-crt0 = { workspace = true, features = ["rust-main", "provides-allocator"] }
+sysalloc = { workspace = true }
+syscall = { workspace = true, features = ["syscall"] }
+libc_string = { workspace = true }
+
+[dev-dependencies]
+hostfs-api = { workspace = true, features = ["test-support"] }
 
 [features]
 default = ["panic"]

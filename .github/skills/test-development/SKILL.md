@@ -12,8 +12,9 @@ unit tests, integration tests, and system tests written in Rust and C/C++.
 
 ### Unit Tests
 
-Unit tests are test-only modules (`#[cfg(test)] mod tests;`) of library crates, kept in their own
-files rather than inline in mainline source. They run on the host system using `cargo test`.
+Unit tests are test-only modules (`#[cfg(test)] mod tests;`) of library crates and guest daemons,
+kept in their own files rather than inline in mainline source. They run on the host system using
+`cargo test`.
 
 ```bash
 ./z build -- run-unit-tests
@@ -23,6 +24,11 @@ Libraries with unit tests are listed in
 `ALL_GUEST_RUST_LIBS_TEST_LIST`: `arch`, `bitmap`, `config`,
 `elf`, `error`, `type-safe`, `proc`, `raw-array`, `slab`,
 `static_assert`, `libc_string`, `syslog-macros`, `syslog`.
+
+Every guest daemon (`ALL_GUEST_DAEMONS`) also builds for the host, without its guest runtime, to run
+its unit tests (`test-guest-daemons`). Kernel calls fault on the host: compile a function that makes
+one only outside tests (`#[cfg(not(test))]`) and import a double from the test module
+(`#[cfg(test)] use self::tests::<name>;`), as `src/daemons/vfsd/src/pending.rs` does.
 
 ### Integration Tests (Guest — Rust)
 

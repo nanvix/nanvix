@@ -2,14 +2,17 @@
 // Licensed under the MIT License.
 
 #![no_std]
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 
 //==================================================================================================
 // Imports
 //==================================================================================================
 
+#[cfg(target_os = "nanvix")]
 extern crate libc_string;
+#[cfg(target_os = "nanvix")]
 extern crate nvx;
+#[cfg(target_os = "nanvix")]
 extern crate nvx_crt0;
 
 use ::proc::{
@@ -88,7 +91,7 @@ fn handle_ipc_request(message: Message) -> Result<bool, Error> {
     Ok(false)
 }
 
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub fn main() {
     let mypid: ProcessIdentifier = match ::sys::kcall::pm::getpid() {
         Ok(pid) => pid,
