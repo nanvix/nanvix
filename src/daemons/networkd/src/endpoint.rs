@@ -1,0 +1,108 @@
+// Copyright(c) The Maintainers of Nanvix.
+// Licensed under the MIT License.
+
+//! Host endpoints owned by the network daemon.
+//!
+//! The network daemon creates every host socket that the guest uses, and the guest names them by
+//! the host descriptor. The [`EndpointTable`] records each of them with the effective properties
+//! (domain, socket type, and protocol) that it was created with, from its creation by `socket()`,
+//! `socketpair()`, or `accept()` until its final close. Duplicates need no entries of their own:
+//! `vfsd` shares one endpoint among all duplicates of a socket descriptor, including the ones that
+//! `fork()` inherits, and closes the endpoint only when the last of them is closed.
+//!
+//! Every call on the host descriptor of an endpoint pins the endpoint until the call returns (see
+//! [`SocketTable`]). A call on a descriptor that is not in the table fails with `EBADF`, which
+//! keeps the guest away from host descriptors that the network daemon did not create, and from a
+//! descriptor that the host reuses after the guest closed it. A call that cannot complete at once
+//! waits on its host socket, which is non-blocking, and closing the endpoint ends that wait: the
+//! calls in flight on it fail with `EBADF` promptly on every host, whatever they wait for, and its
+//! host descriptor is closed when the last of them returns.
+
+//==================================================================================================
+// Imports
+//==================================================================================================
+
+use ::net_backend::table::{
+    PinnedSocket,
+    SocketTable,
+};
+use ::syscall::{
+    netinet::in_::Protocol,
+    sys::socket::{
+        AddressFamily,
+        SocketType,
+    },
+};
+
+//==================================================================================================
+// EndpointInfo
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Effective properties of a host endpoint.
+///
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndpointInfo {
+    /// Communication domain.
+    domain: AddressFamily,
+    /// Socket type, without socket creation flags.
+    typ: SocketType,
+    /// Effective protocol.
+    protocol: Protocol,
+}
+
+impl EndpointInfo {
+    ///
+    /// # Description
+    ///
+    /// Creates the properties of an endpoint from the arguments that created it.
+    ///
+    /// The default protocol of an Internet socket is resolved to the protocol that the host uses
+    /// for its type: TCP for a stream socket and UDP for a datagram socket.
+    ///
+    /// # Parameters
+    ///
+    /// - `domain`: Communication domain.
+    /// - `typ`: Socket type, without socket creation flags.
+    /// - `protocol`: Requested protocol.
+    ///
+    /// # Returns
+    ///
+    /// The properties of the endpoint.
+    ///
+    pub fn new(domain: AddressFamily, typ: SocketType, protocol: Protocol) -> Self {
+        let protocol: Protocol = match (domain, typ, protocol) {
+            (AddressFamily::Inet | AddressFamily::Inet6, SocketType::Stream, Protocol::Ip) => {
+                Protocol::Tcp
+            },
+            (AddressFamily::Inet | AddressFamily::Inet6, SocketType::Datagram, Protocol::Ip) => {
+                Protocol::Udp
+            },
+            _ => protocol,
+        };
+        Self {
+            domain,
+            typ,
+            protocol,
+        }
+    }
+}
+
+//==================================================================================================
+// EndpointTable
+//==================================================================================================
+
+/// Host endpoints that the network daemon created for the guest, by host descriptor.
+pub type EndpointTable = SocketTable<EndpointInfo>;
+
+/// An endpoint that a call pinned with [`SocketTable::pin`].
+pub type PinnedEndpoint<'a> = PinnedSocket<'a, EndpointInfo>;
+
+//==================================================================================================
+// Unit Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

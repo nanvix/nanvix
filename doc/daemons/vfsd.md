@@ -475,6 +475,16 @@ When the final reference disappears, `vfsd` sends an IKC `CloseRequest` to `netw
 is best effort and fire-and-forget; the event loop recognizes and discards the later
 `CloseResponse`.
 
+`networkd` serves only the descriptors of the endpoints that it created, and a request on any other
+descriptor fails with `EBADF`. Every request holds its endpoint until its host call returns. The
+host sockets are non-blocking, and a request that cannot complete at once waits for its socket with
+`poll()`, along with a cancellation that the final close of the endpoint triggers. So the final
+close ends the requests in flight on the endpoint, such as a blocked `recv()` or `accept()` of
+another thread, a `connect()` to a peer that does not answer, or a send to an `AF_UNIX` peer whose
+queue is full, which then fail with `EBADF` on Linux and Windows hosts alike. `networkd` closes the
+host socket, and frees its port, when the last of these requests returns, so that the host cannot
+hand the descriptor out again while a request may still reach it.
+
 ## Client State Machines
 
 ### Framed RPC Client
