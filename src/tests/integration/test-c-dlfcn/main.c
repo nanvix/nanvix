@@ -9,7 +9,10 @@
 
 #include <assert.h>
 #include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 //==================================================================================================
@@ -153,6 +156,70 @@ void test_dlopen_trailing_separator(const char *path)
     assert(dlopen(path, RTLD_LAZY) == NULL);
 }
 
+// Loads a library, and returns the address at which it was loaded, after unloading it.
+static void *load_and_unload(const char *path)
+{
+    void *handle = open_library(path);
+
+    Dl_info_t info;
+    assert(dladdr(resolve_symbol(handle, "add"), &info) == 0);
+    assert(info.dli_fbase != NULL);
+
+    close_library(handle);
+    return (info.dli_fbase);
+}
+
+// Copies a library without the section headers that the loader needs, so that loading the copy
+// fails after the segments of the library are mapped.
+static void copy_without_section_headers(const char *path, const char *copy)
+{
+    struct stat st;
+    assert(stat(path, &st) == 0);
+    const size_t size = (size_t)st.st_size;
+    assert(size >= 64);
+
+    unsigned char *bytes = malloc(size);
+    assert(bytes != NULL);
+    FILE *stream = fopen(path, "rb");
+    assert(stream != NULL);
+    assert(fread(bytes, 1, size, stream) == size);
+    assert(fclose(stream) == 0);
+
+    // Clear the offset of the section header table (e_shoff), which is at offset 40 of the header
+    // of a 64-bit file (ELFCLASS64 in e_ident[EI_CLASS]), and at offset 32 of a 32-bit one.
+    if (bytes[4] == 2) {
+        memset(&bytes[40], 0, 8);
+    } else {
+        memset(&bytes[32], 0, 4);
+    }
+
+    stream = fopen(copy, "wb");
+    assert(stream != NULL);
+    assert(fwrite(bytes, 1, size, stream) == size);
+    assert(fclose(stream) == 0);
+    free(bytes);
+}
+
+// Tests if dlclose() releases the addresses of a library, so that loading it again reuses them.
+// The loader places a library at the same addresses as long as the address space is the same.
+void test_dlclose_release(const char *path)
+{
+    void *base = load_and_unload(path);
+    assert(load_and_unload(path) == base);
+}
+
+// Tests if a dlopen() that fails after mapping the segments of a library releases its addresses. A
+// copy of the library without section headers gets the addresses that the library would get, but
+// loading it fails.
+void test_dlopen_failure_release(const char *path, const char *broken)
+{
+    copy_without_section_headers(path, broken);
+    void *base = load_and_unload(path);
+    assert(dlopen(broken, RTLD_LAZY) == NULL);
+    assert(load_and_unload(path) == base);
+    assert(unlink(broken) == 0);
+}
+
 /**
  * @brief Tests system calls to operate on dynamic load libraries.
  *
@@ -179,6 +246,8 @@ int main(int argc, const char *argv[])
     test_dladdr("lib/libmul.so");
     test_dlopen_equivalent_paths("lib/libmul.so", "./lib//./libmul.so");
     test_dlopen_trailing_separator("lib/libmul.so/");
+    test_dlclose_release("lib/libmul.so");
+    test_dlopen_failure_release("lib/libmul.so", "./libmul-broken.so");
 
     // Write magic string to signal that the test passed.
     {

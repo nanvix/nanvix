@@ -9,8 +9,10 @@ use crate::{
     safe::mem::segment::MemorySegment,
     sys::mman::{
         syscalls::{
+            discard,
             lock_segments,
             mmap_reserve,
+            LockedSegments,
         },
         MemoryMapProtectionFlags,
     },
@@ -22,6 +24,7 @@ use ::sys::{
     },
     mm::VirtualAddress,
 };
+use ::sysalloc::vaddr;
 
 //==================================================================================================
 // Standalone Functions
@@ -40,7 +43,9 @@ use ::sys::{
 /// # Returns
 ///
 /// On success, this function returns the base address of the newly mapped memory segment.
-/// On failure, it returns an `Error` indicating the reason for the failure.
+/// On failure, it returns an `Error` indicating the reason for the failure, and releases the range
+/// that it reserved for the segment, so that later mappings can reuse it, unless a page of the
+/// range could not be unmapped.
 ///
 pub fn mmap(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddress, Error> {
     ::syslog::trace!("mmap(): length={length}, prot={prot:?}");
@@ -58,10 +63,31 @@ pub fn mmap(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddr
     let segment_base: VirtualAddress = mmap_reserve(aligned_length)?;
 
     // Attempt to allocate a new memory segment (maps physical pages).
-    let segment: MemorySegment = MemorySegment::new(segment_base, aligned_length, prot.into())?;
+    let segment: MemorySegment = match MemorySegment::new(segment_base, aligned_length, prot.into())
+    {
+        Ok(segment) => segment,
+        Err(error) => {
+            // Nothing is mapped, because the kernel rolls back a mapping that fails part-way.
+            if let Err(_error) = vaddr::release(segment_base, aligned_length) {
+                ::syslog::warn!(
+                    "mmap(): failed to release range (base={segment_base:?}, \
+                     length={aligned_length}, error={_error:?})"
+                );
+            }
+            return Err(error);
+        },
+    };
 
-    // Add new segment to the map of memory segments.
-    lock_segments()?.insert(segment.base(), segment);
+    // Add new segment to the map of memory segments. The segment is mapped before the map is
+    // locked, so that the lock is not held across the kernel call that maps it.
+    let mut segments: LockedSegments = match lock_segments() {
+        Ok(segments) => segments,
+        Err(error) => {
+            discard([segment]);
+            return Err(error);
+        },
+    };
+    segments.insert(segment.base(), segment);
 
     Ok(segment_base)
 }

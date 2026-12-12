@@ -230,6 +230,85 @@ impl InitState {
 }
 
 //==================================================================================================
+// LoadImage
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Memory image of a dynamic library: the range of the unified mmap region that is reserved for the
+/// library, and the memory segments that are mapped in it.
+///
+/// Dropping the image unmaps its segments, and then releases its range to the virtual address
+/// allocator, so that neither unloading a library nor failing to load it leaks address space. The
+/// range stays reserved if a page could not be unmapped: the allocator must not hand out a page
+/// that is still mapped, because the next owner of the page expects to map it.
+///
+struct LoadImage {
+    /// Base address of the range, which is the load address of the library.
+    base: VirtualAddress,
+    /// Size of the range in bytes.
+    size: usize,
+    /// Memory segments mapped in the range.
+    segments: Vec<MemorySegment>,
+}
+
+impl LoadImage {
+    ///
+    /// # Description
+    ///
+    /// Reserves a range of the unified mmap region for the image of a dynamic library.
+    ///
+    /// # Parameters
+    ///
+    /// - `size`: Size of the range in bytes.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns the image, which has no segment yet. On failure, it
+    /// returns an `Error` indicating the reason for the failure.
+    ///
+    fn reserve(size: usize) -> Result<Self, Error> {
+        let base: VirtualAddress = ::sysalloc::vaddr::reserve(size)?;
+        Ok(Self {
+            base,
+            size,
+            segments: Vec::new(),
+        })
+    }
+}
+
+impl Drop for LoadImage {
+    fn drop(&mut self) {
+        let mut unmapped: bool = true;
+        for segment in self.segments.drain(..) {
+            let _base: VirtualAddress = segment.base();
+            if let Err(_error) = segment.unmap() {
+                ::syslog::warn!(
+                    "drop(): failed to unmap segment (base={_base:?}, error={_error:?})"
+                );
+                unmapped = false;
+            }
+        }
+
+        if !unmapped {
+            ::syslog::warn!(
+                "drop(): leaking range of library image (base={:?}, size={})",
+                self.base,
+                self.size
+            );
+        } else if let Err(_error) = ::sysalloc::vaddr::release(self.base, self.size) {
+            ::syslog::warn!(
+                "drop(): failed to release range of library image (base={:?}, size={}, \
+                 error={_error:?})",
+                self.base,
+                self.size
+            );
+        }
+    }
+}
+
+//==================================================================================================
 // DlFile
 //==================================================================================================
 
@@ -248,8 +327,8 @@ pub struct DynamicLibrary {
     fd: RegularFile,
     /// Load address.
     load_address: VirtualAddress,
-    /// Memory segments.
-    _segments: Vec<MemorySegment>, // Keep this here to prevent memory drop.
+    /// Memory image, which is unmapped and released when the library is dropped.
+    _image: LoadImage,
     /// Dependencies, in `DT_NEEDED` order.
     ///
     /// Stored as an ordered list rather than a map so symbol resolution can
@@ -363,11 +442,12 @@ impl DynamicLibrary {
                 // First pass: compute the total size needed for all loadable segments.
                 let total_size: usize = Self::compute_load_size(&elf)?;
 
-                // Reserve virtual address space from the unified mmap region.
-                let load_address: VirtualAddress = ::sysalloc::vaddr::reserve(total_size)?;
+                // Reserve virtual address space from the unified mmap region. Dropping the image
+                // unmaps its segments and releases the range, if loading fails below, or once the
+                // library is unloaded.
+                let mut image: LoadImage = LoadImage::reserve(total_size)?;
+                let load_address: VirtualAddress = image.base;
                 let mut end_address: VirtualAddress = load_address;
-
-                let mut segments: Vec<MemorySegment> = Vec::new();
 
                 // Second pass: load segments at the reserved address.
                 for phdr in elf.program_headers.iter() {
@@ -485,7 +565,7 @@ impl DynamicLibrary {
                             MemorySegment::new(base, capacity, AccessPermission::RDWR)?;
                         segment.load(offset, &bytes[phdr.p_offset as usize..file_end])?;
 
-                        segments.push(segment);
+                        image.segments.push(segment);
                     }
                 }
 
@@ -569,7 +649,7 @@ impl DynamicLibrary {
                     fd,
                     load_address,
                     dependencies,
-                    _segments: segments,
+                    _image: image,
                     dynsym,
                     dynstr,
                     hash,
