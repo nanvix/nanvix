@@ -139,6 +139,17 @@ extern int clock_nanosleep(clockid_t clock_id, int flags, const struct timespec 
 extern int nanosleep(const struct timespec *req, struct timespec *rem);
 
 /*==================================================================================================
+ * Timers
+ *==================================================================================================*/
+
+extern int timer_create(clockid_t clock_id, struct sigevent *sevp, timer_t *timerid);
+extern int timer_delete(timer_t timerid);
+extern int timer_getoverrun(timer_t timerid);
+extern int timer_gettime(timer_t timerid, struct itimerspec *curr_value);
+extern int timer_settime(timer_t timerid, int flags, const struct itimerspec *new_value,
+                         struct itimerspec *old_value);
+
+/*==================================================================================================
  * Time Parsing
  *==================================================================================================*/
 

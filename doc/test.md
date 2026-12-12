@@ -92,6 +92,16 @@ cancellation with rounded remaining time, sleep interruption, pending blocked si
 signals (including discarding an already pending alarm), fatal default delivery after unblocking
 (including an already pending alarm unmasked by `sigsuspend()`), exclusion of alarms from `fork()`,
 and delivery to an unmasked sleeping thread while its masked sibling remains runnable.
+The `posix/test-c-timer` suite covers POSIX per-process timers: argument errors, the `TIMER_MAX`
+limit and the reuse of timer IDs, notifications that set only the members of `struct sigevent` that
+their method uses, the default `SIGALRM` notification, `SIGEV_SIGNAL` delivery with `SI_TIMER` and
+the timer value in `siginfo_t`, `timer_gettime()` and disarming, relative and absolute timers on
+both clocks (an absolute time that has passed fires at once), timers without notification, overrun
+counts of a periodic timer whose signal stays blocked, two timers that share a blocked signal (both
+notifications are delivered, oldest first, once it is unblocked), sleep interruption, a sleep that
+`SIGTSTP` and `SIGCONT` timers with their default actions stop and continue without interrupting
+it, delivery to an unmasked sleeping thread while its masked sibling remains runnable, and exclusion
+of timers from `fork()`.
 The `posix/test-c-fork-locks` suite forks while another thread keeps a lock that a child needs busy:
 the thread changes the protection of a 4 MiB mapping back to back, or creates and joins threads with
 4 MiB stacks back to back. Each child must map a page, or create a thread and map a page, and exit,
