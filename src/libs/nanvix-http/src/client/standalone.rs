@@ -764,6 +764,11 @@ async fn gateway_bridge_task(endpoint: GatewayEndpoint, io: StandaloneVmIo) {
 /// format differs per platform: a raw byte stream on Unix (EOF is the UDS
 /// half-close) and a length-prefixed framing on Windows (EOF is an in-band
 /// zero-length record, since named pipes have no half-close primitive).
+///
+/// Both directions run within this future, so that cancelling it, as aborting
+/// the gateway bridge does, drops both halves of the connection at once: on
+/// Windows, the named pipe is then closed, so that another one can be created
+/// at the same path.
 async fn run_bridge<R, W>(
     reader: R,
     mut writer: W,
@@ -773,23 +778,30 @@ async fn run_bridge<R, W>(
     R: ::tokio::io::AsyncRead + Unpin + Send + 'static,
     W: ::tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    // Spawn a task that reads from the connection and forwards to guest
-    // stdin. This runs concurrently with the output direction below.
-    let input_handle: JoinHandle<()> = tokio::spawn(forward_consumer_input(reader, input_tx));
+    // Read from the connection and forward to guest stdin, concurrently with the
+    // output direction below.
+    let input = forward_consumer_input(reader, input_tx);
 
-    // Forward guest output to the connection.
-    while let Some(data) = output_rx.recv().await {
-        if let Err(e) = writer.write_all(&data).await {
-            trace!("gateway_bridge_task(): write error: {e}");
-            break;
+    // Forward guest output to the connection. Once the guest output channel
+    // closes, shut down the connection write half so the consumer sees EOF.
+    let output = async {
+        while let Some(data) = output_rx.recv().await {
+            if let Err(e) = writer.write_all(&data).await {
+                trace!("gateway_bridge_task(): write error: {e}");
+                break;
+            }
         }
-    }
+        let _ = writer.shutdown().await;
+    };
 
-    // Guest output channel closed — shut down the connection write half
-    // so the consumer sees EOF, then unwind the input relay.
-    let _ = writer.shutdown().await;
-    input_handle.abort();
-    let _ = input_handle.await;
+    // The input direction may end first, once the consumer finished writing
+    // stdin, but the output direction goes on until it ends, which unwinds the
+    // input relay.
+    ::tokio::pin!(input, output);
+    ::tokio::select! {
+        () = &mut output => {},
+        () = &mut input => output.await,
+    }
 }
 
 /// Forwards consumer input to the guest's stdin channel on Unix, where the
