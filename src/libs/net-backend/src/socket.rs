@@ -6,12 +6,14 @@
 //==================================================================================================
 
 use crate::{
+    cancel::Cancellation,
     error::NetError,
     platform::{
         close_socket,
         i32_to_raw,
         is_interrupted,
         last_socket_error,
+        poll_fd,
         raw_poll,
         raw_set_nonblocking,
         raw_shutdown,
@@ -19,6 +21,7 @@ use crate::{
         raw_to_i32,
         sa_data_to_u8,
         socket_failed,
+        RawPollFd,
         SocklenT,
         PLATFORM_POLLERR,
         PLATFORM_POLLHUP,
@@ -88,8 +91,15 @@ use ::syscall::{
 //==================================================================================================
 
 impl NetBackend {
-    /// Returns the events that can complete immediately on `sockfd`.
-    pub fn poll_socket(&self, sockfd: i32, events: c_short) -> Result<c_short, NetError> {
+    /// Returns the events that can complete on `sockfd`: at once if `wait` is `None`, and otherwise
+    /// once at least one of them can, unless `wait` is cancelled, before or during the call, which
+    /// fails it with `ECANCELED` (see [`crate::cancel`]).
+    pub fn poll_socket(
+        &self,
+        sockfd: i32,
+        events: c_short,
+        wait: Option<&Cancellation>,
+    ) -> Result<c_short, NetError> {
         let mut platform_events: c_short = 0;
         if events & POLLIN != 0 {
             platform_events |= PLATFORM_POLLIN;
@@ -115,20 +125,28 @@ impl NetBackend {
             }
         }
 
-        let mut platform_revents: c_short = 0;
-        let result: libc::c_int = loop {
-            let result: libc::c_int =
-                unsafe { raw_poll(i32_to_raw(sockfd), platform_events, &mut platform_revents) };
+        let mut fds: [RawPollFd; 1] = [poll_fd(i32_to_raw(sockfd), platform_events)];
+        loop {
+            if let Some(cancellation) = wait {
+                cancellation.check()?;
+            }
+            let result: libc::c_int = raw_poll(&mut fds, 0);
             if result < 0 && is_interrupted(last_socket_error()) {
                 continue;
             }
-            break result;
-        };
-        if result < 0 {
-            let errno: i32 = last_socket_error();
-            return Err(NetError::Errno(errno_to_error_code(errno)));
+            if result < 0 {
+                let errno: i32 = last_socket_error();
+                return Err(NetError::Errno(errno_to_error_code(errno)));
+            }
+            match wait {
+                Some(cancellation) if result == 0 => {
+                    cancellation.wait(sockfd, platform_events)?;
+                },
+                _ => break,
+            }
         }
 
+        let platform_revents: c_short = fds[0].revents;
         let mut revents: c_short = 0;
         if platform_revents & (PLATFORM_POLLIN | PLATFORM_POLLRDNORM) != 0 {
             revents |= events & (POLLIN | POLLRDNORM);
