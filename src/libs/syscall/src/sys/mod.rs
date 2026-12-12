@@ -40,6 +40,9 @@ pub mod socket;
 /// File status.
 pub mod stat;
 
+/// File-system information.
+pub mod statvfs;
+
 /// Time types.
 pub mod time;
 

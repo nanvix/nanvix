@@ -20,7 +20,10 @@ use ::sys::{
         ThreadIdentifier,
     },
 };
-use ::sysapi::sys_stat::stat;
+use ::sysapi::{
+    sys_stat::stat,
+    sys_statvfs::FileSystemStatistics,
+};
 use ::syscall::{
     SystemCallMessage,
     dirent::message::{
@@ -33,14 +36,20 @@ use ::syscall::{
         UnlinkAtResponse,
     },
     message::MessagePartitioner,
-    sys::stat::message::{
-        FileChmodAtRequest,
-        FileChmodAtResponse,
-        FileStatAtResponse,
-        FileStatRequest,
-        MakeDirectoryAtResponse,
-        UpdateFileAccessTimeAtRequest,
-        UpdateFileAccessTimeAtResponse,
+    sys::{
+        stat::message::{
+            FileChmodAtRequest,
+            FileChmodAtResponse,
+            FileStatAtResponse,
+            FileStatRequest,
+            MakeDirectoryAtResponse,
+            UpdateFileAccessTimeAtRequest,
+            UpdateFileAccessTimeAtResponse,
+        },
+        statvfs::message::{
+            FileSystemStatRequest,
+            FileSystemStatResponse,
+        },
     },
     unistd::message::{
         ChangeDirectoryRequest,
@@ -82,6 +91,29 @@ pub(crate) fn handle_fstat(source: ThreadIdentifier, msg: SystemCallMessage) -> 
             }
         },
         Err(e) => vec![build_error(source, fat32_to_error_code(&e))],
+    }
+}
+
+pub(crate) fn handle_fstatvfs(source: ThreadIdentifier, msg: SystemCallMessage) -> Vec<Message> {
+    let req: FileSystemStatRequest = FileSystemStatRequest::from_bytes(msg.payload);
+    match ::vfs::fd::vfs_fstatvfs(req.fd) {
+        Ok(stats) => build_statvfs_response(source, stats),
+        Err(e) => vec![build_error(source, fat32_to_error_code(&e))],
+    }
+}
+
+/// Builds the response parts that carry the statistics of a file system.
+pub(crate) fn build_statvfs_response(
+    source: ThreadIdentifier,
+    stats: FileSystemStatistics,
+) -> Vec<Message> {
+    let response: FileSystemStatResponse = FileSystemStatResponse::new(stats);
+    match response.into_parts(source, ProcessIdentifier::VFSD, MessageType::Ipc) {
+        Ok(parts) => parts,
+        Err(e) => {
+            ::syslog::error!("build_statvfs_response(): into_parts failed (error={:?})", e);
+            vec![build_error(source, ErrorCode::IoErr)]
+        },
     }
 }
 
@@ -230,6 +262,13 @@ pub(crate) fn handle_fstatat(source: ThreadIdentifier, path: ResolvedPath) -> Ve
                 },
             }
         },
+        Err(e) => vec![build_error(source, fat32_to_error_code(&e))],
+    }
+}
+
+pub(crate) fn handle_statvfs(source: ThreadIdentifier, path: ResolvedPath) -> Vec<Message> {
+    match ::vfs::fd::vfs_statvfs_resolved(path) {
+        Ok(stats) => build_statvfs_response(source, stats),
         Err(e) => vec![build_error(source, fat32_to_error_code(&e))],
     }
 }

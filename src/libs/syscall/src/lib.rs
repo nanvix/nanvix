@@ -398,6 +398,12 @@ pub enum SystemCallMessageKind {
     HostFsAccessResponse = 188,
     /// Internal VFSD request to retry a completed HostFS read delivery.
     HostFsReadRetry = 189,
+    /// Descriptor-based file-system statistics request (`fstatvfs()`).
+    FileSystemStatRequest = 190,
+    /// Multi-part path-based file-system statistics request (`statvfs()`).
+    FileSystemStatAtRequestPart = 191,
+    /// Multi-part file-system statistics response.
+    FileSystemStatResponsePart = 192,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -606,6 +612,9 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == HostFsAccessRequestPart as u16 => Ok(HostFsAccessRequestPart),
             x if x == HostFsAccessResponse as u16 => Ok(HostFsAccessResponse),
             x if x == HostFsReadRetry as u16 => Ok(HostFsReadRetry),
+            x if x == FileSystemStatRequest as u16 => Ok(FileSystemStatRequest),
+            x if x == FileSystemStatAtRequestPart as u16 => Ok(FileSystemStatAtRequestPart),
+            x if x == FileSystemStatResponsePart as u16 => Ok(FileSystemStatResponsePart),
             _ => Err(()),
         }
     }
