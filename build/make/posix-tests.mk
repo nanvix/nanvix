@@ -212,6 +212,10 @@ POSIX_TEST_PIE_test-c-dlfcn-scope := yes
 # the extension's math references can only bind to libm.so.
 POSIX_TEST_PIE_test-c-dlfcn-extension := yes
 POSIX_TEST_NO_STATIC_LIBM_test-c-dlfcn-extension := yes
+# pthread-atfork-c links PIE + --export-dynamic so that the constructor and the fork handlers of
+# libatfork.so resolve pthread_atfork() and the executable's atfork_library_record() from the
+# loader's global symbol table.
+POSIX_TEST_PIE_test-c-pthread-atfork := yes
 
 # Per-suite hooks consumed by POSIX_TEST_RULE: extra link-time prerequisites and
 # extra linker arguments appended AFTER the libc/libm `--end-group`. Used by
@@ -385,6 +389,7 @@ clean-posix-tests:
 	$(RM_CMD) $(POSIX_TEST_STAGING_IMG)
 	$(RM_CMD) $(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-startup)
 	$(RM_CMD) $(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-initfini)
+	$(RM_CMD) $(POSIX_TEST_RAMFS_IMG_test-c-pthread-atfork)
 	$(RM_CMD) $(POSIX_TEST_WEAK_IMG)
 	$(RM_CMD) $(POSIX_TEST_EXECVP_IMG)
 	$(RM_CMD) $(POSIX_TEST_EXEC_SIGNALS_IMG)
@@ -409,6 +414,7 @@ clean-posix-tests:
 	$(FORCE_RM_CMD) $(POSIX_TEST_SEARCHPATH_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_STARTUP_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_INITFINI_SEED)
+	$(FORCE_RM_CMD) $(POSIX_TEST_ATFORK_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_WEAK_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_EXECVP_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_EXEC_SIGNALS_SEED)
@@ -1371,6 +1377,30 @@ $(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-handle-reuse): $(POSIX_TEST_HANDLE_REUSE_LIB
 	$(CP_CMD) $(POSIX_TEST_HANDLE_REUSE_LIBDIR)/libbeta.so $(POSIX_TEST_HANDLE_REUSE_SEED)/lib/
 	$(MKRAMFS) -o $@ $(POSIX_TEST_HANDLE_REUSE_SEED)
 
+#---------------------------------------------------------------------------------------------------
+# pthread-atfork-c: fork handlers of a library that is closed.
+#---------------------------------------------------------------------------------------------------
+#
+# The constructor of libatfork.so registers fork handlers that live in the library, and main.c
+# closes the library with dlclose() before it forks. Its references to pthread_atfork() and
+# atfork_library_record() resolve from the executable (PIE, see above). Staged at lib/libatfork.so.
+POSIX_TEST_ATFORK_LIBDIR := $(POSIX_TESTS_OBJDIR)/test-c-pthread-atfork/libs
+POSIX_TEST_ATFORK_SEED   := $(BINARIES_DIR)/posix-tests-ramfs-test-c-pthread-atfork-seed
+POSIX_TEST_RAMFS_IMG_test-c-pthread-atfork := $(BINARIES_DIR)/posix-tests-ramfs-test-c-pthread-atfork.img
+
+$(POSIX_TEST_ATFORK_LIBDIR)/libatfork.so: $(POSIX_TESTS_SRCDIR)/test-c-pthread-atfork/libs/atfork.c
+	@$(MKDIR_CMD) $(dir $@)
+	@echo "[posix-test] building test-c-pthread-atfork/libatfork.so"
+	$(GUEST_C_APP_CC) $(POSIX_TEST_SOLIB_CFLAGS) -c $< -o $@.o
+	$(GUEST_C_APP_LD) $(POSIX_TEST_SOLIB_LDFLAGS) $@.o -o $@
+
+$(POSIX_TEST_RAMFS_IMG_test-c-pthread-atfork): $(POSIX_TEST_ATFORK_LIBDIR)/libatfork.so \
+		all-host-binaries-mkramfs
+	$(FORCE_RM_CMD) $(POSIX_TEST_ATFORK_SEED)
+	@$(MKDIR_CMD) $(POSIX_TEST_ATFORK_SEED)/lib
+	$(CP_CMD) $(POSIX_TEST_ATFORK_LIBDIR)/libatfork.so $(POSIX_TEST_ATFORK_SEED)/lib/
+	$(MKRAMFS) -o $@ $(POSIX_TEST_ATFORK_SEED)
+
 # All per-suite RAMFS images (built on demand by the runner).
 POSIX_TEST_SOLIB_IMGS := $(foreach suite,$(POSIX_TEST_SOLIB_SUITES),$(POSIX_TEST_RAMFS_IMG_$(suite))) \
 	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-ctor-dtor-reentry) \
@@ -1388,7 +1418,8 @@ POSIX_TEST_SOLIB_IMGS := $(foreach suite,$(POSIX_TEST_SOLIB_SUITES),$(POSIX_TEST
 	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-searchpath) \
 	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-selflink) \
 	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-startup) \
-	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-initfini)
+	$(POSIX_TEST_RAMFS_IMG_test-c-dlfcn-initfini) \
+	$(POSIX_TEST_RAMFS_IMG_test-c-pthread-atfork)
 
 #---------------------------------------------------------------------------------------------------
 # dlfcn-init-runpath-c: constructor/destructor + DT_RUNPATH fixtures.

@@ -64,6 +64,7 @@ ALL_POSIX_TESTS := \
 	test-c-noop \
 	test-c-pathconf \
 	test-c-posix-timers \
+	test-c-pthread-atfork \
 	test-c-pthread-kill \
 	test-c-regex \
 	test-c-send \

@@ -41,6 +41,13 @@ use ::spin::{
     Mutex,
     Once,
 };
+use ::sys::{
+    error::{
+        Error,
+        ErrorCode,
+    },
+    mm::VirtualAddress,
+};
 
 //==================================================================================================
 
@@ -82,6 +89,17 @@ static GLOBAL_SYMBOL_TABLE: Lazy<Mutex<BTreeMap<String, GlobalSymbol>>> =
 /// This is equivalent to Linux's `RTLD_NODELETE` behavior for global libraries.
 static GLOBAL_PINNED_LIBRARIES: Lazy<Mutex<Vec<Arc<Mutex<DynamicLibrary>>>>> =
     Lazy::new(|| Mutex::new(Vec::new()));
+
+/// Pinned references to the libraries that contain fork handlers registered with
+/// `pthread_atfork()`.
+///
+/// Fork handlers cannot be unregistered, so `fork()` calls them for the lifetime of the process.
+/// The extra `Arc` reference stored here keeps `dlclose()` from unloading such a library, as
+/// [`GLOBAL_PINNED_LIBRARIES`] does for the libraries loaded with `RTLD_GLOBAL`. The lists are kept
+/// apart, because only the libraries in the global scope publish their symbols and run their
+/// destructors at exit: a library pinned here runs its destructors neither when it is closed nor at
+/// exit, like a library that is still open when the process exits.
+static ATFORK_PINNED_LIBRARIES: Mutex<Vec<Arc<Mutex<DynamicLibrary>>>> = Mutex::new(Vec::new());
 
 /// Default directories searched when a `DT_NEEDED` entry contains a bare
 /// library name (no path separator). Modelled after Linux's default search
@@ -394,6 +412,58 @@ pub(super) fn register_library_in_global_scope(lib_arc: &Arc<Mutex<DynamicLibrar
     // Pin the library so dlclose() cannot unload it while its symbols
     // are recorded in the global table.
     pinned.push(lib_arc.clone());
+}
+
+///
+/// # Description
+///
+/// Pins the loaded libraries that contain some addresses, so that `dlclose()` never unloads them.
+/// `pthread_atfork()` pins the libraries that contain the fork handlers before it registers them,
+/// because `fork()` calls them for the lifetime of the process. An address in the executable, or in
+/// a library that is already pinned, needs no pin.
+///
+/// # Parameters
+///
+/// - `addresses`: Addresses to pin, such as those of fork handlers. Zero addresses are skipped.
+///
+/// # Returns
+///
+/// On success, empty is returned. On failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::OutOfMemory`]: There is not enough memory to pin a library.
+///
+pub(crate) fn pin_libraries_containing(addresses: &[usize]) -> Result<(), Error> {
+    let registry: spin::MutexGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
+        DYNAMIC_LIBRARY_REGISTRY.lock();
+    for address in addresses.iter().filter(|address| **address != 0) {
+        let address: VirtualAddress = VirtualAddress::from_raw_value(*address);
+        let Some(library) = registry
+            .values()
+            .find(|library| library.lock().contains(address))
+        else {
+            continue;
+        };
+        if GLOBAL_PINNED_LIBRARIES
+            .lock()
+            .iter()
+            .any(|other| Arc::ptr_eq(other, library))
+        {
+            continue;
+        }
+        let mut pinned: spin::MutexGuard<'_, Vec<Arc<Mutex<DynamicLibrary>>>> =
+            ATFORK_PINNED_LIBRARIES.lock();
+        if !pinned.iter().any(|other| Arc::ptr_eq(other, library)) {
+            if pinned.try_reserve(1).is_err() {
+                let reason: &str = "not enough memory to pin a library";
+                ::syslog::warn!("pin_libraries_containing(): {reason} (address={address:?})");
+                return Err(Error::new(ErrorCode::OutOfMemory, reason));
+            }
+            pinned.push(library.clone());
+        }
+    }
+    Ok(())
 }
 
 /// Runs the `.fini_array` destructors of every shared library that was loaded
