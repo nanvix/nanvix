@@ -387,6 +387,7 @@ pub fn main() {
                                 continue;
                             },
                             SystemCallMessageKind::HostFsStatResponse
+                            | SystemCallMessageKind::HostFsStatVfsResponse
                             | SystemCallMessageKind::HostFsLstatResponse
                             | SystemCallMessageKind::HostFsPathStatResponse => {
                                 let op_id: ::hostfs_api::OperationId =
@@ -414,26 +415,21 @@ pub fn main() {
                                     None => {},
                                 }
                             },
-                            SystemCallMessageKind::HostFsStatTimesResponse => {
+                            SystemCallMessageKind::HostFsStatTimesResponse
+                            | SystemCallMessageKind::HostFsStatVfsFilesResponse => {
                                 let op_id: ::hostfs_api::OperationId =
                                     ::hostfs_api::get_op_id(&message.payload);
                                 let is_staged_stat: bool =
                                     pending.get_mut(op_id).is_some_and(|op| {
-                                        matches!(
-                                            op.kind,
-                                            pending::PendingOpKind::StatTimes { .. }
-                                                | pending::PendingOpKind::LstatTimes { .. }
-                                                | pending::PendingOpKind::PathStatTimes { .. }
-                                                | pending::PendingOpKind::ChdirTimes { .. }
-                                        )
+                                        pending::awaits_continuation(&op.kind, header)
                                     });
                                 if is_staged_stat {
                                     if let Some(op) = pending.remove(op_id) {
-                                        pending::complete_stat_times(op, &message.payload);
+                                        pending::complete_stat_continuation(op, &message.payload);
                                     }
                                 } else if let Some(op) = pending.remove(op_id) {
                                     ::syslog::error!(
-                                        "stat timestamps for non-staged operation (op_id={})",
+                                        "stat continuation for non-staged operation (op_id={})",
                                         op_id,
                                     );
                                     pending::cancel_pending_op(op, ErrorCode::IoErr);
@@ -441,7 +437,7 @@ pub fn main() {
                                     // The originating process exited while stat was in flight.
                                 } else {
                                     ::syslog::warn!(
-                                        "stat timestamps with no pending op (op_id={})",
+                                        "stat continuation with no pending op (op_id={})",
                                         op_id,
                                     );
                                 }

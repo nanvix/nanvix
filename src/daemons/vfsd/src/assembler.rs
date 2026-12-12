@@ -317,7 +317,8 @@ fn dispatch_assembled_request(
         },
         SystemCallMessageKind::FileSystemStatAtRequestPart => {
             match FileSystemStatAtRequest::from_parts(parts) {
-                Ok(req) => handler::handle_statvfs_with_hostfs(source, req),
+                Ok(req) => handler::handle_statvfs_with_hostfs(response_context, req, pending)
+                    .unwrap_or_default(),
                 Err(e) => {
                     ::syslog::error!("dispatch: statvfs from_parts failed (error={:?})", e);
                     vec![build_error(source, ErrorCode::InvalidMessage)]

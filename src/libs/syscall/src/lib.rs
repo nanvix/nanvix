@@ -404,6 +404,14 @@ pub enum SystemCallMessageKind {
     FileSystemStatAtRequestPart = 191,
     /// Multi-part file-system statistics response.
     FileSystemStatResponsePart = 192,
+    /// Descriptor-based hostfs file-system statistics request.
+    HostFsStatVfsRequest = 193,
+    /// Multi-part path-based hostfs file-system statistics request.
+    HostFsStatVfsRequestPart = 194,
+    /// Hostfs file-system statistics response: status, fragment size, and block counts.
+    HostFsStatVfsResponse = 195,
+    /// File-node continuation of a successful hostfs file-system statistics response.
+    HostFsStatVfsFilesResponse = 196,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -615,6 +623,10 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == FileSystemStatRequest as u16 => Ok(FileSystemStatRequest),
             x if x == FileSystemStatAtRequestPart as u16 => Ok(FileSystemStatAtRequestPart),
             x if x == FileSystemStatResponsePart as u16 => Ok(FileSystemStatResponsePart),
+            x if x == HostFsStatVfsRequest as u16 => Ok(HostFsStatVfsRequest),
+            x if x == HostFsStatVfsRequestPart as u16 => Ok(HostFsStatVfsRequestPart),
+            x if x == HostFsStatVfsResponse as u16 => Ok(HostFsStatVfsResponse),
+            x if x == HostFsStatVfsFilesResponse as u16 => Ok(HostFsStatVfsFilesResponse),
             _ => Err(()),
         }
     }
@@ -685,6 +697,10 @@ impl SystemCallMessageKind {
                 | Self::HostFsFchmodResponse
                 | Self::HostFsAccessRequestPart
                 | Self::HostFsAccessResponse
+                | Self::HostFsStatVfsRequest
+                | Self::HostFsStatVfsRequestPart
+                | Self::HostFsStatVfsResponse
+                | Self::HostFsStatVfsFilesResponse
         )
     }
 
@@ -734,6 +750,9 @@ impl SystemCallMessageKind {
             Self::HostFsChmodRequestPart => Some(Self::HostFsChmodResponse),
             Self::HostFsFchmodRequest => Some(Self::HostFsFchmodResponse),
             Self::HostFsAccessRequestPart => Some(Self::HostFsAccessResponse),
+            Self::HostFsStatVfsRequest | Self::HostFsStatVfsRequestPart => {
+                Some(Self::HostFsStatVfsResponse)
+            },
             _ => None,
         }
     }
@@ -773,6 +792,8 @@ impl SystemCallMessageKind {
                 | Self::HostFsChmodResponse
                 | Self::HostFsFchmodResponse
                 | Self::HostFsAccessResponse
+                | Self::HostFsStatVfsResponse
+                | Self::HostFsStatVfsFilesResponse
         )
     }
 
