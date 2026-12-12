@@ -138,6 +138,50 @@ impl FileSystemStatistics {
             f_namemax: field(10),
         }
     }
+
+    /// Converts the statistics into a [`statvfs`] of the target.
+    ///
+    /// # Description
+    ///
+    /// The fields of a [`statvfs`] have 32 bits on a 32-bit target. If a block count does not fit,
+    /// the block sizes double and the block counts halve until it does, which keeps the byte
+    /// totals. Any other value that does not fit saturates, as a file-node count does.
+    pub fn to_statvfs(&self) -> statvfs {
+        // The conversion widens `fsblkcnt_t` (u32) on x86 but is an identity on x86_64 (u64).
+        #[cfg_attr(target_arch = "x86_64", allow(clippy::useless_conversion))]
+        let stats: Self = self.scale_blocks(u64::from(fsblkcnt_t::MAX));
+        let narrow = |value: u64| -> c_ulong { c_ulong::try_from(value).unwrap_or(c_ulong::MAX) };
+        statvfs {
+            f_bsize: narrow(stats.f_bsize),
+            f_frsize: narrow(stats.f_frsize),
+            f_blocks: narrow(stats.f_blocks),
+            f_bfree: narrow(stats.f_bfree),
+            f_bavail: narrow(stats.f_bavail),
+            f_files: narrow(stats.f_files),
+            f_ffree: narrow(stats.f_ffree),
+            f_favail: narrow(stats.f_favail),
+            f_fsid: narrow(stats.f_fsid),
+            f_flag: narrow(stats.f_flag),
+            f_namemax: narrow(stats.f_namemax),
+        }
+    }
+
+    /// Doubles the block sizes and halves the block counts until the counts are at most `max`, as
+    /// long as the fragment size stays at most `max` too.
+    fn scale_blocks(&self, max: u64) -> Self {
+        let mut stats: Self = *self;
+        while stats.f_blocks.max(stats.f_bfree).max(stats.f_bavail) > max
+            && stats.f_frsize != 0
+            && stats.f_frsize <= max / 2
+        {
+            stats.f_bsize = stats.f_bsize.saturating_mul(2);
+            stats.f_frsize *= 2;
+            stats.f_blocks /= 2;
+            stats.f_bfree /= 2;
+            stats.f_bavail /= 2;
+        }
+        stats
+    }
 }
 
 //==================================================================================================

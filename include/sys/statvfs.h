@@ -11,9 +11,10 @@
  * @brief File-system information.
  *
  * Declares the statvfs()/fstatvfs() interfaces and the struct statvfs they
- * populate. Nanvix does not yet expose per-file-system statistics, so the backing
- * implementations are stubs that fail with ENOSYS; the declarations exist so that
- * portable software which queries file-system geometry compiles and links.
+ * populate with the statistics of the file system that holds a file. On a 32-bit
+ * target, block counts that do not fit in fsblkcnt_t are scaled into a larger
+ * f_frsize, which keeps the byte totals, and file-node counts that do not fit
+ * saturate.
  */
 
 #include <sys/types.h>
