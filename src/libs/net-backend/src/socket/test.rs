@@ -16,7 +16,10 @@ use crate::{
     },
 };
 use ::std::{
-    io::Read,
+    io::{
+        Read,
+        Write,
+    },
     net::TcpStream,
     sync::{
         mpsc,
@@ -24,7 +27,11 @@ use ::std::{
     },
     thread,
 };
-use ::sysapi::netinet_in::message_flags::MSG_OOB;
+use ::sysapi::netinet_in::message_flags::{
+    MSG_OOB,
+    MSG_PEEK,
+    MSG_WAITALL,
+};
 
 /// Result of a call that a test runs on another thread.
 type CallResult = Result<(), NetError>;
@@ -526,6 +533,155 @@ fn cancel_ends_blocked_calls() {
     assert!(is_cancelled(&urgent), "recv() with MSG_OOB should be cancelled, got {urgent:?}");
 
     for fd in [listener, stream, full, client].into_iter().chain(queued) {
+        backend.close(fd).expect("close the socket");
+    }
+}
+
+/// Tests that a `recv()` with `MSG_WAITALL` waits until the buffer is full, as a blocking one does,
+/// and that one with `MSG_PEEK` too fails with `EOPNOTSUPP`, as on Windows.
+#[test]
+fn recv_with_waitall_fills_the_buffer() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let (stream, mut peer): (i32, TcpStream) = connected_socket(&backend);
+    peer.write_all(b"ab").expect("write to the socket");
+    let peeked: Result<isize, NetError> =
+        backend.recv(stream, &mut [0; 4], 4, MSG_PEEK | MSG_WAITALL, Some(&WAIT));
+    assert!(matches!(peeked, Err(NetError::Errno(ErrorCode::OperationNotSupportedOnSocket))));
+
+    let received: mpsc::Receiver<Result<(isize, [u8; 4]), NetError>> = spawn_call(move |backend| {
+        let mut buffer: [u8; 4] = [0; 4];
+        backend
+            .recv(stream, &mut buffer, 4, MSG_WAITALL, Some(&WAIT))
+            .map(|count| (count, buffer))
+    });
+    thread::sleep(BLOCK_DELAY);
+    peer.write_all(b"cd").expect("write to the socket");
+    let result: Result<(isize, [u8; 4]), NetError> = received
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("recv() should return promptly");
+    assert_eq!(result.expect("recv() should succeed"), (4, *b"abcd"));
+
+    backend.close(stream).expect("close the socket");
+}
+
+/// Tests that a `recv()` with `MSG_WAITALL` stops at the urgent mark once it received data, as on
+/// Linux, whether the urgent byte is queued already or arrives while it waits, and that the next
+/// `recv()` goes on past the mark. Receives cross the mark on Windows.
+#[cfg(target_os = "linux")]
+#[test]
+fn recv_with_waitall_stops_at_the_urgent_mark() {
+    use ::std::os::fd::AsRawFd;
+
+    /// Sends an urgent byte to the socket of `peer`.
+    fn send_urgent(peer: &TcpStream) {
+        // SAFETY: the buffer holds the byte sent.
+        let sent: isize =
+            unsafe { libc::send(peer.as_raw_fd(), b"!".as_ptr().cast(), 1, libc::MSG_OOB) };
+        assert_eq!(sent, 1, "the urgent byte should be sent");
+    }
+
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let (stream, mut peer): (i32, TcpStream) = connected_socket(&backend);
+    peer.write_all(b"ab").expect("write to the socket");
+    send_urgent(&peer);
+    peer.write_all(b"cd").expect("write to the socket");
+    backend
+        .poll_socket(stream, POLLPRI, Some(&WAIT))
+        .expect("wait for the urgent byte");
+    let mut buffer: [u8; 4] = [0; 4];
+    let count: isize = backend
+        .recv(stream, &mut buffer, 4, MSG_WAITALL, Some(&WAIT))
+        .expect("recv() should succeed");
+    assert_eq!(&buffer[..count as usize], b"ab", "recv() should stop at the urgent mark");
+    let count: isize = backend
+        .recv(stream, &mut buffer, 2, MSG_WAITALL, Some(&WAIT))
+        .expect("recv() should succeed");
+    assert_eq!(&buffer[..count as usize], b"cd", "recv() should go on past the urgent mark");
+
+    peer.write_all(b"ef").expect("write to the socket");
+    let call: mpsc::Receiver<Result<(isize, [u8; 4]), NetError>> = spawn_call(move |backend| {
+        let mut buffer: [u8; 4] = [0; 4];
+        backend
+            .recv(stream, &mut buffer, 4, MSG_WAITALL, Some(&WAIT))
+            .map(|count| (count, buffer))
+    });
+    thread::sleep(BLOCK_DELAY);
+    send_urgent(&peer);
+    let result: Result<(isize, [u8; 4]), NetError> = call
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("recv() should return at the urgent mark");
+    assert_eq!(result.expect("recv() should succeed"), (2, *b"ef\0\0"));
+
+    backend.close(stream).expect("close the socket");
+}
+
+/// Tests that a `recv()` with `MSG_WAITALL` on a Unix stream socket stops after data that came with
+/// ancillary data, as on Linux, whether more data is queued after it or not, and that the next
+/// `recv()` goes on. Only Linux stream sockets carry ancillary data.
+#[cfg(target_os = "linux")]
+#[test]
+fn recv_with_waitall_stops_after_ancillary_data() {
+    /// Sends `data` on the socket `fd`, with the descriptor of the socket attached.
+    fn send_with_descriptor(fd: i32, data: &[u8]) {
+        let mut iov: libc::iovec = libc::iovec {
+            iov_base: data.as_ptr().cast_mut().cast(),
+            iov_len: data.len(),
+        };
+        // SAFETY: the size of a control message takes no pointer.
+        let space: usize = unsafe { libc::CMSG_SPACE(size_of::<libc::c_int>() as u32) } as usize;
+        let mut control: Vec<u8> = vec![0; space];
+        // SAFETY: a message header of zeros is valid.
+        let mut msg: libc::msghdr = unsafe { ::core::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        // SAFETY: the control buffer has room for one control message with one descriptor.
+        let sent: isize = unsafe {
+            let header: *mut libc::cmsghdr = libc::CMSG_FIRSTHDR(&msg);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as _;
+            libc::CMSG_DATA(header)
+                .cast::<libc::c_int>()
+                .write_unaligned(fd);
+            libc::sendmsg(fd, &msg, 0)
+        };
+        assert_eq!(sent, data.len() as isize, "the data should be sent");
+    }
+
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let (left, right): (i32, i32) = backend
+        .socketpair(AddressFamily::Unix, SocketType::Stream, Protocol::Ip)
+        .expect("create a socket pair");
+    send_with_descriptor(right, b"ab");
+    let sent: isize = backend
+        .send(right, b"cd", 2, 0, Some(&WAIT))
+        .expect("send() should succeed");
+    assert_eq!(sent, 2, "send() should send everything");
+    let mut buffer: [u8; 4] = [0; 4];
+    let count: isize = backend
+        .recv(left, &mut buffer, 4, MSG_WAITALL, Some(&WAIT))
+        .expect("recv() should succeed");
+    assert_eq!(&buffer[..count as usize], b"ab", "recv() should stop after ancillary data");
+    let count: isize = backend
+        .recv(left, &mut buffer, 2, MSG_WAITALL, Some(&WAIT))
+        .expect("recv() should succeed");
+    assert_eq!(&buffer[..count as usize], b"cd", "recv() should go on after ancillary data");
+
+    send_with_descriptor(right, b"ef");
+    let call: mpsc::Receiver<Result<(isize, [u8; 4]), NetError>> = spawn_call(move |backend| {
+        let mut buffer: [u8; 4] = [0; 4];
+        backend
+            .recv(left, &mut buffer, 4, MSG_WAITALL, Some(&WAIT))
+            .map(|count| (count, buffer))
+    });
+    let result: Result<(isize, [u8; 4]), NetError> = call
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("recv() should return after ancillary data");
+    assert_eq!(result.expect("recv() should succeed"), (2, *b"ef\0\0"));
+
+    for fd in [left, right] {
         backend.close(fd).expect("close the socket");
     }
 }
