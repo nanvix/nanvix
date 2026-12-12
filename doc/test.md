@@ -87,6 +87,11 @@ The `posix/test-c-pthread-kill` suite checks null-signal probes, direct error re
 changing `errno`, self-delivery, and delivery only to the named thread. It also checks that
 duplicate blocked signals coalesce, are visible only in the target's pending set, and interrupt
 `sigsuspend()` when unblocked.
+The `posix/test-c-thread` suite checks that a thread gets a guard area below its stack of the guard
+size of its attributes, rounded up to whole pages, without taking space from the stack, and none
+with the default attributes or with attributes that provide a stack. Child processes then access
+the guard area of a thread right below its stack, at its lowest byte, and by overflowing the stack,
+and each must be killed by the fault.
 The `posix/test-c-alarm` suite covers one-shot `SIGALRM` delivery, timer replacement and
 cancellation with rounded remaining time, sleep interruption, pending blocked signals, ignored
 signals (including discarding an already pending alarm), fatal default delivery after unblocking

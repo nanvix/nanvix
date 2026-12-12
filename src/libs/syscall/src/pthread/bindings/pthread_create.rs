@@ -41,6 +41,12 @@ use ::syslog::trace_libcall;
 /// - [`ErrorCode::InvalidArgument`] if `attr` is non-null and misaligned or points to an
 ///   uninitialized thread attributes object.
 ///
+/// # Notes
+///
+/// - The thread gets an inaccessible guard area below its stack, of the guard size of `attr`
+///   rounded up to whole pages. If `attr` provides a stack, the guard size is ignored, as POSIX
+///   requires.
+///
 /// # Safety
 ///
 /// This function is unsafe because it dereferences raw pointers.
@@ -65,8 +71,10 @@ pub unsafe extern "C" fn pthread_create(
         return ErrorCode::InvalidArgument.get();
     }
 
-    let stack_size: usize = if attr.is_null() {
-        ::config::memory_layout::USER_THREAD_STACK_SIZE
+    // A null `attr` selects the default attributes.
+    let default_attr: pthread_attr_t = pthread_attr_t::default();
+    let attr: &pthread_attr_t = if attr.is_null() {
+        &default_attr
     } else {
         // Check if `attr` is misaligned.
         if !(attr as usize).is_multiple_of(core::mem::align_of::<pthread_attr_t>()) {
@@ -80,10 +88,23 @@ pub unsafe extern "C" fn pthread_create(
             return ErrorCode::InvalidArgument.get();
         }
 
-        (*attr).stacksize as usize
+        &*attr
     };
 
-    match crate::pthread::pthread_create(start_routine, arg, stack_size) {
+    // POSIX ignores the guard size if the caller provides the stack, which gives the attributes
+    // another stack address than the default one.
+    let guard_size: usize = if attr.stackaddr == default_attr.stackaddr {
+        attr.guardsize as usize
+    } else {
+        0
+    };
+
+    match crate::pthread::pthread_create_with_guard(
+        start_routine,
+        arg,
+        attr.stacksize as usize,
+        guard_size,
+    ) {
         Ok(tid) => {
             *thread = tid;
             0
