@@ -11,10 +11,7 @@ use crate::fork_handlers::{
 };
 use ::alloc::{
     boxed::Box,
-    collections::btree_map::{
-        BTreeMap,
-        Entry,
-    },
+    collections::btree_map::BTreeMap,
     sync::Arc,
 };
 use ::spin::{
@@ -42,7 +39,6 @@ use ::sysapi::{
     pthread::{
         PTHREAD_PROCESS_PRIVATE,
         PTHREAD_PROCESS_SHARED,
-        PTHREAD_RWLOCK_INITIALIZER,
     },
     sys_types::{
         pthread_rwlock_t,
@@ -135,8 +131,17 @@ type ReadWriteLock = Arc<Mutex<ReadWriteLockState>>;
 // Global Variables
 //==================================================================================================
 
-/// Global map of read-write locks keyed by address of the user-space object. `fork()` takes the
-/// lock, so its holders block the signals that they could catch (see [`lock_masked()`]).
+/// Lazily populated cache of the runtime state of read-write locks, keyed by the address of the
+/// read-write lock. `fork()` takes the lock, so its holders block the signals that they could catch
+/// (see [`lock_masked()`]).
+///
+/// The cache never decides whether a read-write lock is valid. An operation on an address that it
+/// does not know registers the read-write lock with default attributes, much like the kernel lazily
+/// creates the mutexes and condition variables that back the runtime state on first access, and
+/// destroying such an address has nothing to evict. Presence in this cache cannot be relied upon
+/// anyway: it lives in ordinary process memory, so a child created by `fork()` inherits a
+/// copy-on-write snapshot of it, while the kernel drops the child's mutexes and condition variables
+/// and recreates them lazily.
 pub(super) static RWLOCKS: Lazy<Mutex<BTreeMap<usize, ReadWriteLock>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 
@@ -182,8 +187,8 @@ pub(super) unsafe fn unlock_in_child() {
 ///
 /// # Errors
 ///
-/// - `InvalidArgument`: `attr` is not initialized, `attr` holds an invalid process-sharing
-///   attribute, or `rwlock` is already initialized.
+/// - `InvalidArgument`: `attr` is not initialized, or `attr` holds an invalid process-sharing
+///   attribute.
 /// - `OperationNotSupported`: `attr` requests a process-shared read-write lock.
 ///
 pub fn pthread_rwlock_init(
@@ -212,18 +217,20 @@ pub fn pthread_rwlock_init(
         },
     }
 
-    // Register read-write lock if it is not yet registered.
-    if let Entry::Vacant(entry) =
-        lock_masked(&RWLOCKS).entry(rwlock as *const pthread_rwlock_t as usize)
-    {
-        // Register read-write lock.
-        entry.insert(Arc::new(Mutex::new(ReadWriteLockState::new(*attr))));
-        Ok(())
-    } else {
-        let reason: &str = "read-write lock is already initialized";
-        ::syslog::warn!("pthread_rwlock_init(): {reason}");
-        Err(Error::new(ErrorCode::InvalidArgument, reason))
-    }
+    // Register (or re-register) the read-write lock with fresh runtime state.
+    //
+    // Initialization is idempotent: an existing entry for this address is replaced rather than
+    // rejected, which resets the read-write lock. This is what makes `fork()` work: the registry is
+    // inherited through copy-on-write memory, with the state of the read-write locks that other
+    // threads of the parent held, so a child that re-initializes an inherited read-write lock would
+    // otherwise observe a stale entry and fail. POSIX leaves re-initialization of an initialized
+    // read-write lock undefined; Nanvix defines it as "reset", as it does for mutexes and condition
+    // variables.
+    lock_masked(&RWLOCKS).insert(
+        rwlock as *const pthread_rwlock_t as usize,
+        Arc::new(Mutex::new(ReadWriteLockState::new(*attr))),
+    );
+    Ok(())
 }
 
 ///
@@ -240,30 +247,29 @@ pub fn pthread_rwlock_init(
 /// On success, this function returns empty. On failure, it returns an error describing the reason
 /// for the failure.
 ///
+/// # Errors
+///
+/// - `ResourceBusy`: `rwlock` is locked.
+///
 pub fn pthread_rwlock_destroy(rwlock: &mut pthread_rwlock_t) -> Result<(), Error> {
     let mut rwlocks: MaskedGuard<'_, BTreeMap<usize, ReadWriteLock>> = lock_masked(&RWLOCKS);
+    let key: usize = rwlock as *const pthread_rwlock_t as usize;
 
-    // Check if read-write lock was not registered.
-    if let Some(runtime) = rwlocks.get(&(rwlock as *const pthread_rwlock_t as usize)) {
+    // Check if the read-write lock is busy.
+    if let Some(runtime) = rwlocks.get(&key) {
         let locked_runtime_rwlock: MutexGuard<'_, ReadWriteLockState> = runtime.lock();
         if locked_runtime_rwlock.readers != 0 || locked_runtime_rwlock.writer_active {
             let reason: &str = "read-write lock is busy";
             ::syslog::warn!("pthread_rwlock_destroy(): {}", reason);
             return Err(Error::new(ErrorCode::ResourceBusy, reason));
         }
-    } else {
-        // Not registered; accept destroy if statically initialized.
-        if *rwlock == PTHREAD_RWLOCK_INITIALIZER {
-            return Ok(());
-        } else {
-            let reason: &str = "read-write lock is not initialized";
-            ::syslog::warn!("pthread_rwlock_destroy(): {reason}");
-            return Err(Error::new(ErrorCode::InvalidArgument, reason));
-        }
     }
 
-    // Remove read-write lock from the table of read-write locks.
-    rwlocks.remove(&(rwlock as *const pthread_rwlock_t as usize));
+    // Evict the read-write lock from the cache. A read-write lock that is not cached has nothing to
+    // evict, and that is not an error: the cache cannot tell a read-write lock that was never
+    // initialized from a valid one that this process has not used yet (see `RWLOCKS`). glibc and
+    // musl do not report this case either.
+    rwlocks.remove(&key);
 
     Ok(())
 }
@@ -283,7 +289,7 @@ pub fn pthread_rwlock_destroy(rwlock: &mut pthread_rwlock_t) -> Result<(), Error
 /// for the failure.
 ///
 pub fn pthread_rwlock_rdlock(rwlock: &mut pthread_rwlock_t) -> Result<(), Error> {
-    let runtime_rwlock: ReadWriteLock = get_runtime_rwlock(rwlock)?;
+    let runtime_rwlock: ReadWriteLock = get_runtime_rwlock(rwlock);
 
     let (mutex_addr, readers_cond_addr): (MutexAddress, ConditionAddress) = {
         let locked_runtime_rwlock: MutexGuard<'_, ReadWriteLockState> = runtime_rwlock.lock();
@@ -339,7 +345,7 @@ pub fn pthread_rwlock_rdlock(rwlock: &mut pthread_rwlock_t) -> Result<(), Error>
 /// for the failure.
 ///
 pub fn pthread_rwlock_wrlock(rwlock: &mut pthread_rwlock_t) -> Result<(), Error> {
-    let runtime_rwlock: ReadWriteLock = get_runtime_rwlock(rwlock)?;
+    let runtime_rwlock: ReadWriteLock = get_runtime_rwlock(rwlock);
 
     let (mutex_addr, writers_cond_addr): (MutexAddress, ConditionAddress) = {
         let locked_runtime_rwlock: MutexGuard<'_, ReadWriteLockState> = runtime_rwlock.lock();
@@ -416,7 +422,7 @@ pub fn pthread_rwlock_wrlock(rwlock: &mut pthread_rwlock_t) -> Result<(), Error>
 /// for the failure.
 ///
 pub fn pthread_rwlock_unlock(rwlock: &mut pthread_rwlock_t) -> Result<(), Error> {
-    let runtime_rwlock: ReadWriteLock = get_runtime_rwlock(rwlock)?;
+    let runtime_rwlock: ReadWriteLock = get_runtime_rwlock(rwlock);
 
     let (mutex_addr, readers_cond_addr, writers_cond_addr): (
         MutexAddress,
@@ -448,8 +454,12 @@ pub fn pthread_rwlock_unlock(rwlock: &mut pthread_rwlock_t) -> Result<(), Error>
         } else {
             // Must be a reader.
             if locked_runtime.readers == 0 {
+                // Release the protection mutex, which this call took, or later operations on the
+                // read-write lock would wait for it forever.
+                drop(locked_runtime);
                 let reason: &str = "unlock on unlocked read-write lock";
                 ::syslog::warn!("pthread_rwlock_unlock(): {reason}");
+                __kcall_unlock_mutex(mutex_addr)?;
                 return Err(Error::new(ErrorCode::InvalidArgument, reason));
             }
             locked_runtime.readers -= 1;
@@ -474,8 +484,8 @@ pub fn pthread_rwlock_unlock(rwlock: &mut pthread_rwlock_t) -> Result<(), Error>
 ///
 /// # Description
 ///
-/// Gets the runtime structure for a read-write lock, registering the read-write lock in the table
-/// of read-write locks if necessary.
+/// Gets the runtime structure for a read-write lock, registering the read-write lock with default
+/// attributes if the table of read-write locks does not know it (see `RWLOCKS`).
 ///
 /// # Parameters
 ///
@@ -483,28 +493,13 @@ pub fn pthread_rwlock_unlock(rwlock: &mut pthread_rwlock_t) -> Result<(), Error>
 ///
 /// # Return Value
 ///
-/// On success, this function returns the runtime structure for the read-write lock. On failure,
-/// it returns an error describing the reason for the failure.
+/// This function returns the runtime structure for the read-write lock.
 ///
-fn get_runtime_rwlock(rwlock: &pthread_rwlock_t) -> Result<ReadWriteLock, Error> {
-    let mut rwlocks: MaskedGuard<'_, BTreeMap<usize, ReadWriteLock>> = lock_masked(&RWLOCKS);
-    let runtime_ptr: usize = rwlock as *const pthread_rwlock_t as usize;
-    if let Entry::Vacant(entry) = rwlocks.entry(runtime_ptr) {
-        if *rwlock == PTHREAD_RWLOCK_INITIALIZER {
-            entry.insert(Arc::new(Mutex::new(ReadWriteLockState::new(
-                pthread_rwlockattr_t::default(),
-            ))));
-        } else {
-            let reason: &str = "read-write lock is not initialized";
-            ::syslog::warn!("lazy_register_rwlock(): {reason}");
-            return Err(Error::new(ErrorCode::InvalidArgument, reason));
-        }
-    }
-
-    // Borrow runtime (need to re-lock map only when reading state). We clone needed addresses.
-    let runtime: &ReadWriteLock = rwlocks
-        .get(&runtime_ptr)
-        .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "read-write lock runtime missing"))?;
-
-    Ok(runtime.clone())
+fn get_runtime_rwlock(rwlock: &pthread_rwlock_t) -> ReadWriteLock {
+    lock_masked(&RWLOCKS)
+        .entry(rwlock as *const pthread_rwlock_t as usize)
+        .or_insert_with(|| {
+            Arc::new(Mutex::new(ReadWriteLockState::new(pthread_rwlockattr_t::default())))
+        })
+        .clone()
 }

@@ -49,6 +49,7 @@ ALL_POSIX_TESTS := \
 	test-c-fork-mailbox \
 	test-c-fork-pid \
 	test-c-fork-pthread \
+	test-c-fork-rwlock \
 	test-c-glob \
 	test-c-headers \
 	test-c-hello \
