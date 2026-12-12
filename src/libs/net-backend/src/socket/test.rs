@@ -2,7 +2,32 @@
 // Licensed under the MIT License.
 
 use super::*;
-use crate::error::NetError;
+use crate::{
+    error::NetError,
+    test::{
+        connected_socket,
+        full_listener,
+        listening_socket,
+        spawn_call,
+        BLOCK_DELAY,
+        RETURN_TIMEOUT,
+        SOCKLEN,
+        WAIT,
+    },
+};
+use ::std::{
+    io::Read,
+    net::TcpStream,
+    sync::{
+        mpsc,
+        Arc,
+    },
+    thread,
+};
+use ::sysapi::netinet_in::message_flags::MSG_OOB;
+
+/// Result of a call that a test runs on another thread.
+type CallResult = Result<(), NetError>;
 
 /// Tests non-blocking socket readiness before and after data arrives.
 #[cfg(unix)]
@@ -28,7 +53,7 @@ fn poll_socket_tracks_read_and_write_readiness() {
         "a connected stream socket should be writable"
     );
 
-    assert_eq!(backend.send(right, &[1], 1, 0).expect("send one byte"), 1);
+    assert_eq!(backend.send(right, &[1], 1, 0, None).expect("send a byte"), 1);
     assert_eq!(
         backend
             .poll_socket(left, POLLIN, None)
@@ -70,7 +95,7 @@ fn connect_socklen_too_large() {
         sa_data: [0; 14],
     };
     let oversized: socklen_t = (core::mem::size_of::<libc::sockaddr>() + 1) as socklen_t;
-    let result: Result<(), NetError> = backend.connect(0, &addr, oversized);
+    let result: Result<(), NetError> = backend.connect(0, &addr, oversized, None);
     assert!(result.is_err(), "connect with oversized socklen should fail");
     match result {
         Err(NetError::Errno(code)) => {
@@ -132,7 +157,8 @@ fn close_invalid_fd() {
     assert!(result.is_err(), "closing an invalid fd should fail");
 }
 
-/// Tests that a `recvfrom` on an empty non-blocking socket reports would-block.
+/// Tests that a `recvfrom` that does not wait reports would-block on an empty socket, which is
+/// non-blocking from its creation.
 #[test]
 fn nonblocking_recvfrom_would_block() {
     let backend: NetBackend = NetBackend::new().expect("platform initialization should succeed");
@@ -147,14 +173,11 @@ fn nonblocking_recvfrom_would_block() {
     backend
         .bind(sockfd, &addr)
         .expect("binding UDP socket should succeed");
-    backend
-        .set_nonblocking(sockfd, true)
-        .expect("enabling non-blocking mode should succeed");
 
     let mut buf: [u8; 16] = [0; 16];
     let buf_len: usize = buf.len();
     let result: Result<(isize, sockaddr), NetError> =
-        backend.recvfrom(sockfd, &mut buf, buf_len, 0);
+        backend.recvfrom(sockfd, &mut buf, buf_len, 0, None);
     match result {
         Err(ref e) => assert!(e.is_would_block(), "expected would-block, got {e:?}"),
         Ok(_) => panic!("recvfrom on an empty non-blocking socket should not succeed"),
@@ -246,16 +269,18 @@ fn tcp_listen_connect_accept_send_recv() {
     };
     let socklen: socklen_t = core::mem::size_of::<sockaddr>() as socklen_t;
     backend
-        .connect(client_fd, &connect_addr, socklen)
+        .connect(client_fd, &connect_addr, socklen, Some(&WAIT))
         .expect("connect should succeed");
 
     // Accept on server side.
-    let (accepted_fd, _peer_addr) = backend.accept(server_fd).expect("accept should succeed");
+    let (accepted_fd, _peer_addr) = backend
+        .accept(server_fd, Some(&WAIT))
+        .expect("accept should succeed");
 
     // Send data from client.
     let msg: &[u8] = b"hello";
     let sent: isize = backend
-        .send(client_fd, msg, msg.len(), 0)
+        .send(client_fd, msg, msg.len(), 0, Some(&WAIT))
         .expect("send should succeed");
     assert_eq!(sent as usize, msg.len(), "should send all bytes");
 
@@ -263,7 +288,7 @@ fn tcp_listen_connect_accept_send_recv() {
     let mut buf: [u8; 16] = [0u8; 16];
     let buf_len: usize = buf.len();
     let received: isize = backend
-        .recv(accepted_fd, &mut buf, buf_len, 0)
+        .recv(accepted_fd, &mut buf, buf_len, 0, Some(&WAIT))
         .expect("recv should succeed");
     assert_eq!(&buf[..received as usize], msg, "received data should match sent data");
 
@@ -308,11 +333,13 @@ fn getpeername_after_connect() {
         .expect("creating client socket should succeed");
     let socklen: socklen_t = core::mem::size_of::<sockaddr>() as socklen_t;
     backend
-        .connect(client_fd, &server_addr, socklen)
+        .connect(client_fd, &server_addr, socklen, Some(&WAIT))
         .expect("connect should succeed");
 
     // Accept then query peer.
-    let (accepted_fd, _) = backend.accept(server_fd).expect("accept should succeed");
+    let (accepted_fd, _) = backend
+        .accept(server_fd, Some(&WAIT))
+        .expect("accept should succeed");
 
     let peer: sockaddr = backend
         .getpeername(client_fd)
@@ -358,9 +385,11 @@ fn shutdown_write_then_recv_eof() {
         .expect("creating client socket should succeed");
     let socklen: socklen_t = core::mem::size_of::<sockaddr>() as socklen_t;
     backend
-        .connect(client_fd, &server_addr, socklen)
+        .connect(client_fd, &server_addr, socklen, Some(&WAIT))
         .expect("connect should succeed");
-    let (accepted_fd, _) = backend.accept(server_fd).expect("accept should succeed");
+    let (accepted_fd, _) = backend
+        .accept(server_fd, Some(&WAIT))
+        .expect("accept should succeed");
 
     // Shutdown write on the client side.
     backend
@@ -371,7 +400,7 @@ fn shutdown_write_then_recv_eof() {
     let mut buf: [u8; 16] = [0u8; 16];
     let buf_len: usize = buf.len();
     let received: isize = backend
-        .recv(accepted_fd, &mut buf, buf_len, 0)
+        .recv(accepted_fd, &mut buf, buf_len, 0, Some(&WAIT))
         .expect("recv should succeed");
     assert_eq!(received, 0, "recv after shutdown(Write) should return 0 (EOF)");
 
@@ -384,4 +413,141 @@ fn shutdown_write_then_recv_eof() {
     backend
         .close(server_fd)
         .expect("closing server fd should succeed");
+}
+
+/// Returns whether `result` is the failure of a cancelled call.
+fn is_cancelled(result: &CallResult) -> bool {
+    matches!(result, Err(NetError::Errno(ErrorCode::OperationCanceled)))
+}
+
+/// Creates a TCP socket.
+fn tcp_socket(backend: &NetBackend) -> i32 {
+    backend
+        .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create a socket")
+}
+
+/// Tests that the calls that do not wait return at once on sockets that are not ready, since the
+/// host sockets are non-blocking: `accept()` and `recv()` with a would-block error, and `connect()`
+/// with an in-progress error, after which a `connect()` that waits fails at once with `EALREADY`.
+#[test]
+fn calls_that_do_not_wait_return_at_once() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let (listener, _): (i32, sockaddr) = listening_socket(&backend, 1);
+    let accepted: Result<(i32, sockaddr), NetError> = backend.accept(listener, None);
+    assert!(matches!(&accepted, Err(error) if error.is_would_block()), "accept(): {accepted:?}");
+    let (stream, _peer): (i32, TcpStream) = connected_socket(&backend);
+    let mut buffer: [u8; 1] = [0; 1];
+    let received: Result<isize, NetError> = backend.recv(stream, &mut buffer, 1, 0, None);
+    assert!(matches!(&received, Err(error) if error.is_would_block()), "recv(): {received:?}");
+    let (full, addr, queued): (i32, sockaddr, Vec<i32>) = full_listener(&backend);
+    let client: i32 = tcp_socket(&backend);
+    let connected: CallResult = backend.connect(client, &addr, SOCKLEN, None);
+    assert!(matches!(&connected, Err(error) if error.is_in_progress()), "connect(): {connected:?}");
+    let again: CallResult =
+        spawn_call(move |backend| backend.connect(client, &addr, SOCKLEN, Some(&WAIT)))
+            .recv_timeout(RETURN_TIMEOUT)
+            .expect("connect() should return at once");
+    let already: bool =
+        matches!(again, Err(NetError::Errno(ErrorCode::OperationAlreadyInProgress)));
+    assert!(already, "connect() should fail with EALREADY, got {again:?}");
+
+    for fd in [listener, stream, full, client].into_iter().chain(queued) {
+        backend.close(fd).expect("close the socket");
+    }
+}
+
+/// Tests that a connection that completed in the background succeeds only if its socket has a
+/// peer: a socket whose connection error another call consumed is not connected, so its
+/// connection fails with `ECONNABORTED`, as on Linux.
+#[test]
+fn connection_without_error_needs_a_peer() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let (stream, _peer): (i32, TcpStream) = connected_socket(&backend);
+    let connected: CallResult = backend.connection_result(stream);
+    assert!(connected.is_ok(), "a connected socket should succeed, got {connected:?}");
+    let client: i32 = tcp_socket(&backend);
+    let aborted: CallResult = backend.connection_result(client);
+    let failed: bool = matches!(aborted, Err(NetError::Errno(ErrorCode::ConnectionAborted)));
+    assert!(failed, "a socket without a peer should fail with ECONNABORTED, got {aborted:?}");
+
+    for fd in [stream, client] {
+        backend.close(fd).expect("close the socket");
+    }
+}
+
+/// Tests that cancelling ends the waits of the calls that block on other threads, which fail with
+/// `ECANCELED` promptly, and that a call that starts afterwards fails at once.
+#[test]
+fn cancel_ends_blocked_calls() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let cancellation: Arc<Cancellation> = Arc::new(Cancellation::new());
+    let (listener, _): (i32, sockaddr) = listening_socket(&backend, 1);
+    let (stream, _peer): (i32, TcpStream) = connected_socket(&backend);
+    let (full, addr, queued): (i32, sockaddr, Vec<i32>) = full_listener(&backend);
+    let client: i32 = tcp_socket(&backend);
+
+    let mut calls: Vec<mpsc::Receiver<CallResult>> = Vec::new();
+    let wait: Arc<Cancellation> = Arc::clone(&cancellation);
+    calls.push(spawn_call(move |backend| backend.accept(listener, Some(&wait)).map(|_| ())));
+    let wait: Arc<Cancellation> = Arc::clone(&cancellation);
+    calls.push(spawn_call(move |backend| {
+        let mut buffer: [u8; 1] = [0; 1];
+        backend
+            .recv(stream, &mut buffer, 1, 0, Some(&wait))
+            .map(|_| ())
+    }));
+    // A Linux listener does not answer while its backlog is full.
+    #[cfg(target_os = "linux")]
+    {
+        let wait: Arc<Cancellation> = Arc::clone(&cancellation);
+        calls.push(spawn_call(move |backend| backend.connect(client, &addr, SOCKLEN, Some(&wait))));
+    }
+    thread::sleep(BLOCK_DELAY);
+    cancellation.cancel().expect("cancel the calls");
+    for call in calls {
+        let result: CallResult = call
+            .recv_timeout(RETURN_TIMEOUT)
+            .expect("the call should return promptly");
+        assert!(is_cancelled(&result), "the call should be cancelled, got {result:?}");
+    }
+
+    // The cancellation is for good, so a call that starts afterwards does not wait, and one that
+    // would not wait anyway, such as a receive of urgent data, does not even run.
+    let wait: Arc<Cancellation> = Arc::clone(&cancellation);
+    let connected: CallResult =
+        spawn_call(move |backend| backend.connect(client, &addr, SOCKLEN, Some(&wait)))
+            .recv_timeout(RETURN_TIMEOUT)
+            .expect("connect() should return promptly");
+    assert!(is_cancelled(&connected), "connect() should be cancelled, got {connected:?}");
+    let urgent: CallResult = backend
+        .recv(stream, &mut [0; 1], 1, MSG_OOB, Some(&cancellation))
+        .map(|_| ());
+    assert!(is_cancelled(&urgent), "recv() with MSG_OOB should be cancelled, got {urgent:?}");
+
+    for fd in [listener, stream, full, client].into_iter().chain(queued) {
+        backend.close(fd).expect("close the socket");
+    }
+}
+
+/// Tests that a `send()` that waits sends all of its data, as a blocking one does, even if the
+/// buffer of the socket cannot hold it.
+#[test]
+fn send_waits_until_everything_is_sent() {
+    const SIZE: usize = 16 << 20;
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let (stream, mut peer): (i32, TcpStream) = connected_socket(&backend);
+
+    let reader: thread::JoinHandle<usize> = thread::spawn(move || {
+        let mut data: Vec<u8> = Vec::new();
+        peer.read_to_end(&mut data).expect("read from the socket");
+        data.len()
+    });
+    let data: Vec<u8> = vec![7; SIZE];
+    let sent: isize = backend
+        .send(stream, &data, SIZE, 0, Some(&WAIT))
+        .expect("send() should succeed");
+    assert_eq!(sent, SIZE as isize, "send() should send all of its data");
+    backend.close(stream).expect("close the socket");
+    assert_eq!(reader.join().expect("the reader should not panic"), SIZE);
 }
