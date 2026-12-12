@@ -1360,6 +1360,74 @@ fn fallocate_rejects_invalid_ranges() {
     forget_processes(&[pid]);
 }
 
+/// Tests that `ftruncate()` fails a negative length with [`Fat32Error::InvalidArgument`], and a
+/// length past the largest size of a file with [`Fat32Error::FileTooLarge`], and that it leaves the
+/// file, its position, and its volume unchanged, on every kind of handle of a FAT file.
+#[test]
+fn ftruncate_rejects_invalid_lengths() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x742f);
+    set_current_process(pid);
+    let mount: &str = "/ftruncate-lengths";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    mount_image_with_files("/ftruncate-lengths-ro", true);
+
+    let create_flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let file: c_int = vfs_open("/ftruncate-lengths/file", create_flags).expect("create file");
+    assert_eq!(vfs_write(file, b"data"), Ok(4));
+    let read_only: c_int =
+        vfs_open("/ftruncate-lengths-ro/fragmented.bin", file_access_mode::O_RDONLY)
+            .expect("open fragmented file");
+    let direct: c_int = vfs_open("/ftruncate-lengths-ro/data.txt", file_access_mode::O_RDONLY)
+        .expect("open data file");
+
+    // A FAT file holds at most `u32::MAX` bytes.
+    let max_size: off_t = off_t::from(u32::MAX);
+    for (fd, kind) in [
+        (file, "Fat32"),
+        (read_only, "Fat32ReadOnly"),
+        (direct, "DirectRead"),
+    ] {
+        assert_eq!(handle_kind(fd), kind);
+        let mut before: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+        vfs_fstat(fd, &mut before).expect("fstat file");
+        assert_eq!(vfs_lseek(fd, 1, file_seek::SEEK_SET), Ok(1));
+        for (length, error) in [
+            (-1, Fat32Error::InvalidArgument),
+            (max_size + 1, Fat32Error::FileTooLarge),
+        ] {
+            assert_eq!(
+                vfs_ftruncate(fd, length),
+                Err(error),
+                "ftruncate({length}) of a {kind} handle"
+            );
+        }
+        let mut after: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+        vfs_fstat(fd, &mut after).expect("fstat file");
+        assert_eq!(after.st_size, before.st_size, "size should be unchanged ({kind})");
+        assert_eq!(
+            vfs_lseek(fd, 0, file_seek::SEEK_CUR),
+            Ok(1),
+            "position should be unchanged ({kind})"
+        );
+    }
+    // A length of the largest size of a file is not too large.
+    assert_eq!(vfs_ftruncate(read_only, max_size), Err(Fat32Error::ReadOnly));
+
+    // The volume still has room for another file.
+    let other: c_int = vfs_open("/ftruncate-lengths/other", create_flags).expect("create other");
+    write_all(other, &[1u8; 4096]);
+
+    for fd in [other, direct, read_only, file] {
+        vfs_close(fd).expect("close descriptor");
+    }
+    vfs_unlink("/ftruncate-lengths/other").expect("unlink other file");
+    vfs_unlink("/ftruncate-lengths/file").expect("unlink file");
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
 /// Tests that data written through a FAT descriptor is visible to `stat()` and to descriptors
 /// opened afterwards, while the writing descriptor is still open.
 #[test]
