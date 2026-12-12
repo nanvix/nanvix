@@ -13,6 +13,7 @@ use crate::{
             split_range,
         },
         syscalls::{
+            discard,
             lock_segments,
             LockedSegments,
         },
@@ -122,7 +123,7 @@ pub fn mremap(
             VirtualAddress::from_raw_value(base.into_raw_value() + new_size);
         let removed: Vec<MemorySegment> = remove_range(&mut segments, new_end, end)?;
         drop(segments);
-        discard(new_end, end, removed);
+        discard(removed);
         return Ok(base);
     }
 
@@ -208,10 +209,20 @@ fn relocate(
                 ::syslog::warn!(
                     "relocate(): failed to move range (base={base:?}, error={error:?})"
                 );
+                // The pieces cover the start of the new range, and the rest of it is not mapped,
+                // so it is released at once.
+                let mapped: usize = pieces.iter().map(MemorySegment::capacity).sum();
+                if mapped < new_size {
+                    let rest: VirtualAddress =
+                        VirtualAddress::from_raw_value(new_base.into_raw_value() + mapped);
+                    if let Err(_error) = vaddr::release(rest, new_size - mapped) {
+                        ::syslog::warn!(
+                            "relocate(): failed to release range (base={rest:?}, error={_error:?})"
+                        );
+                    }
+                }
                 drop(segments);
-                let new_end: VirtualAddress =
-                    VirtualAddress::from_raw_value(new_base.into_raw_value() + new_size);
-                discard(new_base, new_end, pieces);
+                discard(pieces);
                 return Err(error);
             },
         };
@@ -222,7 +233,7 @@ fn relocate(
 
     // Release the lock, and restore the signal mask, before unmapping the old pages.
     drop(segments);
-    discard(base, end, removed);
+    discard(removed);
 
     Ok(new_base)
 }
@@ -273,28 +284,4 @@ fn copy_range(
     }
 
     Ok(())
-}
-
-///
-/// # Description
-///
-/// Unmaps segments that are no longer in the map of memory segments, and then releases the range
-/// in which they lie, unless a page could not be unmapped: the virtual address allocator must not
-/// hand out a page that is still mapped.
-///
-fn discard(start: VirtualAddress, end: VirtualAddress, segments: Vec<MemorySegment>) {
-    let mut unmapped: bool = true;
-    for segment in segments {
-        if let Err(_error) = segment.unmap() {
-            ::syslog::warn!("discard(): failed to unmap segment (error={_error:?})");
-            unmapped = false;
-        }
-    }
-
-    let size: usize = end.into_raw_value() - start.into_raw_value();
-    if !unmapped {
-        ::syslog::warn!("discard(): leaking range (start={start:?}, size={size})");
-    } else if let Err(_error) = vaddr::release(start, size) {
-        ::syslog::warn!("discard(): failed to release range (start={start:?}, error={_error:?})");
-    }
 }

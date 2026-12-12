@@ -12,6 +12,17 @@ extern void test_mmap_munmap(void);
 // Tests whether `munmap()` releases memory, so that later calls to `mmap()` can reuse it.
 extern void test_mmap_munmap_reclaim(void);
 
+// Tests whether `munmap()` releases the addresses of a mapping, so that later calls to `mmap()` can
+// reuse them.
+extern void test_munmap_release(void);
+
+// Tests whether `munmap()` of part of a mapping releases the addresses of that part, and only them.
+extern void test_munmap_release_partial(void);
+
+// Tests whether threads can map and unmap memory concurrently, while they reuse the addresses that
+// the others release.
+extern void test_munmap_release_concurrent(void);
+
 // Tests whether `munmap()` unmaps part of a mapping, or several mappings, and nothing else.
 extern void test_munmap_partial(void);
 

@@ -10,7 +10,10 @@ use crate::{
     safe::mem::segment::MemorySegment,
     sys::mman::segments::Segment,
 };
-use ::alloc::collections::BTreeMap;
+use ::alloc::{
+    collections::BTreeMap,
+    vec::Vec,
+};
 use ::core::ops::{
     Deref,
     DerefMut,
@@ -30,6 +33,7 @@ use ::sys::{
         VirtualAddress,
     },
 };
+use ::sysalloc::vaddr;
 
 //==================================================================================================
 // Modules
@@ -175,6 +179,35 @@ fn lock_segments() -> Result<LockedSegments, Error> {
         segments: MMAP_SEGMENTS.lock(),
         _signal_mask: signal_mask,
     })
+}
+
+///
+/// # Description
+///
+/// Unmaps memory segments that are no longer in the map of memory segments, and releases the range
+/// of each of them to the virtual address allocator once all of its pages are unmapped. The range
+/// of a segment with a page that could not be unmapped stays reserved: the allocator must not hand
+/// out a page that is still mapped, because the next owner of the page expects to map it.
+///
+/// # Parameters
+///
+/// - `segments`: Segments to unmap, whose ranges are reserved.
+///
+fn discard(segments: Vec<MemorySegment>) {
+    for segment in segments {
+        let base: VirtualAddress = segment.base();
+        let size: usize = segment.capacity();
+        if let Err(_error) = segment.unmap() {
+            ::syslog::warn!(
+                "discard(): failed to unmap segment, leaking its range (base={base:?}, \
+                 size={size}, error={_error:?})"
+            );
+        } else if let Err(_error) = vaddr::release(base, size) {
+            ::syslog::warn!(
+                "discard(): failed to release range (base={base:?}, size={size}, error={_error:?})"
+            );
+        }
+    }
 }
 
 fn validate_mapped_lock_range(
