@@ -15,6 +15,7 @@ mod heap_shrink;
 mod kcall_hammer;
 mod large_thread_stacks;
 mod memory_mapping_storm;
+mod mmap_failure;
 mod mmap_rapid_cycle;
 mod mutex_churn;
 mod parallel_spawners;
@@ -69,5 +70,6 @@ pub fn run_all() -> Result<(), Error> {
     memory_mapping_storm::run()?;
     thread_data_area::run()?;
     mmap_rapid_cycle::run()?;
+    mmap_failure::run()?;
     Ok(())
 }

@@ -10,10 +10,7 @@ use crate::{
     safe::mem::segment::MemorySegment,
     sys::mman::segments::Segment,
 };
-use ::alloc::{
-    collections::BTreeMap,
-    vec::Vec,
-};
+use ::alloc::collections::BTreeMap;
 use ::core::ops::{
     Deref,
     DerefMut,
@@ -184,16 +181,16 @@ fn lock_segments() -> Result<LockedSegments, Error> {
 ///
 /// # Description
 ///
-/// Unmaps memory segments that are no longer in the map of memory segments, and releases the range
-/// of each of them to the virtual address allocator once all of its pages are unmapped. The range
-/// of a segment with a page that could not be unmapped stays reserved: the allocator must not hand
-/// out a page that is still mapped, because the next owner of the page expects to map it.
+/// Unmaps memory segments that are not in the map of memory segments, and releases the range of
+/// each of them to the virtual address allocator once all of its pages are unmapped. The range of a
+/// segment with a page that could not be unmapped stays reserved: the allocator must not hand out a
+/// page that is still mapped, because the next owner of the page expects to map it.
 ///
 /// # Parameters
 ///
 /// - `segments`: Segments to unmap, whose ranges are reserved.
 ///
-fn discard(segments: Vec<MemorySegment>) {
+fn discard(segments: impl IntoIterator<Item = MemorySegment>) {
     for segment in segments {
         let base: VirtualAddress = segment.base();
         let size: usize = segment.capacity();
