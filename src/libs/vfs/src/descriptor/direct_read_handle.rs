@@ -7,6 +7,7 @@
 // Imports
 //==================================================================================================
 
+use crate::mount::MountId;
 use ::fat32::Fat32Error;
 use ::sysapi::{
     ffi::c_int,
@@ -34,6 +35,8 @@ pub struct DirectReadHandle {
     size: usize,
     /// Current read position.
     position: usize,
+    /// The mount whose image holds the data, if it is known.
+    mount_id: Option<MountId>,
 }
 
 //==================================================================================================
@@ -64,7 +67,27 @@ impl DirectReadHandle {
             data,
             size,
             position: 0,
+            mount_id: None,
         }
+    }
+
+    /// Records the mount whose image holds the data that the handle reads.
+    ///
+    /// # Parameters
+    ///
+    /// - `mount_id`: The mount whose image holds the data.
+    ///
+    /// # Returns
+    ///
+    /// The handle, which now knows its mount.
+    pub(crate) fn on_mount(mut self, mount_id: MountId) -> Self {
+        self.mount_id = Some(mount_id);
+        self
+    }
+
+    /// Returns the mount whose image holds the data that the handle reads, if it is known.
+    pub(crate) fn mount_id(&self) -> Option<MountId> {
+        self.mount_id
     }
 
     /// Reads data from the direct memory region.

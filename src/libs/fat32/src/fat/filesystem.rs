@@ -211,6 +211,33 @@ impl Fat {
         self.epoch.get()
     }
 
+    /// Gets the statistics of this filesystem.
+    ///
+    /// # Description
+    ///
+    /// The number of free clusters of a FAT32 filesystem is read from its FS Information Sector. A
+    /// FAT12 or FAT16 filesystem has none, so its free clusters are counted in its allocation table
+    /// the first time that they are asked for. Either way, the filesystem keeps the number up to
+    /// date as clusters are allocated and freed, so the next calls do not count them again.
+    ///
+    /// # Returns
+    ///
+    /// The size of a cluster, and the numbers of clusters and of free clusters.
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::IoError`] if the allocation table cannot be read.
+    pub fn stats(&self) -> Result<FatStats, Fat32Error> {
+        dispatch_fs!(self, |fs| {
+            let stats: ::fatfs::FileSystemStats = fs.stats().map_err(map_fatfs_error)?;
+            Ok(FatStats {
+                cluster_size: stats.cluster_size(),
+                total_clusters: stats.total_clusters(),
+                free_clusters: stats.free_clusters(),
+            })
+        })
+    }
+
     /// Opens a file with the specified mode.
     ///
     /// # Parameters
@@ -795,6 +822,19 @@ pub struct FatDirEntry {
     pub is_dir: bool,
     /// Size in bytes (0 for directories).
     pub size: u64,
+}
+
+/// Statistics of a FAT filesystem.
+///
+/// Returned by [`Fat::stats()`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FatStats {
+    /// Size of a cluster in bytes.
+    pub cluster_size: u32,
+    /// Number of clusters that can hold data.
+    pub total_clusters: u32,
+    /// Number of free clusters.
+    pub free_clusters: u32,
 }
 
 //==================================================================================================

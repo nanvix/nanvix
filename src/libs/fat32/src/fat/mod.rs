@@ -8,6 +8,7 @@
 //!   over raw memory.
 //! - [`NanvixTimeProvider`]: TimeProvider backed by the wall clock.
 //! - [`Fat`]: High-level FAT filesystem wrapper for guest operations.
+//! - [`FatStats`]: Statistics of a FAT filesystem.
 //! - [`FatFile`]: File handle for FAT files.
 //! - [`ReadOnlyFatFile`]: File handle for the files of read-only FAT filesystems.
 
@@ -29,7 +30,10 @@ mod time;
 
 pub use self::{
     file::FatFile,
-    filesystem::Fat,
+    filesystem::{
+        Fat,
+        FatStats,
+    },
     readonly_file::ReadOnlyFatFile,
     storage::{
         RawMemoryStorage,
