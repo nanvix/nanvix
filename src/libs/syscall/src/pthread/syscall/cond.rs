@@ -5,7 +5,13 @@
 // Imports
 //==================================================================================================
 
-use crate::pthread::syscall::mutex::MUTEXES;
+use crate::{
+    fork_handlers::{
+        lock_masked,
+        MaskedGuard,
+    },
+    pthread::syscall::mutex::MUTEXES,
+};
 use ::alloc::collections::btree_map::{
     BTreeMap,
     Entry,
@@ -13,7 +19,6 @@ use ::alloc::collections::btree_map::{
 use ::spin::{
     Lazy,
     Mutex,
-    MutexGuard,
 };
 use ::sys::{
     error::{
@@ -47,7 +52,9 @@ use sysapi::{
 // Globals
 //==================================================================================================
 
-static CONDITIONS: Lazy<Mutex<BTreeMap<usize, pthread_condattr_t>>> =
+/// Registry of the condition variables, keyed by address. `fork()` takes the lock, so its holders
+/// block the signals that they could catch (see [`lock_masked()`]).
+pub(super) static CONDITIONS: Lazy<Mutex<BTreeMap<usize, pthread_condattr_t>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 
 //==================================================================================================
@@ -56,9 +63,8 @@ static CONDITIONS: Lazy<Mutex<BTreeMap<usize, pthread_condattr_t>>> =
 
 pub fn pthread_cond_broadcast(cond: &pthread_cond_t) -> Result<(), Error> {
     // Check if condition variable is not initialized.
-    if let Entry::Vacant(entry) = CONDITIONS
-        .lock()
-        .entry(cond as *const pthread_cond_t as usize)
+    if let Entry::Vacant(entry) =
+        lock_masked(&CONDITIONS).entry(cond as *const pthread_cond_t as usize)
     {
         // Check if condition variable was statically initialized.
         if *cond == PTHREAD_COND_INITIALIZER {
@@ -87,14 +93,13 @@ pub fn pthread_cond_init(
     // kernel's lazy, per-process recreation model and keeps the userspace registry consistent
     // across `fork()`, where the child inherits this map through copy-on-write memory while the
     // kernel deliberately drops and lazily recreates the underlying objects.
-    CONDITIONS
-        .lock()
-        .insert(cond as *const pthread_cond_t as usize, *attr);
+    lock_masked(&CONDITIONS).insert(cond as *const pthread_cond_t as usize, *attr);
     Ok(())
 }
 
 pub fn pthread_cond_destroy(cond: &mut pthread_cond_t) -> Result<(), Error> {
-    let mut conditions: MutexGuard<'_, BTreeMap<usize, pthread_condattr_t>> = CONDITIONS.lock();
+    let mut conditions: MaskedGuard<'_, BTreeMap<usize, pthread_condattr_t>> =
+        lock_masked(&CONDITIONS);
 
     // Check if condition variable is not initialized.
     if !conditions.contains_key(&(cond as *const pthread_cond_t as usize)) {
@@ -116,9 +121,8 @@ pub fn pthread_cond_destroy(cond: &mut pthread_cond_t) -> Result<(), Error> {
 
 pub fn pthread_cond_signal(cond: &pthread_cond_t) -> Result<(), Error> {
     // Check if condition variable is not initialized.
-    if let Entry::Vacant(entry) = CONDITIONS
-        .lock()
-        .entry(cond as *const pthread_cond_t as usize)
+    if let Entry::Vacant(entry) =
+        lock_masked(&CONDITIONS).entry(cond as *const pthread_cond_t as usize)
     {
         // Check if condition variable was statically initialized.
         if *cond == PTHREAD_COND_INITIALIZER {
@@ -143,9 +147,8 @@ pub fn pthread_cond_timedwait(
     timeout: Option<SystemTime>,
 ) -> Result<(), Error> {
     // Check if condition variable is not initialized.
-    if let Entry::Vacant(entry) = CONDITIONS
-        .lock()
-        .entry(cond as *const pthread_cond_t as usize)
+    if let Entry::Vacant(entry) =
+        lock_masked(&CONDITIONS).entry(cond as *const pthread_cond_t as usize)
     {
         // Check if condition variable was statically initialized.
         if *cond == PTHREAD_COND_INITIALIZER {
@@ -159,9 +162,8 @@ pub fn pthread_cond_timedwait(
     }
 
     // Check if mutex is not initialized.
-    if let Entry::Vacant(entry) = MUTEXES
-        .lock()
-        .entry(mutex as *const pthread_mutex_t as usize)
+    if let Entry::Vacant(entry) =
+        lock_masked(&MUTEXES).entry(mutex as *const pthread_mutex_t as usize)
     {
         // Check if mutex was statically initialized.
         if *mutex == PTHREAD_MUTEX_INITIALIZER {
@@ -183,9 +185,8 @@ pub fn pthread_cond_timedwait(
 
 pub fn pthread_cond_wait(cond: &pthread_cond_t, mutex: &pthread_mutex_t) -> Result<(), Error> {
     // Check if condition variable is not initialized.
-    if let Entry::Vacant(entry) = CONDITIONS
-        .lock()
-        .entry(cond as *const pthread_cond_t as usize)
+    if let Entry::Vacant(entry) =
+        lock_masked(&CONDITIONS).entry(cond as *const pthread_cond_t as usize)
     {
         // Check if condition variable was statically initialized.
         if *cond == PTHREAD_COND_INITIALIZER {
@@ -199,9 +200,8 @@ pub fn pthread_cond_wait(cond: &pthread_cond_t, mutex: &pthread_mutex_t) -> Resu
     }
 
     // Check if mutex is not initialized.
-    if let Entry::Vacant(entry) = MUTEXES
-        .lock()
-        .entry(mutex as *const pthread_mutex_t as usize)
+    if let Entry::Vacant(entry) =
+        lock_masked(&MUTEXES).entry(mutex as *const pthread_mutex_t as usize)
     {
         // Check if mutex was statically initialized.
         if *mutex == PTHREAD_MUTEX_INITIALIZER {

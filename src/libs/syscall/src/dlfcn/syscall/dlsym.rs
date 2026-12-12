@@ -6,9 +6,12 @@
 //===================================================================================================
 
 use super::dynlib::DlHandle;
-use crate::dlfcn::syscall::{
-    dynlib::DynamicLibrary,
-    DYNAMIC_LIBRARY_REGISTRY,
+use crate::{
+    dlfcn::syscall::{
+        dynlib::DynamicLibrary,
+        DYNAMIC_LIBRARY_REGISTRY,
+    },
+    fork_handlers::lock_masked,
 };
 use ::spin::MutexGuard;
 use ::sys::{
@@ -39,7 +42,7 @@ pub fn dlsym(handle: &DlHandle, symbol: &str) -> Result<VirtualAddress, Error> {
     }
 
     // Get dynamic file.
-    match DYNAMIC_LIBRARY_REGISTRY.lock().get_mut(handle) {
+    match lock_masked(&DYNAMIC_LIBRARY_REGISTRY).get_mut(handle) {
         Some(dlfile) => {
             let dlfile: MutexGuard<'_, DynamicLibrary> = dlfile.lock();
 

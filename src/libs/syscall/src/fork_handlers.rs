@@ -27,31 +27,56 @@
 //! takes the locks in the reverse order, which is the lock order of the library: a thread that
 //! holds one of these locks only takes locks that come after it.
 //!
-//! 1. The fork gate, which is not a lock (see `crate::fork_gate`). `fork()` announces itself only
+//! 1. The dynamic loader: the registry of libraries, then the libraries pinned in the global scope,
+//!    then the global symbol table, then the search paths. The holders of the registry load and
+//!    unload libraries, which takes the lock of each library, the descriptor cache, the virtual
+//!    address allocator, the request state and the heap. `fork()` does not take the lock of each
+//!    library: only the holders of the registry change a library, and other threads only read it,
+//!    so the child unlocks every library. The libraries pinned for their fork handlers come right
+//!    after those pinned in the global scope. A holder of the registry may wait for the lock of a
+//!    library, so the threads that lock a library without the registry block signals too.
+//! 2. The registries of the threads library: those of the cleanup handlers, of the condition
+//!    variables, of the mutexes, of the read-write locks, and of the thread-specific data. Their
+//!    holders allocate memory. `fork()` does not take the lock of the state of each read-write
+//!    lock, which its holders take without the registry: the child unlocks them, and a read-write
+//!    lock that another thread of the parent was taking or releasing is undefined in the child, as
+//!    POSIX allows for any lock that another thread holds.
+//! 3. The descriptor cache. Its holders allocate memory.
+//! 4. The state of the generator of `getentropy()`. Its holders take no other lock.
+//! 5. The fork gate, which is not a lock (see `crate::fork_gate`). `fork()` announces itself only
 //!    once it holds the locks that come before the gate, so that no thread waits at the gate while
 //!    it holds one of them.
-//! 2. The thread registry. Its holders release the stacks of threads, which takes the virtual
+//! 6. The thread registry. Its holders release the stacks of threads, which takes the virtual
 //!    address allocator, and allocate memory.
-//! 3. The map of memory segments. Its holders reserve address space, which takes the virtual
+//! 7. The map of memory segments. Its holders reserve address space, which takes the virtual
 //!    address allocator, and allocate memory.
-//! 4. The virtual address allocator. Its holders take no other lock.
-//! 5. The request state. Its holders allocate memory.
-//! 6. The heap. Its holders take no other lock.
+//! 8. The virtual address allocator. Its holders take no other lock.
+//! 9. The request state. Its holders allocate memory.
+//! 10. The heap. Its holders take no other lock.
 //!
 //! A lock that comes after the gate is held across kernel calls, or is taken by threads that hold
-//! such locks. The holders of the locks that `fork()` takes block the signals that they could catch,
-//! because a handler may call `fork()`, which would wait forever for the lock that the interrupted
-//! thread holds. The heap and the request state are the exception, because they are taken too
-//! often to block signals around them.
+//! such locks. The holders of the locks that `fork()` takes block the signals that they could catch
+//! (see [`lock_masked()`]), because a handler may call `fork()`, which would wait forever for the
+//! lock that the interrupted thread holds. The heap and the request state are the exception,
+//! because they are taken too often to block signals around them.
 
 //==================================================================================================
 // Imports
 //==================================================================================================
 
+#[cfg(feature = "syscall")]
+use crate::rpc::SignalMaskGuard;
+#[cfg(feature = "syscall")]
+use ::core::ops::{
+    Deref,
+    DerefMut,
+};
 use ::core::sync::atomic::{
     AtomicUsize,
     Ordering,
 };
+#[cfg(feature = "syscall")]
+use ::spin::Lazy;
 use ::spin::{
     Mutex,
     MutexGuard,
@@ -68,6 +93,17 @@ use ::sys::error::{
 /// Maximum number of sets of fork handlers that `pthread_atfork()` registers.
 #[cfg(feature = "syscall")]
 const ATFORK_MAX: usize = 64;
+
+//==================================================================================================
+// Traits
+//==================================================================================================
+
+/// Process-wide lock that `fork()` takes, which may be initialized lazily.
+#[cfg(feature = "syscall")]
+pub(crate) trait ForkLock<T> {
+    /// Returns the lock, which is initialized first if needed.
+    fn get(&self) -> &Mutex<T>;
+}
 
 //==================================================================================================
 // Structures
@@ -119,6 +155,18 @@ pub(crate) struct AtforkHandlers {
     length: usize,
 }
 
+/// Guard of a process-wide lock that `fork()` takes, which keeps the signals that the calling thread
+/// could catch blocked until the lock is released.
+#[cfg(feature = "syscall")]
+pub(crate) struct MaskedGuard<'a, T> {
+    /// Guard of the lock. It is declared first so that it is dropped first: the lock is released
+    /// before the signal mask is restored.
+    guard: MutexGuard<'a, T>,
+    /// Guard of the signal mask of the calling thread, or `None` if the signals could not be
+    /// blocked.
+    _signal_mask: Option<SignalMaskGuard>,
+}
+
 //==================================================================================================
 // Global Variables
 //==================================================================================================
@@ -151,6 +199,22 @@ static REGISTRY: &[ForkHandlers] = &[
         prepare: crate::fork_gate::announce,
         parent: crate::fork_gate::withdraw,
         child: crate::fork_gate::reset,
+    },
+    ForkHandlers::releasing_alike(
+        crate::unistd::bindings::getentropy::lock_for_fork,
+        crate::unistd::bindings::getentropy::unlock_after_fork,
+    ),
+    ForkHandlers::releasing_alike(crate::fdtable::lock_for_fork, crate::fdtable::unlock_after_fork),
+    ForkHandlers {
+        prepare: crate::pthread::lock_registries_for_fork,
+        parent: crate::pthread::unlock_registries_in_parent,
+        child: crate::pthread::unlock_registries_in_child,
+    },
+    #[cfg(feature = "dlfcn")]
+    ForkHandlers {
+        prepare: crate::dlfcn::lock_for_fork,
+        parent: crate::dlfcn::unlock_in_parent,
+        child: crate::dlfcn::unlock_in_child,
     },
 ];
 
@@ -285,8 +349,110 @@ impl AtforkHandlers {
 }
 
 //==================================================================================================
+// Trait Implementations
+//==================================================================================================
+
+#[cfg(feature = "syscall")]
+impl<T> Deref for MaskedGuard<'_, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+#[cfg(feature = "syscall")]
+impl<T> DerefMut for MaskedGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+#[cfg(feature = "syscall")]
+impl<T> ForkLock<T> for Mutex<T> {
+    fn get(&self) -> &Mutex<T> {
+        self
+    }
+}
+
+#[cfg(feature = "syscall")]
+impl<T> ForkLock<T> for Lazy<Mutex<T>> {
+    fn get(&self) -> &Mutex<T> {
+        Lazy::force(self)
+    }
+}
+
+//==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Locks a process-wide lock that `fork()` takes. The signals that the calling thread could catch
+/// are blocked from before the lock is taken until after it is released, because a handler may call
+/// `fork()`, which would wait forever for the lock that the interrupted thread holds. For the same
+/// reason, a lock that is initialized lazily is initialized only once the signals are blocked.
+///
+/// # Parameters
+///
+/// - `lock`: Lock to take.
+///
+/// # Returns
+///
+/// A guard of the lock, which releases it and then restores the signal mask once it is dropped.
+///
+#[cfg(feature = "syscall")]
+pub(crate) fn lock_masked<T>(lock: &impl ForkLock<T>) -> MaskedGuard<'_, T> {
+    let signal_mask: Option<SignalMaskGuard> = match SignalMaskGuard::block_all() {
+        Ok(signal_mask) => Some(signal_mask),
+        Err(_error) => {
+            ::syslog::warn!("lock_masked(): failed to block signals ({_error:?})");
+            None
+        },
+    };
+    MaskedGuard {
+        guard: lock.get().lock(),
+        _signal_mask: signal_mask,
+    }
+}
+
+///
+/// # Description
+///
+/// Takes a lock on behalf of a `prepare` fork handler, until [`unlock_after_fork()`] releases it.
+///
+/// # Parameters
+///
+/// - `mutex`: Lock to take.
+///
+#[cfg(feature = "syscall")]
+pub(crate) fn lock_for_fork<T>(mutex: &Mutex<T>) {
+    ::core::mem::forget(mutex.lock());
+}
+
+///
+/// # Description
+///
+/// Releases a lock that [`lock_for_fork()`] took, on behalf of a `parent` or `child` fork handler.
+///
+/// # Parameters
+///
+/// - `mutex`: Lock to release.
+///
+/// # Safety
+///
+/// [`lock_for_fork()`] must have taken `mutex` in the calling process, or in the parent of the
+/// calling process, which then has a single thread.
+///
+#[cfg(feature = "syscall")]
+pub(crate) unsafe fn unlock_after_fork<T>(mutex: &Mutex<T>) {
+    // SAFETY: `lock_for_fork()` forgot the unique guard that locked this process's copy. After fork,
+    // the parent and child each unlock their own private copy exactly once.
+    unsafe {
+        mutex.force_unlock();
+    }
+}
 
 /// Returns the address of a handler, or zero if there is none.
 fn address_of(handler: Option<extern "C" fn()>) -> usize {

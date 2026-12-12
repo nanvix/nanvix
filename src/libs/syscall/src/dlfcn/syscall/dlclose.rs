@@ -6,9 +6,15 @@
 //===================================================================================================
 
 use super::dynlib::DlHandle;
-use crate::dlfcn::syscall::{
-    dynlib::DynamicLibrary,
-    DYNAMIC_LIBRARY_REGISTRY,
+use crate::{
+    dlfcn::syscall::{
+        dynlib::DynamicLibrary,
+        DYNAMIC_LIBRARY_REGISTRY,
+    },
+    fork_handlers::{
+        lock_masked,
+        MaskedGuard,
+    },
 };
 use ::alloc::{
     collections::{
@@ -19,10 +25,7 @@ use ::alloc::{
     sync::Arc,
     vec::Vec,
 };
-use ::spin::{
-    Mutex,
-    MutexGuard,
-};
+use ::spin::Mutex;
 use ::sys::error::{
     Error,
     ErrorCode,
@@ -46,8 +49,8 @@ pub fn dlclose(handle: &DlHandle) -> Result<(), Error> {
     // resolving symbols across the still-connected dependency graph. The
     // registry removal is deferred to phase 3, after every destructor has run.
     let fini_order: Vec<Arc<Mutex<DynamicLibrary>>> = {
-        let registry: MutexGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
-            DYNAMIC_LIBRARY_REGISTRY.lock();
+        let registry: MaskedGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
+            lock_masked(&DYNAMIC_LIBRARY_REGISTRY);
 
         // Check if the dynamic library file is open.
         let root: &Arc<Mutex<DynamicLibrary>> = match registry.get(handle) {
@@ -155,7 +158,7 @@ pub fn dlclose(handle: &DlHandle) -> Result<(), Error> {
         // destructor that re-enters the same library's libposix/alloc paths, or
         // that calls `dlsym(self_handle, ...)`.
         let (descriptor, name): (Option<(usize, usize)>, String) = {
-            let lib: MutexGuard<'_, DynamicLibrary> = dlfile.lock();
+            let lib: MaskedGuard<'_, DynamicLibrary> = lock_masked(&**dlfile);
             (lib.fini_array_descriptor(), String::from(lib.name()))
         };
         // SAFETY: `descriptor` was produced under the per-library lock for a
@@ -180,8 +183,8 @@ pub fn dlclose(handle: &DlHandle) -> Result<(), Error> {
     // it. The actual unmap happens when `fini_order` is dropped below, with the
     // registry lock NOT held (segment teardown issues kernel calls).
     {
-        let mut registry: MutexGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
-            DYNAMIC_LIBRARY_REGISTRY.lock();
+        let mut registry: MaskedGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
+            lock_masked(&DYNAMIC_LIBRARY_REGISTRY);
         for dlfile in fini_order.iter() {
             let handle: DlHandle = dlfile.lock().handle();
             if !registry.contains_key(&handle) {

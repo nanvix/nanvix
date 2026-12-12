@@ -5,6 +5,7 @@
 // Imports
 //==================================================================================================
 
+use crate::fork_handlers::lock_masked;
 use ::alloc::collections::btree_map::BTreeMap;
 use ::spin::{
     Lazy,
@@ -26,8 +27,9 @@ use ::sysapi::{
 // Globals
 //==================================================================================================
 
-/// Table of thread-specific data.
-static THREAD_DATA: Lazy<Mutex<[Option<ThreadData>; PTHREAD_KEYS_MAX]>> =
+/// Table of thread-specific data. `fork()` takes the lock, so its holders block the signals that
+/// they could catch (see [`lock_masked()`]).
+pub(super) static THREAD_DATA: Lazy<Mutex<[Option<ThreadData>; PTHREAD_KEYS_MAX]>> =
     Lazy::new(|| Mutex::new([const { None }; PTHREAD_KEYS_MAX]));
 
 //==================================================================================================
@@ -92,8 +94,7 @@ pub struct ThreadData {
 /// If successful, the newly created key is returned. Otherwise, `None` is returned instead.
 ///
 pub fn pthread_key_create() -> Option<pthread_key_t> {
-    THREAD_DATA
-        .lock()
+    lock_masked(&THREAD_DATA)
         .iter_mut()
         .enumerate()
         .find_map(|(i, key)| {
@@ -120,7 +121,7 @@ pub fn pthread_key_create() -> Option<pthread_key_t> {
 /// If successful, `Ok(())` is returned. Otherwise, an error is returned instead.
 ///
 pub fn pthread_key_delete(key: pthread_key_t) -> Result<(), Error> {
-    match THREAD_DATA.lock().get_mut(key as usize) {
+    match lock_masked(&THREAD_DATA).get_mut(key as usize) {
         Some(tda) => {
             if let Some(tda) = tda {
                 for (tid, ptr) in tda.value.iter() {
@@ -163,7 +164,7 @@ pub fn pthread_getspecific(key: pthread_key_t) -> Result<Pointer, Error> {
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid().unwrap();
 
     // Lookup thread-specific data.
-    match THREAD_DATA.lock().get(key as usize) {
+    match lock_masked(&THREAD_DATA).get(key as usize) {
         // Key found and it has data associated to it.
         Some(Some(tda)) => match tda.value.get(&tid) {
             // The calling thread associated data to the key.
@@ -199,7 +200,7 @@ pub fn pthread_setspecific(key: pthread_key_t, value: Pointer) -> Result<(), Err
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid().unwrap();
 
     // Lookup thread-specific data.
-    match THREAD_DATA.lock().get_mut(key as usize) {
+    match lock_masked(&THREAD_DATA).get_mut(key as usize) {
         // Key found.
         Some(Some(tda)) => {
             tda.value.insert(tid, value);
