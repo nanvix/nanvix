@@ -20,6 +20,7 @@
 //==================================================================================================
 
 use crate::hal::arch::x86::mem::gdt::SegmentSelector;
+use ::sys::pm::SI_TIMER;
 
 pub(crate) use crate::hal::cpu::align_down_residue;
 pub use crate::hal::{
@@ -90,9 +91,37 @@ const FLAGS_RESERVED1: Word = 1 << 1;
 /// its I/O privilege, or resume in an unexpected mode.
 const FLAGS_SAFE_MASK: Word = 0x0024_0CD5;
 
+/// Index of `si_code` in the `siginfo` image of a [`SigFrame`].
+const SI_CODE_INDEX: usize = 1;
+
+/// Index of `si_value` in the `siginfo` image of a [`SigFrame`]. The union follows `si_signo`,
+/// `si_code`, and `si_errno`, aligned to its pointer member.
+#[cfg(target_arch = "x86")]
+const SI_VALUE_INDEX: usize = 3;
+#[cfg(target_arch = "x86_64")]
+const SI_VALUE_INDEX: usize = 4;
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Records in the `siginfo` image of a signal frame that a timer expiration generated the signal:
+/// sets `si_code` to `SI_TIMER` and `si_value` to the value of the timer.
+///
+/// # Parameters
+///
+/// - `frame`: The frame to update.
+/// - `value`: The value of the timer.
+///
+pub fn set_timer_origin(frame: &mut SigFrame, value: usize) {
+    let value: u64 = value as u64;
+    frame.siginfo[SI_CODE_INDEX] = u32::from_ne_bytes(SI_TIMER.to_ne_bytes());
+    frame.siginfo[SI_VALUE_INDEX] = value as u32;
+    frame.siginfo[SI_VALUE_INDEX + 1] = (value >> 32) as u32;
+}
 
 ///
 /// # Description

@@ -12,6 +12,7 @@ use crate::pm::{
             InterruptedProcess,
         },
         runnable::RunnableProcess,
+        ProcessRefMut,
         ProcessState,
     },
     thread::{
@@ -29,7 +30,10 @@ use ::alloc::{
     collections::vec_deque::VecDeque,
 };
 use ::sys::{
-    pm::ThreadIdentifier,
+    pm::{
+        SigSet,
+        ThreadIdentifier,
+    },
     time::SystemTime,
 };
 use ::type_safe::NonEmptyVecDeque;
@@ -195,12 +199,18 @@ impl SleepingProcess {
         }
     }
 
+    /// Expires the due timers of the process (see [`ProcessRefMut::expire_timers`]), and wakes the
+    /// threads that they concern: a sleeping thread that can take a pending timer signal is
+    /// interrupted to take it, or else every thread whose own alarm has expired times out.
     pub fn wakeup_alarm(mut self, now: SystemTime) -> Result<InterruptedProcess, SleepingProcess> {
-        self.state.signals_mut().expire_alarm(now);
-        if self.state.signals().pending() & (1u64 << (::sys::pm::SIGALRM - 1)) != 0 {
-            if let Some(tid) = self.candidate_tid_for(::sys::pm::SIGALRM) {
+        ProcessRefMut::Sleeping(&mut self).expire_timers(now);
+        let mut wake_signals: SigSet = self.state.signals().pending_timer_signals();
+        while wake_signals != 0 {
+            let signum: usize = (wake_signals.trailing_zeros() as usize) + 1;
+            if let Some(tid) = self.candidate_tid_for(signum) {
                 return self.interrupt_thread(tid, InterruptReason::Signaled);
             }
+            wake_signals &= wake_signals - 1;
         }
         let (mut sleeping_threads_to_process, sleeping_thread) = self.sleeping_threads.pop_front();
 

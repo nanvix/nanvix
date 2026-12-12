@@ -146,12 +146,7 @@ use ::sys::{
         SigSet,
         ThreadCreateArgs,
         ThreadIdentifier,
-        SIGCONT,
         SIGKILL,
-        SIGSTOP,
-        SIGTSTP,
-        SIGTTIN,
-        SIGTTOU,
         SIG_MAX,
     },
     time::SystemTime,
@@ -1347,11 +1342,8 @@ impl ProcessManager {
         }
 
         // Job-control cancellation happens at generation, independently of masks and dispositions.
-        if signum == SIGCONT {
-            self.continue_process(target)?;
-        } else if matches!(signum, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) {
-            self.find_process_mut(target)?.discard_pending(SIGCONT);
-        }
+        self.find_process_mut(target)?
+            .apply_job_control(1u64 << (signum - 1));
 
         // Resolve the effect of the signal from the target's disposition, posting it to the pending
         // set when delivery must be deferred. The borrow of the process manager is dropped before
@@ -1493,30 +1485,6 @@ impl ProcessManager {
         let mut process: ProcessRefMut = self.find_process_mut(pid)?;
         process.state_mut().set_stopped(true);
         trace!("stopped process (pid={pid:?})");
-        Ok(())
-    }
-
-    ///
-    /// # Description
-    ///
-    /// Continues a process in response to `SIGCONT`, clearing its stopped flag so the scheduler
-    /// considers it runnable again. A process that was suspended in a blocking kernel call when it
-    /// was stopped stays suspended and resumes that call when it next wakes; a process that was
-    /// ready or running resumes execution at the next scheduling opportunity. Continuing a process
-    /// that is not stopped is a no-op. Any pending stop signals are discarded, mirroring the POSIX
-    /// rule that a continue supersedes a not-yet-acted-upon stop.
-    ///
-    /// # Parameters
-    ///
-    /// - `pid`: Identifier of the process to continue.
-    ///
-    fn continue_process(&mut self, pid: ProcessIdentifier) -> Result<(), Error> {
-        let mut process: ProcessRefMut = self.find_process_mut(pid)?;
-        for stop_signum in [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU] {
-            process.discard_pending(stop_signum);
-        }
-        process.state_mut().set_stopped(false);
-        trace!("continued process (pid={pid:?})");
         Ok(())
     }
 

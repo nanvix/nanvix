@@ -11,7 +11,10 @@ use super::{
     TimerNow,
     TimerTable,
 };
-use crate::pm::process::state::signal::SignalControl;
+use crate::pm::process::state::signal::{
+    SignalControl,
+    SignalDisposition,
+};
 use ::core::time::Duration;
 use ::sys::{
     error::{
@@ -19,10 +22,12 @@ use ::sys::{
         ErrorCode,
     },
     pm::{
+        SigSet,
         TimerEvent,
         TimerSpec,
         SIGEV_SIGNAL,
         SIGEV_THREAD,
+        SIGUSR1,
         SIG_MAX,
         TIMER_MAX,
     },
@@ -35,6 +40,11 @@ use ::sys::{
 //==================================================================================================
 // Helpers
 //==================================================================================================
+
+/// Bit for signal `signum` (1-based) in a signal set.
+fn bit(signum: usize) -> SigSet {
+    1u64 << (signum - 1)
+}
 
 /// Builds a time of whole seconds.
 fn seconds(seconds: u64) -> SystemTime {
@@ -66,6 +76,11 @@ fn signal_event(signo: usize, value: usize) -> TimerEvent {
 /// Reports whether a result is an error with code `code`.
 fn fails_with<T>(result: Result<T, Error>, code: ErrorCode) -> bool {
     matches!(result, Err(error) if error.code == code)
+}
+
+/// Disposition query under which no signal is ignored.
+fn none_ignored(_signum: usize) -> bool {
+    false
 }
 
 //==================================================================================================
@@ -154,6 +169,52 @@ fn test_create_rejects_invalid_notification() -> bool {
 ///
 /// # Description
 ///
+/// Timers that share a signal queue a notification each, which are delivered oldest first, after an
+/// instance of another source that was pending before them, and each timer counts its own
+/// overruns.
+///
+fn test_timers_share_signal() -> bool {
+    let mut table: TimerTable = TimerTable::default();
+    let (Ok(first), Ok(second)) = (
+        table.create(TimerClock::Monotonic, Some(&signal_event(SIGUSR1, 1))),
+        table.create(TimerClock::Monotonic, Some(&signal_event(SIGUSR1, 2))),
+    ) else {
+        error!("failed to create timers");
+        return false;
+    };
+
+    // The second timer expires first, at 1, and the first one, periodic, at 2 and 3.
+    if table.set(first, false, &spec(1, 2), &now(0, 0)).is_err()
+        || table.set(second, false, &spec(0, 1), &now(0, 0)).is_err()
+        || table.expire(&now(0, 1), 0, none_ignored) != bit(SIGUSR1)
+        || table.expire(&now(0, 3), bit(SIGUSR1), none_ignored) != bit(SIGUSR1)
+    {
+        error!("failed to expire timers that share a signal");
+        return false;
+    }
+    if table.take_notification(SIGUSR1) != (Some(2), true)
+        || table.take_notification(SIGUSR1) != (Some(1), false)
+        || table.overrun(first).ok() != Some(1)
+        || table.overrun(second).ok() != Some(0)
+    {
+        error!("the notifications of timers that share a signal were not delivered oldest first");
+        return false;
+    }
+
+    // An instance that another source posted before the next notification is delivered first.
+    if table.expire(&now(0, 4), bit(SIGUSR1), none_ignored) != bit(SIGUSR1)
+        || table.take_notification(SIGUSR1) != (None, true)
+        || table.take_notification(SIGUSR1) != (Some(1), false)
+    {
+        error!("a notification was delivered before an older instance of its signal");
+        return false;
+    }
+    true
+}
+
+///
+/// # Description
+///
 /// A setting with an invalid number of nanoseconds, an expiration beyond the range of the clock, or
 /// an identifier that names no timer is rejected, and leaves the timer unchanged.
 ///
@@ -192,6 +253,61 @@ fn test_set_rejects_invalid_setting() -> bool {
 //==================================================================================================
 // Signal Control Tests
 //==================================================================================================
+
+///
+/// # Description
+///
+/// The signal of the notifications of POSIX timers stays pending until the last of them is
+/// delivered. Discarding the pending signal, or ignoring it, discards the notifications, so that an
+/// instance posted later does not report the value of a timer.
+///
+fn test_signal_control_queues_notifications() -> bool {
+    let mut control: SignalControl = SignalControl::default();
+    let timers: &mut TimerTable = control.timers_mut();
+    let (Ok(first), Ok(second)) = (
+        timers.create(TimerClock::Monotonic, Some(&signal_event(SIGUSR1, 1))),
+        timers.create(TimerClock::Monotonic, Some(&signal_event(SIGUSR1, 2))),
+    ) else {
+        error!("failed to create timers");
+        return false;
+    };
+    if timers.set(first, true, &spec(0, 1), &now(0, 0)).is_err()
+        || timers.set(second, true, &spec(0, 1), &now(0, 0)).is_err()
+        || control.expire_posix_timers(&now(0, 1), 0) != 0
+        || control.take_pending(SIGUSR1) != Some(1)
+        || control.pending() != bit(SIGUSR1)
+        || control.take_pending(SIGUSR1) != Some(2)
+        || control.pending() != 0
+    {
+        error!("the signal of timer notifications did not stay pending until the last delivery");
+        return false;
+    }
+
+    for ignore in [false, true] {
+        if control
+            .timers_mut()
+            .set(first, true, &spec(0, 2), &now(0, 1))
+            .is_err()
+            || control.expire_posix_timers(&now(0, 2), 0) != 0
+            || control.pending() != bit(SIGUSR1)
+        {
+            error!("failed to queue a timer notification");
+            return false;
+        }
+        if ignore {
+            control.set_disposition(SIGUSR1, SignalDisposition::Ignore);
+            control.set_disposition(SIGUSR1, SignalDisposition::Default);
+        } else {
+            control.clear_pending(SIGUSR1);
+        }
+        control.post(SIGUSR1);
+        if control.take_pending(SIGUSR1).is_some() || control.pending() != 0 {
+            error!("a discarded timer notification was delivered (ignore={ignore})");
+            return false;
+        }
+    }
+    true
+}
 
 ///
 /// # Description
@@ -249,7 +365,9 @@ pub(crate) fn test() -> bool {
     let mut passed: bool = true;
     passed &= run_test!(test_create_assigns_lowest_free_identifier);
     passed &= run_test!(test_create_rejects_invalid_notification);
+    passed &= run_test!(test_timers_share_signal);
     passed &= run_test!(test_set_rejects_invalid_setting);
+    passed &= run_test!(test_signal_control_queues_notifications);
     passed &= run_test!(test_fork_and_exec_drop_posix_timers);
     passed
 }
