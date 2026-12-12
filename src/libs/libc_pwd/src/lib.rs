@@ -13,4 +13,4 @@
 
 mod syscall;
 
-mod bindings;
+pub mod bindings;

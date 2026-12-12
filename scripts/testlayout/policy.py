@@ -12,12 +12,18 @@ Rules (applied outside test files):
 - R5: Python tests live under `tests/`; C/C++ tests live under `src/tests/`.
 - R6: end-to-end test manifests live under `test/`.
 
+One more rule applies to crates rather than files:
+
+- R7: a guest library with unit tests is in a list whose unit tests the build runs.
+
 Every violation fails the check. Only R3 seams can be allowlisted, and an allowlist entry whose code
 is gone fails the check as well, so the allowlist cannot silently outlive the code it covers.
 """
 
 from __future__ import annotations
 
+import posixpath
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -39,6 +45,14 @@ from .rustlex import LexError
 from .scan import GatedMod, scan_rust
 
 DOC_HINT = "see doc/test.md ('Test layout')"
+
+# The Make variable that lists the guest libraries, and those that list the crates whose unit tests
+# the build runs on the host (R7), each with the file that defines it.
+GUEST_LIBRARIES = ("build/make/lists/guest-rust-libs.mk", "ALL_GUEST_RUST_LIBS")
+TESTED_LIBRARIES = (
+    ("build/make/lists/guest-rust-libs-test-list.mk", "ALL_GUEST_RUST_LIBS_TEST_LIST"),
+    ("Makefile", "ALL_HOST_RUST_LIBS"),
+)
 
 
 @dataclass
@@ -80,11 +94,12 @@ def collect_violations(
     known = set(names)
     roots = crate_roots(root, names)
     out: list[vl.Violation] = []
+    unit_tests: dict[str, int] = {}
     for path in names:
         lower = path.lower()
         if lower.endswith(".rs"):
             if not is_rust_test_file(path):
-                out.extend(_check_rust(root, path, known, roots))
+                out.extend(_check_rust(root, path, known, roots, unit_tests))
         elif lower.endswith(".py"):
             out.extend(_check_python(root, path))
         elif lower.endswith(C_EXTENSIONS):
@@ -108,6 +123,79 @@ def collect_violations(
                         "end-to-end test manifests must live in test/",
                     )
                 )
+    out.extend(_check_untested_libraries(root, known, unit_tests))
+    return out
+
+
+def _make_list(root: Path, path: str, variable: str) -> set[str]:
+    """Returns the words of the first assignment to `variable` in a Make file."""
+    try:
+        text = (root / path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return set()
+    match = re.search(
+        rf"^{re.escape(variable)}\s*:?=((?:.*\\\n)*.*)", text, re.MULTILINE
+    )
+    return set(match.group(1).replace("\\", " ").split()) if match else set()
+
+
+_PACKAGE_TABLE = re.compile(
+    r"^\[package\]\s*$(.*?)(?=^\[|\Z)", re.MULTILINE | re.DOTALL
+)
+_PACKAGE_NAME = re.compile(r'^name\s*=\s*"([^"]+)"', re.MULTILINE)
+
+
+def _packages(root: Path, known: set[str]) -> dict[str, str]:
+    """Maps the directory of every Cargo package to the name of the package."""
+    packages: dict[str, str] = {}
+    for manifest in known:
+        if posixpath.basename(manifest) != "Cargo.toml":
+            continue
+        try:
+            table = _PACKAGE_TABLE.search((root / manifest).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        name = _PACKAGE_NAME.search(table.group(1)) if table else None
+        if name:
+            packages[posixpath.dirname(manifest)] = name.group(1)
+    return packages
+
+
+def _check_untested_libraries(
+    root: Path, known: set[str], unit_tests: dict[str, int]
+) -> list[vl.Violation]:
+    """R7: reports the guest libraries whose unit tests no list makes the build run."""
+
+    def listed(path: str, variable: str) -> set[str]:
+        return _make_list(root, path, variable) if path in known else set()
+
+    untested = listed(*GUEST_LIBRARIES).difference(
+        *(listed(*tested) for tested in TESTED_LIBRARIES)
+    )
+    if not untested:
+        return []
+    packages = _packages(root, known)
+    reported: set[str] = set()
+    out: list[vl.Violation] = []
+    for path, line in sorted(unit_tests.items()):
+        directory = posixpath.dirname(path)
+        while directory and directory not in packages:
+            directory = posixpath.dirname(directory)
+        crate = packages.get(directory)
+        if crate not in untested or crate in reported:
+            continue
+        reported.add(crate)
+        out.append(
+            vl.Violation(
+                "R7",
+                path,
+                line,
+                f"R7 {path} crate {crate}",
+                1,
+                f"R7 the unit tests of guest library '{crate}' never run; list it in "
+                f"{TESTED_LIBRARIES[0][1]} ({TESTED_LIBRARIES[0][0]})",
+            )
+        )
     return out
 
 
@@ -130,7 +218,11 @@ def _check_python(root: Path, path: str) -> list[vl.Violation]:
 
 
 def _check_rust(
-    root: Path, path: str, known: set[str], roots: set[str]
+    root: Path,
+    path: str,
+    known: set[str],
+    roots: set[str],
+    unit_tests: dict[str, int] | None = None,
 ) -> list[vl.Violation]:
     try:
         text = (root / path).read_text(encoding="utf-8")
@@ -161,6 +253,8 @@ def _check_rust(
         )
     for mod in result.mods:
         out.extend(_check_mod(path, mod, known, roots))
+        if mod.unit and unit_tests is not None:
+            unit_tests.setdefault(path, mod.line)
     for seam in result.seams:
         out.append(
             vl.Violation(

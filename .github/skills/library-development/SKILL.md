@@ -102,7 +102,8 @@ These run on the host system and are compiled with the host Rust build command
    is checked and linted only indirectly, and its unit tests never run.
    - Guest: `ALL_GUEST_RUST_LIBS` (`build/make/lists/guest-rust-libs.mk`). If the library has
      unit tests, or host crates use it with the `std` feature, also add it to
-     `ALL_GUEST_RUST_LIBS_TEST_LIST` (`build/make/lists/guest-rust-libs-test-list.mk`).
+     `ALL_GUEST_RUST_LIBS_TEST_LIST` (`build/make/lists/guest-rust-libs-test-list.mk`);
+     `test-layout-check` fails on a guest library with unit tests that is in no test list (R7).
    - Host: `ALL_HOST_RUST_LIBS` (`Makefile`).
 
 6. Add the copyright header to all source files.
