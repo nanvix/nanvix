@@ -12,6 +12,7 @@ use ::log::{
 use ::net_backend::{
     HostFilter,
     NetBackend,
+    cancel::Cancellation,
     error::NetError,
 };
 use ::sys::{
@@ -305,6 +306,10 @@ pub fn dispatch_recv(
 // Private Functions
 //==================================================================================================
 
+/// Cancellation of the waits of the calls that can block, which is never cancelled: they wait
+/// until they complete.
+static WAIT: Cancellation = Cancellation::new();
+
 /// Shifts a host-side file descriptor into the guest socket fd range.
 fn to_guest_fd(host_fd: i32) -> i32 {
     host_fd + SOCKET_FD_BASE
@@ -451,7 +456,12 @@ fn do_connect(
         trace!("networkd::connect(): destination denied by host egress filter");
         return build_error(tid, ErrorCode::PermissionDenied);
     }
-    match backend.connect(to_host_fd(request.sockfd), &request.sockaddr, request.socklen) {
+    match backend.connect(
+        to_host_fd(request.sockfd),
+        &request.sockaddr,
+        request.socklen,
+        Some(&WAIT),
+    ) {
         Ok(()) => ConnectSocketResponse::build(tid),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
@@ -495,7 +505,7 @@ fn do_getsockname(
 
 fn do_accept(backend: &NetBackend, tid: ThreadIdentifier, request: AcceptSocketRequest) -> Message {
     trace!("networkd::accept(): tid={tid:?}, request={request:?}");
-    match backend.accept(to_host_fd(request.sockfd)) {
+    match backend.accept(to_host_fd(request.sockfd), Some(&WAIT)) {
         Ok((new_sockfd, addr)) => AcceptSocketResponse::build(tid, to_guest_fd(new_sockfd), &addr),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
@@ -511,7 +521,13 @@ fn do_recv(
     let recv_len: usize =
         core::cmp::min(ReceiveSocketResponse::MAX_DATA_SIZE, request.count as usize);
     let mut buffer: Vec<u8> = vec![0u8; recv_len];
-    match backend.recv(to_host_fd(request.sockfd), &mut buffer, recv_len, request.flags) {
+    match backend.recv(
+        to_host_fd(request.sockfd),
+        &mut buffer,
+        recv_len,
+        request.flags,
+        Some(&WAIT),
+    ) {
         Ok(count) => {
             // Trim the buffer to the bytes actually received so the bulk transfer carries only
             // the received payload.
@@ -555,7 +571,7 @@ fn do_send(
         return build_error(tid, ErrorCode::InvalidArgument);
     }
 
-    match backend.send(to_host_fd(request.sockfd), data, count, request.flags) {
+    match backend.send(to_host_fd(request.sockfd), data, count, request.flags, Some(&WAIT)) {
         Ok(count) => SendSocketResponse::build(tid, count as i32),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
@@ -589,6 +605,7 @@ fn do_sendto(
         data.len(),
         request.flags,
         &request.sockaddr,
+        Some(&WAIT),
     ) {
         Ok(count) => SendToSocketResponse::build(tid, count as i32),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
@@ -605,7 +622,13 @@ fn do_recvfrom(
     let recv_len: usize =
         core::cmp::min(ReceiveFromSocketResponse::MAX_DATA_SIZE, request.count as usize);
     let mut buffer: Vec<u8> = vec![0u8; recv_len];
-    match backend.recvfrom(to_host_fd(request.sockfd), &mut buffer, recv_len, request.flags) {
+    match backend.recvfrom(
+        to_host_fd(request.sockfd),
+        &mut buffer,
+        recv_len,
+        request.flags,
+        Some(&WAIT),
+    ) {
         Ok((count, addr)) => {
             // Report the actual address length supplied by the host rather than the fixed
             // struct size.
