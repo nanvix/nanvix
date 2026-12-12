@@ -2138,15 +2138,29 @@ pub fn vfs_readdir(path: &str) -> Result<alloc::vec::Vec<filesystem::DirEntry>, 
 ///
 /// POSIX requires that `ftruncate()` does not change the file offset.
 /// The current offset is saved before truncation and restored afterwards.
+///
+/// A negative length fails with [`Fat32Error::InvalidArgument`], and a length past the largest size
+/// of a file fails with [`Fat32Error::FileTooLarge`]. Either leaves the file unchanged.
 pub fn vfs_ftruncate(fd: c_int, length: off_t) -> Result<(), Fat32Error> {
     let open_file: OpenFile = entry_arc(fd)?;
     let mut guard = open_file.lock();
     let entry: &mut VfsEntry = &mut guard;
     entry.require_data_access()?;
+    if length < 0 {
+        return Err(Fat32Error::InvalidArgument);
+    }
+    let target: u64 = length as u64;
     match &mut entry.handle {
+        // A FAT file cannot grow past `MAX_FILE_SIZE` bytes.
+        VfsFileHandle::Fat32(_)
+        | VfsFileHandle::Fat32ReadOnly(_)
+        | VfsFileHandle::DirectRead(_)
+            if target > MAX_FILE_SIZE =>
+        {
+            Err(Fat32Error::FileTooLarge)
+        },
         VfsFileHandle::Fat32(file) => {
             let current_size: u64 = file.size()?;
-            let target: u64 = length as u64;
 
             // Save the current offset so we can restore it after truncation.
             let saved: u64 = file.seek(file_seek::SEEK_CUR, 0)?;
@@ -2161,7 +2175,8 @@ pub fn vfs_ftruncate(fd: c_int, length: off_t) -> Result<(), Fat32Error> {
                 let _ = file.seek(file_seek::SEEK_SET, saved as off_t);
                 result
             } else {
-                // Extend: write zeros from current EOF to target size.
+                // Extend: write zeros from current EOF to target size. The target size is at most
+                // `MAX_FILE_SIZE`, so what remains to write fits in a `usize`.
                 file.seek(file_seek::SEEK_END, 0)?;
                 let mut remaining: usize = (target - current_size) as usize;
                 let zeros: [u8; 512] = [0u8; 512];

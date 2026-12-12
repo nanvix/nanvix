@@ -149,7 +149,9 @@ int main(int argc, const char *argv[])
     test_stdio_aliases();
     test_stdio_alias_redirection(); // requires open(), dup2(), stat() and unlink().
     test_ftruncate(); // requires open(), close(), fstat() and unlink().
+    test_ftruncate_invalid_length(); // requires open(), write(), fstat() and unlinkat().
     test_truncate();  // requires open(), close(), stat() and unlinkat().
+    test_truncate_invalid_length(); // requires open(), write(), stat() and unlinkat().
     test_renameat();  // requires open(), close() and unlink().
     test_renameat_subdir(); // subdir rename + replace-existing.
     test_unlinkat();   // requires open() and close().
