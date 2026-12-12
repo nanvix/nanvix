@@ -100,8 +100,9 @@ which it saves to a file. With `--strict`, it passes `-strict` to `nanvix-bench`
 The benchmark jobs of CI (`benchmark` on Linux and `windows-benchmark` on Windows) pass `--strict`
 only if the repository variable `NANVIX_BENCH_STRICT` is `true`
 (`gh variable set NANVIX_BENCH_STRICT --body true` sets it). The variable is unset by default, so
-the checks are advisory. Before you set it, configure every self-hosted benchmark runner as
-follows, or the benchmark jobs fail:
+the checks are advisory. The hosted benchmark jobs never pass `--strict` (see
+[Hosted Benchmarks in CI](#hosted-benchmarks-in-ci)). Before you set it, configure every
+self-hosted benchmark runner as follows, or the benchmark jobs fail:
 
 - Linux: select the `performance` cpufreq governor on every CPU (e.g., with
   `cpupower frequency-set -g performance`), and pin `nanvix-bench` with `client_core_str` in
@@ -164,6 +165,57 @@ pass the copy as its binary directory. A build from before `-bin-dir` must still
 the `bin` directory of the checkout in which it was built. To measure the noise of a host, compare
 a build with itself (A/A): pass the same directory as base and head. The ratios should be close to
 1, with intervals that contain 1.
+
+## Hosted Benchmarks in CI
+
+The `Hosted Benchmarks` workflow (`.github/workflows/benchmark-hosted.yml`) compares two builds with
+`ab` on GitHub-hosted runners, to measure how well A/B comparisons cope with their noise before they
+gate changes. It has two jobs: `benchmark-hosted` runs on `ubuntu-24.04` under KVM, in the CI
+container, and `windows-benchmark-hosted` runs on a pinned `windows-2025` image under WHP, after
+the WHP probe of the Windows integration tests. They gate nothing: the merge queue does not run
+them, `Required status check` does not need them, and they never fail the workflow.
+
+| Event                               | Base                           | Head                     |
+| ----------------------------------- | ------------------------------ | ------------------------ |
+| Push to `dev`, except merge commits | The head (A/A)                 | Pushed commit            |
+| Nightly, at 03:17 UTC               | The head (A/A)                 | Tip of `dev`             |
+| Manual run (`workflow_dispatch`)    | Merge base with `base` input   | Selected commit          |
+| Pull request labeled `benchmark`    | Merge base with `dev`          | Head of the pull request |
+
+A manual run with an empty `base` input compares the selected commit with itself (A/A). Pull
+requests are compared on demand: when the `benchmark` label is added, and on every push while they
+have it, drafts included. A push cancels the comparison of the previous head. As in `ci.yml`,
+changes to documentation only are not compared. Neither are commits from before the `-bin-dir`
+option of `nanvix-bench`: the jobs set each build aside, out of its checkout, so they skip a
+comparison whose base or head predates it. Rebase such a pull request onto `dev` to compare it. To
+compare a branch without a pull request, run the workflow on it:
+
+```bash
+gh workflow run benchmark-hosted.yml --ref <branch> -f base=dev
+```
+
+Each job builds the base, and then the head, in release mode (`RELEASE=yes LOG_LEVEL=panic`), each
+from a clean tree but at the same path, so that sccache reuses the compilations of the base for the
+head. It sets the `bin` directory of each build aside (see [Nanvix Binaries](#nanvix-binaries)),
+and an A/A comparison builds only once and passes the same directory as base and head. Then it runs
+`ab` with 10 rounds of 20 iterations of `boot-time`, `cold-start`, and `cold-start-uvm`, and
+`ab-gate` with a 40% threshold, that of the self-hosted gate. `snapshot-restore` alone takes 5 to
+10 times as long as these three together, and `ab` does not compare size sweeps such as
+`warm-start-vmm`. The jobs never pass `--strict`: the environment checks cannot pass on a shared
+virtual machine.
+
+To read the results, open the run of the workflow:
+
+- The summary of each job tells which commits it compared, and shows the output of `ab-gate`: for
+  each benchmark, the median p50 of base and head over the rounds, their ratio (head over base,
+  above 1 if the head is slower), and the 95% confidence interval of the ratio, then the verdict.
+  In an A/A comparison, the ratios measure the noise of the runner: they should be close to 1, and
+  their intervals should contain 1.
+- A failed `ab-gate` adds a warning to the run, but fails nothing. A failed job, for example a
+  failed build, shows on the job, but not on the workflow.
+- The `benchmark-hosted-linux` and `benchmark-hosted-windows` artifacts hold the rounds and summary
+  CSVs of `ab`, the output of `ab-gate`, and the job summary. From the `ci_low` column of a
+  summary, `ab-gate` would have failed at any threshold below `(ci_low - 1) * 100` percent.
 
 ## Known KVM Teardown Cost (Linux)
 

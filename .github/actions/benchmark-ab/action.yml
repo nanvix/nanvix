@@ -1,0 +1,123 @@
+# Copyright(c) The Maintainers of Nanvix.
+# Licensed under the MIT License.
+
+name: "Benchmark A/B"
+description: >-
+  Compare two builds side by side with scripts/benchmark.py ab, check the comparison with ab-gate
+  without failing on regressions, and write both to the job summary
+
+inputs:
+  base-bin-dir:
+    description: "bin directory of the base build (see Nanvix Binaries in doc/benchmark.md)"
+    required: true
+  head-bin-dir:
+    description: "bin directory of the head build (the base one again for an A/A comparison)"
+    required: true
+  base-commit:
+    description: "Commit of the base build, for the job summary"
+    required: true
+  head-commit:
+    description: "Commit of the head build, for the job summary"
+    required: true
+  title:
+    description: "Title of the section of the job summary"
+    required: true
+  benchmarks:
+    description: "Comma-separated list of benchmarks to compare (see ab --help)"
+    required: true
+  rounds:
+    description: "Number of rounds per benchmark (even)"
+    required: false
+    default: "10"
+  iterations:
+    description: "Number of iterations of each run"
+    required: false
+    default: "20"
+  regression-threshold:
+    description: "Regression threshold of ab-gate, in percent"
+    required: false
+    default: "40"
+  output-dir:
+    description: "Directory where to write the results, the verdict of ab-gate, and the summary"
+    required: false
+    default: "ab-results"
+
+runs:
+  using: "composite"
+  steps:
+    - name: "Compare Base and Head"
+      shell: bash
+      env:
+        BASE_BIN_DIR: ${{ inputs.base-bin-dir }}
+        HEAD_BIN_DIR: ${{ inputs.head-bin-dir }}
+        BENCHMARKS: ${{ inputs.benchmarks }}
+        ROUNDS: ${{ inputs.rounds }}
+        ITERATIONS: ${{ inputs.iterations }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        set -euo pipefail
+        # Windows runners have no python3 executable.
+        python=python3
+        if [[ "${RUNNER_OS}" == "Windows" ]]; then
+          python=python
+        fi
+        "${python}" ./scripts/benchmark.py ab \
+          --base-bin-dir "${BASE_BIN_DIR}" \
+          --head-bin-dir "${HEAD_BIN_DIR}" \
+          --benchmarks "${BENCHMARKS}" \
+          --rounds "${ROUNDS}" \
+          --iterations "${ITERATIONS}" \
+          --output-dir "${OUTPUT_DIR}"
+
+    # The verdict is advisory: a regression is reported, but does not fail the step.
+    - name: "Check for Regressions"
+      shell: bash
+      env:
+        BASE_COMMIT: ${{ inputs.base-commit }}
+        HEAD_COMMIT: ${{ inputs.head-commit }}
+        TITLE: ${{ inputs.title }}
+        ROUNDS: ${{ inputs.rounds }}
+        ITERATIONS: ${{ inputs.iterations }}
+        THRESHOLD: ${{ inputs.regression-threshold }}
+        OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        set -euo pipefail
+        python=python3
+        if [[ "${RUNNER_OS}" == "Windows" ]]; then
+          python=python
+        fi
+
+        verdict_file="${OUTPUT_DIR}/ab-gate.txt"
+        status=0
+        "${python}" ./scripts/benchmark.py ab-gate \
+          --summary "${OUTPUT_DIR}/nanvix_bench_ab_summary.csv" \
+          --regression-threshold "${THRESHOLD}" > "${verdict_file}" 2>&1 || status=$?
+        cat "${verdict_file}"
+
+        if [[ "${BASE_COMMIT}" == "${HEAD_COMMIT}" ]]; then
+          comparison="A/A comparison of \`${HEAD_COMMIT}\` with itself:"
+          comparison+=" the ratios measure the noise of the runner."
+        else
+          comparison="A/B comparison of head \`${HEAD_COMMIT}\` with base \`${BASE_COMMIT}\`."
+        fi
+        if [[ "${status}" -eq 0 ]]; then
+          verdict="passed"
+        else
+          verdict="failed"
+          echo "::warning title=ab-gate::${TITLE}: ab-gate failed (advisory, see the job summary)."
+        fi
+
+        # Keep a copy of the summary with the results, so that they describe themselves.
+        {
+          echo "### ${TITLE}"
+          echo
+          echo "${comparison} Each benchmark ran ${ROUNDS} rounds of ${ITERATIONS} iterations per" \
+            "build. Ratios are head over base, with their 95% confidence intervals."
+          echo
+          echo "\`ab-gate\` ${verdict} at a ${THRESHOLD}% regression threshold (advisory):"
+          echo
+          echo '```text'
+          cat "${verdict_file}"
+          echo '```'
+        } > "${OUTPUT_DIR}/summary.md"
+        cat "${OUTPUT_DIR}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
