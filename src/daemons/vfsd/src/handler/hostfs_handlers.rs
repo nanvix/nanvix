@@ -712,6 +712,21 @@ pub(crate) fn handle_fstatat_with_hostfs(
     }
 }
 
+/// hostfs-aware `statvfs`.
+///
+/// Only hostfsd has the statistics of the host filesystem, which it does not report: a path routed
+/// to it fails with `OperationNotSupported`. Other paths are served by the local VFS.
+pub(crate) fn handle_statvfs_with_hostfs(
+    source: ThreadIdentifier,
+    request: FileSystemStatAtRequest,
+) -> Vec<Message> {
+    match resolve_path(request.dirfd, &request.path) {
+        Ok(RoutedPath::Local(local)) => long::handle_statvfs(source, local),
+        Ok(RoutedPath::Host(_)) => vec![build_error(source, ErrorCode::OperationNotSupported)],
+        Err(error) => vec![build_error(source, error)],
+    }
+}
+
 /// hostfs-aware `chdir`.
 ///
 /// For a target under the hostfs mount, forwards a path-based stat to hostfsd and
@@ -951,13 +966,16 @@ use ::syscall::{
         RenameAtRequest,
         UnlinkAtRequest,
     },
-    sys::stat::message::{
-        FileChmodAtRequest,
-        FileStatAtRequest,
-        FileStatRequest,
-        MakeDirectoryAtRequest,
-        UpdateFileAccessTimeAtRequest,
-        UpdateFileAccessTimeRequest,
+    sys::{
+        stat::message::{
+            FileChmodAtRequest,
+            FileStatAtRequest,
+            FileStatRequest,
+            MakeDirectoryAtRequest,
+            UpdateFileAccessTimeAtRequest,
+            UpdateFileAccessTimeRequest,
+        },
+        statvfs::message::FileSystemStatAtRequest,
     },
     unistd::message::{
         FileAccessAtRequest,

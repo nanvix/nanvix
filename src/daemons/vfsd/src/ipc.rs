@@ -611,6 +611,11 @@ pub(crate) fn handle_ipc_message(
                 }
             }
         },
+        SystemCallMessageKind::FileSystemStatRequest => {
+            for response in handler::handle_fstatvfs(source_tid, syscall_msg) {
+                response_context.send(&response);
+            }
+        },
         SystemCallMessageKind::GetCurrentWorkingDirectoryRequest => {
             let responses: Vec<Message> = handler::handle_getcwd(source_tid);
             for response in responses {
@@ -634,6 +639,7 @@ pub(crate) fn handle_ipc_message(
         | SystemCallMessageKind::RenameAtRequestPart
         | SystemCallMessageKind::UnlinkAtRequestPart
         | SystemCallMessageKind::FileStatAtRequestPart
+        | SystemCallMessageKind::FileSystemStatAtRequestPart
         | SystemCallMessageKind::MakeDirectoryAtRequestPart
         | SystemCallMessageKind::ChangeDirectoryRequestPart
         | SystemCallMessageKind::FileAccessAtRequestPart

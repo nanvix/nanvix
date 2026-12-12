@@ -191,8 +191,8 @@ Positioned reads and writes (`pread` and `pwrite`) are also single-message excha
 travels inline in the message payload rather than through a bulk transfer, so they are bounded by
 the fixed payload size.
 
-Operations with a larger response, including `fstat`, `getcwd`, and `getdents`, still use a
-single-message request but return response parts.
+Operations with a larger response, including `fstat`, `fstatvfs`, `getcwd`, and `getdents`, still
+use a single-message request but return response parts.
 
 ### Multipart RPC
 
@@ -212,12 +212,12 @@ Multipart guest requests cover:
 
 - Path operations: `openat`, `renameat`, `unlinkat`, `mkdirat`, `chdir`, `faccessat`, `symlinkat`,
   `linkat`, and `readlinkat`.
-- Path metadata operations: `fstatat`, `utimensat`, `fchownat`, and `fchmodat`.
+- Path metadata operations: `fstatat`, `statvfs`, `utimensat`, `fchownat`, and `fchmodat`.
 - `mount`, `umount`, and `poll`.
 
-Multipart responses use the same framing for `fstat`, `fstatat`, `getcwd`, `getdents`,
-`readlinkat`, and `poll`. A client sends all request parts before waiting and receives response
-parts until the declared `total_parts` is complete.
+Multipart responses use the same framing for `fstat`, `fstatat`, `fstatvfs`, `statvfs`, `getcwd`,
+`getdents`, `readlinkat`, and `poll`. A client sends all request parts before waiting and receives
+response parts until the declared `total_parts` is complete.
 
 Incomplete assemblers have no timeout, but their count is bounded. At capacity, `vfsd` evicts one
 incomplete stream and answers it with `NoBufferSpace`; exec and process exit purge streams owned by
@@ -307,6 +307,13 @@ console, socket, or HostFS target keeps its routing. `stat` and `access` follow 
 descriptor, and `stat` of an alias whose descriptor is open on HostFS is forwarded to `hostfsd`.
 `getdents` reports the aliases as `DT_UNKNOWN`. They cannot be created, removed, renamed, or used
 as a working directory, and their timestamps cannot be changed.
+
+`statvfs` and `fstatvfs` report the statistics of the file system that holds a file, with 64-bit
+fields that the C library fits into `struct statvfs`. A FAT mount reports its clusters as blocks,
+all free blocks as available, and no file nodes. Devices, pipes, sockets, and console streams report
+4096-byte blocks and zero counts. Every file system sets `ST_NOSUID`, a read-only mount also
+`ST_RDONLY`, and `f_fsid` is the `st_dev` that `stat` reports. Paths routed to HostFS and HostFS
+descriptors fail with `ENOTSUP`.
 
 ### HostFS Protocol
 

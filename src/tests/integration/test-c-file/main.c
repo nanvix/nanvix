@@ -143,6 +143,7 @@ int main(int argc, const char *argv[])
     test_pwrite();          // requires open(), close(), read(), lseek() and unlink().
     test_fdatasync();       // requires open(), close(), read(), write(), and unlink().
     test_stat();
+    test_statvfs(); // requires open(), write(), fsync(), close() and unlink().
     test_special_file_types();
     test_device_namespace();
     test_terminal_devices();
