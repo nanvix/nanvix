@@ -5,8 +5,9 @@
 //!
 //! In standalone mode, the HTTP client directly drives User VM instances without going through a
 //! sandbox cache, system VM, control-plane, or gateway. Each NEW request spawns a VM with IKC-based
-//! I/O channels, and each KILL request waits for the VM to finish and returns its exit code.
-//! Guest stdout data is exposed via the I/O channels for gateway stream support.
+//! I/O channels, which a task of its own supervises until the VM exits. WAIT and KILL requests wait
+//! for the VM to exit and return its exit code, and a KILL request then releases the gateway
+//! endpoint of the VM. Guest stdout data is exposed via the I/O channels for gateway stream support.
 
 //==================================================================================================
 // Imports
@@ -37,13 +38,12 @@ use ::hyper::{
     Response,
     StatusCode,
 };
-#[cfg(unix)]
-use ::log::warn;
 use ::log::{
     debug,
     error,
     info,
     trace,
+    warn,
 };
 use ::nanvix_sandbox_config::StandaloneConfig;
 use ::std::{
@@ -63,14 +63,25 @@ use ::tokio::{
         AsyncReadExt,
         AsyncWriteExt,
     },
-    sync::Mutex,
+    sync::{
+        watch,
+        Mutex,
+    },
     task::JoinHandle,
 };
 use ::user_vm_api::UserVmIdentifier;
 use ::uservm::standalone::{
+    StandaloneVmController,
     StandaloneVmHandle,
     StandaloneVmIo,
 };
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Exit code reported for a VM that failed, instead of the exit status of its guest.
+const VM_FAILURE_EXIT_CODE: i32 = -1;
 
 //==================================================================================================
 // Structures
@@ -79,30 +90,55 @@ use ::uservm::standalone::{
 ///
 /// # Description
 ///
-/// Bundles a running VM instance with its gateway bridge task and endpoint path.
+/// User VM that runs in standalone mode, or that ran, until a NEW request replaces it.
 ///
-struct RunningVm {
-    /// Handle for the running VM.
-    handle: StandaloneVmHandle,
-    /// Task bridging the cross-platform gateway endpoint with the
-    /// guest's IKC I/O channels.
-    _gateway_bridge: JoinHandle<()>,
-    /// Path of the gateway endpoint, held so that dropping it, along with the
-    /// rest of the VM, removes the gateway socket file on Unix: the file goes
-    /// away with the VM on every teardown path (see [`GatewayEndpointPath`]).
-    _gateway_path: GatewayEndpointPath,
+/// A task of its own supervises the VM: it waits for the VM to exit, and reports its exit code to
+/// every request that waits for it. The exit code is kept once the VM exits, so that later requests
+/// get it as well.
+///
+struct StandaloneVm {
+    /// Stops the VM.
+    controller: StandaloneVmController,
+    /// Exit code of the VM, once it exits.
+    exit_code: watch::Receiver<Option<i32>>,
+    /// Task that waits for the VM to exit, and reports its exit code.
+    supervisor: JoinHandle<()>,
+    /// Gateway endpoint of the VM, until it is released.
+    gateway: Option<Gateway>,
 }
 
 ///
 /// # Description
 ///
-/// Path of the gateway endpoint bound for a running VM.
+/// Gateway endpoint of a VM, at which a host-side consumer exchanges the standard streams of the
+/// guest, along with the task that bridges it with the guest's IKC I/O channels.
+///
+/// The gateway endpoint outlives the guest, so that a consumer that connects once the guest exited
+/// still gets the output of the guest. Releasing it while the guest runs would drop the output
+/// channel of the guest, which fails the guest's write() calls (see
+/// `uservm::standalone::handle_write_request`). It is released once a KILL request completes, once a
+/// NEW request replaces the VM, or once the daemon shuts down.
+///
+struct Gateway {
+    /// Task bridging the cross-platform gateway endpoint with the
+    /// guest's IKC I/O channels.
+    bridge: JoinHandle<()>,
+    /// Path of the gateway endpoint, held so that dropping it, along with the
+    /// rest of the gateway endpoint, removes the gateway socket file on Unix
+    /// (see [`GatewayEndpointPath`]).
+    _path: GatewayEndpointPath,
+}
+
+///
+/// # Description
+///
+/// Path of the gateway endpoint bound for a VM.
 ///
 /// On Unix, the gateway endpoint is a Unix-domain socket, whose file outlives the listener that
 /// bound it. Dropping this value removes the socket file, which ties the lifetime of the file to
-/// the [`RunningVm`] that owns it: the file is removed on every path that tears the VM down,
-/// including a `KILL` request that is cancelled before the VM exits. Only the socket file that was
-/// bound is removed: if another file has replaced it at the same path, that file is left alone.
+/// the [`Gateway`] that owns it: the file is removed on every path that releases the gateway
+/// endpoint or drops it. Only the socket file that was bound is removed: if another file has
+/// replaced it at the same path, that file is left alone.
 /// This check is best effort, as it cannot be made atomic with the removal, so a file that replaces
 /// the socket right between the check and the removal is removed nonetheless. This only matters if
 /// several daemons are configured with the same gateway path, which is not supported anyway, as
@@ -121,15 +157,15 @@ struct GatewayEndpointPath {
 ///
 /// # Description
 ///
-/// Shared state for standalone mode, holding configuration and the single running VM.
+/// Shared state for standalone mode, holding configuration and the single VM.
 ///
 /// In standalone mode at most one VM runs at a time.
 ///
 pub struct StandaloneState {
     /// Configuration for launching new VMs.
     config: StandaloneConfig,
-    /// The currently running VM instance with its I/O channels, if any.
-    running_vm: Mutex<Option<RunningVm>>,
+    /// The VM that runs, or the last one that ran, until a NEW request replaces it.
+    vm: Mutex<Option<StandaloneVm>>,
 }
 
 /// Fixed User VM identifier used in standalone mode (only one VM at a time).
@@ -144,7 +180,7 @@ impl StandaloneState {
     pub fn new(config: StandaloneConfig) -> Self {
         Self {
             config,
-            running_vm: Mutex::new(None),
+            vm: Mutex::new(None),
         }
     }
 
@@ -154,65 +190,113 @@ impl StandaloneState {
     /// Returns whether a VM is currently running.
     ///
     pub async fn has_running_vm(&self) -> bool {
-        self.running_vm.lock().await.is_some()
+        self.vm
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(StandaloneVm::is_running)
     }
 
     ///
     /// # Description
     ///
-    /// Performs cleanup by aborting the running VM if one exists, which removes its gateway
-    /// socket.
+    /// Performs cleanup by aborting the VM if it still runs, and releasing its gateway endpoint,
+    /// which removes its gateway socket.
     ///
     pub async fn cleanup(&self) {
-        if let Some(vm) = self.running_vm.lock().await.take() {
-            info!("cleanup(): aborting VM");
-            vm.abort_and_wait().await;
+        if let Some(vm) = self.vm.lock().await.take() {
+            info!("cleanup(): tearing down VM");
+            vm.tear_down().await;
             debug!("cleanup(): VM cleaned up");
         }
     }
 }
 
-impl RunningVm {
+impl StandaloneVm {
     ///
     /// # Description
     ///
-    /// Waits for the VM to exit, and then tears it down.
+    /// Starts supervising a VM that was just spawned.
     ///
-    /// The gateway bridge keeps relaying guest output until the VM exits: aborting it earlier
-    /// would drop `output_rx`, which makes the standalone I/O handler fail guest write() calls (see
-    /// `uservm::standalone::handle_write_request`), truncating logs and potentially disrupting
-    /// guest shutdown. The bridge typically exits on its own once the guest closes its I/O
-    /// channels, but it is aborted once the VM has exited, in case the host-side consumer is still
-    /// connected.
+    /// # Parameters
     ///
-    /// This method takes ownership of the VM, so the path of its gateway endpoint goes out of scope
-    /// when this method completes, which removes the gateway socket: the socket is gone by the time
-    /// the caller learns that the VM exited. If this method is cancelled while it waits, the path
-    /// goes out of scope along with the rest of the VM, so the socket is removed as well.
+    /// - `handle`: Handle of the VM.
+    /// - `gateway`: Gateway endpoint of the VM.
     ///
     /// # Returns
     ///
-    /// On success, returns the exit status of the VM. On failure, returns an error describing why
-    /// the VM failed.
+    /// The supervised VM.
     ///
-    async fn wait(self) -> Result<u16> {
-        let wait_result: Result<u16> = self.handle.wait().await;
-        self._gateway_bridge.abort();
-        wait_result
+    fn supervise(handle: StandaloneVmHandle, gateway: Gateway) -> Self {
+        let controller: StandaloneVmController = handle.controller();
+        let (exit_code_tx, exit_code_rx): (
+            watch::Sender<Option<i32>>,
+            watch::Receiver<Option<i32>>,
+        ) = watch::channel(None);
+        let supervisor: JoinHandle<()> =
+            tokio::spawn(report_exit_code(handle.wait(), exit_code_tx));
+        Self {
+            controller,
+            exit_code: exit_code_rx,
+            supervisor,
+            gateway: Some(gateway),
+        }
     }
 
     ///
     /// # Description
     ///
-    /// Aborts the VM along with its gateway bridge, waits for the VM to settle, and then tears it
-    /// down.
+    /// Returns whether the VM still runs.
     ///
-    /// This method takes ownership of the VM, so the path of its gateway endpoint goes out of scope
-    /// when this method completes, which removes the gateway socket.
+    fn is_running(&self) -> bool {
+        // A supervisor that stopped without reporting the exit code no longer supervises any VM.
+        self.exit_code.borrow().is_none() && !self.supervisor.is_finished()
+    }
+
     ///
-    async fn abort_and_wait(self) {
-        self._gateway_bridge.abort();
-        self.handle.abort_and_wait().await;
+    /// # Description
+    ///
+    /// Releases the gateway endpoint of the VM, unless it was released already.
+    ///
+    async fn release_gateway(&mut self) {
+        if let Some(gateway) = self.gateway.take() {
+            gateway.release().await;
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Tears the VM down: aborts it if it still runs, waits for its supervisor to settle, and then
+    /// releases its gateway endpoint, which removes its gateway socket.
+    ///
+    async fn tear_down(mut self) {
+        // Aborting a VM that already exited has no effect.
+        self.controller.abort();
+        if let Err(error) = (&mut self.supervisor).await {
+            warn!("tear_down(): VM supervisor failed (error={error:?})");
+        }
+        self.release_gateway().await;
+    }
+}
+
+impl Gateway {
+    ///
+    /// # Description
+    ///
+    /// Releases the gateway endpoint: stops the bridge task, and then removes the gateway socket on
+    /// Unix.
+    ///
+    /// This method waits for the bridge task to stop, so that the endpoint that the task holds is
+    /// closed by the time it returns, before a NEW request binds another one at the same path.
+    ///
+    async fn release(self) {
+        self.bridge.abort();
+        if let Err(error) = self.bridge.await {
+            if !error.is_cancelled() {
+                warn!("release(): gateway bridge failed (error={error:?})");
+            }
+        }
     }
 }
 
@@ -337,7 +421,7 @@ impl super::HttpClient {
     ///
     /// Channels are created locally and the VM's stdout/stdin are bridged through the
     /// [`StandaloneVmIo`] channels. No system VM, control-plane, or gateway connections are
-    /// established.
+    /// established. The request fails while a VM runs, and it replaces a VM that exited.
     ///
     /// # Parameters
     ///
@@ -355,11 +439,15 @@ impl super::HttpClient {
     ) -> Result<message::NewResponse> {
         trace!("serve_new(): {message:?}");
 
-        let mut guard = state.running_vm.lock().await;
-        if guard.is_some() {
-            let reason: &str = "a VM is already running in standalone mode";
-            error!("serve_new(): {reason}");
-            anyhow::bail!(reason);
+        let mut guard = state.vm.lock().await;
+        if let Some(vm) = guard.as_mut() {
+            if vm.is_running() {
+                let reason: &str = "a VM is already running in standalone mode";
+                error!("serve_new(): {reason}");
+                anyhow::bail!(reason);
+            }
+            // The gateway endpoint of the new VM may be bound at the same path.
+            vm.release_gateway().await;
         }
 
         info!("serve_new(): spawning VM in standalone mode");
@@ -418,11 +506,13 @@ impl super::HttpClient {
         let gateway_bridge: JoinHandle<()> = tokio::spawn(gateway_bridge_task(endpoint, io));
         let gateway_sockaddr: String = gateway_path.as_str().to_string();
 
-        *guard = Some(RunningVm {
+        *guard = Some(StandaloneVm::supervise(
             handle,
-            _gateway_bridge: gateway_bridge,
-            _gateway_path: gateway_path,
-        });
+            Gateway {
+                bridge: gateway_bridge,
+                _path: gateway_path,
+            },
+        ));
 
         Ok(message::NewResponse {
             user_vm_id: STANDALONE_VM_ID,
@@ -433,11 +523,42 @@ impl super::HttpClient {
     ///
     /// # Description
     ///
-    /// Handles a KILL request by waiting for the specified VM to finish.
+    /// Handles a WAIT request by waiting for the VM to exit, without stopping it.
     ///
-    /// The VM is removed from the running registry and its exit status is returned. The I/O
-    /// handler task is also awaited to ensure clean shutdown, and the VM is torn down before its
-    /// exit status is returned, which removes its gateway socket.
+    /// Any number of requests may wait for the VM at the same time, and they all get its exit code.
+    /// Once the VM exited, a WAIT request gets its exit code at once, until a NEW request replaces
+    /// the VM.
+    ///
+    /// # Parameters
+    ///
+    /// - `state`: Shared standalone state.
+    /// - `message`: WAIT message containing the User VM identifier to wait for.
+    ///
+    /// # Returns
+    ///
+    /// On success, returns the VM's exit code. On failure, returns an error if no VM was started,
+    /// if the identifier is not the one of the VM, or if the supervisor of the VM stopped without
+    /// reporting its exit code.
+    ///
+    pub(super) async fn serve_wait(
+        state: Arc<StandaloneState>,
+        message: &message::Wait,
+    ) -> Result<message::WaitResponse> {
+        let exit_code: watch::Receiver<Option<i32>> =
+            Self::exit_code_of(&state, message.user_vm_id).await?;
+        let exit_code: i32 = Self::wait_for_exit(exit_code).await?;
+        debug!("serve_wait(): VM exited (exit_code={exit_code})");
+        Ok(message::WaitResponse { exit_code })
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Handles a KILL request by waiting for the VM to exit, and then releasing its gateway
+    /// endpoint, which removes its gateway socket before the exit code is returned.
+    ///
+    /// The exit code of the VM is kept, so that later WAIT and KILL requests get it as well, until
+    /// a NEW request replaces the VM.
     ///
     /// # Parameters
     ///
@@ -446,33 +567,90 @@ impl super::HttpClient {
     ///
     /// # Returns
     ///
-    /// On success, returns the VM's exit code. On failure, returns an error if the VM was not
-    /// found or if the VM task panicked.
+    /// On success, returns the VM's exit code. On failure, returns an error if no VM was started,
+    /// if the identifier is not the one of the VM, or if the supervisor of the VM stopped without
+    /// reporting its exit code.
     ///
     pub(super) async fn serve_kill(
         state: Arc<StandaloneState>,
-        _message: &message::Kill,
+        message: &message::Kill,
     ) -> Result<message::KillResponse> {
-        let vm: Option<RunningVm> = state.running_vm.lock().await.take();
-        match vm {
-            Some(running) => match running.wait().await {
-                Ok(exit_status) => {
-                    debug!("serve_kill(): VM exited (exit_status={exit_status})");
-                    Ok(message::KillResponse {
-                        exit_code: i32::from(exit_status),
-                    })
-                },
-                Err(error) => {
-                    error!("serve_kill(): VM failed (error={error:?})");
-                    Ok(message::KillResponse { exit_code: -1 })
-                },
-            },
+        let exit_code_rx: watch::Receiver<Option<i32>> =
+            Self::exit_code_of(&state, message.user_vm_id).await?;
+        let exit_code: i32 = Self::wait_for_exit(exit_code_rx.clone()).await?;
+
+        // Release the gateway endpoint of the VM, unless a NEW request replaced the VM meanwhile,
+        // which released it.
+        let mut guard = state.vm.lock().await;
+        if let Some(vm) = guard.as_mut() {
+            if vm.exit_code.same_channel(&exit_code_rx) {
+                vm.release_gateway().await;
+            }
+        }
+        drop(guard);
+
+        debug!("serve_kill(): VM exited (exit_code={exit_code})");
+        Ok(message::KillResponse { exit_code })
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the channel through which the supervisor of the VM reports its exit code.
+    ///
+    /// # Parameters
+    ///
+    /// - `state`: Shared standalone state.
+    /// - `user_vm_id`: Identifier of the VM, as a NEW request returned it.
+    ///
+    /// # Returns
+    ///
+    /// On success, returns the channel of the VM. On failure, returns an error if no VM was
+    /// started, or if `user_vm_id` is not the identifier of the VM.
+    ///
+    async fn exit_code_of(
+        state: &StandaloneState,
+        user_vm_id: UserVmIdentifier,
+    ) -> Result<watch::Receiver<Option<i32>>> {
+        if user_vm_id != STANDALONE_VM_ID {
+            let reason: String = format!("no VM {user_vm_id} in standalone mode");
+            error!("exit_code_of(): {reason}");
+            return Err(anyhow::anyhow!(reason));
+        }
+        match state.vm.lock().await.as_ref() {
+            Some(vm) => Ok(vm.exit_code.clone()),
             None => {
                 let reason: &str = "no VM is running in standalone mode";
-                error!("serve_kill(): {reason}");
+                error!("exit_code_of(): {reason}");
                 Err(anyhow::anyhow!(reason))
             },
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Waits for the supervisor of a VM to report its exit code.
+    ///
+    /// # Parameters
+    ///
+    /// - `exit_code`: Channel through which the supervisor of the VM reports its exit code.
+    ///
+    /// # Returns
+    ///
+    /// On success, returns the exit code of the VM. On failure, returns an error if the supervisor
+    /// stopped without reporting it.
+    ///
+    async fn wait_for_exit(mut exit_code: watch::Receiver<Option<i32>>) -> Result<i32> {
+        let reported: Option<i32> = match exit_code.wait_for(Option::is_some).await {
+            Ok(reported) => *reported,
+            Err(_) => None,
+        };
+        reported.ok_or_else(|| {
+            let reason: &str = "the supervisor of the VM stopped without reporting its exit code";
+            error!("wait_for_exit(): {reason}");
+            anyhow::anyhow!(reason)
+        })
     }
 }
 
@@ -552,6 +730,38 @@ impl Service<Request<Incoming>> for HttpClient {
                         },
                     }
                 },
+                MessageType::Wait => {
+                    let msg: message::Wait = match serde_json::from_slice(&body) {
+                        Ok(msg) => msg,
+                        Err(e) => {
+                            let reason: String = format!(
+                                "failed to deserialize WAIT message (error={e:?}): {body:?}"
+                            );
+                            error!("{reason}");
+                            return Ok(Self::error_response(
+                                StatusCode::BAD_REQUEST,
+                                ErrorCode::InvalidWaitPayload,
+                                reason,
+                            ));
+                        },
+                    };
+
+                    debug!("serving WAIT message:");
+                    debug!("- user vm id: {}", msg.user_vm_id);
+
+                    match Self::serve_wait(state, &msg).await {
+                        Ok(response) => message::MessageResponse::Wait(response),
+                        Err(error) => {
+                            let reason: String = format!("failed to process WAIT request: {error}");
+                            error!("{reason}");
+                            return Ok(Self::error_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                ErrorCode::WaitRequestFailed,
+                                reason,
+                            ));
+                        },
+                    }
+                },
                 MessageType::Kill => {
                     let msg: message::Kill = match serde_json::from_slice(&body) {
                         Ok(msg) => msg,
@@ -595,6 +805,34 @@ impl Service<Request<Incoming>> for HttpClient {
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Supervises a VM: waits for it to exit, and then reports its exit code.
+///
+/// # Parameters
+///
+/// - `wait`: Waits for the VM to exit, and returns the exit status of its guest.
+/// - `exit_code`: Channel through which the exit code of the VM is reported: the exit status of the
+///   guest, or [`VM_FAILURE_EXIT_CODE`] if the VM failed.
+///
+async fn report_exit_code(
+    wait: impl Future<Output = Result<u16>>,
+    exit_code: watch::Sender<Option<i32>>,
+) {
+    let code: i32 = match wait.await {
+        Ok(exit_status) => {
+            debug!("report_exit_code(): VM exited (exit_status={exit_status})");
+            i32::from(exit_status)
+        },
+        Err(error) => {
+            error!("report_exit_code(): VM failed (error={error:?})");
+            VM_FAILURE_EXIT_CODE
+        },
+    };
+    exit_code.send_replace(Some(code));
+}
 
 /// Size of the I/O buffer used by the gateway bridge for reads from the
 /// connected consumer on Unix, where the input direction is a raw byte stream.

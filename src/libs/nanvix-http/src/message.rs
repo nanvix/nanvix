@@ -4,8 +4,8 @@
 //! Messages used in the HTTP API between end-clients and nanvixd.
 //!
 //! This module defines the message types and structures for communication between external
-//! clients and the Nanvix Daemon. It includes messages for creating new sandboxes, killing
-//! existing ones, and their corresponding responses.
+//! clients and the Nanvix Daemon. It includes messages for creating new sandboxes, waiting for
+//! them to exit, killing existing ones, and their corresponding responses.
 
 use ::serde::{
     Deserialize,
@@ -71,6 +71,32 @@ pub struct NewResponse {
 ///
 /// # Description
 ///
+/// Message to wait for a User VM instance to exit, without stopping it.
+///
+/// This message is sent by external clients to learn the exit status of an existing sandbox.
+///
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Wait {
+    /// Unique identifier of the User VM instance to wait for.
+    pub user_vm_id: UserVmIdentifier,
+}
+
+///
+/// # Description
+///
+/// Response to a WAIT message request.
+///
+/// This response is sent once the User VM instance exits.
+///
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WaitResponse {
+    /// Exit status of the User VM instance: the exit status of the guest, or -1 if the VM failed.
+    pub exit_code: i32,
+}
+
+///
+/// # Description
+///
 /// Message to terminate a running User VM instance.
 ///
 /// This message is sent by external clients to request termination of an existing sandbox.
@@ -86,11 +112,11 @@ pub struct Kill {
 ///
 /// Response to a KILL message request.
 ///
-/// This response indicates whether the termination was successful.
+/// This response is sent once the User VM instance exits.
 ///
 #[derive(Debug, Deserialize, Serialize)]
 pub struct KillResponse {
-    /// Exit code: 0 for success, non-zero for failure.
+    /// Exit status of the User VM instance: the exit status of the guest, or -1 if the VM failed.
     pub exit_code: i32,
 }
 
@@ -127,6 +153,10 @@ pub enum ErrorCode {
     InvalidNewPayload,
     /// The daemon failed while processing a valid NEW request.
     NewRequestFailed,
+    /// The provided payload cannot be parsed as a WAIT message.
+    InvalidWaitPayload,
+    /// The daemon failed while processing a valid WAIT request.
+    WaitRequestFailed,
     /// The provided payload cannot be parsed as a KILL message.
     InvalidKillPayload,
     /// The daemon failed while processing a valid KILL request.
@@ -140,6 +170,8 @@ impl ::std::fmt::Display for ErrorCode {
             Self::BodyReadFailed => "BODY_READ_FAILED",
             Self::InvalidNewPayload => "INVALID_NEW_PAYLOAD",
             Self::NewRequestFailed => "NEW_REQUEST_FAILED",
+            Self::InvalidWaitPayload => "INVALID_WAIT_PAYLOAD",
+            Self::WaitRequestFailed => "WAIT_REQUEST_FAILED",
             Self::InvalidKillPayload => "INVALID_KILL_PAYLOAD",
             Self::KillRequestFailed => "KILL_REQUEST_FAILED",
         };
@@ -160,6 +192,8 @@ impl ::std::fmt::Display for ErrorCode {
 pub enum MessageResponse {
     /// Response to a NEW message.
     New(NewResponse),
+    /// Response to a WAIT message.
+    Wait(WaitResponse),
     /// Response to a KILL message.
     Kill(KillResponse),
 }
@@ -176,6 +210,8 @@ pub enum MessageResponse {
 pub enum MessageType {
     /// NEW message type for creating a new sandbox.
     New,
+    /// WAIT message type for waiting for an existing sandbox to exit.
+    Wait,
     /// KILL message type for terminating an existing sandbox.
     Kill,
 }
@@ -184,6 +220,7 @@ impl std::fmt::Display for MessageType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             MessageType::New => write!(f, "NEW"),
+            MessageType::Wait => write!(f, "WAIT"),
             MessageType::Kill => write!(f, "KILL"),
         }
     }
@@ -195,6 +232,7 @@ impl std::str::FromStr for MessageType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
             "new" => Ok(Self::New),
+            "wait" => Ok(Self::Wait),
             "kill" => Ok(Self::Kill),
             _ => Err(()),
         }

@@ -37,6 +37,7 @@ directory. Pass `-bin-dir <dir>` to load it from a different directory.
   - [Starting the Server](#starting-the-server)
   - [Spawning an Application (NEW)](#spawning-an-application-new)
   - [Communicating with an Application](#communicating-with-an-application)
+  - [Waiting for an Application (WAIT)](#waiting-for-an-application-wait)
   - [Killing an Application (KILL)](#killing-an-application-kill)
   - [Shutting Down the Server](#shutting-down-the-server)
   - [HTTP API Reference](#http-api-reference)
@@ -281,6 +282,28 @@ nc -U ${GATEWAY_SOCKADDR}
 echo "Hello World!" | nc -U -q 0 ${GATEWAY_SOCKADDR}
 ```
 
+### Waiting for an Application (WAIT)
+
+Send a `POST` request with `X-NVX-Message-Type: WAIT` to wait for an application to exit, without
+stopping it. `nanvixd` replies once the application exits, with its exit status:
+
+```bash
+WAIT_JSON=$(jq -n \
+    --argjson user_vm_id "${APP_ID}" \
+    '{user_vm_id: $user_vm_id}'
+)
+curl \
+    --silent \
+    --header "Content-Type: application/json" \
+    --header "X-NVX-Message-Type: WAIT" \
+    --request POST \
+    --data "${WAIT_JSON}" \
+    http://${NANVIX_HTTP_ADDR}
+```
+
+`nanvixd` serves connections concurrently, so it keeps serving other requests while a `WAIT` request
+waits.
+
 ### Killing an Application (KILL)
 
 Send a `POST` request with `X-NVX-Message-Type: KILL` to terminate an application:
@@ -303,7 +326,8 @@ curl \
 
 Press `Ctrl-C` in the terminal where `nanvixd` is running, or send it `SIGTERM` (for instance, with
 `kill <pid>`). `nanvixd` shuts down gracefully on `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT`: it
-tears down the running application and removes its gateway socket before it exits. Avoid `SIGKILL`
+closes the connections that it serves, which cancels their in-flight requests, and tears down the
+running application and removes its gateway socket before it exits. Avoid `SIGKILL`
 (`kill -9`), which cannot be handled, and leaves the gateway socket behind.
 
 ### HTTP API Reference
@@ -333,10 +357,35 @@ with `;`. To include a literal `;` in any section, escape it as `\;`.
 
 **Success response (200):**
 
-| Field              | Type    | Description                               |
-| ------------------ | ------- | ----------------------------------------- |
-| `user_vm_id`       | integer | Unique identifier for the application.    |
-| `gateway_sockaddr` | string  | Socket address for the application's I/O. |
+| Field              | Type   | Description                                            |
+| ------------------ | ------ | ------------------------------------------------------ |
+| `user_vm_id`       | object | Identifier of the application, such as `{"value": 1}`. |
+| `gateway_sockaddr` | string | Socket address for the application's I/O.              |
+
+`nanvixd` runs one application at a time: a `NEW` request fails while an application runs, and it
+replaces an application that exited. `WAIT` and `KILL` requests name the application with the
+`user_vm_id` object that `NEW` returns, and they fail for any other identifier.
+
+#### WAIT — Wait for an Application
+
+**Request header:** `X-NVX-Message-Type: WAIT`
+
+**Request body:**
+
+| Field        | Type   | Required | Description                                         |
+| ------------ | ------ | -------- | --------------------------------------------------- |
+| `user_vm_id` | object | yes      | Identifier of the application, as `NEW` returns it. |
+
+**Success response (200):** sent once the application exits.
+
+| Field       | Type    | Description                                                    |
+| ----------- | ------- | -------------------------------------------------------------- |
+| `exit_code` | integer | Exit status of the application, or `-1` if its User VM failed. |
+
+Any number of `WAIT` requests may wait for an application at the same time. Once the application
+exited, `nanvixd` keeps its exit status until a `NEW` request replaces it, so later `WAIT` and `KILL`
+requests reply with it at once. A `WAIT` request leaves the gateway socket of the application in
+place, so that a consumer can still read the output of the application.
 
 #### KILL — Terminate an Application
 
@@ -344,15 +393,17 @@ with `;`. To include a literal `;` in any section, escape it as `\;`.
 
 **Request body:**
 
-| Field        | Type    | Required | Description                    |
-| ------------ | ------- | -------- | ------------------------------ |
-| `user_vm_id` | integer | yes      | Identifier of the application. |
+| Field        | Type   | Required | Description                                         |
+| ------------ | ------ | -------- | --------------------------------------------------- |
+| `user_vm_id` | object | yes      | Identifier of the application, as `NEW` returns it. |
 
 **Success response (200):**
 
-| Field       | Type    | Description                            |
-| ----------- | ------- | -------------------------------------- |
-| `exit_code` | integer | `0` for success, non-zero for failure. |
+| Field       | Type    | Description                                                    |
+| ----------- | ------- | -------------------------------------------------------------- |
+| `exit_code` | integer | Exit status of the application, or `-1` if its User VM failed. |
+
+`nanvixd` removes the gateway socket of the application before it replies.
 
 ### HTTP Error Codes
 
@@ -365,6 +416,8 @@ human-readable `message`. Callers should branch on `code` and relay `message` fo
 | `BODY_READ_FAILED`     | 500         | Could not read the request body.   |
 | `INVALID_NEW_PAYLOAD`  | 400         | Invalid JSON for a `NEW` request.  |
 | `NEW_REQUEST_FAILED`   | 500         | Application creation failed.       |
+| `INVALID_WAIT_PAYLOAD` | 400         | Invalid JSON for a `WAIT` request. |
+| `WAIT_REQUEST_FAILED`  | 500         | No application to wait for.        |
 | `INVALID_KILL_PAYLOAD` | 400         | Invalid JSON for a `KILL` request. |
 | `KILL_REQUEST_FAILED`  | 500         | Application termination failed.    |
 

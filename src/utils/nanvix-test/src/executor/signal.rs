@@ -52,11 +52,6 @@ use ::std::{
 };
 #[cfg(unix)]
 use ::tokio::{
-    io::{
-        AsyncReadExt,
-        AsyncWriteExt,
-    },
-    net::TcpStream,
     task::JoinHandle,
     time::{
         sleep,
@@ -78,23 +73,14 @@ use ::tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 const NANVIXD_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Readiness probe of the Nanvix Daemon, sent on a connection of its own.
+/// Time given to an in-flight KILL request to reach the Nanvix Daemon before the daemon is
+/// signaled.
+///
+/// The Nanvix Daemon serves connections concurrently, so nothing tells from the outside when it
+/// serves the request. If it has not served the request yet when it is signaled, it closes the
+/// connection of the request all the same.
 #[cfg(unix)]
-const READINESS_PROBE: &str = "GET /ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-
-/// Maximum time to wait for the answer to a readiness probe. A Nanvix Daemon that does not answer
-/// in time is deemed busy serving another request.
-#[cfg(unix)]
-const READINESS_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Maximum number of readiness probes sent while waiting for the Nanvix Daemon to serve a KILL
-/// request.
-#[cfg(unix)]
-const READINESS_PROBE_ATTEMPTS_MAX: usize = 100;
-
-/// Delay between readiness probes.
-#[cfg(unix)]
-const READINESS_PROBE_INTERVAL: Duration = Duration::from_millis(10);
+const KILL_IN_FLIGHT_DELAY: Duration = Duration::from_millis(500);
 
 //==================================================================================================
 // Structures
@@ -350,7 +336,13 @@ async fn signal_nanvixd_while_running(
     // exits on its own, so the Nanvix Daemon has to cancel it to shut down.
     let kill_task: Option<JoinHandle<Result<i32>>> = if signal.kill_in_flight {
         let kill_task: JoinHandle<Result<i32>> = user_vm.spawn_kill();
-        wait_until_serving_kill(runner_config.http_endpoint().as_str(), &kill_task).await?;
+        sleep(KILL_IN_FLIGHT_DELAY).await;
+        if kill_task.is_finished() {
+            let reason: String =
+                "KILL request completed before nanvixd was signaled (workload exited?)".to_string();
+            error!("signal_nanvixd_while_running(): {reason}");
+            return Err(::anyhow::anyhow!(reason));
+        }
         Some(kill_task)
     } else {
         None
@@ -399,77 +391,6 @@ async fn signal_nanvixd_while_running(
             Err(::anyhow::anyhow!(reason))
         },
     }
-}
-
-///
-/// # Description
-///
-/// Waits until the Nanvix Daemon serves an in-flight KILL request.
-///
-/// The Nanvix Daemon serves connections one at a time, and a KILL request waits for the workload
-/// to exit, so the daemon stops answering readiness probes once it serves the KILL request.
-///
-/// # Parameters
-///
-/// - `http_endpoint`: Address of the HTTP endpoint of the Nanvix Daemon.
-/// - `kill_task`: Task that sends the KILL request.
-///
-/// # Return Value
-///
-/// Returns `Ok(())` once the Nanvix Daemon stops answering readiness probes; returns an error if
-/// the KILL request completes first, or if the Nanvix Daemon keeps answering readiness probes.
-///
-#[cfg(unix)]
-async fn wait_until_serving_kill(
-    http_endpoint: &str,
-    kill_task: &JoinHandle<Result<i32>>,
-) -> Result<()> {
-    for _ in 0..READINESS_PROBE_ATTEMPTS_MAX {
-        if kill_task.is_finished() {
-            let reason: String =
-                "KILL request completed before nanvixd was signaled (workload exited?)".to_string();
-            error!("wait_until_serving_kill(): {reason}");
-            return Err(::anyhow::anyhow!(reason));
-        }
-        if timeout(READINESS_PROBE_TIMEOUT, probe_readiness(http_endpoint))
-            .await
-            .is_err()
-        {
-            trace!("wait_until_serving_kill(): nanvixd is serving the KILL request");
-            return Ok(());
-        }
-        sleep(READINESS_PROBE_INTERVAL).await;
-    }
-
-    let reason: String = format!(
-        "nanvixd kept answering readiness probes while a KILL request was pending \
-         (attempts={READINESS_PROBE_ATTEMPTS_MAX})"
-    );
-    error!("wait_until_serving_kill(): {reason}");
-    Err(::anyhow::anyhow!(reason))
-}
-
-///
-/// # Description
-///
-/// Sends a readiness probe to the Nanvix Daemon, and reads its answer.
-///
-/// # Parameters
-///
-/// - `http_endpoint`: Address of the HTTP endpoint of the Nanvix Daemon.
-///
-/// # Return Value
-///
-/// Returns `Ok(())` once the Nanvix Daemon answers and closes the connection; returns an error if
-/// the probe cannot be sent or its answer cannot be read.
-///
-#[cfg(unix)]
-async fn probe_readiness(http_endpoint: &str) -> ::std::io::Result<()> {
-    let mut stream: TcpStream = TcpStream::connect(http_endpoint).await?;
-    stream.write_all(READINESS_PROBE.as_bytes()).await?;
-    let mut answer: Vec<u8> = Vec::new();
-    stream.read_to_end(&mut answer).await?;
-    Ok(())
 }
 
 ///

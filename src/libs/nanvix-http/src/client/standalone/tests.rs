@@ -8,6 +8,7 @@ use ::nanvix_sandbox_config::{
 };
 use ::std::path::PathBuf;
 use ::tempfile::TempDir;
+use ::tokio::sync::oneshot;
 
 #[tokio::test]
 async fn gateway_endpoint_path_removes_socket_on_drop() {
@@ -101,4 +102,165 @@ async fn serve_kill_removes_gateway_socket() {
     // be gone by the time the client learns that the VM exited.
     assert!(!gateway_path.exists(), "gateway socket should be removed when KILL completes");
     assert!(!state.has_running_vm().await, "VM should no longer be running");
+}
+
+/// Builds a standalone state whose VMs fail to boot right away, as their kernel does not exist, and
+/// whose gateway endpoint is bound at `gateway_path`.
+fn failing_vm_state(tmp_dir: &TempDir, gateway_path: &::std::path::Path) -> Arc<StandaloneState> {
+    let config: StandaloneConfig = StandaloneConfig::new(
+        tmp_dir
+            .path()
+            .join("missing-kernel.elf")
+            .to_string_lossy()
+            .into_owned(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        NetworkingMode::Disabled,
+        HostFilter::default(),
+        #[cfg(feature = "gdb")]
+        None,
+        Some(gateway_path.to_string_lossy().into_owned()),
+    );
+    Arc::new(StandaloneState::new(config))
+}
+
+/// Builds a NEW message for a program that does not exist.
+fn missing_program(tmp_dir: &TempDir) -> message::New {
+    message::New {
+        tenant_id: "tenant".to_string(),
+        app_name: "app".to_string(),
+        program: tmp_dir
+            .path()
+            .join("program.elf")
+            .to_string_lossy()
+            .into_owned(),
+        program_args: String::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_wait_keeps_vm_until_kill() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temporary directory");
+    let gateway_path: PathBuf = tmp_dir.path().join("gateway.sock");
+    let state: Arc<StandaloneState> = failing_vm_state(&tmp_dir, &gateway_path);
+    let new_response: message::NewResponse =
+        HttpClient::serve_new(state.clone(), &missing_program(&tmp_dir))
+            .await
+            .expect("failed to start VM");
+    let wait_message: message::Wait = message::Wait {
+        user_vm_id: new_response.user_vm_id,
+    };
+
+    // Every WAIT request gets the exit code, and none of them releases the gateway endpoint.
+    for _ in 0..2 {
+        let wait_response: message::WaitResponse =
+            HttpClient::serve_wait(state.clone(), &wait_message)
+                .await
+                .expect("failed to wait for VM");
+        assert_eq!(wait_response.exit_code, -1, "VM without a kernel should fail");
+    }
+    // Requests for another VM fail, and leave this one alone.
+    let other_vm_id: UserVmIdentifier = UserVmIdentifier::new(u32::from(STANDALONE_VM_ID) + 1);
+    let wait_other: message::Wait = message::Wait {
+        user_vm_id: other_vm_id,
+    };
+    assert!(HttpClient::serve_wait(state.clone(), &wait_other)
+        .await
+        .is_err());
+    let kill_other: message::Kill = message::Kill {
+        user_vm_id: other_vm_id,
+    };
+    assert!(HttpClient::serve_kill(state.clone(), &kill_other)
+        .await
+        .is_err());
+    assert!(!state.has_running_vm().await, "VM should no longer be running");
+    assert!(gateway_path.exists(), "gateway socket should outlive the VM until KILL");
+
+    let kill_message: message::Kill = message::Kill {
+        user_vm_id: new_response.user_vm_id,
+    };
+    let kill_response: message::KillResponse = HttpClient::serve_kill(state.clone(), &kill_message)
+        .await
+        .expect("failed to kill VM");
+    assert_eq!(kill_response.exit_code, -1, "KILL should report the exit code of the VM");
+    assert!(!gateway_path.exists(), "gateway socket should be removed when KILL completes");
+
+    // The exit code is kept once the VM exited.
+    let wait_response: message::WaitResponse = HttpClient::serve_wait(state.clone(), &wait_message)
+        .await
+        .expect("failed to wait for VM after KILL");
+    assert_eq!(wait_response.exit_code, -1, "WAIT after KILL should report the exit code");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_new_replaces_exited_vm() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temporary directory");
+    let gateway_path: PathBuf = tmp_dir.path().join("gateway.sock");
+    let state: Arc<StandaloneState> = failing_vm_state(&tmp_dir, &gateway_path);
+    for _ in 0..2 {
+        let new_response: message::NewResponse =
+            HttpClient::serve_new(state.clone(), &missing_program(&tmp_dir))
+                .await
+                .expect("NEW should replace a VM that exited");
+        assert!(gateway_path.exists(), "gateway socket should exist once the VM starts");
+        let wait_message: message::Wait = message::Wait {
+            user_vm_id: new_response.user_vm_id,
+        };
+        let wait_response: message::WaitResponse =
+            HttpClient::serve_wait(state.clone(), &wait_message)
+                .await
+                .expect("failed to wait for VM");
+        assert_eq!(wait_response.exit_code, -1, "VM without a kernel should fail");
+    }
+
+    state.cleanup().await;
+    assert!(!gateway_path.exists(), "gateway socket should be removed by the cleanup");
+}
+
+#[tokio::test]
+async fn serve_wait_fails_without_vm() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temporary directory");
+    let state: Arc<StandaloneState> =
+        failing_vm_state(&tmp_dir, &tmp_dir.path().join("gateway.sock"));
+    let wait_message: message::Wait = message::Wait {
+        user_vm_id: STANDALONE_VM_ID,
+    };
+    assert!(
+        HttpClient::serve_wait(state, &wait_message).await.is_err(),
+        "WAIT should fail when no VM was started"
+    );
+}
+
+#[tokio::test]
+async fn requests_share_exit_code_of_running_vm() {
+    let (exit_tx, exit_rx): (oneshot::Sender<Result<u16>>, oneshot::Receiver<Result<u16>>) =
+        oneshot::channel();
+    let (exit_code_tx, exit_code_rx): (watch::Sender<Option<i32>>, watch::Receiver<Option<i32>>) =
+        watch::channel(None);
+    let wait = async move {
+        exit_rx
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("fake VM vanished")))
+    };
+    let supervisor: JoinHandle<()> = tokio::spawn(report_exit_code(wait, exit_code_tx));
+
+    // Three requests wait for the VM, which still runs. Cancelling one of them, as closing its
+    // connection does, leaves the VM and the other requests alone.
+    let requests: Vec<JoinHandle<Result<i32>>> = (0..3)
+        .map(|_| tokio::spawn(HttpClient::wait_for_exit(exit_code_rx.clone())))
+        .collect();
+    requests[0].abort();
+    ::tokio::task::yield_now().await;
+    assert!(!supervisor.is_finished(), "VM should still be supervised");
+    assert!(exit_tx.send(Ok(3)).is_ok(), "VM should still run");
+    for request in requests.into_iter().skip(1) {
+        let code: i32 = request
+            .await
+            .expect("request task failed")
+            .expect("request failed");
+        assert_eq!(code, 3, "every request should get the exit code of the VM");
+    }
 }
