@@ -71,8 +71,8 @@ use ::tokio::{
 enum ExitCodeRequest {
     /// WAIT request, which waits for the User VM to exit.
     Wait,
-    /// KILL request, which terminates the User VM.
-    Kill,
+    /// KILL request, which terminates the User VM, naming a signal, if any.
+    Kill(Option<u32>),
 }
 
 ///
@@ -363,7 +363,7 @@ impl UserVm {
     ) -> Result<i32> {
         let message_type: MessageType = match request {
             ExitCodeRequest::Wait => MessageType::Wait,
-            ExitCodeRequest::Kill => MessageType::Kill,
+            ExitCodeRequest::Kill(_) => MessageType::Kill,
         };
         trace!("request_exit_code(): user_vm_id={user_vm_id}, message_type={message_type}");
 
@@ -387,7 +387,7 @@ impl UserVm {
         let builder: ::reqwest::RequestBuilder = client.post(request_url.as_str()).headers(headers);
         let builder: ::reqwest::RequestBuilder = match request {
             ExitCodeRequest::Wait => builder.json(&Wait { user_vm_id }),
-            ExitCodeRequest::Kill => builder.json(&Kill { user_vm_id }),
+            ExitCodeRequest::Kill(signal) => builder.json(&Kill { user_vm_id, signal }),
         };
         let http_response: ::reqwest::Response = match builder.send().await {
             Err(error) => {
@@ -408,7 +408,7 @@ impl UserVm {
                     .json::<WaitResponse>()
                     .await
                     .map(|response| response.exit_code),
-                ExitCodeRequest::Kill => http_response
+                ExitCodeRequest::Kill(_) => http_response
                     .json::<KillResponse>()
                     .await
                     .map(|response| response.exit_code),
@@ -452,6 +452,38 @@ impl UserVm {
     ///
     /// # Description
     ///
+    /// Explicitly terminates the User VM and returns the exit code reported by the workload.
+    ///
+    /// This method should be called when the caller needs to validate the exit code. After
+    /// calling this method, the User VM will not be terminated again when dropped.
+    ///
+    /// # Parameters
+    ///
+    /// - `signal`: Signal that the KILL request names, if any.
+    ///
+    /// # Thread Safety
+    ///
+    /// This method requires exclusive access (`&mut self`), which guarantees that `terminate()`
+    /// and `drop()` cannot race. The `terminated` flag is only accessed through mutable references.
+    ///
+    /// # Return Value
+    ///
+    /// Returns the exit code reported by the User VM on success; returns an error if the
+    /// termination request fails.
+    ///
+    pub async fn terminate(&mut self, signal: Option<u32>) -> Result<i32> {
+        let request_url: String = self.request_url.clone();
+        let user_vm_id: UserVmIdentifier = self.user_vm_id;
+        let request: ExitCodeRequest = ExitCodeRequest::Kill(signal);
+        let exit_code: i32 =
+            Self::request_exit_code(request_url, user_vm_id, request, self.cleanup_delay()).await?;
+        self.terminated = true;
+        Ok(exit_code)
+    }
+
+    ///
+    /// # Description
+    ///
     /// Waits for the User VM to exit, and returns the exit code reported by the workload.
     ///
     /// The Nanvix Daemon replies to the WAIT request once the workload exits, without terminating
@@ -487,7 +519,6 @@ impl UserVm {
     /// Returns a handle to the background task, which yields the exit code reported by the User
     /// VM, or an error if the request fails.
     ///
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn spawn_wait(&self) -> JoinHandle<Result<i32>> {
         ::tokio::spawn(Self::request_exit_code(
             self.request_url.clone(),
@@ -506,7 +537,6 @@ impl UserVm {
     /// This method should be called when the User VM is taken down by other means, such as when
     /// the Nanvix Daemon shuts down, after which a request to terminate it would fail.
     ///
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn disown(&mut self) {
         self.terminated = true;
     }
@@ -555,7 +585,7 @@ impl Drop for UserVm {
                 handle.block_on(Self::request_exit_code(
                     request_url,
                     user_vm_id,
-                    ExitCodeRequest::Kill,
+                    ExitCodeRequest::Kill(None),
                     self.cleanup_delay(),
                 ))
             });
@@ -581,7 +611,7 @@ impl Drop for UserVm {
                 Ok(runtime) => match runtime.block_on(Self::request_exit_code(
                     self.request_url.clone(),
                     self.user_vm_id,
-                    ExitCodeRequest::Kill,
+                    ExitCodeRequest::Kill(None),
                     self.cleanup_delay(),
                 )) {
                     Ok(exit_code) if exit_code != 0 => {

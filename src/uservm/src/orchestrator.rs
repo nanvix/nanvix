@@ -24,9 +24,12 @@ use ::std::{
 };
 use ::tokio::{
     select,
-    sync::mpsc::{
-        Receiver,
-        Sender,
+    sync::{
+        mpsc::{
+            Receiver,
+            Sender,
+        },
+        oneshot,
     },
     task::JoinHandle,
     time::{
@@ -141,7 +144,6 @@ enum State {
 ///
 /// Control commands from the I/O handler to the VMM.
 ///
-#[derive(PartialEq)]
 pub enum IoControlCommand {
     _StartMicroVm,
     _LoadSnapshotAndRun,
@@ -151,6 +153,10 @@ pub enum IoControlCommand {
     /// System calls were flushed for the pause attempt with the given identifier.
     SystemCallFlushed(u64),
     Shutdown,
+    /// Shuts the MicroVM down, as `Shutdown` does, once the request is acknowledged through the
+    /// channel. Only a running orchestrator acknowledges it: once the MicroVM shuts down, the
+    /// request is dropped unacknowledged.
+    Stop(oneshot::Sender<()>),
 }
 
 ///
@@ -568,6 +574,12 @@ impl Orchestrator {
 
                 // After requesting vCPU shutdown, continue processing messages until the vCPU
                 // thread confirms that it stopped.
+                self.start_shutdown().await;
+                Ok(Continue(()))
+            },
+            IoControlCommand::Stop(acknowledgment) => {
+                debug!("handle_io_control_command(): received stop command");
+                let _ = acknowledgment.send(());
                 self.start_shutdown().await;
                 Ok(Continue(()))
             },

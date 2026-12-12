@@ -39,8 +39,22 @@ use ::std::{
         UNIX_EPOCH,
     },
 };
-use ::tokio::time::timeout;
+use ::tokio::{
+    task::JoinHandle,
+    time::timeout,
+};
 use ::tokio_util::sync::CancellationToken;
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Maximum time for a KILL request to stop a workload, and for a pending WAIT request to complete
+/// after that.
+///
+/// The Nanvix Daemon stops the workload at once. This limit is far larger, to absorb slow hosts,
+/// while still catching a KILL request that waits for a workload that never exits on its own.
+const KILL_TIMEOUT: Duration = Duration::from_secs(30);
 
 //==================================================================================================
 // Standalone Functions
@@ -56,6 +70,8 @@ use ::tokio_util::sync::CancellationToken;
 /// - `runner_config`: Configuration required to spawn the Nanvix Daemon and User VMs.
 /// - `iterations`: Number of times the start/run/stop cycle should execute.
 /// - `workload`: Metadata that describes the workload path, arguments, and expectations.
+/// - `kill_signal`: Signal of the KILL request that stops the workload once it produced its
+///   expected output, if the workload is stopped instead of awaited (see [`kill_workload`]).
 /// - `log_layout`: Layout that controls how runner/program logs are timestamped and stored.
 /// - `extra_nanvixd_args`: Command-line arguments passed directly to nanvixd.
 ///
@@ -69,6 +85,7 @@ pub(crate) async fn test_with_http_executor(
     runner_config: &RunnerConfig,
     iterations: usize,
     workload: WorkloadSpec<'_>,
+    kill_signal: Option<u32>,
     log_layout: &TestLogLayout,
     extra_nanvixd_args: &[String],
     cancellation_token: CancellationToken,
@@ -145,7 +162,11 @@ pub(crate) async fn test_with_http_executor(
                         send_payload(&mut user_vm, payload.as_slice()).await?;
                     }
 
-                    close_gateway_input(&mut user_vm).await?;
+                    // A workload that is stopped keeps its input open, so that a workload that reads
+                    // its input until the end keeps running.
+                    if kill_signal.is_none() {
+                        close_gateway_input(&mut user_vm).await?;
+                    }
 
                     let expected_pattern: Option<&[u8]> = workload.expected_output().and_then(|value| {
                         if value.is_empty() {
@@ -172,8 +193,11 @@ pub(crate) async fn test_with_http_executor(
                     }
                     log_layout.persist_program_output(iteration, payload.as_slice())?;
 
-                    // Wait for the User VM to exit, to get the exit code.
-                    let exit_code: i32 = user_vm.wait().await?;
+                    // Stop the User VM, or wait for it to exit, to get the exit code.
+                    let exit_code: i32 = match kill_signal {
+                        Some(signal) => kill_workload(&mut user_vm, signal).await?,
+                        None => user_vm.wait().await?,
+                    };
 
                     // Validate exit code.
                     if exit_code != workload.expected_exit_code() {
@@ -198,6 +222,46 @@ pub(crate) async fn test_with_http_executor(
             error!("test_with_http_executor(): cancellation requested");
             Err(::anyhow::anyhow!("cancelled"))
         }
+    }
+}
+
+///
+/// # Description
+///
+/// Stops a workload with a KILL request, while a WAIT request waits for it, as the containerd shim
+/// does to learn the exit code of the workload.
+///
+/// # Parameters
+///
+/// - `user_vm`: Handle to the User VM that runs the workload.
+/// - `signal`: Signal that the KILL request names.
+///
+/// # Return Value
+///
+/// Returns the exit code that both requests report; returns an error when a request fails, does
+/// not complete within [`KILL_TIMEOUT`], or when the requests report different exit codes.
+///
+async fn kill_workload(user_vm: &mut UserVm, signal: u32) -> Result<i32> {
+    let wait_task: JoinHandle<Result<i32>> = user_vm.spawn_wait();
+    let killed: Result<Result<i32>, _> =
+        timeout(KILL_TIMEOUT, user_vm.terminate(Some(signal))).await;
+    let waited: Result<Result<Result<i32>, _>, _> = timeout(KILL_TIMEOUT, wait_task).await;
+    match (killed, waited) {
+        (Ok(Ok(exit_code)), Ok(Ok(Ok(wait_exit_code)))) if exit_code == wait_exit_code => {
+            Ok(exit_code)
+        },
+        (killed, waited) => {
+            // Dropping the handle would send another KILL request, which may never get a reply
+            // either: leave the User VM to the Nanvix Daemon, which tears it down when it exits.
+            user_vm.disown();
+            let reason: String = format!(
+                "KILL request did not stop the workload, or the WAIT request did not report the \
+                 same exit code, within {KILL_TIMEOUT:?} (signal={signal}, kill={killed:?}, \
+                 wait={waited:?})"
+            );
+            error!("kill_workload(): {reason}");
+            Err(::anyhow::anyhow!(reason))
+        },
     }
 }
 

@@ -242,6 +242,35 @@ signal = "SIGTERM"
 wait_in_flight = true
 
 #===================================================================================================
+# KILL Tests
+#===================================================================================================
+
+# Each test stops a workload that never exits on its own with a KILL request naming kill_signal,
+# while a WAIT request waits for it, as the containerd shim does: nanvixd must stop the workload at
+# once, and both requests must report exit code 128 + the signal. The echo workload keeps running
+# after it echoes the input, waiting for more input that never arrives.
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "http"
+name = "http/kill-SIGTERM"
+program = "./bin/echo-rust-nostd.initrd"
+input = "hello world!\n"
+expected_output = "hello world!"
+kill_signal = 15
+expected_exit_code = 143
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "http"
+name = "http/kill-SIGKILL"
+program = "./bin/echo-rust-nostd.initrd"
+input = "hello world!\n"
+expected_output = "hello world!"
+kill_signal = 9
+expected_exit_code = 137
+
+#===================================================================================================
 # Terminal Executor Tests (Interactive Mode)
 #===================================================================================================
 
