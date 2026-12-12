@@ -9,7 +9,8 @@
 //!
 //! In standalone mode, `nanvixd` runs in HTTP mode as a long-lived server.
 //! The shim spawns `nanvixd -http-addr <addr>` during `prepare()`, then uses the
-//! HTTP API to spawn (`NEW`) and kill (`KILL`) applications during `start()` and `kill()`.
+//! HTTP API to spawn (`NEW`) applications and wait for them (`WAIT`) during `start()`,
+//! and to kill (`KILL`) them during `kill()` and `cleanup()`.
 //!
 //! ## Architecture
 //!
@@ -17,6 +18,7 @@
 //! containerd ──ttrpc──▶ shim ──HTTP──▶ nanvixd (HTTP mode)
 //!                        │                 │
 //!                        │   POST NEW      │  spawns VM with initrd + ramfs
+//!                        │   POST WAIT     │  waits for VM to exit
 //!                        │   POST KILL     │  kills VM
 //!                        │                 │
 //! ```
@@ -70,11 +72,15 @@ use crate::process::NanvixProcess;
 const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:0";
 
 /// Time within which an exchange with nanvixd must complete: connecting to it, sending the request,
-/// and receiving the reply. As nanvixd replies to the KILL request that takes the VM only once the
-/// VM exits, it bounds only connecting and sending for a KILL request, whose reply may take
-/// arbitrarily long, and `kill()` stops waiting for that reply after it (see [`HttpTimeout`] and
+/// and receiving the reply. As nanvixd replies to the WAIT request only once the VM exits, it bounds
+/// only connecting and sending for WAIT and KILL requests, whose replies may take arbitrarily long,
+/// and `kill()` stops waiting for the reply to its KILL request after it (see [`HttpTimeout`] and
 /// [`KillRequest::send_within()`]).
 const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Time within which nanvixd must reply to the KILL request with which `cleanup()` releases the
+/// gateway endpoint of the VM, before it kills nanvixd.
+const CLEANUP_KILL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Timeout for waiting for nanvixd HTTP server to become ready (in seconds).
 const SERVER_READY_TIMEOUT_SECS: u64 = 30;
@@ -123,24 +129,22 @@ struct PreparedSandbox {
 
 /// Exit status of the workload, as the shim collects it from nanvixd.
 ///
-/// nanvixd replies with the exit status of the guest only to the KILL request that takes the VM, and
-/// rejects the other ones. The exit status of the workload is thus known once nanvixd replies with
-/// the exit status of the guest, or once that one is lost: a KILL request was rejected or failed, or
-/// nanvixd exited, and no KILL request is in flight that could still take the VM. It is then
-/// [`UNKNOWN_EXIT_STATUS`]. A KILL request that nanvixd rejects while another one waits for the VM
-/// thus leaves the exit status unknown. KILL requests end once the VM or nanvixd exits, so the exit
-/// status is then known, and it never changes afterwards.
+/// nanvixd replies to the WAIT request of `start()` and to the KILL request of `kill()` once the VM
+/// exits, with its exit status. The exit status of the workload is thus known once nanvixd replies
+/// to one of them, or once it is lost: a request was rejected or failed, or nanvixd exited, and no
+/// request is in flight that could still get it. It is then [`UNKNOWN_EXIT_STATUS`]. Requests end
+/// once the VM or nanvixd exits, so the exit status is then known, and it never changes afterwards.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct ExitState {
     /// Exit status of the workload, once known.
     exit_status: Option<u32>,
-    /// Number of KILL requests in flight (see [`KillRequest`]).
+    /// Number of WAIT and KILL requests in flight (see [`KillRequest`]).
     pending: usize,
-    /// Whether a KILL request was rejected or failed, or nanvixd exited.
+    /// Whether a request was rejected or failed, or nanvixd exited.
     failed: bool,
 }
 
-/// KILL request in flight, which may take the VM (see [`ExitState`]).
+/// WAIT or KILL request in flight, which may get the exit status of the guest (see [`ExitState`]).
 ///
 /// It is in flight from its creation until it is dropped: once it gets the reply of nanvixd, or once
 /// it fails or the task that sends it is cancelled, which count as failures.
@@ -150,6 +154,15 @@ struct KillRequest {
     guest_exit_status: Option<u32>,
 }
 
+/// Request for the exit status of the guest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitRequest {
+    /// WAIT request, which waits for the VM to exit.
+    Wait,
+    /// KILL request, which terminates the VM.
+    Kill,
+}
+
 /// Bound on an exchange with nanvixd (see [`http_request()`]).
 #[derive(Debug, Clone, Copy)]
 enum HttpTimeout {
@@ -157,8 +170,7 @@ enum HttpTimeout {
     /// duration.
     Exchange(Duration),
     /// Connecting to nanvixd and sending the request must complete within the duration, but the
-    /// reply may take arbitrarily long: nanvixd replies to the KILL request that takes the VM only
-    /// once the VM exits.
+    /// reply may take arbitrarily long: nanvixd replies to a WAIT request only once the VM exits.
     Request(Duration),
 }
 
@@ -520,23 +532,20 @@ impl WorkloadRuntime for StandaloneRuntime {
 
         // Spawn a background task that waits for the application to exit.
         //
-        // The nanvixd HTTP API's KILL request blocks until the application exits and
-        // returns its exit code. We send KILL in the background; when the app finishes
-        // naturally, KILL returns immediately with the exit code. If kill() sends its KILL
-        // request first, nanvixd rejects this one, and kill() gets the exit code. This KILL
-        // request is in flight before kill() can send one, so that the rejection of either
-        // leaves the exit status unknown while the other waits for the VM (see ExitState).
-        // As the application may run arbitrarily long, no timeout bounds the reply.
+        // nanvixd replies to the WAIT request once the application exits, with its exit status.
+        // This request is in flight before kill() can send its own, so that the failure of either
+        // leaves the exit status unknown while the other is still in flight (see ExitState). As the
+        // application may run arbitrarily long, no timeout bounds the reply.
         let collector: KillRequest = KillRequest::new(&self.exit_result);
         *self.user_vm_id.lock().await = Some(vm_id);
 
         let id_clone = self.id.clone();
         let addr_clone = http_addr.clone();
         tokio::spawn(async move {
-            // Give the app a moment to start before sending KILL.
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             // A failure is logged, and recorded when the request is dropped (see ExitState).
-            let _ = collector.send(&id_clone, &addr_clone, vm_id).await;
+            let _ = collector
+                .send(&id_clone, &addr_clone, vm_id, ExitRequest::Wait)
+                .await;
         });
 
         // Return the daemon PID as the task PID.
@@ -558,11 +567,9 @@ impl WorkloadRuntime for StandaloneRuntime {
         let vm_id = *self.user_vm_id.lock().await;
 
         if let (Some(addr), Some(id)) = (http_addr, vm_id) {
-            // nanvixd rejects this KILL request if the one of start() took the VM, which is not a
-            // failure. But nanvixd serves one connection at a time, and the KILL request of
-            // start() holds it until the VM exits: fail if nanvixd does not reply in time, instead
-            // of waiting for the VM. The request itself keeps waiting, as it may have taken the
-            // VM, if kill() sent it before start() sent its own.
+            // nanvixd replies to this KILL request once the VM exits, as to the WAIT request of
+            // start(): fail if nanvixd does not reply in time, instead of waiting for the VM. The
+            // request itself keeps waiting, as it may still get the exit status of the guest.
             KillRequest::new(&self.exit_result)
                 .send_within(&self.id, &addr, id, HTTP_TIMEOUT)
                 .await?;
@@ -593,6 +600,18 @@ impl WorkloadRuntime for StandaloneRuntime {
 
     async fn cleanup(&self) -> anyhow::Result<()> {
         log::info!("[{}] cleaning up standalone sandbox", self.id);
+
+        // Release the gateway endpoint of the VM, which the WAIT request of start() leaves in
+        // place, before killing nanvixd, which then could not remove its socket file.
+        let http_addr = self.http_addr.lock().await.clone();
+        let vm_id = *self.user_vm_id.lock().await;
+        if let (Some(addr), Some(id)) = (http_addr, vm_id) {
+            let (message_type, body): (&str, String) = exit_request(id, ExitRequest::Kill);
+            let timeout: HttpTimeout = HttpTimeout::Exchange(CLEANUP_KILL_TIMEOUT);
+            if let Err(e) = http_request(&addr, message_type, &body, timeout).await {
+                log::warn!("[{}] failed to release the gateway of the VM: {:#}", self.id, e);
+            }
+        }
 
         // Kill daemon if still running.
         {
@@ -659,13 +678,13 @@ impl ExitState {
         self.exit_status
     }
 
-    /// Record that a KILL request is in flight.
+    /// Record that a WAIT or KILL request is in flight.
     fn kill_started(&mut self) {
         self.pending += 1;
     }
 
-    /// Record that a KILL request ended, with the exit status of the guest if nanvixd replied with
-    /// it, or with `None` if nanvixd rejected it or could not be reached.
+    /// Record that a WAIT or KILL request ended, with the exit status of the guest if nanvixd
+    /// replied with it, or with `None` if nanvixd rejected it or could not be reached.
     fn kill_ended(&mut self, guest_exit_status: Option<u32>) {
         self.pending = self.pending.saturating_sub(1);
         match guest_exit_status {
@@ -690,7 +709,7 @@ impl ExitState {
 }
 
 impl KillRequest {
-    /// Record a KILL request in flight.
+    /// Record a WAIT or KILL request in flight.
     fn new(exit_state: &watch::Sender<ExitState>) -> Self {
         exit_state.send_modify(ExitState::kill_started);
         Self {
@@ -699,23 +718,30 @@ impl KillRequest {
         }
     }
 
-    /// Send the KILL request for a User VM to nanvixd, and wait for its reply, which may take
-    /// arbitrarily long (see [`kill_vm()`]). Dropping the request then records how it ended.
+    /// Send the WAIT or KILL request for a User VM to nanvixd, and wait for its reply, which may take
+    /// arbitrarily long (see [`request_exit_status()`]). Dropping the request then records how it
+    /// ended.
     ///
     /// # Errors
     ///
     /// Fails if nanvixd cannot be reached, if the connection fails, or if nanvixd closes the
     /// connection without replying. nanvixd rejecting the request is not a failure.
-    async fn send(mut self, id: &str, addr: &str, vm_id: u64) -> anyhow::Result<()> {
-        self.guest_exit_status = kill_vm(id, addr, vm_id).await?;
+    async fn send(
+        mut self,
+        id: &str,
+        addr: &str,
+        vm_id: u64,
+        request: ExitRequest,
+    ) -> anyhow::Result<()> {
+        self.guest_exit_status = request_exit_status(id, addr, vm_id, request).await?;
         Ok(())
     }
 
     /// Send the KILL request for a User VM to nanvixd from a background task, and wait at most
     /// `timeout` for it to end (see [`KillRequest::send()`]).
     ///
-    /// The request outlives the wait: if nanvixd gave it the VM, only it can get the exit status of
-    /// the guest, once the VM exits (see [`ExitState`]).
+    /// The request outlives the wait, as it may still get the exit status of the guest, once the VM
+    /// exits (see [`ExitState`]).
     ///
     /// # Errors
     ///
@@ -728,8 +754,9 @@ impl KillRequest {
         timeout: Duration,
     ) -> anyhow::Result<()> {
         let (task_id, task_addr): (String, String) = (id.to_string(), addr.to_string());
+        let kill: ExitRequest = ExitRequest::Kill;
         let request: tokio::task::JoinHandle<anyhow::Result<()>> =
-            tokio::spawn(async move { self.send(&task_id, &task_addr, vm_id).await });
+            tokio::spawn(async move { self.send(&task_id, &task_addr, vm_id, kill).await });
 
         match tokio::time::timeout(timeout, request).await {
             Ok(Ok(result)) => result,
@@ -864,34 +891,42 @@ fn parse_http_response(response: &str) -> (bool, &str) {
     (ok, &response[body_start..])
 }
 
-/// Send a KILL request for a User VM to nanvixd, which replies once the VM exits, and return the
-/// exit status of the guest from its reply (see [`kill_exit_status`]). Connecting and sending the
-/// request must complete within [`HTTP_TIMEOUT`], but the reply may take arbitrarily long.
+/// Send a WAIT or KILL request for a User VM to nanvixd, which replies once the VM exits, and return
+/// the exit status of the guest from its reply (see [`kill_exit_status`]). Connecting and sending
+/// the request must complete within [`HTTP_TIMEOUT`], but the reply may take arbitrarily long.
 ///
 /// # Errors
 ///
 /// Fails if nanvixd cannot be reached, if the connection fails (see [`http_request()`]), or if
 /// nanvixd closes the connection without replying. nanvixd rejecting the request is not a failure.
-async fn kill_vm(id: &str, addr: &str, vm_id: u64) -> anyhow::Result<Option<u32>> {
-    let kill_body: String = serde_json::json!({ "user_vm_id": { "value": vm_id } }).to_string();
+async fn request_exit_status(
+    id: &str,
+    addr: &str,
+    vm_id: u64,
+    request: ExitRequest,
+) -> anyhow::Result<Option<u32>> {
+    let (message_type, body): (&str, String) = exit_request(vm_id, request);
     let timeout: HttpTimeout = HttpTimeout::Request(HTTP_TIMEOUT);
-    let response: String = match http_request(addr, "KILL", &kill_body, timeout).await {
+    let response: String = match http_request(addr, message_type, &body, timeout).await {
         Ok(response) => response,
         Err(e) => {
-            log::warn!("[{}] KILL request failed: {}", id, e);
+            log::warn!("[{}] {} request failed: {}", id, message_type, e);
             return Err(e);
         },
     };
     if response.is_empty() {
-        log::warn!("[{}] nanvixd at {} closed the KILL request without replying", id, addr);
-        anyhow::bail!("nanvixd at {} closed the KILL request without replying", addr);
+        let reason: String =
+            format!("nanvixd at {} closed the {} request without replying", addr, message_type);
+        log::warn!("[{}] {}", id, reason);
+        anyhow::bail!(reason);
     }
 
     let guest_exit_status: Option<u32> = kill_exit_status(&response);
     let (_, response_body) = parse_http_response(&response);
     log::info!(
-        "[{}] KILL response: {} (exit status of the guest: {:?})",
+        "[{}] {} response: {} (exit status of the guest: {:?})",
         id,
+        message_type,
         response_body.trim(),
         guest_exit_status
     );
@@ -899,11 +934,21 @@ async fn kill_vm(id: &str, addr: &str, vm_id: u64) -> anyhow::Result<Option<u32>
     Ok(guest_exit_status)
 }
 
-/// Return the exit status of the guest from the raw reply of nanvixd to a KILL request, or `None` if
-/// nanvixd rejected the request or did not reply.
+/// Return the message type and the body of a WAIT or KILL request for a User VM.
+fn exit_request(vm_id: u64, request: ExitRequest) -> (&'static str, String) {
+    let body: serde_json::Value = serde_json::json!({ "user_vm_id": { "value": vm_id } });
+    match request {
+        ExitRequest::Wait => ("WAIT", body.to_string()),
+        ExitRequest::Kill => ("KILL", body.to_string()),
+    }
+}
+
+/// Return the exit status of the guest from the raw reply of nanvixd to a WAIT or KILL request, or
+/// `None` if nanvixd rejected the request or did not reply.
 ///
-/// nanvixd replies to the KILL request that takes the VM with the exit status of the guest, or with
-/// a negative exit code if the VM failed, and rejects the other KILL requests with an error status.
+/// nanvixd replies to these requests once the VM exits, with the exit status of the guest, or a
+/// negative exit code if the VM failed, and it rejects them with an error status, for example when
+/// no VM was started.
 /// A failed VM, a body that is not JSON, and a body without an exit code leave the exit status of
 /// the guest unknown: they yield [`UNKNOWN_EXIT_STATUS`], so that a failure is never reported as a
 /// success.

@@ -33,6 +33,8 @@ use ::nanvix::http::message::{
     MessageType,
     New,
     NewResponse,
+    Wait,
+    WaitResponse,
 };
 #[cfg(unix)]
 use ::nanvix::syscomm::{
@@ -126,7 +128,7 @@ const COLD_START_PAYLOAD: &[u8] = b"hello";
 struct NanvixdSession {
     /// Running `nanvixd` process.
     child: Child,
-    /// HTTP endpoint used for NEW and KILL requests.
+    /// HTTP endpoint used for NEW, WAIT, and KILL requests.
     request_url: String,
     /// HTTP client configured without connection pooling.
     client: Client,
@@ -275,15 +277,17 @@ impl NanvixdSession {
         }
     }
 
-    /// Closes one gateway input stream and waits for its User VM to exit.
+    /// Closes one gateway input stream, waits for its User VM to exit, and then releases the gateway
+    /// endpoint of the User VM, which the WAIT request leaves in place, with a KILL request: the
+    /// next NEW request would release it otherwise, within the time that it measures.
     async fn terminate_vm(&self, mut session: GatewaySession) -> Result<()> {
         let shutdown_result: Result<()> = session
             .stream
             .shutdown_write()
             .await
             .map_err(::anyhow::Error::from);
-        let kill_result: Result<()> =
-            self.kill_vm(session.response.user_vm_id)
+        let wait_result: Result<()> =
+            self.wait_vm(session.response.user_vm_id)
                 .await
                 .and_then(|exit_code| {
                     if exit_code == 0 {
@@ -292,8 +296,32 @@ impl NanvixdSession {
                         anyhow::bail!("gateway User VM exited with status {exit_code}")
                     }
                 });
+        let kill_result: Result<()> = self.kill_vm(session.response.user_vm_id).await.map(|_| ());
 
-        combine_results(shutdown_result, kill_result)
+        combine_results(combine_results(shutdown_result, wait_result), kill_result)
+    }
+
+    /// Sends a WAIT request, which nanvixd answers once the User VM exits, and returns the User VM
+    /// exit code.
+    async fn wait_vm(&self, user_vm_id: ::user_vm_api::UserVmIdentifier) -> Result<i32> {
+        let message: Wait = Wait { user_vm_id };
+        let response: ::reqwest::Response = self
+            .client
+            .post(&self.request_url)
+            .headers(message_headers(MessageType::Wait)?)
+            .json(&message)
+            .send()
+            .await?;
+        let status: StatusCode = response.status();
+        if !status.is_success() {
+            anyhow::bail!(
+                "nanvixd rejected WAIT request: {}",
+                response_error(response, status).await
+            );
+        }
+        let response: WaitResponse = response.json().await?;
+
+        Ok(response.exit_code)
     }
 
     /// Sends a KILL request and returns the User VM exit code.
