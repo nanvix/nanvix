@@ -13,6 +13,7 @@ use ::arch::mem::{
     PAGE_ALIGNMENT,
     PAGE_SIZE,
 };
+use ::core::iter::Peekable;
 use ::sys::{
     error::{
         Error,
@@ -189,11 +190,11 @@ pub(crate) fn remove_range<S: Segment>(
 ///
 /// # Description
 ///
-/// Unmaps the pages of a range that are still mapped, when the pages of the range were being
-/// unmapped from the lowest one up, as `MemorySegment::unmap()` does, and the unmapping stopped
-/// part-way, for example because the thread that ran it does not exist in the child of `fork()`.
-/// The pages that are still mapped are then the highest ones of the range, so they are unmapped
-/// from the highest one down, until a page that is not mapped.
+/// Unmaps the pages of a range that are still mapped, when those are its highest ones, because the
+/// pages of the range were being unmapped from the lowest one up, as `MemorySegment::unmap()` does,
+/// or were being mapped all at once, and the operation stopped part-way, for example because the
+/// thread that ran it does not exist in the child of `fork()`. The pages are unmapped from the
+/// highest one down, until a page that is not mapped.
 ///
 /// # Parameters
 ///
@@ -222,6 +223,76 @@ pub(crate) fn unmap_remaining_pages(
     }
 
     unmapped
+}
+
+///
+/// # Description
+///
+/// Merges ranges that are adjacent, so that each run of adjacent ranges is handled at once.
+///
+/// # Parameters
+///
+/// - `ranges`: Base address and size of the ranges, in ascending address order, which do not
+///   overlap.
+///
+/// # Returns
+///
+/// An iterator over the base address and size of the runs of adjacent ranges, in ascending address
+/// order.
+///
+pub(crate) fn merge_adjacent<I: IntoIterator<Item = (VirtualAddress, usize)>>(
+    ranges: I,
+) -> impl Iterator<Item = (VirtualAddress, usize)> {
+    let mut ranges: Peekable<I::IntoIter> = ranges.into_iter().peekable();
+    ::core::iter::from_fn(move || {
+        let (base, mut size): (VirtualAddress, usize) = ranges.next()?;
+        while let Some((_, next_size)) = ranges.next_if(|(next, _)| {
+            base.into_raw_value().checked_add(size) == Some(next.into_raw_value())
+        }) {
+            size += next_size;
+        }
+        Some((base, size))
+    })
+}
+
+///
+/// # Description
+///
+/// Splits a range into pieces that cover it, so that while each run of mapped pages of the range is
+/// unmapped from its lowest page up, the pages of each piece that are still mapped are its highest
+/// ones, as [`unmap_remaining_pages()`] requires. Each run ends a piece, which starts where the
+/// previous piece ends, so that it also covers the pages right below the run that no run holds. The
+/// pages above the last run, which no run holds, make the last piece.
+///
+/// # Parameters
+///
+/// - `pieces`: Vector to which the base address and size of each piece are pushed, in ascending
+///   address order. It receives at most one more piece than there are runs.
+/// - `base`: Page-aligned base address of the range.
+/// - `size`: Size of the range in bytes, which is a multiple of the page size.
+/// - `runs`: Base address and size of the runs of mapped pages of the range, in ascending address
+///   order. The parts of a run that lie past the end of the range, or below the end of the previous
+///   run, are skipped.
+///
+#[cfg(any(feature = "dlfcn", test))]
+pub(crate) fn push_pieces(
+    pieces: &mut Vec<(VirtualAddress, usize)>,
+    base: VirtualAddress,
+    size: usize,
+    runs: impl IntoIterator<Item = (VirtualAddress, usize)>,
+) {
+    let end: usize = base.into_raw_value().saturating_add(size);
+    let mut start: usize = base.into_raw_value();
+    for (run_base, run_size) in runs {
+        let run_end: usize = run_base.into_raw_value().saturating_add(run_size).min(end);
+        if run_end > start {
+            pieces.push((VirtualAddress::from_raw_value(start), run_end - start));
+            start = run_end;
+        }
+    }
+    if start < end {
+        pieces.push((VirtualAddress::from_raw_value(start), end - start));
+    }
 }
 
 ///

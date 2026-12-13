@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 use super::{
+    merge_adjacent,
+    push_pieces,
     remove_range,
     split_capacities,
     split_range,
@@ -255,4 +257,98 @@ fn unmap_remaining_pages_reports_page_that_stays_mapped() {
     assert!(!unmapped, "a page that stays mapped is not reported");
     assert_eq!(calls, [3, 2, 1, 0]);
     assert_eq!(remaining, [2]);
+}
+
+/// Returns the pieces, as runs of pages, of a range of `count` pages from page `first` that holds
+/// some runs of mapped pages.
+fn pieces(first: usize, count: usize, runs: Layout) -> Vec<(usize, usize)> {
+    let mut pieces: Vec<(VirtualAddress, usize)> = Vec::new();
+    push_pieces(
+        &mut pieces,
+        page(first),
+        count * PAGE_SIZE,
+        runs.iter()
+            .map(|&(run_first, run_count)| (page(run_first), run_count * PAGE_SIZE)),
+    );
+    pieces
+        .iter()
+        .map(|(base, size)| (base.into_raw_value() / PAGE_SIZE, size / PAGE_SIZE))
+        .collect()
+}
+
+/// The pieces of a range cover it, each run of pages ends one, and the pages above the last run
+/// make the last one.
+#[test]
+fn push_pieces_covers_range() {
+    // First page and number of pages of the range, runs, and expected pieces.
+    let cases: [(usize, usize, Layout, Layout); 5] = [
+        // Runs that cover the range.
+        (1, 4, &[(1, 2), (3, 2)], &[(1, 2), (3, 2)]),
+        // Pages below, between, and above the runs.
+        (0, 10, &[(1, 2), (5, 1)], &[(0, 3), (3, 3), (6, 4)]),
+        // No run.
+        (2, 3, &[], &[(2, 3)]),
+        // A run past the end of the range.
+        (0, 4, &[(2, 4)], &[(0, 4)]),
+        // Runs below the end of the previous one.
+        (0, 6, &[(0, 3), (1, 1), (2, 2)], &[(0, 3), (3, 1), (4, 2)]),
+    ];
+
+    for (first, count, runs, expected) in cases {
+        let pieces: Vec<(usize, usize)> = pieces(first, count, runs);
+        assert_eq!(pieces, expected, "pieces of {count} pages from {first} with runs {runs:?}");
+    }
+}
+
+/// Whatever pages of its runs were unmapped, each from its lowest page up, unmapping the remaining
+/// pages of each piece of a range leaves no page mapped.
+#[test]
+fn push_pieces_lets_remaining_pages_be_unmapped() {
+    // Runs of pages 1 to 3 and 6 to 7 of a range of 10 pages, and pages that are still mapped.
+    let runs: Layout = &[(1, 3), (6, 2)];
+    let cases: [&[usize]; 5] = [&[1, 2, 3, 6, 7], &[2, 3, 6, 7], &[6, 7], &[7], &[]];
+
+    for mapped in cases {
+        let mut remaining: Vec<usize> = mapped.to_vec();
+        for (first, count) in pieces(0, 10, runs) {
+            let unmapped: bool = unmap_remaining_pages(page(first), count * PAGE_SIZE, |address| {
+                let number: usize = address.into_raw_value() / PAGE_SIZE;
+                match remaining
+                    .iter()
+                    .position(|&mapped_page| mapped_page == number)
+                {
+                    Some(index) => {
+                        remaining.remove(index);
+                        Ok(())
+                    },
+                    None => Err(Error::new(ErrorCode::NoSuchEntry, "page is not mapped")),
+                }
+            });
+            assert!(unmapped, "piece ({first}, {count}) of {mapped:?} is reported as mapped");
+        }
+        assert!(remaining.is_empty(), "pages {remaining:?} of {mapped:?} are still mapped");
+    }
+}
+
+/// Adjacent ranges merge into one run, and ranges with a gap between them do not.
+#[test]
+fn merge_adjacent_merges_runs_of_ranges() {
+    // Ranges, and expected runs.
+    let cases: [(Layout, Layout); 4] = [
+        (&[], &[]),
+        (&[(1, 2)], &[(1, 2)]),
+        (&[(0, 3), (3, 1), (4, 2)], &[(0, 6)]),
+        (&[(0, 1), (1, 2), (4, 1), (6, 2), (8, 1)], &[(0, 3), (4, 1), (6, 3)]),
+    ];
+
+    for (ranges, expected) in cases {
+        let runs: Vec<(usize, usize)> = merge_adjacent(
+            ranges
+                .iter()
+                .map(|&(first, count)| (page(first), count * PAGE_SIZE)),
+        )
+        .map(|(base, size)| (base.into_raw_value() / PAGE_SIZE, size / PAGE_SIZE))
+        .collect();
+        assert_eq!(runs, expected, "runs of {ranges:?}");
+    }
 }

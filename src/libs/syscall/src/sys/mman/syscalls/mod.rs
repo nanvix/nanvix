@@ -5,10 +5,13 @@
 // Imports
 //==================================================================================================
 
+#[cfg(feature = "dlfcn")]
+use crate::sys::mman::segments::push_pieces;
 use crate::{
     rpc::SignalMaskGuard,
     safe::mem::segment::MemorySegment,
     sys::mman::segments::{
+        merge_adjacent,
         unmap_remaining_pages,
         Segment,
     },
@@ -64,12 +67,11 @@ pub use ::sysalloc::vaddr::reserve as mmap_reserve;
 // Global Variables
 //==================================================================================================
 
-/// Memory segments that are mapped, and ranges of segments that are being unmapped. Lock them with
-/// [`lock_segments()`].
+/// Memory segments that are mapped, and ranges in flight. Lock them with [`lock_segments()`].
 static MMAP_SEGMENTS: Lazy<Mutex<Segments>> = Lazy::new(|| {
     Mutex::new(Segments {
         mapped: BTreeMap::new(),
-        unmapping: Vec::new(),
+        in_flight: Vec::new(),
     })
 });
 
@@ -77,17 +79,21 @@ static MMAP_SEGMENTS: Lazy<Mutex<Segments>> = Lazy::new(|| {
 // Structures
 //==================================================================================================
 
-/// Memory segments that are mapped, and ranges of segments that are being unmapped.
+/// Memory segments that are mapped, and ranges in flight.
 struct Segments {
     /// Map of memory segments that are currently mapped, keyed by base address. Segments do not
     /// overlap, and each page that `mmap()` or `mremap()` mapped and that is not unmapped yet is
     /// owned by exactly one segment.
     mapped: BTreeMap<VirtualAddress, MemorySegment>,
-    /// Base address and size of the segments that were removed from the map, and whose pages a
-    /// thread unmaps with the map unlocked. Each range stays reserved until its record is removed,
-    /// under the lock, so that the child of a `fork()` that duplicates the process meanwhile can
-    /// finish unmapping it (see [`unlock_segments_in_child()`]).
-    unmapping: Vec<(VirtualAddress, usize)>,
+    /// Base address and size of the ranges in flight: the ranges of the mmap region that a thread
+    /// maps or unmaps with the map unlocked, and that no segment of the map owns. They are the range
+    /// that `mmap()` reserved for a segment that it maps, the ranges of the segments that `munmap()`
+    /// and `mremap()` removed from the map, and the ranges of the libraries that `dlclose()`
+    /// unloads. The pages of such a range that are mapped, if any, are its highest ones. Each range
+    /// stays reserved until its record is removed, under the lock, so that the child of a `fork()`
+    /// that duplicates the process meanwhile can finish the operation (see
+    /// [`unlock_segments_in_child()`]).
+    in_flight: Vec<(VirtualAddress, usize)>,
 }
 
 /// Map of memory segments that the calling thread locked, which keeps the signals that the thread
@@ -98,6 +104,58 @@ struct LockedSegments {
     segments: MutexGuard<'static, Segments>,
     /// Guard of the signal mask of the calling thread.
     _signal_mask: SignalMaskGuard,
+}
+
+//==================================================================================================
+// Implementations
+//==================================================================================================
+
+impl Segments {
+    ///
+    /// # Description
+    ///
+    /// Records a range as in flight.
+    ///
+    /// # Parameters
+    ///
+    /// - `base`: Base address of the range.
+    /// - `size`: Size of the range in bytes.
+    ///
+    /// # Returns
+    ///
+    /// On success, empty is returned. On failure, an error is returned instead, and the range is not
+    /// recorded.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::OutOfMemory`]: The record cannot be allocated.
+    ///
+    fn record_in_flight(&mut self, base: VirtualAddress, size: usize) -> Result<(), Error> {
+        if self.in_flight.try_reserve(1).is_err() {
+            let reason: &str = "cannot record range in flight";
+            ::syslog::warn!("record_in_flight(): {reason} (base={base:?}, size={size})");
+            return Err(Error::new(ErrorCode::OutOfMemory, reason));
+        }
+        self.in_flight.push((base, size));
+        Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Removes the records of the ranges in flight that start in a range.
+    ///
+    /// # Parameters
+    ///
+    /// - `base`: Base address of the range.
+    /// - `size`: Size of the range in bytes.
+    ///
+    fn forget_in_flight(&mut self, base: VirtualAddress, size: usize) {
+        let start: usize = base.into_raw_value();
+        let end: usize = start.saturating_add(size);
+        self.in_flight
+            .retain(|(record, _)| !(start..end).contains(&record.into_raw_value()));
+    }
 }
 
 //==================================================================================================
@@ -175,12 +233,15 @@ pub(crate) unsafe fn unlock_segments_after_fork() {
 ///
 /// # Description
 ///
-/// Finishes, in the child, the unmapping of the ranges that threads of the parent were unmapping
-/// when the process was duplicated, and then unlocks the map of memory segments that
-/// [`lock_segments_for_fork()`] locked. These threads do not exist in the child, whose map no
-/// longer tracks these ranges, so nothing else would unmap them. The pages of each range that are
-/// still mapped are unmapped, and the range is released to the virtual address allocator, unless
-/// one of its pages could not be unmapped. This is the `child` fork handler of the map.
+/// Finishes, in the child, the operations that threads of the parent were running on ranges in
+/// flight when the process was duplicated, and then unlocks the map of memory segments that
+/// [`lock_segments_for_fork()`] locked. These threads do not exist in the child, whose map does not
+/// track these ranges, so nothing else would unmap or release them. The pages of each range that
+/// are still mapped are unmapped, and the range is released to the virtual address allocator,
+/// unless one of its pages could not be unmapped. Adjacent ranges, such as the pieces of the range
+/// of a library, are released at once, as their owner would have released them: a range that is
+/// adjacent to no free range takes an entry of the free list of the allocator, which may be full.
+/// This is the `child` fork handler of the map.
 ///
 /// # Safety
 ///
@@ -195,8 +256,8 @@ pub(crate) unsafe fn unlock_segments_in_child() {
         MMAP_SEGMENTS.force_unlock();
     }
     let mut segments: MutexGuard<'static, Segments> = MMAP_SEGMENTS.lock();
-    let unmapping: Vec<(VirtualAddress, usize)> = ::core::mem::take(&mut segments.unmapping);
-    if unmapping.is_empty() {
+    let mut in_flight: Vec<(VirtualAddress, usize)> = ::core::mem::take(&mut segments.in_flight);
+    if in_flight.is_empty() {
         return;
     }
 
@@ -207,18 +268,24 @@ pub(crate) unsafe fn unlock_segments_in_child() {
             ::syslog::warn!(
                 "unlock_segments_in_child(): failed to get pid, leaking ranges (count={}, \
                  error={_error:?})",
-                unmapping.len()
+                in_flight.len()
             );
             return;
         },
     };
-    for (base, size) in unmapping {
-        if !unmap_remaining_pages(base, size, |page| __kcall_munmap(pid, page)) {
+    in_flight.sort_unstable_by_key(|(base, _)| *base);
+    in_flight.retain(|&(base, size)| {
+        let unmapped: bool = unmap_remaining_pages(base, size, |page| __kcall_munmap(pid, page));
+        if !unmapped {
             ::syslog::warn!(
                 "unlock_segments_in_child(): failed to unmap range, leaking it (base={base:?}, \
                  size={size})"
             );
-        } else if let Err(_error) = vaddr::release(base, size) {
+        }
+        unmapped
+    });
+    for (base, size) in merge_adjacent(in_flight.iter().copied()) {
+        if let Err(_error) = vaddr::release(base, size) {
             ::syslog::warn!(
                 "unlock_segments_in_child(): failed to release range (base={base:?}, size={size}, \
                  error={_error:?})"
@@ -261,6 +328,22 @@ fn lock_segments() -> Result<LockedSegments, Error> {
 ///
 /// # Description
 ///
+/// Locks the map of memory segments again, for a thread that unlocked it and kept the signals that
+/// it could catch blocked since. Like [`lock_segments()`], it waits for pending forks first.
+///
+/// # Returns
+///
+/// The guard of the map.
+///
+fn relock_segments() -> MutexGuard<'static, Segments> {
+    // The calling thread holds none of the locks that `fork()` takes.
+    crate::fork_gate::wait();
+    MMAP_SEGMENTS.lock()
+}
+
+///
+/// # Description
+///
 /// Unlocks the map of memory segments, then unmaps memory segments that are no longer in it, and
 /// releases the range of each of them to the virtual address allocator once all of its pages are
 /// unmapped. The range of a segment with a page that could not be unmapped stays reserved: the
@@ -268,11 +351,11 @@ fn lock_segments() -> Result<LockedSegments, Error> {
 /// expects to map it.
 ///
 /// The pages are unmapped with the map unlocked, so that other threads do not wait for the whole
-/// unmapping. The ranges are recorded as being unmapped before the map is unlocked. Once the pages
-/// of every segment are unmapped, the map is locked again, and the records are removed, and the
-/// ranges released, in a single critical section. So `fork()`, which locks the map, duplicates the
-/// process either before both, and the child finishes the unmapping (see
-/// [`unlock_segments_in_child()`]), or after both.
+/// unmapping. The ranges are recorded as in flight before the map is unlocked. Once the pages of
+/// every segment are unmapped, the map is locked again, and the records are removed, and the ranges
+/// released, in a single critical section. So `fork()`, which locks the map, duplicates the process
+/// either before both, and the child finishes the unmapping (see [`unlock_segments_in_child()`]), or
+/// after both.
 ///
 /// The signals that the calling thread could catch stay blocked until the segments are discarded:
 /// discarding them frees heap memory, and the holders of the heap do not block signals, so a
@@ -314,7 +397,7 @@ fn discard(mut segments: MutexGuard<'static, Segments>, removed: Vec<MemorySegme
     // Range of each segment, and whether all of its pages are unmapped.
     let mut outcomes: Vec<(VirtualAddress, usize, bool)> = Vec::new();
     if outcomes.try_reserve_exact(removed.len()).is_err()
-        || segments.unmapping.try_reserve(removed.len()).is_err()
+        || segments.in_flight.try_reserve(removed.len()).is_err()
     {
         // Without a record, the child of a fork() could not find the ranges, so they are unmapped
         // before the map is unlocked, which keeps fork() from duplicating the process meanwhile.
@@ -322,7 +405,7 @@ fn discard(mut segments: MutexGuard<'static, Segments>, removed: Vec<MemorySegme
         removed.into_iter().for_each(unmap_and_release);
         return;
     }
-    segments.unmapping.extend(
+    segments.in_flight.extend(
         removed
             .iter()
             .map(|segment| (segment.base(), segment.capacity())),
@@ -345,12 +428,10 @@ fn discard(mut segments: MutexGuard<'static, Segments>, removed: Vec<MemorySegme
         outcomes.push((base, size, unmapped));
     }
 
-    // The signals are still blocked, so only the map is locked again, once no fork is pending, as
-    // lock_segments() does. The calling thread holds none of the locks that `fork()` takes.
-    crate::fork_gate::wait();
-    let mut segments: MutexGuard<'static, Segments> = MMAP_SEGMENTS.lock();
+    // The signals are still blocked, so only the map is locked again.
+    let mut segments: MutexGuard<'static, Segments> = relock_segments();
     outcomes.sort_unstable_by_key(|(base, ..)| *base);
-    segments.unmapping.retain(|(base, _)| {
+    segments.in_flight.retain(|(base, _)| {
         outcomes
             .binary_search_by_key(base, |(key, ..)| *key)
             .is_err()
@@ -391,6 +472,90 @@ fn unmap_and_release(segment: MemorySegment) {
     } else if let Err(_error) = vaddr::release(base, size) {
         ::syslog::warn!(
             "unmap_and_release(): failed to release range (base={base:?}, size={size}, \
+             error={_error:?})"
+        );
+    }
+}
+
+///
+/// # Description
+///
+/// Records a range whose pages the calling thread is about to unmap with the map unlocked, such as
+/// the range of a library that `dlclose()` unloads, as in flight. So the child of a `fork()` that
+/// duplicates the process before [`release_unmapped()`] releases the range unmaps its pages that
+/// are still mapped, and releases it (see [`unlock_segments_in_child()`]). The range is recorded in
+/// pieces (see [`push_pieces()`]), so that the pages of each piece that are still mapped are its
+/// highest ones while each run of mapped pages of the range is unmapped from its lowest page up.
+///
+/// The caller holds the registry of libraries, which `fork()` takes before the map, and before it
+/// announces itself, so the map is locked without waiting for pending forks, and the child of a
+/// `fork()` finds the range either owned by a library or in flight. The signals that the calling
+/// thread could catch must stay blocked until it calls [`release_unmapped()`]: a handler that
+/// forked meanwhile would have the child both finish the unmapping and resume it.
+///
+/// # Parameters
+///
+/// - `base`: Base address of the range.
+/// - `size`: Size of the range in bytes.
+/// - `runs`: Base address and size of the runs of mapped pages of the range, in ascending address
+///   order.
+///
+/// # Returns
+///
+/// On success, empty is returned. On failure, an error is returned instead, and nothing is
+/// recorded.
+///
+/// # Errors
+///
+/// - [`ErrorCode::OutOfMemory`]: The records cannot be allocated.
+///
+#[cfg(feature = "dlfcn")]
+pub(crate) fn record_unmapping(
+    base: VirtualAddress,
+    size: usize,
+    runs: impl ExactSizeIterator<Item = (VirtualAddress, usize)>,
+) -> Result<(), Error> {
+    let mut segments: MutexGuard<'static, Segments> = MMAP_SEGMENTS.lock();
+    if segments
+        .in_flight
+        .try_reserve(runs.len().saturating_add(1))
+        .is_err()
+    {
+        let reason: &str = "cannot record range in flight";
+        ::syslog::warn!("record_unmapping(): {reason} (base={base:?}, size={size})");
+        return Err(Error::new(ErrorCode::OutOfMemory, reason));
+    }
+    push_pieces(&mut segments.in_flight, base, size, runs);
+    Ok(())
+}
+
+///
+/// # Description
+///
+/// Removes the records of a range that [`record_unmapping()`] recorded, once the calling thread
+/// unmapped its pages, and releases the range to the virtual address allocator in the same critical
+/// section. So `fork()`, which locks the map, duplicates the process either before both, and the
+/// child finishes the unmapping (see [`unlock_segments_in_child()`]), or after both. The range stays
+/// reserved if one of its pages could not be unmapped: the allocator must not hand out a page that
+/// is still mapped, because the next owner of the page expects to map it.
+///
+/// # Parameters
+///
+/// - `base`: Base address of the range.
+/// - `size`: Size of the range in bytes.
+/// - `unmapped`: Whether every page of the range is unmapped.
+///
+#[cfg(feature = "dlfcn")]
+pub(crate) fn release_unmapped(base: VirtualAddress, size: usize, unmapped: bool) {
+    // The signals are still blocked since the range was recorded, so only the map is locked again.
+    let mut segments: MutexGuard<'static, Segments> = relock_segments();
+    segments.forget_in_flight(base, size);
+    if !unmapped {
+        return;
+    }
+    if let Err(_error) = vaddr::release(base, size) {
+        ::syslog::warn!(
+            "release_unmapped(): failed to release range (base={base:?}, size={size}, \
              error={_error:?})"
         );
     }

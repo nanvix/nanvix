@@ -5,7 +5,7 @@
 
 /*
  * Regression tests: fork() must not hand a child a lock that another thread of the parent holds,
- * nor memory that another thread of the parent is unmapping.
+ * nor memory that another thread of the parent is mapping or unmapping.
  *
  * The child of fork() has a single thread, so a lock that another thread of the parent held when
  * the kernel duplicated the process would stay held in the child, with no thread left to release
@@ -57,6 +57,17 @@
  *      back, and the main thread sends it signals whose handler forks a child, as in case 3. The
  *      handler must not run while its thread holds a lock of the environment, of the registry of
  *      atexit(), or of dlerror().
+ *  14. A thread maps and unmaps 4 MiB with mmap() and munmap() back to back. mmap() maps the pages
+ *      of the range that it reserved with the lock of the mapped segments released, and adds the
+ *      new segment afterwards, so a child may be duplicated in between. The main thread forks
+ *      children that unmap the range of the thread, if they have it, and map 4 MiB, which must get
+ *      the same range, as the address space allocator hands it out again once it is free, and
+ *      write to each page.
+ *  15. A thread loads and unloads a shared library back to back. dlclose() unmaps the segments of
+ *      the library and releases its range with the locks of the dynamic loader released, once it
+ *      removed the library from the loaded ones, so a child may be duplicated in between. The main
+ *      thread forks children that load a copy of the library under another name, which must get
+ *      the range of the library, unless the child has the library loaded.
  *
  * Every wait is bounded, so that a regression fails instead of hanging: children are polled with
  * waitpid(WNOHANG) until a deadline and killed if they hang, and alarm() bounds the whole run. The
@@ -71,6 +82,7 @@
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
@@ -124,10 +136,14 @@
 #define CHILD_ENVIRONMENT_FAILED 9    /* setenv(), getenv() or unsetenv() failed. */
 #define CHILD_ATEXIT_FAILED 10        /* __cxa_atexit() failed. */
 #define CHILD_DLERROR_FAILED 11       /* dlerror() did not report a failed dlopen(). */
+#define CHILD_RANGE_TAKEN 12          /* A range that the busy thread maps or unloads was taken. */
 
-/* Shared library that case 6 opens, and a symbol that it defines. */
+/* Shared library that cases 6 and 15 open, and a symbol that it defines. */
 #define LIBRARY_PATH "lib/libmul.so"
 #define LIBRARY_SYMBOL "add"
+
+/* Copy of the shared library under another name, which the children of case 15 open. */
+#define LIBRARY_COPY_PATH "lib/libmul-pie.so"
 
 /* Number of random bytes that the operation of case 7 requests. */
 #define ENTROPY_LENGTH 256
@@ -183,6 +199,15 @@ static atomic_uint forks_done;
 
 /* Mapping of case 9, whose tail the busy thread unmaps and maps again. */
 static unsigned char *regrown_region;
+
+/* Range that the busy thread of case 14 maps and unmaps, once it settled. */
+static atomic_uintptr_t mapped_range;
+
+/* Base address of the library that the busy thread of case 15 loads, once it settled. */
+static atomic_uintptr_t library_base;
+
+/* Address of the symbol of the library that the busy thread of case 15 loads, once it settled. */
+static atomic_uintptr_t library_symbol;
 
 /* Prints a formatted message on the standard output, without buffering it. */
 static void report(const char *format, ...)
@@ -291,6 +316,55 @@ static int regrow_tail(void)
     return (0);
 }
 
+/*
+ * Unmaps the range that the busy thread of case 14 maps, if the child has it, and maps as much,
+ * which must get the same range, as every page and address of the range must be free. Writes to
+ * each page. Runs in a child.
+ */
+static int remap_range(void)
+{
+    unsigned char *range = (unsigned char *)atomic_load(&mapped_range);
+    if (munmap(range, REGION_LENGTH) != 0) {
+        return (CHILD_MUNMAP_FAILED);
+    }
+    unsigned char *remapped =
+        mmap(NULL, REGION_LENGTH, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (remapped == MAP_FAILED) {
+        return (CHILD_MMAP_FAILED);
+    }
+    if (remapped != range) {
+        return (CHILD_RANGE_TAKEN);
+    }
+    for (size_t offset = 0; offset < REGION_LENGTH; offset += PAGE_LENGTH) {
+        remapped[offset] = 1;
+    }
+    return (0);
+}
+
+/*
+ * Opens a copy of the library that the busy thread of case 15 loads and unloads, which must get the
+ * range of the library, as every page and address of the range must be free, unless the child has
+ * the library loaded. Runs in a child.
+ */
+static int load_library_copy(void)
+{
+    void *handle = dlopen(LIBRARY_COPY_PATH, RTLD_NOW);
+    if (handle == NULL) {
+        return (CHILD_LIBRARY_FAILED);
+    }
+    Dl_info_t info;
+    void *symbol = dlsym(handle, LIBRARY_SYMBOL);
+    int failure = ((symbol == NULL) || (dladdr(symbol, &info) != 0)) ? CHILD_LIBRARY_FAILED : 0;
+    if ((failure == 0) && ((uintptr_t)info.dli_fbase != atomic_load(&library_base)) &&
+        (dladdr((void *)atomic_load(&library_symbol), &info) != 0)) {
+        failure = CHILD_RANGE_TAKEN;
+    }
+    if ((dlclose(handle) != 0) && (failure == 0)) {
+        failure = CHILD_LIBRARY_FAILED;
+    }
+    return (failure);
+}
+
 /* Changes the protection of a mapping back to back, which keeps the lock of the segments busy. */
 static void *toggle_protection(void *region)
 {
@@ -360,6 +434,68 @@ static void *shrink_and_regrow(void *argument)
                 : ((mremap(region, HEAD_LENGTH + REGION_LENGTH, HEAD_LENGTH, 0) == region) ? 0 : -1);
         if ((shrunk != 0) ||
             (mremap(region, HEAD_LENGTH, HEAD_LENGTH + REGION_LENGTH, 0) != region)) {
+            atomic_store(&busy_thread_failed, 1);
+            break;
+        }
+        atomic_fetch_add(&busy_iterations, 1);
+    }
+    return (NULL);
+}
+
+/*
+ * Maps and unmaps a range back to back. From the second mapping on, which settles the range, the
+ * allocator hands out the same range each time, as it is the only range that the process maps and
+ * unmaps: the first mapping may lower the end of the allocated space when it is unmapped.
+ */
+static void *map_and_unmap(void *argument)
+{
+    (void)argument;
+    for (unsigned int iteration = 0; !atomic_load(&stop_busy_thread); iteration++) {
+        unsigned char *range =
+            mmap(NULL, REGION_LENGTH, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (range == MAP_FAILED) {
+            atomic_store(&busy_thread_failed, 1);
+            break;
+        }
+        if (iteration == 1) {
+            atomic_store(&mapped_range, (uintptr_t)range);
+        }
+        int moved = (iteration > 1) && ((uintptr_t)range != atomic_load(&mapped_range));
+        if (moved) {
+            report("the range moved (iteration=%u, range=%p)\n", iteration, (void *)range);
+        }
+        if ((munmap(range, REGION_LENGTH) != 0) || moved) {
+            atomic_store(&busy_thread_failed, 1);
+            break;
+        }
+        atomic_fetch_add(&busy_iterations, 1);
+    }
+    return (NULL);
+}
+
+/* Loads and unloads the shared library back to back. The library settles as in map_and_unmap(). */
+static void *load_and_unload(void *argument)
+{
+    (void)argument;
+    for (unsigned int iteration = 0; !atomic_load(&stop_busy_thread); iteration++) {
+        void *handle = dlopen(LIBRARY_PATH, RTLD_NOW);
+        if (handle == NULL) {
+            atomic_store(&busy_thread_failed, 1);
+            break;
+        }
+        Dl_info_t info;
+        void *symbol = dlsym(handle, LIBRARY_SYMBOL);
+        int failed = (symbol == NULL) || (dladdr(symbol, &info) != 0);
+        if (!failed && (iteration == 1)) {
+            atomic_store(&library_base, (uintptr_t)info.dli_fbase);
+            atomic_store(&library_symbol, (uintptr_t)symbol);
+        }
+        int moved = !failed && (iteration > 1) &&
+                    ((uintptr_t)symbol != atomic_load(&library_symbol));
+        if (moved) {
+            report("the library moved (iteration=%u, symbol=%p)\n", iteration, symbol);
+        }
+        if ((dlclose(handle) != 0) || failed || moved) {
             atomic_store(&busy_thread_failed, 1);
             break;
         }
@@ -806,6 +942,37 @@ static int test_dlerror(void)
     return (fork_while_busy(report_library_error));
 }
 
+/*
+ * Forks children that run a routine while a thread maps or loads a range back to back, once the
+ * range settled, which takes two iterations of the thread.
+ */
+static int fork_once_settled(void *(*busy_routine)(void *), int (*routine)(void))
+{
+    pthread_t thread;
+    int failure = start_busy_thread(&thread, busy_routine, NULL);
+    if (failure != 0) {
+        return (failure);
+    }
+    if (wait_for_count(&busy_iterations, 1) != 0) {
+        abort_run(atomic_load(&busy_thread_failed) ? FAILURE_SETUP : FAILURE_HUNG);
+    }
+    failure = fork_children(routine);
+    int stopped = stop_busy_thread_and_join(thread);
+    return ((failure != 0) ? failure : stopped);
+}
+
+/* Case 14: forks children that map a range again while a thread maps and unmaps it. */
+static int test_mapping(void)
+{
+    return (fork_once_settled(map_and_unmap, remap_range));
+}
+
+/* Case 15: forks children that load a copy of a library while a thread loads and unloads it. */
+static int test_unloading(void)
+{
+    return (fork_once_settled(load_and_unload, load_library_copy));
+}
+
 /* Forks a child that exits at once, and waits for it. Handles the signals of cases 3, 8 and 13. */
 static void fork_in_handler(int signum)
 {
@@ -1007,6 +1174,8 @@ int main(void)
     status = run_case(10, "environment", test_environment, status);
     status = run_case(11, "atexit", test_atexit, status);
     status = run_case(12, "dlerror", test_dlerror, status);
+    status = run_case(14, "mapping", test_mapping, status);
+    status = run_case(15, "unloading", test_unloading, status);
     /* Run last: a handler that hangs keeps the locks of fork(), so it aborts the run. */
     status = run_case(3, "fork in signal handler", test_fork_in_handler, status);
     status = run_case(8, "fork in signal handler, registries", test_fork_in_handler_registries,
