@@ -236,7 +236,9 @@ the inline read capacity for HostFS), so a `read()` returns every byte that fits
 the end of the file. Pipes, terminals, and the console never set it, so a `read()` of a stream makes
 a single exchange and returns the bytes available. A read that fails after it transferred bytes
 returns them instead of the error. Writes continue after positive short writes, and HostFS caps each
-write exchange to its inline write capacity.
+write exchange to its inline write capacity. Likewise, a write that fails after it wrote bytes
+returns their count instead of the error, whatever the error, so that a caller that retries does not
+write them twice. An error that persists is reported by the next write.
 
 Guest-vfsd bulk rendezvous carry the same request ID as their metadata message. The kernel matches
 on source TID, destination TID, and request ID, so a signal handler's nested transfer cannot consume
@@ -273,8 +275,8 @@ response, so a missing payload cannot stall the event loop. A push that no pull 
 after one second. Every write handler pulls the payload before it touches the descriptor, and the
 pull is tagged with the request ID, so a timed-out push means that `vfsd` accepted none of its
 bytes, and never will. The client therefore submits the chunk again with a new request ID, up to
-three times, before `write()` fails with `ETIMEDOUT`. As between chunks, a caught signal delivered
-meanwhile ends the operation instead.
+three times, before `write()` fails with `ETIMEDOUT`, or returns the count of the bytes that earlier
+chunks wrote. As between chunks, a caught signal delivered meanwhile ends the operation instead.
 
 For an accepted exchange, the data transfer precedes the metadata response. In particular, every
 read error must first push an empty buffer; otherwise the client would remain blocked in

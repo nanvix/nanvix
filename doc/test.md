@@ -182,7 +182,9 @@ wait cancels a parked write without a reader freeing space.
 The `posix/test-c-file` suite checks that one `read()` returns every byte of a regular file that
 fits in its buffer, from a contiguous, a fragmented, and a read-write descriptor, and that a read
 that fails after it transferred bytes returns them. It also checks that a `read()` returns at once
-the whole pages that a pipe holds, in blocking mode under an `alarm()` and with `O_NONBLOCK`.
+the whole pages that a pipe holds, in blocking mode under an `alarm()` and with `O_NONBLOCK`, and
+that a `write()` of more bytes than a pipe with `O_NONBLOCK` has room for returns the number of
+bytes that the pipe accepted, after which the next `write()` fails with `EAGAIN`.
 The existing `posix/test-c-signal-rpc` suite additionally checks nested handler RPCs and mailbox
 correlation.
 The `posix/test-c-signal-exec` suite calls `execv()` from a `SIGCHLD` handler without `SA_RESTART`

@@ -7,7 +7,10 @@
 
 use super::{
     cancel::cancel_pipe_operation,
-    util::sg_chunk_size,
+    util::{
+        write_chunks,
+        WriteReply,
+    },
 };
 use crate::{
     poll::input_message::PipeOperation,
@@ -165,7 +168,7 @@ fn write_chunk(
     chunk: &[u8],
     backend: WriteBackend,
     initial_epoch: &mut Option<u32>,
-) -> Result<(c_size_t, bool), Error> {
+) -> Result<WriteReply, Error> {
     let mut retries: usize = 0;
     let (token, push_result): (RequestToken, Result<(), Error>) = loop {
         let (token, push_result): (RequestToken, Result<(), Error>) =
@@ -301,7 +304,10 @@ fn write_chunk(
                     return Err(error);
                 }
             }
-            Ok((count as c_size_t, interrupted.is_some()))
+            Ok(WriteReply {
+                count: count as usize,
+                interrupted: interrupted.is_some(),
+            })
         },
         header => {
             ::syslog::warn!(
@@ -320,7 +326,7 @@ fn cancelled_write_result(
     transferred: u32,
     requested: usize,
     interruption: Error,
-) -> Result<(c_size_t, bool), Error> {
+) -> Result<WriteReply, Error> {
     if transferred as usize > requested {
         ::syslog::warn!(
             "cancelled_write_result(): oversized count (transferred={transferred}, \
@@ -334,7 +340,10 @@ fn cancelled_write_result(
     if transferred == 0 {
         Err(interruption)
     } else {
-        Ok((transferred as c_size_t, true))
+        Ok(WriteReply {
+            count: transferred as usize,
+            interrupted: true,
+        })
     }
 }
 
@@ -351,10 +360,10 @@ fn cancelled_write_result(
 /// # Returns
 ///
 /// Upon successful completion, the `write()` system call returns the number of bytes written.
-/// A caught signal ends the write with the count already accepted, or `Interrupted` if no bytes
-/// were accepted. A request that vfsd dropped without accepting any byte is submitted again, a
-/// bounded number of times, before the write fails with `OperationTimedOut`. Otherwise, it returns
-/// an error.
+/// A caught signal or an error ends the write with the count already accepted, or returns
+/// `Interrupted` or the error if no bytes were accepted. A request that vfsd dropped without
+/// accepting any byte is submitted again, a bounded number of times, before it fails with
+/// `OperationTimedOut`.
 ///
 pub fn write(fd: RawFileDescriptor, buffer: &[u8]) -> Result<c_size_t, Error> {
     // Skip logging for stdout and stderr to avoid spamming the output.
@@ -454,39 +463,24 @@ fn notify_terminal_write() {
 }
 
 /// Forwards a write request via IPC, splitting the buffer into scatter/gather chunks.
+///
+/// An error after some bytes were written ends the write with their count (see [`write_chunks`]).
 fn write_ipc(
     fd: RawFileDescriptor,
     buffer: &[u8],
     backend: WriteBackend,
 ) -> Result<c_size_t, Error> {
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
-
-    let mut total_written: c_size_t = 0;
-    let mut offset: usize = 0;
     let mut initial_epoch: Option<u32> = None;
+    let ptr: usize = buffer.as_ptr() as usize;
+    let len: usize = buffer.len();
 
-    while offset < buffer.len() {
-        let chunk_size: usize =
-            sg_chunk_size(buffer[offset..].as_ptr() as usize, buffer.len() - offset);
-        let chunk: &[u8] = &buffer[offset..offset + chunk_size];
+    let total_written: usize = write_chunks(ptr, len, |offset, size| {
+        let chunk: &[u8] = &buffer[offset..offset + size];
+        super::util::retry_while_in_progress(|| {
+            write_chunk(tid, fd, chunk, backend, &mut initial_epoch)
+        })
+    })?;
 
-        let (written, interrupted): (c_size_t, bool) =
-            match super::util::retry_while_in_progress(|| {
-                write_chunk(tid, fd, chunk, backend, &mut initial_epoch)
-            }) {
-                Ok(result) => result,
-                Err(error) if error.code == ErrorCode::Interrupted && total_written > 0 => break,
-                Err(error) => return Err(error),
-            };
-        total_written += written;
-        offset += written as usize;
-
-        // Without a signal, short backend replies still need another request: hostfs caps writes
-        // at MAX_INLINE_WRITE_DATA. Stop on interruption or lack of forward progress instead.
-        if interrupted || written == 0 {
-            break;
-        }
-    }
-
-    Ok(total_written)
+    Ok(total_written as c_size_t)
 }

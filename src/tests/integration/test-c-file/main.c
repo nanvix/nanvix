@@ -136,6 +136,7 @@ int main(int argc, const char *argv[])
     test_readv();           // requires open(), close(), write() and unlink().
     test_read_multipage();  // requires open(), close(), write(), lseek(), mmap() and unlink().
     test_read_pipe_pages(); // requires pipe(), fcntl(), write(), alarm() and close().
+    test_write_partial();   // requires pipe(), fcntl(), read() and close().
     test_preadv();          // requires open(), close(), read() and unlink().
     test_writev();          // requires open(), close(), read() and unlink().
     test_pwritev();         // requires open(), close(), read(), lseek() and unlink().

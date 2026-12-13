@@ -234,6 +234,72 @@ pub fn read_chunks(
     Ok(total)
 }
 
+///
+/// # Description
+///
+/// Outcome of one write request.
+///
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteReply {
+    /// Number of bytes that the request wrote, at most the requested number.
+    pub count: usize,
+    /// Whether a caught signal interrupted the request.
+    pub interrupted: bool,
+}
+
+///
+/// # Description
+///
+/// Writes a buffer by issuing one request per scatter/gather chunk, until the whole buffer is
+/// written or a reply ends the write.
+///
+/// A short reply does not end the write: a destination may cap the bytes that one request writes,
+/// as HostFS and pipes do, so the next request starts at the first byte that was not written. A
+/// signal, or a reply that wrote nothing, ends the write. An error after some bytes were written
+/// ends the write with their count, whatever the error, because those bytes reached the
+/// destination: a caller that retried the whole buffer would write them twice. A persistent error
+/// is then reported by the next write.
+///
+/// # Parameters
+///
+/// - `ptr`: Start address of the buffer.
+/// - `len`: Length of the buffer, in bytes.
+/// - `request`: Issues one request for the chunk at the given offset in the buffer and of the given
+///   length, and returns its outcome.
+///
+/// # Returns
+///
+/// Upon successful completion, the number of bytes written is returned. Otherwise, the error of the
+/// first request is returned instead.
+///
+pub fn write_chunks(
+    ptr: usize,
+    len: usize,
+    mut request: impl FnMut(usize, usize) -> Result<WriteReply, Error>,
+) -> Result<usize, Error> {
+    let mut total: usize = 0;
+    while total < len {
+        let chunk: usize = sg_chunk_size(ptr.wrapping_add(total), len - total);
+        let reply: WriteReply = match request(total, chunk) {
+            Ok(reply) => reply,
+            Err(_error) if total > 0 => {
+                #[cfg(feature = "syscall")]
+                ::syslog::warn!(
+                    "write_chunks(): ending a partial write (total={total}, error={_error:?})"
+                );
+                break;
+            },
+            Err(error) => return Err(error),
+        };
+        total += cmp::min(reply.count, chunk);
+        if reply.count == 0 || reply.interrupted {
+            break;
+        }
+    }
+
+    Ok(total)
+}
+
 //==================================================================================================
 // Tests
 //==================================================================================================
