@@ -110,20 +110,51 @@ pub(crate) unsafe fn close_socket(fd: RawSocket) -> libc::c_int {
     libc::close(fd)
 }
 
-/// Performs a non-blocking readiness query for one socket.
-pub(crate) unsafe fn raw_poll(
-    fd: RawSocket,
-    events: libc::c_short,
-    revents: &mut libc::c_short,
-) -> libc::c_int {
-    let mut pollfd: libc::pollfd = libc::pollfd {
+//==================================================================================================
+// Readiness
+//==================================================================================================
+
+/// Entry of a set of descriptors to poll.
+pub(crate) type RawPollFd = libc::pollfd;
+
+/// Returns the entry that polls `fd` for `events`.
+#[inline]
+pub(crate) fn poll_fd(fd: RawSocket, events: libc::c_short) -> RawPollFd {
+    libc::pollfd {
         fd,
         events,
         revents: 0,
-    };
-    let result: libc::c_int = libc::poll(&mut pollfd, 1, 0);
-    *revents = pollfd.revents;
-    result
+    }
+}
+
+/// Waits until one of `fds` reports one of its events, or an error or hang-up, for at most
+/// `timeout` milliseconds, or indefinitely if `timeout` is negative.
+#[inline]
+pub(crate) fn raw_poll(fds: &mut [RawPollFd], timeout: libc::c_int) -> libc::c_int {
+    // SAFETY: `fds` points to `fds.len()` valid entries.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) }
+}
+
+/// Creates a latch: a descriptor that polls as readable once it is set, for good. It is an
+/// `eventfd` that is never read. Returns -1 on failure, with the platform errno set.
+#[inline]
+pub(crate) fn raw_latch() -> RawSocket {
+    // SAFETY: `eventfd()` takes no pointer.
+    unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) }
+}
+
+/// Sets the latch `latch`. Returns 0 on success and -1 on failure, with the platform errno set.
+///
+/// # Safety
+///
+/// `latch` must be a latch that [`raw_latch()`] created and that is still open.
+#[inline]
+pub(crate) unsafe fn raw_set_latch(latch: RawSocket) -> libc::c_int {
+    let one: u64 = 1;
+    match libc::write(latch, (&one as *const u64).cast(), size_of::<u64>()) {
+        -1 => -1,
+        _ => 0,
+    }
 }
 
 //==================================================================================================
