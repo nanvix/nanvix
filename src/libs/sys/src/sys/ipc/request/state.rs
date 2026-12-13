@@ -8,9 +8,11 @@
 //! that arrived while a nested request was waiting. This permits signal handlers to issue IPC
 //! requests without consuming responses that belong to the interrupted code.
 //!
-//! Access to the table is serialized by one spin mutex. Callbacks passed to
-//! [`with_request_state`] and [`with_active_request_state`] execute while that mutex is held and
-//! therefore must not allocate, deallocate, or otherwise re-enter request-state handling.
+//! Access to the table is serialized by one spin lock, which records a stack address of its holder,
+//! so that `fork()` can tell that a signal handler interrupted the holder (see
+//! [`request_states_holder`]). Callbacks passed to [`with_request_state`] and
+//! [`with_active_request_state`] execute while that lock is held and therefore must not allocate,
+//! deallocate, or otherwise re-enter request-state handling.
 //! [`prepare_nested_request`] grows the response stash outside the critical section, while
 //! [`RequestState::release`] and [`clear_request_state`] detach allocations so callers can drop
 //! them after unlocking.
@@ -40,9 +42,12 @@ use crate::{
         ProcessIdentifier,
         ThreadIdentifier,
     },
+    sync::{
+        stack_token,
+        OwnerLock,
+    },
 };
 use ::alloc::collections::VecDeque;
-use ::spin::Mutex;
 
 //==================================================================================================
 // Structures
@@ -344,10 +349,10 @@ impl RequestState {
 
 /// Fixed request-state table shared by all threads in the current process image.
 ///
-/// The table has one possible entry per kernel thread. Every access must hold this mutex, and code
+/// The table has one possible entry per kernel thread. Every access must hold this lock, and code
 /// running under the lock must not allocate, deallocate, or re-enter request-state handling.
-pub(super) static REQUEST_STATES: Mutex<[RequestState; ::config::kernel::MAX_THREADS]> =
-    Mutex::new([const { RequestState::new() }; ::config::kernel::MAX_THREADS]);
+pub(super) static REQUEST_STATES: OwnerLock<[RequestState; ::config::kernel::MAX_THREADS]> =
+    OwnerLock::new([const { RequestState::new() }; ::config::kernel::MAX_THREADS]);
 
 //==================================================================================================
 // Functions
@@ -375,7 +380,7 @@ pub(super) fn with_request_state<T>(
     owner: ThreadIdentifier,
     callback: impl FnOnce(&mut RequestState) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let mut states = REQUEST_STATES.lock();
+    let mut states = REQUEST_STATES.lock(stack_token());
     let index: usize = states
         .iter()
         .position(|state| state.owner == owner)
@@ -411,7 +416,7 @@ pub(super) fn with_active_request_state<T>(
     identifier: RequestIdentifier,
     callback: impl FnOnce(&mut RequestState) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let mut states = REQUEST_STATES.lock();
+    let mut states = REQUEST_STATES.lock(stack_token());
     let state: &mut RequestState = states
         .iter_mut()
         .find(|state| state.owner == owner)
@@ -488,7 +493,7 @@ pub(super) fn prepare_nested_request(owner: ThreadIdentifier) -> Result<(), Erro
 /// - `owner`: Thread whose request state should be cleared.
 pub fn clear_request_state(owner: ThreadIdentifier) {
     let state: Option<RequestState> = {
-        let mut states = REQUEST_STATES.lock();
+        let mut states = REQUEST_STATES.lock(stack_token());
         states
             .iter_mut()
             .find(|state| state.owner == owner)
@@ -507,11 +512,24 @@ pub fn clear_request_state(owner: ThreadIdentifier) {
 ///
 /// `true` when `owner` has at least one active request; otherwise, `false`.
 pub fn has_active_requests(owner: ThreadIdentifier) -> bool {
-    let states = REQUEST_STATES.lock();
+    let states = REQUEST_STATES.lock(stack_token());
     states
         .iter()
         .find(|state| state.owner == owner)
         .is_some_and(|state| !state.is_idle())
+}
+
+/// Returns the token of the holder of the request-state lock, which is an address on its stack (see
+/// [`stack_token()`]), or zero if no thread holds it.
+///
+/// A signal handler may interrupt the holder. `fork()` then fails instead of waiting forever for
+/// the lock in its `prepare` handler, which only the interrupted thread can release.
+///
+/// # Returns
+///
+/// The token of the holder, or zero.
+pub fn request_states_holder() -> usize {
+    REQUEST_STATES.holder()
 }
 
 //==================================================================================================

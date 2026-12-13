@@ -368,7 +368,11 @@ fn runtime_init() {
         }
     }
     #[cfg(any(target_os = "none", target_os = "nanvix"))]
-    match ::sysalloc::tda::alloc() {
+    // The main thread runs on the stack that the kernel maps for each process.
+    match ::sysalloc::tda::alloc(
+        ::config::memory_layout::USER_STACK_TOP_RAW,
+        ::config::memory_layout::USER_STACK_SIZE,
+    ) {
         ::core::result::Result::Ok(Some(tda_ptr)) => {
             if let Err(error) = ::sys::kcall::pm::__kcall_set_thread_data_area(tda_ptr) {
                 panic!("runtime_init(): failed to set thread data area (error={error:?})");

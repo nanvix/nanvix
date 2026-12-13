@@ -66,7 +66,10 @@
 //! such locks. The holders of the locks that `fork()` takes block the signals that they could catch
 //! (see [`lock_masked()`]), because a handler may call `fork()`, which would wait forever for the
 //! lock that the interrupted thread holds. The heap and the request state are the exception,
-//! because they are taken too often to block signals around them.
+//! because they are taken too often to block signals around them: their locks record a stack
+//! address of their holder instead (see `sys::sync::OwnerLock`), so that `fork()` fails with
+//! `EAGAIN` in a handler that interrupted their holder, and the heap aborts the process if the
+//! handler allocates.
 
 //==================================================================================================
 // Imports

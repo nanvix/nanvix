@@ -73,6 +73,7 @@ ALL_POSIX_TESTS := \
 	test-c-send \
 	test-c-setjmp \
 	test-c-signal-exec \
+	test-c-signal-locks \
 	test-c-signal-progress \
 	test-c-signal-rpc \
 	test-c-sigmask \

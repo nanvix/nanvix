@@ -54,8 +54,15 @@ pub const TDA_CANCEL_TYPE_SIZE: usize = core::mem::size_of::<u32>();
 /// This value must match `sysapi::pthread::PTHREAD_CANCEL_DEFERRED`.
 const TDA_CANCEL_TYPE_DEFAULT: u32 = 0;
 
+/// Offset of the lowest address of the stack of the thread within the TDA header, in bytes.
+const TDA_STACK_LOW_OFFSET: usize = TDA_CANCEL_TYPE_OFFSET + TDA_CANCEL_TYPE_SIZE;
+
+/// Offset of the address past the highest address of the stack of the thread within the TDA header,
+/// in bytes.
+const TDA_STACK_HIGH_OFFSET: usize = TDA_STACK_LOW_OFFSET + core::mem::size_of::<usize>();
+
 /// Total size of the TDA header, in bytes.
-const TDA_HEADER_SIZE: usize = TDA_CANCEL_TYPE_OFFSET + TDA_CANCEL_TYPE_SIZE;
+const TDA_HEADER_SIZE: usize = TDA_STACK_HIGH_OFFSET + core::mem::size_of::<usize>();
 
 /// Sentinel value indicating the cached thread ID has not been populated yet.
 pub const TDA_TID_UNSET: u32 = 0;
@@ -105,6 +112,11 @@ extern "C" {
 /// Allocates a new thread data area and initializes it with the contents of the main executable's
 /// thread-local storage segment.
 ///
+/// # Parameters
+///
+/// - `stack_base`: Lowest address of the stack of the thread that uses the thread data area.
+/// - `stack_size`: Size of the stack of that thread, in bytes.
+///
 /// # Return Value
 ///
 /// On successful completion, this function returns a pointer to the newly allocated thread data
@@ -122,6 +134,10 @@ extern "C" {
 /// High Address
 ///     ↑
 /// +---------------------+ <- tda_ptr + tda_header_size (end of allocation)
+/// |                     |
+/// | Stack Bounds        | Lowest address of the stack of the thread, and the address past its
+/// |                     | highest one (see `is_on_own_stack()`), unaligned
+/// +---------------------+ <- tda_ptr + TDA_STACK_LOW_OFFSET
 /// |                     |
 /// | Cancellation Type   | c_int slot for pthread cancellation type
 /// |                     | Initialized to PTHREAD_CANCEL_DEFERRED
@@ -157,13 +173,13 @@ extern "C" {
 /// Low Address
 ///
 /// Where:
-/// - TDA_HEADER_SIZE = TDA_CANCEL_TYPE_OFFSET + TDA_CANCEL_TYPE_SIZE
+/// - TDA_HEADER_SIZE = TDA_STACK_HIGH_OFFSET + size_of::<usize>()
 /// - allocation_size = allocation_padding_size + TDA_HEADER_SIZE
 /// - allocation_padding_size = align_up(tls_size, max(PAGE_ALIGNMENT, align_of::<*mut u8>()))
 /// - tda_ptr = allocation + allocation_padding_size
 /// ```
 ///
-pub fn alloc() -> Result<Option<*mut u8>, Error> {
+pub fn alloc(stack_base: usize, stack_size: usize) -> Result<Option<*mut u8>, Error> {
     let tls_start_addr: usize = unsafe { &__TLS_START as *const u8 as usize };
     let tls_end_addr: usize = unsafe { &__TLS_END as *const u8 as usize };
     let tls_size: usize = tls_end_addr - tls_start_addr;
@@ -248,6 +264,20 @@ pub fn alloc() -> Result<Option<*mut u8>, Error> {
         *cancellation_type_ptr = TDA_CANCEL_TYPE_DEFAULT;
     }
 
+    // Record the bounds of the stack of the thread.
+    // SAFETY: both slots lie in the header of the allocation, and unaligned writes need no
+    // alignment.
+    unsafe {
+        tda_ptr
+            .add(TDA_STACK_LOW_OFFSET)
+            .cast::<usize>()
+            .write_unaligned(stack_base);
+        tda_ptr
+            .add(TDA_STACK_HIGH_OFFSET)
+            .cast::<usize>()
+            .write_unaligned(stack_base.saturating_add(stack_size));
+    }
+
     // Compute pointer to thread-local storage.
     // SAFETY: `tda_ptr` is non-null and pointer arithmetic is within bounds.
     let tls_aligned_size: usize = align_up(tls_size, PAGE_ALIGNMENT).ok_or_else(|| {
@@ -268,7 +298,10 @@ pub fn alloc() -> Result<Option<*mut u8>, Error> {
 ///
 /// # Description
 ///
-/// Cleans up the thread data area of the calling thread.
+/// Cleans up the thread data area of the calling thread, which terminates. It blocks the signals
+/// that the thread could catch, and leaves them blocked: without a thread data area, the thread can
+/// no longer tell that it holds the heap (see [`is_on_own_stack()`]), so a handler that interrupted
+/// it there, and allocated or forked, would wait forever.
 ///
 /// # Return Value
 ///
@@ -290,6 +323,11 @@ pub fn cleanup() -> Result<(), sys::error::Error> {
         return Ok(());
     }
 
+    match crate::allocator::SignalMaskGuard::acquire() {
+        Ok(signal_mask) => ::core::mem::forget(signal_mask),
+        Err(_error) => ::syslog::warn!("cleanup_tda(): failed to block signals (error={_error:?})"),
+    }
+
     // Clear the thread-local storage pointer before deallocating it to avoid a dangling segment
     // base.
     match sys::kcall::pm::__kcall_set_thread_data_area(core::ptr::null_mut()) {
@@ -299,6 +337,46 @@ pub fn cleanup() -> Result<(), sys::error::Error> {
             Err(error)
         },
     }
+}
+
+///
+/// # Description
+///
+/// Tells whether an address lies in the stack of the calling thread, as its thread data area
+/// records it. A thread thus tells a stack address that it recorded as the holder of a lock (see
+/// `sys::sync::stack_token()`) from those of other threads, including in a signal handler that
+/// interrupted it. This issues a kernel call, to find the thread data area of the thread.
+///
+/// # Parameters
+///
+/// - `address`: Address to check.
+///
+/// # Return Value
+///
+/// `true` if `address` lies in the stack of the calling thread, or `false` if it does not, or if
+/// the thread has no thread data area.
+///
+pub fn is_on_own_stack(address: usize) -> bool {
+    let tda_ptr: *mut u8 = match sys::kcall::pm::__kcall_get_thread_data_area() {
+        Ok(tda_ptr) if !tda_ptr.is_null() => tda_ptr,
+        _ => return false,
+    };
+    // SAFETY: the kernel returns the thread data area of the calling thread, which `alloc()`
+    // allocated, and which stays allocated while the thread uses it. Unaligned reads need no
+    // alignment.
+    let (low, high): (usize, usize) = unsafe {
+        (
+            tda_ptr
+                .add(TDA_STACK_LOW_OFFSET)
+                .cast::<usize>()
+                .read_unaligned(),
+            tda_ptr
+                .add(TDA_STACK_HIGH_OFFSET)
+                .cast::<usize>()
+                .read_unaligned(),
+        )
+    };
+    (low..high).contains(&address)
 }
 
 ///

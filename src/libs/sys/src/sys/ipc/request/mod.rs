@@ -73,6 +73,7 @@ pub use response_disposition::ResponseDisposition;
 pub use state::{
     clear_request_state,
     has_active_requests,
+    request_states_holder,
 };
 pub use state_fork_guard::{
     lock_request_states_for_fork,

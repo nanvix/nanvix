@@ -23,6 +23,7 @@ use crate::{
         ProcessIdentifier,
         ThreadIdentifier,
     },
+    sync::stack_token,
 };
 use ::alloc::collections::VecDeque;
 
@@ -69,7 +70,7 @@ impl RequestToken {
     /// while inherited entries are reset.
     pub unsafe fn rebind_after_fork(mut self, owner: ThreadIdentifier) -> Result<Self, Error> {
         {
-            let mut states = REQUEST_STATES.lock();
+            let mut states = REQUEST_STATES.lock(stack_token());
             for state in states.iter_mut() {
                 *state = RequestState::new();
             }
@@ -143,7 +144,7 @@ impl RequestToken {
 impl Drop for RequestToken {
     fn drop(&mut self) {
         let stash: Option<VecDeque<Message>> = {
-            let mut states = REQUEST_STATES.lock();
+            let mut states = REQUEST_STATES.lock(stack_token());
             states
                 .iter_mut()
                 .find(|state| state.owner() == self.owner)

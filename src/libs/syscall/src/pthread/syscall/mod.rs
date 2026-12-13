@@ -78,7 +78,10 @@ use ::sys::{
         },
         sched::__kcall_sched_yield,
     },
-    mm::VirtualAddress,
+    mm::{
+        Address,
+        VirtualAddress,
+    },
     pm::{
         SigSet,
         ThreadCreateArgs,
@@ -308,7 +311,8 @@ pub fn pthread_create_with_guard(
     // NOTE: The stack is automatically released if this object is dropped.
     let stack: Stack = Stack::with_guard(stack_size, guard_size)?;
 
-    let user_tda_ptr: Option<*mut u8> = ::sysalloc::tda::alloc()?;
+    let user_tda_ptr: Option<*mut u8> =
+        ::sysalloc::tda::alloc(stack.base().into_raw_value(), stack.size())?;
     let user_tda: Option<VirtualAddress> =
         user_tda_ptr.map(|tda_ptr| VirtualAddress::new(tda_ptr as usize));
 

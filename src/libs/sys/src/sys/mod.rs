@@ -30,5 +30,8 @@ pub mod number;
 /// Process management.
 pub mod pm;
 
+/// Synchronization primitives.
+pub mod sync;
+
 /// Time management.
 pub mod time;
