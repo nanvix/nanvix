@@ -14,7 +14,7 @@ mod manager;
 mod upool;
 
 #[cfg(feature = "test")]
-mod test;
+pub(super) mod test;
 
 //==================================================================================================
 // Imports
@@ -46,7 +46,10 @@ include!("mod.spec.rs");
 pub use self::{
     kframe::KernelFrame,
     manager::PhysMemoryManager,
-    upool::UserFrame,
+    upool::{
+        UserFrame,
+        UserFrameRange,
+    },
 };
 #[cfg(feature = "test")]
 pub use test::test;
