@@ -12,7 +12,8 @@ mod platform;
 
 pub use platform::{
     create_listener,
-    parse_sockaddr,
+    disinherit_stdio,
+    remove_socket,
     signal_server_started,
     socket_address,
     ExitSignals,

@@ -36,7 +36,10 @@
 //==================================================================================================
 
 use std::{
-    path::PathBuf,
+    path::{
+        Path,
+        PathBuf,
+    },
     process::Stdio,
     time::Duration,
 };
@@ -395,7 +398,7 @@ impl WorkloadRuntime for StandaloneRuntime {
 
         // Derive the binary directory from the kernel_path so nanvixd can locate
         // kernel.elf regardless of the working directory.
-        if let Some(bin_dir) = self.config.kernel_path.parent() {
+        if let Some(bin_dir) = binary_directory(&self.config.kernel_path) {
             cmd.arg("-bin-dir").arg(bin_dir);
         }
 
@@ -800,6 +803,17 @@ impl Drop for KillRequest {
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+/// Return the directory of the nanvixd executable that `kernel_path` names, if any.
+///
+/// A bare name, which the search path resolves, names no directory: nanvixd then looks for its
+/// binaries in its own directory. Naming an empty one instead would make it look for them in its
+/// working directory, which is the bundle of the task.
+fn binary_directory(kernel_path: &Path) -> Option<&Path> {
+    kernel_path
+        .parent()
+        .filter(|directory: &&Path| !directory.as_os_str().is_empty())
+}
 
 /// Build the body of the NEW request, which asks nanvixd to spawn `program` with `program_args` in a
 /// User VM for the task `id`. Serializing the body escapes the characters that JSON strings cannot

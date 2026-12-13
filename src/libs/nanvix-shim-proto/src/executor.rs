@@ -17,10 +17,7 @@ use std::{
         Read,
         Write,
     },
-    path::{
-        Path,
-        PathBuf,
-    },
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -34,7 +31,10 @@ use crate::{
 use containerd_shim_protos::{
     sandbox_async,
     shim_async,
-    ttrpc,
+    ttrpc::{
+        self,
+        asynchronous::transport::Listener,
+    },
     types::introspection::{
         RuntimeInfo,
         RuntimeVersion,
@@ -59,6 +59,11 @@ const RUNTIME_NAME: &str = "io.containerd.nanvix.v1";
 /// progress first). The shim then exits anyway, so that a wedged runtime (for example, one whose
 /// cleanup hangs) cannot keep it alive.
 const TERMINATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What the server that the `start` action spawns writes to its standard output once it listens,
+/// before it closes it. `start` reads that output to its end, and tells from it whether the server
+/// listens or exited.
+const SERVER_READY: &[u8] = b"ready\n";
 
 //==================================================================================================
 // Types
@@ -87,7 +92,12 @@ impl ShimExecutor {
         sys::socket_address(&self.args.address, &self.args.namespace, id)
     }
 
-    /// Handle the `start` command: fork a child shim process, reply with its bootstrap parameters.
+    /// Handle the `start` command: spawn the shim server (this executable, with the `run` action),
+    /// and once it listens, reply with its bootstrap parameters.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the server cannot be spawned, or if it exits before it listens.
     pub fn start(&mut self) -> anyhow::Result<()> {
         log::info!("[{}] shim start", self.args.id);
 
@@ -118,16 +128,28 @@ impl ShimExecutor {
             cmd.arg("-debug");
         }
 
+        // The child outlives this process, so it must not hold open the output of this process,
+        // which containerd reads to its end.
+        sys::disinherit_stdio();
         let mut child = cmd.spawn()?;
         let pid: u32 = child.id();
 
-        // Wait for the child to signal readiness by closing its stdout pipe.
-        // The shimv2 protocol: the child calls signal_server_started() once the
-        // ttrpc server is listening, which closes the write end of this pipe.
+        // Wait for the child to listen: it then writes SERVER_READY to its standard output, and
+        // closes it (see signal_ready()).
+        let mut ready: Vec<u8> = Vec::new();
         if let Some(mut stdout) = child.stdout.take() {
-            use std::io::Read;
-            let mut buf: Vec<u8> = Vec::new();
-            stdout.read_to_end(&mut buf)?;
+            stdout.read_to_end(&mut ready)?;
+        }
+
+        // The pipe also closes when the child exits before it listens. Report why, instead of an
+        // address on which nothing listens.
+        if ready != SERVER_READY {
+            let status: std::process::ExitStatus = child.wait()?;
+            let mut errors: String = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                stderr.read_to_string(&mut errors).ok();
+            }
+            anyhow::bail!("shim server exited ({status}) before listening: {}", errors.trim());
         }
 
         // Write PID file and address file in the bundle directory.
@@ -150,12 +172,8 @@ impl ShimExecutor {
     pub async fn delete(&mut self) -> anyhow::Result<()> {
         log::info!("[{}] shim delete", self.args.id);
 
-        // Remove the socket/pipe file.
-        let address: String = self.socket_address(&self.args.id);
-        let socket_path: &str = sys::parse_sockaddr(&address);
-        if Path::new(socket_path).exists() {
-            std::fs::remove_file(socket_path).ok();
-        }
+        // Remove the socket of the server, if it left it behind.
+        sys::remove_socket(&self.socket_address(&self.args.id));
 
         // Build and write a DeleteResponse protobuf to stdout.
         let mut resp = containerd_shim_protos::api::DeleteResponse::new();
@@ -184,7 +202,7 @@ impl ShimExecutor {
         // removes its socket.
         let mut signals: sys::ExitSignals = sys::ExitSignals::new()?;
 
-        self.serve(sys::signal_server_started, signals.recv(), TERMINATE_TIMEOUT)
+        self.serve(signal_ready, signals.recv(), TERMINATE_TIMEOUT)
             .await
     }
 
@@ -232,10 +250,7 @@ impl ShimExecutor {
 
         // Clean up socket/pipe file.
         if !self.args.socket.is_empty() {
-            let socket_path: &str = sys::parse_sockaddr(&self.args.socket);
-            if Path::new(socket_path).exists() {
-                std::fs::remove_file(socket_path).ok();
-            }
+            sys::remove_socket(&self.args.socket);
         }
 
         Ok(())
@@ -266,20 +281,9 @@ impl ShimExecutor {
             anyhow::bail!("no socket address provided");
         }
 
-        // Create a platform-specific listener (Unix socket or Windows named pipe), and build the
-        // ttrpc server from it.
-        #[cfg(unix)]
-        let server = {
-            let fd: i32 = sys::create_listener(&self.args.socket)?;
-            unsafe { ttrpc::asynchronous::Server::new().add_unix_listener(fd)? }
-        };
-        #[cfg(windows)]
-        let server = {
-            sys::create_listener(&self.args.socket)?;
-            // On Windows, ttrpc creates the named pipe during start().
-            // Pass the pipe address for the server to bind.
-            ttrpc::asynchronous::Server::new()
-        };
+        // Listen on a Unix socket, or on a named pipe on Windows.
+        let listener: Listener = sys::create_listener(&self.args.socket)?;
+        let server = ttrpc::asynchronous::Server::new().add_listener(listener);
 
         // Register Task service.
         let task_svc: Arc<dyn shim_async::Task + Send + Sync> = task_service;
@@ -297,6 +301,17 @@ impl ShimExecutor {
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+/// Tell the `start` action, which spawned this process, that the server listens: write
+/// [`SERVER_READY`] to the standard output, which `start` reads to its end, and close it (see
+/// [`sys::signal_server_started`]).
+fn signal_ready() {
+    let mut stdout: std::io::Stdout = std::io::stdout();
+    if let Err(e) = stdout.write_all(SERVER_READY).and_then(|()| stdout.flush()) {
+        log::error!("failed to tell the start action that the server listens: {e}");
+    }
+    sys::signal_server_started();
+}
 
 /// Handle the `-info` command: read the runtime options that containerd passes (a protobuf `Any`,
 /// or nothing) from `input`, and write the information of the runtime (a protobuf

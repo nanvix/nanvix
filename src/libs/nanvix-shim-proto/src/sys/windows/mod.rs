@@ -6,6 +6,9 @@
 //! On Windows, containerd communicates with shims via named pipes instead of
 //! Unix domain sockets. The address format is `\\.\pipe\containerd-shim-{hash}-pipe`.
 
+use std::io;
+
+use containerd_shim_protos::ttrpc::asynchronous::transport::Listener;
 use sha2::{
     Digest,
     Sha256,
@@ -13,6 +16,22 @@ use sha2::{
 use tokio::signal::windows::{
     ctrl_c,
     CtrlC,
+};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle,
+        SetHandleInformation,
+        HANDLE,
+        HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE,
+    },
+    System::Console::{
+        GetStdHandle,
+        SetStdHandle,
+        STD_ERROR_HANDLE,
+        STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE,
+    },
 };
 
 /// Compute a deterministic named pipe address from containerd address, namespace, and id.
@@ -23,53 +42,66 @@ pub fn socket_address(address: &str, namespace: &str, id: &str) -> String {
     format!(r"\\.\pipe\containerd-shim-{}-pipe", hex)
 }
 
-/// Extract the pipe path from an address string.
-pub fn parse_sockaddr(addr: &str) -> &str {
-    addr
+/// Create the named pipe at `address` (`\\.\pipe\<name>`), on which the ttrpc server listens.
+///
+/// # Errors
+///
+/// Fails if the pipe cannot be created, for example if a pipe with that name already exists: the
+/// shim must not share it with another server.
+pub fn create_listener(address: &str) -> anyhow::Result<Listener> {
+    Listener::bind_named_pipe(address)
+        .map_err(|e| anyhow::anyhow!("failed to create named pipe {address}: {e}"))
 }
 
-/// Create a named pipe listener at the given address.
-///
-/// On Windows, the ttrpc server creates the named pipe itself during `Server::start()`.
-/// This function just validates the address is not already in use.
-///
-/// Returns a dummy fd value (-1) since Windows doesn't use raw FDs for named pipes.
-pub fn create_listener(address: &str) -> anyhow::Result<i32> {
-    use std::{
-        fs::OpenOptions,
-        os::windows::prelude::OpenOptionsExt,
-    };
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+/// Remove what a ttrpc server that no longer listens left at `address`: nothing, as a named pipe
+/// disappears once its last instance is closed.
+pub fn remove_socket(_address: &str) {}
 
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .write(true)
-        .custom_flags(FILE_FLAG_OVERLAPPED);
-
-    if opts.open(address).is_ok() {
-        anyhow::bail!("named pipe already exists: {}", address);
+/// Keep the processes that this process spawns from inheriting its standard handles.
+///
+/// A process inherits every inheritable handle of the process that spawns it, not only its own
+/// standard handles. containerd reads the output of the `start` action to its end, so the server
+/// that `start` spawns, which outlives it, must not inherit that output: containerd would then wait
+/// for the server to exit.
+pub fn disinherit_stdio() {
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: `GetStdHandle()` has no preconditions, and `SetHandleInformation()` gets a valid
+        // handle.
+        unsafe {
+            let handle: HANDLE = GetStdHandle(id);
+            if is_valid(handle) && SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) == 0 {
+                log::warn!(
+                    "failed to keep standard handle {id} from being inherited: {}",
+                    io::Error::last_os_error()
+                );
+            }
+        }
     }
-
-    // Windows ttrpc creates the pipe; we just return a sentinel
-    Ok(-1)
 }
 
 /// Signal the parent process that the ttrpc server is ready.
 ///
-/// On Windows, we close stdout by setting it to an invalid handle.
+/// The `start` action reads the standard output of this process to its end. So point the standard
+/// output at the standard error, as `dup2()` does on Unix, and close the pipe that it was.
 pub fn signal_server_started() {
-    // On Windows, closing stdout signals readiness to the parent.
-    // The containerd-shim crate uses the same pattern.
+    // SAFETY: these functions have no preconditions, and `CloseHandle()` gets a valid handle, which
+    // nothing uses afterwards, as the standard output no longer refers to it.
     unsafe {
-        use windows_sys::Win32::{
-            Foundation::INVALID_HANDLE_VALUE,
-            System::Console::{
-                SetStdHandle,
-                STD_OUTPUT_HANDLE,
-            },
-        };
-        SetStdHandle(STD_OUTPUT_HANDLE, INVALID_HANDLE_VALUE);
+        let stdout: HANDLE = GetStdHandle(STD_OUTPUT_HANDLE);
+        let stderr: HANDLE = GetStdHandle(STD_ERROR_HANDLE);
+        if SetStdHandle(STD_OUTPUT_HANDLE, stderr) == 0 {
+            log::error!("failed to redirect the standard output: {}", io::Error::last_os_error());
+            return;
+        }
+        if is_valid(stdout) && stdout != stderr && CloseHandle(stdout) == 0 {
+            log::error!("failed to close the standard output: {}", io::Error::last_os_error());
+        }
     }
+}
+
+/// Tell whether `handle`, a standard handle, refers to an object.
+fn is_valid(handle: HANDLE) -> bool {
+    !handle.is_null() && handle != INVALID_HANDLE_VALUE
 }
 
 /// Signals that ask the shim to exit: Ctrl+C.
