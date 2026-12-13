@@ -189,3 +189,35 @@ async fn serve_removes_gateway_socket_on_shutdown() {
 
     assert!(!gateway_path.exists(), "gateway socket should be removed on shutdown");
 }
+
+#[tokio::test]
+async fn serve_serves_connections_concurrently() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temporary directory");
+    let server: TestServer = TestServer::start(test_config(tmp_dir.path(), None)).await;
+
+    // Keep a persistent connection open, which a server that serves connections one at a time
+    // would keep serving.
+    let mut idle: TcpStream = TcpStream::connect(server.sockaddr)
+        .await
+        .expect("failed to connect to server");
+    idle.write_all(READY_REQUEST)
+        .await
+        .expect("failed to send readiness probe");
+    let head: String = read_response_head(&mut idle).await;
+    assert!(head.starts_with("HTTP/1.1 204"), "unexpected response: {head}");
+
+    // Another connection is served meanwhile.
+    let mut stream: TcpStream = TcpStream::connect(server.sockaddr)
+        .await
+        .expect("failed to connect to server");
+    stream
+        .write_all(READY_REQUEST)
+        .await
+        .expect("failed to send readiness probe");
+    let head: String = timeout(SHUTDOWN_TIMEOUT, read_response_head(&mut stream))
+        .await
+        .expect("server should serve another connection while one is open");
+    assert!(head.starts_with("HTTP/1.1 204"), "unexpected response: {head}");
+
+    server.shut_down().await;
+}

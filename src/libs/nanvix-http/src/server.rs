@@ -31,9 +31,12 @@ use ::std::{
     net::SocketAddr,
     sync::Arc,
 };
-use ::tokio::net::{
-    TcpListener,
-    TcpStream,
+use ::tokio::{
+    net::{
+        TcpListener,
+        TcpStream,
+    },
+    task::JoinSet,
 };
 
 //==================================================================================================
@@ -88,13 +91,12 @@ impl HttpServer {
     /// Runs the HTTP server's main event loop.
     ///
     /// This method binds to the configured address, accepts incoming connections, and dispatches
-    /// them to HTTP client handlers. Connections are handled sequentially.
+    /// them to HTTP client handlers. Connections are served concurrently.
     ///
     /// The server runs until a shutdown signal is received (`SIGINT`, `SIGTERM`, `SIGHUP`, or
     /// `SIGQUIT` on Unix, Ctrl-C on Windows), at which point it performs graceful shutdown by
-    /// cleaning up all active sandboxes. The shutdown signal is honored even while a connection
-    /// is being served, in which case the connection is closed and its in-flight request is
-    /// cancelled.
+    /// cleaning up all active sandboxes. The connections that are being served when the shutdown
+    /// signal arrives are closed, and their in-flight requests are cancelled.
     ///
     /// # Returns
     ///
@@ -125,11 +127,10 @@ impl HttpServer {
 /// Serves incoming connections until a shutdown signal is received, and then performs graceful
 /// shutdown by cleaning up all active sandboxes.
 ///
-/// Connections are handled sequentially, but the shutdown signal is watched while a connection is
-/// being served, as well as while waiting for one. Serving a connection may take arbitrarily long:
-/// a client may keep an idle connection alive, and a KILL request waits for the VM to exit, which
-/// it may never do on its own. If the shutdown signal arrives while a connection is being served,
-/// the connection is closed and its in-flight request is cancelled.
+/// Each connection is served by a task of its own, so that a request that takes arbitrarily long
+/// does not hold up the others: a client may keep an idle connection alive, and a WAIT request
+/// waits for the VM to exit, which it may never do on its own. Once the shutdown signal arrives, the
+/// connections that are being served are closed, and their in-flight requests are cancelled.
 ///
 /// # Parameters
 ///
@@ -145,41 +146,48 @@ async fn serve(
 ) {
     ::tokio::pin!(shutdown_signal);
 
-    let signal: &str = loop {
-        let (stream, sockaddr): (TcpStream, SocketAddr) = tokio::select! {
-            result = http_listener.accept() => match result {
-                Ok(connection) => connection,
-                Err(e) => {
-                    error!("failed to accept connection ({e:?})");
-                    continue;
-                },
-            },
-            signal = &mut shutdown_signal => break signal,
-        };
+    // Tasks serving the connections.
+    let mut connections: JoinSet<()> = JoinSet::new();
 
-        debug!("accepted connection from {sockaddr:?}");
-        // Disable Nagle's algorithm so small HTTP responses are sent immediately
-        // instead of being delayed up to 40 ms by the TCP delayed-ACK interaction.
-        if let Err(e) = stream.set_nodelay(true) {
-            error!("failed to set TCP_NODELAY (error={e:?})");
-        }
-        // Handle each connection sequentially.
-        let client: HttpClient = HttpClient::new(state.clone());
-        let io: TokioIo<TcpStream> = TokioIo::new(stream);
+    let signal: &str = loop {
         tokio::select! {
-            result = http1::Builder::new().serve_connection(io, client) => {
+            result = http_listener.accept() => {
+                let (stream, sockaddr): (TcpStream, SocketAddr) = match result {
+                    Ok(connection) => connection,
+                    Err(e) => {
+                        error!("failed to accept connection ({e:?})");
+                        continue;
+                    },
+                };
+                debug!("accepted connection from {sockaddr:?}");
+                // Disable Nagle's algorithm so small HTTP responses are sent immediately
+                // instead of being delayed up to 40 ms by the TCP delayed-ACK interaction.
+                if let Err(e) = stream.set_nodelay(true) {
+                    error!("failed to set TCP_NODELAY (error={e:?})");
+                }
+                let client: HttpClient = HttpClient::new(state.clone());
+                let io: TokioIo<TcpStream> = TokioIo::new(stream);
+                connections.spawn(async move {
+                    if let Err(e) = http1::Builder::new().serve_connection(io, client).await {
+                        error!("failed to serve connection from {sockaddr:?} (error={e:?})");
+                    }
+                });
+            },
+            // Reap the tasks of the connections that were served.
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
                 if let Err(e) = result {
-                    error!("failed to serve connection (error={e:?})");
+                    error!("connection task failed (error={e:?})");
                 }
             },
-            signal = &mut shutdown_signal => {
-                info!("closing connection from {sockaddr:?} to shut down");
-                break signal;
-            },
+            signal = &mut shutdown_signal => break signal,
         }
     };
 
     info!("received {signal}, stopping...");
+    if !connections.is_empty() {
+        info!("closing {} connection(s) to shut down", connections.len());
+    }
+    connections.shutdown().await;
     let has_vm: bool = state.has_running_vm().await;
     info!("shutdown snapshot: has_running_vm={has_vm}");
     state.cleanup().await;

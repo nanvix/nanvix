@@ -299,6 +299,24 @@ pub struct StandaloneVmHandle {
     perf_timings: PerfTimings,
 }
 
+///
+/// # Description
+///
+/// Controller of a User VM running in standalone mode.
+///
+/// A controller stops the VM independently of its [`StandaloneVmHandle`], so that one task can wait
+/// for the VM to exit while another one stops it. Created via [`StandaloneVmHandle::controller`].
+///
+#[derive(Clone)]
+pub struct StandaloneVmController {
+    /// Aborts the task running the VM.
+    vmm_aborter: AbortHandle,
+    /// Aborts the task processing IKC messages.
+    io_aborter: AbortHandle,
+    /// Aborts the shutdown watchdog task.
+    watchdog_aborter: AbortHandle,
+}
+
 //==================================================================================================
 // Implementations
 //==================================================================================================
@@ -450,6 +468,19 @@ impl StandaloneVmHandle {
     ///
     /// # Description
     ///
+    /// Returns a controller of the VM, which stops the VM while this handle waits for it.
+    ///
+    pub fn controller(&self) -> StandaloneVmController {
+        StandaloneVmController {
+            vmm_aborter: self.vmm_handle.abort_handle(),
+            io_aborter: self.io_handle.abort_handle(),
+            watchdog_aborter: self.watchdog_handle.abort_handle(),
+        }
+    }
+
+    ///
+    /// # Description
+    ///
     /// Waits for the VM to finish and returns its exit status.
     ///
     /// Awaits both the VMM task and the I/O handler task, then returns the raw exit status
@@ -541,6 +572,21 @@ impl StandaloneVmHandle {
         let _ = self.vmm_handle.await;
         let _ = self.io_handle.await;
         let _ = self.watchdog_handle.await;
+    }
+}
+
+impl StandaloneVmController {
+    ///
+    /// # Description
+    ///
+    /// Aborts the VM and I/O handler tasks without waiting for completion, as
+    /// [`StandaloneVmHandle::abort`] does. A pending [`StandaloneVmHandle::wait`] then returns an
+    /// error, as the VM task was cancelled.
+    ///
+    pub fn abort(&self) {
+        self.vmm_aborter.abort();
+        self.io_aborter.abort();
+        self.watchdog_aborter.abort();
     }
 }
 
