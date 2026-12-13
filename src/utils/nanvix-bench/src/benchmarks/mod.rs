@@ -7,6 +7,7 @@
 
 mod vmm;
 
+mod density;
 mod gateway;
 mod socket_echo;
 mod standalone;
@@ -46,13 +47,14 @@ pub(crate) const CHANNEL_CAPACITY: usize = 1024;
 ///
 /// # Description
 ///
-/// Prints a percentile latency table (p50, p95, p99) with the given header.
+/// Prints a percentile table (p50, p95, p99) with the given header, for latencies or for other
+/// samples, such as memory sizes.
 ///
 /// # Parameters
 ///
 /// - `header`: Title of the table, printed at the start of its header row.
-/// - `unit`: Unit of the latencies, printed in the column headers (e.g., `us`).
-/// - `data`: Latency samples of each table row, keyed by row name. Samples are sorted in place.
+/// - `unit`: Unit of the samples, printed in the column headers (e.g., `us` or `KiB`).
+/// - `data`: Samples of each table row, keyed by row name. Samples are sorted in place.
 ///
 pub(crate) fn print_latency_table(header: &str, unit: &str, data: &mut [(&str, Vec<u128>)]) {
     let p50_label: String = format!("p50 ({unit})");

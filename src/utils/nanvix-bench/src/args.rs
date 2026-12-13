@@ -29,6 +29,7 @@ pub struct Args {
     iterations: usize,
     payload_size_override: Option<usize>,
     strict: bool,
+    vm_count: usize,
 }
 
 //==================================================================================================
@@ -43,13 +44,18 @@ impl Args {
     const OPT_ITERATIONS: &'static str = "-iterations";
     const OPT_PAYLOAD_SIZE: &'static str = "-payload-size";
     pub const OPT_STRICT: &'static str = "-strict";
+    const OPT_VMS: &'static str = "-vms";
     const WARM_START_VMM_PAYLOAD_PREFIX_SIZE: usize = ::std::mem::size_of::<u32>();
+    /// Number of user VMs that each iteration of the density benchmark starts at once, unless
+    /// `-vms` says otherwise.
+    const DEFAULT_VM_COUNT: usize = 4;
 
     fn usage(program_name: &str) {
         let benchmarks: &str = "\
   boot-time              Measure raw user VM boot latency.
   cold-start             Measure start-up latency from client's perspective.
     cold-start-uvm         Measure User VM start-up through its first gateway response.
+  density                Measure the steady-state host memory (RSS) of idle user VMs.
   snapshot-restore       Measure snapshot restore latency vs boot-time.
   syscall-bench          Measure system call latencies inside the guest.
   vfs-bench              Measure VFS operation latencies through vfsd on a dense ramfs.
@@ -85,6 +91,8 @@ Options:
              {warm_start_vmm_prefix_size}-byte prefix; all sweep a range of sizes when omitted).
   {strict}                            Fail if an environment check reports a warning (default: \
              warn and run the benchmark).
+  {vms} <num>                         Number of user VMs that each iteration of the density \
+             benchmark starts at once (default: {default_vm_count}).
 {help_option}
 
 Environment checks run before the benchmark and print their report to stderr.
@@ -98,6 +106,9 @@ Examples:
 
     # Run warm-start-gateway with a 1KiB payload
     {program_name} {benchmark} warm-start-gateway {payload_size} 1024
+
+  # Run density with 10 iterations of 8 user VMs each
+  {program_name} {benchmark} density {vms} 8 {iterations} 10
 ",
             program_name = program_name,
             benchmark = Self::OPT_BENCHMARK,
@@ -107,6 +118,8 @@ Examples:
             iterations = Self::OPT_ITERATIONS,
             payload_size = Self::OPT_PAYLOAD_SIZE,
             strict = Self::OPT_STRICT,
+            vms = Self::OPT_VMS,
+            default_vm_count = Self::DEFAULT_VM_COUNT,
             warm_start_vmm_prefix_size = Self::WARM_START_VMM_PAYLOAD_PREFIX_SIZE,
             help_option = help_option,
         );
@@ -119,6 +132,7 @@ Examples:
         let mut iterations: usize = 100;
         let mut payload_size: Option<usize> = None;
         let mut strict: bool = false;
+        let mut vm_count: Option<usize> = None;
 
         let mut i: usize = 1;
         while i < args.len() {
@@ -183,6 +197,22 @@ Examples:
                     payload_size = Some(parsed_payload_size);
                 },
                 Self::OPT_STRICT => strict = true,
+                Self::OPT_VMS => {
+                    i += 1;
+                    if i >= args.len() {
+                        Self::usage(args[0].as_str());
+                        return Err(anyhow::anyhow!("missing value for: {}", Self::OPT_VMS));
+                    }
+                    let parsed_vm_count: usize = args[i].parse::<usize>()?;
+                    if parsed_vm_count == 0 {
+                        Self::usage(args[0].as_str());
+                        return Err(anyhow::anyhow!(
+                            "{} must be a positive integer",
+                            Self::OPT_VMS,
+                        ));
+                    }
+                    vm_count = Some(parsed_vm_count);
+                },
                 arg => {
                     Self::usage(args[0].as_str());
                     return Err(anyhow::anyhow!("invalid argument: {arg}"));
@@ -223,6 +253,15 @@ Examples:
                     ));
                 }
 
+                // Reject -vms when it would be silently ignored.
+                if vm_count.is_some() && !matches!(benchmark, BenchmarkFlavour::Density) {
+                    Self::usage(args[0].as_str());
+                    return Err(anyhow::anyhow!(
+                        "{benchmark} benchmark does not accept {}",
+                        Self::OPT_VMS,
+                    ));
+                }
+
                 Ok(Self {
                     benchmark,
                     bin_directory,
@@ -230,6 +269,7 @@ Examples:
                     iterations,
                     payload_size_override: payload_size,
                     strict,
+                    vm_count: vm_count.unwrap_or(Self::DEFAULT_VM_COUNT),
                 })
             },
             Err(_) => {
@@ -263,6 +303,11 @@ Examples:
     /// Returns whether warnings of the environment checks are fatal.
     pub fn strict(&self) -> bool {
         self.strict
+    }
+
+    /// Returns the number of user VMs that each iteration of the density benchmark starts at once.
+    pub fn vm_count(&self) -> usize {
+        self.vm_count
     }
 }
 

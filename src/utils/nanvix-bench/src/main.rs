@@ -222,6 +222,7 @@ async fn run(args: Args) -> Result<()> {
         BenchmarkFlavour::BootTime => benchmark.run_boot_time().await,
         BenchmarkFlavour::ColdStart => benchmark.run_cold_start_standalone().await,
         BenchmarkFlavour::ColdStartUvm => benchmark.run_cold_start_uvm().await,
+        BenchmarkFlavour::Density => benchmark.run_density(args.vm_count()).await,
         BenchmarkFlavour::SnapshotRestore => benchmark.run_snapshot_restore().await,
         BenchmarkFlavour::SyscallBench => benchmark.run_syscall_bench_standalone().await,
         BenchmarkFlavour::VfsBench => benchmark.run_vfs_bench_standalone().await,

@@ -154,3 +154,36 @@ fn parse_accepts_bin_directory_only_when_given() {
     assert_eq!(given.bin_directory(), Some(Path::new("base/bin")));
     assert_eq!(omitted.bin_directory(), None);
 }
+
+#[test]
+fn parse_accepts_density_vm_count() {
+    let args: Vec<String> = ["nanvix-bench", "-benchmark", "density", "-vms", "8"]
+        .map(String::from)
+        .to_vec();
+
+    let args: Args = Args::parse(args).expect("expected density VM count to parse");
+
+    assert!(matches!(args.benchmark(), super::BenchmarkFlavour::Density));
+    assert_eq!(args.vm_count(), 8);
+}
+
+#[test]
+fn parse_rejects_invalid_vm_counts() {
+    let cases: [(&str, &str, &str); 2] = [
+        ("density", "0", "positive integer"),
+        ("cold-start", "8", "does not accept -vms"),
+    ];
+
+    for (benchmark, vm_count, reason) in cases {
+        let args: Vec<String> = ["nanvix-bench", "-benchmark", benchmark, "-vms", vm_count]
+            .map(String::from)
+            .to_vec();
+
+        let error: anyhow::Error = match Args::parse(args) {
+            Ok(_) => panic!("expected -vms {vm_count} to be rejected for {benchmark}"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains(reason), "unexpected error: {error}");
+    }
+}

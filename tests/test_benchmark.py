@@ -45,6 +45,23 @@ p95: 1800 us
 p99: 2100 us
 """
 
+# Output of `nanvix-bench -benchmark density -vms 2 -iterations 2`.
+DENSITY_STDOUT = """
+VMs per iteration: 2
+Mean RSS per VM: 40970 KiB
+Mean total RSS: 81940 KiB
+
+Memory                  Samples  p50 (KiB)  p95 (KiB)  p99 (KiB)
+--------------------------------------------------------------
+rss-per-vm                    4      40972      40980      40980
+rss-total                     2      81940      81944      81944
+
+Spin-up                 Samples   p50 (us)   p95 (us)   p99 (us)
+--------------------------------------------------------------
+vm-ready                      4     251000     262000     262000
+batch-ready                   2     263000     264000     264000
+"""
+
 # Environment report that `nanvix-bench` prints to stderr before it runs a benchmark.
 ENVIRONMENT_REPORT = """\
 Environment check  Status   Details
@@ -107,6 +124,22 @@ class FilterBenchmarkStdoutTest(unittest.TestCase):
                 "abc123,Kernel,getppid,20,328,345,345",
                 "abc123,Daemons,getpgrp,20,14306,18498,18498",
                 "abc123,Daemons,open+close,20,96062,130889,130889",
+            ],
+        )
+
+    def test_density_reports_one_row_per_metric(self) -> None:
+        csv_text = benchmark.filter_benchmark_stdout(
+            "density", DENSITY_STDOUT, "abc123"
+        )
+
+        self.assertEqual(
+            csv_text.splitlines(),
+            [
+                "commit,section,operation,samples,p50,p95,p99",
+                "abc123,Memory,rss-per-vm,4,40972,40980,40980",
+                "abc123,Memory,rss-total,2,81940,81944,81944",
+                "abc123,Spin-up,vm-ready,4,251000,262000,262000",
+                "abc123,Spin-up,batch-ready,2,263000,264000,264000",
             ],
         )
 
@@ -176,6 +209,38 @@ class RunBenchmarkTest(unittest.TestCase):
         self.assertIn(ENVIRONMENT_REPORT, output)
         self.assertNotIn(PERF_TIMINGS_RECORD, output)
         self.assertEqual(records, PERF_TIMINGS_RECORD + "\n")
+
+    def test_vms_is_forwarded_to_density_only(self) -> None:
+        result = subprocess.CompletedProcess(
+            args="", returncode=0, stdout=DENSITY_STDOUT.encode(), stderr=b""
+        )
+        args = argparse.Namespace(
+            benchmark="density",
+            machine_type="microvm",
+            hwloc=None,
+            bin_dir="bin",
+            iterations=2,
+            payload_size=None,
+            vms=2,
+            output_dir=None,
+            commit="abc123",
+            strict=False,
+        )
+        with contextlib.ExitStack() as stack:
+            run = stack.enter_context(
+                mock.patch.object(benchmark, "_run_with_timeout", return_value=result)
+            )
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            benchmark.run_benchmark(args)
+
+            # Other benchmarks would ignore the VM count, so they reject it before running.
+            args.benchmark = "boot-time"
+            with self.assertRaises(ValueError):
+                benchmark.run_benchmark(args)
+
+        tokens = run.call_args.args[0].split()
+        self.assertEqual(tokens[tokens.index("-vms") + 1], "2")
+        self.assertEqual(run.call_count, 1)
 
 
 class BinDirSupportTest(unittest.TestCase):
