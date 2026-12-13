@@ -335,19 +335,62 @@ pub(crate) unsafe fn raw_socketpair(
     -1
 }
 
-/// Raw operation to enable or disable non-blocking mode on a socket.
-///
-/// Uses `ioctlsocket(FIONBIO)`. Returns 0 on success and `SOCKET_ERROR` (-1) on failure, with the
-/// Winsock error retrievable via `WSAGetLastError`.
+/// Raw operation to create a socket, in non-blocking mode. Returns [`INVALID_SOCKET`] on failure,
+/// with the error retrievable via `WSAGetLastError`.
+#[inline]
+pub(crate) fn raw_socket(
+    domain: libc::c_int,
+    typ: libc::c_int,
+    protocol: libc::c_int,
+) -> RawSocket {
+    // SAFETY: `socket()` takes no pointer, and `nonblocking()` gets the socket that it created.
+    unsafe { nonblocking(libc::socket(domain, typ, protocol)) }
+}
+
+/// Raw accept operation, which switches the accepted socket to non-blocking mode.
+#[inline]
+pub(crate) unsafe fn raw_accept(
+    fd: RawSocket,
+    addr: *mut libc::sockaddr,
+    addrlen: *mut SocklenT,
+) -> RawSocket {
+    nonblocking(libc::accept(fd, addr, addrlen))
+}
+
+/// Switches the socket `socket`, which was just created, to non-blocking mode with
+/// `ioctlsocket(FIONBIO)`, and closes it if that fails. Returns the socket, or [`INVALID_SOCKET`]
+/// if it is invalid or was closed, with the error retrievable via `WSAGetLastError`.
 ///
 /// # Safety
 ///
-/// `fd` must be a socket handle that is valid for `ioctlsocket()` on this process. The caller is
-/// responsible for ensuring that concurrent users of the socket tolerate mode changes.
+/// `socket` must be [`INVALID_SOCKET`] or a socket of this process that no one else uses yet.
+unsafe fn nonblocking(socket: RawSocket) -> RawSocket {
+    if socket == INVALID_SOCKET {
+        return INVALID_SOCKET;
+    }
+    let mut mode: libc::c_ulong = 1;
+    if winsock::ioctlsocket(socket, winsock::FIONBIO, &mut mode) == 0 {
+        return socket;
+    }
+    let error: libc::c_int = winsock::WSAGetLastError();
+    winsock::closesocket(socket);
+    winsock::WSASetLastError(error);
+    INVALID_SOCKET
+}
+
+/// Option of the socket level that reports and clears the pending error of a socket.
+pub(crate) const SO_ERROR: libc::c_int = 0x1007;
+
+/// Raw operation to read the integer option `name` of the socket level into `value`. Returns 0 on
+/// success and `SOCKET_ERROR` (-1) on failure, with the error retrievable via `WSAGetLastError`.
 #[inline]
-pub(crate) unsafe fn raw_set_nonblocking(fd: RawSocket, nonblocking: bool) -> libc::c_int {
-    let mut mode: libc::c_ulong = if nonblocking { 1 } else { 0 };
-    winsock::ioctlsocket(fd, winsock::FIONBIO, &mut mode as *mut libc::c_ulong)
+pub(crate) unsafe fn raw_socket_option(
+    fd: RawSocket,
+    name: libc::c_int,
+    value: &mut libc::c_int,
+) -> libc::c_int {
+    let mut len: SocklenT = size_of::<libc::c_int>() as SocklenT;
+    libc::getsockopt(fd, winsock::SOL_SOCKET, name, (value as *mut libc::c_int).cast(), &mut len)
 }
 
 //==================================================================================================
@@ -416,6 +459,9 @@ pub(crate) mod winsock {
 
     // ioctlsocket command to enable/disable non-blocking mode (FIONBIO).
     pub const FIONBIO: c_long = 0x8004667Eu32 as c_long;
+
+    /// Level of the options that apply to sockets of every protocol.
+    pub const SOL_SOCKET: c_int = 0xffff;
 
     /// Socket descriptor used by `WSAPoll()`.
     #[repr(C)]

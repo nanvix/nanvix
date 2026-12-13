@@ -8,6 +8,10 @@
 //! wait on the cancellation ends at once, whether it started before or after the cancellation, and
 //! the calls fail with `ECANCELED`.
 //!
+//! The host sockets of the backend are in non-blocking mode from their creation, so that no host
+//! call blocks: a call that cannot complete at once waits this way until its socket is ready, and
+//! then runs again.
+//!
 //! The latch is an `eventfd` on Linux, and on Windows, where `WSAPoll()` polls only sockets, a UDP
 //! socket bound to the loopback address. No one reads it, so it stays readable once set, and any
 //! number of calls can wait on the same cancellation. A cancellation creates its latch when a call
@@ -37,10 +41,13 @@ use crate::{
     },
 };
 use ::log::error;
-use ::std::sync::{
-    Mutex,
-    MutexGuard,
-    PoisonError,
+use ::std::{
+    sync::{
+        Mutex,
+        MutexGuard,
+        PoisonError,
+    },
+    time::Duration,
 };
 use ::sys::error::{
     errno_to_error_code,
@@ -50,6 +57,14 @@ use ::sys::error::{
 //==================================================================================================
 // Constants
 //==================================================================================================
+
+/// Time that a call sleeps before it waits again, the first time that its socket reported
+/// readiness but the call still could not complete.
+const MIN_RETRY_DELAY: Duration = Duration::from_millis(1);
+
+/// Longest time that a call sleeps before it waits again, when its socket keeps reporting
+/// readiness but the call still cannot complete.
+const MAX_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Longest time, in milliseconds, that a wait goes without checking its cancellation, in case the
 /// latch of the cancellation could not be set.
@@ -112,15 +127,27 @@ impl Cancellation {
     /// # Description
     ///
     /// Waits until the socket `sockfd` reports one of the platform poll `events`, or an error or
-    /// hang-up, unless the cancellation ends the wait.
+    /// hang-up, after sleeping for `delay` first, unless the cancellation ends the wait.
     ///
     /// # Errors
     ///
     /// - [`ErrorCode::OperationCanceled`]: the cancellation was cancelled.
     /// - Any error of `poll()`, or of the creation of the latch.
     ///
-    pub(crate) fn wait(&self, sockfd: i32, events: libc::c_short) -> Result<(), NetError> {
+    pub(crate) fn wait(
+        &self,
+        sockfd: i32,
+        events: libc::c_short,
+        delay: Duration,
+    ) -> Result<(), NetError> {
         let latch: RawSocket = self.latch()?;
+        if !delay.is_zero() {
+            let timeout: libc::c_int =
+                libc::c_int::try_from(delay.as_millis()).unwrap_or(libc::c_int::MAX);
+            if poll(&mut [poll_fd(latch, PLATFORM_POLLIN)], timeout)? > 0 {
+                return Err(cancelled());
+            }
+        }
         let mut fds: [RawPollFd; 2] = [
             poll_fd(i32_to_raw(sockfd), events),
             poll_fd(latch, PLATFORM_POLLIN),
@@ -223,6 +250,44 @@ impl Drop for Latch {
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Runs `call`, a non-blocking call on the socket `sockfd`, until it does not fail with a
+/// would-block error, waiting in between until the socket reports one of the platform poll
+/// `events`, unless `wait` is `None`, which runs it once.
+///
+/// The host does not report every event that a call waits for: an unconnected Unix socket polls as
+/// writable while its `connect()` finds the backlog of the listener full, or its `sendto()` the
+/// queue of the peer full. So once the call would still block after the socket reported readiness,
+/// each wait sleeps first, longer each time up to `MAX_RETRY_DELAY`, which keeps it from spinning.
+///
+/// # Errors
+///
+/// - [`ErrorCode::OperationCanceled`]: `wait` was cancelled, before the call completed.
+/// - Any error of `call`, or of the wait.
+///
+pub(crate) fn block<R>(
+    sockfd: i32,
+    events: libc::c_short,
+    wait: Option<&Cancellation>,
+    mut call: impl FnMut() -> Result<R, NetError>,
+) -> Result<R, NetError> {
+    let Some(cancellation) = wait else {
+        return call();
+    };
+    let mut delay: Duration = Duration::ZERO;
+    loop {
+        cancellation.check()?;
+        match call() {
+            Err(error) if error.is_would_block() => {},
+            result => return result,
+        }
+        cancellation.wait(sockfd, events, delay)?;
+        delay = (delay * 2).clamp(MIN_RETRY_DELAY, MAX_RETRY_DELAY);
+    }
+}
 
 /// Polls `fds` for at most `timeout` milliseconds, or indefinitely if `timeout` is negative, and
 /// returns how many of them reported events: none if a signal interrupted the wait, as on a

@@ -250,7 +250,19 @@ pub(crate) unsafe fn raw_shutdown(fd: RawSocket, how: libc::c_int) -> libc::c_in
     libc::shutdown(fd, how)
 }
 
-/// Raw socketpair operation.
+/// Raw operation to create a socket, in non-blocking mode. Returns [`INVALID_SOCKET`] on failure,
+/// with the platform errno set.
+#[inline]
+pub(crate) fn raw_socket(
+    domain: libc::c_int,
+    typ: libc::c_int,
+    protocol: libc::c_int,
+) -> RawSocket {
+    // SAFETY: `socket()` takes no pointer.
+    unsafe { libc::socket(domain, typ | libc::SOCK_NONBLOCK, protocol) }
+}
+
+/// Raw socketpair operation, which creates the sockets in non-blocking mode.
 #[inline]
 pub(crate) unsafe fn raw_socketpair(
     domain: libc::c_int,
@@ -258,30 +270,32 @@ pub(crate) unsafe fn raw_socketpair(
     protocol: libc::c_int,
     sv: &mut [libc::c_int; 2],
 ) -> libc::c_int {
-    libc::socketpair(domain, typ, protocol, sv.as_mut_ptr())
+    libc::socketpair(domain, typ | libc::SOCK_NONBLOCK, protocol, sv.as_mut_ptr())
 }
 
-/// Raw operation to enable or disable non-blocking mode on a socket.
-///
-/// Uses `fcntl(F_GETFL)` followed by `fcntl(F_SETFL)` to toggle `O_NONBLOCK`. Returns 0 on success
-/// and -1 on failure, with the platform errno set.
-///
-/// # Safety
-///
-/// `fd` must be a file descriptor that is valid for `fcntl()` on this process. The caller is
-/// responsible for ensuring that concurrent users of the descriptor tolerate status-flag changes.
+/// Raw accept operation, which creates the accepted socket in non-blocking mode.
 #[inline]
-pub(crate) unsafe fn raw_set_nonblocking(fd: RawSocket, nonblocking: bool) -> libc::c_int {
-    let flags: libc::c_int = libc::fcntl(fd, libc::F_GETFL, 0);
-    if flags < 0 {
-        return -1;
-    }
-    let new_flags: libc::c_int = if nonblocking {
-        flags | libc::O_NONBLOCK
-    } else {
-        flags & !libc::O_NONBLOCK
-    };
-    libc::fcntl(fd, libc::F_SETFL, new_flags)
+pub(crate) unsafe fn raw_accept(
+    fd: RawSocket,
+    addr: *mut libc::sockaddr,
+    addrlen: *mut SocklenT,
+) -> RawSocket {
+    libc::accept4(fd, addr, addrlen, libc::SOCK_NONBLOCK)
+}
+
+/// Option of the socket level that reports and clears the pending error of a socket.
+pub(crate) const SO_ERROR: libc::c_int = libc::SO_ERROR;
+
+/// Raw operation to read the integer option `name` of the socket level into `value`. Returns 0 on
+/// success and -1 on failure, with the platform errno set.
+#[inline]
+pub(crate) unsafe fn raw_socket_option(
+    fd: RawSocket,
+    name: libc::c_int,
+    value: &mut libc::c_int,
+) -> libc::c_int {
+    let mut len: SocklenT = size_of::<libc::c_int>() as SocklenT;
+    libc::getsockopt(fd, libc::SOL_SOCKET, name, (value as *mut libc::c_int).cast(), &mut len)
 }
 
 //==================================================================================================

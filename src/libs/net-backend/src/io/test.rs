@@ -9,7 +9,7 @@ use crate::error::NetError;
 fn send_count_exceeds_buffer() {
     let backend: NetBackend = NetBackend::new().expect("platform initialization should succeed");
     let buf: [u8; 4] = [0; 4];
-    let result: Result<isize, NetError> = backend.send(0, &buf, 8, 0);
+    let result: Result<isize, NetError> = backend.send(0, &buf, 8, 0, None);
     assert!(result.is_err(), "send with count > buf.len() should fail");
     match result {
         Err(NetError::Errno(code)) => {
@@ -24,7 +24,7 @@ fn send_count_exceeds_buffer() {
 fn recv_count_exceeds_buffer() {
     let backend: NetBackend = NetBackend::new().expect("platform initialization should succeed");
     let mut buf: [u8; 4] = [0; 4];
-    let result: Result<isize, NetError> = backend.recv(0, &mut buf, 8, 0);
+    let result: Result<isize, NetError> = backend.recv(0, &mut buf, 8, 0, None);
     assert!(result.is_err(), "recv with count > buf.len() should fail");
     match result {
         Err(NetError::Errno(code)) => {
