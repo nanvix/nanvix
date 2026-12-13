@@ -104,11 +104,8 @@ pub unsafe extern "C" fn fopen(pathname: *const c_char, mode: *const c_char) -> 
     }
 
     let file: *mut FILE = ptr.cast::<FILE>();
-    (*file).fd = fd;
-    (*file).eof = 0;
-    (*file).error = 0;
-    (*file).ungetc_buf = -1;
-    (*file).orientation = 0;
+    // SAFETY: `file` points to freshly allocated memory of the size of a FILE.
+    unsafe { file.write(FILE::new(fd)) };
 
     file
 }

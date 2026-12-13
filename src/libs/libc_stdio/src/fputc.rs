@@ -5,17 +5,12 @@
 // Imports
 //==================================================================================================
 
-use crate::streams::FILE;
-use ::sysapi::{
-    ffi::{
-        c_int,
-        c_void,
-    },
-    sys_types::{
-        c_size_t,
-        c_ssize_t,
-    },
+use crate::{
+    buffer,
+    streams::FILE,
+    EOF,
 };
+use ::sysapi::ffi::c_int;
 
 //==================================================================================================
 // Standalone Functions
@@ -46,24 +41,15 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fputc(c: c_int, stream: *mut FILE) -> c_int {
-    extern "C" {
-        fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
-    }
-
     if stream.is_null() {
-        return -1;
+        return EOF;
     }
 
-    let fd: c_int = (*stream).fd;
     let byte: u8 = c as u8;
-    // SAFETY: byte is a valid 1-byte value on the stack, fd comes from a valid FILE.
-    let ret: c_ssize_t = unsafe { write(fd, (&raw const byte).cast::<c_void>(), 1 as c_size_t) };
-    if ret < 0 {
-        // POSIX: on a write error the error indicator for the stream shall be set.
-        (*stream).error = 1;
-        -1
-    } else {
-        byte as c_int
+    // SAFETY: stream is a valid FILE. On a write error, its error indicator is set.
+    match unsafe { buffer::write_text(stream, &[byte]) } {
+        Ok(()) => c_int::from(byte),
+        Err(_) => EOF,
     }
 }
 

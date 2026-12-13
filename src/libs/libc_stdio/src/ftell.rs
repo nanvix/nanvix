@@ -6,16 +6,10 @@
 //==================================================================================================
 
 use crate::{
+    buffer,
     streams::FILE,
-    SEEK_CUR,
 };
-use ::sysapi::{
-    ffi::{
-        c_int,
-        c_long,
-    },
-    sys_types::off_t,
-};
+use ::sysapi::ffi::c_long;
 
 //==================================================================================================
 // Standalone Functions
@@ -46,22 +40,10 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn ftell(stream: *mut FILE) -> c_long {
-    extern "C" {
-        fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t;
-    }
-
     if stream.is_null() {
         return -1;
     }
 
-    let fd: c_int = (*stream).fd;
-    // SAFETY: fd comes from a valid FILE.
-    let pos: off_t = unsafe { lseek(fd, 0, SEEK_CUR) };
-    if pos < 0 {
-        // Reflect the seek failure in the stream's error indicator so ferror() reports it.
-        (*stream).error = 1;
-        return -1;
-    }
-    // A lookahead byte has been read from the descriptor but not consumed from the stream.
-    (pos - off_t::from((*stream).ungetc_buf != crate::EOF)) as c_long
+    // SAFETY: stream is a valid FILE. A failure sets its error indicator, so ferror() reports it.
+    unsafe { buffer::position(stream) as c_long }
 }

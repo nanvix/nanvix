@@ -5,13 +5,7 @@ use super::fwide;
 use ::libc_stdio::FILE;
 
 fn make_file() -> FILE {
-    FILE {
-        fd: 0,
-        eof: 0,
-        error: 0,
-        ungetc_buf: -1,
-        orientation: 0,
-    }
+    FILE::new(0)
 }
 
 #[test]

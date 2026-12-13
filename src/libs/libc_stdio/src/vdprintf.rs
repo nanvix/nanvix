@@ -21,8 +21,15 @@ use ::sysapi::ffi::{
 //==================================================================================================
 
 /// Wraps a [`VaList`] to implement [`ArgSource`].
-struct VaListArgs<'a> {
+pub(crate) struct VaListArgs<'a> {
     va: VaList<'a>,
+}
+
+impl<'a> VaListArgs<'a> {
+    /// Creates an argument source that consumes `va`.
+    pub(crate) fn new(va: VaList<'a>) -> Self {
+        Self { va }
+    }
 }
 
 impl<'a> ArgSource for VaListArgs<'a> {
@@ -101,7 +108,7 @@ impl<'a> ArgSource for VaListArgs<'a> {
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn vdprintf(fd: c_int, fmt: *const c_char, ap: VaList<'_>) -> c_int {
     let mut writer: FdWriter = FdWriter::new(fd);
-    let mut args: VaListArgs<'_> = VaListArgs { va: ap };
+    let mut args: VaListArgs<'_> = VaListArgs::new(ap);
     let fmt_ret: c_int = format_core(&mut writer, fmt, &mut args);
     if fmt_ret < 0 {
         return fmt_ret;

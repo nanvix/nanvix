@@ -5,24 +5,15 @@
 // Imports
 //==================================================================================================
 
-use ::sysapi::{
-    ffi::{
-        c_char,
-        c_int,
-        c_void,
-    },
-    sys_types::{
-        c_size_t,
-        c_ssize_t,
-    },
+use crate::{
+    buffer,
+    streams::FILE,
+    EOF,
 };
-
-//==================================================================================================
-// Constants
-//==================================================================================================
-
-/// File descriptor for standard output.
-const STDOUT_FD: c_int = 1;
+use ::sysapi::ffi::{
+    c_char,
+    c_int,
+};
 
 //==================================================================================================
 // Standalone Functions
@@ -31,7 +22,7 @@ const STDOUT_FD: c_int = 1;
 ///
 /// # Description
 ///
-/// Writes the string `s` followed by a newline character to standard output.
+/// Writes the string `s` followed by a newline character to the standard output stream.
 ///
 /// # Parameters
 ///
@@ -52,39 +43,18 @@ const STDOUT_FD: c_int = 1;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn puts(s: *const c_char) -> c_int {
-    extern "C" {
-        fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
-    }
-
     if s.is_null() {
-        return -1;
+        return EOF;
     }
 
-    // Compute string length.
-    let mut len: usize = 0;
-    // SAFETY: s is non-null; we walk until the null terminator.
+    // SAFETY: s is a valid, null-terminated string, and stdout() returns a valid stream.
     unsafe {
-        while *s.add(len) != 0 {
-            len += 1;
+        let stream: *mut FILE = crate::stdout();
+        let bytes: &[u8] = ::core::ffi::CStr::from_ptr(s).to_bytes();
+        if buffer::write_text(stream, bytes).is_err() || buffer::write_text(stream, b"\n").is_err()
+        {
+            return EOF;
         }
-    }
-
-    // Write string.
-    if len > 0 {
-        // SAFETY: s is valid for len bytes.
-        let ret: c_ssize_t = unsafe { write(STDOUT_FD, s.cast::<c_void>(), len as c_size_t) };
-        if ret < 0 {
-            return -1;
-        }
-    }
-
-    // Write trailing newline.
-    let nl: u8 = b'\n';
-    // SAFETY: nl is a valid 1-byte value on the stack.
-    let ret: c_ssize_t =
-        unsafe { write(STDOUT_FD, (&raw const nl).cast::<c_void>(), 1 as c_size_t) };
-    if ret < 0 {
-        return -1;
     }
 
     0

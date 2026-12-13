@@ -12,21 +12,14 @@ use ::sysapi::ffi::{
 };
 
 //==================================================================================================
-// Constants
-//==================================================================================================
-
-/// File descriptor for standard output.
-const STDOUT_FD: c_int = 1;
-
-//==================================================================================================
 // Standalone Functions
 //==================================================================================================
 
 ///
 /// # Description
 ///
-/// Writes formatted output to standard output. This is a wrapper around
-/// [`crate::vdprintf::vdprintf`] for the standard output file descriptor.
+/// Writes formatted output to the standard output stream. This is a wrapper around
+/// [`crate::vfprintf::vfprintf`] for [`crate::stdout`].
 ///
 /// # Parameters
 ///
@@ -49,6 +42,6 @@ const STDOUT_FD: c_int = 1;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn vprintf(fmt: *const c_char, ap: VaList<'_>) -> c_int {
-    // SAFETY: forwarding the argument list to vdprintf with the standard output descriptor.
-    unsafe { crate::vdprintf::vdprintf(STDOUT_FD, fmt, ap) }
+    // SAFETY: stdout() returns a valid pointer to the standard output FILE.
+    unsafe { crate::vfprintf::vfprintf(crate::stdout(), fmt, ap) }
 }

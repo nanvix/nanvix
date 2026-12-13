@@ -13,10 +13,21 @@
 // Imports
 //==================================================================================================
 
+use crate::{
+    buffer,
+    streams::FILE,
+};
 use ::sysapi::ffi::{
     c_char,
     c_int,
 };
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Size of the staging area of a [`StreamWriter`], in bytes.
+const STREAM_STAGE_SIZE: usize = 128;
 
 //==================================================================================================
 // Types
@@ -156,7 +167,7 @@ impl WriteTarget for BufWriter {
     }
 }
 
-/// Writes formatted output to a file descriptor (for fprintf/vfprintf).
+/// Writes formatted output to a file descriptor (for dprintf/vdprintf).
 pub(crate) struct FdWriter {
     fd: c_int,
     written: usize,
@@ -228,6 +239,109 @@ impl WriteTarget for FdWriter {
 
     fn total(&self) -> usize {
         self.written
+    }
+}
+
+/// Writes formatted output to a stream (for fprintf/vfprintf). The output is staged in a small
+/// array, so that it reaches an unbuffered stream in a few writes rather than byte by byte.
+pub(crate) struct StreamWriter {
+    stream: *mut FILE,
+    /// Output that was not moved to the stream yet.
+    stage: [u8; STREAM_STAGE_SIZE],
+    /// Number of staged bytes.
+    len: usize,
+    /// Total number of bytes written to the writer.
+    total: usize,
+    /// Whether moving output to the stream failed.
+    failed: bool,
+}
+
+impl StreamWriter {
+    /// Creates a new [`StreamWriter`] for the given stream, which must stay valid while the writer
+    /// is used.
+    pub(crate) fn new(stream: *mut FILE) -> Self {
+        Self {
+            stream,
+            stage: [0; STREAM_STAGE_SIZE],
+            len: 0,
+            total: 0,
+            failed: false,
+        }
+    }
+
+    /// Moves the staged output to the stream.
+    fn drain(&mut self) -> Result<(), ()> {
+        let staged: &[u8] = &self.stage[..self.len];
+        self.len = 0;
+        // SAFETY: the stream is valid while the writer is used.
+        if unsafe { buffer::write_text(self.stream, staged) }.is_err() {
+            self.failed = true;
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// Moves the remaining staged output to the stream, and returns the number of bytes written,
+    /// or `-1` on error.
+    pub(crate) fn finish(mut self) -> c_int {
+        if !self.failed && self.len > 0 {
+            let _ = self.drain();
+        }
+        if self.failed {
+            -1
+        } else {
+            self.total as c_int
+        }
+    }
+}
+
+impl WriteTarget for StreamWriter {
+    fn write_byte(&mut self, b: u8) -> Result<(), ()> {
+        if self.failed {
+            return Err(());
+        }
+        if self.len == STREAM_STAGE_SIZE {
+            self.drain()?;
+        }
+        if let Some(slot) = self.stage.get_mut(self.len) {
+            *slot = b;
+            self.len += 1;
+        }
+        self.total += 1;
+        Ok(())
+    }
+
+    /// Stages `bytes` if they fit. Otherwise, moves the staged output to the stream first, and then
+    /// `bytes` too if they would fill the staging area on their own, so that a long string reaches
+    /// the stream in one write rather than in pieces of the size of the staging area.
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), ()> {
+        if self.failed {
+            return Err(());
+        }
+        if bytes.len() > STREAM_STAGE_SIZE - self.len {
+            if self.len > 0 {
+                self.drain()?;
+            }
+            if bytes.len() >= STREAM_STAGE_SIZE {
+                // SAFETY: the stream is valid while the writer is used.
+                if unsafe { buffer::write_text(self.stream, bytes) }.is_err() {
+                    self.failed = true;
+                    return Err(());
+                }
+                self.total += bytes.len();
+                return Ok(());
+            }
+        }
+        if let Some(slots) = self.stage.get_mut(self.len..self.len + bytes.len()) {
+            slots.copy_from_slice(bytes);
+            self.len += bytes.len();
+        }
+        self.total += bytes.len();
+        Ok(())
+    }
+
+    fn total(&self) -> usize {
+        self.total
     }
 }
 

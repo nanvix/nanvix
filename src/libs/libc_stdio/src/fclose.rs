@@ -6,9 +6,7 @@
 //==================================================================================================
 
 use crate::streams::{
-    stderr,
-    stdin,
-    stdout,
+    self,
     FILE,
 };
 use ::sysapi::ffi::{
@@ -56,16 +54,8 @@ pub unsafe extern "C" fn fclose(stream: *mut FILE) -> c_int {
         return -1;
     }
 
-    // Do not close or free the standard streams. Identify them by pointer identity rather
-    // than by descriptor value, because a regular stream may legitimately own descriptor 0,
-    // 1, or 2 if a standard descriptor was previously closed.
-    // SAFETY: the accessors return valid pointers to the static standard streams.
-    let is_standard: bool = unsafe {
-        core::ptr::eq(stream, stdin())
-            || core::ptr::eq(stream, stdout())
-            || core::ptr::eq(stream, stderr())
-    };
-    if is_standard {
+    // Do not close or free the standard streams.
+    if streams::is_standard(stream) {
         return 0;
     }
 
