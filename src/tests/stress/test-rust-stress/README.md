@@ -20,6 +20,8 @@ we continue to engineer and debug these heavier scenarios.
   `evctrl()` register/unregister cycles for multiple exception events.
 - **Memory mapping storm:** toggles `mmap()`, `mprotect()`, and `munmap()` sequences across
   a sliding window of pages to stress the memory-management kernel calls directly.
+- **Failed mappings:** makes `mmap()` fail for lack of physical memory, after it reserves
+  address space, and checks that the failed mappings release their address ranges.
 
 ## Current Status (January 14, 2026)
 - The stress tests currently fail *before* the VM is brought up.

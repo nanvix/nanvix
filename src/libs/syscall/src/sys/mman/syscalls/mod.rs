@@ -185,10 +185,7 @@ fn lock_segments() -> Result<LockedSegments, Error> {
 /// # Description
 ///
 /// Unlocks the map of memory segments, then unmaps memory segments that are no longer in it, and
-/// releases the range of each of them to the virtual address allocator once all of its pages are
-/// unmapped. The range of a segment with a page that could not be unmapped stays reserved: the
-/// allocator must not hand out a page that is still mapped, because the next owner of the page
-/// expects to map it.
+/// releases the range of each of them, as [`unmap_and_release()`] does.
 ///
 /// The signals that the calling thread could catch stay blocked until the segments are discarded:
 /// discarding them frees heap memory, and the holders of the heap do not block signals, so a
@@ -206,22 +203,36 @@ fn unlock_and_discard(segments: LockedSegments, removed: Vec<MemorySegment>) {
         _signal_mask: signal_mask,
     } = segments;
     drop(segments);
-    for segment in removed {
-        let base: VirtualAddress = segment.base();
-        let size: usize = segment.capacity();
-        if let Err(_error) = segment.unmap() {
-            ::syslog::warn!(
-                "unlock_and_discard(): failed to unmap segment, leaking its range (base={base:?}, \
-                 size={size}, error={_error:?})"
-            );
-        } else if let Err(_error) = vaddr::release(base, size) {
-            ::syslog::warn!(
-                "unlock_and_discard(): failed to release range (base={base:?}, size={size}, \
-                 error={_error:?})"
-            );
-        }
-    }
+    removed.into_iter().for_each(unmap_and_release);
     drop(signal_mask);
+}
+
+///
+/// # Description
+///
+/// Unmaps a memory segment that is not in the map of memory segments, and releases its range to the
+/// virtual address allocator once all of its pages are unmapped. The range of a segment with a page
+/// that could not be unmapped stays reserved: the allocator must not hand out a page that is still
+/// mapped, because the next owner of the page expects to map it.
+///
+/// # Parameters
+///
+/// - `segment`: Segment to unmap, whose range is reserved.
+///
+fn unmap_and_release(segment: MemorySegment) {
+    let base: VirtualAddress = segment.base();
+    let size: usize = segment.capacity();
+    if let Err(_error) = segment.unmap() {
+        ::syslog::warn!(
+            "unmap_and_release(): failed to unmap segment, leaking its range (base={base:?}, \
+             size={size}, error={_error:?})"
+        );
+    } else if let Err(_error) = vaddr::release(base, size) {
+        ::syslog::warn!(
+            "unmap_and_release(): failed to release range (base={base:?}, size={size}, \
+             error={_error:?})"
+        );
+    }
 }
 
 fn validate_mapped_lock_range(
