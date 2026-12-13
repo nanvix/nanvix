@@ -3011,9 +3011,11 @@ fn test_windows_symlink_target_matrix() {
                         fs::remove_dir(outside.path()).expect("remove outside target parent");
                     }
                     for multipart in [false, true] {
+                        // The host is not probed outside the root, so a missing outward target is
+                        // rejected exactly like an existing one.
                         assert_eq!(
                             stat_path_response(&mut handler, "escape", true, multipart).status,
-                            HOSTFS_ERR_NOT_FOUND,
+                            HOSTFS_ERR_PERMISSION,
                             "unresolved outward target={outward:?}, \
                              parent_missing={missing_parent}"
                         );

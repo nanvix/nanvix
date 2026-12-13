@@ -836,7 +836,7 @@ impl HostFsHandler {
         else {
             return;
         };
-        let old_path = match self.sandbox.resolve(&old_relative) {
+        let old_path = match self.sandbox.resolve_or_link(&old_relative) {
             Ok(p) => p,
             Err(error) => {
                 set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
@@ -849,7 +849,7 @@ impl HostFsHandler {
         else {
             return;
         };
-        let new_path = match self.sandbox.resolve(&new_relative) {
+        let new_path = match self.sandbox.resolve_or_link(&new_relative) {
             Ok(p) => p,
             Err(error) => {
                 set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
@@ -988,7 +988,7 @@ impl HostFsHandler {
             return;
         };
 
-        let host_path = match self.sandbox.resolve(&path) {
+        let host_path = match self.sandbox.resolve_or_link(&path) {
             Ok(p) => p,
             Err(error) => {
                 set_kind(response, SystemCallMessageKind::HostFsMkdirResponse as u16);
@@ -1026,7 +1026,7 @@ impl HostFsHandler {
             return;
         };
 
-        let host_path = match self.sandbox.resolve(&path) {
+        let host_path = match self.sandbox.resolve_or_link(&path) {
             Ok(p) => p,
             Err(error) => {
                 set_kind(response, SystemCallMessageKind::HostFsRmdirResponse as u16);
@@ -2446,7 +2446,7 @@ impl HostFsHandler {
             },
         };
 
-        let host_path = match self.sandbox.resolve(&path) {
+        let host_path = match self.sandbox.resolve_or_link(&path) {
             Ok(p) => p,
             Err(error) => {
                 log::warn!("hostfsd: mkdir path resolution failed: {:?}", path.as_str());
@@ -2485,7 +2485,7 @@ impl HostFsHandler {
             },
         };
 
-        let host_path = match self.sandbox.resolve(&path) {
+        let host_path = match self.sandbox.resolve_or_link(&path) {
             Ok(p) => p,
             Err(error) => {
                 set_kind(response, SystemCallMessageKind::HostFsRmdirResponse as u16);
@@ -2580,7 +2580,7 @@ impl HostFsHandler {
                 },
             };
 
-        let old_path = match self.sandbox.resolve(&old_relative) {
+        let old_path = match self.sandbox.resolve_or_link(&old_relative) {
             Ok(p) => p,
             Err(error) => {
                 set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
@@ -2588,7 +2588,7 @@ impl HostFsHandler {
                 return;
             },
         };
-        let new_path = match self.sandbox.resolve(&new_relative) {
+        let new_path = match self.sandbox.resolve_or_link(&new_relative) {
             Ok(p) => p,
             Err(error) => {
                 set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);

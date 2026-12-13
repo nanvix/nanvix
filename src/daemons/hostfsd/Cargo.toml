@@ -15,6 +15,7 @@ name = "hostfsd"
 path = "src/lib.rs"
 
 [dependencies]
+fs-core = { workspace = true }
 hostfs-api = { workspace = true, features = ["std"] }
 log = { workspace = true }
 sys = { workspace = true, features = ["std"] }
@@ -25,8 +26,17 @@ syscall = { workspace = true, default-features = false }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-fs-core = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+windows-sys = { workspace = true, features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_SystemServices",
+] }
 
 [dev-dependencies]
 hostfs-api = { workspace = true, features = ["test-support"] }
