@@ -26,6 +26,7 @@ use ::sysapi::{
         uid_t,
     },
 };
+#[cfg(target_os = "nanvix")]
 use ::syslog::trace_libcall;
 
 //==================================================================================================
@@ -110,8 +111,8 @@ unsafe extern "C" {
 /// returned pointer is still in use.
 ///
 #[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
-#[trace_libcall]
+#[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
+#[cfg_attr(target_os = "nanvix", trace_libcall)]
 pub unsafe extern "C" fn getpwuid(uid: uid_t) -> *mut passwd {
     if uid != UserIdentifier::ROOT.as_usize() as uid_t {
         return ptr::null_mut();
@@ -174,8 +175,8 @@ pub unsafe extern "C" fn getpwuid(uid: uid_t) -> *mut passwd {
 /// returned pointer is still in use.
 ///
 #[allow(clippy::missing_safety_doc)]
-#[unsafe(no_mangle)]
-#[trace_libcall]
+#[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
+#[cfg_attr(target_os = "nanvix", trace_libcall)]
 pub unsafe extern "C" fn getpwnam(name: *const c_char) -> *mut passwd {
     if name.is_null() {
         return ptr::null_mut();

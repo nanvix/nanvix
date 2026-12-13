@@ -5,7 +5,7 @@
 """
 Checks that tests live in their own files instead of mainline source code.
 
-The policy (rules R1-R6) is described in `doc/test.md`. Every violation fails the check. The only
+The policy (rules R1-R7) is described in `doc/test.md`. Every violation fails the check. The only
 exceptions are test-only seams (R3) that need private access to the code they test; they are listed,
 with a reason, in `scripts/test-layout-allowlist.txt`, and an entry whose code is gone fails the
 check too.

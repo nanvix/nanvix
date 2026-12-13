@@ -17,7 +17,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from .cfgexpr import Pred, is_test_only, parse_cfg_args
+from .cfgexpr import TEST_ATOMS, Pred, is_test_only, parse_cfg_args
 from .rustlex import IDENT, PUNCT, STRING, Tokens, tokenize
 
 # Last path segment of attributes that turn a function into a test or a benchmark.
@@ -77,6 +77,9 @@ class GatedMod:
     unit_off: int = -1
     body_open: int = -1
     body_close: int = -1
+    # Whether unit test builds (`cfg(test)`) compile the module, rather than only the in-kernel test
+    # suite (`feature = "test"`).
+    unit: bool = False
 
 
 @dataclass
@@ -367,9 +370,11 @@ def _count_tests(toks: Tokens, first: int, last: int) -> int:
     return count
 
 
-def _test_only(attrs: list[Attr]) -> bool:
+def _test_only(attrs: list[Attr], test_atoms: tuple[str, ...] = TEST_ATOMS) -> bool:
     predicates = tuple(a.pred for a in attrs if a.pred is not None)
-    return bool(predicates) and is_test_only(Pred(op="all", args=predicates))
+    return bool(predicates) and is_test_only(
+        Pred(op="all", args=predicates), test_atoms
+    )
 
 
 def scan_rust(text: str) -> ScanResult:
@@ -515,6 +520,7 @@ def _record_gated(
                 unit_off=toks.starts[unit],
                 body_open=toks.starts[toks.partner[end]] if inline else -1,
                 body_close=toks.starts[end] if inline else -1,
+                unit=not _test_only(attrs, ('feature="test"',)),
             )
         )
     elif kind not in WIRING_KINDS:

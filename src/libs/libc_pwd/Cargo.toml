@@ -16,6 +16,9 @@ crate-type = ["lib"]
 [dependencies]
 sys = { workspace = true }
 sysapi = { workspace = true }
+
+# Only the guest traces libcalls, which syslog writes with kernel calls.
+[target.'cfg(target_os = "nanvix")'.dependencies]
 syslog = { workspace = true, default-features = true }
 
 [features]
