@@ -9,7 +9,10 @@ use ::alloc::{
     collections::BTreeMap,
     vec::Vec,
 };
-use ::arch::mem::PAGE_ALIGNMENT;
+use ::arch::mem::{
+    PAGE_ALIGNMENT,
+    PAGE_SIZE,
+};
 use ::sys::{
     error::{
         Error,
@@ -181,6 +184,44 @@ pub(crate) fn remove_range<S: Segment>(
     }
 
     Ok(removed)
+}
+
+///
+/// # Description
+///
+/// Unmaps the pages of a range that are still mapped, when the pages of the range were being
+/// unmapped from the lowest one up, as `MemorySegment::unmap()` does, and the unmapping stopped
+/// part-way, for example because the thread that ran it does not exist in the child of `fork()`.
+/// The pages that are still mapped are then the highest ones of the range, so they are unmapped
+/// from the highest one down, until a page that is not mapped.
+///
+/// # Parameters
+///
+/// - `base`: Page-aligned base address of the range.
+/// - `size`: Size of the range in bytes, which is a multiple of the page size.
+/// - `unmap_page`: Unmaps a page, and fails with [`ErrorCode::NoSuchEntry`] if it is not mapped.
+///
+/// # Returns
+///
+/// Whether no page of the range is mapped anymore. A page that cannot be unmapped for another
+/// reason stays mapped, and the pages below it are unmapped still.
+///
+pub(crate) fn unmap_remaining_pages(
+    base: VirtualAddress,
+    size: usize,
+    mut unmap_page: impl FnMut(VirtualAddress) -> Result<(), Error>,
+) -> bool {
+    let start: usize = base.into_raw_value();
+    let mut unmapped: bool = true;
+    for page in (start..start.saturating_add(size)).step_by(PAGE_SIZE).rev() {
+        match unmap_page(VirtualAddress::from_raw_value(page)) {
+            Ok(()) => {},
+            Err(error) if error.code == ErrorCode::NoSuchEntry => break,
+            Err(_) => unmapped = false,
+        }
+    }
+
+    unmapped
 }
 
 ///
