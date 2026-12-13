@@ -55,6 +55,7 @@ use ::windows_sys::{
             ERROR_NO_MORE_FILES,
             HANDLE,
             OBJ_CASE_INSENSITIVE,
+            OBJ_DONT_REPARSE,
             RtlNtStatusToDosError,
             TRUE,
             UNICODE_STRING,
@@ -69,6 +70,8 @@ use ::windows_sys::{
             FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FULL_DIR_INFO,
+            FILE_ID_128,
+            FILE_ID_INFO,
             FILE_INFO_BY_HANDLE_CLASS,
             FILE_READ_ATTRIBUTES,
             FILE_SHARE_DELETE,
@@ -76,6 +79,7 @@ use ::windows_sys::{
             FILE_SHARE_WRITE,
             FileFullDirectoryInfo,
             FileFullDirectoryRestartInfo,
+            FileIdInfo,
             GetFileInformationByHandleEx,
             GetFinalPathNameByHandleW,
             GetFullPathNameW,
@@ -150,6 +154,26 @@ pub(super) fn current_path(dir: &File) -> io::Result<PathBuf> {
 
 /// Opens the entry `name` of `dir` without following it, so a link or junction yields itself.
 pub(super) fn open_entry(dir: &File, name: &OsStr) -> io::Result<File> {
+    create(dir, Some(name), 0, FILE_OPEN, FILE_OPEN_REPARSE_POINT)
+}
+
+/// Opens or creates the entry `name` of `dir` with `NtCreateFile()`, or, without a name, opens the
+/// object that `dir` refers to again, which need not be a directory.
+///
+/// The name is relative to `dir`, so the system parses no path above it; whether the entry is
+/// followed if it is a reparse point depends on `options`. Without a name, the system follows no
+/// link or junction, even one that a host process made of the object in place: the open fails with
+/// `ERROR_INVALID_REPARSE_DATA`, or, as `OBJ_DONT_REPARSE` guarantees, with
+/// `ERROR_REPARSE_POINT_ENCOUNTERED`. A file system filter still handles its own reparse point.
+pub(super) fn create(
+    dir: &File,
+    name: Option<&OsStr>,
+    access: u32,
+    disposition: u32,
+    options: u32,
+) -> io::Result<File> {
+    let reparse: u32 = if name.is_none() { OBJ_DONT_REPARSE } else { 0 };
+    let name: &OsStr = name.unwrap_or_default();
     // The walk passes single names only; anything else would let the system parse a path.
     if name.encode_wide().any(|unit| unit == u16::from(b'\\')) || name == "." || name == ".." {
         return Err(ErrorKind::InvalidInput.into());
@@ -166,7 +190,7 @@ pub(super) fn open_entry(dir: &File, name: &OsStr) -> io::Result<File> {
         Length: mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: dir.as_raw_handle(),
         ObjectName: &object_name,
-        Attributes: OBJ_CASE_INSENSITIVE,
+        Attributes: OBJ_CASE_INSENSITIVE | reparse,
         SecurityDescriptor: ptr::null(),
         SecurityQualityOfService: ptr::null(),
     };
@@ -176,14 +200,14 @@ pub(super) fn open_entry(dir: &File, name: &OsStr) -> io::Result<File> {
     let status: i32 = unsafe {
         NtCreateFile(
             &mut handle,
-            FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            access | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             &attributes,
             &mut status_block,
             ptr::null(),
             FILE_ATTRIBUTE_NORMAL,
             SHARE_ALL,
-            FILE_OPEN,
-            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            disposition,
+            options | FILE_SYNCHRONOUS_IO_NONALERT,
             ptr::null(),
             0,
         )
@@ -195,6 +219,29 @@ pub(super) fn open_entry(dir: &File, name: &OsStr) -> io::Result<File> {
     }
     // SAFETY: the call succeeded, so `handle` is a new handle that the `File` now owns.
     Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Identifies the object that `file` refers to by its volume and file identifier.
+pub(super) fn file_id(file: &File) -> io::Result<(u64, [u8; 16])> {
+    let mut info: FILE_ID_INFO = FILE_ID_INFO {
+        VolumeSerialNumber: 0,
+        FileId: FILE_ID_128 {
+            Identifier: [0; 16],
+        },
+    };
+    // SAFETY: `info` is valid for its size, and `file` is an open handle.
+    let succeeded: i32 = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if succeeded == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
 /// Lists an open directory through its handle.
