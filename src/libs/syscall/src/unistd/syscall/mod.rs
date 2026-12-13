@@ -12,8 +12,9 @@
 mod getopt;
 
 // The chunking and in-progress retry helpers in `util` keep their logic in pure Rust, so they are
-// host-testable and also compiled under `test`. Their only non-test consumers (`lseek`, `read`,
-// and `write`) are gated behind the `syscall` feature, which keeps `util` available there too.
+// host-testable and also compiled under `test`. Their only non-test consumers (`lseek`, `pread`,
+// `pwrite`, `read`, and `write`) are gated behind the `syscall` feature, which keeps `util`
+// available there too.
 #[cfg(any(feature = "syscall", test))]
 mod util;
 

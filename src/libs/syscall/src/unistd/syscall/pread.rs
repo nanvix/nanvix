@@ -5,6 +5,10 @@
 // Imports
 //==================================================================================================
 
+use super::util::{
+    read_chunks,
+    ReadReply,
+};
 use crate::{
     safe::RawFileDescriptor,
     unistd::message::{
@@ -48,8 +52,8 @@ use ::sysapi::sys_types::{
 ///
 /// # Returns
 ///
-/// Upon successful completion, `pread()` returns the number of bytes read. Otherwise, it
-/// returns an error.
+/// Upon successful completion, `pread()` returns the number of bytes read. An error after some
+/// bytes were read ends the read with their count, or returns the error if no bytes were read.
 ///
 pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<c_size_t, Error> {
     ::syslog::trace!("pread(): fd={}, buffer.len={}, offset={}", fd, buffer.len(), offset);
@@ -80,13 +84,13 @@ pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<
     };
 
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
+    let ptr: usize = buffer.as_ptr() as usize;
+    let len: usize = buffer.len();
 
-    let mut total_read: c_size_t = 0;
-    let mut buffer_offset: usize = 0;
-
-    while buffer_offset < buffer.len() {
-        let chunk_size: usize =
-            cmp::min(PartialReadResponse::BUFFER_SIZE, buffer.len() - buffer_offset);
+    // Each request carries at most the inline payload of one message. A reply that fills its
+    // request may be followed by more data, so `read_chunks()` sends the next request only then.
+    let total_read: usize = read_chunks(ptr, len, |buffer_offset, size| {
+        let chunk_size: usize = cmp::min(PartialReadResponse::BUFFER_SIZE, size);
 
         // Build request and send it.
         let mut request: Message = PartialReadRequest::build(
@@ -114,11 +118,11 @@ pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<
 
             match ErrorCode::try_from(response.status) {
                 // System call failed, return error.
-                Ok(error_code) => return Err(Error::new(error_code, "pread() failed")),
+                Ok(error_code) => Err(Error::new(error_code, "pread() failed")),
                 // System call failed, return unknown error.
                 Err(error) => {
                     ::syslog::warn!("pread(): failed to convert error code (error={:?})", error);
-                    return Err(Error::new(ErrorCode::TryAgain, "pread() failed"));
+                    Err(Error::new(ErrorCode::TryAgain, "pread() failed"))
                 },
             }
         } else {
@@ -132,21 +136,28 @@ pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<
                     let response: PartialReadResponse =
                         PartialReadResponse::from_bytes(message.payload);
 
-                    // Check if any data was read.
-                    if response.count == 0 {
-                        break;
+                    // Reject a count that is negative or larger than the request.
+                    let count: i32 = response.count;
+                    if count < 0 || (count as usize) > chunk_size {
+                        ::syslog::warn!(
+                            "pread(): invalid count (fd={}, count={}, chunk_size={})",
+                            fd,
+                            count,
+                            chunk_size
+                        );
+                        return Err(Error::new(ErrorCode::InvalidMessage, "invalid read count"));
                     }
 
-                    // Copy response buffer to user buffer.
-                    buffer[buffer_offset..buffer_offset + chunk_size]
-                        .copy_from_slice(&response.buffer[..chunk_size]);
-                    total_read += response.count as c_size_t;
-                    buffer_offset += chunk_size;
-
-                    // Check for partial read.
-                    if (response.count as usize) < chunk_size {
-                        break;
-                    }
+                    // Copy the bytes read to the user buffer. A reply that fills its request may be
+                    // followed by more data.
+                    let count: usize = count as usize;
+                    buffer[buffer_offset..buffer_offset + count]
+                        .copy_from_slice(&response.buffer[..count]);
+                    Ok(ReadReply {
+                        count,
+                        more: count == chunk_size,
+                        interrupted: false,
+                    })
                 },
                 header => {
                     ::syslog::warn!(
@@ -157,11 +168,11 @@ pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<
                         offset,
                         header
                     );
-                    return Err(Error::new(ErrorCode::TryAgain, "pread() failed"));
+                    Err(Error::new(ErrorCode::TryAgain, "pread() failed"))
                 },
             }
         }
-    }
+    })?;
 
-    Ok(total_read)
+    Ok(total_read as c_size_t)
 }

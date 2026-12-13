@@ -11,7 +11,10 @@
 // Imports
 //==================================================================================================
 
-use ::core::slice;
+use ::core::{
+    ptr,
+    slice,
+};
 use ::sys::error::{
     Error,
     ErrorCode,
@@ -19,6 +22,7 @@ use ::sys::error::{
 use ::sysapi::ffi::c_int;
 use ::syscall::{
     errno::__errno_location,
+    sys::uio::transfer_vector,
     unistd,
 };
 use ::syslog::trace_syscall;
@@ -37,6 +41,16 @@ use sysapi::{
 };
 
 //==================================================================================================
+// Constants
+//==================================================================================================
+
+/// An empty I/O vector entry, which fills the unused tail of a local copy of a vector.
+const EMPTY_IOVEC: iovec = iovec {
+    iov_base: ptr::null_mut(),
+    iov_len: 0,
+};
+
+//==================================================================================================
 // Standalone Functions
 //==================================================================================================
 
@@ -45,7 +59,8 @@ use sysapi::{
 ///
 /// Performs a positioned *gather* write: writes data from a list of `iovcnt` buffers
 /// (an `iovec` array) to the file referred to by `fd`, starting at `offset`, without
-/// changing the file offset. The buffers are written in array order.
+/// changing the file offset. The buffers are written in array order, each one completely
+/// before the next, so a short write of a buffer ends the call.
 ///
 /// # Standard
 ///
@@ -65,7 +80,8 @@ use sysapi::{
 /// # Returns
 ///
 /// Returns a `c_ssize_t`:
-/// - On success: the number of bytes written (a non-negative `c_ssize_t`).
+/// - On success: the number of bytes written (a non-negative `c_ssize_t`). An error after some
+///   bytes were written ends the call with their count.
 /// - On failure: `-1`, with `errno` set to indicate the error. In particular, if the
 ///   sum of the `iov_len` values overflows `SSIZE_MAX`, `errno` is set to `EINVAL`.
 ///
@@ -106,8 +122,8 @@ pub unsafe extern "C" fn pwritev(
         return 0;
     }
 
-    let do_writev = |dry_run: bool| -> Result<c_size_t, Error> {
-        let mut offset: off_t = offset;
+    // Check every buffer before writing any of them.
+    let check_vector = || -> Result<(), Error> {
         let mut total: c_size_t = 0;
 
         // Traverse i/o vector.
@@ -135,28 +151,8 @@ pub unsafe extern "C" fn pwritev(
                 return Err(Error::new(ErrorCode::InvalidArgument, "invalid iov_len"));
             }
 
-            // Copy data only if not running in dry-run mode.
-            let count: c_size_t = if !dry_run {
-                // Construct buffer from raw parts.
-                let buffer: &[u8] = slice::from_raw_parts(iov_base as *const u8, iov_len as usize);
-                // Write data and parse result.
-                match unistd::syscall::pwrite(fd, buffer, offset) {
-                    Ok(count) => {
-                        offset += count as off_t;
-                        count
-                    },
-                    Err(error) => {
-                        ::syslog::warn!("pwritev(): write failed (errno={:?})", error);
-                        *__errno_location() = error.code.get();
-                        return Err(error);
-                    },
-                }
-            } else {
-                iov_len as c_size_t
-            };
-
             // Guard against ssize_t overflow (POSIX: EINVAL).
-            total = match total.checked_add(count) {
+            total = match total.checked_add(iov_len as c_size_t) {
                 Some(sum) if sum <= SSIZE_MAX as c_size_t => sum,
                 _ => {
                     ::syslog::warn!("pwritev(): iovec length overflows SSIZE_MAX");
@@ -165,27 +161,25 @@ pub unsafe extern "C" fn pwritev(
             };
         }
 
-        Ok(total)
+        Ok(())
     };
 
-    // Write in dry-mode run first and parse result.
-    match do_writev(true) {
-        // Dry-mode run was successful, now write for real.
-        Ok(_count) => {
-            match do_writev(false) {
-                // Real write was successful.
-                Ok(count) => count as c_ssize_t,
-                // Real write failed.
-                Err(error) => {
-                    ::syslog::warn!("pwritev(): write failed (errno={:?})", error);
-                    *__errno_location() = error.code.get();
-                    -1
-                },
-            }
-        },
-        // Dry-mode run failed because some other error.
+    if let Err(error) = check_vector() {
+        ::syslog::warn!("pwritev(): invalid vector (errno={:?})", error);
+        *__errno_location() = error.code.get();
+        return -1;
+    }
+
+    // Write the buffers in order, at consecutive offsets, until one of them is written short.
+    let vector: &[iovec] = slice::from_raw_parts(iov, iovcnt as usize);
+    match transfer_vector(vector, |buffer, written| {
+        let data: &[u8] =
+            unsafe { slice::from_raw_parts(buffer.iov_base as *const u8, buffer.iov_len) };
+        unistd::syscall::pwrite(fd, data, offset + written as off_t).map(|count| count as usize)
+    }) {
+        Ok(count) => count as c_ssize_t,
         Err(error) => {
-            ::syslog::warn!("pwritev(): dry-run failed (errno={:?})", error);
+            ::syslog::warn!("pwritev(): write failed (errno={:?})", error);
             *__errno_location() = error.code.get();
             -1
         },
@@ -195,7 +189,9 @@ pub unsafe extern "C" fn pwritev(
 ///
 /// # Description
 ///
-/// Reads data from a file descriptor.
+/// Reads data from a file descriptor, at a given offset, into a list of `iovcnt` buffers (an
+/// `iovec` array). The buffers are filled in array order, each one completely before the next, so
+/// a short read into a buffer ends the call.
 ///
 /// # Parameters
 ///
@@ -206,8 +202,9 @@ pub unsafe extern "C" fn pwritev(
 ///
 /// # Returns
 ///
-/// Upon successful completion, `preadv()` returns the number of bytes read. Otherwise, it
-/// returns `-1` and sets `errno` to indicate the error.
+/// Upon successful completion, `preadv()` returns the number of bytes read. An error after some
+/// bytes were read ends the call with their count. Otherwise, it returns `-1` and sets `errno` to
+/// indicate the error.
 ///
 /// # Safety
 ///
@@ -246,10 +243,8 @@ pub unsafe extern "C" fn preadv(
         return 0;
     }
 
-    let do_preadv = |dry_run: bool| -> Result<c_size_t, Error> {
-        let mut offset: off_t = offset;
-        let mut total: c_size_t = 0;
-
+    // Check every buffer before reading into any of them.
+    let check_vector = || -> Result<(), Error> {
         // Traverse i/o vector.
         for i in 0..iovcnt {
             let iov: *const iovec = unsafe { iov.offset(i as isize) };
@@ -261,54 +256,35 @@ pub unsafe extern "C" fn preadv(
             }
 
             let iov_base: *mut u8 = unsafe { (*iov).iov_base };
-            let iov_len: size_t = unsafe { (*iov).iov_len };
 
             // Check if base address is invalid.
             if iov_base.is_null() {
                 ::syslog::warn!("preadv(): invalid iov_base {iov_base:?}");
                 return Err(Error::new(ErrorCode::InvalidArgument, "invalid iov_base"));
             }
-
-            total += if !dry_run {
-                let buffer: &mut [u8] =
-                    unsafe { slice::from_raw_parts_mut(iov_base, iov_len as usize) };
-
-                // Read data and check if read failed.
-                match unistd::pread(fd, buffer, offset) {
-                    Ok(count) => {
-                        offset += count as off_t;
-                        count as c_size_t
-                    },
-                    Err(error) => {
-                        ::syslog::warn!("preadv(): read failed (errno={:?})", error);
-                        *__errno_location() = error.code.get();
-                        return Err(error);
-                    },
-                }
-            } else {
-                iov_len as c_size_t
-            };
         }
 
-        Ok(total)
+        Ok(())
     };
 
-    // Perform a dry-run first.
-    match do_preadv(true) {
-        Ok(_count) => {
-            // Perform the actual read.
-            match do_preadv(false) {
-                Ok(count) => count as c_ssize_t,
-                Err(error) => {
-                    ::syslog::warn!("preadv(): read failed (errno={:?})", error);
-                    *__errno_location() = error.code.get();
-                    -1
-                },
-            }
-        },
-        // Dry-run failed because some other error.
+    if let Err(error) = check_vector() {
+        ::syslog::warn!("preadv(): invalid vector (errno={:?})", error);
+        *__errno_location() = error.code.get();
+        return -1;
+    }
+
+    // Read into the buffers in order, from consecutive offsets, until one of them is filled short. A
+    // buffer may overlap the caller's vector, so read into the buffers through a copy of the vector:
+    // no reference to memory that a read writes into may live across the read.
+    let mut vector: [iovec; IOV_MAX] = [EMPTY_IOVEC; IOV_MAX];
+    ptr::copy_nonoverlapping(iov, vector.as_mut_ptr(), iovcnt as usize);
+    match transfer_vector(&vector[..iovcnt as usize], |buffer, read| {
+        let data: &mut [u8] = unsafe { slice::from_raw_parts_mut(buffer.iov_base, buffer.iov_len) };
+        unistd::pread(fd, data, offset + read as off_t).map(|count| count as usize)
+    }) {
+        Ok(count) => count as c_ssize_t,
         Err(error) => {
-            ::syslog::warn!("preadv(): dry-run failed (errno={:?})", error);
+            ::syslog::warn!("preadv(): read failed (errno={:?})", error);
             *__errno_location() = error.code.get();
             -1
         },
@@ -318,7 +294,9 @@ pub unsafe extern "C" fn preadv(
 ///
 /// # Description
 ///
-/// Reads a vector of data from a file.
+/// Reads a vector of data from a file. The buffers are filled in array order, each one completely
+/// before the next, so a short read into a buffer ends the call: a read from a stream returns the
+/// bytes that it holds instead of waiting for more.
 ///
 /// # Parameters
 ///
@@ -328,8 +306,9 @@ pub unsafe extern "C" fn preadv(
 ///
 /// # Returns
 ///
-/// Upon successful completion, `readv()` returns the number of bytes read. Otherwise, it
-/// returns `-1` and sets `errno` to indicate the error.
+/// Upon successful completion, `readv()` returns the number of bytes read. An error after some
+/// bytes were read ends the call with their count. Otherwise, it returns `-1` and sets `errno` to
+/// indicate the error.
 ///
 /// # Safety
 ///
@@ -363,9 +342,8 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
         return 0;
     }
 
-    let do_readv = |dry_run: bool| -> Result<c_size_t, Error> {
-        let mut total: c_size_t = 0;
-
+    // Check every buffer before reading into any of them.
+    let check_vector = || -> Result<(), Error> {
         // Traverse i/o vector.
         for i in 0..iovcnt {
             let iov: *const iovec = unsafe { iov.offset(i as isize) };
@@ -377,49 +355,35 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
             }
 
             let iov_base: *mut u8 = unsafe { (*iov).iov_base };
-            let iov_len: size_t = unsafe { (*iov).iov_len };
 
             // Check if base address is invalid.
             if iov_base.is_null() {
                 ::syslog::warn!("readv(): invalid iov_base {iov_base:?}");
                 return Err(Error::new(ErrorCode::InvalidArgument, "invalid iov_base"));
             }
-
-            total += if !dry_run {
-                let buffer: &mut [u8] =
-                    unsafe { slice::from_raw_parts_mut(iov_base, iov_len as usize) };
-
-                // Read data and check if read failed.
-                match unistd::read(fd, buffer) {
-                    Ok(count) => count,
-                    Err(error) => {
-                        return Err(error);
-                    },
-                }
-            } else {
-                iov_len as c_size_t
-            }
         }
 
-        Ok(total)
+        Ok(())
     };
 
-    // Perform a dry-run first.
-    match do_readv(true) {
-        Ok(_count) => {
-            // Perform the actual read.
-            match do_readv(false) {
-                Ok(count) => count as c_ssize_t,
-                Err(error) => {
-                    ::syslog::warn!("readv(): read failed (errno={:?})", error);
-                    *__errno_location() = error.code.get();
-                    -1
-                },
-            }
-        },
-        // Dry-run failed because some other error.
+    if let Err(error) = check_vector() {
+        ::syslog::warn!("readv(): invalid vector (errno={:?})", error);
+        *__errno_location() = error.code.get();
+        return -1;
+    }
+
+    // Read into the buffers in order, until one of them is filled short. A buffer may overlap the
+    // caller's vector, so read into the buffers through a copy of the vector: no reference to memory
+    // that a read writes into may live across the read.
+    let mut vector: [iovec; IOV_MAX] = [EMPTY_IOVEC; IOV_MAX];
+    ptr::copy_nonoverlapping(iov, vector.as_mut_ptr(), iovcnt as usize);
+    match transfer_vector(&vector[..iovcnt as usize], |buffer, _read| {
+        let data: &mut [u8] = unsafe { slice::from_raw_parts_mut(buffer.iov_base, buffer.iov_len) };
+        unistd::read(fd, data).map(|count| count as usize)
+    }) {
+        Ok(count) => count as c_ssize_t,
         Err(error) => {
-            ::syslog::warn!("readv(): dry-run failed (errno={:?})", error);
+            ::syslog::warn!("readv(): read failed (errno={:?})", error);
             *__errno_location() = error.code.get();
             -1
         },
@@ -431,7 +395,8 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
 ///
 /// Performs a *gather* write: writes data from a list of `iovcnt` buffers (an `iovec`
 /// array) to the file referred to by `fd`, advancing the file offset. The buffers are
-/// written in array order, as if by a single `write()` of the concatenated data.
+/// written in array order, each one completely before the next, so a short write of a
+/// buffer ends the call, and the bytes written are a prefix of the concatenated data.
 ///
 /// # Standard
 ///
@@ -446,7 +411,8 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
 /// # Returns
 ///
 /// Returns a `c_ssize_t`:
-/// - On success: the number of bytes written (a non-negative `c_ssize_t`).
+/// - On success: the number of bytes written (a non-negative `c_ssize_t`). An error after some
+///   bytes were written ends the call with their count.
 /// - On failure: `-1`, with `errno` set to indicate the error. In particular, if the
 ///   sum of the `iov_len` values overflows `SSIZE_MAX`, `errno` is set to `EINVAL`.
 ///
@@ -482,7 +448,8 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> 
         return 0;
     }
 
-    let do_writev = |dry_run: bool| -> Result<c_size_t, Error> {
+    // Check every buffer before writing any of them.
+    let check_vector = || -> Result<(), Error> {
         let mut total: c_size_t = 0;
 
         // Traverse i/o vector.
@@ -510,25 +477,8 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> 
                 return Err(Error::new(ErrorCode::InvalidArgument, "invalid iov_len"));
             }
 
-            // Copy data only if not running in dry-run mode.
-            let count: c_size_t = if !dry_run {
-                // Construct buffer from raw parts.
-                let buffer: &[u8] = slice::from_raw_parts(iov_base as *const u8, iov_len as usize);
-                // Write data and parse result.
-                match unistd::syscall::write(fd, buffer) {
-                    Ok(count) => count,
-                    Err(error) => {
-                        ::syslog::warn!("writev(): write failed (errno={:?})", error);
-                        *__errno_location() = error.code.get();
-                        return Err(error);
-                    },
-                }
-            } else {
-                iov_len as c_size_t
-            };
-
             // Guard against ssize_t overflow (POSIX: EINVAL).
-            total = match total.checked_add(count) {
+            total = match total.checked_add(iov_len as c_size_t) {
                 Some(sum) if sum <= SSIZE_MAX as c_size_t => sum,
                 _ => {
                     ::syslog::warn!("writev(): iovec length overflows SSIZE_MAX");
@@ -537,27 +487,25 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> 
             };
         }
 
-        Ok(total)
+        Ok(())
     };
 
-    // Write in dry-mode run first and parse result.
-    match do_writev(true) {
-        // Dry-mode run was successful, now write for real.
-        Ok(_count) => {
-            match do_writev(false) {
-                // Real write was successful.
-                Ok(count) => count as c_ssize_t,
-                // Real write failed.
-                Err(error) => {
-                    ::syslog::warn!("writev(): write failed (errno={:?})", error);
-                    *__errno_location() = error.code.get();
-                    -1
-                },
-            }
-        },
-        // Dry-mode run failed because some other error.
+    if let Err(error) = check_vector() {
+        ::syslog::warn!("writev(): invalid vector (errno={:?})", error);
+        *__errno_location() = error.code.get();
+        return -1;
+    }
+
+    // Write the buffers in order, until one of them is written short.
+    let vector: &[iovec] = slice::from_raw_parts(iov, iovcnt as usize);
+    match transfer_vector(vector, |buffer, _written| {
+        let data: &[u8] =
+            unsafe { slice::from_raw_parts(buffer.iov_base as *const u8, buffer.iov_len) };
+        unistd::syscall::write(fd, data).map(|count| count as usize)
+    }) {
+        Ok(count) => count as c_ssize_t,
         Err(error) => {
-            ::syslog::warn!("writev(): dry-run failed (errno={:?})", error);
+            ::syslog::warn!("writev(): write failed (errno={:?})", error);
             *__errno_location() = error.code.get();
             -1
         },
