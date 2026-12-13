@@ -58,9 +58,10 @@ pub fn pthread_getattr_np(thread: pthread_t, attr: &mut pthread_attr_t) -> Resul
     // Try to retrieve the thread's stack info. If no entry is found, the caller is the main thread
     // of the current process and the previously-initialized default attributes contain the correct
     // values for the main thread's stack.
-    if let Some((base, size)) = threads::stack_of(thread) {
+    if let Some((base, size, guard_size)) = threads::stack_of(thread) {
         attr.stackaddr = base.into_raw_value() as *mut _;
         attr.stacksize = size as c_size_t;
+        attr.guardsize = guard_size as c_size_t;
     }
 
     Ok(())

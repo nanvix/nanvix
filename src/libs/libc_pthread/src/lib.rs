@@ -828,6 +828,10 @@ pub unsafe extern "C" fn pthread_attr_setdetachstate(
 ///
 /// Sets the guard size attribute in a thread attributes object.
 ///
+/// Threads that `pthread_create()` creates with `attr` get an inaccessible guard area of at least
+/// `guardsize` bytes below their stacks, unless `attr` provides a stack. The guard size is rounded
+/// up to whole pages when a thread is created, but `attr` keeps it as is.
+///
 /// # Parameters
 ///
 /// - `attr`: Thread attributes object.
