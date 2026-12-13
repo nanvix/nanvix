@@ -10,8 +10,8 @@ use crate::{
     sys::mman::{
         segments::remove_range,
         syscalls::{
-            discard,
             lock_segments,
+            unlock_and_discard,
             LockedSegments,
         },
     },
@@ -111,11 +111,10 @@ pub fn munmap(base: VirtualAddress, length: usize) -> Result<(), Error> {
         },
     };
 
-    // Release the lock, and restore the signal mask, before unmapping the pages of the removed
-    // segments one at a time. The range of each segment is released only once its pages are
-    // unmapped, so no other mapping can overlap them while they are unmapped.
-    drop(segments);
-    discard(removed);
+    // Release the lock before unmapping the pages of the removed segments one at a time. The range
+    // of each segment is released only once its pages are unmapped, so no other mapping can overlap
+    // them while they are unmapped.
+    unlock_and_discard(segments, removed);
 
     Ok(())
 }

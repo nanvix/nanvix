@@ -20,7 +20,8 @@
  *   3. A thread changes the protection of a 4 MiB mapping and maps and unmaps a page back to back,
  *      and the main thread sends it signals whose handler forks a child. The handler must not run
  *      while its thread holds the lock of the mapped segments or of the address space allocator,
- *      which its fork() takes.
+ *      which its fork() takes. If fork() fails with EAGAIN in the handler, the main thread signals
+ *      the thread again, until the handler forks a child.
  *   4. A thread duplicates and closes a descriptor back to back, which keeps the descriptor cache
  *      busy. The main thread forks children that duplicate and close a descriptor, as a child
  *      does with dup2() and close() before it calls execv(). fork() fails with EAGAIN while a
@@ -125,6 +126,9 @@ static atomic_uint signals_handled;
 
 /* First failure that the handler of cases 3 and 8 met, or zero. */
 static atomic_int handler_failure;
+
+/* Number of children that the handler forked. */
+static atomic_uint forks_done;
 
 /* Prints a formatted message on the standard output, without buffering it. */
 static void report(const char *format, ...)
@@ -569,7 +573,10 @@ static void fork_in_handler(int signum)
         _exit(0);
     }
     if (pid < 0) {
-        atomic_store(&handler_failure, FAILURE_FORK);
+        /* The main thread signals the thread again if the process cannot be duplicated now. */
+        if (errno != EAGAIN) {
+            atomic_store(&handler_failure, FAILURE_FORK);
+        }
     } else {
         int status = 0;
         pid_t reaped;
@@ -579,9 +586,45 @@ static void fork_in_handler(int signum)
         if ((reaped != pid) || !WIFEXITED(status) || (WEXITSTATUS(status) != 0)) {
             atomic_store(&handler_failure, FAILURE_CHILD);
         }
+        atomic_fetch_add(&forks_done, 1);
     }
     atomic_fetch_add(&signals_handled, 1);
     errno = saved_errno;
+}
+
+/*
+ * Signals the busy thread, once it went back to its loop, until the handler forks a child. fork()
+ * fails with EAGAIN in a handler that interrupted its thread at a point where the process cannot be
+ * duplicated, such as while a reply to the thread waits in the mailbox of the process. Returns
+ * zero, or the failure that the handler met.
+ */
+static int signal_until_forked(pthread_t thread, unsigned int round)
+{
+    unsigned int forked = atomic_load(&forks_done);
+    long long deadline = now_ns() + DEADLINE_NS;
+    while (atomic_load(&forks_done) == forked) {
+        if (now_ns() >= deadline) {
+            report("fork() in the handler kept failing with EAGAIN (round=%u)\n", round);
+            return (FAILURE_FORK);
+        }
+        /* Let the thread go back to its loop, so that the signal interrupts it there. */
+        if (wait_for_count(&busy_iterations, atomic_load(&busy_iterations)) != 0) {
+            abort_run(FAILURE_HUNG);
+        }
+        unsigned int handled = atomic_load(&signals_handled);
+        if (pthread_kill(thread, SIGUSR1) != 0) {
+            report("pthread_kill() failed (round=%u)\n", round);
+            return (FAILURE_SETUP);
+        }
+        if (wait_for_count(&signals_handled, handled) != 0) {
+            abort_run(FAILURE_HUNG);
+        }
+        int failure = atomic_load(&handler_failure);
+        if (failure != 0) {
+            return (failure);
+        }
+    }
+    return (0);
 }
 
 /*
@@ -609,19 +652,7 @@ static int test_fork_in_handler(void)
     atomic_store(&signals_handled, 0);
     atomic_store(&handler_failure, 0);
     for (unsigned int round = 0; (round < ROUNDS) && (failure == 0); round++) {
-        /* Let the thread go back to its loop, so that the signal interrupts it there. */
-        if (wait_for_count(&busy_iterations, atomic_load(&busy_iterations)) != 0) {
-            abort_run(FAILURE_HUNG);
-        }
-        if (pthread_kill(thread, SIGUSR1) != 0) {
-            report("pthread_kill() failed (round=%u)\n", round);
-            failure = FAILURE_SETUP;
-            break;
-        }
-        if (wait_for_count(&signals_handled, round) != 0) {
-            abort_run(FAILURE_HUNG);
-        }
-        failure = atomic_load(&handler_failure);
+        failure = signal_until_forked(thread, round);
     }
     if (failure != 0) {
         report("handler failed\n");
@@ -661,19 +692,7 @@ static int test_fork_in_handler_registries(void)
     atomic_store(&signals_handled, 0);
     atomic_store(&handler_failure, 0);
     for (unsigned int round = 0; (round < ROUNDS) && (failure == 0); round++) {
-        /* Let the thread go back to its loop, so that the signal interrupts it there. */
-        if (wait_for_count(&busy_iterations, atomic_load(&busy_iterations)) != 0) {
-            abort_run(FAILURE_HUNG);
-        }
-        if (pthread_kill(thread, SIGUSR1) != 0) {
-            report("pthread_kill() failed (round=%u)\n", round);
-            failure = FAILURE_SETUP;
-            break;
-        }
-        if (wait_for_count(&signals_handled, round) != 0) {
-            abort_run(FAILURE_HUNG);
-        }
-        failure = atomic_load(&handler_failure);
+        failure = signal_until_forked(thread, round);
     }
     if (failure != 0) {
         report("handler failed\n");
