@@ -575,10 +575,25 @@ impl PendingQueue {
 
     /// Removes pending operations owned by `pid`, retaining IDs until late responses drain.
     pub fn purge_pid(&mut self, pid: ProcessIdentifier) {
+        self.abandon_matching(|op| op.source_pid == pid);
+    }
+
+    /// Removes pending operations issued by thread `tid` of process `pid`, retaining IDs until late
+    /// responses drain.
+    ///
+    /// A late response therefore completes no operation of another thread, and the descriptor that
+    /// a late successful open returns is closed remotely.
+    pub fn purge_tid(&mut self, pid: ProcessIdentifier, tid: ThreadIdentifier) {
+        self.abandon_matching(|op| op.source_pid == pid && op.source_tid == tid);
+    }
+
+    /// Abandons the pending operations selected by `matches`, cancelling their scheduled read
+    /// delivery retries.
+    fn abandon_matching(&mut self, matches: impl Fn(&PendingOp) -> bool) {
         let op_ids: ::alloc::vec::Vec<OperationId> = self
             .table
             .operations()
-            .filter_map(|(op_id, op)| (op.source_pid == pid).then_some(*op_id))
+            .filter_map(|(op_id, op)| matches(op).then_some(*op_id))
             .collect();
         if op_ids.is_empty() {
             return;

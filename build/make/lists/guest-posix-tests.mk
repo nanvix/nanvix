@@ -81,5 +81,6 @@ ALL_POSIX_TESTS := \
 	test-c-syslog \
 	test-c-termios \
 	test-c-thread \
+	test-c-thread-exit \
 	test-c-timer \
 	test-c-wchar

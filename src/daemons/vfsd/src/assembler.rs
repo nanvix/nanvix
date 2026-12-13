@@ -116,6 +116,16 @@ pub(crate) fn purge_process(
     assemblers.retain(|key, _| key.source_pid != raw_pid);
 }
 
+/// Removes every incomplete multipart request sent by thread `tid` of process `pid`.
+pub(crate) fn purge_thread(
+    assemblers: &mut BTreeMap<AssemblerKey, AssemblerEntry>,
+    pid: ProcessIdentifier,
+    tid: ThreadIdentifier,
+) {
+    let (raw_pid, raw_tid): (i32, i32) = (i32::from(pid), i32::from(tid));
+    assemblers.retain(|key, _| key.source_pid != raw_pid || key.source_tid != raw_tid);
+}
+
 /// Returns the first key of the process that holds the most incomplete multipart requests.
 fn greediest_process_key(
     assemblers: &BTreeMap<AssemblerKey, AssemblerEntry>,
