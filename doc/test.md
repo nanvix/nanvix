@@ -117,8 +117,9 @@ The `posix/test-c-fork-locks` suite forks while another thread keeps a lock that
 the thread changes the protection of a 4 MiB mapping back to back, or creates and joins threads with
 4 MiB stacks back to back. Each child must map a page, or create a thread and map a page, and exit,
 and the suite reports the latency of `fork()`. Further cases keep busy the descriptor cache, the
-registries of the threads library, the locks of the dynamic loader (with `lib/libmul.so` from
-`posix-tests-ramfs.img`), and the state of `getentropy()`, and their children take the same locks.
+registries of the threads library, and the locks of the dynamic loader (with `lib/libmul.so` from
+`posix-tests-ramfs.img`), and their children take the same locks; another has a thread and children
+call `getentropy()`, which the kernel serves without a lock of the library.
 Two last cases have a signal handler fork while its thread changes protections and maps pages, or
 calls `getentropy()` and locks a mutex, back to back. Children are polled until a deadline and
 killed if they hang, and `alarm()` bounds the run, so that a child that inherits a held lock fails

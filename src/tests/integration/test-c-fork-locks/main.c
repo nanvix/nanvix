@@ -33,11 +33,11 @@
  *   6. A thread opens a shared library, looks up a symbol and its object, and closes the library
  *      back to back, which keeps the locks of the dynamic loader busy. The main thread forks
  *      children that do the same once.
- *   7. A thread fills buffers with getentropy() back to back, which keeps the state of its
- *      generator busy. The main thread forks children that fill a buffer.
+ *   7. A thread fills buffers with getentropy() back to back, and the main thread forks children
+ *      that fill a buffer. The kernel serves getentropy(), which takes no lock of the library.
  *   8. A thread fills buffers with getentropy() and locks a mutex back to back, and the main
  *      thread sends it signals whose handler forks a child, as in case 3. The handler must not run
- *      while its thread holds the lock of the generator or of the registry of mutexes.
+ *      while its thread holds the lock of the registry of mutexes.
  *   9. A thread unmaps the 4 MiB tail of a mapping, with munmap() and mremap() in turn, and grows
  *      the mapping back over it in place, back to back. Both unmap the tail with the lock of the
  *      mapped segments released, one kernel call per page, so a child may be duplicated while
@@ -379,7 +379,7 @@ static int use_library(void)
     return (((dlclose(handle) != 0) || failed) ? CHILD_LIBRARY_FAILED : 0);
 }
 
-/* Fills a buffer with random bytes, which takes the state of the generator of getentropy(). */
+/* Fills a buffer with random bytes from getentropy(). */
 static int fill_entropy(void)
 {
     unsigned char buffer[ENTROPY_LENGTH];

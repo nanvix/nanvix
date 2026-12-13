@@ -679,6 +679,9 @@ impl Vmm {
             )?;
             trace!("ctrl: tsc_freq_mhz={tsc_freq_mhz}");
 
+            // Tell the kernel to seed its CSPRNG with host entropy.
+            super::entropy::advance_generation(&mut vmem)?;
+
             #[cfg(feature = "profile-time")]
             perf_timings.set_ramfs_load(ramfs_load_start.elapsed().as_micros() as u64);
 
@@ -1530,6 +1533,9 @@ impl Vmm {
         trace!("load_snapshot(): restored pvclock_time_base_ns={restored_time_ns}");
 
         super::pvclock::refresh_boot_time(&mut *self.vmem.lock().await, restored_time_ns)?;
+
+        // Make the kernel reseed its CSPRNG, so that guests restored from this snapshot diverge.
+        super::entropy::advance_generation(&mut *self.vmem.lock().await)?;
 
         Ok(())
     }
