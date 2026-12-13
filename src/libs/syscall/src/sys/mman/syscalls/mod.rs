@@ -70,7 +70,7 @@ static MMAP_SEGMENTS: Lazy<Mutex<BTreeMap<VirtualAddress, MemorySegment>>> =
 //==================================================================================================
 
 /// Map of memory segments that the calling thread locked, which keeps the signals that the thread
-/// could catch blocked until the map is unlocked.
+/// could catch blocked until the map is unlocked (see also [`unlock_and_discard()`]).
 struct LockedSegments {
     /// Guard of the map. It is declared first so that it is dropped first: the map is unlocked
     /// before the signal mask is restored.
@@ -184,30 +184,44 @@ fn lock_segments() -> Result<LockedSegments, Error> {
 ///
 /// # Description
 ///
-/// Unmaps memory segments that are no longer in the map of memory segments, and releases the range
-/// of each of them to the virtual address allocator once all of its pages are unmapped. The range
-/// of a segment with a page that could not be unmapped stays reserved: the allocator must not hand
-/// out a page that is still mapped, because the next owner of the page expects to map it.
+/// Unlocks the map of memory segments, then unmaps memory segments that are no longer in it, and
+/// releases the range of each of them to the virtual address allocator once all of its pages are
+/// unmapped. The range of a segment with a page that could not be unmapped stays reserved: the
+/// allocator must not hand out a page that is still mapped, because the next owner of the page
+/// expects to map it.
+///
+/// The signals that the calling thread could catch stay blocked until the segments are discarded:
+/// discarding them frees heap memory, and the holders of the heap do not block signals, so a
+/// handler that interrupted the thread while it holds the heap, and called `fork()`, would wait for
+/// the heap forever.
 ///
 /// # Parameters
 ///
-/// - `segments`: Segments to unmap, whose ranges are reserved.
+/// - `segments`: Locked map of memory segments.
+/// - `removed`: Segments to unmap, which are no longer in the map, and whose ranges are reserved.
 ///
-fn discard(segments: Vec<MemorySegment>) {
-    for segment in segments {
+fn unlock_and_discard(segments: LockedSegments, removed: Vec<MemorySegment>) {
+    let LockedSegments {
+        segments,
+        _signal_mask: signal_mask,
+    } = segments;
+    drop(segments);
+    for segment in removed {
         let base: VirtualAddress = segment.base();
         let size: usize = segment.capacity();
         if let Err(_error) = segment.unmap() {
             ::syslog::warn!(
-                "discard(): failed to unmap segment, leaking its range (base={base:?}, \
+                "unlock_and_discard(): failed to unmap segment, leaking its range (base={base:?}, \
                  size={size}, error={_error:?})"
             );
         } else if let Err(_error) = vaddr::release(base, size) {
             ::syslog::warn!(
-                "discard(): failed to release range (base={base:?}, size={size}, error={_error:?})"
+                "unlock_and_discard(): failed to release range (base={base:?}, size={size}, \
+                 error={_error:?})"
             );
         }
     }
+    drop(signal_mask);
 }
 
 fn validate_mapped_lock_range(
