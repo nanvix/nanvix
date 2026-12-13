@@ -94,6 +94,7 @@ fn validate_accepts_expected_exit_code() -> Result<()> {
         program_args_padding_len: None,
         signal: None,
         wait_in_flight: false,
+        kill_signal: None,
     };
     config.validate(0)?;
     Ok(())
@@ -120,6 +121,7 @@ fn validate_accepts_absent_expected_exit_code() -> Result<()> {
         program_args_padding_len: None,
         signal: None,
         wait_in_flight: false,
+        kill_signal: None,
     };
     config.validate(0)?;
     Ok(())
@@ -214,6 +216,7 @@ fn validate_rejects_both_program_args_and_padding_len() {
         program_args_padding_len: Some(100),
         signal: None,
         wait_in_flight: false,
+        kill_signal: None,
     };
     let result = config.validate(0);
     assert!(
@@ -243,6 +246,7 @@ fn config_with_build_modes(build_modes: Vec<String>) -> TestCaseConfig {
         program_args_padding_len: None,
         signal: None,
         wait_in_flight: false,
+        kill_signal: None,
     }
 }
 
@@ -481,4 +485,38 @@ fn validate_rejects_wait_in_flight_for_other_executors() {
     config.wait_in_flight = true;
     let result: Result<()> = config.validate(0);
     assert!(result.is_err(), "validate() must reject 'wait_in_flight' for other executors");
+}
+
+#[test]
+fn from_table_parses_kill_signal() -> Result<()> {
+    let mut table: Table = build_test_table("http", None);
+    table.insert("program".to_string(), Value::String("./bin/test-program".to_string()));
+    table.insert("expected_output".to_string(), Value::String("hello".to_string()));
+    table.insert("kill_signal".to_string(), Value::Integer(15));
+    let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
+    assert_eq!(config.kill_signal, Some(15));
+    config.validate(0)?;
+    Ok(())
+}
+
+#[test]
+fn validate_rejects_kill_signal_without_expected_output() -> Result<()> {
+    let mut config: TestCaseConfig = config_with_signal("http", None);
+    config.kill_signal = Some(15);
+    config.expected_output = Some("hello".to_string());
+    config.validate(0)?;
+    for expected_output in [None, Some(String::new())] {
+        config.expected_output = expected_output;
+        let result: Result<()> = config.validate(0);
+        assert!(result.is_err(), "validate() must require an expected output for 'kill_signal'");
+    }
+    Ok(())
+}
+
+#[test]
+fn validate_rejects_kill_signal_for_other_executors() {
+    let mut config: TestCaseConfig = config_with_signal("signal", Some("SIGTERM"));
+    config.kill_signal = Some(15);
+    let result: Result<()> = config.validate(0);
+    assert!(result.is_err(), "validate() must reject 'kill_signal' for other executors");
 }

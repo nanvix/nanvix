@@ -90,7 +90,7 @@ pub struct Wait {
 ///
 #[derive(Debug, Deserialize, Serialize)]
 pub struct WaitResponse {
-    /// Exit status of the User VM instance: the exit status of the guest, or -1 if the VM failed.
+    /// Exit status of the User VM instance (see [`KillResponse::exit_code`]).
     pub exit_code: i32,
 }
 
@@ -100,11 +100,16 @@ pub struct WaitResponse {
 /// Message to terminate a running User VM instance.
 ///
 /// This message is sent by external clients to request termination of an existing sandbox.
+/// nanvixd stops the User VM instance at once, whatever the signal.
 ///
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Kill {
     /// Unique identifier of the User VM instance to terminate.
     pub user_vm_id: UserVmIdentifier,
+    /// Number of the signal that terminates the User VM instance, from 1 to 64: `SIGKILL` (9) if
+    /// none is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<u32>,
 }
 
 ///
@@ -116,7 +121,8 @@ pub struct Kill {
 ///
 #[derive(Debug, Deserialize, Serialize)]
 pub struct KillResponse {
-    /// Exit status of the User VM instance: the exit status of the guest, or -1 if the VM failed.
+    /// Exit status of the User VM instance: 128 + the signal of the KILL request that stopped it,
+    /// the exit status of the guest if it exited on its own, or -1 if the VM failed.
     pub exit_code: i32,
 }
 

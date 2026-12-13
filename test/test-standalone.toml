@@ -242,6 +242,34 @@ signal = "SIGTERM"
 wait_in_flight = true
 
 #===================================================================================================
+# KILL Tests
+#===================================================================================================
+
+# Each test stops echo, which keeps waiting for more input once it echoed its input, with a KILL
+# request naming kill_signal, while a WAIT request waits for it, as the containerd shim does: both
+# must report 128 + the signal at once.
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "http"
+name = "http/kill-SIGTERM"
+program = "./bin/echo-rust-nostd.initrd"
+input = "hello world!\n"
+expected_output = "hello world!"
+kill_signal = 15
+expected_exit_code = 143
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "http"
+name = "http/kill-SIGKILL"
+program = "./bin/echo-rust-nostd.initrd"
+input = "hello world!\n"
+expected_output = "hello world!"
+kill_signal = 9
+expected_exit_code = 137
+
+#===================================================================================================
 # Terminal Executor Tests (Interactive Mode)
 #===================================================================================================
 

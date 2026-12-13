@@ -499,6 +499,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             program_args_padding_len,
             signal,
             wait_in_flight,
+            kill_signal,
         } = test_config;
 
         // When program_args_padding_len is set, generate a synthetic argument string.
@@ -579,11 +580,19 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     continue;
                 }
 
-                let log_layout: TestLogLayout = TestLogLayout::for_program(
-                    log_root,
-                    ExecutorName::Http.to_str(),
-                    program_path.as_str(),
-                )?;
+                // Each KILL test gets its own log directory, as tests usually share their program.
+                let log_layout: TestLogLayout = match kill_signal {
+                    Some(signal) => TestLogLayout::for_label(
+                        log_root,
+                        ExecutorName::Http.to_str(),
+                        format!("kill-{signal}").as_str(),
+                    )?,
+                    None => TestLogLayout::for_program(
+                        log_root,
+                        ExecutorName::Http.to_str(),
+                        program_path.as_str(),
+                    )?,
+                };
 
                 let workload: WorkloadSpec = WorkloadSpec::new(
                     program_path.as_str(),
@@ -599,6 +608,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     &runner_config,
                     iterations,
                     workload,
+                    kill_signal,
                     &log_layout,
                     &extra_nanvixd_args,
                     cancellation_token.clone(),
