@@ -124,15 +124,6 @@ impl Sandbox {
             .and_then(|lookup| lookup.path())
     }
 
-    /// Resolves a checked host-relative path as [`Self::resolve`] does, except that on Linux, a final
-    /// link whose target is missing resolves to the link itself, as the former `canonicalize()`
-    /// fallback did, for `mkdir`, `rmdir` and `rename`, which act on such a link instead of
-    /// following it; Windows reports the missing target.
-    pub fn resolve_or_link(&self, relative_path: &HostResolvedPath) -> io::Result<PathBuf> {
-        self.lookup(relative_path, Final::FollowOrLink)
-            .and_then(|lookup| lookup.path())
-    }
-
     /// Looks up a checked host-relative path from the pinned root.
     ///
     /// # Parameters

@@ -2549,6 +2549,24 @@ fn test_long_mkdir_multi_part() {
     assert!(tmp.path().join(&new_dir).is_dir());
 }
 
+/// A long mkdir sets the requested mode exactly, through the new directory, without the umask.
+#[cfg(unix)]
+#[test]
+fn test_long_mkdir_sets_the_exact_mode() {
+    let (mut handler, tmp) = setup();
+    let path: String = format!("{}/child", "m".repeat(60));
+    fs::create_dir(tmp.path().join("m".repeat(60))).unwrap();
+    // The usual umask (022) would clear the group and other write bits.
+    let response =
+        feed_parts(&mut handler, &make_long_mkdir_parts(&path, 0o767, OperationId::from_raw(14)));
+    assert_eq!(response_status(&response), 0);
+    let mode: u32 = fs::metadata(tmp.path().join(&path))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o767);
+}
+
 #[test]
 fn test_long_rename_multi_part() {
     let (mut handler, tmp) = setup();
@@ -3495,6 +3513,58 @@ fn test_symlink_linkpath_escapes_sandbox() {
     let ds: usize = HOSTFS_DATA_START;
     let status: i32 = i32::from_le_bytes(response[ds..ds + 4].try_into().unwrap());
     assert_eq!(status, HOSTFS_ERR_PERMISSION);
+}
+
+/// Every namespace operation rejects a path that leaves the root through a link (a junction on
+/// Windows), as an intermediate component or as a final component that it follows, and leaves
+/// the directory outside the root unchanged.
+#[test]
+fn test_namespace_operations_reject_outward_links() {
+    use sysapi::fcntl::atflags::AT_SYMLINK_FOLLOW;
+
+    let (mut handler, tmp) = setup();
+    let outside: TempDir = TempDir::new().expect("create outside directory");
+    fs::write(outside.path().join("file"), b"outside").unwrap();
+    fs::create_dir(outside.path().join("dir")).unwrap();
+    fs::write(tmp.path().join("inside"), b"inside").unwrap();
+    host_dir_link(outside.path(), &tmp.path().join("escape"));
+
+    let op_id: OperationId = OperationId::from_raw(160);
+    let link = |old: &str, new: &str, flags: i32| {
+        make_long_link_parts(old, new, flags, op_id).expect("link request")
+    };
+    let requests: [(&str, Vec<[u8; Message::PAYLOAD_SIZE]>); 17] = [
+        ("mkdir", vec![make_mkdir_request("escape/new", 0o755)]),
+        ("mkdir link", vec![make_mkdir_request("escape", 0o755)]),
+        ("long mkdir", make_long_mkdir_parts("escape/new", 0o755, op_id)),
+        ("rmdir", vec![make_rmdir_request("escape/dir")]),
+        ("rmdir link", vec![make_rmdir_request("escape")]),
+        ("long rmdir", make_long_rmdir_parts("escape/dir", op_id)),
+        ("unlink", vec![make_unlink_request("escape/file")]),
+        ("long unlink", make_long_unlink_parts("escape/file", op_id)),
+        ("rename from", vec![make_rename_request("escape/file", "moved")]),
+        ("rename link", vec![make_rename_request("escape", "moved")]),
+        ("rename to", vec![make_rename_request("inside", "escape/moved")]),
+        ("long rename", make_long_rename_parts("inside", "escape/moved", op_id)),
+        ("link from", link("escape/file", "linked", 0)),
+        ("link follow", link("escape", "linked", AT_SYMLINK_FOLLOW)),
+        ("link to", link("inside", "escape/linked", 0)),
+        ("symlink", make_long_symlink_parts("inside", "escape/symlink", op_id)),
+        ("create", vec![make_open_request("escape/new", O_WRONLY | O_CREAT, 0o644)]),
+    ];
+    for (name, request) in requests {
+        let response: [u8; Message::PAYLOAD_SIZE] = feed_parts(&mut handler, &request);
+        assert_eq!(response_status(&response), HOSTFS_ERR_PERMISSION, "{name}");
+    }
+
+    let mut names: Vec<String> = fs::read_dir(outside.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["dir", "file"]);
+    assert_eq!(fs::read(outside.path().join("file")).unwrap(), b"outside");
+    assert_eq!(fs::read(tmp.path().join("inside")).unwrap(), b"inside");
 }
 
 /// Reassembles a sequence of multi-part response messages into the raw body.

@@ -18,6 +18,46 @@ fn assert_escape(sandbox: &Sandbox, path: &str) {
 }
 
 #[test]
+fn lookups_start_from_the_pinned_root() {
+    let tmp: TempDir = TempDir::new().expect("create tempdir");
+    let root: PathBuf = tmp.path().join("root");
+    fs::create_dir_all(root.join("kept")).expect("create pinned directory");
+    let sandbox: Sandbox = Sandbox::new(root.clone()).expect("create sandbox");
+    // Move the root away and put another directory at its path.
+    let moved: PathBuf = tmp.path().join("moved");
+    fs::rename(&root, &moved).expect("move root");
+    fs::create_dir_all(root.join("decoy")).expect("create replacement root");
+    let error: io::Error = sandbox
+        .resolve(&wire_path("decoy/file"))
+        .expect_err("the replacement is not searched");
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    // Returned paths lead to the pinned root, not to the replacement at its former path.
+    let resolved: PathBuf = sandbox
+        .resolve(&wire_path("kept/file"))
+        .expect("pinned entry");
+    let expected: PathBuf = moved.canonicalize().expect("canonical moved root");
+    assert_eq!(resolved, expected.join("kept").join("file"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_paths_are_not_spelled_from_a_removed_root() {
+    let tmp: TempDir = TempDir::new().expect("create tempdir");
+    let root: PathBuf = tmp.path().join("root");
+    fs::create_dir(&root).expect("create root");
+    let sandbox: Sandbox = Sandbox::new(root.clone()).expect("create sandbox");
+    // `/proc` names a removed directory `root (deleted)`, which may be another directory.
+    let decoy: PathBuf = tmp.path().join("root (deleted)");
+    fs::create_dir(&decoy).expect("create decoy");
+    fs::write(decoy.join("victim"), b"outside").expect("create victim");
+    fs::remove_dir(&root).expect("remove root");
+    let error: io::Error = sandbox
+        .resolve(&wire_path("victim"))
+        .expect_err("a removed root has no path");
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+}
+
+#[test]
 fn followed_dangling_links_are_not_returned() {
     if !symlinks_supported() {
         return;
@@ -183,6 +223,21 @@ fn following_lookups_keep_a_missing_entry_missing() {
     assert_eq!(error.kind(), ErrorKind::NotFound);
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_names_cannot_name_a_drive() {
+    let (_tmp, sandbox) = make_sandbox();
+    fs::create_dir(sandbox.root().join("dir")).expect("create directory");
+    // Joined to a path, a drive-relative name would replace it with the drive's working directory.
+    for path in ["dir/C:outside.txt", "dir/C:"] {
+        let wire: HostResolvedPath = wire_path(path);
+        for result in [sandbox.resolve(&wire), sandbox.resolve_nofollow(&wire)] {
+            let error: io::Error = result.expect_err("a drive name is rejected");
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{path}");
+        }
+    }
+}
+
 #[test]
 fn outward_links_are_rejected_without_probing_their_targets() {
     if !symlinks_supported() {
@@ -231,6 +286,91 @@ fn absolute_links_must_spell_the_root() {
     assert_escape(&sandbox, "other");
 }
 
+#[test]
+fn namespace_operations_stay_in_the_directories_that_lookups_reached() {
+    if !symlinks_supported() {
+        return;
+    }
+    let outside: TempDir = TempDir::new().expect("create outside directory");
+    for name in ["file", "gone", "linked"] {
+        fs::write(outside.path().join(name), b"outside").expect("create outside file");
+    }
+    fs::create_dir(outside.path().join("sub")).expect("create outside directory");
+    let (_tmp, sandbox) = make_sandbox();
+    let dir: PathBuf = sandbox.root().join("dir");
+    fs::create_dir_all(dir.join("sub")).expect("create directories");
+    for name in ["file", "gone"] {
+        fs::write(dir.join(name), b"inside").expect("create file");
+    }
+    // Hold the directory, but none of its entries: Windows does not move a directory whose entries
+    // are open.
+    let lookup = |name: &str| {
+        sandbox
+            .lookup(&wire_path(&format!("dir/{name}")), Final::NoFollow)
+            .expect("look up entry")
+    };
+    let (mut created, sub, gone, file) =
+        (lookup("new"), lookup("sub"), lookup("gone"), lookup("file"));
+    let (linked, mut renamed) = (lookup("linked"), lookup("renamed"));
+    let moved: PathBuf = sandbox.root().join("moved");
+    fs::rename(&dir, &moved).expect("move directory");
+    symlink_dir(outside.path(), &dir).expect("create outward link");
+
+    created.create_dir(0o755).expect("create directory");
+    sub.remove_dir().expect("remove directory");
+    gone.unlink().expect("remove file");
+    file.link(&linked).expect("link file");
+    file.rename(&mut renamed).expect("rename file");
+
+    assert!(moved.join("new").is_dir());
+    assert!(!moved.join("sub").exists() && !moved.join("gone").exists());
+    assert!(!moved.join("file").exists());
+    for name in ["linked", "renamed"] {
+        assert_eq!(fs::read(moved.join(name)).expect("read moved entry"), b"inside", "{name}");
+    }
+    let mut names: Vec<OsString> = fs::read_dir(outside.path())
+        .expect("list outside directory")
+        .map(|entry| entry.expect("outside entry").file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["file", "gone", "linked", "sub"], "nothing changes outside the root");
+    for name in ["file", "gone", "linked"] {
+        assert_eq!(fs::read(outside.path().join(name)).expect("read outside file"), b"outside");
+    }
+}
+
+#[test]
+fn created_directories_replace_the_entries_that_lookups_found() {
+    let (_tmp, sandbox) = make_sandbox();
+    let entry: PathBuf = sandbox.root().join("entry");
+    fs::write(&entry, b"file").expect("create file");
+    let mut lookup = sandbox
+        .lookup(&wire_path("entry"), Final::FollowOrLink)
+        .expect("look up entry");
+    assert!(lookup.metadata().expect("inspect file").is_file());
+    // A host process moves the file away after the lookup, so the directory can be created.
+    let moved: PathBuf = sandbox.root().join("moved");
+    fs::rename(&entry, &moved).expect("move file");
+    lookup.create_dir(0o700).expect("create directory");
+    assert!(lookup.metadata().expect("inspect directory").is_dir());
+    // As a long mkdir does, set the exact mode through the lookup: only the new directory changes.
+    #[cfg(target_os = "linux")]
+    {
+        use ::std::os::unix::fs::PermissionsExt;
+
+        let before: fs::Permissions = fs::metadata(&moved).expect("inspect file").permissions();
+        lookup
+            .set_permissions(fs::Permissions::from_mode(0o751))
+            .expect("set mode");
+        let mode: u32 = fs::metadata(&entry)
+            .expect("inspect directory")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o751);
+        assert_eq!(fs::metadata(&moved).expect("inspect file").permissions(), before);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_link_targets_are_spelled_as_by_std() {
@@ -249,4 +389,29 @@ fn windows_link_targets_are_spelled_as_by_std() {
         let expected: PathBuf = fs::read_link(sandbox.root().join(&name)).expect("read link");
         assert_eq!(lookup.read_link().expect("read link"), expected, "{length}");
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_junction_escapes_are_rejected() {
+    use ::std::process::Command;
+
+    let outside: TempDir = TempDir::new().expect("create outside directory");
+    fs::write(outside.path().join("secret"), b"secret").expect("create secret");
+    let (_tmp, sandbox) = make_sandbox();
+    let junction: PathBuf = sandbox.root().join("junction");
+    let output = Command::new("cmd.exe")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(outside.path())
+        .output()
+        .expect("run mklink");
+    assert!(output.status.success(), "mklink /J: {}", String::from_utf8_lossy(&output.stderr));
+    for path in ["junction", "junction/secret", "junction/../x"] {
+        assert_escape(&sandbox, path);
+    }
+    let link: PathBuf = sandbox
+        .resolve_nofollow(&wire_path("junction"))
+        .expect("junction");
+    assert_eq!(link, junction);
 }

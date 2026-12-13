@@ -786,8 +786,8 @@ impl HostFsHandler {
         else {
             return;
         };
-        let old_path = match self.sandbox.resolve_or_link(&old_relative) {
-            Ok(p) => p,
+        let from: Lookup<'_> = match self.sandbox.lookup(&old_relative, Final::FollowOrLink) {
+            Ok(from) => from,
             Err(error) => {
                 set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
                 set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
@@ -799,16 +799,12 @@ impl HostFsHandler {
         else {
             return;
         };
-        let new_path = match self.sandbox.resolve_or_link(&new_relative) {
-            Ok(p) => p,
-            Err(error) => {
-                set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
 
-        match fs::rename(&old_path, &new_path) {
+        let result: io::Result<()> = self
+            .sandbox
+            .lookup(&new_relative, Final::FollowOrLink)
+            .and_then(|mut to| from.rename(&mut to));
+        match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
                 set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
@@ -817,8 +813,8 @@ impl HostFsHandler {
             Err(e) => {
                 log::debug!(
                     "hostfsd: long rename failed ({:?} -> {:?}): {}",
-                    old_path,
-                    new_path,
+                    old_relative.as_str(),
+                    new_relative.as_str(),
                     e
                 );
                 set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
@@ -852,42 +848,27 @@ impl HostFsHandler {
             return;
         };
 
-        let old_path = if req.flags & AT_SYMLINK_FOLLOW != 0 {
-            self.sandbox.resolve(&old_relative)
+        let last: Final = if req.flags & AT_SYMLINK_FOLLOW != 0 {
+            Final::Follow
         } else {
-            self.sandbox.resolve_nofollow(&old_relative)
+            Final::NoFollow
         };
-        let mut old_path = match old_path {
-            Ok(path) => path,
-            Err(error) => {
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
-        if req.flags & AT_SYMLINK_FOLLOW != 0 {
-            old_path = match old_path.canonicalize() {
-                Ok(path) => path,
-                Err(error) => {
-                    set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                    return;
-                },
-            };
-        }
-        let new_path = match self.sandbox.resolve_nofollow(&new_relative) {
-            Ok(path) => path,
-            Err(error) => {
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
-
-        match fs::hard_link(&old_path, &new_path) {
+        let result: io::Result<()> = self.sandbox.lookup(&old_relative, last).and_then(|from| {
+            let to: Lookup<'_> = self.sandbox.lookup(&new_relative, Final::NoFollow)?;
+            from.link(&to)
+        });
+        match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
                 set_payload_data(response, &0i32.to_le_bytes());
             },
             Err(error) => {
-                log::debug!("hostfsd: link failed ({:?} -> {:?}): {}", old_path, new_path, error);
+                log::debug!(
+                    "hostfsd: link failed ({:?} -> {:?}): {}",
+                    old_relative.as_str(),
+                    new_relative.as_str(),
+                    error
+                );
                 set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
             },
         }
@@ -905,16 +886,11 @@ impl HostFsHandler {
             return;
         };
 
-        let host_path = match self.sandbox.resolve_nofollow(&path) {
-            Ok(p) => p,
-            Err(error) => {
-                set_kind(response, SystemCallMessageKind::HostFsUnlinkResponse as u16);
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
-
-        match unlink_file(&host_path) {
+        let result: io::Result<()> = self
+            .sandbox
+            .lookup(&path, Final::NoFollow)
+            .and_then(|lookup| lookup.unlink());
+        match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
                 set_kind(response, SystemCallMessageKind::HostFsUnlinkResponse as u16);
@@ -938,22 +914,18 @@ impl HostFsHandler {
             return;
         };
 
-        let host_path = match self.sandbox.resolve_or_link(&path) {
-            Ok(p) => p,
-            Err(error) => {
-                set_kind(response, SystemCallMessageKind::HostFsMkdirResponse as u16);
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
-
-        match fs::create_dir(&host_path) {
+        let result: io::Result<()> =
+            self.sandbox
+                .lookup(&path, Final::FollowOrLink)
+                .and_then(|mut lookup| {
+                    lookup.create_dir(req.mode)?;
+                    // Set the exact mode, without the umask, through the new directory itself.
+                    #[cfg(unix)]
+                    let _ = lookup.set_permissions(std::fs::Permissions::from_mode(req.mode));
+                    Ok(())
+                });
+        match result {
             Ok(()) => {
-                #[cfg(unix)]
-                {
-                    let perms = std::fs::Permissions::from_mode(req.mode);
-                    let _ = fs::set_permissions(&host_path, perms);
-                }
                 self.fd_table.invalidate_dir_caches();
                 set_kind(response, SystemCallMessageKind::HostFsMkdirResponse as u16);
                 set_payload_data(response, &0i32.to_le_bytes());
@@ -976,16 +948,11 @@ impl HostFsHandler {
             return;
         };
 
-        let host_path = match self.sandbox.resolve_or_link(&path) {
-            Ok(p) => p,
-            Err(error) => {
-                set_kind(response, SystemCallMessageKind::HostFsRmdirResponse as u16);
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
-
-        match fs::remove_dir(&host_path) {
+        let result: io::Result<()> = self
+            .sandbox
+            .lookup(&path, Final::FollowOrLink)
+            .and_then(|lookup| lookup.remove_dir());
+        match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
                 set_kind(response, SystemCallMessageKind::HostFsRmdirResponse as u16);
@@ -2332,23 +2299,18 @@ impl HostFsHandler {
             },
         };
 
-        let host_path = match self.sandbox.resolve_or_link(&path) {
-            Ok(p) => p,
-            Err(error) => {
-                log::warn!("hostfsd: mkdir path resolution failed: {:?}", path.as_str());
-                set_kind(response, SystemCallMessageKind::HostFsMkdirResponse as u16);
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
-
-        match fs::create_dir(&host_path) {
+        let result: io::Result<()> = self
+            .sandbox
+            .lookup(&path, Final::FollowOrLink)
+            .and_then(|mut lookup| lookup.create_dir(0o777));
+        match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
                 set_kind(response, SystemCallMessageKind::HostFsMkdirResponse as u16);
                 set_payload_data(response, &0i32.to_le_bytes());
             },
             Err(e) => {
+                log::debug!("hostfsd: mkdir failed ({:?}): {}", path.as_str(), e);
                 set_kind(response, SystemCallMessageKind::HostFsMkdirResponse as u16);
                 set_payload_data(response, &io_error_to_code(&e).to_le_bytes());
             },
@@ -2371,16 +2333,11 @@ impl HostFsHandler {
             },
         };
 
-        let host_path = match self.sandbox.resolve_or_link(&path) {
-            Ok(p) => p,
-            Err(error) => {
-                set_kind(response, SystemCallMessageKind::HostFsRmdirResponse as u16);
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
-
-        match fs::remove_dir(&host_path) {
+        let result: io::Result<()> = self
+            .sandbox
+            .lookup(&path, Final::FollowOrLink)
+            .and_then(|lookup| lookup.remove_dir());
+        match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
                 set_kind(response, SystemCallMessageKind::HostFsRmdirResponse as u16);
@@ -2409,16 +2366,11 @@ impl HostFsHandler {
             },
         };
 
-        let host_path = match self.sandbox.resolve_nofollow(&path) {
-            Ok(p) => p,
-            Err(error) => {
-                set_kind(response, SystemCallMessageKind::HostFsUnlinkResponse as u16);
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
-
-        match unlink_file(&host_path) {
+        let result: io::Result<()> = self
+            .sandbox
+            .lookup(&path, Final::NoFollow)
+            .and_then(|lookup| lookup.unlink());
+        match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
                 set_kind(response, SystemCallMessageKind::HostFsUnlinkResponse as u16);
@@ -2466,24 +2418,14 @@ impl HostFsHandler {
                 },
             };
 
-        let old_path = match self.sandbox.resolve_or_link(&old_relative) {
-            Ok(p) => p,
-            Err(error) => {
-                set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
-        let new_path = match self.sandbox.resolve_or_link(&new_relative) {
-            Ok(p) => p,
-            Err(error) => {
-                set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
-
-        match fs::rename(&old_path, &new_path) {
+        let result: io::Result<()> = self
+            .sandbox
+            .lookup(&old_relative, Final::FollowOrLink)
+            .and_then(|from| {
+                let mut to: Lookup<'_> = self.sandbox.lookup(&new_relative, Final::FollowOrLink)?;
+                from.rename(&mut to)
+            });
+        match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
                 set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
@@ -2492,8 +2434,8 @@ impl HostFsHandler {
             Err(e) => {
                 log::debug!(
                     "hostfsd: rename failed ({:?} -> {:?}, kind={:?}): {}",
-                    old_path,
-                    new_path,
+                    old_relative.as_str(),
+                    new_relative.as_str(),
                     e.kind(),
                     e
                 );
@@ -2854,21 +2796,6 @@ fn open_checked(lookup: &mut Lookup<'_>, options: &OpenOptions, flags: i32) -> i
         }
     }
     Ok(file)
-}
-
-/// Removes a file or symlink without following a directory symlink into its target.
-fn unlink_file(path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-
-        // Windows requires RemoveDirectory for directory symlinks, but an ordinary directory
-        // must still fail unlink. Inspect the entry itself, including dangling symlinks.
-        if fs::symlink_metadata(path)?.file_type().is_symlink_dir() {
-            return fs::remove_dir(path);
-        }
-    }
-    fs::remove_file(path)
 }
 
 /// Creates a symbolic link at `linkpath` pointing to the verbatim `target` string.

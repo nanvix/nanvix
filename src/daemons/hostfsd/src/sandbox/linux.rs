@@ -59,7 +59,7 @@ pub(super) fn open_root(path: &Path) -> io::Result<File> {
 /// Fails if the directory was removed: `/proc` then reports a name that leads to no directory, or
 /// to another one. A removed directory never gets a link again, so checking after the read suffices.
 pub(super) fn current_path(dir: &File) -> io::Result<PathBuf> {
-    let path: PathBuf = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+    let path: PathBuf = fs::read_link(proc_path(dir))?;
     if dir.metadata()?.nlink() == 0 {
         return Err(ErrorKind::NotFound.into());
     }
@@ -135,19 +135,66 @@ pub(super) fn link_text(link: &File) -> io::Result<PathBuf> {
     read_link(link)
 }
 
-/// Removes the entry `name` of `dir` with `unlinkat()`, without following it.
-pub(super) fn unlink_at(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<()> {
+/// Calls `call` with the descriptor of `dir` and the entry `name`, for an `*at()` function that
+/// acts on that entry without following it.
+fn at(
+    dir: &File,
+    name: &OsStr,
+    call: impl FnOnce(libc::c_int, *const libc::c_char) -> libc::c_int,
+) -> io::Result<()> {
     let name: CString = entry_name(name)?;
-    // SAFETY: `name` is NUL-terminated and `dir` is an open descriptor.
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } < 0 {
+    if call(dir.as_raw_fd(), name.as_ptr()) < 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
+/// Creates the directory `name` in `dir` with `mode`, before the umask.
+pub(super) fn create_dir(dir: &File, name: &OsStr, mode: u32) -> io::Result<()> {
+    // SAFETY: `at()` passes an open descriptor and a NUL-terminated name.
+    at(dir, name, |dir, name| unsafe { libc::mkdirat(dir, name, mode) })
+}
+
+/// Removes the entry `name` of `dir`, which must not be a directory.
+pub(super) fn unlink(dir: &File, name: &OsStr) -> io::Result<()> {
+    // SAFETY: `at()` passes an open descriptor and a NUL-terminated name.
+    at(dir, name, |dir, name| unsafe { libc::unlinkat(dir, name, 0) })
+}
+
+/// Removes the entry `name` of `dir`, which must be an empty directory.
+pub(super) fn remove_dir(dir: &File, name: &OsStr) -> io::Result<()> {
+    // SAFETY: `at()` passes an open descriptor and a NUL-terminated name.
+    at(dir, name, |dir, name| unsafe { libc::unlinkat(dir, name, libc::AT_REMOVEDIR) })
+}
+
+/// Renames the entry `from` of `from_dir` to `to` in `to_dir`, replacing an existing entry.
+pub(super) fn rename(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
+    let to: CString = entry_name(to)?;
+    // SAFETY: `at()` passes an open descriptor and a NUL-terminated name, and `to_dir` and `to`
+    // are an open descriptor and a NUL-terminated name.
+    at(from_dir, from, |dir, name| unsafe {
+        libc::renameat(dir, name, to_dir.as_raw_fd(), to.as_ptr())
+    })
+}
+
+/// Creates `to` in `to_dir` as a hard link to the entry `from` of `from_dir` itself.
+pub(super) fn link(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
+    let to: CString = entry_name(to)?;
+    // SAFETY: as for `rename()`. No flag, so a link at `from` is not followed.
+    at(from_dir, from, |dir, name| unsafe {
+        libc::linkat(dir, name, to_dir.as_raw_fd(), to.as_ptr(), 0)
+    })
+}
+
+/// Returns the `/proc` path of the object that `file` refers to, for calls that only take paths: a
+/// host process cannot replace that object, as it can replace any entry of a path.
+pub(super) fn proc_path(file: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 /// Lists an open directory through its `/proc/self/fd` entry, which reopens that directory.
 pub(super) fn read_dir(dir: &File) -> io::Result<Vec<(OsString, bool, u64)>> {
-    let entries: fs::ReadDir = fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+    let entries: fs::ReadDir = fs::read_dir(proc_path(dir))?;
     Ok(entries
         .filter_map(Result::ok)
         .map(|entry| {
