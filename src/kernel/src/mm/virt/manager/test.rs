@@ -9,6 +9,9 @@ use crate::mm::phys::test::hold_frames_below_run;
 /// Number of pages that the tests map.
 const COUNT: usize = 8;
 
+/// Number of frames of a kernel stack.
+const KSTACK_FRAMES: usize = config::kernel::KSTACK_SIZE / mem::PAGE_SIZE;
+
 /// Creates an empty user address space.
 fn new_vmem(root: &Vmem) -> Vmem {
     // SAFETY: the memory manager is initialized and these tests run sequentially.
@@ -126,10 +129,43 @@ fn test_alloc_upages_contiguous_reuses_lowest_frame(root: &Vmem) -> bool {
     true
 }
 
+/// Allocates the frames of a kernel stack over dirtied frames, and checks that they are contiguous
+/// and cleared.
+fn test_alloc_kpages_clears_frames() -> bool {
+    // SAFETY: the memory manager is initialized and these tests run sequentially.
+    let mm: &mut VirtMemoryManager = unsafe { VirtMemoryManager::get_mut() };
+    let mut kframes: Vec<KernelFrame> = Vec::with_capacity(KSTACK_FRAMES);
+
+    // Dirty frames and free them, so that the frames allocated next reuse them.
+    mm.alloc_kpages(false, KSTACK_FRAMES, &mut kframes)
+        .expect("failed to allocate test frames");
+    let dirtied: usize = kframes[0].base().into_raw_value();
+    for kframe in kframes.iter_mut() {
+        kframe.fill(0xa5);
+    }
+    kframes.clear();
+
+    mm.alloc_kpages(true, KSTACK_FRAMES, &mut kframes)
+        .expect("failed to allocate test frames");
+    let frames: Vec<usize> = kframes
+        .iter()
+        .map(|kframe| kframe.base().into_raw_value())
+        .collect();
+    assert_eq!(frames[0], dirtied, "frames do not reuse the dirtied ones");
+    assert!(is_contiguous(&frames), "frames are not contiguous");
+    for (index, kframe) in kframes.iter().enumerate() {
+        assert!(kframe.iter().all(|byte| *byte == 0), "frame {index} was not cleared");
+    }
+
+    info!("passed: test_alloc_kpages_clears_frames");
+    true
+}
+
 /// Runs the virtual memory manager tests.
 pub fn test(root: &Vmem) -> bool {
     let mut passed: bool = true;
     passed &= test_alloc_upages_contiguous(root);
     passed &= test_alloc_upages_contiguous_reuses_lowest_frame(root);
+    passed &= test_alloc_kpages_clears_frames();
     passed
 }
