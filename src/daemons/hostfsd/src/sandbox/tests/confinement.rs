@@ -4,6 +4,14 @@
 //! Confinement of lookups to the pinned root.
 
 use super::*;
+use ::std::{
+    ffi::OsStr,
+    fs::FileTimes,
+    time::{
+        Duration,
+        SystemTime,
+    },
+};
 
 /// Asserts that following and, through an ancestor, no-following lookups of `path` escape.
 #[allow(clippy::expect_used)]
@@ -311,7 +319,7 @@ fn namespace_operations_stay_in_the_directories_that_lookups_reached() {
     };
     let (mut created, sub, gone, file) =
         (lookup("new"), lookup("sub"), lookup("gone"), lookup("file"));
-    let (linked, mut renamed) = (lookup("linked"), lookup("renamed"));
+    let (linked, mut renamed, symlink) = (lookup("linked"), lookup("renamed"), lookup("symlink"));
     let moved: PathBuf = sandbox.root().join("moved");
     fs::rename(&dir, &moved).expect("move directory");
     symlink_dir(outside.path(), &dir).expect("create outward link");
@@ -321,11 +329,12 @@ fn namespace_operations_stay_in_the_directories_that_lookups_reached() {
     gone.unlink().expect("remove file");
     file.link(&linked).expect("link file");
     file.rename(&mut renamed).expect("rename file");
+    symlink.symlink(OsStr::new("renamed")).expect("create link");
 
     assert!(moved.join("new").is_dir());
     assert!(!moved.join("sub").exists() && !moved.join("gone").exists());
     assert!(!moved.join("file").exists());
-    for name in ["linked", "renamed"] {
+    for name in ["linked", "renamed", "symlink"] {
         assert_eq!(fs::read(moved.join(name)).expect("read moved entry"), b"inside", "{name}");
     }
     let mut names: Vec<OsString> = fs::read_dir(outside.path())
@@ -369,6 +378,195 @@ fn created_directories_replace_the_entries_that_lookups_found() {
         assert_eq!(mode & 0o777, 0o751);
         assert_eq!(fs::metadata(&moved).expect("inspect file").permissions(), before);
     }
+}
+
+#[test]
+fn metadata_operations_stay_in_the_directories_that_lookups_reached() {
+    if !symlinks_supported() {
+        return;
+    }
+    let outside: TempDir = TempDir::new().expect("create outside directory");
+    let victim: PathBuf = outside.path().join("file");
+    fs::write(&victim, b"outside").expect("create outside file");
+    let before: fs::Metadata = fs::metadata(&victim).expect("inspect outside file");
+    let (_tmp, sandbox) = make_sandbox();
+    let dir: PathBuf = sandbox.root().join("dir");
+    fs::create_dir(&dir).expect("create directory");
+    fs::write(dir.join("file"), b"inside").expect("create file");
+    let lookup = || {
+        sandbox
+            .lookup(&wire_path("dir/file"), Final::NoFollow)
+            .expect("look up file")
+    };
+    let (mut times, mut permissions) = (lookup(), lookup());
+    let moved: PathBuf = sandbox.root().join("moved");
+    fs::rename(&dir, &moved).expect("move directory");
+    symlink_dir(outside.path(), &dir).expect("create outward link");
+
+    let time: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    times
+        .set_times(FileTimes::new().set_modified(time))
+        .expect("set times");
+    let mut readonly: fs::Permissions = before.permissions();
+    readonly.set_readonly(true);
+    permissions
+        .set_permissions(readonly)
+        .expect("set permissions");
+
+    let inside: fs::Metadata = fs::metadata(moved.join("file")).expect("inspect moved file");
+    assert_eq!(inside.modified().expect("modification time"), time);
+    assert!(inside.permissions().readonly());
+    let after: fs::Metadata = fs::metadata(&victim).expect("inspect outside file");
+    assert_eq!(after.permissions(), before.permissions(), "nothing changes outside the root");
+    assert_eq!(after.modified().expect("time"), before.modified().expect("time"));
+}
+
+#[test]
+fn link_times_go_to_the_link_that_the_lookup_found() {
+    if !symlinks_supported() {
+        return;
+    }
+    let (_tmp, sandbox) = make_sandbox();
+    fs::write(sandbox.root().join("file"), b"inside").expect("create file");
+    symlink_file(Path::new("file"), &sandbox.root().join("link")).expect("create link");
+    let mut lookup = sandbox
+        .lookup(&wire_path("link"), Final::NoFollow)
+        .expect("look up link");
+    assert_eq!(lookup.inspect().expect("inspect link"), Some(EntryKind::Symlink));
+    // A host process moves the link away and puts another link at its name.
+    fs::rename(sandbox.root().join("link"), sandbox.root().join("moved")).expect("move link");
+    symlink_file(Path::new("file"), &sandbox.root().join("link")).expect("replace link");
+    let time: SystemTime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    lookup
+        .set_times(FileTimes::new().set_modified(time))
+        .expect("set times");
+    let modified = |name: &str| {
+        fs::symlink_metadata(sandbox.root().join(name))
+            .and_then(|metadata| metadata.modified())
+            .expect("link time")
+    };
+    assert_eq!(modified("moved"), time);
+    assert_ne!(modified("link"), time);
+    assert_ne!(modified("file"), time);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn owners_go_to_the_entries_that_lookups_found() {
+    use ::std::os::unix::fs::MetadataExt;
+
+    let (_tmp, sandbox) = make_sandbox();
+    let root: &Path = sandbox.root();
+    fs::write(root.join("file"), b"inside").expect("create file");
+    symlink_file(Path::new("file"), &root.join("link")).expect("create link");
+    let lookup = |name: &str, last: Final| {
+        sandbox
+            .lookup(&wire_path(name), last)
+            .expect("look up entry")
+    };
+    let (mut file, mut link) = (lookup("file", Final::Follow), lookup("link", Final::NoFollow));
+    assert!(file.metadata().expect("inspect file").is_file());
+    assert!(link.metadata().expect("inspect link").is_symlink());
+    // A host process moves both entries away and puts others at their names.
+    for name in ["file", "link"] {
+        fs::rename(root.join(name), root.join(format!("moved-{name}"))).expect("move entry");
+    }
+    fs::write(root.join("file"), b"replacement").expect("replace file");
+    symlink_file(Path::new("moved-file"), &root.join("link")).expect("replace link");
+    // Only root may give the entries another owner, but setting the same one updates their change
+    // time, after a tick of the coarse clock that the file system may use.
+    // SAFETY: the call only reads the effective user of the process.
+    let privileged: bool = unsafe { libc::geteuid() } == 0;
+    let owner: u32 = if privileged {
+        4242
+    } else {
+        fs::metadata(root).expect("inspect root").uid()
+    };
+    let status = |name: &str| {
+        let metadata: fs::Metadata = fs::symlink_metadata(root.join(name)).expect("inspect entry");
+        (metadata.uid(), metadata.ctime(), metadata.ctime_nsec())
+    };
+    let names: [&str; 4] = ["moved-file", "moved-link", "file", "link"];
+    let before: Vec<(u32, i64, i64)> = names.iter().map(|name| status(name)).collect();
+    ::std::thread::sleep(Duration::from_millis(50));
+    file.chown(Some(owner), None)
+        .expect("change the owner of the file");
+    link.chown(Some(owner), None)
+        .expect("change the owner of the link");
+    for (name, before) in names.into_iter().zip(before) {
+        let after: (u32, i64, i64) = status(name);
+        let pinned: bool = name.starts_with("moved-");
+        assert_eq!(after != before, pinned, "{name}");
+        assert_eq!(after.0 == owner, pinned || !privileged, "{name}");
+    }
+}
+
+#[test]
+fn dotdot_cannot_leave_the_root_through_a_link() {
+    if !symlinks_supported() {
+        return;
+    }
+    let (tmp, sandbox) = make_sandbox();
+    fs::create_dir(sandbox.root().join("dir")).expect("create directory");
+    symlink_dir(Path::new("dir"), &sandbox.root().join("alias")).expect("create link");
+    symlink_dir(Path::new(".."), &sandbox.root().join("up")).expect("create parent link");
+    for path in ["alias/../..", "alias/../../x", "up", "up/x", "dir/../up/x"] {
+        assert_escape(&sandbox, path);
+    }
+    // Leaving the root and entering it again through its own name is an escape as well.
+    let name: String = tmp
+        .path()
+        .file_name()
+        .expect("root name")
+        .to_string_lossy()
+        .into_owned();
+    assert_escape(&sandbox, &format!("../{name}/dir"));
+}
+
+#[test]
+fn links_into_another_root_are_rejected() {
+    if !symlinks_supported() {
+        return;
+    }
+    let tmp: TempDir = TempDir::new().expect("create tempdir");
+    for name in ["a", "b"] {
+        fs::create_dir_all(tmp.path().join(name).join("dir")).expect("create root");
+    }
+    let a: Sandbox = Sandbox::new(tmp.path().join("a")).expect("create first sandbox");
+    let b: Sandbox = Sandbox::new(tmp.path().join("b")).expect("create second sandbox");
+    symlink_dir(&b.root().join("dir"), &a.root().join("absolute")).expect("absolute link");
+    let relative: PathBuf = Path::new("..").join("b").join("dir");
+    symlink_dir(&relative, &a.root().join("relative")).expect("relative link");
+    for name in ["absolute", "relative"] {
+        assert_escape(&a, name);
+        assert_escape(&a, &format!("{name}/child"));
+    }
+    assert!(b.resolve(&wire_path("dir")).is_ok(), "each root reaches its own entries");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_link_targets_with_a_trailing_separator_require_a_directory() {
+    let (_tmp, sandbox) = make_sandbox();
+    fs::write(sandbox.root().join("file"), b"x").expect("create file");
+    fs::create_dir(sandbox.root().join("dir")).expect("create directory");
+    for (name, target) in [
+        ("file-slash", "file/"),
+        ("file-dot", "file/."),
+        ("dir-slash", "dir/"),
+    ] {
+        symlink_file(Path::new(target), &sandbox.root().join(name)).expect("create link");
+    }
+    for name in ["file-slash", "file-dot"] {
+        let error: io::Error = sandbox
+            .resolve(&wire_path(name))
+            .expect_err("as for the kernel, the target must be a directory");
+        assert_eq!(error.kind(), ErrorKind::NotADirectory);
+    }
+    let resolved: PathBuf = sandbox
+        .resolve(&wire_path("dir-slash"))
+        .expect("directory target");
+    assert_eq!(resolved, sandbox.root().join("dir"));
 }
 
 #[cfg(windows)]

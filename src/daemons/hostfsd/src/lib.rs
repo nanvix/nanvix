@@ -9,9 +9,13 @@
 //!
 //! # Security
 //!
-//! All guest paths are resolved relative to a configured root directory. Path traversal attempts
-//! (e.g., `../`) that escape the root are rejected. Symlinks pointing outside the root are also
-//! rejected.
+//! All guest paths are resolved relative to a configured root directory, which is opened once and
+//! pinned for the lifetime of the handler. Each path component is opened relative to the handle of
+//! its directory, without the host following a symbolic link, junction, or other name-surrogate
+//! reparse point: the sandbox expands links itself, and rejects a link or a `..` that leaves the
+//! root without inspecting anything outside it. Operations then act on the entry that the lookup
+//! reached, relative to the handles that it holds, so a component that a host process replaces in
+//! the meantime cannot redirect them outside the root.
 
 mod fd_table;
 mod handler;

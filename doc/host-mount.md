@@ -130,11 +130,33 @@ vfsd routes file operations to hostfsd based on path prefix:
 #### Security — Path Sandbox
 
 hostfsd constrains all guest-requested paths to a configured root directory (the host directory
-passed via `-mount`). The sandbox:
+passed via `-mount`). It treats both the guest, which controls every path, and other host processes
+with write access below the root, which may replace any entry at any time (for example with a link),
+as untrusted. The sandbox:
 
-- Canonicalizes paths to resolve `.` and `..` components.
-- Rejects any resolved path that escapes the root directory (path traversal protection).
-- Rejects symlinks that point outside the root.
+- Opens the root once, when hostfsd starts, and keeps the handle: every lookup starts from that
+  directory, even if the root is moved or replaced afterwards.
+- Opens each path component relative to the handle of its directory, by a single name, without the
+  host following it (`openat()` with `O_NOFOLLOW` on Linux, `NtCreateFile()` with
+  `FILE_OPEN_REPARSE_POINT` on Windows). Windows junctions and other name-surrogate reparse points
+  are links, as Unix symbolic links are.
+- Expands links itself. A relative target continues from the link's directory; an absolute target
+  must spell the canonical or the configured root path, and restarts from the pinned root. Any other
+  target, such as another alias of the root or another root, is rejected.
+- Resolves `..` by returning to a directory handle that the lookup already holds, and rejects it at
+  the root.
+- Never inspects anything outside the root, so an escaping path fails with a permission error
+  whether or not its target exists.
+- Performs each operation (`open`, creation, `stat`, `statvfs`, `readlink`, `readdir`, `mkdir`,
+  `rmdir`, `unlink`, `rename`, `link`, `symlink`, `chmod`, `chown`, `utimes`) relative to the
+  handles that its lookup holds, so a component replaced after the lookup cannot redirect it outside
+  the root. On Windows, a reparse point that is not a link, such as a cloud file placeholder, is
+  opened through its file system filter by reopening the object that the lookup found, not its name.
+  That reopen follows no link or junction that a host process makes of the object in place.
+
+Hard links below the root are the files that they link to, and the sandbox cannot tell them apart.
+On Linux, hostfsd needs `/proc` (`/proc/self/fd`) to list directories and to change metadata
+through descriptors.
 
 #### File Descriptor Management
 
@@ -145,7 +167,8 @@ handles. The table:
 - Enforces a maximum number of simultaneously open descriptors per guest.
 - Tracks whether each FD refers to a file or directory.
 - Caches directory listings for readdir operations (rebuilt whenever a listing starts at its first
-  entry, so a rewound directory lists its current contents).
+  entry, so a rewound directory lists its current contents). A listing reads the open directory
+  through its handle, so it follows the directory if the host renames it.
 - Invalidates directory caches when mutating operations (mkdir, rmdir, unlink, rename) occur.
 
 ### 3.4 Mount Lifecycle
@@ -204,8 +227,8 @@ Intermediate links are still followed, and a trailing slash requires directory t
 `O_CREAT | O_EXCL` takes precedence and reports `EEXIST` for an existing final link.
 These checks apply to both inline and multipart requests. The guest VFS forwards these flags
 unchanged to hostfsd; local FAT filesystems have no symbolic links.
-Native no-follow opens protect the final component; the sandbox's documented ancestor-path
-TOCTOU limitation still applies.
+The sandbox expands intermediate links itself, and every open acts relative to the handles of the
+directories that its lookup reached, so a component replaced in the meantime is never followed.
 
 `O_EXEC` and `O_SEARCH` share an access-mode value, included in `O_ACCMODE`. They open files for
 execution or directories for searching, not for reading, writing, or directory enumeration.
@@ -221,8 +244,8 @@ The existing permission model is unchanged: Linux hostfs checks the owner's exec
 and does not require read permission. Windows hostfs and local FAT report no execute bits on
 regular files, so opening existing regular files with `O_EXEC` fails with `EACCES` there; directory
 search is supported. Host filesystem access remains constrained by the daemon's native permissions
-and path-based sandbox routing. `O_EXEC | O_TRUNC` and combinations with another nonzero access
-mode are rejected with `EINVAL`. As with other access modes, `O_CREAT` may create a new file
+and the handle-relative path sandbox. `O_EXEC | O_TRUNC` and combinations with another nonzero
+access mode are rejected with `EINVAL`. As with other access modes, `O_CREAT` may create a new file
 without requiring its resulting permissions to allow reopening it; the returned execute-only
 descriptor still rejects data I/O.
 
@@ -269,7 +292,8 @@ set errno on error, return -1 on failure / 0 on success).
 4. **Umount without mount** — Rejected with `InvalidArgument` error.
 5. **VM exit without umount** — No data loss; all writes were already committed to the host.
 6. **Path traversal** — Paths resolving outside the sandbox root are rejected with a permission
-   error.
+   error, including through links whose targets do not exist, and absolute link targets that
+   spell the root through another alias.
 7. **FD table exhaustion** — Opening more files than the maximum limit returns an I/O error.
 8. **hostfsd stops replying** — If callers wait on hostfsd for 30 seconds without any reply, vfsd
    fails them with `EIO` and marks the mount dead. Path operations on `/mnt` then fail with `EIO`
