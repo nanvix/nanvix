@@ -160,8 +160,8 @@ fn chunk_response_header(
     request_header: &DataChunkHeader,
     chunk_len: usize,
 ) -> Result<DataChunkHeader> {
-    // Copy the pull header so the response keeps its correlation tag. The kernel completes host
-    // pulls by thread and tag, so an untagged response would leave the guest reader asleep.
+    // Copy the pull header so the response keeps its transfer identifier. The kernel completes host
+    // pulls by transfer identifier, so a response without it would leave the guest reader asleep.
     Ok((*request_header).with_data_len(
         u32::try_from(chunk_len)
             .map_err(|e| anyhow::anyhow!("bulk chunk length exceeds u32: {e}"))?,

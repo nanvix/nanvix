@@ -440,7 +440,9 @@ pub fn __kcall_pull_tagged_restoring_signals(
 ///   of the sender does not lie in mapped memory. The transfer then fails on both sides when it is
 ///   matched, before anything is written, or at once when the sender is the host I/O backend.
 /// - [`ErrorCode::OperationTimedOut`]: The source did not push before the timeout elapsed (or, for
-///   a zero timeout, was not already waiting).
+///   a zero timeout, was not already waiting). When the source is the host I/O backend, the kernel
+///   cancels the transfer before it returns, so the host does not write `buffer` afterwards, and
+///   the data that the host sends later is discarded.
 ///
 #[unsafe(no_mangle)]
 pub fn __kcall_pull_timed(

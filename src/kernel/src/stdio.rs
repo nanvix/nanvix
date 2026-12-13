@@ -12,6 +12,7 @@ use crate::{
 };
 use ::core::{
     mem,
+    ptr,
     sync::atomic::Ordering,
 };
 use ::sys::{
@@ -142,10 +143,8 @@ pub fn read() -> Result<Option<Message>, Error> {
             if { message.message_type } == MessageType::PullResponse {
                 trace!("read(): received PullResponse, waking sleeping pull thread");
                 if !crate::ipc::bulk_pull::complete(&message) {
-                    warn!(
-                        "read(): PullResponse had no matching pending pull (thread may have been \
-                         cleaned up)"
-                    );
+                    // UserVM discarded the data, as the pull was cancelled or its thread exited.
+                    debug!("read(): PullResponse matches no pending pull");
                 }
                 return Ok(None);
             }
@@ -181,7 +180,14 @@ pub fn read() -> Result<Option<Message>, Error> {
 ///
 /// # Returns
 ///
-/// Upon success, empty is returned. Upon failure, an error is returned instead.
+/// Upon success, the transfer identifier that UserVM assigned to the transfer is returned: the
+/// completion of a pull carries it, and [`cancel_bulk_pull`] takes it. A push gets none, so zero is
+/// returned for it. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// Among others, this function fails with [`ErrorCode::IoErr`] if UserVM assigned no transfer
+/// identifier to a pull.
 ///
 pub fn write_bulk(
     source: (ProcessIdentifier, ThreadIdentifier),
@@ -190,7 +196,7 @@ pub fn write_bulk(
     segments: &[GuestSgSegment],
     data_len: u32,
     tag: u32,
-) -> Result<(), Error> {
+) -> Result<u32, Error> {
     let (source_pid, source_tid): (ProcessIdentifier, ThreadIdentifier) = source;
     if segments.is_empty() {
         let reason: &str = "scatter/gather transfer has no segments";
@@ -206,8 +212,10 @@ pub fn write_bulk(
     })?;
 
     // Build scatter/gather transfer header in the caller's stack. The descriptor chain (the `next`
-    // links between segments) is wired up by the ipc subsystem that built `segments`.
-    let header: GuestSgBulkHeader = GuestSgBulkHeader::new(
+    // links between segments) is wired up by the ipc subsystem that built `segments`. UserVM writes
+    // the transfer identifier of a pull into the header, so the header is reached only through
+    // `header_ptr` from here on.
+    let mut header: GuestSgBulkHeader = GuestSgBulkHeader::new(
         source,
         destination,
         kind,
@@ -216,13 +224,14 @@ pub fn write_bulk(
         tag,
         segments[0],
     );
+    let header_ptr: *mut GuestSgBulkHeader = &raw mut header;
     let reason: &str = "scatter/gather header address exceeds u32";
-    let header_addr: u32 = VirtualAddress::try_from_ptr(&header as *const GuestSgBulkHeader, reason)
+    let header_addr: u32 = VirtualAddress::try_from_ptr(header_ptr.cast_const(), reason)
         .inspect_err(|_| {
-            let header_addr: usize = &header as *const GuestSgBulkHeader as usize;
             error!(
                 "{reason} (source_pid={source_pid:?}, source_tid={source_tid:?}, \
-                 header_addr={header_addr:#x})"
+                 header_addr={:#x})",
+                header_ptr as usize
             );
         })?
         .into_raw_value() as u32;
@@ -240,5 +249,39 @@ pub fn write_bulk(
 
     PERF_IKC_MESSAGES_SENT.fetch_add(1, Ordering::Relaxed);
 
-    Ok(())
+    // UserVM wrote the transfer identifier of a pull while it handled the write, which the compiler
+    // does not see, so read the header back with a volatile read.
+    // SAFETY: `header_ptr` points to the header above, which is live and initialized.
+    let transfer_id: u32 = unsafe { ptr::read_volatile(header_ptr) }.transfer_id();
+    if kind == GuestSgBulkKind::Pull && transfer_id == 0 {
+        let reason: &str = "no transfer identifier was assigned to the scatter/gather pull";
+        error!("{reason} (source_pid={source_pid:?}, source_tid={source_tid:?}, tag={tag})");
+        return Err(Error::new(ErrorCode::IoErr, reason));
+    }
+
+    Ok(transfer_id)
+}
+
+///
+/// # Description
+///
+/// Cancels a scatter/gather pull whose completion has not arrived. UserVM handles the cancellation
+/// before this function returns, and from then on it writes nothing to the segments of the pull: it
+/// discards the data of the reply of the host, and still delivers its completion, which matches no
+/// pending pull. This function is only available for the microvm machine type.
+///
+/// # Parameters
+///
+/// - `transfer_id`: Transfer identifier that UserVM assigned to the pull (see [`write_bulk`]).
+///
+pub fn cancel_bulk_pull(transfer_id: u32) {
+    // The envelope carries the transfer identifier in place of a message address.
+    let vmbus_msg: VmBusMessage =
+        VmBusMessage::new(0, VmBusMessageKind::GuestSgBulkCancel, transfer_id);
+
+    // Write vmbus message to the kernel's standard output.
+    // SAFETY: The standard output is present, initialized and thread-safe to write.
+    unsafe {
+        platform::vmbus_write(&vmbus_msg as *const VmBusMessage as *const u8);
+    }
 }

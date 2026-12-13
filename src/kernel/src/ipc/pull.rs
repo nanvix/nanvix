@@ -40,7 +40,8 @@ use ::sys::{
 /// Pulls data from a sender process using rendezvous synchronization.
 ///
 /// When the sender is the host I/O backend, data is transferred via the vmbus scatter/gather data
-/// chunk transfer path.
+/// chunk transfer path. Such a pull that ends before the data arrives, for instance because its
+/// timeout expires, cancels the transfer, so the host does not write the buffer once it returns.
 ///
 /// # Parameters
 ///
@@ -161,7 +162,7 @@ pub fn pull(
         )
         .map_err(SleepError::Generic)?;
 
-        crate::stdio::write_bulk(
+        let transfer_id: u32 = crate::stdio::write_bulk(
             (caller_pid, caller_tid),
             (sender_pid, sender_tid),
             GuestSgBulkKind::Pull,
@@ -173,18 +174,13 @@ pub fn pull(
 
         // Register a pending bulk pull and sleep until the completion arrives. UserVM scatters the
         // response into the guest physical segments before waking this thread. The deadline bounds
-        // the wait so a slow or wedged host cannot block the guest thread forever.
-        //
-        // NOTE: a finite deadline does not cancel the in-flight host transfer, so it is safe only
-        // against a non-responding host — a slow host that replies after the deadline still scatters
-        // into the caller's (possibly freed or reused) buffer. See the caveat on
-        // `bulk_pull::register_and_sleep` and issue #2908
-        // (https://github.com/nanvix/nanvix/issues/2908). All current callers use the infinite
-        // variant.
+        // the wait so a slow or wedged host cannot block the guest thread forever. A pull that ends
+        // without its completion is cancelled first, so the host no longer writes the buffer once
+        // this call returns.
         return super::bulk_pull::register_and_sleep(
             caller_pid,
             caller_tid,
-            tag,
+            transfer_id,
             timeout.deadline(),
         );
     }

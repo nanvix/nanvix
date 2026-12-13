@@ -196,10 +196,20 @@ struct PendingSgPull {
     segments: Vec<SgSegmentRange>,
 }
 
+/// Scatter/gather pull whose reply has not arrived.
+enum SgPull {
+    /// The guest waits for the reply, which goes to the segments of the pull.
+    Pending(PendingSgPull),
+    /// The guest cancelled the pull, and may have reused its segments: the reply is discarded.
+    Cancelled,
+}
+
 #[derive(Default)]
 struct SgBulkRegistry {
     next_transfer_id: u32,
-    pending: BTreeMap<u32, PendingSgPull>,
+    /// Pulls by transfer identifier. A cancelled pull keeps its identifier until its reply
+    /// arrives, so that the reply cannot reach a later pull.
+    pending: BTreeMap<u32, SgPull>,
 }
 
 impl SgBulkRegistry {
@@ -216,7 +226,7 @@ impl SgBulkRegistry {
         for _ in first_valid_transfer_id..=u32::MAX {
             if !self.pending.contains_key(&transfer_id) {
                 self.next_transfer_id = transfer_id;
-                self.pending.insert(transfer_id, pending);
+                self.pending.insert(transfer_id, SgPull::Pending(pending));
                 return Ok(transfer_id);
             }
             transfer_id = if transfer_id == u32::MAX {
@@ -229,7 +239,18 @@ impl SgBulkRegistry {
         anyhow::bail!("scatter/gather transfer id space exhausted")
     }
 
-    fn remove(&mut self, transfer_id: u32) -> Option<PendingSgPull> {
+    /// Cancels a pending pull, and returns whether there was one with this identifier.
+    fn cancel(&mut self, transfer_id: u32) -> bool {
+        match self.pending.get_mut(&transfer_id) {
+            Some(pull @ SgPull::Pending(_)) => {
+                *pull = SgPull::Cancelled;
+                true
+            },
+            _ => false,
+        }
+    }
+
+    fn remove(&mut self, transfer_id: u32) -> Option<SgPull> {
         self.pending.remove(&transfer_id)
     }
 }
@@ -970,9 +991,10 @@ fn build_input_fn(
 
                         let actual_len: usize = bulk.data().len();
                         let transfer_id: u32 = bulk.header().data_addr();
-                        let pending_pull: Option<PendingSgPull> =
+                        let pull: Option<SgPull> =
                             sg_bulk_registry.blocking_lock().remove(transfer_id);
-                        if let Some(pending_pull) = pending_pull {
+                        let cancelled: bool = matches!(pull, Some(SgPull::Cancelled));
+                        if let Some(SgPull::Pending(pending_pull)) = pull {
                             if actual_len > pending_pull.total_len {
                                 let reason: String = format!(
                                     "bulk response exceeds pending scatter/gather pull length \
@@ -1000,6 +1022,14 @@ fn build_input_fn(
                                 )?;
                                 copied += bytes_to_copy;
                             }
+                        } else if cancelled {
+                            // The guest no longer waits for the reply, and may have reused the
+                            // segments of the pull, so discard the reply. Its completion is still
+                            // delivered, to keep the credits balanced, and matches no pull.
+                            debug!(
+                                "input(): discarding {actual_len} bulk bytes of a cancelled \
+                                 scatter/gather pull (transfer_id={transfer_id})"
+                            );
                         } else {
                             let dest_addr: u64 = transfer_id as u64;
                             let guest_size: usize = locked_vm.get_size();
@@ -1029,9 +1059,11 @@ fn build_input_fn(
 
                         // Construct a PullResponse notification message. The kernel's
                         // main loop reads this from the regular message buffer, detects the
-                        // message type, and wakes the sleeping pull thread.
+                        // message type, and wakes the sleeping pull thread. It reports the bytes
+                        // written to guest memory.
+                        let written_len: usize = if cancelled { 0 } else { actual_len };
                         let completion_header: DataChunkHeader = (*bulk.header()).with_data_len(
-                            u32::try_from(actual_len).map_err(|e| {
+                            u32::try_from(written_len).map_err(|e| {
                                 let reason: String = format!("bulk data length exceeds u32: {e}");
                                 error!("{reason}");
                                 anyhow::Error::msg(reason)
@@ -1073,6 +1105,8 @@ fn build_input_fn(
 /// Builds an output callback that forwards messages and data chunk transfers emitted by the virtual
 /// machine. The callback inspects the [`VmBusMessage`] to determine whether the guest is
 /// sending a standard IKC message or a bulk transfer and constructs the appropriate [`IkcFrame`].
+/// It also handles the cancellation of a scatter/gather pull, which it does not forward: the reply
+/// of the pull is discarded when it arrives.
 ///
 /// # Parameters
 ///
@@ -1214,6 +1248,17 @@ fn output_fn(
                         let transfer_id: u32 = sg_bulk_registry
                             .blocking_lock()
                             .insert(pending, first_valid_transfer_id)?;
+                        // Tell the guest the identifier of the pull, which its completion carries
+                        // and which cancels it. The guest reads it once the write returns.
+                        let transfer_id_addr: u64 = envelope.message_addr() as u64
+                            + GuestSgBulkHeader::TRANSFER_ID_OFFSET as u64;
+                        if let Err(error) = vm
+                            .blocking_lock()
+                            .write_bytes(transfer_id_addr, &transfer_id.to_ne_bytes())
+                        {
+                            sg_bulk_registry.blocking_lock().remove(transfer_id);
+                            return Err(error);
+                        }
                         let header: HostBulkTransferHeader = HostBulkTransferHeader::new_tagged(
                             sg_bulk.source_pid,
                             sg_bulk.source_tid,
@@ -1245,6 +1290,19 @@ fn output_fn(
                             return Err(error);
                         }
                     },
+                }
+            },
+            VmBusMessageKind::GuestSgBulkCancel => {
+                // The envelope carries the transfer identifier of the pull in place of an address.
+                // The guest owns the segments of the pull again once this write returns.
+                let transfer_id: u32 = envelope.message_addr();
+                if sg_bulk_registry.blocking_lock().cancel(transfer_id) {
+                    trace!("output(): cancelled scatter/gather pull (transfer_id={transfer_id})");
+                } else {
+                    warn!(
+                        "output(): no pending scatter/gather pull to cancel \
+                         (transfer_id={transfer_id})"
+                    );
                 }
             },
             VmBusMessageKind::KlogBlock => {
