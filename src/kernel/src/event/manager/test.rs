@@ -264,7 +264,7 @@ fn commit_mailbox_delivery(mailbox: &mut Mailbox, token: UncommittedMessageToken
         UncommittedMessageToken::Mailbox { tid, sequence } => {
             assert!(mailbox.commit(tid, sequence), "mailbox delivery token became invalid");
         },
-        UncommittedMessageToken::Lifecycle(_) => {
+        UncommittedMessageToken::Lifecycle(_) | UncommittedMessageToken::ThreadExit(_) => {
             unreachable!("expected a mailbox delivery token");
         },
     }

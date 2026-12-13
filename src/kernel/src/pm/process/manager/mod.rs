@@ -1721,6 +1721,12 @@ impl ProcessManager {
             // push cannot allocate.
             if let Some(daemon_name) = daemon_name {
                 self.daemon_pids.push((daemon_name, pid));
+                // The VFS daemon retains requests of client threads, so it observes thread
+                // terminations from its creation on to reclaim the requests of the threads that
+                // exit.
+                if daemon_name == ::config::daemons::VFSD_NAME {
+                    self.delivery.bind_thread_exit_observer(pid);
+                }
             }
 
             // Commit the creation to the ordered delivery broker. Waking the lifecycle owner is
@@ -4090,6 +4096,10 @@ impl ProcessManager {
         let cpu_time_ns: u64 = pending.cpu_time_ns();
         let (pid, parent, status, credit) = pending.into_parts();
         let role: ProcessRole = self.classify_role(pid, parent);
+        // A terminated thread-exit observer receives no further thread-termination records.
+        if self.delivery.unbind_thread_exit_observer(pid) {
+            info!("thread-exit observer terminated (pid={pid:?})");
+        }
         self.delivery.commit_termination(
             credit,
             ProcessTerminationInfo::new(pid, status, parent, role).with_cpu_time_ns(cpu_time_ns),
@@ -4151,6 +4161,29 @@ impl ProcessManager {
     ///
     pub fn take_lifecycle_wakeup_request(&mut self) -> bool {
         self.delivery.take_lifecycle_wakeup_request()
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Requests a deferred wakeup of the thread-exit observer when thread-termination records are
+    /// queued for it.
+    ///
+    pub fn request_thread_exit_wakeup(&mut self) {
+        self.delivery.request_thread_exit_wakeup();
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Takes the pending thread-exit observer wakeup request, clearing it in the process.
+    ///
+    /// # Returns
+    ///
+    /// The identifier of the observer to wake, or [`None`] if no wakeup request was pending.
+    ///
+    pub fn take_thread_exit_wakeup_request(&mut self) -> Option<ProcessIdentifier> {
+        self.delivery.take_thread_exit_wakeup_request()
     }
 
     ///
