@@ -465,9 +465,11 @@ POSIX_TEST_INITRDS := $(foreach suite,$(ALL_POSIX_TESTS),$(BINARIES_DIR)/$(suite
 # with mkramfs and handed to the UserVM via `-ramfs`; without it the standalone
 # guest has no writable file system and open(O_CREAT) fails. The seed also
 # carries lib/libmul.so (the target-specific fixture built by
-# dlfcn-test-libs.mk) so dlfcn-c can dlopen("lib/libmul.so"). Suites that need the image
-# are listed in POSIX_TEST_RAMFS_SUITES. Suites with their own fixtures (the
-# dlfcn global/needed variants, below) override the image with a per-suite one.
+# dlfcn-test-libs.mk) so dlfcn-c can dlopen("lib/libmul.so"), and the copies of
+# it that are linked at a nonzero address (lib/libmul-high.so and
+# lib/libmul-too-high.so). Suites that need the image are listed in
+# POSIX_TEST_RAMFS_SUITES. Suites with their own fixtures (the dlfcn
+# global/needed variants, below) override the image with a per-suite one.
 POSIX_TEST_RAMFS_SUITES := test-c-file test-c-stdio test-c-dlfcn test-c-dlfcn-refcount test-c-dlfcn-pie test-c-dlfcn-global test-c-dlfcn-needed test-c-dlfcn-diamond test-c-fork-locks
 POSIX_TEST_RAMFS_SEED   := $(BINARIES_DIR)/posix-tests-ramfs-seed
 POSIX_TEST_RAMFS_IMG    := $(BINARIES_DIR)/posix-tests-ramfs.img
@@ -495,6 +497,8 @@ $(POSIX_TEST_RAMFS_IMG): $(POSIX_TEST_RAMFS_SEED)/marker.txt \
 	@$(MKDIR_CMD) $(POSIX_TEST_RAMFS_SEED)/lib
 	$(CP_CMD) $(LIBRARIES_DIR)/libmul.so $(POSIX_TEST_RAMFS_SEED)/lib/
 	$(CP_CMD) $(LIBRARIES_DIR)/libmul-pie.so $(POSIX_TEST_RAMFS_SEED)/lib/
+	$(CP_CMD) $(LIBRARIES_DIR)/libmul-high.so $(POSIX_TEST_RAMFS_SEED)/lib/
+	$(CP_CMD) $(LIBRARIES_DIR)/libmul-too-high.so $(POSIX_TEST_RAMFS_SEED)/lib/
 	$(MKRAMFS) -o $(POSIX_TEST_RAMFS_IMG) $(POSIX_TEST_RAMFS_SEED)
 
 #---------------------------------------------------------------------------------------------------
@@ -1425,7 +1429,7 @@ POSIX_TEST_SOLIB_IMGS := $(foreach suite,$(POSIX_TEST_SOLIB_SUITES),$(POSIX_TEST
 # dlfcn-init-runpath-c: constructor/destructor + DT_RUNPATH fixtures.
 #---------------------------------------------------------------------------------------------------
 #
-# This suite ships THREE shared libraries (built with the same freestanding host
+# This suite ships FOUR shared libraries (built with the same freestanding host
 # toolchain as the global/needed fixtures above):
 #   * libctor.so   - carries `.init_array`/`.fini_array` (a constructor and a
 #                    destructor). The destructor stores a sentinel into the main
@@ -1434,6 +1438,11 @@ POSIX_TEST_SOLIB_IMGS := $(foreach suite,$(POSIX_TEST_SOLIB_SUITES),$(POSIX_TEST
 #                    from the global scope (the suite ELF is PIE +
 #                    --export-dynamic, see POSIX_TEST_PIE_* above). Staged at
 #                    lib/libctor.so.
+#   * libctor-high.so - libctor.so linked with its lowest loadable segment at
+#                    0x10000000, so that the loader finds both arrays through the
+#                    load bias of the library. It is linked like the copies of
+#                    libmul linked at a nonzero address (see dlfcn-test-libs.mk).
+#                    Staged at lib/libctor-high.so.
 #   * libchild.so  - a self-contained dependency, given an explicit SONAME so the
 #                    DT_NEEDED entry recorded in libparent.so is the bare name
 #                    `libchild.so` regardless of linker (GNU ld vs ld.lld). Staged
@@ -1450,38 +1459,63 @@ POSIX_TEST_RUNPATH_LIBDIR := $(POSIX_TESTS_OBJDIR)/$(POSIX_TEST_RUNPATH_SUITE)/l
 POSIX_TEST_RUNPATH_SEED   := $(BINARIES_DIR)/posix-tests-ramfs-$(POSIX_TEST_RUNPATH_SUITE)-seed
 POSIX_TEST_RUNPATH_IMG    := $(BINARIES_DIR)/posix-tests-ramfs-$(POSIX_TEST_RUNPATH_SUITE).img
 
+# Every rule of these fixtures also depends on this file, which defines their
+# commands and flags, and the libraries linked at 0x10000000 also depend on
+# dlfcn-test-libs.mk, which selects the option that sets their base address:
+# make tracks prerequisites, not recipes, so this rebuilds them in an existing
+# build when one of these commands or flags changes.
+POSIX_TEST_RUNPATH_MAKEFILES := $(BUILD_DIR)/make/posix-tests.mk
+POSIX_TEST_HIGH_LIB_MAKEFILES := $(POSIX_TEST_RUNPATH_MAKEFILES) $(DLFCN_TEST_LIBS_MAKEFILE)
+
 # libctor.so: constructor/destructor witness. The undefined `g_dtor_ran` is left
 # for the loader to resolve from the main executable's global scope at load time.
-$(POSIX_TEST_RUNPATH_LIBDIR)/libctor.so: $(POSIX_TESTS_SRCDIR)/$(POSIX_TEST_RUNPATH_SUITE)/libs/ctor.c
+# Its object is also linked into libctor-high.so, so it has a rule of its own.
+$(POSIX_TEST_RUNPATH_LIBDIR)/libctor.o: $(POSIX_TESTS_SRCDIR)/$(POSIX_TEST_RUNPATH_SUITE)/libs/ctor.c \
+		$(POSIX_TEST_RUNPATH_MAKEFILES)
 	@$(MKDIR_CMD) $(dir $@)
-	@echo "[posix-test] building $(POSIX_TEST_RUNPATH_SUITE)/libctor.so (.init_array/.fini_array)"
-	$(GUEST_C_APP_CC) $(POSIX_TEST_SOLIB_CFLAGS) -c $< -o $@.o
-	$(GUEST_C_APP_LD) $(POSIX_TEST_SOLIB_LDFLAGS) $@.o -o $@
+	$(GUEST_C_APP_CC) $(POSIX_TEST_SOLIB_CFLAGS) -c $< -o $@
 
-# libchild.so: self-contained dependency with SONAME=libchild.so.
-$(POSIX_TEST_RUNPATH_LIBDIR)/libchild.so: $(POSIX_TESTS_SRCDIR)/$(POSIX_TEST_RUNPATH_SUITE)/libs/subdir/child.c
+$(POSIX_TEST_RUNPATH_LIBDIR)/libctor.so: $(POSIX_TEST_RUNPATH_LIBDIR)/libctor.o \
+		$(POSIX_TEST_RUNPATH_MAKEFILES)
+	@echo "[posix-test] building $(POSIX_TEST_RUNPATH_SUITE)/libctor.so (.init_array/.fini_array)"
+	$(GUEST_C_APP_LD) $(POSIX_TEST_SOLIB_LDFLAGS) $< -o $@
+
+# libctor-high.so: the object of libctor.so, linked at 0x10000000.
+$(POSIX_TEST_RUNPATH_LIBDIR)/libctor-high.so: $(POSIX_TEST_RUNPATH_LIBDIR)/libctor.o \
+		$(POSIX_TEST_HIGH_LIB_MAKEFILES)
+	@echo "[posix-test] building $(POSIX_TEST_RUNPATH_SUITE)/libctor-high.so (linked at 0x10000000)"
+	$(NANVIX_LIBC_LD) $(POSIX_TEST_SOLIB_LDFLAGS) $(DLFCN_TEST_LIB_BASE_OPTION)=0x10000000 $< -o $@
+
+# libchild.so: self-contained dependency with SONAME=libchild.so, linked at
+# 0x10000000, so that the symbols that libparent.so takes from it go through its
+# load bias.
+$(POSIX_TEST_RUNPATH_LIBDIR)/libchild.so: $(POSIX_TESTS_SRCDIR)/$(POSIX_TEST_RUNPATH_SUITE)/libs/subdir/child.c \
+		$(POSIX_TEST_HIGH_LIB_MAKEFILES)
 	@$(MKDIR_CMD) $(dir $@)
-	@echo "[posix-test] building $(POSIX_TEST_RUNPATH_SUITE)/libchild.so"
+	@echo "[posix-test] building $(POSIX_TEST_RUNPATH_SUITE)/libchild.so (linked at 0x10000000)"
 	$(GUEST_C_APP_CC) $(POSIX_TEST_SOLIB_CFLAGS) -c $< -o $@.o
-	$(GUEST_C_APP_LD) $(POSIX_TEST_SOLIB_LDFLAGS) -soname libchild.so $@.o -o $@
+	$(NANVIX_LIBC_LD) $(POSIX_TEST_SOLIB_LDFLAGS) $(DLFCN_TEST_LIB_BASE_OPTION)=0x10000000 \
+		-soname libchild.so $@.o -o $@
 
 # libparent.so: DT_NEEDED=libchild.so, DT_RUNPATH=lib/subdir.
 $(POSIX_TEST_RUNPATH_LIBDIR)/libparent.so: $(POSIX_TESTS_SRCDIR)/$(POSIX_TEST_RUNPATH_SUITE)/libs/parent.c \
-		$(POSIX_TEST_RUNPATH_LIBDIR)/libchild.so
+		$(POSIX_TEST_RUNPATH_LIBDIR)/libchild.so $(POSIX_TEST_RUNPATH_MAKEFILES)
 	@$(MKDIR_CMD) $(dir $@)
 	@echo "[posix-test] building $(POSIX_TEST_RUNPATH_SUITE)/libparent.so (DT_NEEDED libchild.so, DT_RUNPATH lib/subdir)"
 	$(GUEST_C_APP_CC) $(POSIX_TEST_SOLIB_CFLAGS) -c $< -o $@.o
 	$(GUEST_C_APP_LD) $(POSIX_TEST_SOLIB_LDFLAGS) $@.o \
 		-L$(POSIX_TEST_RUNPATH_LIBDIR) -lchild --enable-new-dtags -rpath lib/subdir -o $@
 
-# Per-suite RAMFS image: libctor.so + libparent.so under lib/, libchild.so under
-# lib/subdir/ (reachable ONLY via libparent.so's DT_RUNPATH).
+# Per-suite RAMFS image: libctor.so, libctor-high.so and libparent.so under lib/,
+# libchild.so under lib/subdir/ (reachable ONLY via libparent.so's DT_RUNPATH).
 $(POSIX_TEST_RUNPATH_IMG): $(POSIX_TEST_RUNPATH_LIBDIR)/libctor.so \
+		$(POSIX_TEST_RUNPATH_LIBDIR)/libctor-high.so \
 		$(POSIX_TEST_RUNPATH_LIBDIR)/libparent.so \
 		$(POSIX_TEST_RUNPATH_LIBDIR)/libchild.so all-host-binaries-mkramfs
 	$(FORCE_RM_CMD) $(POSIX_TEST_RUNPATH_SEED)
 	@$(MKDIR_CMD) $(POSIX_TEST_RUNPATH_SEED)/lib/subdir
 	$(CP_CMD) $(POSIX_TEST_RUNPATH_LIBDIR)/libctor.so $(POSIX_TEST_RUNPATH_SEED)/lib/
+	$(CP_CMD) $(POSIX_TEST_RUNPATH_LIBDIR)/libctor-high.so $(POSIX_TEST_RUNPATH_SEED)/lib/
 	$(CP_CMD) $(POSIX_TEST_RUNPATH_LIBDIR)/libparent.so $(POSIX_TEST_RUNPATH_SEED)/lib/
 	$(CP_CMD) $(POSIX_TEST_RUNPATH_LIBDIR)/libchild.so $(POSIX_TEST_RUNPATH_SEED)/lib/subdir/
 	$(MKRAMFS) -o $@ $(POSIX_TEST_RUNPATH_SEED)

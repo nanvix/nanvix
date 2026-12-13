@@ -34,6 +34,7 @@ use ::alloc::{
 use ::arch::mem::PAGE_ALIGNMENT;
 use ::core::{
     mem,
+    ptr::NonNull,
     sync::atomic::{
         AtomicBool,
         AtomicI32,
@@ -103,6 +104,12 @@ static NEXT_HANDLE: AtomicU32 = AtomicU32::new(FIRST_GENERATED_HANDLE);
 /// File name of the shared C library, whose definitions yield to the main executable's (see
 /// [`DynamicLibrary::lookup`]).
 const SHARED_LIBC_NAME: &str = "libc.so";
+
+/// Whether the guest ABI is ELFCLASS64, rather than ELFCLASS32. The loader loads libraries of that
+/// class only: it reads their symbol and relocation records as the `elf` crate defines them for the
+/// guest ABI, and their addresses and sizes into `usize`, which is only as wide as those of that
+/// class.
+const ELF_IS_64: bool = cfg!(target_arch = "x86_64");
 
 impl DlHandle {
     /// Sentinel handle returned by `dlopen(NULL)` representing the global
@@ -301,7 +308,8 @@ impl InitState {
 /// that is still mapped, because the next owner of the page expects to map it.
 ///
 struct LoadImage {
-    /// Base address of the range, which is the load address of the library.
+    /// Base address of the range, which is the load address of the library: the address at which
+    /// its lowest loadable segment starts.
     base: VirtualAddress,
     /// Size of the range in bytes.
     size: usize,
@@ -378,6 +386,79 @@ impl LoadImage {
     ///
     /// # Description
     ///
+    /// Checks whether the segments of the image back a range of addresses, so that the loader can
+    /// access the range without touching memory that does not belong to the library.
+    ///
+    /// # Parameters
+    ///
+    /// - `start`: Start address of the range.
+    /// - `len`: Size of the range in bytes.
+    ///
+    /// # Returns
+    ///
+    /// Whether the range does not wrap around the address space, and each of its bytes lies in a
+    /// segment of the image.
+    ///
+    fn backs(&self, start: usize, len: usize) -> bool {
+        // The segments are mapped in ascending address order, and do not overlap (see `open()`).
+        crate::sys::mman::segments::covers(
+            self.segments
+                .iter()
+                .map(|segment| (segment.base(), segment.capacity())),
+            VirtualAddress::from_raw_value(start),
+            len,
+        )
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Locates a section of the library in the image, so that the loader can read the section as an
+    /// array of `T`. The address and size that the header of the section declares are not trusted:
+    /// the section must lie in the segments of the image, at an address aligned for `T`.
+    ///
+    /// # Parameters
+    ///
+    /// - `name`: Name of the section.
+    /// - `header`: Header of the section.
+    /// - `load_bias`: Load bias of the library.
+    ///
+    /// # Returns
+    ///
+    /// On success, a pointer to the section is returned, which is dangling, but aligned, if the
+    /// section is empty. On failure, an error is returned instead.
+    ///
+    fn section<T>(
+        &self,
+        name: &str,
+        header: &SectionHeader,
+        load_bias: usize,
+    ) -> Result<*mut T, Error> {
+        // An empty section is never read, wherever it lies.
+        if header.sh_size == 0 {
+            return Ok(NonNull::dangling().as_ptr());
+        }
+        // The ELF file is of the class of the guest ABI (see `DynamicLibrary::open()`), so the
+        // address and size of the section fit in `usize`.
+        let start: usize = load_bias
+            .checked_add(header.sh_addr as usize)
+            .filter(|start| self.backs(*start, header.sh_size as usize))
+            .ok_or_else(|| {
+                let reason: &str = "section lies outside the library image";
+                ::syslog::warn!("section(): {reason} (name={name:?}, header={header:?})");
+                Error::new(ErrorCode::BadFile, reason)
+            })?;
+        if !start.is_multiple_of(mem::align_of::<T>()) {
+            let reason: &str = "misaligned section";
+            ::syslog::warn!("section(): {reason} (name={name:?}, header={header:?})");
+            return Err(Error::new(ErrorCode::BadFile, reason));
+        }
+        Ok(start as *mut T)
+    }
+
+    ///
+    /// # Description
+    ///
     /// Unloads the image, unless it is unloaded already: unmaps its segments, each from its lowest
     /// page up, and then releases its range to the virtual address allocator, so that neither
     /// unloading a library nor failing to load it leaks address space. The range stays reserved if
@@ -447,8 +528,10 @@ pub struct DynamicLibrary {
     handle: DlHandle,
     /// Underlying file descriptor.
     fd: RegularFile,
-    /// Load address.
-    load_address: VirtualAddress,
+    /// Load bias: the difference between the load address of the library and the address at which
+    /// it is linked. Adding it to a link-time address of the library, such as the value of a symbol
+    /// or the address of a section, yields the address at which the library uses it.
+    load_bias: usize,
     /// Memory image, whose segments stay mapped as long as the library is loaded, and which is
     /// unmapped and released when the library is dropped.
     image: LoadImage,
@@ -495,7 +578,7 @@ pub struct DynamicLibrary {
 
 /// A symbol definition found in a load group.
 struct LoadGroupDefinition {
-    /// Load address of the library that defines the symbol.
+    /// Load bias of the library that defines the symbol.
     base: usize,
     /// Value of the symbol in that library.
     value: usize,
@@ -562,17 +645,41 @@ impl DynamicLibrary {
                     return Err(Error::new(ErrorCode::BadFile, reason));
                 }
 
-                // First pass: compute the total size needed for all loadable segments.
-                let total_size: usize = Self::compute_load_size(&elf)?;
+                // Check if ELF file is not of the class of the guest ABI (see `ELF_IS_64`).
+                if elf.is_64 != ELF_IS_64 {
+                    let reason: &str = "wrong ELF class";
+                    ::syslog::warn!("load(): {reason} (is_64={})", elf.is_64);
+                    return Err(Error::new(ErrorCode::BadFile, reason));
+                }
+
+                // First pass: compute the link-time range of the loadable segments.
+                let (link_base, total_size): (usize, usize) = Self::compute_load_range(&elf)?;
 
                 // Reserve virtual address space from the unified mmap region. Dropping the image
                 // unmaps its segments and releases the range, if loading fails below, or once the
                 // library is unloaded.
                 let mut image: LoadImage = LoadImage::reserve(total_size)?;
                 let load_address: VirtualAddress = image.base;
+                let load_end: usize = load_address.into_raw_value() + image.size;
                 let mut end_address: VirtualAddress = load_address;
 
-                // Second pass: load segments at the reserved address.
+                // Load the library with a bias, so that its lowest loadable segment starts at the
+                // base of the range, and every other one at the same distance from it as at link
+                // time. The bias applies to every link-time address of the library, and cannot be
+                // negative.
+                let load_bias: usize = load_address
+                    .into_raw_value()
+                    .checked_sub(link_base)
+                    .ok_or_else(|| {
+                        let reason: &str = "library is linked above its load address";
+                        ::syslog::warn!(
+                            "load(): {reason} (link_base={link_base:#x}, \
+                             load_address={load_address:?})"
+                        );
+                        Error::new(ErrorCode::BadFile, reason)
+                    })?;
+
+                // Second pass: load segments at their biased addresses, in the reserved range.
                 for phdr in elf.program_headers.iter() {
                     // Check if program header is loadable.
                     if phdr.p_type == goblin::elf::program_header::PT_LOAD {
@@ -644,8 +751,7 @@ impl DynamicLibrary {
                         );
 
                         let (base, offset, capacity): (VirtualAddress, usize, usize) = {
-                            let unaligned_base: usize =
-                                load_address.into_raw_value() + phdr.p_vaddr as usize;
+                            let unaligned_base: usize = load_bias + phdr.p_vaddr as usize;
                             let base: usize = mm::align_down(unaligned_base, PAGE_ALIGNMENT);
 
                             // Check if program headers overlap.
@@ -679,6 +785,16 @@ impl DynamicLibrary {
                                     );
                                     Error::new(ErrorCode::BadFile, reason)
                                 })?;
+
+                            // The range spans every loadable segment, so none may end past it.
+                            if end_raw > load_end {
+                                let reason: &str = "segment ends past the reserved range";
+                                ::syslog::warn!(
+                                    "load(): {reason} (end={end_raw:#x}, load_end={load_end:#x})"
+                                );
+                                return Err(Error::new(ErrorCode::BadFile, reason));
+                            }
+
                             end_address = VirtualAddress::from_raw_value(end_raw);
                             (base, offset, capacity)
                         };
@@ -721,37 +837,39 @@ impl DynamicLibrary {
                     }
                 }
 
-                // Collect sections.
-                let dynsym: SymbolTable = match Self::get_dynsym(&section_headers, load_address) {
-                    Some(dynsym) => dynsym,
-                    None => {
-                        let reason: &str = "missing dynamic symbol table";
-                        ::syslog::warn!("load(): {}", reason);
-                        return Err(Error::new(ErrorCode::BadFile, reason));
-                    },
-                };
-                let dynstr: StringTable = match Self::get_dynstr(&section_headers, load_address) {
-                    Some(dynstr) => dynstr,
-                    None => {
-                        let reason: &str = "missing dynamic string table";
-                        ::syslog::warn!("load(): {}", reason);
-                        return Err(Error::new(ErrorCode::BadFile, reason));
-                    },
-                };
+                // Collect sections. Each one must lie in the image (see `LoadImage::section()`).
+                let dynsym: SymbolTable =
+                    match Self::get_dynsym(&section_headers, &image, load_bias)? {
+                        Some(dynsym) => dynsym,
+                        None => {
+                            let reason: &str = "missing dynamic symbol table";
+                            ::syslog::warn!("load(): {}", reason);
+                            return Err(Error::new(ErrorCode::BadFile, reason));
+                        },
+                    };
+                let dynstr: StringTable =
+                    match Self::get_dynstr(&section_headers, &image, load_bias)? {
+                        Some(dynstr) => dynstr,
+                        None => {
+                            let reason: &str = "missing dynamic string table";
+                            ::syslog::warn!("load(): {}", reason);
+                            return Err(Error::new(ErrorCode::BadFile, reason));
+                        },
+                    };
                 let dynplt: Option<RelocationTable> =
-                    Self::get_dynplt(&section_headers, load_address);
+                    Self::get_dynplt(&section_headers, &image, load_bias)?;
                 let dynrel: Option<RelocationTable> =
-                    Self::get_dynrel(&section_headers, load_address);
+                    Self::get_dynrel(&section_headers, &image, load_bias)?;
                 let init_array: Option<(usize, usize)> =
-                    Self::get_init_array(&section_headers, load_address);
+                    Self::get_init_array(&section_headers, &image, load_bias)?;
                 let fini_array: Option<(usize, usize)> =
-                    Self::get_fini_array(&section_headers, load_address);
+                    Self::get_fini_array(&section_headers, &image, load_bias)?;
 
                 // Build the symbol-lookup accelerator from the object's ELF hash
                 // table, if it carries a usable one. `dynsym.len()` bounds the
                 // hash chains; a `None` result means `find()` scans linearly.
                 let hash: Option<SymbolHashTable> =
-                    Self::get_symbol_hash(&section_headers, load_address, dynsym.len());
+                    Self::get_symbol_hash(&section_headers, &image, load_bias, dynsym.len())?;
 
                 // Collect `DT_RUNPATH` entries (goblin exposes them already
                 // resolved against `.dynstr`). Each entry may be a colon-
@@ -770,7 +888,7 @@ impl DynamicLibrary {
                     filename,
                     handle: DlHandle::allocate()?,
                     fd,
-                    load_address,
+                    load_bias,
                     dependencies,
                     image,
                     dynsym,
@@ -797,11 +915,11 @@ impl DynamicLibrary {
     ///
     /// # Description
     ///
-    /// Computes the total virtual address space needed for all loadable segments of the ELF.
-    ///
-    /// The size is calculated as the distance from the lowest segment base to the highest segment
-    /// end, both page-aligned. This produces a tight reservation even for shared libraries whose
-    /// link-time `p_vaddr` values do not start at zero.
+    /// Computes the link-time range of the loadable segments of the ELF, from the lowest page of the
+    /// lowest segment to the end of the highest page of the highest one. The range includes the gaps
+    /// between segments (e.g., between .text and .data), because the loader maps every segment at
+    /// the same distance from the lowest one as at link time. Empty segments are skipped, because
+    /// the loader does not map them.
     ///
     /// # Parameters
     ///
@@ -809,28 +927,31 @@ impl DynamicLibrary {
     ///
     /// # Returns
     ///
-    /// On success, returns the total size in bytes needed for all loadable segments.
-    /// On failure, returns an [`Error`].
+    /// On success, returns the base address of the range, which is the page-aligned link-time
+    /// address of the lowest segment, and the size of the range in bytes. On failure, returns an
+    /// [`Error`].
     ///
-    fn compute_load_size(elf: &Elf) -> Result<usize, Error> {
-        // NOTE: The returned size spans from the lowest segment base to the highest segment end.
-        // For position-independent shared libraries whose link-time `p_vaddr` starts near zero,
-        // the reservation may be larger than the sum of individual segment sizes because
-        // inter-segment gaps (e.g., between .text and .data) are included. This is intentional:
-        // the library loader maps segments at offsets relative to a single contiguous base.
+    fn compute_load_range(elf: &Elf) -> Result<(usize, usize), Error> {
         let mut min_base: usize = usize::MAX;
         let mut max_end: usize = 0;
         for phdr in elf.program_headers.iter() {
-            if phdr.p_type == goblin::elf::program_header::PT_LOAD {
+            if phdr.p_type == goblin::elf::program_header::PT_LOAD && phdr.p_memsz != 0 {
+                // The ELF file is of the class of the guest ABI (see `open()`), so its addresses
+                // and sizes fit in `usize`.
                 let seg_base: usize = mm::align_down(phdr.p_vaddr as usize, PAGE_ALIGNMENT);
                 if seg_base < min_base {
                     min_base = seg_base;
                 }
-                let unaligned_end: usize = phdr.p_vaddr as usize + phdr.p_memsz as usize;
-                let aligned_end: usize =
-                    mm::align_up(unaligned_end, PAGE_ALIGNMENT).ok_or_else(|| {
-                        let reason: &str = "align_up overflow in compute_load_size";
-                        ::syslog::warn!("compute_load_size(): {reason}");
+                let aligned_end: usize = (phdr.p_vaddr as usize)
+                    .checked_add(phdr.p_memsz as usize)
+                    .and_then(|end| mm::align_up(end, PAGE_ALIGNMENT))
+                    .ok_or_else(|| {
+                        let reason: &str = "segment end overflow";
+                        ::syslog::warn!(
+                            "compute_load_range(): {reason} (vaddr={:#x}, memsz={})",
+                            phdr.p_vaddr,
+                            phdr.p_memsz
+                        );
                         Error::new(ErrorCode::BadFile, reason)
                     })?;
                 if aligned_end > max_end {
@@ -840,10 +961,10 @@ impl DynamicLibrary {
         }
         if max_end == 0 {
             let reason: &str = "no loadable segments found";
-            ::syslog::warn!("compute_load_size(): {}", reason);
+            ::syslog::warn!("compute_load_range(): {}", reason);
             return Err(Error::new(ErrorCode::BadFile, reason));
         }
-        Ok(max_end - min_base)
+        Ok((min_base, max_end - min_base))
     }
 
     /// Returns the name of the dynamic library.
@@ -870,8 +991,9 @@ impl DynamicLibrary {
     /// Gets the relocation table for global variables (`.rel.dyn).
     fn get_dynrel(
         section_headers: &BTreeMap<String, SectionHeader>,
-        load_address: VirtualAddress,
-    ) -> Option<RelocationTable> {
+        image: &LoadImage,
+        load_bias: usize,
+    ) -> Result<Option<RelocationTable>, Error> {
         // i386 objects carry REL relocations (`.rel.dyn`); x86-64 objects carry RELA relocations
         // (`.rela.dyn`) with explicit addends. The entry stride follows `RelocationEntry`, which is
         // the ABI-selected record, so only the section name differs.
@@ -882,22 +1004,22 @@ impl DynamicLibrary {
         if let Some(pltrel_header) = section_headers.get(section_name) {
             let dynrel_size: usize =
                 pltrel_header.sh_size as usize / mem::size_of::<RelocationEntry>();
-            let dynrel_table_ptr: *mut RelocationEntry = (load_address.into_raw_value()
-                + pltrel_header.sh_addr as usize)
-                as *mut RelocationEntry;
+            let dynrel_table_ptr: *mut RelocationEntry =
+                image.section(section_name, pltrel_header, load_bias)?;
 
             // SAFETY: `ptr` is a valid pointer to a relocation table of `len`.
-            Some(unsafe { RelocationTable::from_raw_parts(dynrel_table_ptr, dynrel_size) })
+            Ok(Some(unsafe { RelocationTable::from_raw_parts(dynrel_table_ptr, dynrel_size) }))
         } else {
-            None
+            Ok(None)
         }
     }
 
     /// Gets a mutable reference to the relocation table for global functions (`.rel.plt`).
     fn get_dynplt(
         section_headers: &BTreeMap<String, SectionHeader>,
-        load_address: VirtualAddress,
-    ) -> Option<RelocationTable> {
+        image: &LoadImage,
+        load_bias: usize,
+    ) -> Result<Option<RelocationTable>, Error> {
         // i386 objects carry REL relocations (`.rel.plt`); x86-64 objects carry RELA relocations
         // (`.rela.plt`) with explicit addends.
         #[cfg(not(target_arch = "x86_64"))]
@@ -906,47 +1028,46 @@ impl DynamicLibrary {
         let section_name: &str = ".rela.plt";
         if let Some(pltrel_header) = section_headers.get(section_name) {
             let len: usize = pltrel_header.sh_size as usize / mem::size_of::<RelocationEntry>();
-            let ptr: *mut RelocationEntry = (load_address.into_raw_value()
-                + pltrel_header.sh_addr as usize)
-                as *mut RelocationEntry;
+            let ptr: *mut RelocationEntry =
+                image.section(section_name, pltrel_header, load_bias)?;
 
             // SAFETY: `ptr` is a valid pointer to a relocation table of `len`.
-            Some(unsafe { RelocationTable::from_raw_parts(ptr, len) })
+            Ok(Some(unsafe { RelocationTable::from_raw_parts(ptr, len) }))
         } else {
-            None
+            Ok(None)
         }
     }
 
     /// Gets a reference to the string table (`.dynstr`).
     fn get_dynstr(
         section_headers: &BTreeMap<String, SectionHeader>,
-        load_address: VirtualAddress,
-    ) -> Option<StringTable> {
+        image: &LoadImage,
+        load_bias: usize,
+    ) -> Result<Option<StringTable>, Error> {
         if let Some(dynstr_header) = section_headers.get(".dynstr") {
             let len: usize = dynstr_header.sh_size as usize;
-            let ptr: *mut u8 =
-                (load_address.into_raw_value() + dynstr_header.sh_addr as usize) as *mut u8;
+            let ptr: *mut u8 = image.section(".dynstr", dynstr_header, load_bias)?;
 
             // SAFETY: `ptr` is a valid pointer to a string table of `len`.
-            Some(unsafe { StringTable::from_raw_parts(ptr, len) })
+            Ok(Some(unsafe { StringTable::from_raw_parts(ptr, len) }))
         } else {
-            None
+            Ok(None)
         }
     }
 
     /// Gets a reference to the symbol table (`.dynsym`).
     fn get_dynsym(
         section_headers: &BTreeMap<String, SectionHeader>,
-        load_address: VirtualAddress,
-    ) -> Option<SymbolTable> {
+        image: &LoadImage,
+        load_bias: usize,
+    ) -> Result<Option<SymbolTable>, Error> {
         if let Some(dynsym_header) = section_headers.get(".dynsym") {
             let len: usize = dynsym_header.sh_size as usize / mem::size_of::<Symbol>();
-            let ptr: *mut Symbol =
-                (load_address.into_raw_value() + dynsym_header.sh_addr as usize) as *mut Symbol;
+            let ptr: *mut Symbol = image.section(".dynsym", dynsym_header, load_bias)?;
             // SAFETY: `ptr` is a valid pointer to a symbol table of `len`.
-            Some(unsafe { SymbolTable::from_raw_parts(ptr, len) })
+            Ok(Some(unsafe { SymbolTable::from_raw_parts(ptr, len) }))
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -960,21 +1081,21 @@ impl DynamicLibrary {
     /// tables index the same `.dynsym`, whose length bounds their chains.
     fn get_symbol_hash(
         section_headers: &BTreeMap<String, SectionHeader>,
-        load_address: VirtualAddress,
+        image: &LoadImage,
+        load_bias: usize,
         symtab_len: usize,
-    ) -> Option<SymbolHashTable> {
+    ) -> Result<Option<SymbolHashTable>, Error> {
         // Prefer the GNU hash table.
         if let Some(header) = section_headers.get(".gnu.hash") {
             if header.sh_addr != 0 {
-                let base: *const u8 =
-                    (load_address.into_raw_value() + header.sh_addr as usize) as *const u8;
+                let base: *const u8 = image.section::<u8>(".gnu.hash", header, load_bias)?;
                 let len: usize = header.sh_size as usize;
-                // SAFETY: `.gnu.hash` is `SHF_ALLOC`, so it is mapped at
-                // `load_address + sh_addr` for `sh_size` bytes; `from_raw_parts`
+                // SAFETY: `base` points to the `.gnu.hash` section, which spans `len` bytes in
+                // the image (see `LoadImage::section()`); `from_raw_parts`
                 // validates the declared layout against `len` before use.
                 if let Some(table) = unsafe { GnuHashTable::from_raw_parts(base, len, symtab_len) }
                 {
-                    return Some(SymbolHashTable::Gnu(table));
+                    return Ok(Some(SymbolHashTable::Gnu(table)));
                 }
             }
         }
@@ -982,19 +1103,18 @@ impl DynamicLibrary {
         // Fall back to the SysV hash table.
         if let Some(header) = section_headers.get(".hash") {
             if header.sh_addr != 0 {
-                let base: *const u8 =
-                    (load_address.into_raw_value() + header.sh_addr as usize) as *const u8;
+                let base: *const u8 = image.section::<u8>(".hash", header, load_bias)?;
                 let len: usize = header.sh_size as usize;
-                // SAFETY: `.hash` is `SHF_ALLOC`, so it is mapped at
-                // `load_address + sh_addr` for `sh_size` bytes; `from_raw_parts`
+                // SAFETY: `base` points to the `.hash` section, which spans `len` bytes in the
+                // image (see `LoadImage::section()`); `from_raw_parts`
                 // validates the declared layout against `len` before use.
                 if let Some(table) = unsafe { SysvHashTable::from_raw_parts(base, len) } {
-                    return Some(SymbolHashTable::Sysv(table));
+                    return Ok(Some(SymbolHashTable::Sysv(table)));
                 }
             }
         }
 
-        None
+        Ok(None)
     }
 
     /// Looks up a function-pointer array section (`.init_array` / `.fini_array`)
@@ -1007,32 +1127,38 @@ impl DynamicLibrary {
     /// never trigger this).
     fn get_function_pointer_array(
         section_headers: &BTreeMap<String, SectionHeader>,
-        load_address: VirtualAddress,
+        image: &LoadImage,
+        load_bias: usize,
         section_name: &str,
-    ) -> Option<(usize, usize)> {
-        let header: &SectionHeader = section_headers.get(section_name)?;
+    ) -> Result<Option<(usize, usize)>, Error> {
+        let Some(header) = section_headers.get(section_name) else {
+            return Ok(None);
+        };
         let count: usize = (header.sh_size as usize) / mem::size_of::<usize>();
         if count == 0 {
-            return None;
+            return Ok(None);
         }
-        let base: usize = load_address.into_raw_value() + header.sh_addr as usize;
-        Some((base, count))
+        // The entries are read unaligned (see `invoke_init_array()`).
+        let base: usize = image.section::<u8>(section_name, header, load_bias)? as usize;
+        Ok(Some((base, count)))
     }
 
     /// Gets the `.init_array` section descriptor, if present.
     fn get_init_array(
         section_headers: &BTreeMap<String, SectionHeader>,
-        load_address: VirtualAddress,
-    ) -> Option<(usize, usize)> {
-        Self::get_function_pointer_array(section_headers, load_address, ".init_array")
+        image: &LoadImage,
+        load_bias: usize,
+    ) -> Result<Option<(usize, usize)>, Error> {
+        Self::get_function_pointer_array(section_headers, image, load_bias, ".init_array")
     }
 
     /// Gets the `.fini_array` section descriptor, if present.
     fn get_fini_array(
         section_headers: &BTreeMap<String, SectionHeader>,
-        load_address: VirtualAddress,
-    ) -> Option<(usize, usize)> {
-        Self::get_function_pointer_array(section_headers, load_address, ".fini_array")
+        image: &LoadImage,
+        load_bias: usize,
+    ) -> Result<Option<(usize, usize)>, Error> {
+        Self::get_function_pointer_array(section_headers, image, load_bias, ".fini_array")
     }
 
     /// Finds a symbol in the dynamic library.
@@ -1182,7 +1308,7 @@ impl DynamicLibrary {
         if let Some(symbol) = self.find(symbol_name) {
             if !symbol.is_undefined() {
                 return Ok(Some(LoadGroupDefinition {
-                    base: self.load_address.into_raw_value(),
+                    base: self.load_bias,
                     value: symbol.value() as usize,
                     in_shared_libc: self.is_shared_libc,
                 }));
@@ -1225,7 +1351,7 @@ impl DynamicLibrary {
             if let Some(symbol) = dlfile.find(symbol_name) {
                 if !symbol.is_undefined() {
                     return Ok(Some(LoadGroupDefinition {
-                        base: dlfile.load_address.into_raw_value(),
+                        base: dlfile.load_bias,
                         value: symbol.value() as usize,
                         in_shared_libc: dlfile.is_shared_libc,
                     }));
@@ -1298,7 +1424,8 @@ impl DynamicLibrary {
         Ok(symbol_value)
     }
 
-    /// Queries for the nearest symbol lower than the given address in the dynamic library.
+    /// Queries for the nearest symbol lower than the given address in the dynamic library, and
+    /// returns the name and load address of the library, and the name and address of the symbol.
     pub fn query(
         &self,
         symbol_addr: VirtualAddress,
@@ -1323,11 +1450,7 @@ impl DynamicLibrary {
             // The symbol is defined in this library, so its address is computed
             // directly rather than through `get_symbol_value()`, which may bind
             // a `libc.so` definition to the executable's (see `lookup()`).
-            if let Some(symbol_value) = self
-                .load_address
-                .into_raw_value()
-                .checked_add(sym.value() as usize)
-            {
+            if let Some(symbol_value) = self.load_bias.checked_add(sym.value() as usize) {
                 let sym_addr: VirtualAddress = VirtualAddress::from_raw_value(symbol_value);
                 if sym_addr <= symbol_addr {
                     if let Some(name) = self.dynstr.get_name_bytes(sym.name_offset()) {
@@ -1335,7 +1458,7 @@ impl DynamicLibrary {
                             if sym_addr > *nearest_addr {
                                 nearest_symbol = Some((
                                     self.filename.as_ptr(),
-                                    self.load_address,
+                                    self.image.base,
                                     name.as_ptr() as *const i8,
                                     sym_addr,
                                 ));
@@ -1343,7 +1466,7 @@ impl DynamicLibrary {
                         } else {
                             nearest_symbol = Some((
                                 self.filename.as_ptr(),
-                                self.load_address,
+                                self.image.base,
                                 name.as_ptr() as *const i8,
                                 sym_addr,
                             ));
@@ -1374,11 +1497,37 @@ impl DynamicLibrary {
         Ok(())
     }
 
+    ///
+    /// # Description
+    ///
+    /// Locates the storage unit that a relocation patches. The storage unit must lie in the segments
+    /// of the image of the library: the offset of the relocation is not trusted.
+    ///
+    /// # Parameters
+    ///
+    /// - `rel`: Relocation entry.
+    ///
+    /// # Returns
+    ///
+    /// On success, a pointer to the storage unit is returned. On failure, an error is returned
+    /// instead.
+    ///
+    fn storage_unit<T>(&self, rel: &RelocationEntry) -> Result<UnalignedPointer<T>, Error> {
+        match self.load_bias.checked_add(rel.offset() as usize) {
+            Some(target) if self.image.backs(target, mem::size_of::<T>()) => {
+                Ok(UnalignedPointer::new(target as *mut T))
+            },
+            _ => {
+                let reason: &str = "relocation target lies outside the library image";
+                ::syslog::warn!("storage_unit(): {reason} (rel={rel:?})");
+                Err(Error::new(ErrorCode::BadFile, reason))
+            },
+        }
+    }
+
     #[cfg(not(target_arch = "x86_64"))]
     fn resolve(&self, rel: &RelocationEntry) -> Result<(), Error> {
-        let storage_unit: UnalignedPointer<u32> = UnalignedPointer::new(
-            (self.load_address.into_raw_value() as u32 + rel.offset()) as *mut u32,
-        );
+        let storage_unit: UnalignedPointer<u32> = self.storage_unit(rel)?;
 
         match rel.typ()? {
             RelocationType::R_386_RELATIVE => {
@@ -1390,10 +1539,7 @@ impl DynamicLibrary {
                 }
 
                 unsafe {
-                    Self::resolve_r_386_relative(
-                        storage_unit,
-                        self.load_address.into_raw_value() as u32,
-                    );
+                    Self::resolve_r_386_relative(storage_unit, self.load_bias as u32);
                 }
             },
 
@@ -1453,7 +1599,8 @@ impl DynamicLibrary {
     /// # Parameters
     ///
     /// - `storage_unit` - A pointer to the storage unit being relocated.
-    /// - `base_address` - The base address at which the shared object has ben loaded into memory.
+    /// - `load_bias` - The load bias of the shared object: the difference between its load address
+    ///   and the address at which it is linked.
     ///
     /// # Safety
     ///
@@ -1463,9 +1610,12 @@ impl DynamicLibrary {
     /// - The `storage_unit` points to the storage unit of a valid R_386_RELATIVE relocation entry.
     ///
     #[cfg(not(target_arch = "x86_64"))]
-    unsafe fn resolve_r_386_relative(mut storage_unit: UnalignedPointer<u32>, base_address: u32) {
-        let symbol_addend: i32 = storage_unit.read_unaligned() as i32;
-        let relocation_value: u32 = base_address.strict_add_signed(symbol_addend);
+    unsafe fn resolve_r_386_relative(mut storage_unit: UnalignedPointer<u32>, load_bias: u32) {
+        // ELF arithmetic (System V ABI): `B + A` is performed with wrapping 32-bit semantics. The
+        // addend is a link-time address, which does not fit in an `i32` if the shared object is
+        // linked at 2 GiB or above.
+        let symbol_addend: u32 = storage_unit.read_unaligned();
+        let relocation_value: u32 = load_bias.wrapping_add(symbol_addend);
         storage_unit.write_unaligned(relocation_value);
     }
 
@@ -1584,7 +1734,7 @@ impl DynamicLibrary {
     /// 64-bit-wide GOT / relative slots.
     #[cfg(target_arch = "x86_64")]
     fn resolve(&self, rel: &RelocationEntry) -> Result<(), Error> {
-        let target: usize = self.load_address.into_raw_value() + rel.offset() as usize;
+        let storage_unit: UnalignedPointer<u64> = self.storage_unit(rel)?;
         let addend: i64 = rel.addend();
 
         match rel.typ()? {
@@ -1596,19 +1746,13 @@ impl DynamicLibrary {
                     return Err(Error::new(ErrorCode::BadFile, reason));
                 }
 
-                let storage_unit: UnalignedPointer<u64> = UnalignedPointer::new(target as *mut u64);
                 unsafe {
-                    Self::resolve_r_x86_64_relative(
-                        storage_unit,
-                        self.load_address.into_raw_value() as u64,
-                        addend,
-                    );
+                    Self::resolve_r_x86_64_relative(storage_unit, self.load_bias as u64, addend);
                 }
             },
             RelocationType::R_X86_64_64 => {
                 let sym: &Symbol = self.get_symbol(rel)?;
                 let symbol_value: usize = self.get_symbol_value(sym)?;
-                let storage_unit: UnalignedPointer<u64> = UnalignedPointer::new(target as *mut u64);
                 unsafe {
                     Self::resolve_r_x86_64_64(storage_unit, symbol_value as u64, addend);
                 }
@@ -1616,7 +1760,6 @@ impl DynamicLibrary {
             RelocationType::R_X86_64_GLOB_DAT => {
                 let sym: &Symbol = self.get_symbol(rel)?;
                 let symbol_value: usize = self.get_symbol_value(sym)?;
-                let storage_unit: UnalignedPointer<u64> = UnalignedPointer::new(target as *mut u64);
                 unsafe {
                     Self::resolve_r_x86_64_glob_dat(storage_unit, symbol_value as u64);
                 }
@@ -1624,7 +1767,6 @@ impl DynamicLibrary {
             RelocationType::R_X86_64_JUMP_SLOT => {
                 let sym: &Symbol = self.get_symbol(rel)?;
                 let symbol_value: usize = self.get_symbol_value(sym)?;
-                let storage_unit: UnalignedPointer<u64> = UnalignedPointer::new(target as *mut u64);
                 unsafe {
                     Self::resolve_r_x86_64_jump_slot(storage_unit, symbol_value as u64);
                 }
@@ -1648,8 +1790,8 @@ impl DynamicLibrary {
     ///
     /// # Description
     ///
-    /// Resolves an R_X86_64_RELATIVE relocation (`B + A`, written as a 64-bit value). `A` is the
-    /// explicit RELA addend.
+    /// Resolves an R_X86_64_RELATIVE relocation (`B + A`, written as a 64-bit value). `B` is the
+    /// load bias of the shared object, and `A` is the explicit RELA addend.
     ///
     /// # Safety
     ///
@@ -1661,10 +1803,10 @@ impl DynamicLibrary {
     #[cfg(target_arch = "x86_64")]
     unsafe fn resolve_r_x86_64_relative(
         mut storage_unit: UnalignedPointer<u64>,
-        base_address: u64,
+        load_bias: u64,
         addend: i64,
     ) {
-        let relocation_value: u64 = base_address.wrapping_add_signed(addend);
+        let relocation_value: u64 = load_bias.wrapping_add_signed(addend);
         storage_unit.write_unaligned(relocation_value);
     }
 
@@ -1756,7 +1898,7 @@ impl DynamicLibrary {
             }
             match self.dynstr.get_name(sym.name_offset()) {
                 Ok(name) if !name.is_empty() => {
-                    let addr: usize = self.load_address.into_raw_value() + sym.value() as usize;
+                    let addr: usize = self.load_bias + sym.value() as usize;
                     result.push((name, addr));
                 },
                 Err(e) => {

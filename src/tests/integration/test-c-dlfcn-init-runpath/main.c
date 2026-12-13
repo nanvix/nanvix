@@ -17,6 +17,10 @@
  *   global symbol table can satisfy the `extern volatile int g_dtor_ran;`
  *   reference in the library.
  *
+ * Tests 1 and 2 also run against libctor-high.so, a copy of libctor.so
+ *   whose lowest loadable segment is linked at 0x10000000, so that the
+ *   loader must find both arrays through the load bias of the library.
+ *
  * Test 3 (DT_RUNPATH): dlopen lib/libparent.so, which has
  *   DT_NEEDED=libchild.so and DT_RUNPATH=lib/subdir/. The loader must
  *   probe DT_RUNPATH before the default `lib/` directory; otherwise
@@ -56,9 +60,12 @@ static void fail(const char *name, const char *reason)
  * `.fini_array` must run on dlclose. Both are checked here so the
  * destructor witness (`g_dtor_ran`) is observed while it is fresh.
  */
-static void test_init_array(void)
+static void test_init_array(const char *path)
 {
-    void *h = dlopen("lib/libctor.so", RTLD_NOW);
+    printf("  library: %s\n", path);
+    fflush(stdout);
+
+    void *h = dlopen(path, RTLD_NOW);
     if (h == NULL) {
         fail("init_array fires on dlopen", dlerror());
         return;
@@ -140,7 +147,8 @@ int main(int argc, const char *argv[])
     printf("=== dlfcn init_array + DT_RUNPATH tests ===\n");
     fflush(stdout);
 
-    test_init_array();
+    test_init_array("lib/libctor.so");
+    test_init_array("lib/libctor-high.so");
     test_dt_runpath();
 
     printf("\n%d passed, %d failed\n", tests_passed, tests_failed);
