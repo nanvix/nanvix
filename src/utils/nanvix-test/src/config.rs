@@ -547,10 +547,10 @@ pub struct TestCaseConfig {
     /// Name of the signal (e.g., `SIGTERM`) that the `signal` executor sends to nanvixd while the
     /// workload is running. Required by the `signal` executor, and rejected by every other one.
     pub signal: Option<String>,
-    /// Flag indicating that the `signal` executor keeps a KILL request in flight when it signals
+    /// Flag indicating that the `signal` executor keeps a WAIT request in flight when it signals
     /// nanvixd, as the containerd shim does to learn the exit code of the workload. Only
     /// supported by the `signal` executor.
-    pub kill_in_flight: bool,
+    pub wait_in_flight: bool,
 }
 
 impl TestCaseConfig {
@@ -600,7 +600,7 @@ impl TestCaseConfig {
         let program_args_padding_len_field: String =
             format!("{entry_prefix}.program_args_padding_len");
         let signal_field: String = format!("{entry_prefix}.signal");
-        let kill_in_flight_field: String = format!("{entry_prefix}.kill_in_flight");
+        let wait_in_flight_field: String = format!("{entry_prefix}.wait_in_flight");
 
         Ok(Self {
             executor: read_required_string(table, "executor", executor_field.as_str())?,
@@ -651,10 +651,10 @@ impl TestCaseConfig {
                 program_args_padding_len_field.as_str(),
             )?,
             signal: read_optional_string(table, "signal", signal_field.as_str())?,
-            kill_in_flight: read_bool_with_default(
+            wait_in_flight: read_bool_with_default(
                 table,
-                "kill_in_flight",
-                kill_in_flight_field.as_str(),
+                "wait_in_flight",
+                wait_in_flight_field.as_str(),
                 false,
             )?,
         })
@@ -716,9 +716,9 @@ impl TestCaseConfig {
             },
         }
 
-        if self.kill_in_flight && self.executor != "signal" {
+        if self.wait_in_flight && self.executor != "signal" {
             let reason: String = format!(
-                "tests[{index}] cannot set 'kill_in_flight' when executor is '{}' (only the \
+                "tests[{index}] cannot set 'wait_in_flight' when executor is '{}' (only the \
                  'signal' executor supports it)",
                 self.executor
             );

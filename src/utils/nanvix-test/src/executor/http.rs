@@ -172,8 +172,8 @@ pub(crate) async fn test_with_http_executor(
                     }
                     log_layout.persist_program_output(iteration, payload.as_slice())?;
 
-                    // Explicitly terminate the User VM to get the exit code.
-                    let exit_code: i32 = user_vm.terminate().await?;
+                    // Wait for the User VM to exit, to get the exit code.
+                    let exit_code: i32 = user_vm.wait().await?;
 
                     // Validate exit code.
                     if exit_code != workload.expected_exit_code() {

@@ -65,7 +65,7 @@ use ::tokio_util::sync::CancellationToken;
 //==================================================================================================
 
 /// Maximum time to wait for the Nanvix Daemon to exit after it is signaled, and for an in-flight
-/// KILL request to complete after that.
+/// WAIT request to complete after that.
 ///
 /// The Nanvix Daemon tears the workload down and exits within a couple of seconds. This limit is
 /// far larger, to absorb slow hosts, while still catching a daemon that ignores the signal or that
@@ -73,14 +73,14 @@ use ::tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 const NANVIXD_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Time given to an in-flight KILL request to reach the Nanvix Daemon before the daemon is
+/// Time given to an in-flight WAIT request to reach the Nanvix Daemon before the daemon is
 /// signaled.
 ///
 /// The Nanvix Daemon serves connections concurrently, so nothing tells from the outside when it
 /// serves the request. If it has not served the request yet when it is signaled, it closes the
 /// connection of the request all the same.
 #[cfg(unix)]
-const KILL_IN_FLIGHT_DELAY: Duration = Duration::from_millis(500);
+const WAIT_IN_FLIGHT_DELAY: Duration = Duration::from_millis(500);
 
 //==================================================================================================
 // Structures
@@ -95,9 +95,9 @@ const KILL_IN_FLIGHT_DELAY: Duration = Duration::from_millis(500);
 pub(crate) struct SignalSpec<'a> {
     /// Name of the signal sent to the Nanvix Daemon (e.g., `SIGTERM`).
     name: &'a str,
-    /// Whether a KILL request is in flight when the Nanvix Daemon is signaled.
+    /// Whether a WAIT request is in flight when the Nanvix Daemon is signaled.
     #[cfg_attr(not(unix), allow(dead_code))]
-    kill_in_flight: bool,
+    wait_in_flight: bool,
 }
 
 impl<'a> SignalSpec<'a> {
@@ -109,16 +109,16 @@ impl<'a> SignalSpec<'a> {
     /// # Parameters
     ///
     /// - `name`: Name of the signal sent to the Nanvix Daemon (e.g., `SIGTERM`).
-    /// - `kill_in_flight`: Whether a KILL request is in flight when the Nanvix Daemon is signaled.
+    /// - `wait_in_flight`: Whether a WAIT request is in flight when the Nanvix Daemon is signaled.
     ///
     /// # Return Value
     ///
     /// Returns the description of how the Nanvix Daemon is signaled.
     ///
-    pub(crate) const fn new(name: &'a str, kill_in_flight: bool) -> Self {
+    pub(crate) const fn new(name: &'a str, wait_in_flight: bool) -> Self {
         Self {
             name,
-            kill_in_flight,
+            wait_in_flight,
         }
     }
 }
@@ -136,10 +136,10 @@ impl<'a> SignalSpec<'a> {
 /// Each iteration spawns the Nanvix Daemon in HTTP mode, starts the workload through a NEW
 /// request, and exchanges the input and expected output of the workload with it, if any, to make
 /// sure that it is up and running. The input of the workload is never closed, so that a workload
-/// that reads its input until the end keeps running. If requested, the iteration then sends a KILL
+/// that reads its input until the end keeps running. If requested, the iteration then sends a WAIT
 /// request, which waits for the workload to exit, as the containerd shim does to learn the exit
 /// code of the workload. Finally, the iteration sends the signal to the Nanvix Daemon, and checks
-/// that the daemon exits successfully, that it cancels the in-flight KILL request, if any, and
+/// that the daemon exits successfully, that it cancels the in-flight WAIT request, if any, and
 /// that it removes the gateway socket of the workload.
 ///
 /// # Parameters
@@ -259,7 +259,7 @@ pub(crate) async fn test_with_signal_executor(
 ///
 /// Returns `Ok(())` when the Nanvix Daemon shuts down gracefully; returns an error when a
 /// lifecycle step fails, when the Nanvix Daemon does not exit successfully in time, when it does
-/// not cancel the in-flight KILL request, or when it leaks the gateway socket of the workload.
+/// not cancel the in-flight WAIT request, or when it leaks the gateway socket of the workload.
 ///
 #[cfg(unix)]
 async fn signal_nanvixd_while_running(
@@ -316,7 +316,7 @@ async fn signal_nanvixd_while_running(
     )?;
     let mut user_vm: UserVm = UserVm::spawn(&runner_config, &uservm_args).await?;
     // The Nanvix Daemon takes the User VM down when it shuts down, so the handle must not
-    // terminate it, which would wait for a workload that never exits on its own.
+    // terminate it, as the daemon is gone by then.
     user_vm.disown();
 
     // Exchange a payload with the workload, to make sure that it is up and running before the
@@ -332,18 +332,18 @@ async fn signal_nanvixd_while_running(
             .await?;
     }
 
-    // Keep a KILL request in flight, if requested. The request waits for a workload that never
+    // Keep a WAIT request in flight, if requested. The request waits for a workload that never
     // exits on its own, so the Nanvix Daemon has to cancel it to shut down.
-    let kill_task: Option<JoinHandle<Result<i32>>> = if signal.kill_in_flight {
-        let kill_task: JoinHandle<Result<i32>> = user_vm.spawn_kill();
-        sleep(KILL_IN_FLIGHT_DELAY).await;
-        if kill_task.is_finished() {
+    let wait_task: Option<JoinHandle<Result<i32>>> = if signal.wait_in_flight {
+        let wait_task: JoinHandle<Result<i32>> = user_vm.spawn_wait();
+        sleep(WAIT_IN_FLIGHT_DELAY).await;
+        if wait_task.is_finished() {
             let reason: String =
-                "KILL request completed before nanvixd was signaled (workload exited?)".to_string();
+                "WAIT request completed before nanvixd was signaled (workload exited?)".to_string();
             error!("signal_nanvixd_while_running(): {reason}");
             return Err(::anyhow::anyhow!(reason));
         }
-        Some(kill_task)
+        Some(wait_task)
     } else {
         None
     };
@@ -360,8 +360,8 @@ async fn signal_nanvixd_while_running(
         return Err(::anyhow::anyhow!(reason));
     }
 
-    if let Some(kill_task) = kill_task {
-        check_kill_cancelled(kill_task, signal_name, iteration).await?;
+    if let Some(wait_task) = wait_task {
+        check_wait_cancelled(wait_task, signal_name, iteration).await?;
     }
 
     // Check the gateway socket before the Nanvix Daemon handle is dropped, as dropping it
@@ -396,53 +396,53 @@ async fn signal_nanvixd_while_running(
 ///
 /// # Description
 ///
-/// Checks that the Nanvix Daemon cancelled an in-flight KILL request when it shut down.
+/// Checks that the Nanvix Daemon cancelled an in-flight WAIT request when it shut down.
 ///
 /// # Parameters
 ///
-/// - `kill_task`: Task that sent the KILL request.
+/// - `wait_task`: Task that sent the WAIT request.
 /// - `signal_name`: Name of the signal sent to the Nanvix Daemon.
 /// - `iteration`: Index of the iteration.
 ///
 /// # Return Value
 ///
-/// Returns `Ok(())` when the KILL request failed, as it does when the Nanvix Daemon closes its
+/// Returns `Ok(())` when the WAIT request failed, as it does when the Nanvix Daemon closes its
 /// connection; returns an error when it does not complete in time, or when it reports the exit
 /// code of the workload, which means that the workload exited on its own.
 ///
 #[cfg(unix)]
-async fn check_kill_cancelled(
-    kill_task: JoinHandle<Result<i32>>,
+async fn check_wait_cancelled(
+    wait_task: JoinHandle<Result<i32>>,
     signal_name: &str,
     iteration: usize,
 ) -> Result<()> {
-    match timeout(NANVIXD_EXIT_TIMEOUT, kill_task).await {
+    match timeout(NANVIXD_EXIT_TIMEOUT, wait_task).await {
         Ok(Ok(Err(error))) => {
             trace!(
-                "check_kill_cancelled(): KILL request cancelled (signal={signal_name}, \
+                "check_wait_cancelled(): WAIT request cancelled (signal={signal_name}, \
                  iteration={iteration}, error={error})"
             );
             Ok(())
         },
         Ok(Ok(Ok(exit_code))) => {
             let reason: String = format!(
-                "KILL request completed although the workload was still running \
+                "WAIT request completed although the workload was still running \
                  (signal={signal_name}, exit_code={exit_code}, iteration={iteration})"
             );
-            error!("check_kill_cancelled(): {reason}");
+            error!("check_wait_cancelled(): {reason}");
             Err(::anyhow::anyhow!(reason))
         },
         Ok(Err(error)) => {
-            let reason: String = format!("KILL request task failed (error={error})");
-            error!("check_kill_cancelled(): {reason}");
+            let reason: String = format!("WAIT request task failed (error={error})");
+            error!("check_wait_cancelled(): {reason}");
             Err(::anyhow::anyhow!(reason))
         },
         Err(_elapsed) => {
             let reason: String = format!(
-                "KILL request still in flight after nanvixd exited (signal={signal_name}, \
+                "WAIT request still in flight after nanvixd exited (signal={signal_name}, \
                  iteration={iteration})"
             );
-            error!("check_kill_cancelled(): {reason}");
+            error!("check_wait_cancelled(): {reason}");
             Err(::anyhow::anyhow!(reason))
         },
     }
