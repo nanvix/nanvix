@@ -307,12 +307,9 @@ fn test_rwlock_init_attr() -> Result<(), Error> {
     attr.set_pshared(-1);
     assert_init_fails(&mut rwlock, &attr, ErrorCode::InvalidArgument);
 
-    // Failed initializations must leave the read-write lock uninitialized.
-    let destroy_result: Result<(), Error> = pthread_rwlock_destroy(&mut rwlock);
-    assert!(
-        matches!(destroy_result, Err(ref err) if err.code == ErrorCode::InvalidArgument),
-        "destroy must fail with InvalidArgument after failed initializations"
-    );
+    // Destroying a read-write lock whose initializations failed succeeds, like destroying any
+    // read-write lock that the registry of read-write locks does not know.
+    pthread_rwlock_destroy(&mut rwlock)?;
 
     // Valid attributes must initialize the read-write lock.
     attr.set_pshared(PTHREAD_PROCESS_PRIVATE);

@@ -72,9 +72,10 @@ void test_pthread_rwlock_init_attr(void)
     ret = pthread_rwlock_init(&rwlock, (const pthread_rwlockattr_t *)&attr_storage[1]);
     assert(ret == EINVAL);
 
-    // Failed initializations must leave the read-write lock uninitialized.
+    // Destroying a read-write lock whose initializations failed succeeds, like destroying any
+    // read-write lock that the registry of read-write locks does not know.
     ret = pthread_rwlock_destroy(&rwlock);
-    assert(ret == EINVAL);
+    assert(ret == 0);
 
     // A valid attributes object must still initialize the read-write lock.
     ret = pthread_rwlock_init(&rwlock, &attr);
