@@ -43,6 +43,7 @@ cfg_if::cfg_if! {
         pub(crate) use self::syscalls::{
             lock_segments_for_fork,
             unlock_segments_after_fork,
+            unlock_segments_in_child,
         };
     }
 }

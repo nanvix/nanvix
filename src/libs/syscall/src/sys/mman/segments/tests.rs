@@ -5,6 +5,7 @@ use super::{
     remove_range,
     split_capacities,
     split_range,
+    unmap_remaining_pages,
     Segment,
 };
 use ::alloc::collections::BTreeMap;
@@ -197,4 +198,61 @@ fn empty_range_is_rejected() {
         .map_err(|e| e.code);
     assert_eq!(removed, Err(ErrorCode::InvalidArgument));
     assert_eq!(layout(&segments), [(1, 4)]);
+}
+
+/// Runs `unmap_remaining_pages()` on a range of `count` pages, of which the pages `mapped` are
+/// mapped, and which fails to unmap the page `failing`, if any. Returns whether no page is left
+/// mapped, the pages that it asked to unmap, in order, and the pages that are still mapped.
+fn unmap_remaining(
+    count: usize,
+    mapped: &[usize],
+    failing: Option<usize>,
+) -> (bool, Vec<usize>, Vec<usize>) {
+    let mut mapped: Vec<usize> = mapped.to_vec();
+    let mut calls: Vec<usize> = Vec::new();
+    let unmapped: bool = unmap_remaining_pages(page(0), count * PAGE_SIZE, |address| {
+        let number: usize = address.into_raw_value() / PAGE_SIZE;
+        calls.push(number);
+        if Some(number) == failing {
+            return Err(Error::new(ErrorCode::BadAddress, "page cannot be unmapped"));
+        }
+        match mapped.iter().position(|&mapped_page| mapped_page == number) {
+            Some(index) => {
+                mapped.remove(index);
+                Ok(())
+            },
+            None => Err(Error::new(ErrorCode::NoSuchEntry, "page is not mapped")),
+        }
+    });
+    (unmapped, calls, mapped)
+}
+
+/// The pages that an unmapping from the lowest page up left mapped are unmapped from the highest one
+/// down, until a page that is not mapped.
+#[test]
+fn unmap_remaining_pages_stops_at_unmapped_page() {
+    let cases: [(&[usize], &[usize]); 3] = [
+        // Unmapping stopped part-way.
+        (&[2, 3], &[3, 2, 1]),
+        // Unmapping did not start.
+        (&[0, 1, 2, 3], &[3, 2, 1, 0]),
+        // Unmapping completed.
+        (&[], &[3]),
+    ];
+
+    for (mapped, unmapped_pages) in cases {
+        let (unmapped, calls, remaining) = unmap_remaining(4, mapped, None);
+        assert!(unmapped, "pages of {mapped:?} are reported as still mapped");
+        assert_eq!(calls, unmapped_pages, "pages unmapped when {mapped:?} are mapped");
+        assert!(remaining.is_empty(), "pages {remaining:?} of {mapped:?} are still mapped");
+    }
+}
+
+/// A page that cannot be unmapped is reported, and the pages below it are unmapped still.
+#[test]
+fn unmap_remaining_pages_reports_page_that_stays_mapped() {
+    let (unmapped, calls, remaining) = unmap_remaining(4, &[1, 2, 3], Some(2));
+    assert!(!unmapped, "a page that stays mapped is not reported");
+    assert_eq!(calls, [3, 2, 1, 0]);
+    assert_eq!(remaining, [2]);
 }

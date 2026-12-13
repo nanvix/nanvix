@@ -49,7 +49,9 @@
 //! 6. The thread registry. Its holders release the stacks of threads, which takes the virtual
 //!    address allocator, and allocate memory.
 //! 7. The map of memory segments. Its holders reserve address space, which takes the virtual
-//!    address allocator, and allocate memory.
+//!    address allocator, and allocate memory. Its `child` handler also finishes the unmapping of the
+//!    ranges that other threads of the parent were unmapping, which takes the virtual address
+//!    allocator and the heap, whose `child` handlers run before it.
 //! 8. The virtual address allocator. Its holders take no other lock.
 //! 9. The request state. Its holders allocate memory.
 //! 10. The heap. Its holders take no other lock.
@@ -187,10 +189,11 @@ static REGISTRY: &[ForkHandlers] = &[
         ::sysalloc::vaddr::lock_for_fork,
         ::sysalloc::vaddr::unlock_after_fork,
     ),
-    ForkHandlers::releasing_alike(
-        crate::sys::mman::lock_segments_for_fork,
-        crate::sys::mman::unlock_segments_after_fork,
-    ),
+    ForkHandlers {
+        prepare: crate::sys::mman::lock_segments_for_fork,
+        parent: crate::sys::mman::unlock_segments_after_fork,
+        child: crate::sys::mman::unlock_segments_in_child,
+    },
     ForkHandlers::releasing_alike(
         crate::pthread::lock_threads_for_fork,
         crate::pthread::unlock_threads_after_fork,
