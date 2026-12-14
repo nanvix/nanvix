@@ -95,6 +95,7 @@ fn validate_accepts_expected_exit_code() -> Result<()> {
         signal: None,
         wait_in_flight: false,
         kill_signal: None,
+        distinct_output: false,
     };
     config.validate(0)?;
     Ok(())
@@ -122,6 +123,7 @@ fn validate_accepts_absent_expected_exit_code() -> Result<()> {
         signal: None,
         wait_in_flight: false,
         kill_signal: None,
+        distinct_output: false,
     };
     config.validate(0)?;
     Ok(())
@@ -217,6 +219,7 @@ fn validate_rejects_both_program_args_and_padding_len() {
         signal: None,
         wait_in_flight: false,
         kill_signal: None,
+        distinct_output: false,
     };
     let result = config.validate(0);
     assert!(
@@ -247,6 +250,7 @@ fn config_with_build_modes(build_modes: Vec<String>) -> TestCaseConfig {
         signal: None,
         wait_in_flight: false,
         kill_signal: None,
+        distinct_output: false,
     }
 }
 
@@ -519,4 +523,23 @@ fn validate_rejects_kill_signal_for_other_executors() {
     config.kill_signal = Some(15);
     let result: Result<()> = config.validate(0);
     assert!(result.is_err(), "validate() must reject 'kill_signal' for other executors");
+}
+
+#[test]
+fn from_table_parses_distinct_output() -> Result<()> {
+    let mut table: Table = build_test_table("snapshot-restore", None);
+    table.insert("program".to_string(), Value::String("./bin/test-program".to_string()));
+    table.insert("distinct_output".to_string(), Value::Boolean(true));
+    let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
+    assert!(config.distinct_output);
+    config.validate(0)?;
+    Ok(())
+}
+
+#[test]
+fn validate_rejects_distinct_output_for_other_executors() {
+    let mut config: TestCaseConfig = config_with_signal("terminal", None);
+    config.distinct_output = true;
+    let result: Result<()> = config.validate(0);
+    assert!(result.is_err(), "validate() must reject 'distinct_output' for other executors");
 }

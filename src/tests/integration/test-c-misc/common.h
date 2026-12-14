@@ -56,6 +56,9 @@ extern void test_clock_getres(void);
 // Tests whether the CPU time of the terminated children that a process waits for is accounted.
 extern void test_children_times(void);
 
+// Tests if `getentropy()` works.
+extern void test_getentropy(void);
+
 // Tests if `getenv()` works.
 extern void test_getenv(void);
 
