@@ -160,6 +160,9 @@ extern void test_renameat_subdir(void);
 // Tests whether we can get file status information.
 extern void test_stat(void);
 
+// Tests whether statvfs() and fstatvfs() report consistent file-system statistics.
+extern void test_statvfs(void);
+
 // Tests whether hostfs reports a consistent identity through stat(), lstat(), and fstat().
 extern void test_hostfs_stat_identity(void);
 

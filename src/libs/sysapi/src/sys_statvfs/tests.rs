@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// Largest value of a 32-bit field, as on a 32-bit target.
+const MAX_32: u64 = u32::MAX as u64;
+
 /// Returns statistics whose fields all have distinct values.
 fn distinct_statistics() -> FileSystemStatistics {
     FileSystemStatistics {
@@ -32,4 +35,53 @@ fn wire_format_round_trips() {
     assert_eq!(bytes[16..24], 0x0102_0304_0506_0708u64.to_le_bytes(), "f_blocks is third");
     assert_eq!(bytes[80..], 255u64.to_le_bytes(), "f_namemax trails");
     assert_eq!(FileSystemStatistics::from_bytes(&bytes), stats);
+}
+
+/// Block counts that fit are not scaled.
+#[test]
+fn scale_blocks_keeps_counts_that_fit() {
+    let stats: FileSystemStatistics = distinct_statistics();
+    assert_eq!(stats.scale_blocks(MAX_32), stats);
+}
+
+/// Block counts that do not fit make the block sizes grow, which keeps the byte totals.
+#[test]
+fn scale_blocks_scales_counts_that_do_not_fit() {
+    let stats: FileSystemStatistics = FileSystemStatistics {
+        f_bsize: 4096,
+        f_frsize: 4096,
+        f_blocks: (1 << 33) + 5,
+        f_bfree: 1 << 32,
+        f_bavail: 1 << 31,
+        ..distinct_statistics()
+    };
+    let scaled: FileSystemStatistics = stats.scale_blocks(MAX_32);
+    assert_eq!(
+        scaled,
+        FileSystemStatistics {
+            f_bsize: 4 * 4096,
+            f_frsize: 4 * 4096,
+            f_blocks: (1 << 31) + 1,
+            f_bfree: 1 << 30,
+            f_bavail: 1 << 29,
+            ..stats
+        }
+    );
+    // Halving rounds down, so less than one block of the new size is lost.
+    let bytes: u64 = stats.f_blocks * stats.f_frsize;
+    let scaled_bytes: u64 = scaled.f_blocks * scaled.f_frsize;
+    assert!(scaled_bytes <= bytes && bytes - scaled_bytes < scaled.f_frsize);
+}
+
+/// Block counts are not scaled once the fragment size cannot grow, so that they saturate instead.
+#[test]
+fn scale_blocks_stops_at_largest_fragment_size() {
+    for f_frsize in [0, 1 << 31] {
+        let stats: FileSystemStatistics = FileSystemStatistics {
+            f_frsize,
+            f_blocks: 1 << 40,
+            ..distinct_statistics()
+        };
+        assert_eq!(stats.scale_blocks(MAX_32), stats, "f_frsize={f_frsize}");
+    }
 }

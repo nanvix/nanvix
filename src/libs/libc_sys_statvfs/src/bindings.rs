@@ -5,13 +5,20 @@
 // Imports
 //==================================================================================================
 
-use ::sys::error::ErrorCode;
+use ::core::ffi::CStr;
+use ::sys::error::{
+    Error,
+    ErrorCode,
+};
 use ::sysapi::{
     ffi::{
         c_char,
         c_int,
     },
-    sys_statvfs::statvfs as statvfs_t,
+    sys_statvfs::{
+        statvfs as statvfs_t,
+        FileSystemStatistics,
+    },
 };
 use ::syscall::errno::__errno_location;
 use ::syslog::trace_libcall;
@@ -37,25 +44,32 @@ use ::syslog::trace_libcall;
 ///
 /// # Notes
 ///
-/// This is a dummy implementation that always fails with `ENOSYS` (function not implemented).
-/// It exists so that consumers which only reference the symbol (notably libstdc++'s
-/// `std::filesystem::space()`) link successfully; such callers treat the `-1`/`errno`
-/// failure as "information unavailable". A future implementation should query the backing
-/// file-system daemon and populate the block / inode counts and the mount flags.
+/// On a 32-bit target, a block count that does not fit in `fsblkcnt_t` is scaled into a larger
+/// block size, which keeps the byte totals, and a file-node count that does not fit saturates.
 ///
 /// # Safety
 ///
 /// This function is unsafe because it dereferences raw pointers supplied by foreign callers.
-/// It is safe to call this function if `path` points to a valid, null-terminated C string
-/// and `buf` (when non-null) points to writable storage large enough for a `struct statvfs`
-/// in a future, fully implemented version.
+/// It is safe to call this function if `path` is null or points to a valid, null-terminated C
+/// string, and `buf` is null or points to writable storage for a `struct statvfs`.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]
-pub unsafe extern "C" fn statvfs(_path: *const c_char, _buf: *mut statvfs_t) -> c_int {
-    ::syslog::debug!("statvfs(): not implemented");
-    *__errno_location() = ErrorCode::InvalidSysCall.get();
-    -1
+pub unsafe extern "C" fn statvfs(path: *const c_char, buf: *mut statvfs_t) -> c_int {
+    if path.is_null() || buf.is_null() {
+        ::syslog::trace!("statvfs(): null pointer (path={:p}, buf={:p})", path, buf);
+        *__errno_location() = ErrorCode::BadAddress.get();
+        return -1;
+    }
+    let path: &str = match CStr::from_ptr(path).to_str() {
+        Ok(path) => path,
+        Err(_) => {
+            ::syslog::trace!("statvfs(): invalid path");
+            *__errno_location() = ErrorCode::InvalidArgument.get();
+            return -1;
+        },
+    };
+    store(::syscall::sys::statvfs::statvfs(path), buf)
 }
 
 ///
@@ -75,20 +89,40 @@ pub unsafe extern "C" fn statvfs(_path: *const c_char, _buf: *mut statvfs_t) -> 
 ///
 /// # Notes
 ///
-/// This is a dummy implementation that always fails with `ENOSYS` (function not
-/// implemented). It mirrors [`statvfs()`] and exists so that portable software which
-/// references the symbol compiles and links; such callers treat the `-1`/`errno` failure
-/// as "information unavailable". A future implementation should query the backing
-/// file-system daemon.
+/// The values are converted as for [`statvfs()`].
 ///
 /// # Safety
 ///
-/// This function is safe to call with any arguments; it ignores `fd` and `buf`.
+/// This function is unsafe because it dereferences a raw pointer supplied by foreign callers.
+/// It is safe to call this function if `buf` is null or points to writable storage for a
+/// `struct statvfs`.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]
-pub unsafe extern "C" fn fstatvfs(_fd: c_int, _buf: *mut statvfs_t) -> c_int {
-    ::syslog::debug!("fstatvfs(): not implemented");
-    *__errno_location() = ErrorCode::InvalidSysCall.get();
-    -1
+pub unsafe extern "C" fn fstatvfs(fd: c_int, buf: *mut statvfs_t) -> c_int {
+    if buf.is_null() {
+        ::syslog::trace!("fstatvfs(): null buffer (fd={})", fd);
+        *__errno_location() = ErrorCode::BadAddress.get();
+        return -1;
+    }
+    store(::syscall::sys::statvfs::fstatvfs(fd), buf)
+}
+
+/// Stores the result of a request for file-system statistics in `*buf`, or its error in `errno`.
+///
+/// # Safety
+///
+/// `buf` must point to writable storage for a `struct statvfs`.
+unsafe fn store(result: Result<FileSystemStatistics, Error>, buf: *mut statvfs_t) -> c_int {
+    match result {
+        Ok(stats) => {
+            *buf = stats.to_statvfs();
+            0
+        },
+        Err(error) => {
+            ::syslog::trace!("store(): failed (error={:?})", error);
+            *__errno_location() = error.code.get();
+            -1
+        },
+    }
 }

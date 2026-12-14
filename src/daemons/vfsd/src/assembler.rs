@@ -49,6 +49,7 @@ use ::syscall::{
             MakeDirectoryAtRequest,
             UpdateFileAccessTimeAtRequest,
         },
+        statvfs::message::FileSystemStatAtRequest,
     },
     unistd::message::{
         ChangeDirectoryRequest,
@@ -217,6 +218,9 @@ fn max_capacity_for_header(header: SystemCallMessageKind) -> usize {
         SystemCallMessageKind::FileStatAtRequestPart => {
             FileStatAtRequest::MAX_SIZE.div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)
         },
+        SystemCallMessageKind::FileSystemStatAtRequestPart => {
+            FileSystemStatAtRequest::MAX_SIZE.div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)
+        },
         SystemCallMessageKind::MakeDirectoryAtRequestPart => {
             MakeDirectoryAtRequest::MAX_SIZE.div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)
         },
@@ -307,6 +311,15 @@ fn dispatch_assembled_request(
                     .unwrap_or_default(),
                 Err(e) => {
                     ::syslog::error!("dispatch: fstatat from_parts failed (error={:?})", e);
+                    vec![build_error(source, ErrorCode::InvalidMessage)]
+                },
+            }
+        },
+        SystemCallMessageKind::FileSystemStatAtRequestPart => {
+            match FileSystemStatAtRequest::from_parts(parts) {
+                Ok(req) => handler::handle_statvfs_with_hostfs(source, req),
+                Err(e) => {
+                    ::syslog::error!("dispatch: statvfs from_parts failed (error={:?})", e);
                     vec![build_error(source, ErrorCode::InvalidMessage)]
                 },
             }
