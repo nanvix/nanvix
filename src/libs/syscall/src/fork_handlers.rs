@@ -42,19 +42,18 @@
 //!    lock that another thread of the parent was taking or releasing is undefined in the child, as
 //!    POSIX allows for any lock that another thread holds.
 //! 3. The descriptor cache. Its holders allocate memory.
-//! 4. The state of the generator of `getentropy()`. Its holders take no other lock.
-//! 5. The fork gate, which is not a lock (see `crate::fork_gate`). `fork()` announces itself only
+//! 4. The fork gate, which is not a lock (see `crate::fork_gate`). `fork()` announces itself only
 //!    once it holds the locks that come before the gate, so that no thread waits at the gate while
 //!    it holds one of them.
-//! 6. The thread registry. Its holders release the stacks of threads, which takes the virtual
+//! 5. The thread registry. Its holders release the stacks of threads, which takes the virtual
 //!    address allocator, and allocate memory.
-//! 7. The map of memory segments. Its holders reserve address space, which takes the virtual
+//! 6. The map of memory segments. Its holders reserve address space, which takes the virtual
 //!    address allocator, and allocate memory. Its `child` handler also finishes the unmapping of the
 //!    ranges that other threads of the parent were unmapping, which takes the virtual address
 //!    allocator and the heap, whose `child` handlers run before it.
-//! 8. The virtual address allocator. Its holders take no other lock.
-//! 9. The request state. Its holders allocate memory.
-//! 10. The heap. Its holders take no other lock.
+//! 7. The virtual address allocator. Its holders take no other lock.
+//! 8. The request state. Its holders allocate memory.
+//! 9. The heap. Its holders take no other lock.
 //!
 //! A lock that comes after the gate is held across kernel calls, or is taken by threads that hold
 //! such locks. The holders of the locks that `fork()` takes block the signals that they could catch
@@ -203,10 +202,6 @@ static REGISTRY: &[ForkHandlers] = &[
         parent: crate::fork_gate::withdraw,
         child: crate::fork_gate::reset,
     },
-    ForkHandlers::releasing_alike(
-        crate::unistd::bindings::getentropy::lock_for_fork,
-        crate::unistd::bindings::getentropy::unlock_after_fork,
-    ),
     ForkHandlers::releasing_alike(crate::fdtable::lock_for_fork, crate::fdtable::unlock_after_fork),
     ForkHandlers {
         prepare: crate::pthread::lock_registries_for_fork,

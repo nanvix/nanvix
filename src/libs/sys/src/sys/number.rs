@@ -155,6 +155,8 @@ pub enum KcallNumber {
     TimerDelete = KcallNumber::NR_TIMER_DELETE_SYSCALL,
     /// Gets the overrun count of a per-process timer.
     TimerGetoverrun = KcallNumber::NR_TIMER_GETOVERRUN_SYSCALL,
+    /// Fills a buffer with random bytes.
+    GetEntropy = KcallNumber::NR_GET_ENTROPY_SYSCALL,
     /// Invalid kernel call.
     Invalid = KcallNumber::NR_INVALID_SYSCALL,
 }
@@ -222,6 +224,7 @@ impl KcallNumber {
     const NR_TIMER_GETTIME_SYSCALL: u32 = 58;
     const NR_TIMER_DELETE_SYSCALL: u32 = 59;
     const NR_TIMER_GETOVERRUN_SYSCALL: u32 = 60;
+    const NR_GET_ENTROPY_SYSCALL: u32 = 61;
     const NR_INVALID_SYSCALL: u32 = u32::MAX;
 }
 
@@ -290,6 +293,7 @@ impl From<u32> for KcallNumber {
             Self::NR_TIMER_GETTIME_SYSCALL => KcallNumber::TimerGettime,
             Self::NR_TIMER_DELETE_SYSCALL => KcallNumber::TimerDelete,
             Self::NR_TIMER_GETOVERRUN_SYSCALL => KcallNumber::TimerGetoverrun,
+            Self::NR_GET_ENTROPY_SYSCALL => KcallNumber::GetEntropy,
             _ => KcallNumber::Invalid,
         }
     }
@@ -360,6 +364,7 @@ impl From<KcallNumber> for u32 {
             KcallNumber::TimerGettime => KcallNumber::NR_TIMER_GETTIME_SYSCALL,
             KcallNumber::TimerDelete => KcallNumber::NR_TIMER_DELETE_SYSCALL,
             KcallNumber::TimerGetoverrun => KcallNumber::NR_TIMER_GETOVERRUN_SYSCALL,
+            KcallNumber::GetEntropy => KcallNumber::NR_GET_ENTROPY_SYSCALL,
             KcallNumber::Invalid => KcallNumber::NR_INVALID_SYSCALL,
         }
     }
