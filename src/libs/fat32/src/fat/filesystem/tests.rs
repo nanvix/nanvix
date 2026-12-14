@@ -972,3 +972,34 @@ fn fat_debug() {
     let debug: alloc::string::String = alloc::format!("{fat:?}");
     assert!(debug.contains("Fat"), "debug should contain type name");
 }
+
+// -- stats tests -------------------------------------------------------------
+
+/// Tests that the statistics of a filesystem follow the clusters that its files take and give back.
+#[test]
+fn stats_follow_allocations() {
+    let fat: FatHandle = FatHandle::new();
+    let empty: FatStats = fat.stats().expect("stats should succeed");
+    assert!(empty.cluster_size > 0, "a cluster should have a size");
+    assert!(empty.total_clusters > 0, "the filesystem should have clusters");
+    assert!(empty.free_clusters <= empty.total_clusters, "free clusters should be clusters");
+
+    // Three clusters of data, in a file of the root directory, which takes no cluster on FAT12.
+    let data: Vec<u8> = vec![0xa5; 3 * empty.cluster_size as usize];
+    {
+        let mut file: FatFile<'_> = fat
+            .create_new(&test_path("data.bin"), false, true)
+            .expect("create should succeed");
+        write_all(&mut file, &data);
+        file.flush().expect("flush should succeed");
+    }
+    let written: FatStats = fat.stats().expect("stats should succeed");
+    assert_eq!(written.cluster_size, empty.cluster_size, "the cluster size should not change");
+    assert_eq!(written.total_clusters, empty.total_clusters, "the clusters should not change");
+    assert_eq!(written.free_clusters, empty.free_clusters - 3, "data should take three clusters");
+
+    fat.unlink(&test_path("data.bin"))
+        .expect("unlink should succeed");
+    let removed: FatStats = fat.stats().expect("stats should succeed");
+    assert_eq!(removed, empty, "unlink should give the clusters back");
+}

@@ -17,6 +17,14 @@
 //! 3. Create the new variant where `vfs_open_anchored()` opens the files of the backend:
 //!    [`vfs_open()`], [`vfs_openat()`], and [`vfs_open_resolved()`] all open through it. It opens
 //!    the files of local mounts in `open_local_file()`, under the VFS lock.
+//! 4. Tell the file system of the new variant in [`vfs_fstatvfs()`].
+
+//==================================================================================================
+// Modules
+//==================================================================================================
+
+/// File-system statistics of paths and descriptors.
+mod statistics;
 
 //==================================================================================================
 // Imports
@@ -39,6 +47,7 @@ use crate::{
         LineDiscipline,
         TerminalSignal,
     },
+    mount::MountId,
     path::{
         vfs_resolve_path,
         AnchoredPath,
@@ -188,6 +197,11 @@ struct TerminalState {
 // Public Re-Exports
 //==================================================================================================
 
+pub use self::statistics::{
+    vfs_fstatvfs,
+    vfs_statvfs,
+    vfs_statvfs_resolved,
+};
 pub use crate::{
     descriptor::{
         AccessMode,
@@ -1377,7 +1391,13 @@ fn open_local_file(
     // This is the only place that tells a directory of a local mount from its files.
     let metadata: Result<filesystem::Stat, Fat32Error> = filesystem::stat_locked(state, &path);
     if metadata.is_ok_and(|info| info.is_dir()) {
+        // The directory keeps reporting its mount even if another mount covers its path later.
+        let mount_id: Result<MountId, Fat32Error> = path.mount_id();
         let handle: DirectoryHandle = DirectoryHandle::new(path.into_normalized());
+        let handle: DirectoryHandle = match mount_id {
+            Ok(mount_id) => handle.on_mount(mount_id),
+            Err(_) => handle,
+        };
         return Ok(VfsFileHandle::Directory(handle));
     }
     if require_directory {
@@ -1406,6 +1426,11 @@ fn open_local_file(
             // `filesystem::file_raw_region()`. The descriptor only reads the handle through
             // `VfsFileHandle::read()`, which holds the lock under which the VFS writes the image.
             let handle: DirectReadHandle = unsafe { DirectReadHandle::new(data_ptr, size) };
+            // A path that has data to read in place is served by a mount.
+            let handle: DirectReadHandle = match path.mount_id() {
+                Ok(mount_id) => handle.on_mount(mount_id),
+                Err(_) => handle,
+            };
             return Ok(VfsFileHandle::DirectRead(handle));
         }
 

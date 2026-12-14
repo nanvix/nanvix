@@ -41,6 +41,7 @@ pub use crate::{
     fat::{
         Fat,
         FatFile,
+        FatStats,
         RawMemoryStorage,
         ReadOnlyFatFile,
         ReadOnlyMemoryStorage,

@@ -135,6 +135,16 @@ fn readonly_stat_root() {
     assert!(info.is_dir, "root should be a directory");
 }
 
+/// Tests that the statistics of a read-only filesystem count the clusters that its entries take.
+#[test]
+fn readonly_stats() {
+    let fat: ReadOnlyFatHandle = ReadOnlyFatHandle::new();
+    let stats: FatStats = fat.stats().expect("stats should succeed");
+    assert!(stats.cluster_size > 0, "a cluster should have a size");
+    // `hello.txt` and `subdir` take a cluster each.
+    assert_eq!(stats.free_clusters, stats.total_clusters - 2, "entries should take clusters");
+}
+
 /// Tests reading a file on a read-only filesystem.
 #[test]
 fn readonly_read_file() {
