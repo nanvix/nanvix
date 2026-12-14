@@ -110,3 +110,47 @@ void test_statvfs(void)
     errno = 0;
     fprintf(stderr, "passed\n");
 }
+
+// Tests whether statvfs() and fstatvfs() report the statistics of the host file system.
+void test_statvfs_hostfs(void)
+{
+    fprintf(stderr, "testing statvfs() and fstatvfs() on hostfs ... ");
+
+    const char *filename = "/mnt/testfile_statvfs_hostfs.tmp";
+
+    int fd = open(filename, O_CREAT | O_EXCL | O_RDWR, S_IRUSR | S_IWUSR);
+    assert(fd != -1);
+
+    struct statvfs path_stats = {0};
+    struct statvfs fd_stats = {0};
+    struct statvfs mount_stats = {0};
+    struct statvfs root_stats = {0};
+
+    // A host file, the descriptor that is open on it, and the mount point are on one file system,
+    // which is not that of the root.
+    assert(statvfs(filename, &path_stats) == 0);
+    assert_writable_statistics(&path_stats);
+    assert(fstatvfs(fd, &fd_stats) == 0);
+    assert_writable_statistics(&fd_stats);
+    assert(statvfs("/mnt", &mount_stats) == 0);
+    assert(fd_stats.f_fsid == path_stats.f_fsid && mount_stats.f_fsid == path_stats.f_fsid);
+    assert(fd_stats.f_frsize == path_stats.f_frsize && fd_stats.f_namemax == path_stats.f_namemax);
+    assert(statvfs("/", &root_stats) == 0);
+    assert(root_stats.f_fsid != path_stats.f_fsid);
+
+    // A trailing separator requires a directory.
+    errno = 0;
+    assert(statvfs("/mnt/testfile_statvfs_hostfs.tmp/", &path_stats) == -1);
+    assert(errno == ENOTDIR);
+
+    assert(close(fd) == 0);
+    assert(unlink(filename) == 0);
+
+    // A missing host path names no file.
+    errno = 0;
+    assert(statvfs("/mnt/testfile_statvfs_missing.tmp", &path_stats) == -1);
+    assert(errno == ENOENT);
+
+    errno = 0;
+    fprintf(stderr, "passed\n");
+}

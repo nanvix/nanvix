@@ -16,6 +16,7 @@
 mod fd_table;
 mod handler;
 mod sandbox;
+mod statvfs;
 
 pub use handler::HostFsHandler;
 pub use sandbox::Sandbox;

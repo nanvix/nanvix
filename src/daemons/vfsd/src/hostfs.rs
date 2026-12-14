@@ -463,6 +463,30 @@ pub fn send_stat_request(remote_fd: i32, op_id: OperationId) -> Result<(), Error
     }
 }
 
+/// Sends a request for the statistics of the file system of a remote descriptor to hostfsd.
+pub fn send_statvfs_request(remote_fd: i32, op_id: OperationId) -> Result<(), ErrorCode> {
+    let payload: [u8; Message::PAYLOAD_SIZE] = StatRequest { fd: remote_fd }
+        .serialize(SystemCallMessageKind::HostFsStatVfsRequest as u16, op_id);
+
+    if send_request(&payload) {
+        Ok(())
+    } else {
+        Err(ErrorCode::IoErr)
+    }
+}
+
+/// Sends a request for the statistics of the file system of a path to hostfsd, as a multi-part IKC
+/// message in the lstat wire format.
+pub fn send_path_statvfs_request(
+    path: &HostResolvedPath,
+    op_id: OperationId,
+) -> Result<(), ErrorCode> {
+    let buf = long_msg::serialize_long_lstat_request(op_id, path.as_str().as_bytes())
+        .ok_or(ErrorCode::InvalidArgument)?;
+
+    send_long_request(&buf, SystemCallMessageKind::HostFsStatVfsRequestPart, op_id)
+}
+
 /// Sends a READDIR request to hostfsd for a single directory entry at `offset`.
 ///
 /// hostfsd serves directory listings via offset-based iteration, returning one

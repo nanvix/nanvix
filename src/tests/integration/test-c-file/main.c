@@ -171,6 +171,7 @@ int main(int argc, const char *argv[])
         test_open_access_modes(true);
         test_open_sync_flags();
         test_hostfs_stat_identity(); // requires open(), stat(), lstat(), fstat(), and unlink().
+        test_statvfs_hostfs(); // requires open(), close() and unlink().
         test_stdio_alias_redirection(); // requires open(), dup2(), stat() and unlink().
         test_select();     // requires open(), close(), write(), read(), and unlink().
         test_read_multipage_hostfs(); // requires open(), close(), write(), lseek() and unlink().

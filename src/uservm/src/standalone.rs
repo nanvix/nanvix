@@ -1244,6 +1244,7 @@ fn hostfs_error_target(
             | SystemCallMessageKind::HostFsReadlinkRequestPart
             | SystemCallMessageKind::HostFsLstatRequestPart
             | SystemCallMessageKind::HostFsPathStatRequestPart
+            | SystemCallMessageKind::HostFsStatVfsRequestPart
     );
 
     if is_request_part {
@@ -1303,6 +1304,7 @@ fn hostfs_part_info(
             | SystemCallMessageKind::HostFsReadlinkRequestPart
             | SystemCallMessageKind::HostFsLstatRequestPart
             | SystemCallMessageKind::HostFsPathStatRequestPart
+            | SystemCallMessageKind::HostFsStatVfsRequestPart
     );
     if !is_request_part {
         return None;
