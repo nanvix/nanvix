@@ -277,6 +277,122 @@ fn signal_or_end_of_input_ends_the_read() {
     }
 }
 
+//==================================================================================================
+// write_chunks
+//==================================================================================================
+
+/// Per-request limit of vfsd for pipe writes: a single page.
+const PIPE_WRITE_CAP: usize = PAGE_SIZE;
+
+/// Writes a buffer of `len` bytes at `ptr` to a destination that has room for `room` bytes, as a
+/// pipe that does not block does, and fails a request that finds no room with `error`.
+///
+/// The simulated destination writes at most `cap` bytes per request. Every request is checked to
+/// start at the first byte that was not written and to fit a single scatter/gather transfer.
+///
+/// Returns the outcome of the write and the number of requests.
+fn write_capped(
+    ptr: usize,
+    len: usize,
+    cap: usize,
+    room: usize,
+    error: ErrorCode,
+) -> (Result<usize, Error>, usize) {
+    let mut written: usize = 0;
+    let mut requests: usize = 0;
+    let result: Result<usize, Error> = write_chunks(ptr, len, |offset, chunk| {
+        requests += 1;
+        assert_eq!(offset, written, "a request must start at the first byte not written");
+        assert!(
+            chunk > 0 && chunk <= len - offset,
+            "a request must fit the rest of the buffer (offset={offset}, chunk={chunk})"
+        );
+        assert!(
+            pages_spanned(ptr + offset, chunk) <= SG_BULK_MAX_SEGMENTS as usize,
+            "a request must fit a scatter/gather transfer (offset={offset}, chunk={chunk})"
+        );
+        if written == room {
+            return Err(Error::new(error, "the destination has no room"));
+        }
+        let count: usize = chunk.min(cap).min(room - written);
+        written += count;
+        Ok(WriteReply {
+            count,
+            interrupted: false,
+        })
+    });
+    (result, requests)
+}
+
+/// A write to a destination that caps every request writes the whole buffer in a single call: a
+/// short reply that stops at the destination's limit must not end the write.
+#[test]
+fn capped_write_writes_the_whole_buffer() {
+    let len: usize = 2 * SG_BULK_MAX_BYTES + 3 * PAGE_SIZE + 7;
+    for ptr in [0, UNALIGNED_PTR] {
+        let (result, _requests): (Result<usize, Error>, usize) =
+            write_capped(ptr, len, PIPE_WRITE_CAP, usize::MAX, ErrorCode::TryAgain);
+        assert_eq!(
+            result.expect("a capped write must succeed"),
+            len,
+            "the write must write the whole buffer (ptr={ptr:#x})"
+        );
+    }
+}
+
+/// An error after some bytes were written ends the write with their count, whatever the error: a
+/// caller that retried the whole buffer would write those bytes twice. An error before any byte was
+/// written is returned.
+#[test]
+fn error_after_progress_returns_the_bytes_written() {
+    for error in [
+        ErrorCode::TryAgain,
+        ErrorCode::NoSpaceOnDevice,
+        ErrorCode::BrokenPipe,
+        ErrorCode::OperationTimedOut,
+        ErrorCode::Interrupted,
+    ] {
+        let (result, requests): (Result<usize, Error>, usize) =
+            write_capped(0, 2 * PAGE_SIZE, PIPE_WRITE_CAP, PAGE_SIZE, error);
+        assert_eq!(
+            result.expect("a write that wrote some bytes must succeed"),
+            PAGE_SIZE,
+            "the write must return the bytes written ({error:?})"
+        );
+        assert_eq!(requests, 2, "the failed request must end the write ({error:?})");
+
+        let (result, requests): (Result<usize, Error>, usize) =
+            write_capped(0, 2 * PAGE_SIZE, PIPE_WRITE_CAP, 0, error);
+        let returned: Error = result.expect_err("an error before any byte was written is returned");
+        assert_eq!(returned.code, error, "the original error must be preserved");
+        assert_eq!(requests, 1, "the failed request must end the write ({error:?})");
+    }
+}
+
+/// A signal, or a reply that wrote nothing, ends the write.
+#[test]
+fn signal_or_no_progress_ends_the_write() {
+    for reply in [
+        WriteReply {
+            count: 100,
+            interrupted: true,
+        },
+        WriteReply {
+            count: 0,
+            interrupted: false,
+        },
+    ] {
+        let mut requests: usize = 0;
+        let total: usize = write_chunks(0, 4 * PAGE_SIZE, |_offset, _chunk| {
+            requests += 1;
+            Ok(reply)
+        })
+        .expect("the write must succeed");
+        assert_eq!(total, reply.count, "the write must return the reply ({reply:?})");
+        assert_eq!(requests, 1, "the reply must end the write ({reply:?})");
+    }
+}
+
 /// Builds the busy report vfsd returns while earlier I/O on the descriptor is in flight.
 fn in_progress() -> Error {
     Error::new(ErrorCode::OperationAlreadyInProgress, "earlier I/O is still in flight")
