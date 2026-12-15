@@ -48,6 +48,7 @@ X86_64_ARCH = "X64"
 BOOT_TIME_BENCH = "boot-time"
 COLD_START_BENCH = "cold-start"
 COLD_START_UVM_BENCH = "cold-start-uvm"
+DENSITY_BENCH = "density"
 SNAPSHOT_RESTORE_BENCH = "snapshot-restore"
 SYSCALL_BENCH = "syscall-bench"
 VFS_BENCH = "vfs-bench"
@@ -96,6 +97,11 @@ OPERATION_BENCHMARKS = [
     SYSCALL_BENCH,
     VFS_BENCH,
 ]
+
+# Benchmarks that report percentile tables, one table per section: the operation benchmarks, and
+# density, which reports the host memory of User VMs (in KiB) and the time that they take to start
+# (in us), in one table each. The standard suite does not run density.
+TABLE_BENCHMARKS = OPERATION_BENCHMARKS + [DENSITY_BENCH]
 
 # Every benchmark the standard suite runs, in display order. Used as the
 # default --benchmarks value for ci-url.
@@ -304,9 +310,10 @@ def filter_benchmark_stdout(
 
         filtered_stdout = header + "\n" + "\n".join(data_lines)
 
-    elif benchmark in OPERATION_BENCHMARKS:
+    elif benchmark in TABLE_BENCHMARKS:
         # Operation benchmarks print one table per section (e.g. mount mode
-        # or serving component). Each table has a header line followed by a
+        # or serving component), and density one table per kind of metric
+        # (memory or spin-up time). Each table has a header line followed by a
         # dash separator and then data rows.  Format per data row (Rust
         # `println!("{:<22} {:>8} {:>10} {:>10} {:>10}", ...)`):
         #   <operation>  <samples>  <p50>  <p95>  <p99>
@@ -433,7 +440,7 @@ def read_benchmark_values_from_file(
             print(f"WARNING: could not read {file_path}: {exc}")
             result_dict = {s: NA for s in SIZE_AWARE_BENCHMARKS[benchmark]}
 
-    elif benchmark in OPERATION_BENCHMARKS:
+    elif benchmark in TABLE_BENCHMARKS:
         # Operation benchmark CSV: commit,section,operation,samples,p50,p95,p99
         # Return the latest commit's rows keyed by "section/operation".
         try:
@@ -764,6 +771,7 @@ def _nanvix_bench_command(
     payload_size: Optional[int],
     strict: bool,
     pass_bin_dir: bool,
+    vms: Optional[int] = None,
 ) -> str:
     """
     Build the command line that runs a benchmark with nanvix-bench.
@@ -782,6 +790,7 @@ def _nanvix_bench_command(
     - ``payload_size``: Echo payload size in bytes, if any (payload-size benchmarks only).
     - ``strict``: Whether a warning of an environment check fails nanvix-bench.
     - ``pass_bin_dir``: Whether to pass ``-bin-dir`` (see ``_should_pass_bin_dir()``).
+    - ``vms``: Number of User VMs that each iteration starts at once, if any (density only).
 
     # Returns
 
@@ -798,6 +807,7 @@ def _nanvix_bench_command(
             if payload_size is not None and benchmark in PAYLOAD_SIZE_BENCHMARKS
             else ""
         ),
+        f"-vms {vms}" if vms is not None and benchmark == DENSITY_BENCH else "",
         "-strict" if strict else "",
     ]
     return " ".join(nanvix_bench_cmd)
@@ -903,9 +913,11 @@ def run_benchmark(args):
     print(f"[BENCHMARK] Commit: {commit}")
 
     payload_size = args.payload_size
+    # Unlike the run command, other callers may build a namespace without --vms.
+    vms: Optional[int] = getattr(args, "vms", None)
     print(
         f"[BENCHMARK] Configuration: iterations={args.iterations}, "
-        f"hwloc={args.hwloc}, payload_size={payload_size}, strict={args.strict}"
+        f"hwloc={args.hwloc}, payload_size={payload_size}, vms={vms}, strict={args.strict}"
     )
     if payload_size is not None and args.benchmark not in PAYLOAD_SIZE_BENCHMARKS:
         print(
@@ -923,6 +935,9 @@ def run_benchmark(args):
             "length prefix."
         )
         raise ValueError("Invalid warm-start-vmm payload size")
+    if vms is not None and args.benchmark != DENSITY_BENCH:
+        print(f"ERROR: --vms is not supported for benchmark '{args.benchmark}'.")
+        raise ValueError("Unsupported vms benchmark")
 
     nanvix_bench_cmd = _nanvix_bench_command(
         args.bin_dir,
@@ -932,6 +947,7 @@ def run_benchmark(args):
         payload_size,
         args.strict,
         _should_pass_bin_dir(args.bin_dir),
+        vms,
     )
     print(f"[BENCHMARK] Executing command: {nanvix_bench_cmd}")
 
@@ -1609,6 +1625,15 @@ if __name__ == "__main__":
             "Echo payload size in bytes for warm-start-vmm and warm-start-socket benchmarks. "
             "For warm-start-vmm, the size includes "
             "the 4-byte length prefix. Defaults to nanvix-bench's built-in value."
+        ),
+    )
+    run_parser.add_argument(
+        "--vms",
+        type=_positive_int,
+        default=None,
+        help=(
+            "Number of User VMs that each iteration of the density benchmark starts at once. "
+            "Defaults to nanvix-bench's built-in value."
         ),
     )
     run_parser.add_argument(

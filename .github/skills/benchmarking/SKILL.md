@@ -26,6 +26,7 @@ Benchmarks require a release build with panic-level logging.
 | `boot-time`         | Start a user VM without nanvixd              |
 | `cold-start`        | Spawn nanvixd + VM + first echo round trip   |
 | `cold-start-uvm`    | Start a user VM + first gateway echo         |
+| `density`           | Steady-state host memory (RSS) of idle VMs   |
 | `snapshot-restore`  | Compare snapshot restore with cold boot      |
 | `syscall-bench`     | Measure guest system call latency            |
 | `vfs-bench`         | Measure guest VFS operation latency          |
@@ -44,9 +45,17 @@ Benchmarks require a release build with panic-level logging.
 ./bin/nanvix-bench.elf -benchmark warm-start-vmm
 ./bin/nanvix-bench.elf -benchmark warm-start-socket
 
+# Start 8 user VMs at once, 10 times, and measure the RSS of each idle VM.
+./bin/nanvix-bench.elf -benchmark density -vms 8 -iterations 10
+
 # See all options.
 ./bin/nanvix-bench.elf -help
 ```
+
+`density` hosts each VM in a `nanvixd` process of its own, as the standalone deployment does, and
+reports the steady-state RSS of each process (`VmRSS` on Linux, the working set on Windows). Keep
+`-vms` small on shared hosts; batches of 100 VMs need a dedicated machine. See the Density section
+of `doc/benchmark.md`.
 
 ## Environment Checks
 
@@ -169,6 +178,7 @@ the time from process spawn to the first echo round trip.
 | `boot-time`        | Start a user VM (no nanvixd)                            |
 | `cold-start`       | Spawn nanvixd + VM + echo round-trip                    |
 | `cold-start-uvm`   | Start a user VM + first gateway echo                    |
+| `density`          | Steady-state host memory (RSS) of idle user VMs         |
 | `snapshot-restore` | Measure snapshot restore latency vs boot-time           |
 | `syscall-bench`    | Measure guest system call latency                       |
 | `warm-start-gateway` | Round-trip latency through the VM gateway              |

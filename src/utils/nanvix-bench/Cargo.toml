@@ -33,6 +33,7 @@ vfs-bench-common = { workspace = true }
 windows = { workspace = true, features = [
         "Wdk_System_SystemInformation",
         "Win32_System_Power",
+        "Win32_System_ProcessStatus",
         "Win32_System_Registry",
         "Win32_System_SystemServices",
 ] }

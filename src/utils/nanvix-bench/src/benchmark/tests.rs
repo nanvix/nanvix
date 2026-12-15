@@ -6,10 +6,11 @@ use ::std::fs;
 use ::tempfile::TempDir;
 
 /// Every benchmark.
-const FLAVOURS: [BenchmarkFlavour; 9] = [
+const FLAVOURS: [BenchmarkFlavour; 10] = [
     BenchmarkFlavour::BootTime,
     BenchmarkFlavour::ColdStart,
     BenchmarkFlavour::ColdStartUvm,
+    BenchmarkFlavour::Density,
     BenchmarkFlavour::SnapshotRestore,
     BenchmarkFlavour::SyscallBench,
     BenchmarkFlavour::VfsBench,

@@ -17,6 +17,8 @@ You will need to save this JSON file.
 - `boot-time`: measure a user VM's complete boot, noop execution, and teardown (excluding `nanvixd`).
 - `cold-start`: spawn `nanvixd` and a user VM, then complete the first echo round trip.
 - `cold-start-uvm`: start a user VM and complete its first standalone gateway echo.
+- `density`: start a batch of user VMs at once, and measure the steady-state host memory (RSS) of
+  each one once it is idle (see [Density](#density)).
 - `snapshot-restore`: compare snapshot restore latency with cold boot.
 - `syscall-bench`: measure system call latencies inside the guest VM, both for calls that the kernel serves alone (`getppid`, `clock_gettime`, `sched_yield`) and for calls that system daemons serve (`getpgrp`, `fstat`, `stat`, `read`, `write`, `open`/`close`). Latencies are reported in nanoseconds per call.
 - `vfs-bench`: measure the latencies of file system operations (stat, open/close, read, write, readdir, create/unlink, mkdir/rmdir, rename) as a guest process sees them. Every operation goes through the kernel and `vfsd`, which mounts a FAT32 image as the root file system. Results are reported separately for a writable and a read-only mount.
@@ -217,6 +219,58 @@ To read the results, open the run of the workflow:
   CSVs of `ab`, the output of `ab-gate`, and the job summary. From the `ci_low` column of a
   summary, `ab-gate` would have failed at any threshold below `(ci_low - 1) * 100` percent.
 
+## Density
+
+`density` measures how much host memory an idle user VM takes, which bounds how many VMs fit on a
+host. The standalone deployment hosts each user VM in a `nanvixd` process of its own: `nanvixd`
+runs one VM in interactive mode and serves one VM at a time in HTTP mode, and the containerd shim
+starts one `nanvixd` per task. So the host memory of a VM is the resident set size (RSS) of its
+`nanvixd` process, which counts the guest memory that the VM touched as well as `nanvixd` itself:
+
+- Linux: the `VmRSS` field of `/proc/<pid>/status`.
+- Windows: the working set of the process, as `GetProcessMemoryInfo()` reports it.
+
+Each iteration starts a batch of `-vms` user VMs at once (4 by default), each in a `nanvixd`
+process of its own that runs the echo program, as `cold-start` does. A VM is ready once it echoes
+a first request, and it then stays idle: its input stays open, so the echo program waits for more
+input. Once every VM of the batch is ready and has stayed idle for 1 s, `nanvix-bench` samples the
+RSS of every `nanvixd` process every 250 ms, until the RSS of no VM changes by more than 1% from
+one sample to the next. This last sample is the steady-state RSS of each VM. The benchmark fails
+if the RSS does not settle within 30 s. Closing the input of every VM then shuts the batch down,
+and every `nanvixd` process must exit cleanly.
+
+```bash
+# Run 10 iterations of 8 user VMs each.
+./bin/nanvix-bench.elf -benchmark density -vms 8 -iterations 10
+```
+
+`nanvix-bench` prints the number of VMs in each iteration, the mean RSS of a VM, and the mean RSS
+of all the VMs of an iteration, followed by two tables of percentiles:
+
+- `Memory`, in KiB:
+  - `rss-per-vm`: the steady-state RSS of each VM (`-vms` samples per iteration);
+  - `rss-total`: the sum of the steady-state RSS of the VMs of an iteration.
+- `Spin-up`, in microseconds:
+  - `vm-ready`: the time from the start of a VM to the echo of its first request;
+  - `batch-ready`: the time from the start of an iteration to the echo of its last VM.
+
+`scripts/benchmark.py run --benchmark density` passes `--vms` to `-vms`, and saves the tables in
+the CSV schema of `syscall-bench` (`commit,section,operation,samples,p50,p95,p99`). Results of
+different VM counts do not compare: the VM count is the ratio of the samples of `rss-per-vm` to
+those of `rss-total`. The standard suite of CI does not run `density`.
+
+Keep in mind that:
+
+- RSS counts the pages that the `nanvixd` processes share, such as their code, in every VM, so
+  `rss-total` overestimates the host memory that a batch takes.
+- On Windows, `nanvixd` commits the whole guest memory of a VM when it starts (`MEMORY_SIZE`,
+  256 MiB by default), although only the memory that the guest touches counts in its RSS. A batch
+  of N VMs thus needs N times the guest memory in commit charge (RAM plus page file).
+- Each VM is a `nanvixd` process, with its own threads. Keep the VM count small on shared hosts,
+  and measure large batches, such as the 100 VMs of `-vms 100 -iterations 5`, on dedicated
+  machines. On Linux, first raise the limits on processes and open files (`ulimit -u` and
+  `ulimit -n`). On Windows, 100 VMs of 256 MiB commit 25 GiB.
+
 ## Known KVM Teardown Cost (Linux)
 
 `boot-time` stops its clock after the user VM task completes and its output and control channels
@@ -330,6 +384,7 @@ This builds all components including `nanvix-bench.exe` with the WHP backend.
 | `boot-time`          | Start a user VM (no nanvixd)                           |
 | `cold-start`         | Spawn nanvixd + VM + echo round-trip                   |
 | `cold-start-uvm`     | Start a user VM + first gateway echo                   |
+| `density`            | Steady-state host memory (RSS) of idle user VMs        |
 | `syscall-bench`      | System call latencies (kernel and system daemons)      |
 | `vfs-bench`          | VFS operation latencies through vfsd (FAT32 image)     |
 | `warm-start-gateway` | Round-trip latency through the standalone gateway      |
