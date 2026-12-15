@@ -30,6 +30,7 @@ cfg_if::cfg_if! {
     if #[cfg(feature = "syscall")] {
         mod syscalls;
         pub use self::syscalls::{
+            file::mmap_file,
             madvise::madvise,
             mlock::mlock,
             mmap::mmap,
@@ -63,6 +64,10 @@ pub mod bindings;
 // The bookkeeping of mapped segments issues no kernel calls, so it is host-testable.
 #[cfg(any(feature = "syscall", test))]
 pub(crate) mod segments;
+
+// The checks of file mappings issue no kernel calls, so they are host-testable.
+#[cfg(any(feature = "syscall", test))]
+pub(crate) mod file;
 
 //==================================================================================================
 // Imports
@@ -223,7 +228,8 @@ impl From<NonExclusiveMemoryMapFlags> for c_int {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryMapFlags {
     exclusive: ExclusiveMemoryMapFlags,
-    non_exclusive: NonExclusiveMemoryMapFlags,
+    /// Bitwise OR of the non-exclusive flags, which may hold none of them, as a file mapping does.
+    non_exclusive: c_int,
 }
 // Ensure that exclusive and non-exclusive flags do not overlap.
 ::static_assert::assert_eq!(
@@ -243,12 +249,12 @@ impl MemoryMapFlags {
 
     /// Checks if the [`NonExclusiveMemoryMapFlags::Fixed`] flag is set.
     pub fn is_fixed(&self) -> bool {
-        (c_int::from(self.non_exclusive) & flags::MAP_FIXED) != 0
+        (self.non_exclusive & flags::MAP_FIXED) != 0
     }
 
     /// Checks if the [`NonExclusiveMemoryMapFlags::Anonymous`] flag is set.
     pub fn is_anonymous(&self) -> bool {
-        (c_int::from(self.non_exclusive) & flags::MAP_ANONYMOUS) != 0
+        (self.non_exclusive & flags::MAP_ANONYMOUS) != 0
     }
 }
 
@@ -258,11 +264,16 @@ impl TryFrom<c_int> for MemoryMapFlags {
     fn try_from(value: c_int) -> Result<Self, Self::Error> {
         let exclusive: ExclusiveMemoryMapFlags =
             ExclusiveMemoryMapFlags::try_from(value & ExclusiveMemoryMapFlags::MASK)?;
-        let non_exclusive: NonExclusiveMemoryMapFlags =
-            NonExclusiveMemoryMapFlags::try_from(value & NonExclusiveMemoryMapFlags::MASK)?;
         Ok(MemoryMapFlags {
             exclusive,
-            non_exclusive,
+            non_exclusive: value & NonExclusiveMemoryMapFlags::MASK,
         })
     }
 }
+
+//==================================================================================================
+// Unit Tests
+//==================================================================================================
+
+#[cfg(all(test, feature = "std"))]
+mod tests;

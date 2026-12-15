@@ -14,8 +14,14 @@ use crate::{
     },
 };
 use ::sys::{
-    error::ErrorCode,
-    mm::Address,
+    error::{
+        Error,
+        ErrorCode,
+    },
+    mm::{
+        Address,
+        VirtualAddress,
+    },
 };
 use ::sysapi::{
     ffi::c_int,
@@ -47,14 +53,21 @@ use ::syslog::trace_syscall;
 ///   `PROT_READ`, `PROT_WRITE`, and `PROT_EXEC`.
 /// - `flags`: Determines the type of mapping; typically includes one of `MAP_PRIVATE` or
 ///   `MAP_SHARED` and may include `MAP_FIXED` and `MAP_ANONYMOUS`.
-/// - `fd`: File descriptor to map.
-/// - `offset`: Offset within the file. POSIX requires it to be a multiple of the page size for
-///   file-backed mappings.
+/// - `fd`: Descriptor of the file to map, or `-1` for an anonymous mapping.
+/// - `offset`: Offset in the file of the first byte of the mapping, which must be a multiple of the
+///   page size. It is ignored for anonymous mappings.
 ///
 /// # Returns
 ///
 /// On success, returns a pointer to the mapped area. On failure, returns `MAP_FAILED` and sets
-/// `errno` to indicate the error.
+/// `errno` to indicate the error:
+/// - `EINVAL`: `length` is zero, `prot` or `flags` is invalid or not supported, or `offset` is
+///   negative or not a multiple of the page size.
+/// - `EBADF`: `flags` does not hold `MAP_ANONYMOUS`, and `fd` is not an open descriptor.
+/// - `ENODEV`: `fd` does not refer to a regular file, or to one of a host-mounted file system.
+/// - `EACCES`: `fd` is not open for reading.
+/// - `EOVERFLOW`: the mapping ends past the largest offset of a file.
+/// - `ENOMEM`: there is not enough memory or virtual address space.
 ///
 /// # Safety
 ///
@@ -65,13 +78,17 @@ use ::syslog::trace_syscall;
 ///
 /// # Known Limitations (Nanvix)
 ///
-/// - Only anonymous, private mappings are supported. File-backed mappings are not implemented.
+/// - A file is mapped by copying it: the mapping holds the bytes that the file has when `mmap()`
+///   reads it, and zeros past the end of the file, in the rest of its last page and in its pages
+///   wholly past the end of the file, which do not raise `SIGBUS` when touched.
+/// - The files of host-mounted file systems cannot be mapped, as positional reads do not reach
+///   them yet: `mmap()` fails with `ENODEV` for them, unless they are empty.
 /// - `MAP_SHARED` is not supported.
 /// - `MAP_FIXED` is not supported.
 /// - The `addr` argument is always ignored.
-/// - The `offset` parameter is always ignored.
 /// - For anonymous mappings, `fd` must be `-1`.
-/// - Any flags other than `MAP_PRIVATE | MAP_ANONYMOUS` are not supported.
+/// - Flags other than `MAP_PRIVATE`, `MAP_SHARED`, `MAP_FIXED`, and `MAP_ANONYMOUS` are ignored.
+/// - `mremap()` grows a mapping of a file with zeroed pages, rather than with the bytes of the file.
 ///
 #[unsafe(no_mangle)]
 #[trace_syscall]
@@ -134,38 +151,10 @@ pub unsafe extern "C" fn mmap(
     };
 
     // Check for unsupported flags.
-    if flags.is_shared() {
+    if let Some(reason) = unsupported(flags, fd) {
         ::syslog::warn!(
-            "mmap(): shared memory mapping is not supported (addr={addr:?}, length={length}, \
-             prot={prot}, flags={flags:?}, fd={fd}, offset={offset})"
-        );
-        unsafe {
-            *__errno_location() = ErrorCode::InvalidArgument.get();
-        }
-        return MAP_FAILED;
-    } else if flags.is_fixed() {
-        ::syslog::warn!(
-            "mmap(): fixed memory mapping is not supported (addr={addr:?}, length={length}, \
-             prot={prot}, flags={flags:?}, fd={fd}, offset={offset})"
-        );
-        unsafe {
-            *__errno_location() = ErrorCode::InvalidArgument.get();
-        }
-        return MAP_FAILED;
-    } else if !flags.is_anonymous() {
-        ::syslog::warn!(
-            "mmap(): non-anonymous memory mapping is not supported (addr={addr:?}, \
-             length={length}, prot={prot}, flags={flags:?}, fd={fd}, offset={offset})"
-        );
-        unsafe {
-            *__errno_location() = ErrorCode::InvalidArgument.get();
-        }
-        return MAP_FAILED;
-    } else if flags.is_anonymous() && fd != -1 {
-        ::syslog::warn!(
-            "mmap(): anonymous memory mapping with file descriptor is not supported \
-             (addr={addr:?}, length={length}, prot={prot}, flags={flags:?}, fd={fd}, \
-             offset={offset})"
+            "mmap(): {reason} (addr={addr:?}, length={length}, prot={prot}, flags={flags:?}, \
+             fd={fd}, offset={offset})"
         );
         unsafe {
             *__errno_location() = ErrorCode::InvalidArgument.get();
@@ -174,7 +163,7 @@ pub unsafe extern "C" fn mmap(
     }
 
     // Check for undefined behavior.
-    if flags.is_anonymous() && fd == -1 && offset != 0 {
+    if flags.is_anonymous() && offset != 0 {
         ::syslog::warn!(
             "mmap(): offset is ignored for anonymous memory mapping (addr={addr:?}, \
              length={length}, prot={prot}, flags={flags:?}, fd={fd}, offset={offset})"
@@ -197,7 +186,12 @@ pub unsafe extern "C" fn mmap(
     };
 
     // Map memory region and check for errors.
-    match mman::mmap(length, prot) {
+    let mapped: Result<VirtualAddress, Error> = if flags.is_anonymous() {
+        mman::mmap(length, prot)
+    } else {
+        mman::mmap_file(length, prot, fd, offset)
+    };
+    match mapped {
         Ok(virt_addr) => {
             ::syslog::trace!(
                 "mmap(): success (addr={addr:?}, length={length}, prot={prot:?}, flags={flags:?}, \
@@ -215,5 +209,31 @@ pub unsafe extern "C" fn mmap(
             }
             MAP_FAILED
         },
+    }
+}
+
+///
+/// # Description
+///
+/// Determines whether `mmap()` supports a mapping.
+///
+/// # Parameters
+///
+/// - `flags`: Flags of the mapping.
+/// - `fd`: Descriptor that the mapping names.
+///
+/// # Returns
+///
+/// The reason why the mapping is not supported, if it is not, or `None` otherwise.
+///
+fn unsupported(flags: MemoryMapFlags, fd: c_int) -> Option<&'static str> {
+    if flags.is_fixed() {
+        Some("fixed memory mapping is not supported")
+    } else if flags.is_shared() {
+        Some("shared memory mapping is not supported")
+    } else if flags.is_anonymous() && fd != -1 {
+        Some("anonymous memory mapping with file descriptor is not supported")
+    } else {
+        None
     }
 }

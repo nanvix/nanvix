@@ -34,6 +34,7 @@ mod delayed_read;
 mod dirfd_reject;
 mod file_ops;
 mod fs_ops;
+mod mmap_reject;
 mod mount_lifecycle;
 mod readdir_ops;
 mod stdio_reuse;
@@ -78,6 +79,9 @@ pub fn main() -> Result<(), Error> {
 
     // Phase 3.8: Standard descriptor close/reuse semantics under the flat namespace.
     stdio_reuse::test()?;
+
+    // Phase 3.9: Mapping a host-mounted file fails, rather than mapping zeros.
+    mmap_reject::test()?;
 
     // Phase 4: Cross-filesystem consistency tests (RAMFS vs HostFS).
     cross_fs::test()?;
