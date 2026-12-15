@@ -68,6 +68,16 @@
  *      removed the library from the loaded ones, so a child may be duplicated in between. The main
  *      thread forks children that load a copy of the library under another name, which must get
  *      the range of the library, unless the child has the library loaded.
+ *  16. The main thread creates and joins threads with 16 MiB stacks, and another thread forks
+ *      children while the main thread is inside pthread_create(), which reserves and maps the
+ *      stack of a thread before it registers the thread. On a single processor, the thread that
+ *      forks runs then only if the main thread is preempted there, so the main thread uses up its
+ *      time slice, which the thread that forks measures, before it creates each thread. Each child
+ *      creates a thread with the same attributes, whose stack must get the range of the stacks of
+ *      the main thread, as the address space allocator hands it out again once it is free. Only
+ *      the thread that forks keeps its stack in a child, and the main thread has no stack of the
+ *      registry of threads, so a child releases no other stack than the one of the thread of the
+ *      main thread.
  *
  * Every wait is bounded, so that a regression fails instead of hanging: children are polled with
  * waitpid(WNOHANG) until a deadline and killed if they hang, and alarm() bounds the whole run. The
@@ -79,6 +89,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -112,6 +123,23 @@
 /* How long fork() may keep failing with EAGAIN before a case gives up. */
 #define FORK_RETRY_DEADLINE_NS (30LL * NANOSECONDS_PER_SECOND)
 
+/* How long the thread that forks in case 16 waits for the main thread to create a thread. */
+#define CREATION_WAIT_NS (2LL * NANOSECONDS_PER_SECOND)
+
+/*
+ * Length of the stacks of case 16. Mapping them takes the main thread longer than a tick of the
+ * clock, so that the tick that ends its time slice comes while it maps the stack.
+ */
+#define STACK_LENGTH (16u * 1024u * 1024u)
+
+/* Time slice that case 16 assumes until it measured one, in milliseconds. */
+#define TIME_SLICE_MAX_MS 200LL
+
+/* Phases of the main thread of case 16, which the thread that forks reads once it runs. */
+#define PHASE_IDLE 0     /* The main thread neither uses up its time slice nor creates a thread. */
+#define PHASE_SPINNING 1 /* The main thread uses up its time slice. */
+#define PHASE_CREATING 2 /* The main thread is inside pthread_create(). */
+
 /* How long the whole run may take. */
 #define WATCHDOG_SECONDS 300
 
@@ -137,6 +165,7 @@
 #define CHILD_ATEXIT_FAILED 10        /* __cxa_atexit() failed. */
 #define CHILD_DLERROR_FAILED 11       /* dlerror() did not report a failed dlopen(). */
 #define CHILD_RANGE_TAKEN 12          /* A range that the busy thread maps or unloads was taken. */
+#define CHILD_STACK_MOVED 13          /* A thread did not get the range of the stacks of case 16. */
 
 /* Shared library that cases 6 and 15 open, and a symbol that it defines. */
 #define LIBRARY_PATH "lib/libmul.so"
@@ -209,6 +238,33 @@ static atomic_uintptr_t library_base;
 /* Address of the symbol of the library that the busy thread of case 15 loads, once it settled. */
 static atomic_uintptr_t library_symbol;
 
+/* Attributes of the threads of case 16, whose stacks are STACK_LENGTH bytes long. */
+static pthread_attr_t stack_attributes;
+
+/* Address of a local variable of the last thread of case 16, which lies in its stack. */
+static atomic_uintptr_t stack_address;
+
+/* Address that the threads of the main thread of case 16 publish, once their stacks settled. */
+static atomic_uintptr_t settled_stack_address;
+
+/* Phase of the main thread of case 16. */
+static atomic_int creation_phase;
+
+/* Time at which the main thread of case 16 started to use up its time slice, in milliseconds. */
+static atomic_llong spin_start_ms;
+
+/* Time slice of the main thread of case 16, in milliseconds, as the thread that forks measured it. */
+static atomic_llong time_slice_ms;
+
+/* Posted by the thread that forks in case 16 once it waits for the main thread to create a thread. */
+static sem_t forker_waiting;
+
+/* Posted by the main thread of case 16 once it uses up its time slice before creating a thread. */
+static sem_t spin_started;
+
+/* Number of children of case 16 forked while the main thread was inside pthread_create(). */
+static atomic_uint forks_during_creation;
+
 /* Prints a formatted message on the standard output, without buffering it. */
 static void report(const char *format, ...)
 {
@@ -249,6 +305,12 @@ static void pause_briefly(void)
 {
     struct timespec delay = {.tv_sec = 0, .tv_nsec = NANOSECONDS_PER_MILLISECOND};
     (void)nanosleep(&delay, NULL);
+}
+
+/* Returns the time of the monotonic clock, in milliseconds. */
+static long long now_ms(void)
+{
+    return (now_ns() / NANOSECONDS_PER_MILLISECOND);
 }
 
 /* Waits until a counter exceeds a value, until a deadline. */
@@ -363,6 +425,47 @@ static int load_library_copy(void)
         failure = CHILD_LIBRARY_FAILED;
     }
     return (failure);
+}
+
+/* Start routine of the threads of case 16, which publishes the address of a local variable. */
+static void *publish_stack_address(void *argument)
+{
+    (void)argument;
+    volatile unsigned char marker = 0;
+    atomic_store(&stack_address, (uintptr_t)&marker);
+    return (NULL);
+}
+
+/*
+ * Creates and joins a thread with the attributes of case 16, and records the time that the calling
+ * thread spends in pthread_create() as its phase. Returns the address that the thread published,
+ * which lies in its stack, or zero if the thread could not be created or joined.
+ */
+static uintptr_t create_stack_thread(void)
+{
+    pthread_t thread;
+    atomic_store(&stack_address, 0);
+    atomic_store(&creation_phase, PHASE_CREATING);
+    int created = pthread_create(&thread, &stack_attributes, publish_stack_address, NULL);
+    atomic_store(&creation_phase, PHASE_IDLE);
+    if ((created != 0) || (pthread_join(thread, NULL) != 0)) {
+        return (0);
+    }
+    return (atomic_load(&stack_address));
+}
+
+/*
+ * Creates and joins a thread with the attributes of case 16, whose stack must get the range of the
+ * stacks of the threads of the main thread, as every page and address of the range must be free.
+ * Runs in a child.
+ */
+static int create_thread_on_settled_stack(void)
+{
+    uintptr_t address = create_stack_thread();
+    if (address == 0) {
+        return (CHILD_THREAD_FAILED);
+    }
+    return ((address == atomic_load(&settled_stack_address)) ? 0 : CHILD_STACK_MOVED);
 }
 
 /* Changes the protection of a mapping back to back, which keeps the lock of the segments busy. */
@@ -721,14 +824,20 @@ static pid_t fork_retrying(unsigned int *retries)
     return (pid);
 }
 
-/* Forks children that run a routine while the busy thread runs, and reports the fork() latency. */
-static int fork_children(int (*routine)(void))
+/*
+ * Forks children that run a routine while the busy thread runs, and reports the fork() latency.
+ * Before each fork, calls a function that waits for the moment to fork, if there is one.
+ */
+static int fork_children_when(void (*wait_to_fork)(void), int (*routine)(void))
 {
     long long minimum = LLONG_MAX;
     long long maximum = 0;
     long long total = 0;
     unsigned int retries = 0;
     for (int round = 0; round < ROUNDS; round++) {
+        if (wait_to_fork != NULL) {
+            wait_to_fork();
+        }
         long long start = now_ns();
         pid_t pid = fork_retrying(&retries);
         if (pid == 0) {
@@ -756,6 +865,12 @@ static int fork_children(int (*routine)(void))
            minimum / NANOSECONDS_PER_MICROSECOND, (total / ROUNDS) / NANOSECONDS_PER_MICROSECOND,
            maximum / NANOSECONDS_PER_MICROSECOND, ROUNDS, retries, atomic_load(&busy_iterations));
     return (0);
+}
+
+/* Forks children that run a routine while the busy thread runs, and reports the fork() latency. */
+static int fork_children(int (*routine)(void))
+{
+    return (fork_children_when(NULL, routine));
 }
 
 /* Maps the region whose protection a busy thread changes. */
@@ -973,6 +1088,167 @@ static int test_unloading(void)
     return (fork_once_settled(load_and_unload, load_library_copy));
 }
 
+/*
+ * Waits until the main thread of case 16 is inside pthread_create(), or until a deadline. This
+ * thread waits until the main thread wakes it up, before the main thread uses up its time slice
+ * and creates a thread. On a single processor, this thread then runs once the main thread is
+ * preempted, or blocks to join its thread. If the time slice of the main thread ended before it
+ * created its thread, this thread measures the time slice. If the main thread joins its thread, its
+ * time slice did not end while it created the thread, so the main thread uses up more of it next
+ * time.
+ */
+static void wait_for_creation(void)
+{
+    long long deadline = now_ns() + CREATION_WAIT_NS;
+    while (!atomic_load(&busy_thread_failed) && (now_ns() < deadline)) {
+        if ((sem_post(&forker_waiting) != 0) || (sem_wait(&spin_started) != 0)) {
+            return;
+        }
+        int phase = atomic_load(&creation_phase);
+        if (phase == PHASE_CREATING) {
+            atomic_fetch_add(&forks_during_creation, 1);
+            return;
+        }
+        long long slice = now_ms() - atomic_load(&spin_start_ms);
+        if (phase == PHASE_IDLE) {
+            slice = atomic_load(&time_slice_ms) + 1;
+        }
+        atomic_store(&time_slice_ms, slice);
+    }
+}
+
+/*
+ * Forks children that create a thread with the attributes of case 16, once the stacks of the
+ * threads of the main thread settled, which takes two threads, and then asks the main thread to
+ * stop. Returns the failure, or zero, as the value of the thread.
+ */
+static void *fork_once_stacks_settled(void *argument)
+{
+    (void)argument;
+    int failure;
+    if (wait_for_count(&busy_iterations, 1) != 0) {
+        failure = atomic_load(&busy_thread_failed) ? FAILURE_SETUP : FAILURE_HUNG;
+    } else {
+        failure = fork_children_when(wait_for_creation, create_thread_on_settled_stack);
+    }
+    atomic_store(&stop_busy_thread, 1);
+    (void)sem_post(&forker_waiting);
+    return ((void *)(intptr_t)failure);
+}
+
+/*
+ * Creates and joins a thread with the attributes of case 16 at the end of a time slice of the main
+ * thread, once the thread that forks waits for it, unless asked to stop. The main thread sleeps
+ * first, while the thread that forks waits, so that it gets a whole time slice once it wakes up.
+ * Then it wakes up the thread that forks, and uses up its time slice but its last tick, before it
+ * creates the thread, so that it is preempted while it maps the stack of the thread. Returns the
+ * address that the thread published, or zero if the thread could not be created or joined, or if
+ * asked to stop.
+ */
+static uintptr_t create_stack_thread_at_slice_end(void)
+{
+    if ((sem_wait(&forker_waiting) != 0) || atomic_load(&stop_busy_thread)) {
+        return (0);
+    }
+    pause_briefly();
+    long long start = now_ms();
+    atomic_store(&spin_start_ms, start);
+    atomic_store(&creation_phase, PHASE_SPINNING);
+    if (sem_post(&spin_started) != 0) {
+        return (0);
+    }
+    while (now_ms() < (start + atomic_load(&time_slice_ms) - 1)) {
+    }
+    return (create_stack_thread());
+}
+
+/*
+ * Creates and joins threads with the attributes of case 16, until asked to stop. From the second
+ * thread on, which settles the range, the allocator hands out the same range to each stack, as it
+ * is the only range that the process reserves and releases meanwhile: the first stack may lower the
+ * end of the allocated space when it is released. Wakes up the thread that forks if a thread fails,
+ * so that it stops waiting.
+ */
+static void create_stack_threads(void)
+{
+    for (unsigned int iteration = 0; !atomic_load(&stop_busy_thread); iteration++) {
+        uintptr_t address =
+            (iteration > 1) ? create_stack_thread_at_slice_end() : create_stack_thread();
+        if (atomic_load(&stop_busy_thread)) {
+            break;
+        }
+        if (iteration == 1) {
+            atomic_store(&settled_stack_address, address);
+        }
+        int moved = (iteration > 1) && (address != atomic_load(&settled_stack_address));
+        if ((address == 0) || moved) {
+            report("a thread failed or its stack moved (iteration=%u, address=%p)\n", iteration,
+                   (void *)address);
+            atomic_store(&busy_thread_failed, 1);
+            (void)sem_post(&spin_started);
+            break;
+        }
+        atomic_fetch_add(&busy_iterations, 1);
+    }
+}
+
+/*
+ * Case 16: forks children that create a thread while the main thread creates and joins threads. The
+ * main thread creates them, rather than a busy thread, whose stack the children would release.
+ */
+static int test_pending_stack(void)
+{
+    if ((pthread_attr_init(&stack_attributes) != 0) ||
+        (pthread_attr_setstacksize(&stack_attributes, STACK_LENGTH) != 0)) {
+        report("cannot set the attributes of the threads\n");
+        return (FAILURE_SETUP);
+    }
+    if (sem_init(&forker_waiting, 0, 0) != 0) {
+        report("sem_init() failed (errno=%d)\n", errno);
+        (void)pthread_attr_destroy(&stack_attributes);
+        return (FAILURE_SETUP);
+    }
+    if (sem_init(&spin_started, 0, 0) != 0) {
+        report("sem_init() failed (errno=%d)\n", errno);
+        (void)sem_destroy(&forker_waiting);
+        (void)pthread_attr_destroy(&stack_attributes);
+        return (FAILURE_SETUP);
+    }
+    atomic_store(&stop_busy_thread, 0);
+    atomic_store(&busy_iterations, 0);
+    atomic_store(&busy_thread_failed, 0);
+    atomic_store(&creation_phase, PHASE_IDLE);
+    atomic_store(&time_slice_ms, TIME_SLICE_MAX_MS);
+    atomic_store(&forks_during_creation, 0);
+    pthread_t forker;
+    int failure = 0;
+    if (pthread_create(&forker, NULL, fork_once_stacks_settled, NULL) != 0) {
+        report("pthread_create() failed\n");
+        failure = FAILURE_SETUP;
+    } else {
+        create_stack_threads();
+        void *result = NULL;
+        if (pthread_join(forker, &result) != 0) {
+            report("pthread_join() failed\n");
+            failure = FAILURE_SETUP;
+        } else {
+            failure = (int)(intptr_t)result;
+        }
+    }
+    if ((failure == 0) && atomic_load(&busy_thread_failed)) {
+        report("an operation of the main thread failed\n");
+        failure = FAILURE_SETUP;
+    }
+    if (failure == 0) {
+        report("forks during pthread_create(): %u of %d (time slice=%lld ms)\n",
+               atomic_load(&forks_during_creation), ROUNDS, atomic_load(&time_slice_ms));
+    }
+    (void)sem_destroy(&spin_started);
+    (void)sem_destroy(&forker_waiting);
+    (void)pthread_attr_destroy(&stack_attributes);
+    return (failure);
+}
+
 /* Forks a child that exits at once, and waits for it. Handles the signals of cases 3, 8 and 13. */
 static void fork_in_handler(int signum)
 {
@@ -1176,6 +1452,7 @@ int main(void)
     status = run_case(12, "dlerror", test_dlerror, status);
     status = run_case(14, "mapping", test_mapping, status);
     status = run_case(15, "unloading", test_unloading, status);
+    status = run_case(16, "pending stack", test_pending_stack, status);
     /* Run last: a handler that hangs keeps the locks of fork(), so it aborts the run. */
     status = run_case(3, "fork in signal handler", test_fork_in_handler, status);
     status = run_case(8, "fork in signal handler, registries", test_fork_in_handler_registries,

@@ -9,7 +9,10 @@ use crate::{
     rpc::SignalMaskGuard,
     safe::mem::stack::Stack,
 };
-use ::alloc::collections::btree_map::BTreeMap;
+use ::alloc::{
+    collections::btree_map::BTreeMap,
+    vec::Vec,
+};
 use ::core::ops::{
     Deref,
     DerefMut,
@@ -81,12 +84,26 @@ struct ThreadRecord {
 /// thread is joined by `pthread_join()`. A detached thread is not detached in the kernel: once it
 /// finished, the next thread that creates, joins, detaches, or exits a thread joins it and releases
 /// its stack. A thread stays registered until its stack is released, so that a forked child finds
-/// every stack that it inherits.
+/// every stack that it inherits. For the same reason, the registry owns the stack of a thread from
+/// the moment that `pthread_create()` reserves it: the stack is pending until the thread is
+/// registered.
 struct Threads {
     /// Process that registered the threads, which tells a forked child that they are its parent's.
     owner: Option<ProcessIdentifier>,
     /// Registered threads, indexed by identifier.
     records: BTreeMap<pthread_t, ThreadRecord>,
+    /// Stacks of the threads that `pthread_create()` creates, which are not registered yet.
+    pending: Vec<Stack>,
+}
+
+/// Stack that [`reserve_stack()`] reserved for a thread that the calling thread creates, which the
+/// registry holds as pending until [`register()`] or [`release_stack()`] takes it.
+#[must_use]
+pub(super) struct PendingStack {
+    /// Base address of the stack, which identifies it among the pending stacks.
+    base: VirtualAddress,
+    /// Size of the stack.
+    size: usize,
 }
 
 /// Registry that the calling thread locked, which keeps the signals that the thread could catch
@@ -117,6 +134,7 @@ impl Threads {
         Self {
             owner: None,
             records: BTreeMap::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -125,11 +143,13 @@ impl Threads {
     ///
     /// Takes the registry over for the calling process. In a child that `fork()` created, only the
     /// thread that called `fork()` survives, so this releases the stacks of the other threads of
-    /// the parent. The surviving thread keeps running on its stack, which stays registered under
-    /// the identifier that `pthread_self()` returns in the child. This identifier is the one of
-    /// the thread in the parent if the thread cached it, but the kernel identifies the thread
-    /// differently in the child. The kernel never recycles thread identifiers, so no thread that
-    /// the child creates gets this identifier.
+    /// the parent, and the pending stacks of the threads that they were creating. The surviving
+    /// thread keeps running on its stack, which stays registered under the identifier that
+    /// `pthread_self()` returns in the child. This identifier is the one of the thread in the
+    /// parent if the thread cached it, but the kernel identifies the thread differently in the
+    /// child. The kernel never recycles thread identifiers, so no thread that the child creates
+    /// gets this identifier. The surviving thread has no pending stack: it keeps the signals that
+    /// it could catch blocked while it creates a thread, so none of its handlers called `fork()`.
     ///
     /// # Parameters
     ///
@@ -140,6 +160,8 @@ impl Threads {
         if !inherited {
             return;
         }
+
+        drop(::core::mem::take(&mut self.pending));
 
         let marker: u8 = 0;
         let stack_pointer: usize = ::core::ptr::addr_of!(marker) as usize;
@@ -167,6 +189,55 @@ impl Threads {
                 ::core::mem::forget(record.stack);
             },
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Removes a pending stack from the registry.
+    ///
+    /// # Parameters
+    ///
+    /// - `stack`: Pending stack to remove.
+    ///
+    /// # Return Value
+    ///
+    /// The stack, or `None` if it is not pending.
+    ///
+    fn take_pending(&mut self, stack: &PendingStack) -> Option<Stack> {
+        let index: usize = self
+            .pending
+            .iter()
+            .position(|pending| pending.base() == stack.base)?;
+        Some(self.pending.swap_remove(index))
+    }
+}
+
+impl PendingStack {
+    ///
+    /// # Description
+    ///
+    /// Returns the base address of the stack.
+    ///
+    /// # Return Value
+    ///
+    /// The base address of the stack.
+    ///
+    pub(super) fn base(&self) -> VirtualAddress {
+        self.base
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the size of the stack.
+    ///
+    /// # Return Value
+    ///
+    /// The size of the stack in bytes.
+    ///
+    pub(super) fn size(&self) -> usize {
+        self.size
     }
 }
 
@@ -231,11 +302,11 @@ pub(crate) unsafe fn unlock_after_fork() {
 ///
 /// Locks the registry, after taking it over for the calling process.
 ///
-/// The lock is held across kernel calls, which release the stacks of threads page by page, so the
-/// signals that the calling thread could catch stay blocked until the registry is unlocked: a
-/// handler may call `fork()`, which takes the lock. The calling thread also waits for pending
-/// forks before it takes the lock, so that a fork does not starve behind threads that take the
-/// lock back to back.
+/// The lock is held across kernel calls, which map the stacks of threads, and unmap them page by
+/// page, so the signals that the calling thread could catch stay blocked until the registry is
+/// unlocked: a handler may call `fork()`, which takes the lock. The calling thread also waits for
+/// pending forks before it takes the lock, so that a fork does not starve behind threads that take
+/// the lock back to back.
 ///
 /// # Return Value
 ///
@@ -266,22 +337,89 @@ fn lock() -> LockedThreads {
 ///
 /// # Description
 ///
-/// Registers a thread that `pthread_create()` created.
+/// Reserves and maps the stack of a thread that the calling thread creates, right above an
+/// inaccessible guard area, and holds the stack as pending until [`register()`] or
+/// [`release_stack()`] takes it. The stack is reserved and recorded with the registry locked, so
+/// that a child that `fork()` creates meanwhile releases it (see [`Threads::adopt()`]), as the
+/// calling thread does not exist in the child.
+///
+/// The signals that the calling thread could catch must stay blocked until the stack is taken.
+/// Otherwise, a handler could call `fork()`, and then the creation of the thread would resume in the
+/// child, on a stack that the child released.
+///
+/// # Parameters
+///
+/// - `size`: Minimum size of the stack.
+/// - `guard_size`: Minimum size of the guard area. If zero, the stack has no guard area.
+///
+/// # Return Value
+///
+/// On success, the pending stack is returned. On failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::OutOfMemory`]: There is not enough memory to record the stack.
+/// - Any error of [`Stack::with_guard()`].
+///
+pub(super) fn reserve_stack(size: usize, guard_size: usize) -> Result<PendingStack, Error> {
+    let mut threads: LockedThreads = lock();
+    // Make room for the record first, so that recording the stack cannot fail once it is mapped.
+    if let Err(_error) = threads.pending.try_reserve(1) {
+        let reason: &str = "cannot record pending stack";
+        ::syslog::warn!("reserve_stack(): {reason} ({_error:?})");
+        return Err(Error::new(ErrorCode::OutOfMemory, reason));
+    }
+    let stack: Stack = Stack::with_guard(size, guard_size)?;
+    let pending: PendingStack = PendingStack {
+        base: stack.base(),
+        size: stack.size(),
+    };
+    threads.pending.push(stack);
+    Ok(pending)
+}
+
+///
+/// # Description
+///
+/// Registers a thread that `pthread_create()` created, which takes over the pending stack of the
+/// thread.
 ///
 /// # Parameters
 ///
 /// - `thread`: Identifier of the thread.
 /// - `tid`: Identifier of the thread in the kernel.
-/// - `stack`: Stack of the thread, which the registry releases once the thread terminated.
+/// - `stack`: Pending stack of the thread, which the registry releases once the thread terminated.
 ///
-pub(super) fn register(thread: pthread_t, tid: ThreadIdentifier, stack: Stack) {
+pub(super) fn register(thread: pthread_t, tid: ThreadIdentifier, stack: PendingStack) {
+    let mut threads: LockedThreads = lock();
+    // Only a child of `fork()` releases pending stacks, and the calling thread does not exist in a
+    // child that has the stack.
+    let Some(stack) = threads.take_pending(&stack) else {
+        ::syslog::error!("register(): stack is not pending (thread={thread:?})");
+        return;
+    };
     let record: ThreadRecord = ThreadRecord {
         tid,
         stack,
         state: ThreadState::Joinable,
     };
-    let previous: Option<ThreadRecord> = lock().records.insert(thread, record);
+    let previous: Option<ThreadRecord> = threads.records.insert(thread, record);
     debug_assert!(previous.is_none(), "thread should not be registered twice");
+}
+
+///
+/// # Description
+///
+/// Releases the pending stack of a thread that `pthread_create()` failed to create.
+///
+/// # Parameters
+///
+/// - `stack`: Pending stack of the thread.
+///
+pub(super) fn release_stack(stack: PendingStack) {
+    let mut threads: LockedThreads = lock();
+    // Release the stack before unlocking, so that the stack stays pending until it is released.
+    drop(threads.take_pending(&stack));
 }
 
 ///
