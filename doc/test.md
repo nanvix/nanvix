@@ -136,11 +136,13 @@ waited for in `procd`, must not read the byte of a dead writer that `vfsd` held 
 must get the data of a pipe on which a dead reader waited ahead of it, and must complete a write
 queued behind a dead writer once the pipe has room for it. A post of a named semaphore must also
 reach a sibling that waits for it behind threads that died waiting, and the next post must raise
-its value. Another scenario kills a child process whose write heads the writers of a full pipe: the
-write of another child queued behind it must complete once the pipe has room for it, as the kernel
-reports the termination of the thread of the killed child to `vfsd` before `procd` reports its
-exit. `alarm()` bounds the run, so that a request starved behind a dead one fails the suite
-instead of hanging it.
+its value. A thread that dies while its send waits for room in a full message queue of one message
+must not keep the only room for a waiting send, so that the send of a sibling waits instead of
+failing with `ENOMEM`, and its message must not be queued. Another scenario kills a child process
+whose write heads the writers of a full pipe: the write of another child queued behind it must
+complete once the pipe has room for it, as the kernel reports the termination of the thread of the
+killed child to `vfsd` before `procd` reports its exit. `alarm()` bounds the run, so that a
+request starved behind a dead one fails the suite instead of hanging it.
 The `posix/test-c-alarm` suite covers one-shot `SIGALRM` delivery, timer replacement and
 cancellation with rounded remaining time, sleep interruption, pending blocked signals, ignored
 signals (including discarding an already pending alarm), fatal default delivery after unblocking

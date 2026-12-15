@@ -70,6 +70,8 @@ extern "C" {
 #define _SC_NPROCESSORS_ONLN 10 /**< Number of online processors. */
 #define _SC_PHYS_PAGES 11 /**< Total number of physical pages. */
 #define _SC_AVPHYS_PAGES 12 /**< Number of available physical pages. */
+#define _SC_MQ_OPEN_MAX 13 /**< Maximum number of open message queue descriptors per process. */
+#define _SC_MQ_PRIO_MAX 14 /**< Number of message priorities. */
 #define _SC_TIMER_MAX 19 /**< Maximum number of timers per process. */
 #define _SC_TIMERS 33 /**< Timers option. */
 #define _SC_DELAYTIMER_MAX 37 /**< Maximum number of timer expiration overruns. */

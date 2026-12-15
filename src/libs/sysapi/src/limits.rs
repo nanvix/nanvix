@@ -82,6 +82,12 @@ pub const PTHREAD_KEYS_MAX: usize = _POSIX_THREAD_KEYS_MAX;
 /// Maximum value of a semaphore.
 pub const SEM_VALUE_MAX: c_int = 0x7fffffff;
 
+/// Minimum number of message queue descriptors that POSIX lets a process have open.
+pub const _POSIX_MQ_OPEN_MAX: usize = 8;
+
+/// Minimum number of message priorities that POSIX requires.
+pub const _POSIX_MQ_PRIO_MAX: usize = 32;
+
 /// Maximum number of message queue descriptors that a process may have open: the minimum of POSIX.
 pub const MQ_OPEN_MAX: usize = 8;
 
