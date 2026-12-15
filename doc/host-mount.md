@@ -258,7 +258,7 @@ The following file operations are supported on hostfs-mounted paths (`/mnt/...`)
 | Statistics     | `statvfs()`/`fstatvfs()` | Block counts of the host volume; file-node counts on Unix hosts, zero on Windows hosts     |
 | Truncate       | `ftruncate()`            | Truncates to specified length; rejected on directories                                     |
 | Sync           | `fsync()`                | Flushes host-side file buffers                                                             |
-| Memory Map     | `mmap()`                 | Private mappings, and shared ones of a descriptor not open for writing: `mmap()` copies the file with `pread()` |
+| Memory Map     | `mmap()`                 | `mmap()` copies the file with `pread()`; shared mappings write their changes back with `pwrite()` |
 | Read Directory | `getdents()`             | Offset-based iteration via cached directory listing                                        |
 | Mkdir          | `mkdirat()`              | Creates directory on host                                                                  |
 | Rmdir          | `unlinkat(AT_REMOVEDIR)` | Removes empty directory on host                                                            |

@@ -5,10 +5,16 @@
 // Imports
 //==================================================================================================
 
-use crate::sys::mman::syscalls::validate_mapped_lock_range;
+use crate::sys::mman::syscalls::{
+    file::write_back,
+    validate_mapped_lock_range,
+};
 use ::sys::{
     error::Error,
-    mm::VirtualAddress,
+    mm::{
+        Address,
+        VirtualAddress,
+    },
 };
 
 //==================================================================================================
@@ -18,12 +24,9 @@ use ::sys::{
 ///
 /// # Description
 ///
-/// Synchronizes a mapped address range with its backing store.
-///
-/// Nanvix backs every mapping with anonymous physical memory and never caches mapped pages in a
-/// separate store, so the in-memory contents are always the authoritative copy. Synchronizing a
-/// range therefore has nothing to write back, and this function only validates that the requested
-/// range is currently mapped.
+/// Synchronizes a mapped address range with its backing store: the changes of the pages of shared
+/// mappings of files in the range are written back to their files. Other mappings are anonymous
+/// memory, which has no backing store.
 ///
 /// # Parameters
 ///
@@ -32,8 +35,10 @@ use ::sys::{
 ///
 /// # Returns
 ///
-/// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+/// Upon successful completion, empty is returned. Upon failure, an error is returned instead: an
+/// error of the validation of the range, or the first error of writing back the changes.
 ///
 pub fn msync(addr: VirtualAddress, length: usize) -> Result<(), Error> {
-    validate_mapped_lock_range("msync", addr, length)
+    validate_mapped_lock_range("msync", addr, length)?;
+    write_back(addr, VirtualAddress::from_raw_value(addr.into_raw_value() + length))
 }
