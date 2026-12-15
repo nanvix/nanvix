@@ -105,8 +105,8 @@ const READ_CHUNK_SIZE: usize = 1 << 20;
 ///   rounded up, or the mapping is shared, and `fd` is open for writing.
 /// - [`ErrorCode::ValueOverflow`]: The mapping ends past the largest offset of a file.
 /// - [`ErrorCode::BadFile`]: `fd` is not an open descriptor.
-/// - [`ErrorCode::NoSuchDevice`]: `fd` does not refer to a regular file, or to one that positional
-///   reads do not reach, such as those of hostfs.
+/// - [`ErrorCode::NoSuchDevice`]: `fd` does not refer to a regular file, or the file ended before
+///   the size that `fstat()` reported for it, as when it shrank while it was read.
 /// - [`ErrorCode::PermissionDenied`]: `fd` is not open for reading, or the mapping is shared and
 ///   writable, and `fd` is not open for writing.
 /// - Any error of `mmap()`, `pread()`, or `mprotect()`.
@@ -239,8 +239,7 @@ fn check_file(
 /// # Errors
 ///
 /// - [`ErrorCode::NoSuchDevice`]: The file ended before the size that it had when this function
-///   started, as positional reads report for the files of a file system that they do not reach,
-///   such as hostfs.
+///   started, as when it shrank meanwhile.
 /// - Any error of `fstat()` or `pread()`.
 ///
 fn read_file(
@@ -254,8 +253,9 @@ fn read_file(
     let buffer: &mut [u8] =
         unsafe { slice::from_raw_parts_mut(base.into_raw_value() as *mut u8, length) };
 
-    // The bytes of the file up to its current size are expected, so that a file system that reports
-    // the end of the file at once, rather than reading it, is not mistaken for an empty file.
+    // The bytes of the file up to its current size are expected, so that a read that ends early,
+    // as when the file shrinks meanwhile, fails the mapping rather than leaving zeros in place of
+    // bytes that the file had.
     let mut status: sys_stat::stat = sys_stat::stat::default();
     crate::sys::stat::fstat(fd, &mut status)?;
     let expected: usize = usize::try_from(status.st_size.saturating_sub(offset).max(0))

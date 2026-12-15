@@ -627,12 +627,18 @@ pub(crate) fn handle_ipc_message(
         // Partial read/write: inline data in message payload.
         //==========================================================================================
         SystemCallMessageKind::PartialReadRequest => {
-            let response: Message = handler::handle_pread(source_tid, syscall_msg);
-            response_context.send(&response);
+            if let Some(response) =
+                handler::handle_pread_with_hostfs(response_context, syscall_msg, pending)
+            {
+                response_context.send(&response);
+            }
         },
         SystemCallMessageKind::PartialWriteRequest => {
-            let response: Message = handler::handle_pwrite(source_tid, syscall_msg);
-            response_context.send(&response);
+            if let Some(response) =
+                handler::handle_pwrite_with_hostfs(response_context, syscall_msg, pending)
+            {
+                response_context.send(&response);
+            }
         },
 
         //==========================================================================================

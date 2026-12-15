@@ -208,6 +208,7 @@ The following file operations are supported on hostfs-mounted paths (`/mnt/...`)
 | Statistics     | `statvfs()`/`fstatvfs()` | Block counts of the host volume; file-node counts on Unix hosts, zero on Windows hosts     |
 | Truncate       | `ftruncate()`            | Truncates to specified length; rejected on directories                                     |
 | Sync           | `fsync()`                | Flushes host-side file buffers                                                             |
+| Memory Map     | `mmap()`                 | Private mappings, and shared ones of a descriptor not open for writing: `mmap()` copies the file with `pread()` |
 | Read Directory | `getdents()`             | Offset-based iteration via cached directory listing                                        |
 | Mkdir          | `mkdirat()`              | Creates directory on host                                                                  |
 | Rmdir          | `unlinkat(AT_REMOVEDIR)` | Removes empty directory on host                                                            |
@@ -315,8 +316,9 @@ that exercises the full hostfs feature set in standalone mode. It is structured 
 
 1. **Mount lifecycle** — mount, double-mount rejection, umount, double-umount rejection, re-mount.
 2. **Filesystem operations** — mkdir/rmdir, create/unlink, rename on `/mnt` paths.
-3. **File operations** — write/read, seek (from start/end), fstat (size verification),
-   ftruncate, fsync on `/mnt` paths.
+3. **File operations** — write/read, positional reads and writes (`pread()`/`pwrite()`, which leave
+   the file offset unchanged), seek (from start/end), fstat (size verification), ftruncate, fsync,
+   and private mappings (`mmap()`) on `/mnt` paths.
 4. **Cross-filesystem consistency** — performs identical operations on both RAMFS and hostfs,
    verifying that results and error codes are consistent.
 

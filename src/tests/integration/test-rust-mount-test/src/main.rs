@@ -34,8 +34,9 @@ mod delayed_read;
 mod dirfd_reject;
 mod file_ops;
 mod fs_ops;
-mod mmap_reject;
+mod mmap_host;
 mod mount_lifecycle;
+mod positional_io;
 mod readdir_ops;
 mod stdio_reuse;
 mod symlink_ops;
@@ -68,6 +69,9 @@ pub fn main() -> Result<(), Error> {
     // Phase 3.1: A delayed HostFS bulk pull fails without blocking vfsd or advancing the offset.
     delayed_read::test()?;
 
+    // Phase 3.2: Positional reads and writes (pread, pwrite) leave the file offset unchanged.
+    positional_io::test()?;
+
     // Phase 3.5: Symbolic link operations (symlink, readlink, lstat).
     symlink_ops::test()?;
 
@@ -80,8 +84,8 @@ pub fn main() -> Result<(), Error> {
     // Phase 3.8: Standard descriptor close/reuse semantics under the flat namespace.
     stdio_reuse::test()?;
 
-    // Phase 3.9: Mapping a host-mounted file fails, rather than mapping zeros.
-    mmap_reject::test()?;
+    // Phase 3.9: Mapping a host-mounted file privately (mmap) copies its bytes.
+    mmap_host::test()?;
 
     // Phase 4: Cross-filesystem consistency tests (RAMFS vs HostFS).
     cross_fs::test()?;
