@@ -6,9 +6,11 @@
 //==================================================================================================
 
 use crate::manager::{
+    LogLevel,
     ProcessManager,
     Runtime,
 };
+use ::core::fmt;
 use ::sys::{
     error::Error,
     event::{
@@ -27,7 +29,8 @@ use ::sys::{
 // Structures
 //==================================================================================================
 
-/// Runtime that carries out the side effects of the process-management core through kernel calls.
+/// Runtime that carries out the side effects of the process-management core through kernel calls,
+/// and logs its diagnostics to the guest logger.
 struct KernelRuntime;
 
 ///
@@ -35,7 +38,7 @@ struct KernelRuntime;
 ///
 /// Process manager daemon. It is the runtime adapter of the process-management core: it holds the
 /// kernel resources of the daemon, receives IPC messages and kernel events and hands them to the
-/// core, and carries out the side effects of the core through kernel calls.
+/// core, and carries out the side effects of the core through kernel calls and the guest logger.
 ///
 pub struct ProcessDaemon {
     /// Process-management core.
@@ -57,6 +60,15 @@ impl Runtime for KernelRuntime {
 
     fn add_children_cpu_time(&self, pid: ProcessIdentifier, cpu_time_ns: u64) -> Result<(), Error> {
         ::sys::kcall::pm::__kcall_add_children_cputime(pid, cpu_time_ns)
+    }
+
+    fn log(&self, level: LogLevel, args: fmt::Arguments<'_>) {
+        match level {
+            LogLevel::Debug => ::syslog::debug!("{args}"),
+            LogLevel::Info => ::syslog::info!("{args}"),
+            LogLevel::Warn => ::syslog::warn!("{args}"),
+            LogLevel::Error => ::syslog::error!("{args}"),
+        }
     }
 }
 

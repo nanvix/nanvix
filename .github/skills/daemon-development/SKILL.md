@@ -30,6 +30,12 @@ events/messages.
 
 ### Process Daemon (`procd`)
 
+- Runs the process-management core of `proc` (`ProcessManager`, in `src/libs/proc/src/manager/`),
+  which owns the process records, pending requests, and wait queues, and requests every side effect
+  (message sends, signal posts, CPU time additions, and diagnostics) from an injected `Runtime`.
+  `ProcessDaemon` (`src/libs/proc/src/daemon.rs`) is the thin adapter that receives the messages and
+  implements the runtime with kernel calls and the guest logger. The unit tests drive the core on
+  the host with a runtime that records the effects.
 - Owns the kernel's scheduling events, which are process and thread lifecycle events: process
   creation, thread termination, and process termination, delivered in production order.
 - Handles IPC-based process management requests, such as `waitpid()`, and drops the waits of a

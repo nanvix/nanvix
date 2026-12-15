@@ -28,7 +28,9 @@ Libraries with unit tests are listed in
 Every guest daemon (`ALL_GUEST_DAEMONS`) also builds for the host, without its guest runtime, to run
 its unit tests (`test-guest-daemons`). Kernel calls fault on the host: compile a function that makes
 one only outside tests (`#[cfg(not(test))]`) and import a double from the test module
-(`#[cfg(test)] use self::tests::<name>;`), as `src/daemons/vfsd/src/pending.rs` does.
+(`#[cfg(test)] use self::tests::<name>;`), as `src/daemons/vfsd/src/pending.rs` does. Logic that
+makes many kernel calls can request them from an injected runtime instead, as the process-management
+core of `proc` does (`src/libs/proc/src/manager/runtime.rs`).
 
 ### Integration Tests (Guest — Rust)
 

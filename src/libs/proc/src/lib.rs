@@ -27,8 +27,6 @@ pub mod identity;
 
 #[cfg(any(feature = "daemon", test))]
 extern crate alloc;
-#[cfg(all(test, not(any(feature = "daemon", feature = "syscall"))))]
-extern crate log as syslog;
 
 //==================================================================================================
 // Constants

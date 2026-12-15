@@ -6,7 +6,10 @@ use crate::{
     KillResponseMessage,
     WaitResponseMessage,
 };
-use ::core::cell::RefCell;
+use ::core::{
+    cell::RefCell,
+    fmt,
+};
 use ::sys::{
     pm::SIGTERM,
     ExitStatus,
@@ -23,6 +26,8 @@ struct TestRuntime {
     signals: RefCell<Vec<(ProcessIdentifier, i32)>>,
     /// Receivers whose thread is gone.
     gone: RefCell<Vec<MessageReceiver>>,
+    /// Diagnostics reported, in order.
+    diagnostics: RefCell<Vec<(LogLevel, String)>>,
 }
 
 impl Runtime for TestRuntime {
@@ -47,6 +52,12 @@ impl Runtime for TestRuntime {
     fn add_children_cpu_time(&self, pid: ProcessIdentifier, cpu_time_ns: u64) -> Result<(), Error> {
         self.cpu_time_added.borrow_mut().push((pid, cpu_time_ns));
         Ok(())
+    }
+
+    fn log(&self, level: LogLevel, args: fmt::Arguments<'_>) {
+        self.diagnostics
+            .borrow_mut()
+            .push((level, args.to_string()));
     }
 }
 
@@ -257,7 +268,7 @@ fn normal_mode_rejects_forged_process_creation_message() {
     );
     let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[]);
 
-    let error: Error = parse_lifecycle_message(&message)
+    let error: Error = parse_lifecycle_message(&daemon.runtime, &message)
         .expect_err("non-kernel lifecycle message should be rejected");
     let status: Option<i32> = daemon.handle_message(message);
 
@@ -382,7 +393,7 @@ fn normal_mode_cleans_terminated_thread_waiters() {
         response_context: other_process_context,
     });
 
-    let parsed: Option<LifecycleMessage> = parse_lifecycle_message(&message)
+    let parsed: Option<LifecycleMessage> = parse_lifecycle_message(&daemon.runtime, &message)
         .expect("kernel thread termination message should be decoded");
     let status: Option<i32> = daemon.handle_message(message);
 
@@ -426,7 +437,7 @@ fn normal_mode_rejects_forged_thread_termination_message() {
         response_context: context,
     });
 
-    let error: Error = parse_lifecycle_message(&message)
+    let error: Error = parse_lifecycle_message(&daemon.runtime, &message)
         .expect_err("non-kernel lifecycle message should be rejected");
     let status: Option<i32> = daemon.handle_message(message);
 
@@ -552,7 +563,7 @@ fn shutdown_mode_rejects_forged_process_termination_message() {
     let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
 
-    let error: Error = parse_lifecycle_message(&message)
+    let error: Error = parse_lifecycle_message(&daemon.runtime, &message)
         .expect_err("non-kernel lifecycle message should be rejected");
     daemon.handle_shutdown_message(&message);
 
@@ -633,7 +644,7 @@ fn shutdown_mode_ignores_unrelated_message() {
     let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
 
-    let parsed: Option<LifecycleMessage> = parse_lifecycle_message(&message)
+    let parsed: Option<LifecycleMessage> = parse_lifecycle_message(&daemon.runtime, &message)
         .expect("unrelated message should not fail lifecycle parsing");
     daemon.handle_shutdown_message(&message);
 
@@ -1704,4 +1715,38 @@ fn shutdown_completes_once_every_system_daemon_terminates() {
     ));
 
     assert!(daemon.is_shutdown_complete(), "shutdown should complete once the daemon terminates");
+}
+
+#[test]
+fn forged_exec_ack_is_dropped_and_reported_as_warning() {
+    let process: ProcessIdentifier = ProcessIdentifier::from(10);
+    let forger: ProcessIdentifier = ProcessIdentifier::from(11);
+    let request_id: RequestIdentifier = RequestIdentifier::from_raw(7);
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
+        (process, Some(process_identity(1000))),
+        (forger, Some(process_identity(1000))),
+    ]);
+    daemon.pending_execs.push(PendingExec {
+        process,
+        request_id,
+        response_context: response_context(process),
+    });
+
+    let ack: Message = message::exec_ack(
+        forger,
+        ProcessIdentifier::PROCD,
+        process,
+        ExecAckMessage::STATUS_SUCCESS,
+    )
+    .expect("exec acknowledgement");
+    daemon.handle_message(sent_by(ack, forger, ThreadIdentifier::from(21), request_id));
+
+    let diagnostics: Vec<(LogLevel, String)> = daemon.runtime.diagnostics.borrow().clone();
+    let warnings: usize = diagnostics
+        .iter()
+        .filter(|(level, _)| *level == LogLevel::Warn)
+        .count();
+    assert_eq!(daemon.pending_execs.len(), 1, "a forged acknowledgement should not release");
+    assert!(sent_messages(&daemon).is_empty(), "a forged acknowledgement should not be answered");
+    assert_eq!(warnings, 1, "the forgery should be reported as a warning: {diagnostics:?}");
 }
