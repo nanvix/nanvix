@@ -5,9 +5,12 @@
 // Imports
 //==================================================================================================
 
-use ::sys::error::{
-    Error,
-    ErrorCode,
+use ::sys::{
+    error::{
+        Error,
+        ErrorCode,
+    },
+    time::SystemTime,
 };
 use ::sysapi::{
     ffi::{
@@ -146,4 +149,89 @@ pub fn sem_wait(sem: &mut sem_t) -> Result<(), Error> {
     sem.count -= 1;
 
     super::pthread_mutex_unlock(&mut sem.lock)
+}
+
+///
+/// # Description
+///
+/// Locks a semaphore like [`sem_wait`], but fails once the real-time clock reaches `abstime`.
+///
+/// # Parameters
+///
+/// - `sem`: Semaphore to lock.
+/// - `abstime`: Absolute time at which the wait times out.
+///
+/// # Returns
+///
+/// Upon success, an empty result is returned. Upon failure, an error is returned instead.
+///
+pub fn sem_timedwait(sem: &mut sem_t, abstime: SystemTime) -> Result<(), Error> {
+    // Kernel calls take the seconds of a deadline in 32 bits, and no clock reaches a later one.
+    let deadline: Option<SystemTime> =
+        (abstime.seconds() <= u64::from(u32::MAX)).then_some(abstime);
+    super::pthread_mutex_timedlock(&mut sem.lock, deadline)?;
+
+    // Wait until the semaphore value is positive, or until the wait times out.
+    while sem.count == 0 {
+        if let Err(error) = super::pthread_cond_timedwait(&sem.cond, &sem.lock, deadline) {
+            // The kernel takes the mutex back even on errors. Take the semaphore if a post woke
+            // this thread up before the error, so that the post is not lost for other waiters.
+            if sem.count > 0 {
+                break;
+            }
+            let _ = super::pthread_mutex_unlock(&mut sem.lock);
+            return Err(error);
+        }
+    }
+
+    // Acquire the semaphore.
+    sem.count -= 1;
+
+    super::pthread_mutex_unlock(&mut sem.lock)
+}
+
+///
+/// # Description
+///
+/// Locks a semaphore if its value is positive, without blocking.
+///
+/// # Parameters
+///
+/// - `sem`: Semaphore to lock.
+///
+/// # Returns
+///
+/// Upon success, an empty result is returned. Upon failure, an error is returned instead.
+///
+pub fn sem_trywait(sem: &mut sem_t) -> Result<(), Error> {
+    super::pthread_mutex_lock(&mut sem.lock)?;
+    let result: Result<(), Error> = if sem.count > 0 {
+        sem.count -= 1;
+        Ok(())
+    } else {
+        Err(Error::new(ErrorCode::TryAgain, "semaphore is locked"))
+    };
+    super::pthread_mutex_unlock(&mut sem.lock)?;
+    result
+}
+
+///
+/// # Description
+///
+/// Returns the value of a semaphore.
+///
+/// # Parameters
+///
+/// - `sem`: Semaphore to query.
+///
+/// # Returns
+///
+/// Upon success, the value of the semaphore is returned. Upon failure, an error is returned
+/// instead.
+///
+pub fn sem_getvalue(sem: &mut sem_t) -> Result<c_int, Error> {
+    super::pthread_mutex_lock(&mut sem.lock)?;
+    let value: c_int = sem.count;
+    super::pthread_mutex_unlock(&mut sem.lock)?;
+    Ok(value)
 }

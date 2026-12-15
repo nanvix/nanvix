@@ -69,6 +69,7 @@ ALL_POSIX_TESTS := \
 	test-c-pthread-atfork \
 	test-c-pthread-kill \
 	test-c-regex \
+	test-c-semaphore \
 	test-c-send \
 	test-c-setjmp \
 	test-c-signal-exec \

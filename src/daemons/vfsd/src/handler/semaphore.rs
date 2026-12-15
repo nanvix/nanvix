@@ -212,3 +212,10 @@ fn fail_orphans(orphans: Vec<SemaphoreWaiter>) {
 fn context(waiter: SemaphoreWaiter) -> ResponseContext {
     ResponseContext::new(MessageSender::new(waiter.pid, waiter.tid), waiter.request_id)
 }
+
+//==================================================================================================
+// Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

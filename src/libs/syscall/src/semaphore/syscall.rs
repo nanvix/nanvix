@@ -345,3 +345,21 @@ fn parse_response(response: &Message, expected: SystemCallMessageKind) -> Result
     }
     Ok(SemaphoreResponse::from_bytes(message.payload).value())
 }
+
+/// Decrements the named semaphore `sem` if its value is positive.
+///
+/// # Errors
+///
+/// - [`ErrorCode::TryAgain`]: The value of the semaphore is zero.
+pub fn sem_trywait(sem: *const sem_t) -> Result<(), Error> {
+    let kind: SystemCallMessageKind = SystemCallMessageKind::SemaphoreTryWaitRequest;
+    call(kind, sem, SystemCallMessageKind::SemaphoreTryWaitResponse).map(|_| ())
+}
+
+/// Returns the value of the named semaphore `sem`.
+pub fn sem_getvalue(sem: *const sem_t) -> Result<c_int, Error> {
+    let kind: SystemCallMessageKind = SystemCallMessageKind::SemaphoreGetValueRequest;
+    let value: u64 = call(kind, sem, SystemCallMessageKind::SemaphoreGetValueResponse)?;
+    c_int::try_from(value)
+        .map_err(|_| Error::new(ErrorCode::InvalidMessage, "semaphore value is out of range"))
+}
