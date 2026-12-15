@@ -74,6 +74,9 @@ pub mod unistd;
 /// Execution scheduling.
 pub mod sched;
 
+/// Named semaphores.
+pub mod semaphore;
+
 /// Signals.
 pub mod signal;
 
@@ -413,6 +416,26 @@ pub enum SystemCallMessageKind {
     HostFsStatVfsResponse = 195,
     /// File-node continuation of a successful hostfs file-system statistics response.
     HostFsStatVfsFilesResponse = 196,
+    /// Multi-part request of `sem_open()`.
+    SemaphoreOpenRequestPart = 197,
+    SemaphoreOpenResponse = 198,
+    SemaphoreCloseRequest = 199,
+    SemaphoreCloseResponse = 200,
+    /// Multi-part request of `sem_unlink()`.
+    SemaphoreUnlinkRequestPart = 201,
+    SemaphoreUnlinkResponse = 202,
+    SemaphorePostRequest = 203,
+    SemaphorePostResponse = 204,
+    /// Request of `sem_wait()`, which vfsd answers once the caller acquires the semaphore.
+    SemaphoreWaitRequest = 205,
+    SemaphoreWaitResponse = 206,
+    SemaphoreTryWaitRequest = 207,
+    SemaphoreTryWaitResponse = 208,
+    SemaphoreGetValueRequest = 209,
+    SemaphoreGetValueResponse = 210,
+    /// Request to cancel a `SemaphoreWaitRequest` that a signal or a timeout interrupted.
+    SemaphoreWaitCancelRequest = 211,
+    SemaphoreWaitCancelResponse = 212,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -628,6 +651,22 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == HostFsStatVfsRequestPart as u16 => Ok(HostFsStatVfsRequestPart),
             x if x == HostFsStatVfsResponse as u16 => Ok(HostFsStatVfsResponse),
             x if x == HostFsStatVfsFilesResponse as u16 => Ok(HostFsStatVfsFilesResponse),
+            x if x == SemaphoreOpenRequestPart as u16 => Ok(SemaphoreOpenRequestPart),
+            x if x == SemaphoreOpenResponse as u16 => Ok(SemaphoreOpenResponse),
+            x if x == SemaphoreCloseRequest as u16 => Ok(SemaphoreCloseRequest),
+            x if x == SemaphoreCloseResponse as u16 => Ok(SemaphoreCloseResponse),
+            x if x == SemaphoreUnlinkRequestPart as u16 => Ok(SemaphoreUnlinkRequestPart),
+            x if x == SemaphoreUnlinkResponse as u16 => Ok(SemaphoreUnlinkResponse),
+            x if x == SemaphorePostRequest as u16 => Ok(SemaphorePostRequest),
+            x if x == SemaphorePostResponse as u16 => Ok(SemaphorePostResponse),
+            x if x == SemaphoreWaitRequest as u16 => Ok(SemaphoreWaitRequest),
+            x if x == SemaphoreWaitResponse as u16 => Ok(SemaphoreWaitResponse),
+            x if x == SemaphoreTryWaitRequest as u16 => Ok(SemaphoreTryWaitRequest),
+            x if x == SemaphoreTryWaitResponse as u16 => Ok(SemaphoreTryWaitResponse),
+            x if x == SemaphoreGetValueRequest as u16 => Ok(SemaphoreGetValueRequest),
+            x if x == SemaphoreGetValueResponse as u16 => Ok(SemaphoreGetValueResponse),
+            x if x == SemaphoreWaitCancelRequest as u16 => Ok(SemaphoreWaitCancelRequest),
+            x if x == SemaphoreWaitCancelResponse as u16 => Ok(SemaphoreWaitCancelResponse),
             _ => Err(()),
         }
     }

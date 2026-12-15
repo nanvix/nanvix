@@ -72,6 +72,9 @@ pub const SSIZE_MAX: c_ssize_t = 0x7fffffff;
 /// Maximum number of data keys that can be created by a process.
 pub const PTHREAD_KEYS_MAX: usize = _POSIX_THREAD_KEYS_MAX;
 
+/// Maximum value of a semaphore.
+pub const SEM_VALUE_MAX: c_int = 0x7fffffff;
+
 /// Maximum number of timers per process.
 pub const TIMER_MAX: usize = 32;
 

@@ -95,6 +95,9 @@ pub mod path;
 /// In-memory pipe buffers for POSIX unnamed pipes.
 pub mod pipe;
 
+/// Namespace of POSIX named semaphores.
+pub mod semaphore;
+
 /// Global VFS state management.
 pub mod state;
 
