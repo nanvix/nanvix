@@ -43,6 +43,20 @@
  *      mapped segments released, one kernel call per page, so a child may be duplicated while
  *      the tail is half unmapped. The main thread forks children that grow the mapping back over
  *      its tail, which needs all the pages and addresses of the tail, and write to each page.
+ *  10. A thread looks up, sets, and removes environment variables back to back, in an environment
+ *      that holds many variables, which keeps the locks of the environment busy. The main thread
+ *      forks children that do the same once, as a child reads the environment before execv().
+ *  11. A thread registers a C++ destructor with __cxa_atexit() and runs it with __cxa_finalize()
+ *      back to back, next to many other registrations, which keeps the registry of the handlers of
+ *      atexit() busy. The main thread forks children that do the same once and call exit(), which
+ *      runs the handlers that they inherited.
+ *  12. A thread fails to open a library with an invalid mode and takes the error with dlerror()
+ *      back to back, which keeps the state of dlerror() busy. The main thread forks children that
+ *      do the same once.
+ *  13. A thread runs the operations of cases 10 and 11 and takes the state of dlerror() back to
+ *      back, and the main thread sends it signals whose handler forks a child, as in case 3. The
+ *      handler must not run while its thread holds a lock of the environment, of the registry of
+ *      atexit(), or of dlerror().
  *
  * Every wait is bounded, so that a regression fails instead of hanging: children are polled with
  * waitpid(WNOHANG) until a deadline and killed if they hang, and alarm() bounds the whole run. The
@@ -58,6 +72,7 @@
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -106,6 +121,9 @@
 #define CHILD_ENTROPY_FAILED 6        /* getentropy() failed. */
 #define CHILD_MUNMAP_FAILED 7         /* munmap() failed. */
 #define CHILD_MREMAP_FAILED 8         /* mremap() could not grow a mapping in place. */
+#define CHILD_ENVIRONMENT_FAILED 9    /* setenv(), getenv() or unsetenv() failed. */
+#define CHILD_ATEXIT_FAILED 10        /* __cxa_atexit() failed. */
+#define CHILD_DLERROR_FAILED 11       /* dlerror() did not report a failed dlopen(). */
 
 /* Shared library that case 6 opens, and a symbol that it defines. */
 #define LIBRARY_PATH "lib/libmul.so"
@@ -113,6 +131,24 @@
 
 /* Number of random bytes that the operation of case 7 requests. */
 #define ENTROPY_LENGTH 256
+
+/* Number of variables that case 10 adds to the environment, so that each operation scans them. */
+#define ENVIRONMENT_VARIABLES 256
+
+/* Variable that the operation of case 10 sets, reads, and removes. */
+#define BUSY_VARIABLE "FORK_LOCKS_BUSY"
+
+/* Variable that the operation of case 10 looks up, and that is never set. */
+#define MISSING_VARIABLE "FORK_LOCKS_MISSING"
+
+/* Number of destructors that case 11 registers beforehand, so that each finalization scans them. */
+#define ATEXIT_FILLERS 16
+
+/* Registers a destructor to run at exit, or once its shared object is finalized. */
+extern int __cxa_atexit(void (*destructor)(void *), void *argument, void *dso_handle);
+
+/* Runs the destructors registered for a shared object, or all of them if it is null. */
+extern void __cxa_finalize(void *dso_handle);
 
 /* Number of the case that runs. */
 static volatile sig_atomic_t current_case;
@@ -126,16 +162,20 @@ static atomic_uint busy_iterations;
 /* Whether an operation of the busy thread failed. */
 static atomic_int busy_thread_failed;
 
-/* Operation that the busy thread of cases 4 to 8 runs back to back. */
+/* Operation that the busy thread of cases 4 to 8 and 10 to 13 runs back to back. */
 static int (*busy_operation)(void);
 
 /* Mutex that the busy thread of case 8 locks. */
 static pthread_mutex_t busy_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-/* Number of signals that the handler of cases 3 and 8 served. */
+/* Objects whose addresses identify the destructors that case 11 registers, as DSO handles do. */
+static char filler_object;
+static char busy_object;
+
+/* Number of signals that the handler of cases 3, 8 and 13 served. */
 static atomic_uint signals_handled;
 
-/* First failure that the handler of cases 3 and 8 met, or zero. */
+/* First failure that the handler of cases 3, 8 and 13 met, or zero. */
 static atomic_int handler_failure;
 
 /* Number of children that the handler forked. */
@@ -395,6 +435,66 @@ static int fill_entropy_and_lock(void)
     return (fill_entropy());
 }
 
+/* Looks up, sets, and removes environment variables, which takes the locks of the environment. */
+static int use_environment(void)
+{
+    if ((getenv(MISSING_VARIABLE) != NULL) || (setenv(BUSY_VARIABLE, "busy", 1) != 0)) {
+        return (CHILD_ENVIRONMENT_FAILED);
+    }
+    const char *value = getenv(BUSY_VARIABLE);
+    if ((value == NULL) || (unsetenv(BUSY_VARIABLE) != 0)) {
+        return (CHILD_ENVIRONMENT_FAILED);
+    }
+    return (0);
+}
+
+/* Destructor that the operations of case 11 register, which does nothing. */
+static void ignore_at_exit(void *argument)
+{
+    (void)argument;
+}
+
+/* Registers a destructor and runs it, which takes the registry of the handlers of atexit(). */
+static int register_and_finalize(void)
+{
+    if (__cxa_atexit(ignore_at_exit, NULL, &busy_object) != 0) {
+        return (CHILD_ATEXIT_FAILED);
+    }
+    __cxa_finalize(&busy_object);
+    return (0);
+}
+
+/* Registers a destructor and runs it, and exits, which runs the inherited handlers. In a child. */
+static int register_finalize_and_exit(void)
+{
+    exit(register_and_finalize());
+}
+
+/* Fails to open a library, and takes the error, which takes the state of dlerror(). */
+static int report_library_error(void)
+{
+    /* A mode without RTLD_LAZY, RTLD_NOW, or RTLD_GLOBAL is invalid. */
+    if ((dlopen(LIBRARY_PATH, 0) != NULL) || (dlerror() == NULL)) {
+        return (CHILD_DLERROR_FAILED);
+    }
+    return (0);
+}
+
+/*
+ * Runs the operations of cases 10 and 11, and takes the state of dlerror(). It uses the heap only
+ * inside these locks, which block signals: the heap does not, so a handler that forks while its
+ * thread holds the heap cannot succeed.
+ */
+static int use_libc_state(void)
+{
+    int failure = use_environment();
+    if (failure == 0) {
+        failure = register_and_finalize();
+    }
+    (void)dlerror();
+    return (failure);
+}
+
 /* Runs the busy operation back to back, which keeps the locks that it takes busy. */
 static void *churn(void *argument)
 {
@@ -644,7 +744,69 @@ static int test_unmapping(void)
     return ((failure != 0) ? failure : stopped);
 }
 
-/* Forks a child that exits at once, and waits for it. Handles the signals of cases 3 and 8. */
+/* Returns the name of a variable that case 10 adds to the environment. */
+static const char *filler_variable(int index)
+{
+    static char name[32];
+    (void)snprintf(name, sizeof(name), "FORK_LOCKS_FILLER_%d", index);
+    return (name);
+}
+
+/*
+ * Case 10: forks children that use the environment while a thread uses it. Many variables are added
+ * to the environment first, so that each operation of the thread holds its locks for long.
+ */
+static int test_environment(void)
+{
+    for (int i = 0; i < ENVIRONMENT_VARIABLES; i++) {
+        if (setenv(filler_variable(i), "filler", 1) != 0) {
+            report("setenv() failed (index=%d, errno=%d)\n", i, errno);
+            return (FAILURE_SETUP);
+        }
+    }
+    int failure = fork_while_busy(use_environment);
+    for (int i = 0; i < ENVIRONMENT_VARIABLES; i++) {
+        if ((unsetenv(filler_variable(i)) != 0) && (failure == 0)) {
+            report("unsetenv() failed (index=%d, errno=%d)\n", i, errno);
+            failure = FAILURE_SETUP;
+        }
+    }
+    return (failure);
+}
+
+/*
+ * Case 11: forks children that register and run a destructor, and exit, while a thread registers
+ * and runs destructors. Other destructors are registered first, so that each finalization of the
+ * thread scans them while it holds the registry.
+ */
+static int test_atexit(void)
+{
+    for (int i = 0; i < ATEXIT_FILLERS; i++) {
+        if (__cxa_atexit(ignore_at_exit, NULL, &filler_object) != 0) {
+            report("__cxa_atexit() failed (index=%d)\n", i);
+            __cxa_finalize(&filler_object);
+            return (FAILURE_SETUP);
+        }
+    }
+    pthread_t thread;
+    busy_operation = register_and_finalize;
+    int failure = start_busy_thread(&thread, churn, NULL);
+    if (failure == 0) {
+        failure = fork_children(register_finalize_and_exit);
+        int stopped = stop_busy_thread_and_join(thread);
+        failure = (failure != 0) ? failure : stopped;
+    }
+    __cxa_finalize(&filler_object);
+    return (failure);
+}
+
+/* Case 12: forks children that fail to open a library while a thread fails to open it. */
+static int test_dlerror(void)
+{
+    return (fork_while_busy(report_library_error));
+}
+
+/* Forks a child that exits at once, and waits for it. Handles the signals of cases 3, 8 and 13. */
 static void fork_in_handler(int signum)
 {
     (void)signum;
@@ -752,10 +914,10 @@ static int test_fork_in_handler(void)
 }
 
 /*
- * Case 8: a signal handler forks while its thread fills buffers with getentropy() and locks a
- * mutex. If the handler hangs, its thread keeps the locks of fork(), so the run is aborted.
+ * Sends signals whose handler forks a child to a thread that runs an operation back to back. If the
+ * handler hangs, its thread keeps the locks of fork(), so the run is aborted.
  */
-static int test_fork_in_handler_registries(void)
+static int fork_in_handler_while_busy(int (*operation)(void))
 {
     struct sigaction action = {0};
     action.sa_handler = fork_in_handler;
@@ -765,7 +927,7 @@ static int test_fork_in_handler_registries(void)
     }
 
     pthread_t thread;
-    busy_operation = fill_entropy_and_lock;
+    busy_operation = operation;
     int failure = start_busy_thread(&thread, churn, NULL);
     if (failure != 0) {
         return (failure);
@@ -785,6 +947,25 @@ static int test_fork_in_handler_registries(void)
                atomic_load(&busy_iterations));
     }
     return ((failure != 0) ? failure : stopped);
+}
+
+/*
+ * Case 8: a signal handler forks while its thread fills buffers with getentropy() and locks a
+ * mutex. If the handler hangs, its thread keeps the locks of fork(), so the run is aborted.
+ */
+static int test_fork_in_handler_registries(void)
+{
+    return (fork_in_handler_while_busy(fill_entropy_and_lock));
+}
+
+/*
+ * Case 13: a signal handler forks while its thread uses the environment, the registry of the
+ * handlers of atexit(), and the state of dlerror(). If the handler hangs, its thread keeps the
+ * locks of fork(), so the run is aborted.
+ */
+static int test_fork_in_handler_libc(void)
+{
+    return (fork_in_handler_while_busy(use_libc_state));
 }
 
 /* Runs a case, reports its outcome, and returns the exit status of the run so far. */
@@ -823,10 +1004,14 @@ int main(void)
     status = run_case(6, "dynamic loader", test_dynamic_loader, status);
     status = run_case(7, "getentropy", test_entropy, status);
     status = run_case(9, "unmapping", test_unmapping, status);
+    status = run_case(10, "environment", test_environment, status);
+    status = run_case(11, "atexit", test_atexit, status);
+    status = run_case(12, "dlerror", test_dlerror, status);
     /* Run last: a handler that hangs keeps the locks of fork(), so it aborts the run. */
     status = run_case(3, "fork in signal handler", test_fork_in_handler, status);
     status = run_case(8, "fork in signal handler, registries", test_fork_in_handler_registries,
                       status);
+    status = run_case(13, "fork in signal handler, C library", test_fork_in_handler_libc, status);
 
     (void)alarm(0);
     if (status != 0) {

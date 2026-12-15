@@ -14,6 +14,7 @@
 
 mod dladdr;
 mod dlclose;
+mod dlerror;
 mod dlopen;
 mod dlsym;
 mod dynlib;
@@ -39,6 +40,10 @@ use ::alloc::{
     string::String,
     sync::Arc,
     vec::Vec,
+};
+use ::core::sync::atomic::{
+    AtomicI32,
+    Ordering,
 };
 use ::elf::{
     StringTable,
@@ -125,6 +130,11 @@ static DLINIT_ONCE: Once = Once::new();
 
 /// Ensures the global-scope `.fini_array` destructors run at most once.
 static GLOBAL_FINI_ONCE: Once = Once::new();
+
+/// Identifier, in the parent, of the thread that forks, which the `prepare` fork handler of the
+/// loader records for its `child` handler while it holds the registry, or a negative value if it
+/// could not be resolved.
+static FORKING_TID: AtomicI32 = AtomicI32::new(-1);
 
 /// Resolves a library filename to a canonical path.
 ///
@@ -543,17 +553,21 @@ pub(super) fn run_global_destructors() {
 ///
 /// Takes the locks of the loader before the calling process is duplicated, in their order: the
 /// registry of libraries, the libraries pinned in the global scope, the libraries pinned for their
-/// fork handlers, the global symbol table, and the search paths. This is the `prepare` fork handler
-/// of the loader. It first completes the initialization of the global symbol table, so that no
-/// initialization is in progress when the process is duplicated.
+/// fork handlers, the global symbol table, the search paths, and the error that `dlerror()`
+/// reports. This is the `prepare` fork handler of the loader. It first completes the initialization
+/// of the global symbol table, so that no initialization is in progress when the process is
+/// duplicated, and records the identifier of the calling thread for [`unlock_in_child()`].
 ///
 pub(crate) fn lock_for_fork() {
     dlinit();
+    let tid: i32 = dlopen::current_tid().unwrap_or(-1);
     fork_handlers::lock_for_fork(&DYNAMIC_LIBRARY_REGISTRY);
+    FORKING_TID.store(tid, Ordering::Relaxed);
     fork_handlers::lock_for_fork(&GLOBAL_PINNED_LIBRARIES);
     fork_handlers::lock_for_fork(&ATFORK_PINNED_LIBRARIES);
     fork_handlers::lock_for_fork(&GLOBAL_SYMBOL_TABLE);
     fork_handlers::lock_for_fork(&LIBRARY_SEARCH_PATHS);
+    fork_handlers::lock_for_fork(&dlerror::DL_LAST_ERROR);
 }
 
 ///
@@ -569,6 +583,7 @@ pub(crate) fn lock_for_fork() {
 pub(crate) unsafe fn unlock_in_parent() {
     // SAFETY: the caller guarantees that `lock_for_fork()` took the locks.
     unsafe {
+        fork_handlers::unlock_after_fork(&dlerror::DL_LAST_ERROR);
         fork_handlers::unlock_after_fork(&LIBRARY_SEARCH_PATHS);
         fork_handlers::unlock_after_fork(&GLOBAL_SYMBOL_TABLE);
         fork_handlers::unlock_after_fork(&ATFORK_PINNED_LIBRARIES);
@@ -583,7 +598,9 @@ pub(crate) unsafe fn unlock_in_parent() {
 /// Releases, in the child, the locks of the loader that [`lock_for_fork()`] took in the parent,
 /// and the lock of each library. This is the `child` fork handler of the loader. While `fork()`
 /// holds the registry, the other threads only read the libraries, so a library that one of them
-/// locked is consistent, and the threads do not exist in the child.
+/// locked is consistent, and the threads do not exist in the child. No thread finishes the
+/// constructors that they were running either, so the child fails to open their libraries (see
+/// [`InitState::forget_other_threads()`](dynlib::InitState::forget_other_threads)).
 ///
 /// # Safety
 ///
@@ -593,15 +610,23 @@ pub(crate) unsafe fn unlock_in_parent() {
 pub(crate) unsafe fn unlock_in_child() {
     // SAFETY: the caller guarantees that `lock_for_fork()` took the locks in the parent.
     unsafe {
+        fork_handlers::unlock_after_fork(&dlerror::DL_LAST_ERROR);
         fork_handlers::unlock_after_fork(&LIBRARY_SEARCH_PATHS);
         fork_handlers::unlock_after_fork(&GLOBAL_SYMBOL_TABLE);
         fork_handlers::unlock_after_fork(&ATFORK_PINNED_LIBRARIES);
         fork_handlers::unlock_after_fork(&GLOBAL_PINNED_LIBRARIES);
         fork_handlers::unlock_after_fork(&DYNAMIC_LIBRARY_REGISTRY);
     }
+    let forking_tid: Option<i32> =
+        Some(FORKING_TID.load(Ordering::Relaxed)).filter(|tid| *tid >= 0);
+    let child_tid: Option<i32> = dlopen::current_tid().ok();
     for library in DYNAMIC_LIBRARY_REGISTRY.lock().values() {
         // SAFETY: the threads that held the lock of the library, if any, do not exist in the child.
         unsafe { library.force_unlock() };
+        library
+            .lock()
+            .init_state()
+            .forget_other_threads(forking_tid, child_tid);
     }
 }
 
@@ -611,6 +636,10 @@ pub(crate) unsafe fn unlock_in_child() {
 
 pub use dladdr::dladdr;
 pub use dlclose::dlclose;
+pub use dlerror::{
+    set_last_error,
+    take_last_error,
+};
 pub use dlopen::dlopen;
 pub use dlsym::dlsym;
 pub use exe_link::{

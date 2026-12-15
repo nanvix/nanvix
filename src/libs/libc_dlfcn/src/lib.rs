@@ -16,14 +16,9 @@ extern crate alloc;
 use ::alloc::string::String;
 use ::core::{
     ffi,
-    ffi::{
-        c_int,
-        CStr,
-    },
-    mem,
+    ffi::c_int,
     ptr,
 };
-use ::spin::Mutex;
 use ::sys::mm::{
     Address,
     VirtualAddress,
@@ -38,50 +33,6 @@ use ::syscall::dlfcn::{
     DlInfo,
 };
 use ::syslog::trace_libcall;
-
-//==================================================================================================
-// DlError
-//==================================================================================================
-
-struct DlError {
-    /// Error message encoded in a C-compatible string.
-    msg: [i8; Self::MAX_ERROR_MSG_LEN],
-    /// Indicates whether an error has occurred.
-    set: bool,
-}
-
-impl DlError {
-    /// Maximum length of an error message (including the terminating null byte).
-    const MAX_ERROR_MSG_LEN: usize = 256;
-
-    /// Creates a new `DlError` instance.
-    const fn new() -> Self {
-        DlError {
-            msg: [0; Self::MAX_ERROR_MSG_LEN],
-            set: false,
-        }
-    }
-
-    /// Sets the error message.
-    fn set(&mut self, msg: &str) {
-        let bytes: &[u8] = msg.as_bytes();
-        let len: usize = bytes.len().min(Self::MAX_ERROR_MSG_LEN - 1);
-        self.msg[..len].copy_from_slice(unsafe { mem::transmute::<&[u8], &[i8]>(&bytes[..len]) });
-        self.msg[len] = b'\0' as i8;
-        self.set = true;
-    }
-
-    /// Takes the error message if any.
-    fn take(&mut self) -> Option<&CStr> {
-        if self.set {
-            self.set = false;
-            let c_str: &CStr = unsafe { ffi::CStr::from_ptr(self.msg.as_ptr()) };
-            Some(c_str)
-        } else {
-            None
-        }
-    }
-}
 
 //==================================================================================================
 // DlOpenMode
@@ -142,13 +93,6 @@ impl DlOpenMode {
 }
 
 //==================================================================================================
-// DlLastError
-//==================================================================================================
-
-/// Holds the last error message not yet retrieved by a call to [`dlerror()`].
-static DL_LAST_ERROR: Mutex<DlError> = Mutex::new(DlError::new());
-
-//==================================================================================================
 // Standalone Functions
 //==================================================================================================
 
@@ -183,7 +127,7 @@ pub unsafe extern "C" fn dladdr(addr: *const c_void, dlip: *mut DlInfo) -> i32 {
     // Check if `addr` is not valid.
     if addr.is_null() {
         let reason: &str = "addr is null";
-        DL_LAST_ERROR.lock().set(reason);
+        dlfcn::set_last_error(reason);
         ::syslog::warn!("dladdr(): {}", reason);
         return -1;
     }
@@ -191,7 +135,7 @@ pub unsafe extern "C" fn dladdr(addr: *const c_void, dlip: *mut DlInfo) -> i32 {
     // Check if `info`` is not valid.
     if dlip.is_null() {
         let reason: &str = "info is null";
-        DL_LAST_ERROR.lock().set(reason);
+        dlfcn::set_last_error(reason);
         ::syslog::warn!("dladdr(): {}", reason);
         return -1;
     }
@@ -203,7 +147,7 @@ pub unsafe extern "C" fn dladdr(addr: *const c_void, dlip: *mut DlInfo) -> i32 {
     match dlfcn::dladdr(addr, &mut *dlip) {
         Ok(()) => 0,
         Err(error) => {
-            DL_LAST_ERROR.lock().set(error.reason);
+            dlfcn::set_last_error(error.reason);
             ::syslog::warn!("dladdr(): {:?}", error);
             -1
         },
@@ -240,7 +184,7 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> i32 {
     // Check if handle is not valid.
     if handle.is_null() {
         let reason: &str = "handle is null";
-        DL_LAST_ERROR.lock().set(reason);
+        dlfcn::set_last_error(reason);
         ::syslog::warn!("dlclose(): {}", reason);
         return -1;
     }
@@ -254,7 +198,7 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> i32 {
     match dlfcn::dlclose(&DlHandle::from_mut_ptr(handle)) {
         Ok(()) => 0,
         Err(error) => {
-            DL_LAST_ERROR.lock().set(error.reason);
+            dlfcn::set_last_error(error.reason);
             ::syslog::warn!("dlclose(): {:?}", error);
             -1
         },
@@ -283,10 +227,7 @@ pub unsafe extern "C" fn dlclose(handle: *mut c_void) -> i32 {
 #[trace_libcall]
 pub unsafe extern "C" fn dlerror() -> *mut c_char {
     // Get the last error message.
-    match DL_LAST_ERROR.lock().take() {
-        Some(c_str) => c_str.as_ptr() as *mut c_char,
-        None => ptr::null_mut(),
-    }
+    dlfcn::take_last_error().cast_mut()
 }
 
 ///
@@ -331,7 +272,7 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, mode: c_int) -> *mut c_
         Err(error) => {
             let reason: String = alloc::format!("invalid filename (error={error:?})");
             ::syslog::warn!("dlopen(): {}", reason);
-            DL_LAST_ERROR.lock().set(&reason);
+            dlfcn::set_last_error(&reason);
             return ptr::null_mut();
         },
     };
@@ -341,7 +282,7 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, mode: c_int) -> *mut c_
         Some(mode) => mode,
         None => {
             let reason: String = alloc::format!("invalid mode (mode={mode:#x})");
-            DL_LAST_ERROR.lock().set(&reason);
+            dlfcn::set_last_error(&reason);
             ::syslog::warn!("dlopen(): {}", reason);
             return ptr::null_mut();
         },
@@ -352,7 +293,7 @@ pub unsafe extern "C" fn dlopen(filename: *const c_char, mode: c_int) -> *mut c_
     match dlfcn::dlopen(filename, mode.is_global()) {
         Ok(handle) => handle.as_mut_ptr(),
         Err(error) => {
-            DL_LAST_ERROR.lock().set(error.reason);
+            dlfcn::set_last_error(error.reason);
             ::syslog::warn!("dlopen(): {:?}", error);
             ptr::null_mut()
         },
@@ -396,7 +337,7 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
     // Check if symbol is not valid.
     if symbol.is_null() {
         let reason: &str = "symbol is null";
-        DL_LAST_ERROR.lock().set(reason);
+        dlfcn::set_last_error(reason);
         ::syslog::warn!("dlsym(): {}", reason);
         return ptr::null_mut();
     }
@@ -407,7 +348,7 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
         Err(error) => {
             let reason: String = alloc::format!("invalid symbol (error={error:?})");
             ::syslog::warn!("dlsym(): {}", reason);
-            DL_LAST_ERROR.lock().set(&reason);
+            dlfcn::set_last_error(&reason);
             return ptr::null_mut();
         },
     };
@@ -423,7 +364,7 @@ pub unsafe extern "C" fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *m
     match dlfcn::dlsym(&effective_handle, symbol) {
         Ok(symbol) => symbol.into_raw_value() as *mut c_void,
         Err(error) => {
-            DL_LAST_ERROR.lock().set(error.reason);
+            dlfcn::set_last_error(error.reason);
             ::syslog::warn!("dlsym(): {:?}", error);
             ptr::null_mut()
         },

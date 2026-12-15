@@ -5,6 +5,7 @@
 // Imports
 //==================================================================================================
 
+use crate::fork_lock::lock_masked;
 use ::spin::Mutex;
 use ::sysapi::ffi::{
     c_int,
@@ -132,12 +133,39 @@ impl AtExitRegistry {
 // Global State
 //==================================================================================================
 
-/// Registry of process-exit handlers.
+/// Registry of process-exit handlers. `fork()` takes the lock, so its holders block the signals
+/// that they could catch (see [`lock_masked()`]).
 static ATEXIT_REGISTRY: Mutex<AtExitRegistry> = Mutex::new(AtExitRegistry::new());
 
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Takes the lock of the registry of process-exit handlers. This is the `prepare` fork handler of
+/// the registry.
+///
+pub fn lock_atexit_for_fork() {
+    ::core::mem::forget(ATEXIT_REGISTRY.lock());
+}
+
+///
+/// # Description
+///
+/// Releases the lock of the registry of process-exit handlers that [`lock_atexit_for_fork()`]
+/// took. This is the `parent` and `child` fork handler of the registry.
+///
+/// # Safety
+///
+/// [`lock_atexit_for_fork()`] must have taken the lock in the calling process, or in its parent.
+///
+pub unsafe fn unlock_atexit_after_fork() {
+    // SAFETY: the caller guarantees that `lock_atexit_for_fork()` took the lock and forgot its
+    // guard.
+    unsafe { ATEXIT_REGISTRY.force_unlock() };
+}
 
 ///
 /// # Description
@@ -167,7 +195,7 @@ pub unsafe extern "C" fn atexit(func: Option<unsafe extern "C" fn()>) -> c_int {
         None => return -1,
     };
 
-    if ATEXIT_REGISTRY.lock().push(AtExitHandler::Plain(func)) {
+    if lock_masked(&ATEXIT_REGISTRY).push(AtExitHandler::Plain(func)) {
         0
     } else {
         -1
@@ -211,7 +239,7 @@ pub unsafe extern "C" fn __cxa_atexit(
         dso_handle,
     };
 
-    if ATEXIT_REGISTRY.lock().push(handler) {
+    if lock_masked(&ATEXIT_REGISTRY).push(handler) {
         0
     } else {
         -1
@@ -236,7 +264,7 @@ pub unsafe extern "C" fn __cxa_atexit(
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn __cxa_finalize(dso_handle: *mut c_void) {
     loop {
-        let handler: Option<AtExitHandler> = ATEXIT_REGISTRY.lock().pop_cxa(dso_handle);
+        let handler: Option<AtExitHandler> = lock_masked(&ATEXIT_REGISTRY).pop_cxa(dso_handle);
 
         match handler {
             Some(handler) => unsafe { handler.call() },
@@ -257,7 +285,7 @@ pub unsafe extern "C" fn __cxa_finalize(dso_handle: *mut c_void) {
 ///
 pub unsafe fn call_atexit_handlers() {
     loop {
-        let handler: Option<AtExitHandler> = ATEXIT_REGISTRY.lock().pop();
+        let handler: Option<AtExitHandler> = lock_masked(&ATEXIT_REGISTRY).pop();
 
         match handler {
             Some(handler) => unsafe { handler.call() },

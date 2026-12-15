@@ -16,6 +16,8 @@ cfg_if::cfg_if! {
         pub use syscall::dlinit;
         pub use syscall::dllink_executable;
         pub use syscall::dlfini_executable;
+        pub use syscall::set_last_error;
+        pub use syscall::take_last_error;
         pub(crate) use syscall::pin_libraries_containing;
         pub(crate) use syscall::lock_for_fork;
         pub(crate) use syscall::unlock_in_parent;

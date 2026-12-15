@@ -27,6 +27,10 @@ use ::alloc::borrow::Cow;
 /// [`Cow::Owned`] string with `~` replaced by `$HOME`.
 ///
 pub(crate) fn expand_path(path: &str) -> Cow<'_, str> {
+    // Only read the environment, whose lock blocks signals, for a path that needs the expansion.
+    if path != "~" && !path.starts_with("~/") {
+        return Cow::Borrowed(path);
+    }
     expand_path_with_home(path, &home_dir())
 }
 
