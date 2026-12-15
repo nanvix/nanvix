@@ -5,9 +5,12 @@
 // Imports
 //==================================================================================================
 
-use super::delivery::{
-    DeliveryBroker,
-    DeliverySequence,
+use super::{
+    delivery::{
+        DeliveryBroker,
+        DeliverySequence,
+    },
+    PreparedProcess,
 };
 #[cfg(target_arch = "x86")]
 use crate::hal::arch::{
@@ -27,6 +30,7 @@ use crate::{
         },
         mem::{
             AccessPermission,
+            Address,
             MmioCachePolicy,
             PageAligned,
             PageRange,
@@ -38,6 +42,7 @@ use crate::{
     ipc::Mailbox,
     mm::{
         elf::Elf32Fhdr,
+        kstack::KernelStack,
         VirtMemoryManager,
         Vmem,
     },
@@ -239,6 +244,136 @@ impl ProcessManager {
     pub(crate) fn lifecycle_capacity_in_use(&self) -> Option<usize> {
         self.delivery.capacity_in_use()
     }
+
+    ///
+    /// # Description
+    ///
+    /// Receives the oldest lifecycle record, as the owner of the lifecycle event class does.
+    ///
+    /// # Returns
+    ///
+    /// The lifecycle message, or [`None`] if no lifecycle record is buffered.
+    ///
+    pub(crate) fn receive_test_lifecycle(&mut self) -> Option<Message> {
+        receive_lifecycle(&mut self.delivery)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Runs the kernel stack guard check of the running thread, as the scheduler does before it
+    /// switches away from that thread.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the stack guard watermark was checked, or `false` if the check was skipped.
+    ///
+    pub(crate) fn run_stack_guard_check(&self) -> bool {
+        self.check_running_stack_guard()
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Creates a process whose only thread runs a kernel function, through the lifecycle
+    /// reservation and commit steps of process creation, and makes it ready to run. The thread runs
+    /// `entry` on its own kernel stack, with interrupts disabled, once the scheduler switches to it.
+    ///
+    /// # Parameters
+    ///
+    /// - `mm`: Virtual memory manager that provides the address space and the kernel stack.
+    /// - `pid`: Identifier of the process. It is not taken from the identifier sequence, so the
+    ///   processes that are created afterwards keep their identifiers.
+    /// - `entry`: Kernel function that the thread runs. It cannot return, so it must terminate the
+    ///   process.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, the identifier of the thread is returned. Otherwise, an error is returned
+    /// instead.
+    ///
+    /// # Errors
+    ///
+    /// This function returns an error if lifecycle capacity, a thread identifier, the address space,
+    /// or the kernel stack cannot be obtained.
+    ///
+    pub(crate) fn spawn_kernel_test_process(
+        &mut self,
+        mm: &mut VirtMemoryManager,
+        pid: ProcessIdentifier,
+        entry: extern "C" fn() -> !,
+    ) -> Result<ThreadIdentifier, Error> {
+        let parent: ProcessIdentifier = ProcessIdentifier::KERNEL;
+        let (reservation, thread_reservation, (tid, next_tid, mut prepared)): (
+            LifecycleCreationReservation,
+            ThreadLifecycleReservation,
+            (ThreadIdentifier, ThreadIdentifier, PreparedProcess),
+        ) = self.prepare_lifecycle_creation(|manager| {
+            let (tid, next_tid): (ThreadIdentifier, ThreadIdentifier) =
+                manager.tm.try_next_tid()?;
+            let vmem: Vmem = mm.new_vmem(manager.get_running().state().vmem())?;
+            let kernel_stack: KernelStack = KernelStack::new(mm)?;
+            let context: ContextInformation = forge_kernel_context(&vmem, &kernel_stack, entry)?;
+            let thread: ReadyThread =
+                manager
+                    .tm
+                    .create_thread(tid, Some(kernel_stack), None, None, context);
+            let process: RunnableProcess =
+                RunnableProcess::new_uncommitted(pid, parent, thread, vmem);
+            Ok((tid, next_tid, PreparedProcess::new(process)))
+        })?;
+
+        self.tm.commit_next_tid(next_tid);
+        self.live_count += 1;
+        let role: ProcessRole = self.classify_role(pid, parent);
+        let termination_credit: LifecycleTerminationCredit = self
+            .delivery
+            .commit_creation(reservation, ProcessCreationInfo::new(pid, parent, role));
+        let thread_termination_credit: ThreadLifecycleTerminationCredit =
+            self.delivery.commit_thread_creation(thread_reservation);
+        prepared.install_termination_credit(termination_credit);
+        prepared.install_thread_termination_credit(thread_termination_credit);
+        prepared.enqueue(&mut self.ready);
+        Ok(tid)
+    }
+}
+
+///
+/// # Description
+///
+/// Forges the execution context of a kernel thread that starts at `entry`. The context switch
+/// returns into `entry` from the top of the kernel stack, where a null return address lies above
+/// the entry address as if `entry` had been called. The stack pointer that `entry` starts with is
+/// then aligned as a function entry expects on both x86 and x86_64.
+///
+/// # Parameters
+///
+/// - `vmem`: Address space of the thread.
+/// - `kernel_stack`: Kernel stack of the thread, which no thread uses yet.
+/// - `entry`: Kernel function that the thread runs.
+///
+/// # Returns
+///
+/// Upon success, the execution context of the thread is returned. Otherwise, an error is returned
+/// instead.
+///
+/// # Errors
+///
+/// This function returns an error if the page directory of `vmem` cannot be resolved.
+///
+fn forge_kernel_context(
+    vmem: &Vmem,
+    kernel_stack: &KernelStack,
+    entry: extern "C" fn() -> !,
+) -> Result<ContextInformation, Error> {
+    let top: usize = kernel_stack.top().into_raw_value();
+    let frame: *mut usize = (top - 2 * ::core::mem::size_of::<usize>()) as *mut usize;
+    // SAFETY: the frame lies in the two topmost words of a kernel stack that no thread uses yet.
+    unsafe {
+        frame.write(entry as *const () as usize);
+        frame.add(1).write(0);
+    }
+    Ok(ContextInformation::new(vmem.cr3_value()?, frame as usize, top))
 }
 
 //==================================================================================================

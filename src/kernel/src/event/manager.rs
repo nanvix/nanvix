@@ -1756,6 +1756,9 @@ fn exception_handler(info: &ExceptionInformation, ctx: &mut ContextInformation) 
         error!("{info:?}");
         error!("{ctx:?}");
 
+        // On success, exit() does not return, so `_guard` is never dropped: the context switch in
+        // exit() takes the exception depth of this thread away instead.
+
         // SAFETY: the calling process is not the kernel.
         unsafe {
             let error: Error = ProcessManager::exit(status.into()).unwrap_err();
