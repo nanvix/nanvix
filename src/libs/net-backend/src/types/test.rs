@@ -111,34 +111,129 @@ fn from_nanvix_udp_protocol() {
 
 // ---- LibcSocketAddress ----------------------------------------------------------------------
 
-/// Tests that a valid `AF_INET` sockaddr converts successfully with sa_data preserved.
-#[test]
-fn try_from_valid_inet_sockaddr() {
-    let sa_data: [u8; 14] = [0, 80, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-    let addr: sockaddr = sockaddr {
-        sa_len: core::mem::size_of::<sockaddr>() as u8,
-        sa_family: 2, // AF_INET
-        sa_data,
-    };
-    let libc_addr: LibcSocketAddress =
-        LibcSocketAddress::try_from(addr).expect("valid inet sockaddr should convert");
-    assert_eq!(
-        libc_addr.inner().sa_family as i32 & 0xFF,
-        AF_INET & 0xFF,
-        "sa_family should match AF_INET"
-    );
+/// Returns a complete IPv6 socket address, with every field set.
+fn ipv6() -> SocketAddress {
+    SocketAddress::from(&sockaddr_in6 {
+        sin6_len: mem::size_of::<sockaddr_in6>() as u8,
+        sin6_family: socket_address_family::AF_INET6 as sa_family_t,
+        sin6_port: 8080u16.to_be(),
+        sin6_flowinfo: 0x000a_bcdeu32.to_be(),
+        sin6_addr: in6_addr {
+            s6_addr: [
+                0x20, 0x01, 0x0d, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+            ],
+        },
+        sin6_scope_id: 7,
+    })
 }
 
-/// Tests that a sockaddr with an invalid address family is rejected.
+/// Returns the address that the host gets for `address`, and the address that the guest gets back
+/// from the host for it.
+fn round_trip(address: &SocketAddress) -> (LibcSocketAddress, SocketAddress) {
+    let host: LibcSocketAddress =
+        LibcSocketAddress::try_from(address).expect("the address should convert to the host");
+    let guest: SocketAddress =
+        SocketAddress::try_from(&host).expect("the address should convert back to the guest");
+    (host, guest)
+}
+
+/// Tests that an IPv4 address reaches the host as a `sockaddr_in` of the host, with its family,
+/// port, and address, and returns unchanged.
 #[test]
-fn try_from_invalid_family_rejected() {
-    let addr: sockaddr = sockaddr {
-        sa_len: 0,
-        sa_family: 255, // Invalid family.
-        sa_data: [0; 14],
-    };
-    let result: Result<LibcSocketAddress, _> = LibcSocketAddress::try_from(addr);
-    assert!(result.is_err(), "invalid address family should be rejected");
+fn ipv4_address_converts_to_host_and_back() {
+    let address: SocketAddress = crate::test::loopback(80);
+    let (host, guest): (LibcSocketAddress, SocketAddress) = round_trip(&address);
+    assert_eq!(host.length() as usize, mem::size_of::<SockaddrIn>(), "the host length");
+    let addr: SockaddrIn = host.load();
+    assert_eq!(i32::from(addr.sin_family), AF_INET, "the host family");
+    assert_eq!(addr.sin_port, 80u16.to_be(), "the port");
+    assert_eq!(addr.sin_addr.s_addr.to_ne_bytes(), [127, 0, 0, 1], "the address");
+    assert_eq!(guest, address, "the address should round trip");
+}
+
+/// Tests that a complete IPv6 address reaches the host as a `sockaddr_in6` of the host, with its
+/// family, port, address bytes, flow information, scope identifier, and length, and returns
+/// unchanged.
+#[test]
+fn ipv6_address_converts_to_host_and_back() {
+    let address: SocketAddress = ipv6();
+    let (host, guest): (LibcSocketAddress, SocketAddress) = round_trip(&address);
+    assert_eq!(host.length() as usize, mem::size_of::<SockaddrIn6>(), "the host length");
+    let addr: SockaddrIn6 = host.load();
+    assert_eq!(i32::from(addr.sin6_family), AF_INET6, "the host family");
+    assert_eq!(addr.sin6_port, 8080u16.to_be(), "the port");
+    assert_eq!(addr.sin6_flowinfo, 0x000a_bcdeu32.to_be(), "the flow information");
+    assert_eq!(addr.sin6_addr.s6_addr[..4], [0x20, 0x01, 0x0d, 0xb8], "the address");
+    assert_eq!(addr.sin6_scope_id, 7, "the scope identifier");
+    assert_eq!(guest, address, "the address should round trip");
+    assert_eq!(guest.length(), mem::size_of::<sockaddr_in6>(), "the length should round trip");
+}
+
+/// Tests that a Unix address reaches the host as a `sockaddr_un` of the host with its actual
+/// length, and returns unchanged.
+#[test]
+fn unix_address_converts_to_host_and_back() {
+    let path: &[u8] = b"bin/n/socket";
+    let address: SocketAddress =
+        SocketAddress::new(socket_address_family::AF_UNIX as sa_family_t, path)
+            .expect("the address should encode");
+    let (host, guest): (LibcSocketAddress, SocketAddress) = round_trip(&address);
+    let offset: usize = mem::offset_of!(SockaddrUn, sun_path);
+    assert_eq!(host.length() as usize, offset + path.len(), "the host length");
+    let addr: SockaddrUn = host.load();
+    assert_eq!(i32::from(addr.sun_family), AF_UNIX, "the host family");
+    let host_path: Vec<u8> = addr.sun_path.iter().map(|c| *c as u8).collect();
+    assert_eq!(host_path[..path.len()], *path, "the path");
+    assert_eq!(host_path[path.len()], 0, "the path should end");
+    assert_eq!(guest, address, "the address should round trip");
+}
+
+/// Tests that the guest gets the unspecified address when the host reports no address.
+#[test]
+fn missing_host_address_converts_to_unspecified() {
+    let mut empty: LibcSocketAddress = LibcSocketAddress::empty();
+    let unspecified: SocketAddress = SocketAddress::try_from(&empty).expect("it should convert");
+    assert_eq!(unspecified, SocketAddress::UNSPECIFIED, "an unspecified family names no address");
+
+    *empty.length_mut() = 0;
+    let unspecified: SocketAddress = SocketAddress::try_from(&empty).expect("it should convert");
+    assert_eq!(unspecified, SocketAddress::UNSPECIFIED, "no length names no address");
+}
+
+/// Tests that a host address too short for its family, or of an unsupported family, fails to
+/// convert.
+#[test]
+fn malformed_host_addresses_do_not_convert() {
+    let address: SocketAddress = ipv6();
+    let (mut host, _): (LibcSocketAddress, SocketAddress) = round_trip(&address);
+    *host.length_mut() -= 1;
+    let error: Error = SocketAddress::try_from(&host).expect_err("a short address is malformed");
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+
+    // SAFETY: the address is plain data.
+    let mut unsupported: SockaddrIn = unsafe { mem::zeroed() };
+    unsupported.sin_family = 0x7f;
+    let host: LibcSocketAddress =
+        LibcSocketAddress::store(unsupported, mem::size_of_val(&unsupported));
+    let error: Error = SocketAddress::try_from(&host).expect_err("the family is not supported");
+    assert_eq!(error.code, ErrorCode::AddressFamilyNotSupported);
+}
+
+/// Tests that the guest gets a host Unix path longer than a Nanvix Unix address holds truncated, as
+/// a call truncates an address longer than the buffer of the caller.
+#[test]
+fn long_host_unix_path_is_truncated() {
+    // SAFETY: the address is plain data, in which zeros are an empty path.
+    let mut addr: SockaddrUn = unsafe { mem::zeroed() };
+    addr.sun_family = AF_UNIX as SaFamilyT;
+    let path: &[u8] = b"/tmp/a/path/longer/than/sun_path";
+    for (c, byte) in addr.sun_path.iter_mut().zip(path) {
+        *c = *byte as libc::c_char;
+    }
+    let length: usize = mem::offset_of!(SockaddrUn, sun_path) + path.len() + 1;
+    let host: LibcSocketAddress = LibcSocketAddress::store(addr, length);
+    let guest: SocketAddress = SocketAddress::try_from(&host).expect("the address should convert");
+    assert_eq!(guest.data(), &path[..SUNPATHLEN], "the path should be truncated");
 }
 
 // ---- LibcShutdownReason ---------------------------------------------------------------------

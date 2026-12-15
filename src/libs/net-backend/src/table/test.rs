@@ -9,7 +9,6 @@ use crate::test::{
     spawn_call,
     BLOCK_DELAY,
     RETURN_TIMEOUT,
-    SOCKLEN,
 };
 use ::std::{
     io::Read,
@@ -22,6 +21,7 @@ use ::syscall::{
     netinet::in_::Protocol,
     sys::socket::{
         AddressFamily,
+        SocketAddress,
         SocketType,
     },
 };
@@ -51,10 +51,8 @@ fn assert_closed(peer: &mut TcpStream) {
 /// Returns whether the descriptor `fd` names the socket with the address `addr`. Once that socket
 /// is closed, the descriptor names no socket, or another one if the host handed it out again,
 /// possibly to a concurrent test.
-fn names_socket(backend: &NetBackend, fd: i32, addr: &sockaddr) -> bool {
-    backend
-        .getsockname(fd)
-        .is_ok_and(|other| other.sa_family == addr.sa_family && other.sa_data == addr.sa_data)
+fn names_socket(backend: &NetBackend, fd: i32, addr: &SocketAddress) -> bool {
+    backend.getsockname(fd).is_ok_and(|other| other == *addr)
 }
 
 /// Runs `call` on another thread on the socket that `pinned` pinned, with the cancellation of the
@@ -75,7 +73,7 @@ fn assert_close_cancels(
     backend: &NetBackend,
     table: &SocketTable<u8>,
     (pinned, call): (PinnedSocket<'_, u8>, mpsc::Receiver<CallResult>),
-    addr: &sockaddr,
+    addr: &SocketAddress,
 ) {
     thread::sleep(BLOCK_DELAY);
     assert!(call.try_recv().is_err(), "the call should wait until the socket is closed");
@@ -125,7 +123,7 @@ fn pinned_descriptor_is_not_reused() {
     let backend: NetBackend = NetBackend::new().expect("networking should initialize");
     let table: SocketTable<u8> = SocketTable::default();
     let (fd, mut peer): (i32, TcpStream) = connected_socket(&backend);
-    let local: sockaddr = backend
+    let local: SocketAddress = backend
         .getsockname(fd)
         .expect("the socket should have an address");
     table.insert(fd, 7);
@@ -143,10 +141,10 @@ fn pinned_descriptor_is_not_reused() {
         })
         .collect();
     assert!(!others.contains(&fd), "the host should not reuse a pinned descriptor");
-    let reached: sockaddr = backend
+    let reached: SocketAddress = backend
         .getsockname(call.fd())
         .expect("the call should reach a socket");
-    assert_eq!(reached.sa_data, local.sa_data, "the call should reach its own socket");
+    assert_eq!(reached, local, "the call should reach its own socket");
     assert!(matches!(call.complete(Ok(())), Err(NetError::Errno(ErrorCode::BadFile))));
 
     drop(call);
@@ -164,7 +162,7 @@ fn last_of_several_pins_closes_the_descriptor() {
     let backend: NetBackend = NetBackend::new().expect("networking should initialize");
     let table: SocketTable<u8> = SocketTable::default();
     let (fd, mut peer): (i32, TcpStream) = connected_socket(&backend);
-    let local: sockaddr = backend
+    let local: SocketAddress = backend
         .getsockname(fd)
         .expect("the socket should have an address");
     table.insert(fd, 7);
@@ -195,13 +193,13 @@ fn accept_completed_after_close_closes_connection() {
     let call: PinnedSocket<'_, u8> = table.pin(&backend, listener).expect("pin the socket");
 
     let (accepted, mut peer): (i32, TcpStream) = connected_socket(&backend);
-    let addr: sockaddr = backend
+    let addr: SocketAddress = backend
         .getsockname(accepted)
         .expect("the connection should have an address");
     table
         .close(&backend, listener)
         .expect("close the pinned socket");
-    let result: Result<(i32, sockaddr), NetError> = call.complete_accept(Ok((accepted, addr)));
+    let result: Result<(i32, SocketAddress), NetError> = call.complete_accept(Ok((accepted, addr)));
     assert!(matches!(result, Err(NetError::Errno(ErrorCode::BadFile))), "the call should fail");
     assert_closed(&mut peer);
 }
@@ -213,7 +211,7 @@ fn close_cancels_blocked_calls() {
     let backend: NetBackend = NetBackend::new().expect("networking should initialize");
     let table: SocketTable<u8> = SocketTable::default();
     let (stream, mut peer): (i32, TcpStream) = connected_socket(&backend);
-    let addr: sockaddr = backend.getsockname(stream).expect("get the address");
+    let addr: SocketAddress = backend.getsockname(stream).expect("get the address");
     table.insert(stream, 7);
     let pinned: PinnedSocket<'_, u8> = table.pin(&backend, stream).expect("pin the socket");
     let call: mpsc::Receiver<CallResult> = spawn_pinned_call(&pinned, |backend, fd, wait| {
@@ -223,7 +221,7 @@ fn close_cancels_blocked_calls() {
     assert_close_cancels(&backend, &table, (pinned, call), &addr);
     assert_closed(&mut peer);
 
-    let (listener, addr): (i32, sockaddr) = listening_socket(&backend, 1);
+    let (listener, addr): (i32, SocketAddress) = listening_socket(&backend, 1);
     table.insert(listener, 7);
     let pinned: PinnedSocket<'_, u8> = table.pin(&backend, listener).expect("pin the socket");
     let call: mpsc::Receiver<CallResult> =
@@ -238,8 +236,8 @@ fn close_cancels_blocked_calls() {
 fn calls_that_start_after_close_do_not_wait() {
     let backend: NetBackend = NetBackend::new().expect("networking should initialize");
     let table: SocketTable<u8> = SocketTable::default();
-    let (listener, _): (i32, sockaddr) = listening_socket(&backend, 1);
-    let (full, addr, queued): (i32, sockaddr, Vec<i32>) = full_listener(&backend);
+    let (listener, _): (i32, SocketAddress) = listening_socket(&backend, 1);
+    let (full, addr, queued): (i32, SocketAddress, Vec<i32>) = full_listener(&backend);
     let client: i32 = backend
         .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("create a socket");
@@ -254,7 +252,7 @@ fn calls_that_start_after_close_do_not_wait() {
         spawn_pinned_call(&accept, |backend, fd, wait| backend.accept(fd, Some(wait)).map(|_| ()));
     let connected: mpsc::Receiver<CallResult> =
         spawn_pinned_call(&connect, move |backend, fd, wait| {
-            backend.connect(fd, &addr, SOCKLEN, Some(wait))
+            backend.connect(fd, &addr, Some(wait))
         });
     for (pinned, call) in [(accept, accepted), (connect, connected)] {
         let result: CallResult = call
@@ -277,19 +275,18 @@ fn calls_that_start_after_close_do_not_wait() {
 fn close_cancels_blocked_connect() {
     let backend: NetBackend = NetBackend::new().expect("networking should initialize");
     let table: SocketTable<u8> = SocketTable::default();
-    let (full, addr, queued): (i32, sockaddr, Vec<i32>) = full_listener(&backend);
+    let (full, addr, queued): (i32, SocketAddress, Vec<i32>) = full_listener(&backend);
     let client: i32 = backend
         .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("create a socket");
     backend
         .bind(client, &crate::test::loopback(0))
         .expect("bind the socket");
-    let client_addr: sockaddr = backend.getsockname(client).expect("get the address");
+    let client_addr: SocketAddress = backend.getsockname(client).expect("get the address");
     table.insert(client, 7);
     let pinned: PinnedSocket<'_, u8> = table.pin(&backend, client).expect("pin the socket");
-    let call: mpsc::Receiver<CallResult> = spawn_pinned_call(&pinned, move |backend, fd, wait| {
-        backend.connect(fd, &addr, SOCKLEN, Some(wait))
-    });
+    let call: mpsc::Receiver<CallResult> =
+        spawn_pinned_call(&pinned, move |backend, fd, wait| backend.connect(fd, &addr, Some(wait)));
     assert_close_cancels(&backend, &table, (pinned, call), &client_addr);
 
     for fd in queued.into_iter().chain([full]) {
@@ -300,8 +297,8 @@ fn close_cancels_blocked_connect() {
 /// Creates a Unix socket of the type `typ`, bound to the address of `tag`, and returns it with its
 /// address.
 #[cfg(target_os = "linux")]
-fn unix_socket(backend: &NetBackend, typ: SocketType, tag: u8) -> (i32, sockaddr) {
-    let addr: sockaddr = crate::test::unix_address(tag);
+fn unix_socket(backend: &NetBackend, typ: SocketType, tag: u8) -> (i32, SocketAddress) {
+    let addr: SocketAddress = crate::test::unix_address(tag);
     let fd: i32 = backend
         .socket(AddressFamily::Unix, typ, Protocol::Ip)
         .expect("create a socket");
@@ -318,19 +315,20 @@ fn unix_socket(backend: &NetBackend, typ: SocketType, tag: u8) -> (i32, sockaddr
 fn close_cancels_unix_calls_that_wait_for_their_peer() {
     let backend: NetBackend = NetBackend::new().expect("networking should initialize");
     let table: SocketTable<u8> = SocketTable::default();
-    let (listener, listener_addr, queued): (i32, sockaddr, i32) =
+    let (listener, listener_addr, queued): (i32, SocketAddress, i32) =
         crate::test::full_unix_listener(&backend, 10);
-    let (client, client_addr): (i32, sockaddr) = unix_socket(&backend, SocketType::Stream, 11);
+    let (client, client_addr): (i32, SocketAddress) = unix_socket(&backend, SocketType::Stream, 11);
     table.insert(client, 7);
     let pinned: PinnedSocket<'_, u8> = table.pin(&backend, client).expect("pin the socket");
     let call: mpsc::Receiver<CallResult> = spawn_pinned_call(&pinned, move |backend, fd, wait| {
-        backend.connect(fd, &listener_addr, SOCKLEN, Some(wait))
+        backend.connect(fd, &listener_addr, Some(wait))
     });
     assert_close_cancels(&backend, &table, (pinned, call), &client_addr);
 
-    let (receiver, receiver_addr): (i32, sockaddr) =
+    let (receiver, receiver_addr): (i32, SocketAddress) =
         unix_socket(&backend, SocketType::Datagram, 12);
-    let (sender, sender_addr): (i32, sockaddr) = unix_socket(&backend, SocketType::Datagram, 13);
+    let (sender, sender_addr): (i32, SocketAddress) =
+        unix_socket(&backend, SocketType::Datagram, 13);
     let full: NetError = loop {
         if let Err(error) = backend.sendto(sender, &[0], 1, 0, &receiver_addr, None) {
             break error;

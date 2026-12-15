@@ -12,10 +12,6 @@ use ::std::{
     thread,
     time::Duration,
 };
-use ::sysapi::sys_socket::{
-    sockaddr,
-    socklen_t,
-};
 use ::syscall::{
     netinet::in_::{
         Ipv4Addr,
@@ -24,6 +20,8 @@ use ::syscall::{
     },
     sys::socket::{
         AddressFamily,
+        SocketAddr,
+        SocketAddress,
         SocketType,
     },
 };
@@ -41,9 +39,6 @@ pub(crate) const BLOCK_DELAY: Duration = Duration::from_millis(200);
 /// Time that a call that should return promptly gets to return.
 pub(crate) const RETURN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Length of a socket address.
-pub(crate) const SOCKLEN: socklen_t = size_of::<sockaddr>() as socklen_t;
-
 /// Number of connections that fill the backlog of a TCP listener whose backlog is 1: Linux queues
 /// one more connection than the backlog, and Windows none.
 #[cfg(target_os = "linux")]
@@ -52,8 +47,17 @@ const QUEUED_CONNECTIONS: usize = 2;
 const QUEUED_CONNECTIONS: usize = 1;
 
 /// Returns the IPv4 loopback address with `port`.
-pub(crate) fn loopback(port: u16) -> sockaddr {
-    sockaddr::from(&SocketAddrV4::new(Ipv4Addr::new([127, 0, 0, 1]), port))
+pub(crate) fn loopback(port: u16) -> SocketAddress {
+    let addr: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new([127, 0, 0, 1]), port));
+    SocketAddress::try_from(&addr).expect("an IPv4 address should encode")
+}
+
+/// Returns the port of the IPv4 address `addr`.
+pub(crate) fn port(addr: &SocketAddress) -> u16 {
+    match SocketAddr::try_from(addr) {
+        Ok(SocketAddr::V4(addr)) => addr.port(),
+        other => panic!("{addr:?} should be an IPv4 address, not {other:?}"),
+    }
 }
 
 /// Creates a TCP socket, connects it to a fresh loopback listener, and returns it with its peer.
@@ -64,7 +68,7 @@ pub(crate) fn connected_socket(backend: &NetBackend) -> (i32, TcpStream) {
         .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("create a socket");
     backend
-        .connect(fd, &loopback(port), SOCKLEN, Some(&WAIT))
+        .connect(fd, &loopback(port), Some(&WAIT))
         .expect("connect the socket");
     let (peer, _): (TcpStream, _) = listener.accept().expect("accept the socket");
     (fd, peer)
@@ -72,13 +76,13 @@ pub(crate) fn connected_socket(backend: &NetBackend) -> (i32, TcpStream) {
 
 /// Creates a TCP socket that listens on a loopback port with the backlog `backlog`, and returns it
 /// with its address.
-pub(crate) fn listening_socket(backend: &NetBackend, backlog: i32) -> (i32, sockaddr) {
+pub(crate) fn listening_socket(backend: &NetBackend, backlog: i32) -> (i32, SocketAddress) {
     let fd: i32 = backend
         .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("create a socket");
     backend.bind(fd, &loopback(0)).expect("bind the socket");
     backend.listen(fd, backlog).expect("listen on the socket");
-    let addr: sockaddr = backend.getsockname(fd).expect("get the address");
+    let addr: SocketAddress = backend.getsockname(fd).expect("get the address");
     (fd, addr)
 }
 
@@ -86,15 +90,15 @@ pub(crate) fn listening_socket(backend: &NetBackend, backlog: i32) -> (i32, sock
 /// returns it with its address and these connections. The listener does not answer a new
 /// connection: Linux drops it until the backlog has room, and Windows refuses it after about two
 /// seconds.
-pub(crate) fn full_listener(backend: &NetBackend) -> (i32, sockaddr, Vec<i32>) {
-    let (fd, addr): (i32, sockaddr) = listening_socket(backend, 1);
+pub(crate) fn full_listener(backend: &NetBackend) -> (i32, SocketAddress, Vec<i32>) {
+    let (fd, addr): (i32, SocketAddress) = listening_socket(backend, 1);
     let queued: Vec<i32> = (0..QUEUED_CONNECTIONS)
         .map(|_| {
             let client: i32 = backend
                 .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
                 .expect("create a socket");
             backend
-                .connect(client, &addr, SOCKLEN, Some(&WAIT))
+                .connect(client, &addr, Some(&WAIT))
                 .expect("connect the socket");
             client
         })
@@ -117,25 +121,21 @@ pub(crate) fn spawn_call<T: Send + 'static>(
 
 /// Returns a Unix socket address in the abstract namespace, unique to this process and `tag`.
 #[cfg(target_os = "linux")]
-pub(crate) fn unix_address(tag: u8) -> sockaddr {
+pub(crate) fn unix_address(tag: u8) -> SocketAddress {
     use ::sysapi::sys_socket::socket_address_family::AF_UNIX;
     // The leading zero selects the abstract namespace, and the name fills the rest of the address:
     // two hexadecimal digits fit every tag.
     let name: String = format!("nvx{:08}{tag:02x}", ::std::process::id() % 100_000_000);
-    let mut sa_data: [u8; 14] = [0; 14];
-    sa_data[1..].copy_from_slice(name.as_bytes());
-    sockaddr {
-        sa_len: size_of::<sockaddr>() as u8,
-        sa_family: AF_UNIX as u8,
-        sa_data,
-    }
+    let mut path: [u8; 14] = [0; 14];
+    path[1..].copy_from_slice(name.as_bytes());
+    SocketAddress::new(AF_UNIX as u8, &path).expect("a Unix address should encode")
 }
 
 /// Creates a Unix stream socket that listens on the address of `tag`, with a backlog full of a
 /// connection that it does not accept, and returns it with its address and that connection.
 #[cfg(target_os = "linux")]
-pub(crate) fn full_unix_listener(backend: &NetBackend, tag: u8) -> (i32, sockaddr, i32) {
-    let addr: sockaddr = unix_address(tag);
+pub(crate) fn full_unix_listener(backend: &NetBackend, tag: u8) -> (i32, SocketAddress, i32) {
+    let addr: SocketAddress = unix_address(tag);
     let fd: i32 = backend
         .socket(AddressFamily::Unix, SocketType::Stream, Protocol::Ip)
         .expect("create a socket");
@@ -146,7 +146,7 @@ pub(crate) fn full_unix_listener(backend: &NetBackend, tag: u8) -> (i32, sockadd
         .socket(AddressFamily::Unix, SocketType::Stream, Protocol::Ip)
         .expect("create a socket");
     backend
-        .connect(client, &addr, SOCKLEN, None)
+        .connect(client, &addr, None)
         .expect("connect the socket");
     (fd, addr, client)
 }

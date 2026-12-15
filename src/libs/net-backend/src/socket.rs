@@ -24,10 +24,8 @@ use crate::{
         raw_socket_option,
         raw_socketpair,
         raw_to_i32,
-        sa_data_to_u8,
         socket_failed,
         RawPollFd,
-        SocklenT,
         PLATFORM_POLLERR,
         PLATFORM_POLLHUP,
         PLATFORM_POLLIN,
@@ -50,10 +48,7 @@ use crate::{
     },
     NetBackend,
 };
-use ::core::{
-    mem,
-    time::Duration,
-};
+use ::core::time::Duration;
 use ::log::{
     debug,
     error,
@@ -81,16 +76,13 @@ use ::sysapi::{
             POLLWRNORM,
         },
     },
-    sys_socket::{
-        sockaddr,
-        socklen_t,
-    },
 };
 use ::syscall::{
     netinet::in_::Protocol,
     sys::socket::{
         AddressFamily,
         Shutdown,
+        SocketAddress,
         SocketType,
     },
 };
@@ -270,22 +262,14 @@ impl NetBackend {
     }
 
     /// Binds a socket to an address.
-    pub fn bind(&self, sockfd: i32, addr: &sockaddr) -> Result<(), NetError> {
-        let sockaddr: LibcSocketAddress =
-            LibcSocketAddress::try_from(*addr).map_err(|e| NetError::Errno(e.code))?;
-        let socklen: socklen_t = mem::size_of_val(&sockaddr) as socklen_t;
+    pub fn bind(&self, sockfd: i32, addr: &SocketAddress) -> Result<(), NetError> {
+        let address: LibcSocketAddress =
+            LibcSocketAddress::try_from(addr).map_err(|e| NetError::Errno(e.code))?;
 
-        debug!(
-            "libc::bind(): sockfd={sockfd:?}, sockaddr.sa_family={:?}, sockaddr.sa_data={:?}, \
-             socklen={socklen:?}",
-            sockaddr.inner().sa_family,
-            sockaddr.inner().sa_data,
-        );
+        debug!("libc::bind(): sockfd={sockfd:?}, address={addr:?}");
 
         let raw = i32_to_raw(sockfd);
-        match unsafe {
-            libc::bind(raw, &sockaddr.inner() as *const libc::sockaddr, socklen as SocklenT)
-        } {
+        match unsafe { libc::bind(raw, address.as_ptr(), address.length()) } {
             -1 => {
                 let errno: i32 = last_socket_error();
                 if is_interrupted(errno) {
@@ -311,36 +295,19 @@ impl NetBackend {
     pub fn connect(
         &self,
         sockfd: i32,
-        addr: &sockaddr,
-        socklen: socklen_t,
+        addr: &SocketAddress,
         wait: Option<&Cancellation>,
     ) -> Result<(), NetError> {
-        // Validate that socklen does not exceed the size of the address structure.
-        if (socklen as usize) > core::mem::size_of::<libc::sockaddr>() {
-            error!(
-                "connect(): socklen ({socklen}) exceeds size of sockaddr ({})",
-                core::mem::size_of::<libc::sockaddr>()
-            );
-            return Err(NetError::Errno(ErrorCode::InvalidArgument));
-        }
+        let address: LibcSocketAddress =
+            LibcSocketAddress::try_from(addr).map_err(|e| NetError::Errno(e.code))?;
 
-        let sockaddr: LibcSocketAddress =
-            LibcSocketAddress::try_from(*addr).map_err(|e| NetError::Errno(e.code))?;
-
-        debug!(
-            "libc::connect(): sockfd={sockfd:?}, sockaddr.sa_family={:?}, sockaddr.sa_data={:?}, \
-             socklen={socklen:?}",
-            sockaddr.inner().sa_family,
-            sockaddr.inner().sa_data,
-        );
+        debug!("libc::connect(): sockfd={sockfd:?}, address={addr:?}");
 
         let raw = i32_to_raw(sockfd);
         // A Unix socket fails with a would-block error, instead of an in-progress one, while the
         // backlog of the listener is full: it must try again.
         let result: Result<(), NetError> = block(sockfd, PLATFORM_POLLOUT, wait, || {
-            match unsafe {
-                libc::connect(raw, &sockaddr.inner() as *const libc::sockaddr, socklen as SocklenT)
-            } {
+            match unsafe { libc::connect(raw, address.as_ptr(), address.length()) } {
                 -1 => {
                     let errno: i32 = last_socket_error();
                     if is_interrupted(errno) {
@@ -409,15 +376,14 @@ impl NetBackend {
         &self,
         sockfd: i32,
         wait: Option<&Cancellation>,
-    ) -> Result<(i32, sockaddr), NetError> {
-        let mut address: libc::sockaddr = unsafe { core::mem::zeroed() };
-        let mut address_len: SocklenT = core::mem::size_of::<libc::sockaddr>() as SocklenT;
+    ) -> Result<(i32, SocketAddress), NetError> {
+        let mut address: LibcSocketAddress = LibcSocketAddress::empty();
 
         debug!("libc::accept(): sockfd={sockfd:?}");
 
         let raw = i32_to_raw(sockfd);
         let new_sockfd: i32 = block(sockfd, PLATFORM_POLLIN, wait, || {
-            let result = unsafe { raw_accept(raw, &mut address, &mut address_len) };
+            let result = unsafe { raw_accept(raw, address.as_mut_ptr(), address.length_mut()) };
             if socket_failed(result) {
                 let errno: i32 = last_socket_error();
                 if is_interrupted(errno) {
@@ -431,12 +397,15 @@ impl NetBackend {
             }
             Ok(raw_to_i32(result))
         })?;
-        let addr: sockaddr = sockaddr {
-            sa_len: address_len as u8,
-            sa_family: address.sa_family as u8,
-            sa_data: sa_data_to_u8(address.sa_data),
-        };
-        Ok((new_sockfd, addr))
+        match SocketAddress::try_from(&address) {
+            Ok(addr) => Ok((new_sockfd, addr)),
+            Err(e) => {
+                // The guest cannot get the accepted socket, so close it instead of leaking it.
+                error!("libc::accept(): {e:?} (sockfd={sockfd:?})");
+                let _ = self.close(new_sockfd);
+                Err(NetError::Errno(e.code))
+            },
+        }
     }
 
     /// Shuts down part of a full-duplex connection.

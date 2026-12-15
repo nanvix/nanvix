@@ -20,8 +20,6 @@ use crate::{
         raw_recvfrom,
         raw_send,
         raw_sendto,
-        sa_data_to_u8,
-        SocklenT,
         MAX_IO_LEN,
         PLATFORM_POLLIN,
         PLATFORM_POLLMARK,
@@ -35,7 +33,6 @@ use crate::{
     },
     NetBackend,
 };
-use ::core::mem;
 use ::log::{
     debug,
     error,
@@ -44,14 +41,12 @@ use ::sys::error::{
     errno_to_error_code,
     ErrorCode,
 };
-use ::sysapi::{
-    netinet_in::message_flags::{
-        MSG_OOB,
-        MSG_PEEK,
-        MSG_WAITALL,
-    },
-    sys_socket::sockaddr,
+use ::sysapi::netinet_in::message_flags::{
+    MSG_OOB,
+    MSG_PEEK,
+    MSG_WAITALL,
 };
+use ::syscall::sys::socket::SocketAddress;
 
 //==================================================================================================
 // I/O Operations
@@ -161,7 +156,7 @@ impl NetBackend {
         buf: &[u8],
         count: usize,
         flags: i32,
-        addr: &sockaddr,
+        addr: &SocketAddress,
         wait: Option<&Cancellation>,
     ) -> Result<isize, NetError> {
         // Validate that count does not exceed buffer length to prevent out-of-bounds reads.
@@ -182,16 +177,12 @@ impl NetBackend {
         let flags: LibcMessageFlags =
             LibcMessageFlags::try_from_nanvix(flags).map_err(|e| NetError::Errno(e.code))?;
 
-        let sockaddr: LibcSocketAddress =
-            LibcSocketAddress::try_from(*addr).map_err(|e| NetError::Errno(e.code))?;
-        let inner: libc::sockaddr = sockaddr.inner();
-        let socklen: SocklenT = mem::size_of_val(&inner) as SocklenT;
+        let address: LibcSocketAddress =
+            LibcSocketAddress::try_from(addr).map_err(|e| NetError::Errno(e.code))?;
 
         debug!(
-            "libc::sendto(): sockfd={sockfd:?}, count={count:?}, flags={:?}, \
-             sockaddr.sa_family={:?}",
+            "libc::sendto(): sockfd={sockfd:?}, count={count:?}, flags={:?}, address={addr:?}",
             flags.inner(),
-            inner.sa_family,
         );
 
         let raw = i32_to_raw(sockfd);
@@ -203,8 +194,8 @@ impl NetBackend {
                     data.as_ptr(),
                     data.len(),
                     flags.inner(),
-                    &inner as *const libc::sockaddr,
-                    socklen,
+                    address.as_ptr(),
+                    address.length(),
                 )
             } {
                 result if result >= 0 => Ok(result as usize),
@@ -226,7 +217,7 @@ impl NetBackend {
         count: usize,
         flags: i32,
         wait: Option<&Cancellation>,
-    ) -> Result<(isize, sockaddr), NetError> {
+    ) -> Result<(isize, SocketAddress), NetError> {
         // Validate that count does not exceed buffer length to prevent out-of-bounds writes.
         if count > buf.len() {
             error!("recvfrom(): count ({count}) exceeds buffer length ({})", buf.len());
@@ -245,11 +236,10 @@ impl NetBackend {
         debug!("libc::recvfrom(): sockfd={sockfd:?}, len={count:?}, flags={flags:?}");
 
         let raw = i32_to_raw(sockfd);
-        let result: Result<(isize, sockaddr), NetError> = self
+        let result: Result<(isize, SocketAddress), NetError> = self
             .receive(sockfd, count, flags, wait, |received, flags| {
                 let data: &mut [u8] = &mut buf[received..count];
-                let mut address: libc::sockaddr = unsafe { mem::zeroed() };
-                let mut address_len: SocklenT = mem::size_of::<libc::sockaddr>() as SocklenT;
+                let mut address: LibcSocketAddress = LibcSocketAddress::empty();
                 let mut ancillary: bool = false;
                 match unsafe {
                     raw_recvfrom(
@@ -257,17 +247,14 @@ impl NetBackend {
                         data.as_mut_ptr(),
                         data.len(),
                         flags.inner(),
-                        &mut address as *mut libc::sockaddr,
-                        &mut address_len as *mut SocklenT,
+                        address.as_mut_ptr(),
+                        address.length_mut(),
                         &mut ancillary,
                     )
                 } {
                     result if result >= 0 => {
-                        let addr: sockaddr = sockaddr {
-                            sa_len: address_len as u8,
-                            sa_family: address.sa_family as u8,
-                            sa_data: sa_data_to_u8(address.sa_data),
-                        };
+                        let addr: SocketAddress = SocketAddress::try_from(&address)
+                            .map_err(|e| NetError::Errno(e.code))?;
                         Ok((result as usize, ancillary, addr))
                     },
                     _ => Err(last_error("libc::recvfrom()")),

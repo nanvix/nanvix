@@ -19,6 +19,7 @@ pub(crate) type RawSocket = libc::c_int;
 // Socket Constants
 //==================================================================================================
 
+pub(crate) const AF_UNSPEC: libc::c_int = libc::AF_UNSPEC;
 pub(crate) const AF_INET: libc::c_int = libc::AF_INET;
 pub(crate) const AF_INET6: libc::c_int = libc::AF_INET6;
 pub(crate) const AF_UNIX: libc::c_int = libc::AF_UNIX;
@@ -161,26 +162,26 @@ pub(crate) unsafe fn raw_set_latch(latch: RawSocket) -> libc::c_int {
 }
 
 //==================================================================================================
-// Address Helpers
+// Address Types
 //==================================================================================================
 
-/// Platform-specific `sockaddr.sa_data` conversion from `[u8; 14]`.
-#[inline]
-pub(crate) fn sa_data_from_u8(data: [u8; 14]) -> [i8; 14] {
-    unsafe { core::mem::transmute::<[u8; 14], [i8; 14]>(data) }
-}
+/// Storage of the host for a socket address of any family.
+pub(crate) type SockaddrStorage = libc::sockaddr_storage;
 
-/// Platform-specific `sockaddr.sa_data` conversion to `[u8; 14]`.
-#[inline]
-pub(crate) fn sa_data_to_u8(data: [i8; 14]) -> [u8; 14] {
-    unsafe { core::mem::transmute::<[i8; 14], [u8; 14]>(data) }
-}
+/// IPv4 socket address of the host.
+pub(crate) type SockaddrIn = libc::sockaddr_in;
 
-/// Platform-specific `sa_family_t` for sockaddr construction.
-#[inline]
-pub(crate) fn to_sa_family(fam: SaFamilyT) -> libc::sa_family_t {
-    fam
-}
+/// IPv4 address of the host.
+pub(crate) type InAddr = libc::in_addr;
+
+/// IPv6 socket address of the host.
+pub(crate) type SockaddrIn6 = libc::sockaddr_in6;
+
+/// IPv6 address of the host.
+pub(crate) type In6Addr = libc::in6_addr;
+
+/// Unix socket address of the host.
+pub(crate) type SockaddrUn = libc::sockaddr_un;
 
 //==================================================================================================
 // Winsock Initialization (no-op on Unix)
