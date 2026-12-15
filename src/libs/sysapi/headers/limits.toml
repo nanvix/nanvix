@@ -58,6 +58,12 @@ group = "abi"
 emit = false
 
 [[rust_constants]]
+path = "limits::PTHREAD_DESTRUCTOR_ITERATIONS"
+c_value = "4"
+group = "abi"
+emit = false
+
+[[rust_constants]]
 path = "limits::PTHREAD_KEYS_MAX"
 c_value = "128"
 group = "abi"
@@ -86,6 +92,10 @@ emit = false
 
 [[rust_constants]]
 path = "limits::XOPEN_PATH_MAX"
+emit = false
+
+[[rust_constants]]
+path = "limits::_POSIX_THREAD_DESTRUCTOR_ITERATIONS"
 emit = false
 
 [[rust_constants]]
@@ -131,6 +141,7 @@ text = """
 #define NAME_MAX 255
 #define OPEN_MAX 64
 #define PATH_MAX 1024
+#define PTHREAD_DESTRUCTOR_ITERATIONS 4
 #define PTHREAD_KEYS_MAX 128
 #define SEM_VALUE_MAX 0x7fffffff
 #define SSIZE_MAX INT_MAX

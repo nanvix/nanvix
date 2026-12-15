@@ -23,6 +23,9 @@ pub const GETENTROPY_MAX: usize = 256;
 /// Maximum number of bytes in a multibyte character for the supported encoding.
 pub const MB_LEN_MAX: usize = 4;
 
+/// The number of attempts made to destroy the thread-specific data values of a thread on its exit.
+pub const _POSIX_THREAD_DESTRUCTOR_ITERATIONS: usize = 4;
+
 /// The number of data keys per process.
 pub const _POSIX_THREAD_KEYS_MAX: usize = 128;
 
@@ -68,6 +71,10 @@ pub const XOPEN_PATH_MAX: usize = 1024;
 
 /// Maximum value for an object of type [`crate::sys::types::ssize_t`].
 pub const SSIZE_MAX: c_ssize_t = 0x7fffffff;
+
+/// Maximum number of attempts made to destroy the thread-specific data values of a thread on its
+/// exit.
+pub const PTHREAD_DESTRUCTOR_ITERATIONS: usize = _POSIX_THREAD_DESTRUCTOR_ITERATIONS;
 
 /// Maximum number of data keys that can be created by a process.
 pub const PTHREAD_KEYS_MAX: usize = _POSIX_THREAD_KEYS_MAX;

@@ -16,7 +16,11 @@ use ::sys::error::{
     ErrorCode,
 };
 use ::sysapi::{
-    limits::PTHREAD_KEYS_MAX,
+    ffi::c_void,
+    limits::{
+        PTHREAD_DESTRUCTOR_ITERATIONS,
+        PTHREAD_KEYS_MAX,
+    },
     sys_types::{
         pthread_key_t,
         pthread_t,
@@ -44,6 +48,11 @@ pub struct Pointer {
 impl Pointer {
     pub fn null() -> Pointer {
         Pointer { addr: 0 }
+    }
+
+    /// Tells whether this pointer is null.
+    pub fn is_null(&self) -> bool {
+        self.addr == 0
     }
 }
 
@@ -77,6 +86,9 @@ impl<T> From<Pointer> for *mut T {
 
 #[derive(Default, Debug, Clone)]
 pub struct ThreadData {
+    /// Destructor of the values of the key, if any, which runs when a thread exits (see
+    /// `run_destructors()`).
+    destructor: Option<extern "C" fn(*mut c_void)>,
     /// Values of the key, indexed by the identifier of the thread that set them, which `fork()`
     /// preserves (see `calling_thread()`).
     value: BTreeMap<pthread_t, Pointer>,
@@ -91,17 +103,24 @@ pub struct ThreadData {
 ///
 /// Creates a thread-specific data key.
 ///
+/// # Parameters
+///
+/// - `destructor`: Function that destroys the values of the key when threads exit, if any.
+///
 /// # Returns
 ///
 /// If successful, the newly created key is returned. Otherwise, `None` is returned instead.
 ///
-pub fn pthread_key_create() -> Option<pthread_key_t> {
+pub fn pthread_key_create(destructor: Option<extern "C" fn(*mut c_void)>) -> Option<pthread_key_t> {
     lock_masked(&THREAD_DATA)
         .iter_mut()
         .enumerate()
         .find_map(|(i, key)| {
             if key.is_none() {
-                *key = Some(ThreadData::default());
+                *key = Some(ThreadData {
+                    destructor,
+                    value: BTreeMap::new(),
+                });
                 Some(i as pthread_key_t)
             } else {
                 None
@@ -112,7 +131,8 @@ pub fn pthread_key_create() -> Option<pthread_key_t> {
 ///
 /// # Description
 ///
-/// Deletes a thread-specific data key.
+/// Deletes a thread-specific data key. The values of the key are dropped, and its destructor is
+/// not called.
 ///
 /// # Parameters
 ///
@@ -215,6 +235,74 @@ pub fn pthread_setspecific(key: pthread_key_t, value: Pointer) -> Result<(), Err
             Err(Error::new(ErrorCode::NoSuchEntry, reason))
         },
     }
+}
+
+///
+/// # Description
+///
+/// Runs the destructors of the thread-specific data of the calling thread, which exits, and drops
+/// the data that remains. `pthread_exit()` and a return from the start routine of a thread call
+/// this function, once the cleanup handlers of the thread ran or were discarded. Each pass goes
+/// through the keys: when a key has a destructor and a value other than null for the thread, the
+/// value is set to null and the destructor is called with it. Passes repeat while they call
+/// destructors, at most [`PTHREAD_DESTRUCTOR_ITERATIONS`] times. Destructors run without the lock
+/// of the table held, so they may use thread-specific data.
+///
+pub(super) fn run_destructors() {
+    let Ok(thread): Result<pthread_t, Error> = calling_thread("run_destructors") else {
+        return;
+    };
+
+    for _ in 0..PTHREAD_DESTRUCTOR_ITERATIONS {
+        let mut called: bool = false;
+        let mut next: usize = 0;
+        while let Some((key, destructor, value)) = take_value(thread, next) {
+            destructor(value.into());
+            called = true;
+            next = key + 1;
+        }
+        if !called {
+            break;
+        }
+    }
+
+    // Drop the values that remain: those of keys without destructors, and those that destructors
+    // set in the last pass.
+    for tda in lock_masked(&THREAD_DATA).iter_mut().flatten() {
+        tda.value.remove(&thread);
+    }
+}
+
+///
+/// # Description
+///
+/// Takes the next value of a thread to destroy, that of the first key, from a given one on, that
+/// has a destructor and a value other than null for the thread. The value is set to null.
+///
+/// # Parameters
+///
+/// - `thread`: Identifier of the thread.
+/// - `first`: Index of the first key to check.
+///
+/// # Returns
+///
+/// The index of the key, its destructor, and the value, or `None` if no key from `first` on has a
+/// value to destroy.
+///
+fn take_value(
+    thread: pthread_t,
+    first: usize,
+) -> Option<(usize, extern "C" fn(*mut c_void), Pointer)> {
+    lock_masked(&THREAD_DATA)
+        .iter_mut()
+        .enumerate()
+        .skip(first)
+        .find_map(|(key, tda)| {
+            let tda: &mut ThreadData = tda.as_mut()?;
+            let destructor: extern "C" fn(*mut c_void) = tda.destructor?;
+            let value: Pointer = tda.value.remove(&thread).filter(|value| !value.is_null())?;
+            Some((key, destructor, value))
+        })
 }
 
 ///

@@ -32,14 +32,8 @@ pub unsafe extern "C" fn pthread_key_create(
         return ErrorCode::InvalidArgument.get();
     }
 
-    // Check if destructor is not null.
-    if destructor.is_some() {
-        ::syslog::warn!("pthread_key_create(): destructors are not supported");
-        return ErrorCode::OperationNotSupported.get();
-    }
-
     // Create key.
-    match crate::pthread::pthread_key_create() {
+    match crate::pthread::pthread_key_create(destructor) {
         Some(key) => {
             *key_ptr = key;
             0

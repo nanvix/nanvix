@@ -98,6 +98,10 @@ size of its attributes, rounded up to whole pages, without taking space from the
 with the default attributes or with attributes that provide a stack. Child processes then access
 the guard area of a thread right below its stack, at its lowest byte, and by overflowing the stack,
 and each must be killed by the fault.
+It also checks that the destructors of thread-specific data keys run when a thread calls
+`pthread_exit()` or returns from its start routine, after its cleanup handlers: once for each value
+of the thread that is not NULL, again for the values that they store, for at most
+`PTHREAD_DESTRUCTOR_ITERATIONS` passes, and never for a key that `pthread_key_delete()` deleted.
 The `posix/test-c-thread-exit` suite parks a request of a helper thread in a daemon, then ends the
 thread with `pthread_exit()` from a signal handler, which runs before the C library can cancel the
 request, while its siblings keep running. A sibling must still reap the child that the dead thread

@@ -180,6 +180,7 @@ int main(int argc, const char *argv[])
     test_pthread_cond_static_init();
     test_pthread_cond_timedwait();
     test_pthread_tda();
+    test_pthread_key_destructor();
     test_thread_local();
     test_semaphore();
 
