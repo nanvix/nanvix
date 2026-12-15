@@ -78,6 +78,9 @@
  *      the thread that forks keeps its stack in a child, and the main thread has no stack of the
  *      registry of threads, so a child releases no other stack than the one of the thread of the
  *      main thread.
+ *  17. As case 14, with shared mappings, whose pages the children share instead of copying them on
+ *      write. A child duplicated while mmap() maps the range shares the pages that are mapped by
+ *      then, and must unmap them, which leaves them mapped in the parent, and release the range.
  *
  * Every wait is bounded, so that a regression fails instead of hanging: children are polled with
  * waitpid(WNOHANG) until a deadline and killed if they hang, and alarm() bounds the whole run. The
@@ -229,8 +232,11 @@ static atomic_uint forks_done;
 /* Mapping of case 9, whose tail the busy thread unmaps and maps again. */
 static unsigned char *regrown_region;
 
-/* Range that the busy thread of case 14 maps and unmaps, once it settled. */
+/* Range that the busy thread of cases 14 and 17 maps and unmaps, once it settled. */
 static atomic_uintptr_t mapped_range;
+
+/* Kind of the mappings of cases 14 and 17, and of their children: MAP_PRIVATE or MAP_SHARED. */
+static int mapping_kind = MAP_PRIVATE;
 
 /* Base address of the library that the busy thread of case 15 loads, once it settled. */
 static atomic_uintptr_t library_base;
@@ -379,9 +385,9 @@ static int regrow_tail(void)
 }
 
 /*
- * Unmaps the range that the busy thread of case 14 maps, if the child has it, and maps as much,
- * which must get the same range, as every page and address of the range must be free. Writes to
- * each page. Runs in a child.
+ * Unmaps the range that the busy thread of cases 14 and 17 maps, if the child has it, and maps as
+ * much, which must get the same range, as every page and address of the range must be free. Writes
+ * to each page. Runs in a child.
  */
 static int remap_range(void)
 {
@@ -390,7 +396,7 @@ static int remap_range(void)
         return (CHILD_MUNMAP_FAILED);
     }
     unsigned char *remapped =
-        mmap(NULL, REGION_LENGTH, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        mmap(NULL, REGION_LENGTH, PROT_READ | PROT_WRITE, mapping_kind | MAP_ANONYMOUS, -1, 0);
     if (remapped == MAP_FAILED) {
         return (CHILD_MMAP_FAILED);
     }
@@ -555,7 +561,7 @@ static void *map_and_unmap(void *argument)
     (void)argument;
     for (unsigned int iteration = 0; !atomic_load(&stop_busy_thread); iteration++) {
         unsigned char *range =
-            mmap(NULL, REGION_LENGTH, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            mmap(NULL, REGION_LENGTH, PROT_READ | PROT_WRITE, mapping_kind | MAP_ANONYMOUS, -1, 0);
         if (range == MAP_FAILED) {
             atomic_store(&busy_thread_failed, 1);
             break;
@@ -1249,6 +1255,15 @@ static int test_pending_stack(void)
     return (failure);
 }
 
+/* Case 17: like case 14, with shared mappings. */
+static int test_shared_mapping(void)
+{
+    mapping_kind = MAP_SHARED;
+    int failure = fork_once_settled(map_and_unmap, remap_range);
+    mapping_kind = MAP_PRIVATE;
+    return (failure);
+}
+
 /* Forks a child that exits at once, and waits for it. Handles the signals of cases 3, 8 and 13. */
 static void fork_in_handler(int signum)
 {
@@ -1453,6 +1468,7 @@ int main(void)
     status = run_case(14, "mapping", test_mapping, status);
     status = run_case(15, "unloading", test_unloading, status);
     status = run_case(16, "pending stack", test_pending_stack, status);
+    status = run_case(17, "shared mapping", test_shared_mapping, status);
     /* Run last: a handler that hangs keeps the locks of fork(), so it aborts the run. */
     status = run_case(3, "fork in signal handler", test_fork_in_handler, status);
     status = run_case(8, "fork in signal handler, registries", test_fork_in_handler_registries,

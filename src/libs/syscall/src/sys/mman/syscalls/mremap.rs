@@ -47,7 +47,9 @@ use ::sysalloc::vaddr;
 /// Resizes a range of memory that `mmap()` mapped, and moves it if needed and allowed. Shrinking
 /// the range unmaps its pages past the new size. Growing it maps zeroed pages right past its end,
 /// with the protection of its last page, if they are free. Otherwise, if the range may move, its
-/// pages are copied to a new range, with their protection, and unmapped.
+/// pages are copied to a new range, with their protection, and unmapped. A range that holds shared
+/// pages cannot grow, as the pages that it would gain or the copies of its pages would not be shared
+/// with the processes that share its pages.
 ///
 /// # Parameters
 ///
@@ -64,7 +66,8 @@ use ::sysalloc::vaddr;
 /// # Errors
 ///
 /// - [`ErrorCode::InvalidArgument`]: `base` is not page-aligned, a size is zero or cannot be
-///   rounded up, or the range grows and holds pages of a shared mapping of a file.
+///   rounded up, or the range would grow and holds shared pages or pages of a shared mapping of
+///   a file.
 /// - [`ErrorCode::BadAddress`]: A page of the range is not mapped.
 /// - [`ErrorCode::OutOfMemory`]: The range cannot grow in place and may not move, or there is not
 ///   enough memory or virtual address space.
@@ -136,6 +139,16 @@ pub fn mremap(
         .is_some()
     {
         let reason: &str = "shared mapping of a file cannot grow";
+        ::syslog::warn!("mremap(): {reason} (base={base:?}, old_size={old_size})");
+        return Err(Error::new(ErrorCode::InvalidArgument, reason));
+    }
+
+    // The pages that a shared range would gain, or the copies of its pages, would not be shared.
+    if segments
+        .range(base..end)
+        .any(|(_, segment)| segment.is_shared())
+    {
+        let reason: &str = "shared memory range cannot grow";
         ::syslog::warn!("mremap(): {reason} (base={base:?}, old_size={old_size})");
         return Err(Error::new(ErrorCode::InvalidArgument, reason));
     }

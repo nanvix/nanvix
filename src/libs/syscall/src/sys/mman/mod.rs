@@ -33,7 +33,10 @@ cfg_if::cfg_if! {
             file::mmap_file,
             madvise::madvise,
             mlock::mlock,
-            mmap::mmap,
+            mmap::{
+                mmap,
+                mmap_shared,
+            },
             mmap_reserve,
             mprotect::mprotect,
             mremap::mremap,

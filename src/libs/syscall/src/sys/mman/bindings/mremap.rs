@@ -55,8 +55,9 @@ use ::syslog::trace_syscall;
 ///
 /// On success, returns the start address of the resized mapping. On failure, returns `MAP_FAILED`,
 /// leaves the mapping unchanged, and sets `errno` to indicate the error:
-/// - `EINVAL`: `old_address` is not page-aligned, `old_size` or `new_size` is zero, or `flags`
-///   holds a flag other than `MREMAP_MAYMOVE`.
+/// - `EINVAL`: `old_address` is not page-aligned, `old_size` or `new_size` is zero, `flags` holds a
+///   flag other than `MREMAP_MAYMOVE`, or the mapping would grow and holds pages of a shared
+///   mapping.
 /// - `EFAULT`: a page of the range that starts at `old_address` and spans `old_size` bytes is not
 ///   mapped.
 /// - `ENOMEM`: the mapping cannot grow in place and `MREMAP_MAYMOVE` is not set, or there is not
@@ -76,6 +77,8 @@ use ::syslog::trace_syscall;
 /// - A private mapping of a file grows with zeroed pages, rather than with the bytes of the file,
 ///   and a range that holds pages of a shared mapping of a file fails to grow with `EINVAL`.
 /// - `MREMAP_FIXED` and `MREMAP_DONTUNMAP` are not supported, and fail with `EINVAL`.
+/// - A shared mapping can shrink, but not grow: the pages that it would gain, or the copies of its
+///   pages if it moved, would not be shared with the processes that share it.
 /// - A range that spans several adjacent mappings is resized as a single mapping.
 /// - Moving a mapping copies its pages, so it needs memory for the old and the new pages at once,
 ///   and writes that other threads make to the mapping during the call may be lost.

@@ -34,6 +34,10 @@ extern void test_mprotect_partial(void);
 // cannot resize, leaving mappings unchanged.
 extern void test_mremap(void);
 
+// Tests whether shared anonymous mappings stay shared across `fork()`, `mprotect()`, `munmap()`,
+// and kernel writes, and whether `mremap()` shrinks them but does not grow them.
+extern void test_mmap_shared(void);
+
 // Tests whether we can advise the system about the use of mapped memory with `madvise()`.
 extern void test_madvise(void);
 
