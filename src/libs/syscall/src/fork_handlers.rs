@@ -72,6 +72,11 @@
 //! address of their holder instead (see `sys::sync::OwnerLock`), so that `fork()` fails with
 //! `EAGAIN` in a handler that interrupted their holder, and the heap aborts the process if the
 //! handler allocates.
+//!
+//! The lock that serializes the write-backs of the shared mappings of files comes between the
+//! registries of the threads library and the descriptor cache in the lock order, as its holders
+//! write to files, but `fork()` does not take it, so that it never waits for their I/O: the
+//! `child` handler of the map of memory segments releases it (see `crate::sys::mman`).
 
 //==================================================================================================
 // Imports

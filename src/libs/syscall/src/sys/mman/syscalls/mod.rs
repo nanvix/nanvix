@@ -252,7 +252,8 @@ pub(crate) unsafe fn unlock_segments_after_fork() {
 /// unless one of its pages could not be unmapped. Adjacent ranges, such as the pieces of the range
 /// of a library, are released at once, as their owner would have released them: a range that is
 /// adjacent to no free range takes an entry of the free list of the allocator, which may be full.
-/// This is the `child` fork handler of the map.
+/// The shared mappings of files are reset first (see [`file::reset_in_child()`]). This is the
+/// `child` fork handler of the map.
 ///
 /// # Safety
 ///
@@ -267,6 +268,7 @@ pub(crate) unsafe fn unlock_segments_in_child() {
         MMAP_SEGMENTS.force_unlock();
     }
     let mut segments: MutexGuard<'static, Segments> = MMAP_SEGMENTS.lock();
+    file::reset_in_child(&mut segments);
     let mut in_flight: Vec<(VirtualAddress, usize)> = ::core::mem::take(&mut segments.in_flight);
     if in_flight.is_empty() {
         return;
@@ -378,7 +380,8 @@ fn relock_segments() -> MutexGuard<'static, Segments> {
 ///
 /// - `segments`: Locked map of memory segments.
 /// - `removed`: Segments to unmap, which are no longer in the map, and whose ranges are reserved.
-/// - `files`: Runs of shared mappings of files that were removed with the segments.
+/// - `files`: Runs of shared mappings of files that were removed with the segments. Dropping them
+///   closes the descriptors that no run uses anymore (see `SharedFile`).
 ///
 fn unlock_and_discard(
     segments: LockedSegments,
@@ -389,8 +392,8 @@ fn unlock_and_discard(
         segments,
         _signal_mask: signal_mask,
     } = segments;
-    // Every value that owns heap memory is dropped in discard(), or here, before the signal mask is
-    // restored.
+    // Every value that owns heap memory, or a descriptor, is dropped in discard(), which unlocks
+    // the map, or here, before the signal mask is restored.
     discard(segments, removed);
     drop(files);
     drop(signal_mask);

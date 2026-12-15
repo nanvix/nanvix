@@ -246,6 +246,74 @@ impl MemorySegment {
     ///
     /// # Description
     ///
+    /// Copies bytes of the memory segment into a buffer. The pages that hold the bytes are made
+    /// readable while they are copied, if they cannot be read, which is why the segment is borrowed
+    /// mutably: no other reader can restore their protection meanwhile.
+    ///
+    /// # Parameters
+    ///
+    /// - `offset`: Offset in the segment of the first byte to copy.
+    /// - `bytes`: Buffer that receives the bytes.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns empty. On failure, it returns an `Error` indicating the
+    /// reason for the failure.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::BadAddress`]: The bytes do not all lie in the segment.
+    /// - Any error of the kernel calls that change the protection of the pages.
+    ///
+    pub fn read(&mut self, offset: usize, bytes: &mut [u8]) -> Result<(), Error> {
+        // Check if the bytes do not all lie in the segment.
+        match offset.checked_add(bytes.len()) {
+            Some(end) if end <= self.capacity => {},
+            _ => {
+                let reason: &str = "bytes exceed capacity";
+                ::syslog::warn!("read(): {reason} (offset={offset}, len={})", bytes.len());
+                return Err(Error::new(ErrorCode::BadAddress, reason));
+            },
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let start: usize = self.base.into_raw_value() + offset;
+        let end: usize = start + bytes.len();
+
+        // Make the pages readable while they are copied, keeping their other permissions. See new()
+        // for why the cached getpid() is correct.
+        let pages: (VirtualAddress, VirtualAddress) = (
+            VirtualAddress::from_raw_value(::sys::mm::align_down(start, PAGE_ALIGNMENT)),
+            VirtualAddress::from_raw_value(end)
+                .align_up(PAGE_ALIGNMENT)
+                .ok_or_else(|| Error::new(ErrorCode::BadAddress, "address overflow"))?,
+        );
+        let unreadable: bool = !self.access.is_readable();
+        let pid: ProcessIdentifier = kcall::pm::getpid()?;
+        if unreadable {
+            let readable: AccessPermission = AccessPermission::try_from(
+                u8::from(self.access) | u8::from(AccessPermission::RDONLY),
+            )?;
+            protect_range(pid, pages.0, pages.1, readable)?;
+        }
+
+        // SAFETY: the segment owns its pages, which are mapped and readable for `bytes.len()` bytes
+        // from `start`, and the buffer of the caller is not one of them.
+        unsafe {
+            ptr::copy_nonoverlapping(start as *const u8, bytes.as_mut_ptr(), bytes.len());
+        }
+
+        if unreadable {
+            protect_range(pid, pages.0, pages.1, self.access)?;
+        }
+
+        Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
     /// Copies the contents of the memory segment to the start of another memory segment, which then
     /// gets the protection of the memory segment. Pages of the memory segment that cannot be read
     /// are made readable while they are copied.

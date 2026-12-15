@@ -127,9 +127,7 @@ pub fn mprotect(
 
     // A shared mapping of a file that is not open for writing may never be written.
     if (c_int::from(prot) & PROT_WRITE) != 0
-        && overlapping(&segments.segments.files, base, end)
-            .next()
-            .is_some()
+        && overlapping(&segments.segments.files, base, end).any(|mapping| mapping.file().is_none())
     {
         let reason: &'static str = "shared mapping of a file is not open for writing";
         ::syslog::warn!("mprotect(): {reason} (base={base:?}, len={len}, prot={prot:?})");
