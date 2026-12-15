@@ -1516,6 +1516,35 @@ impl EventManager {
         Self::get_mut()?.try_borrow_mut()?.notify_lifecycle_owner()
     }
 
+    ///
+    /// # Description
+    ///
+    /// Wakes the thread-exit observer, so that it receives its queued thread-termination records.
+    ///
+    /// # Parameters
+    ///
+    /// - `observer`: Identifier of the thread-exit observer.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, empty is returned. Otherwise, an error is returned instead.
+    ///
+    /// # Safety
+    ///
+    /// This function is unsafe because it operates on global variables.
+    ///
+    /// This function is safe to use if and only if the following conditions are met:
+    ///
+    /// - The process manager is initialized.
+    /// - The calling process does not hold a reference to the process manager.
+    ///
+    pub unsafe fn notify_thread_exit_observer(observer: ProcessIdentifier) -> Result<(), Error> {
+        trace!("waking thread-exit observer: pid={:?}", observer);
+        Self::get_mut()?
+            .try_borrow_mut()?
+            .notify_all_process_threads(observer)
+    }
+
     fn try_borrow_mut(&self) -> Result<RefMut<'_, EventManagerInner>, Error> {
         match self.0.try_borrow_mut() {
             Ok(em) => Ok(em),

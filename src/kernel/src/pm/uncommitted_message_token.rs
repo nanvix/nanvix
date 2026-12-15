@@ -16,6 +16,8 @@ use ::sys::pm::ThreadIdentifier;
 pub(crate) enum UncommittedMessageToken {
     /// Selected lifecycle notification.
     Lifecycle(DeliverySequence),
+    /// Selected copy of a thread-termination record for the thread-exit observer.
+    ThreadExit(DeliverySequence),
     /// Selected mailbox message.
     Mailbox {
         /// Receiving thread used to select the eligible mailbox entry.

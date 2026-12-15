@@ -122,32 +122,49 @@ impl LifecycleNotification {
     /// The serialized lifecycle message.
     ///
     fn to_message(&self, owner: ProcessIdentifier) -> Message {
-        let mut payload: [u8; Message::PAYLOAD_SIZE] = [0u8; Message::PAYLOAD_SIZE];
-        let message_type: MessageType = match self {
+        match self {
             Self::Creation(info, _) => {
-                let info_bytes = info.to_ne_bytes();
-                payload[0..info_bytes.len()].copy_from_slice(&info_bytes);
-                MessageType::ProcessCreationEvent
+                lifecycle_message(MessageType::ProcessCreationEvent, &info.to_ne_bytes(), owner)
             },
             Self::Termination(info, _) => {
-                let info_bytes = info.to_ne_bytes();
-                payload[0..info_bytes.len()].copy_from_slice(&info_bytes);
-                MessageType::ProcessTerminationEvent
+                lifecycle_message(MessageType::ProcessTerminationEvent, &info.to_ne_bytes(), owner)
             },
             Self::ThreadTermination(info, _) => {
-                let info_bytes = info.to_ne_bytes();
-                payload[0..info_bytes.len()].copy_from_slice(&info_bytes);
-                MessageType::ThreadTerminationEvent
+                lifecycle_message(MessageType::ThreadTerminationEvent, &info.to_ne_bytes(), owner)
             },
-        };
-
-        Message {
-            source: MessageSender::KERNEL,
-            destination: MessageReceiver::new(owner, ThreadIdentifier::NONE),
-            message_type,
-            payload,
-            ..Message::default()
         }
+    }
+}
+
+///
+/// # Description
+///
+/// Builds a lifecycle message that the kernel sends to a process.
+///
+/// # Parameters
+///
+/// - `message_type`: Type of the lifecycle message.
+/// - `info_bytes`: Serialized lifecycle record, which fits in the payload of a message.
+/// - `receiver`: Identifier of the process that receives the message.
+///
+/// # Returns
+///
+/// The lifecycle message.
+///
+fn lifecycle_message(
+    message_type: MessageType,
+    info_bytes: &[u8],
+    receiver: ProcessIdentifier,
+) -> Message {
+    let mut payload: [u8; Message::PAYLOAD_SIZE] = [0u8; Message::PAYLOAD_SIZE];
+    payload[0..info_bytes.len()].copy_from_slice(info_bytes);
+
+    Message {
+        source: MessageSender::KERNEL,
+        destination: MessageReceiver::new(receiver, ThreadIdentifier::NONE),
+        message_type,
+        payload,
+        ..Message::default()
     }
 }
 
@@ -444,6 +461,81 @@ impl LifecycleQueue {
 }
 
 //==================================================================================================
+// Thread-Exit Records
+//==================================================================================================
+
+/// Copy of a thread-termination record queued for the thread-exit observer.
+struct ThreadExitRecord {
+    /// Delivery sequence, shared with the original record queued for the lifecycle owner.
+    sequence: DeliverySequence,
+    /// Thread-termination record.
+    info: ThreadTerminationInfo,
+    /// Did the lifecycle owner receive the original record? If so, the reservation of the thread
+    /// is released when the observer receives this copy.
+    owner_received: bool,
+}
+
+/// Number of thread-exit records that may be queued. A queued copy retains the thread-termination
+/// reservation of its thread until the observer receives it, so these reservations bound the queue.
+const THREAD_EXIT_CAPACITY: usize = THREAD_TERMINATION_RESERVATIONS;
+
+/// Fixed-capacity FIFO of thread-exit records. The records are stored inline, because the queue
+/// does not fit in one slab of the kernel heap on every target, and committing a record must not
+/// allocate.
+struct ThreadExitQueue {
+    /// Queued records, oldest first, in slots `0..len`.
+    records: [Option<ThreadExitRecord>; THREAD_EXIT_CAPACITY],
+    /// Number of queued records.
+    len: usize,
+}
+
+impl ThreadExitQueue {
+    /// Creates an empty queue.
+    const fn new() -> Self {
+        Self {
+            records: [const { None }; THREAD_EXIT_CAPACITY],
+            len: 0,
+        }
+    }
+
+    /// Reports whether no record is queued.
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the oldest record, if any.
+    fn front(&self) -> Option<&ThreadExitRecord> {
+        self.records.first().and_then(Option::as_ref)
+    }
+
+    /// Returns the queued record with a given delivery sequence, if any.
+    fn find_mut(&mut self, sequence: DeliverySequence) -> Option<&mut ThreadExitRecord> {
+        self.records[..self.len]
+            .iter_mut()
+            .filter_map(Option::as_mut)
+            .find(|record| record.sequence == sequence)
+    }
+
+    /// Appends a record. Reservations bound the queue, so a full queue is a kernel bug.
+    fn push_back(&mut self, record: ThreadExitRecord) {
+        match self.records.get_mut(self.len) {
+            Some(slot) => *slot = Some(record),
+            None => unreachable!("thread-exit queue is full"),
+        }
+        self.len += 1;
+    }
+
+    /// Removes and returns the oldest record, if any. The queue holds at most a few dozen records,
+    /// so shifting the others is cheap.
+    fn pop_front(&mut self) -> Option<ThreadExitRecord> {
+        let record: ThreadExitRecord = self.records.first_mut()?.take()?;
+        self.records[..self.len].rotate_left(1);
+        self.len -= 1;
+        Some(record)
+    }
+}
+
+//==================================================================================================
 // Delivery Broker
 //==================================================================================================
 
@@ -489,6 +581,17 @@ pub(super) struct LifecycleDisposal {
 /// creation resumes as soon as deliveries release reservations. The permanent bootstrap kernel
 /// thread never terminates and reserves nothing.
 ///
+/// # Thread-Exit Observer
+///
+/// Besides the owner of the scheduling-event class, one process may be bound as the thread-exit
+/// observer: the kernel then queues a copy of every thread-termination record for it, under the
+/// sequence of the original record. The observer is served its copies with the same ordering rule,
+/// so it receives the termination of a thread after every message that the thread sent to it, and
+/// can reclaim the requests that the thread left pending. A thread-termination reservation is
+/// released only when both the owner and the observer received the record, so a stalled observer
+/// backpressures thread creation as a stalled owner does. The copies of an observer that terminates
+/// are discarded.
+///
 pub(super) struct DeliveryBroker {
     /// Sequence number to allocate to the next committed item.
     next_sequence: Option<DeliverySequence>,
@@ -498,10 +601,17 @@ pub(super) struct DeliveryBroker {
     creation_reservations: LifecycleReservationPool<PROCESS_CREATION_RESERVATIONS>,
     /// Capacity reserved by live processes or queued process-termination records.
     termination_reservations: LifecycleReservationPool<PROCESS_TERMINATION_RESERVATIONS>,
-    /// Capacity reserved by live threads or queued thread-termination records.
+    /// Capacity reserved by live threads, or by thread-termination records that the lifecycle owner
+    /// or the thread-exit observer did not receive yet.
     thread_termination_reservations: LifecycleReservationPool<THREAD_TERMINATION_RESERVATIONS>,
     /// Does the lifecycle owner need a deferred wakeup attempt?
     lifecycle_wakeup_pending: bool,
+    /// Process that receives a copy of every thread-termination record, if any.
+    thread_exit_observer: Option<ProcessIdentifier>,
+    /// Copies of thread-termination records for the thread-exit observer, in production order.
+    thread_exits: ThreadExitQueue,
+    /// Does the thread-exit observer need a deferred wakeup attempt?
+    thread_exit_wakeup_pending: bool,
     /// Has terminal shutdown disposal already run?
     disposed: bool,
 }
@@ -532,6 +642,9 @@ impl DeliveryBroker {
             termination_reservations: LifecycleReservationPool::new(),
             thread_termination_reservations: LifecycleReservationPool::new(),
             lifecycle_wakeup_pending: false,
+            thread_exit_observer: None,
+            thread_exits: ThreadExitQueue::new(),
+            thread_exit_wakeup_pending: false,
             disposed: false,
         })
     }
@@ -756,7 +869,8 @@ impl DeliveryBroker {
     ///
     /// # Description
     ///
-    /// Commits a thread-termination record in the ordered delivery domain.
+    /// Commits a thread-termination record in the ordered delivery domain, and queues a copy for
+    /// the thread-exit observer, if one is bound.
     ///
     /// # Parameters
     ///
@@ -766,7 +880,7 @@ impl DeliveryBroker {
     /// # Panics
     ///
     /// This function panics if lifecycle delivery was already disposed, the delivery sequence is
-    /// exhausted, or the preallocated lifecycle queue is full.
+    /// exhausted, or the preallocated lifecycle or thread-exit queue is full.
     ///
     pub(super) fn commit_thread_termination(
         &mut self,
@@ -775,6 +889,14 @@ impl DeliveryBroker {
     ) {
         assert!(!self.disposed, "lifecycle delivery used after disposal");
         let sequence: DeliverySequence = self.allocate_sequence();
+        if self.thread_exit_observer.is_some() {
+            self.thread_exits.push_back(ThreadExitRecord {
+                sequence,
+                info,
+                owner_received: false,
+            });
+            self.thread_exit_wakeup_pending = true;
+        }
         self.lifecycle
             .push_back((sequence, LifecycleNotification::ThreadTermination(info, credit)));
         self.lifecycle_wakeup_pending = true;
@@ -789,7 +911,7 @@ impl DeliveryBroker {
     ///
     /// The sequence number of the oldest lifecycle record, or [`None`] if none is buffered.
     ///
-    fn lifecycle_sequence(&self) -> Option<DeliverySequence> {
+    pub(super) fn lifecycle_sequence(&self) -> Option<DeliverySequence> {
         self.lifecycle.front().map(|(sequence, _)| *sequence)
     }
 
@@ -888,7 +1010,7 @@ impl DeliveryBroker {
             Some(record) => record,
             None => unreachable!("lifecycle delivery token identifies a missing record"),
         };
-        self.release_notification(notification);
+        self.release_notification(sequence, notification);
         if self.lifecycle.is_empty() {
             self.lifecycle_wakeup_pending = false;
         }
@@ -897,22 +1019,32 @@ impl DeliveryBroker {
     ///
     /// # Description
     ///
-    /// Releases the reservation transferred into a queued lifecycle record.
+    /// Releases the reservation transferred into a queued lifecycle record. The reservation of a
+    /// thread-termination record whose copy the thread-exit observer did not receive yet is released
+    /// when the observer receives the copy instead.
     ///
     /// # Parameters
     ///
+    /// - `sequence`: Delivery sequence of the record.
     /// - `notification`: Lifecycle record whose reservation is released.
     ///
     /// # Panics
     ///
     /// This function panics if the reservation pool corresponding to `notification` is empty.
     ///
-    fn release_notification(&mut self, notification: LifecycleNotification) {
+    fn release_notification(
+        &mut self,
+        sequence: DeliverySequence,
+        notification: LifecycleNotification,
+    ) {
         match notification {
             LifecycleNotification::Creation(..) => self.creation_reservations.release(),
             LifecycleNotification::Termination(..) => self.termination_reservations.release(),
             LifecycleNotification::ThreadTermination(..) => {
-                self.thread_termination_reservations.release()
+                match self.thread_exits.find_mut(sequence) {
+                    Some(copy) => copy.owner_received = true,
+                    None => self.thread_termination_reservations.release(),
+                }
             },
         }
     }
@@ -939,9 +1071,12 @@ impl DeliveryBroker {
         assert!(!self.disposed, "lifecycle delivery was already disposed");
         self.disposed = true;
 
-        let mut undelivered_records: usize = 0;
-        while let Some((_, notification)) = self.lifecycle.pop_front() {
-            self.release_notification(notification);
+        // The copies go first, so that the originals that remain queued release the reservations
+        // that the copies shared with them.
+        self.thread_exit_observer = None;
+        let mut undelivered_records: usize = self.discard_thread_exits();
+        while let Some((sequence, notification)) = self.lifecycle.pop_front() {
+            self.release_notification(sequence, notification);
             undelivered_records += 1;
         }
         self.lifecycle_wakeup_pending = false;
@@ -1003,5 +1138,191 @@ impl DeliveryBroker {
     ///
     pub(super) fn take_lifecycle_wakeup_request(&mut self) -> bool {
         mem::take(&mut self.lifecycle_wakeup_pending)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Binds the thread-exit observer, which then receives a copy of every thread-termination
+    /// record that commits from now on. A previously bound observer is unbound first.
+    ///
+    /// # Parameters
+    ///
+    /// - `observer`: Identifier of the observer process.
+    ///
+    pub(super) fn bind_thread_exit_observer(&mut self, observer: ProcessIdentifier) {
+        if let Some(previous) = self.thread_exit_observer {
+            warn!("replacing thread-exit observer (previous={previous:?}, observer={observer:?})");
+            self.unbind_thread_exit_observer(previous);
+        }
+        self.thread_exit_observer = Some(observer);
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Unbinds a process that terminates from the thread-exit observer role, discarding the copies
+    /// that it did not receive.
+    ///
+    /// # Parameters
+    ///
+    /// - `process`: Identifier of the process.
+    ///
+    /// # Returns
+    ///
+    /// `true` if `process` was the thread-exit observer, otherwise `false`.
+    ///
+    pub(super) fn unbind_thread_exit_observer(&mut self, process: ProcessIdentifier) -> bool {
+        if self.thread_exit_observer != Some(process) {
+            return false;
+        }
+        self.thread_exit_observer = None;
+        self.discard_thread_exits();
+        true
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Discards every queued thread-exit copy. A copy whose original the lifecycle owner already
+    /// received releases the reservation of its thread; the original of any other copy releases it
+    /// when the owner receives it.
+    ///
+    /// # Returns
+    ///
+    /// The number of discarded copies.
+    ///
+    fn discard_thread_exits(&mut self) -> usize {
+        let mut discarded: usize = 0;
+        while let Some(copy) = self.thread_exits.pop_front() {
+            if copy.owner_received {
+                self.thread_termination_reservations.release();
+            }
+            discarded += 1;
+        }
+        self.thread_exit_wakeup_pending = false;
+        discarded
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Reports whether the oldest thread-exit copy should be selected for a receiver ahead of the
+    /// oldest other item eligible for it, that is, whether the receiver is the thread-exit observer
+    /// and the copy is older than that item.
+    ///
+    /// # Parameters
+    ///
+    /// - `receiver`: Identifier of the receiving process.
+    /// - `sequence`: Sequence number of the oldest other eligible item, if any.
+    ///
+    /// # Returns
+    ///
+    /// `true` if a thread-exit copy precedes the other eligible items, otherwise `false`.
+    ///
+    pub(super) fn thread_exit_precedes(
+        &self,
+        receiver: ProcessIdentifier,
+        sequence: Option<DeliverySequence>,
+    ) -> bool {
+        if self.thread_exit_observer != Some(receiver) {
+            return false;
+        }
+
+        match (self.thread_exits.front().map(|copy| copy.sequence), sequence) {
+            (Some(thread_exit), Some(other)) => thread_exit < other,
+            (Some(_), None) => true,
+            _ => false,
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Peeks the oldest thread-exit copy and serializes it into a message addressed to the
+    /// observer, without removing it.
+    ///
+    /// # Parameters
+    ///
+    /// - `observer`: Identifier of the thread-exit observer.
+    ///
+    /// # Returns
+    ///
+    /// The delivery sequence and serialized thread-termination message, or [`None`] if no copy is
+    /// queued.
+    ///
+    pub(super) fn peek_thread_exit(
+        &self,
+        observer: ProcessIdentifier,
+    ) -> Option<(DeliverySequence, Message)> {
+        self.thread_exits.front().map(|copy| {
+            let info_bytes = copy.info.to_ne_bytes();
+            (
+                copy.sequence,
+                lifecycle_message(MessageType::ThreadTerminationEvent, &info_bytes, observer),
+            )
+        })
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Commits delivery of the thread-exit copy identified by a previously selected sequence,
+    /// removing it from the queue.
+    ///
+    /// # Parameters
+    ///
+    /// - `sequence`: Delivery sequence returned by [`Self::peek_thread_exit`].
+    ///
+    /// # Panics
+    ///
+    /// This function panics if lifecycle delivery was already disposed, or if `sequence` does not
+    /// identify the oldest copy. Such a token indicates a kernel invariant violation under
+    /// serialized delivery.
+    ///
+    pub(super) fn commit_thread_exit(&mut self, sequence: DeliverySequence) {
+        assert!(!self.disposed, "lifecycle delivery used after disposal");
+        assert!(
+            self.thread_exits.front().map(|copy| copy.sequence) == Some(sequence),
+            "stale thread-exit delivery token"
+        );
+        let copy: ThreadExitRecord = match self.thread_exits.pop_front() {
+            Some(copy) => copy,
+            None => unreachable!("thread-exit delivery token identifies a missing record"),
+        };
+        if copy.owner_received {
+            self.thread_termination_reservations.release();
+        }
+        if self.thread_exits.is_empty() {
+            self.thread_exit_wakeup_pending = false;
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Marks queued thread-exit copies for a deferred observer wakeup, so a later drain retries the
+    /// notification.
+    ///
+    pub(super) fn request_thread_exit_wakeup(&mut self) {
+        if !self.thread_exits.is_empty() {
+            self.thread_exit_wakeup_pending = true;
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Takes the pending thread-exit observer wakeup request, clearing it in the process.
+    ///
+    /// # Returns
+    ///
+    /// The identifier of the observer to wake, or [`None`] if no wakeup request was pending.
+    ///
+    pub(super) fn take_thread_exit_wakeup_request(&mut self) -> Option<ProcessIdentifier> {
+        if !mem::take(&mut self.thread_exit_wakeup_pending) {
+            return None;
+        }
+        self.thread_exit_observer
     }
 }

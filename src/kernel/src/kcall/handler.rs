@@ -98,6 +98,39 @@ where
 ///
 /// # Description
 ///
+/// Drains one deferred thread-exit observer wakeup request. A failed notification is re-armed while
+/// thread-termination records remain queued for the observer, so a later kernel-loop iteration
+/// retries it.
+///
+/// # Parameters
+///
+/// - `notify`: Operation that wakes the thread-exit observer.
+///
+/// # Returns
+///
+/// `true` if a pending request was successfully delivered, otherwise `false`.
+///
+pub(crate) fn drain_thread_exit_wakeup<F>(notify: F) -> bool
+where
+    F: FnOnce(ProcessIdentifier) -> Result<(), Error>,
+{
+    let Some(observer) = pm!().take_thread_exit_wakeup_request() else {
+        return false;
+    };
+
+    match notify(observer) {
+        Ok(()) => true,
+        Err(error) => {
+            error!("failed to wake thread-exit observer: {error:?}");
+            pm!().request_thread_exit_wakeup();
+            false
+        },
+    }
+}
+
+///
+/// # Description
+///
 /// Kernel call handler.
 ///
 /// # Returns
@@ -145,9 +178,14 @@ pub fn kcall_handler() -> ExitStatus {
         // manager.
         let notified_lifecycle: bool =
             drain_lifecycle_wakeup(|| unsafe { EventManager::notify_process_lifecycle() });
+        // SAFETY: the calling process does not hold a reference to the inner state of the process
+        // manager.
+        let notified_thread_exit: bool = drain_thread_exit_wakeup(|observer| unsafe {
+            EventManager::notify_thread_exit_observer(observer)
+        });
 
         // No work to do, so yield the CPU.
-        if !message_received && !harvested_process && !notified_lifecycle {
+        if !message_received && !harvested_process && !notified_lifecycle && !notified_thread_exit {
             // Flush the kernel log buffer.
             // SAFETY: the standard output device is present, initialized, and accessed
             // exclusively from a single core with interrupts disabled.

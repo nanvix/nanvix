@@ -6,7 +6,9 @@ use super::{
     DeliverySequence,
     LifecycleQueue,
     LifecycleReservationPool,
+    ThreadExitQueue,
     LIFECYCLE_CAPACITY,
+    THREAD_EXIT_CAPACITY,
     THREAD_TERMINATION_RESERVATIONS,
 };
 use crate::pm::process::{
@@ -22,7 +24,12 @@ use ::sys::{
         ProcessTerminationInfo,
         ThreadTerminationInfo,
     },
-    ipc::MessageType,
+    ipc::{
+        Message,
+        MessageReceiver,
+        MessageSender,
+        MessageType,
+    },
     pm::{
         ProcessIdentifier,
         ThreadIdentifier,
@@ -59,6 +66,13 @@ impl LifecycleQueue {
     ///
     /// The number of buffered records.
     ///
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl ThreadExitQueue {
+    /// Reports how many records are queued.
     fn len(&self) -> usize {
         self.len
     }
@@ -625,6 +639,322 @@ fn test_lifecycle_shutdown_disposal_accounts_undelivered_state() -> bool {
     }
     true
 }
+///
+/// # Description
+///
+/// Returns the identifier of the thread-exit observer of the in-kernel tests.
+///
+/// # Returns
+///
+/// The identifier of the thread-exit observer.
+///
+fn observer_pid() -> ProcessIdentifier {
+    ProcessIdentifier::from(3)
+}
+
+///
+/// # Description
+///
+/// Commits the creation and the termination of a thread, as a production thread does.
+///
+/// # Parameters
+///
+/// - `broker`: Delivery broker that receives the thread-termination record.
+/// - `tid`: Identifier of the thread that terminates.
+///
+/// # Returns
+///
+/// `true` if thread lifecycle capacity was available, otherwise `false`.
+///
+fn commit_thread_lifecycle(broker: &mut DeliveryBroker, tid: i32) -> bool {
+    let reservation: ThreadLifecycleReservation = match broker.try_reserve_thread_creation() {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            error!("thread lifecycle capacity exhausted too early (error={error:?})");
+            return false;
+        },
+    };
+    let credit: ThreadLifecycleTerminationCredit = broker.commit_thread_creation(reservation);
+    let pid: ProcessIdentifier = ProcessIdentifier::from(7);
+    let info: ThreadTerminationInfo =
+        ThreadTerminationInfo::new(pid, ThreadIdentifier::from(tid), ExitStatus::ok());
+    broker.commit_thread_termination(credit, info);
+    true
+}
+
+///
+/// # Description
+///
+/// Selects and commits the thread-exit copy at the head of a broker queue.
+///
+/// # Parameters
+///
+/// - `broker`: Delivery broker whose head copy should be committed.
+///
+/// # Returns
+///
+/// The delivery sequence and message of the committed copy, or [`None`] if no copy was queued.
+///
+fn receive_thread_exit(broker: &mut DeliveryBroker) -> Option<(DeliverySequence, Message)> {
+    let (sequence, message): (DeliverySequence, Message) =
+        broker.peek_thread_exit(observer_pid())?;
+    broker.commit_thread_exit(sequence);
+    Some((sequence, message))
+}
+
+///
+/// # Description
+///
+/// Verifies that the thread-exit observer receives, and is woken for, a copy of every
+/// thread-termination record that commits while it is bound, in production order and under the
+/// sequence of the original record.
+///
+/// # Returns
+///
+/// `true` if the copies are selected, ordered, and serialized as expected, otherwise `false`.
+///
+fn test_thread_exit_observer_receives_copies_in_production_order() -> bool {
+    let Some(mut broker) = new_broker() else {
+        return false;
+    };
+    let observer: ProcessIdentifier = observer_pid();
+    if !commit_thread_lifecycle(&mut broker, 8)
+        || broker.thread_exit_precedes(observer, None)
+        || broker.take_thread_exit_wakeup_request().is_some()
+        || !commit_lifecycle(&mut broker)
+    {
+        error!("thread termination committed before the observer was bound was copied");
+        return false;
+    }
+
+    broker.bind_thread_exit_observer(observer);
+    let older: DeliverySequence = broker.allocate_sequence();
+    if !commit_thread_lifecycle(&mut broker, 9) || !commit_thread_lifecycle(&mut broker, 10) {
+        return false;
+    }
+    let newer: DeliverySequence = broker.allocate_sequence();
+    if broker.thread_exit_precedes(observer, Some(older))
+        || !broker.thread_exit_precedes(observer, Some(newer))
+        || broker.thread_exit_precedes(ProcessIdentifier::from(7), None)
+    {
+        error!("thread-exit copy was not ordered by its sequence or offered to another process");
+        return false;
+    }
+    if broker.take_thread_exit_wakeup_request() != Some(observer)
+        || broker.take_thread_exit_wakeup_request().is_some()
+    {
+        error!("thread-exit copies did not request exactly one observer wakeup");
+        return false;
+    }
+
+    for tid in [9, 10] {
+        let original: Option<DeliverySequence> = broker.lifecycle_sequence();
+        let Some((sequence, message)) = receive_thread_exit(&mut broker) else {
+            error!("thread-exit copy was lost (tid={tid})");
+            return false;
+        };
+        let source: MessageSender = message.source;
+        let destination: MessageReceiver = message.destination;
+        let info_bytes = ThreadTerminationInfo::new(
+            ProcessIdentifier::from(7),
+            ThreadIdentifier::from(tid),
+            ExitStatus::ok(),
+        )
+        .to_ne_bytes();
+        if original != Some(sequence)
+            || message.message_type != MessageType::ThreadTerminationEvent
+            || source != MessageSender::KERNEL
+            || destination.pid != observer
+            || message.payload[..info_bytes.len()] != info_bytes
+            || !commit_lifecycle(&mut broker)
+        {
+            error!("thread-exit copy did not match its original record (tid={tid})");
+            return false;
+        }
+    }
+
+    broker.request_thread_exit_wakeup();
+    if broker.take_thread_exit_wakeup_request().is_some() || broker.capacity_in_use() != Some(0) {
+        error!("delivered thread-exit copies left a wakeup request or a reservation");
+        return false;
+    }
+
+    true
+}
+
+///
+/// # Description
+///
+/// Verifies that the reservation of a thread is released only when both the lifecycle owner and
+/// the thread-exit observer received its termination record, in either order.
+///
+/// # Returns
+///
+/// `true` if the last receiver releases the reservation, otherwise `false`.
+///
+fn test_thread_exit_reservation_is_released_by_last_receiver() -> bool {
+    let Some(mut broker) = new_broker() else {
+        return false;
+    };
+    broker.bind_thread_exit_observer(observer_pid());
+
+    if !commit_thread_lifecycle(&mut broker, 9)
+        || !commit_lifecycle(&mut broker)
+        || broker.capacity_in_use() != Some(1)
+    {
+        error!("owner delivery released a reservation that the observer still needs");
+        return false;
+    }
+    if receive_thread_exit(&mut broker).is_none() || broker.capacity_in_use() != Some(0) {
+        error!("observer delivery did not release the reservation of the thread");
+        return false;
+    }
+
+    if !commit_thread_lifecycle(&mut broker, 10)
+        || receive_thread_exit(&mut broker).is_none()
+        || broker.capacity_in_use() != Some(1)
+    {
+        error!("observer delivery released a reservation that the owner still needs");
+        return false;
+    }
+    if !commit_lifecycle(&mut broker) || broker.capacity_in_use() != Some(0) {
+        error!("owner delivery did not release the reservation of the thread");
+        return false;
+    }
+
+    true
+}
+
+///
+/// # Description
+///
+/// Verifies that a stalled thread-exit observer backpressures thread creation without losing a
+/// copy, and that creation resumes as the observer receives its copies again.
+///
+/// # Returns
+///
+/// `true` if creation is backpressured and recovers, and every reservation is released, otherwise
+/// `false`.
+///
+fn test_stalled_thread_exit_observer_backpressures_and_recovers() -> bool {
+    let Some(mut broker) = new_broker() else {
+        return false;
+    };
+    broker.bind_thread_exit_observer(observer_pid());
+
+    for tid in 0..THREAD_TERMINATION_RESERVATIONS {
+        let Ok(tid) = i32::try_from(tid) else {
+            return false;
+        };
+        if !commit_thread_lifecycle(&mut broker, tid) || !commit_lifecycle(&mut broker) {
+            return false;
+        }
+    }
+    if broker.thread_exits.len() != THREAD_EXIT_CAPACITY
+        || broker.capacity_in_use() != Some(THREAD_TERMINATION_RESERVATIONS)
+    {
+        error!("stalled observer did not retain every copy and reservation");
+        return false;
+    }
+    match broker.try_reserve_thread_creation() {
+        Err(error) if error.code == ::sys::error::ErrorCode::OutOfMemory => {},
+        Err(error) => {
+            error!("observer backpressure returned the wrong error (error={error:?})");
+            return false;
+        },
+        Ok(_) => {
+            error!("thread creation exceeded the capacity of a stalled observer");
+            return false;
+        },
+    }
+
+    if receive_thread_exit(&mut broker).is_none()
+        || !commit_thread_lifecycle(&mut broker, 100)
+        || !commit_lifecycle(&mut broker)
+        || broker.thread_exits.len() != THREAD_EXIT_CAPACITY
+    {
+        error!("a delivered copy did not make thread lifecycle capacity reusable");
+        return false;
+    }
+    while receive_thread_exit(&mut broker).is_some() {}
+
+    broker.capacity_in_use() == Some(0)
+}
+
+///
+/// # Description
+///
+/// Verifies that unbinding a terminated thread-exit observer and terminal disposal discard its
+/// copies, releasing exactly once the reservations that the copies shared with their originals.
+///
+/// # Returns
+///
+/// `true` if unbinding and disposal release the expected state, otherwise `false`.
+///
+fn test_thread_exit_copies_are_discarded_with_their_observer() -> bool {
+    let Some(mut broker) = new_broker() else {
+        return false;
+    };
+    let observer: ProcessIdentifier = observer_pid();
+    broker.bind_thread_exit_observer(observer);
+
+    // The owner receives the first record only, so the observer received neither copy.
+    if !commit_thread_lifecycle(&mut broker, 9)
+        || !commit_thread_lifecycle(&mut broker, 10)
+        || !commit_lifecycle(&mut broker)
+    {
+        return false;
+    }
+    if broker.unbind_thread_exit_observer(ProcessIdentifier::from(7))
+        || !broker.unbind_thread_exit_observer(observer)
+        || broker.capacity_in_use() != Some(1)
+        || !broker.thread_exits.is_empty()
+        || broker.take_thread_exit_wakeup_request().is_some()
+    {
+        error!("unbinding the observer retained its copies or their reservations");
+        return false;
+    }
+    if !commit_lifecycle(&mut broker)
+        || broker.capacity_in_use() != Some(0)
+        || !commit_thread_lifecycle(&mut broker, 11)
+        || !broker.thread_exits.is_empty()
+        || !commit_lifecycle(&mut broker)
+    {
+        error!("original record or unbound observer mishandled a thread termination");
+        return false;
+    }
+
+    // A live thread, and a record that only the owner received, remain at shutdown.
+    broker.bind_thread_exit_observer(observer);
+    let live: ThreadLifecycleReservation = match broker.try_reserve_thread_creation() {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            error!("failed to reserve live-thread fixture (error={error:?})");
+            return false;
+        },
+    };
+    let _live_credit: ThreadLifecycleTerminationCredit = broker.commit_thread_creation(live);
+    if !commit_thread_lifecycle(&mut broker, 12)
+        || !commit_thread_lifecycle(&mut broker, 13)
+        || !commit_lifecycle(&mut broker)
+    {
+        return false;
+    }
+    let disposal = broker.dispose();
+    if disposal.undelivered_records != 3
+        || disposal.retained_reservations != 1
+        || broker.capacity_in_use() != Some(0)
+        || !broker.thread_exits.is_empty()
+    {
+        error!(
+            "thread-exit disposal reported incorrect accounting (undelivered={}, retained={})",
+            disposal.undelivered_records, disposal.retained_reservations
+        );
+        return false;
+    }
+
+    true
+}
 
 ///
 /// # Description
@@ -643,5 +973,9 @@ pub(in crate::pm::process::manager) fn test() -> bool {
     passed &= run_test!(test_termination_reservation_failure_rolls_back_creation);
     passed &= run_test!(test_stalled_lifecycle_consumer_backpressures_and_recovers);
     passed &= run_test!(test_lifecycle_shutdown_disposal_accounts_undelivered_state);
+    passed &= run_test!(test_thread_exit_observer_receives_copies_in_production_order);
+    passed &= run_test!(test_thread_exit_reservation_is_released_by_last_receiver);
+    passed &= run_test!(test_stalled_thread_exit_observer_backpressures_and_recovers);
+    passed &= run_test!(test_thread_exit_copies_are_discarded_with_their_observer);
     passed
 }

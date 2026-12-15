@@ -1115,7 +1115,9 @@ impl ProcessManager {
     ///
     /// # Description
     ///
-    /// Selects the message that is eligible for delivery, without consuming it.
+    /// Selects the message that is eligible for delivery, without consuming it. The oldest eligible
+    /// item is selected among the mailbox, the lifecycle records if the caller owns the lifecycle
+    /// scheduling-event class, and the thread-exit copies if the caller is the thread-exit observer.
     ///
     /// # Parameters
     ///
@@ -1146,10 +1148,23 @@ impl ProcessManager {
             pm.get_running().state().peek_message(tid);
         let mailbox_sequence: Option<DeliverySequence> =
             mailbox.as_ref().map(|(sequence, _)| *sequence);
-        if pm
+        let lifecycle_first: bool = pm
             .delivery
-            .lifecycle_precedes(mailbox_sequence, lifecycle_eligible)
-        {
+            .lifecycle_precedes(mailbox_sequence, lifecycle_eligible);
+        let oldest_sequence: Option<DeliverySequence> = if lifecycle_first {
+            pm.delivery.lifecycle_sequence()
+        } else {
+            mailbox_sequence
+        };
+        if pm.delivery.thread_exit_precedes(pid, oldest_sequence) {
+            return Ok(pm
+                .delivery
+                .peek_thread_exit(pid)
+                .map(|(sequence, message)| {
+                    UncommittedMessage::new(message, UncommittedMessageToken::ThreadExit(sequence))
+                }));
+        }
+        if lifecycle_first {
             return Ok(pm.delivery.peek_lifecycle(pid).map(|(sequence, message)| {
                 UncommittedMessage::new(message, UncommittedMessageToken::Lifecycle(sequence))
             }));
@@ -1190,6 +1205,9 @@ impl ProcessManager {
         match token {
             UncommittedMessageToken::Lifecycle(sequence) => {
                 pm.delivery.commit_lifecycle(sequence);
+            },
+            UncommittedMessageToken::ThreadExit(sequence) => {
+                pm.delivery.commit_thread_exit(sequence);
             },
             UncommittedMessageToken::Mailbox { tid, sequence } => {
                 if !pm
