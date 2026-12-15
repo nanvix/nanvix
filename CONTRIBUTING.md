@@ -148,7 +148,10 @@ The CI pipeline runs automatically on every pull request, in the merge queue, an
 
 To merge, a pull request needs the `Required status check`, which summarizes the CI jobs, to pass
 both on the pull request and in the merge queue, and an approval from the
-[maintainers](https://github.com/orgs/nanvix/teams/maintainers) team.
+[maintainers](https://github.com/orgs/nanvix/teams/maintainers) team. In the merge queue, the
+`Hosted Benchmarks` jobs also fail a pull request that slows down `boot-time`, `cold-start`, or
+`cold-start-uvm` by more than 10%; add the `benchmark` label to a pull request to run them on it
+(see [doc/benchmark.md](doc/benchmark.md#hosted-benchmarks-in-ci)).
 
 Pull requests that modify, remove or rename an existing test are labeled `review::tests-modified`
 and receive a comment that lists the changes, so that a reviewer can look at them carefully. Adding

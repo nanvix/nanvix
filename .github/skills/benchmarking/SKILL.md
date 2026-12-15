@@ -148,12 +148,18 @@ python3 scripts/benchmark.py ab-gate --summary ab-results/nanvix_bench_ab_summar
 
 The `Hosted Benchmarks` workflow (`.github/workflows/benchmark-hosted.yml`) runs `ab` and `ab-gate`
 on GitHub-hosted runners, under KVM on Linux and WHP on Windows, for `boot-time`, `cold-start`, and
-`cold-start-uvm`: A/A (a build against itself) on every push to `dev` and nightly, and A/B against
-the merge base with `dev` on pull requests with the `benchmark` label. It never fails a workflow,
-and no check requires it. Each job summary shows, per benchmark, the ratio of the medians of head
-over base with its 95% confidence interval, and the verdict of `ab-gate`; in an A/A comparison, the
-ratios measure the noise of the runner. The `benchmark-hosted-linux` and `benchmark-hosted-windows`
-artifacts hold the CSVs. See the Hosted Benchmarks in CI section of `doc/benchmark.md`.
+`cold-start-uvm` (`ab` does not compare `density`, nor the other benchmarks that report tables),
+and fails if `ab-gate` finds a regression above 10%. `ci.yml` runs it as its
+`Hosted Benchmarks` job, which `Required status check` needs: in the merge queue, it compares the
+merge group with the commit that the group is built on, and must pass; on every push to `dev` and
+nightly, it compares a build with itself (A/A), which fails only if the runners are too noisy for
+the threshold. Pull requests run it only on demand, with the `benchmark` label (A/B against the
+merge base with `dev`): add the label to check a change that may slow down the boot or the cold
+start before it enters the merge queue. Each job summary shows, per benchmark, the ratio of the
+medians of head over base with its 95% confidence interval, and the verdict of `ab-gate`; in an A/A
+comparison, the ratios measure the noise of the runner. The `benchmark-hosted-linux` and
+`benchmark-hosted-windows` artifacts hold the CSVs. See the Hosted Benchmarks in CI section of
+`doc/benchmark.md`, which also explains how the threshold was chosen.
 
 ```bash
 # Compare a branch with its merge base with dev, without a pull request.

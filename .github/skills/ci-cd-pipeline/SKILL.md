@@ -85,8 +85,9 @@ Matrix coverage in GitHub Actions:
 Pull requests land on `dev` through a merge queue, which runs `ci.yml` again on `merge_group`
 events. The `dev` ruleset requires one check, `Required status check` (the `required-status-check`
 job), on pull requests and in the merge queue. It fails if any job that it needs fails or is
-cancelled, and in the merge queue the source check, lint, verify, build, and test jobs must also
-succeed. Add every new validation job to its `needs`, or the merge queue will not wait for it.
+cancelled, and in the merge queue the source check, lint, verify, build, test, and hosted benchmark
+jobs must also succeed. Add every new validation job to its `needs`, or the merge queue will not
+wait for it.
 
 The separate `Test Change Review` workflow (`test-change-review.yml`) runs on `pull_request` for
 pull requests to `dev` (GitHub blocks `pull_request_target` on public repositories by default). It
@@ -98,20 +99,27 @@ the job skips pull requests from forks (their token is read-only) and from Depen
 guard when editing it, and pass event values through `env`, not `${{ }}` in scripts. Changes to it
 take effect on the pull request that makes them.
 
-The separate `Hosted Benchmarks` workflow (`benchmark-hosted.yml`) runs shadow A/B benchmarks on
-GitHub-hosted runners: `benchmark-hosted` on `ubuntu-24.04`, in the CI container with KVM, and
-`windows-benchmark-hosted` on a pinned `windows-2025` image, after the WHP probe of the Windows
-integration tests. Each job builds a base and a head in release mode, at the same path so that
-sccache reuses compilations, and compares them with `scripts/benchmark.py ab` and `ab-gate`. It
-runs A/A (base = head) on pushes to `dev` (except merge commits) and nightly, on manual dispatch
-(A/B against the merge base with an optional `base` input), and on pull requests to `dev` only with
-the `benchmark` label (A/B against the merge base with `dev`; drafts included, documentation-only
-changes skipped). It is a separate workflow because the label must trigger it, which in `ci.yml`
-would restart the whole pipeline. It gates nothing: it has no `merge_group` trigger, its jobs are
-`continue-on-error`, the `ab-gate` verdict only warns, and `Required status check` does not need
-it. The job summaries show the ratios with their confidence intervals and the verdict, and the
-`benchmark-hosted-linux` and `benchmark-hosted-windows` artifacts hold the CSVs (see the Hosted
-Benchmarks in CI section of `doc/benchmark.md`).
+The `Hosted Benchmarks` workflow (`benchmark-hosted.yml`) runs A/B benchmarks on GitHub-hosted
+runners, and gates performance regressions in the merge queue: `benchmark-hosted` on
+`ubuntu-24.04`, in the CI container with KVM, and `windows-benchmark-hosted` on a pinned
+`windows-2025` image, after the WHP probe of the Windows integration tests. Each job builds a base
+and a head in release mode, at the same path so that sccache reuses compilations, compares them
+with `scripts/benchmark.py ab`, and fails if `ab-gate` finds a regression above 10%. `ci.yml` calls
+it as a reusable workflow (`workflow_call`) in its `benchmark-hosted` job (`Hosted Benchmarks`),
+once the source checks, lint, and verify pass, on every event except pull requests: in the merge
+queue, it compares the merge group with the commit that the group is built on
+(`merge_group.base_sha`); on pushes to `dev` (except merge commits), nightly, and manual runs of
+`ci.yml`, it compares a build with itself (A/A), which fails only if the runners become too noisy
+for the threshold (`Notify Release Failure` then opens an issue). `Required status check` needs that
+job. Pull requests to `dev` run the workflow directly, only with the `benchmark` label (A/B against
+the merge base with `dev`; drafts included, documentation-only changes skipped), and so does a
+manual dispatch (A/B against the merge base with an optional `base` input): the label must trigger
+it, which in `ci.yml` would restart the whole pipeline, and its verdict does not affect
+`Required status check`. A called workflow sees the `github` context of its caller, so its
+concurrency group must differ from that of `ci.yml`. The job summaries show the ratios with their
+confidence intervals and the verdict, and the `benchmark-hosted-linux` and
+`benchmark-hosted-windows` artifacts hold the CSVs (see the Hosted Benchmarks in CI section of
+`doc/benchmark.md`, which also explains how the threshold was chosen).
 
 Pull requests that only change documentation (Markdown files other than the root `README.md`, or
 files under `doc/`) skip the build, test, and benchmark jobs; source checks, lint, and verify still
