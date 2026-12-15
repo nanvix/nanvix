@@ -287,6 +287,14 @@ fn fork_and_sync() -> Result<pid_t, ErrorCode> {
             return Err(error.code);
         },
     };
+    // A signal handler may call fork while the interrupted thread holds the heap or the request
+    // state, which only that thread can release: the fork handlers would wait for them forever.
+    if ::sysalloc::heap_held_by_caller()
+        || ::sysalloc::tda::is_on_own_stack(::sys::ipc::request_states_holder())
+    {
+        let _result: Result<(), Error> = restore_signal_mask(&previous_signal_mask);
+        return Err(ErrorCode::TryAgain);
+    }
     // A signal handler may call fork while the interrupted thread is awaiting an RPC response.
     // The child cannot inherit that request: its reply is addressed to the parent's pid/tid, and
     // child rebinding intentionally discards all inherited state except the fork barrier token.

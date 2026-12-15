@@ -19,10 +19,9 @@ use ::arch::mem::{
     PAGE_SIZE,
 };
 use ::config::memory_layout::USER_HEAP_MIN_GROWTH;
-use ::core::ptr;
-use ::spin::{
-    Mutex,
-    MutexGuard,
+use ::core::{
+    num::NonZeroUsize,
+    ptr,
 };
 use ::sys::{
     error::{
@@ -38,6 +37,11 @@ use ::sys::{
         SigSet,
         SIG_SETMASK,
     },
+    sync::{
+        stack_token,
+        OwnerLock,
+        OwnerLockGuard,
+    },
 };
 use ::talc::*;
 
@@ -52,6 +56,12 @@ const MIN_GROWTH: usize = USER_HEAP_MIN_GROWTH;
 // Heap growth increments must be page-aligned.
 static_assert::assert_eq!(MIN_GROWTH.is_multiple_of(PAGE_SIZE));
 
+/// Number of failed attempts to take the heap after which a thread checks whether it holds it.
+const SPINS_BEFORE_HOLDER_CHECK: usize = 1 << 14;
+
+/// Exit status of a process that [`abort_reentrant_use()`] terminates, when `SIGABRT` does not.
+const ABORT_STATUS: i32 = 134;
+
 //==================================================================================================
 //  Allocator
 //==================================================================================================
@@ -59,7 +69,14 @@ static_assert::assert_eq!(MIN_GROWTH.is_multiple_of(PAGE_SIZE));
 #[cfg(not(feature = "rustc-dep-of-std"))]
 struct Allocator;
 
-static HEAP: Mutex<Option<Talc<NanvixOomHandler>>> = Mutex::new(None);
+/// The heap. Its holders do not block signals, because they take it too often, so a signal handler
+/// may interrupt a holder. The lock records a stack address of its holder (see [`lock_heap()`]), so
+/// that a handler that uses the heap, or calls `fork()`, while its thread holds the heap fails fast
+/// instead of waiting forever for its own thread.
+static HEAP: OwnerLock<Option<Talc<NanvixOomHandler>>> = OwnerLock::new(None);
+
+/// Guard of the heap.
+type HeapGuard = OwnerLockGuard<'static, Option<Talc<NanvixOomHandler>>>;
 
 #[cfg_attr(not(feature = "rustc-dep-of-std"), global_allocator)]
 #[cfg(not(feature = "rustc-dep-of-std"))]
@@ -73,7 +90,7 @@ static ALLOCATOR: Allocator = Allocator;
 /// Signal delivery must be blocked, and the caller must not allocate or deallocate until
 /// [`unlock_heap_after_fork()`] runs in both the parent and child.
 pub unsafe fn lock_heap_for_fork() {
-    ::core::mem::forget(HEAP.lock());
+    ::core::mem::forget(lock_heap());
 }
 
 /// Unlocks the heap that [`lock_heap_for_fork()`] locked. This is the `parent` and `child` fork
@@ -88,6 +105,44 @@ pub unsafe fn unlock_heap_after_fork() {
     unsafe {
         HEAP.force_unlock();
     }
+}
+
+/// Tells whether the calling thread holds the heap, which it then does in a signal handler that
+/// interrupted it. `fork()` fails in this case, instead of waiting forever for the heap.
+pub fn heap_held_by_caller() -> bool {
+    let holder: usize = HEAP.holder();
+    holder != 0 && crate::tda::is_on_own_stack(holder)
+}
+
+/// Locks the heap, on behalf of the calling thread. A thread that cannot take the heap for long
+/// checks whether it holds it already, which it then does in a signal handler that interrupted it:
+/// waiting would then hang the process, so it aborts it instead.
+fn lock_heap() -> HeapGuard {
+    let token: NonZeroUsize = stack_token();
+    let mut spins: usize = 0;
+    loop {
+        if let Some(guard) = HEAP.try_lock(token) {
+            return guard;
+        }
+        spins = spins.wrapping_add(1);
+        if spins == SPINS_BEFORE_HOLDER_CHECK && heap_held_by_caller() {
+            abort_reentrant_use();
+        }
+        ::core::hint::spin_loop();
+    }
+}
+
+/// Aborts the process, with a diagnostic, because a signal handler uses the heap while its thread
+/// holds it, which POSIX does not allow: allocation is not async-signal-safe.
+#[cold]
+fn abort_reentrant_use() -> ! {
+    ::syslog::error!("lock_heap(): a signal handler used the heap while its thread held it");
+    if let Ok(pid) = ::sys::kcall::pm::getpid() {
+        let _result: Result<(), Error> =
+            ::sys::kcall::pm::__kcall_kill(pid, ::sys::pm::SIGABRT as i32);
+    }
+    let Err(error) = ::sys::kcall::pm::__kcall_exit(ABORT_STATUS);
+    panic!("abort_reentrant_use(): failed to exit (error={error:?})");
 }
 
 /// Blocks the signals that the calling thread could catch until it is dropped, while the thread
@@ -298,7 +353,7 @@ pub fn init(base: VirtualAddress, capacity: usize) -> Result<(), Error> {
     let size: usize = PAGE_SIZE;
 
     let _signal_mask: SignalMaskGuard = SignalMaskGuard::acquire()?;
-    let mut locked_heap: MutexGuard<'_, Option<Talc<NanvixOomHandler>>> = HEAP.lock();
+    let mut locked_heap: HeapGuard = lock_heap();
     // Check if the heap was already initialized.
     if locked_heap.is_some() {
         return Err(Error::new(ErrorCode::ResourceBusy, "heap already initialized"));
@@ -311,10 +366,10 @@ pub fn init(base: VirtualAddress, capacity: usize) -> Result<(), Error> {
 
 #[allow(clippy::missing_safety_doc)]
 pub unsafe fn alloc(layout: Layout) -> *mut u8 {
-    // Signals are delivered only at kernel-call return, so a heap-only attempt cannot be
-    // interrupted by a handler.
+    // A heap-only attempt does not block signals. A handler that interrupts it may not use the heap
+    // (see `lock_heap()`).
     {
-        let mut locked_heap: MutexGuard<'_, Option<Talc<NanvixOomHandler>>> = HEAP.lock();
+        let mut locked_heap: HeapGuard = lock_heap();
         let Some(heap): Option<&mut Talc<NanvixOomHandler>> = locked_heap.as_mut() else {
             return core::ptr::null_mut();
         };
@@ -327,7 +382,7 @@ pub unsafe fn alloc(layout: Layout) -> *mut u8 {
     let Ok(_signal_mask): Result<SignalMaskGuard, Error> = SignalMaskGuard::acquire() else {
         return core::ptr::null_mut();
     };
-    let mut locked_heap: MutexGuard<'_, Option<Talc<NanvixOomHandler>>> = HEAP.lock();
+    let mut locked_heap: HeapGuard = lock_heap();
     let Some(heap): Option<&mut Talc<NanvixOomHandler>> = locked_heap.as_mut() else {
         return core::ptr::null_mut();
     };
@@ -348,7 +403,7 @@ pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     };
 
     let should_reclaim: Result<bool, Error> = {
-        let mut locked_heap: MutexGuard<'_, Option<Talc<NanvixOomHandler>>> = HEAP.lock();
+        let mut locked_heap: HeapGuard = lock_heap();
         let Some(heap): Option<&mut Talc<NanvixOomHandler>> = locked_heap.as_mut() else {
             return;
         };
@@ -373,7 +428,7 @@ pub unsafe fn dealloc(ptr: *mut u8, layout: Layout) {
     let Ok(_signal_mask): Result<SignalMaskGuard, Error> = SignalMaskGuard::acquire() else {
         return;
     };
-    let mut locked_heap: MutexGuard<'_, Option<Talc<NanvixOomHandler>>> = HEAP.lock();
+    let mut locked_heap: HeapGuard = lock_heap();
     if let Some(heap) = locked_heap.as_mut() {
         if let Err(error) = try_reclaim(heap) {
             ::syslog::warn!("dealloc(): failed to reclaim heap (error={:?})", error);
@@ -480,7 +535,7 @@ pub fn cleanup() -> Result<(), Error> {
 /// This is the number of bytes currently backed by physical pages. It increases when the OOM
 /// handler grows the heap via `mmap` and decreases when `try_reclaim` shrinks it via `munmap`.
 pub fn heap_committed_size() -> usize {
-    let locked_heap: MutexGuard<'_, Option<Talc<NanvixOomHandler>>> = HEAP.lock();
+    let locked_heap: HeapGuard = lock_heap();
     match locked_heap.as_ref() {
         Some(heap) => heap.oom_handler.heap.size(),
         None => 0,
@@ -489,7 +544,7 @@ pub fn heap_committed_size() -> usize {
 
 /// Returns the maximum capacity of the heap in bytes.
 pub fn heap_capacity() -> usize {
-    let locked_heap: MutexGuard<'_, Option<Talc<NanvixOomHandler>>> = HEAP.lock();
+    let locked_heap: HeapGuard = lock_heap();
     match locked_heap.as_ref() {
         Some(heap) => heap.oom_handler.heap.capacity(),
         None => 0,

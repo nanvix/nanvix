@@ -6,6 +6,7 @@
 //==================================================================================================
 
 use super::state::REQUEST_STATES;
+use crate::sync::stack_token;
 
 //==================================================================================================
 // Standalone Functions
@@ -19,7 +20,7 @@ use super::state::REQUEST_STATES;
 /// Signal delivery must be blocked, and the caller must not access request state until
 /// [`unlock_request_states_after_fork()`] runs in both the parent and child.
 pub unsafe fn lock_request_states_for_fork() {
-    ::core::mem::forget(REQUEST_STATES.lock());
+    ::core::mem::forget(REQUEST_STATES.lock(stack_token()));
 }
 
 /// Unlocks request state that [`lock_request_states_for_fork()`] locked. This is the `parent` and

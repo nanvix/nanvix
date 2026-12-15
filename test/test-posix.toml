@@ -465,6 +465,13 @@ expected_exit_code = 0
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
+name = "posix/test-c-signal-locks"
+program = "./bin/test-c-signal-locks.initrd"
+expected_exit_code = 0
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
 name = "posix/test-c-signal-progress"
 program = "./bin/test-c-signal-progress.initrd"
 expected_exit_code = 0

@@ -142,6 +142,12 @@ and initializing a read-write lock again succeeds, while an initialization that 
 it was. A child of `fork()` re-initializes and uses an inherited read-write lock, also one that
 another thread of its parent held in write mode, and keeps the read lock of the thread that forked.
 Children are polled until a deadline and killed if they hang, and `alarm()` bounds the run.
+The `posix/test-c-signal-locks` suite sends caught signals at a high rate to a thread that allocates
+memory, or makes requests through a pipe, back to back. A handler that forks must succeed, or fail
+with `EAGAIN` when it interrupted the holder of the heap or of the request state, and a handler that
+allocates (in a child that blocks `SIGABRT`) must leave the child exiting normally, or with the
+status of `abort()`; neither may hang. Handlers and the child are waited for until a deadline, and
+`alarm()` bounds the run.
 Kernel signal-state tests also check that the alarm deadline survives `exec()`.
 The `test-rust-kernel` signal-checkpoint tests verify caught-signal delivery alongside successful
 kernel calls, nested handlers, pending and ignored signals, unsigned kernel-call results, and
