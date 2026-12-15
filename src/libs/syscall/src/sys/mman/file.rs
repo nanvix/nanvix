@@ -1,16 +1,24 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-//! Checks of the arguments of `mmap()` that only a mapping of a file has.
+//! Checks of the arguments of `mmap()` that only a mapping of a file has, and bookkeeping of the
+//! shared mappings of files.
 
 //==================================================================================================
 // Imports
 //==================================================================================================
 
+use crate::sys::mman::segments::{
+    split_capacities,
+    Segment,
+};
 use ::arch::mem::PAGE_SIZE;
-use ::sys::error::{
-    Error,
-    ErrorCode,
+use ::sys::{
+    error::{
+        Error,
+        ErrorCode,
+    },
+    mm::VirtualAddress,
 };
 use ::sysapi::{
     fcntl::file_access_mode::{
@@ -19,12 +27,61 @@ use ::sysapi::{
         O_RDWR,
     },
     ffi::c_int,
+    sys_mman::prot_flags::PROT_WRITE,
     sys_stat::file_type::S_ISREG,
     sys_types::{
         mode_t,
         off_t,
     },
 };
+
+//==================================================================================================
+// Structures
+//==================================================================================================
+
+/// A run of pages of a shared mapping of a file. A map of runs, keyed by base address, describes
+/// the shared mappings next to the map of the memory segments that holds their pages.
+#[derive(Debug)]
+pub(crate) struct FileMapping {
+    /// Base address of the run.
+    base: VirtualAddress,
+    /// Size of the run in bytes, which is a multiple of the page size.
+    capacity: usize,
+}
+
+//==================================================================================================
+// Implementations
+//==================================================================================================
+
+impl FileMapping {
+    /// Creates a run of `capacity` bytes at `base`.
+    pub(crate) fn new(base: VirtualAddress, capacity: usize) -> Self {
+        Self { base, capacity }
+    }
+}
+
+//==================================================================================================
+// Trait Implementations
+//==================================================================================================
+
+impl Segment for FileMapping {
+    fn base(&self) -> VirtualAddress {
+        self.base
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn split_off(&mut self, at: VirtualAddress) -> Result<Self, Error> {
+        let (head, tail): (usize, usize) = split_capacities(self.base, self.capacity, at)?;
+        self.capacity = head;
+        Ok(FileMapping {
+            base: at,
+            capacity: tail,
+        })
+    }
+}
 
 //==================================================================================================
 // Standalone Functions
@@ -119,6 +176,35 @@ pub(crate) fn check_access(status_flags: c_int) -> Result<(), Error> {
         O_RDONLY | O_RDWR => Ok(()),
         _ => Err(Error::new(ErrorCode::PermissionDenied, "descriptor is not open for reading")),
     }
+}
+
+///
+/// # Description
+///
+/// Checks that a descriptor gives the access that a shared mapping of its file needs, besides that
+/// which [`check_access()`] checks: it must be open for writing if the mapping is writable.
+///
+/// # Parameters
+///
+/// - `status_flags`: Status flags of the descriptor, as `fcntl(F_GETFL)` reports them.
+/// - `prot`: Protection of the mapping.
+///
+/// # Returns
+///
+/// On success, whether the descriptor is open for writing is returned. On failure, an error is
+/// returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::PermissionDenied`]: The mapping is writable, and the descriptor is not open for
+///   writing.
+///
+pub(crate) fn check_shared_access(status_flags: c_int, prot: c_int) -> Result<bool, Error> {
+    let writable: bool = (status_flags & O_ACCMODE) == O_RDWR;
+    if !writable && (prot & PROT_WRITE) != 0 {
+        return Err(Error::new(ErrorCode::PermissionDenied, "descriptor is not open for writing"));
+    }
+    Ok(writable)
 }
 
 //==================================================================================================

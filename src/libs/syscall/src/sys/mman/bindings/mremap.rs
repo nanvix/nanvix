@@ -73,7 +73,8 @@ use ::syslog::trace_syscall;
 ///
 /// - Only mappings that `mmap()` made can be resized. Other memory, such as the heap, counts as not
 ///   mapped, and fails with `EFAULT`, as mappings that Linux cannot resize do.
-/// - A mapping of a file grows with zeroed pages, rather than with the bytes of the file.
+/// - A private mapping of a file grows with zeroed pages, rather than with the bytes of the file,
+///   and a range that holds pages of a shared mapping of a file fails to grow with `EINVAL`.
 /// - `MREMAP_FIXED` and `MREMAP_DONTUNMAP` are not supported, and fail with `EINVAL`.
 /// - A range that spans several adjacent mappings is resized as a single mapping.
 /// - Moving a mapping copies its pages, so it needs memory for the old and the new pages at once,

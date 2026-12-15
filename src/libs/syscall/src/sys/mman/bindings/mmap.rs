@@ -65,7 +65,8 @@ use ::syslog::trace_syscall;
 ///   negative or not a multiple of the page size.
 /// - `EBADF`: `flags` does not hold `MAP_ANONYMOUS`, and `fd` is not an open descriptor.
 /// - `ENODEV`: `fd` does not refer to a regular file, or to one of a host-mounted file system.
-/// - `EACCES`: `fd` is not open for reading.
+/// - `EACCES`: `fd` is not open for reading, or `flags` holds `MAP_SHARED`, `prot` holds
+///   `PROT_WRITE`, and `fd` is not open for writing.
 /// - `EOVERFLOW`: the mapping ends past the largest offset of a file.
 /// - `ENOMEM`: there is not enough memory or virtual address space.
 ///
@@ -83,12 +84,15 @@ use ::syslog::trace_syscall;
 ///   wholly past the end of the file, which do not raise `SIGBUS` when touched.
 /// - The files of host-mounted file systems cannot be mapped, as positional reads do not reach
 ///   them yet: `mmap()` fails with `ENODEV` for them, unless they are empty.
-/// - `MAP_SHARED` is not supported.
+/// - A shared mapping of a file is supported only if `fd` is not open for writing, so that the
+///   mapping may never be written: it fails with `EINVAL` otherwise.
+/// - `MAP_SHARED` is not supported for anonymous mappings.
 /// - `MAP_FIXED` is not supported.
 /// - The `addr` argument is always ignored.
 /// - For anonymous mappings, `fd` must be `-1`.
 /// - Flags other than `MAP_PRIVATE`, `MAP_SHARED`, `MAP_FIXED`, and `MAP_ANONYMOUS` are ignored.
-/// - `mremap()` grows a mapping of a file with zeroed pages, rather than with the bytes of the file.
+/// - `mremap()` grows a private mapping of a file with zeroed pages, rather than with the bytes of
+///   the file, and it fails to grow a shared mapping of a file with `EINVAL`.
 ///
 #[unsafe(no_mangle)]
 #[trace_syscall]
@@ -189,7 +193,7 @@ pub unsafe extern "C" fn mmap(
     let mapped: Result<VirtualAddress, Error> = if flags.is_anonymous() {
         mman::mmap(length, prot)
     } else {
-        mman::mmap_file(length, prot, fd, offset)
+        mman::mmap_file(length, prot, flags.is_shared(), fd, offset)
     };
     match mapped {
         Ok(virt_addr) => {
@@ -229,8 +233,8 @@ pub unsafe extern "C" fn mmap(
 fn unsupported(flags: MemoryMapFlags, fd: c_int) -> Option<&'static str> {
     if flags.is_fixed() {
         Some("fixed memory mapping is not supported")
-    } else if flags.is_shared() {
-        Some("shared memory mapping is not supported")
+    } else if flags.is_shared() && flags.is_anonymous() {
+        Some("shared anonymous memory mapping is not supported")
     } else if flags.is_anonymous() && fd != -1 {
         Some("anonymous memory mapping with file descriptor is not supported")
     } else {

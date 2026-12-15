@@ -8,12 +8,15 @@
 use crate::{
     safe::mem::segment::MemorySegment,
     sys::mman::{
+        file::FileMapping,
         segments::{
             remove_range,
             split_range,
         },
         syscalls::{
+            file::overlapping,
             lock_segments,
+            remove_pages,
             unlock_and_discard,
             LockedSegments,
         },
@@ -60,8 +63,8 @@ use ::sysalloc::vaddr;
 ///
 /// # Errors
 ///
-/// - [`ErrorCode::InvalidArgument`]: `base` is not page-aligned, or a size is zero or cannot be
-///   rounded up.
+/// - [`ErrorCode::InvalidArgument`]: `base` is not page-aligned, a size is zero or cannot be
+///   rounded up, or the range grows and holds pages of a shared mapping of a file.
 /// - [`ErrorCode::BadAddress`]: A page of the range is not mapped.
 /// - [`ErrorCode::OutOfMemory`]: The range cannot grow in place and may not move, or there is not
 ///   enough memory or virtual address space.
@@ -121,9 +124,20 @@ pub fn mremap(
     if new_size < old_size {
         let new_end: VirtualAddress =
             VirtualAddress::from_raw_value(base.into_raw_value() + new_size);
-        let removed: Vec<MemorySegment> = remove_range(&mut segments, new_end, end)?;
-        unlock_and_discard(segments, removed);
+        let (removed, files): (Vec<MemorySegment>, Vec<FileMapping>) =
+            remove_pages(&mut segments, new_end, end)?;
+        unlock_and_discard(segments, removed, files);
         return Ok(base);
+    }
+
+    // The pages past the end of a shared mapping of a file would not hold the bytes of the file.
+    if overlapping(&segments.segments.files, base, end)
+        .next()
+        .is_some()
+    {
+        let reason: &str = "shared mapping of a file cannot grow";
+        ::syslog::warn!("mremap(): {reason} (base={base:?}, old_size={old_size})");
+        return Err(Error::new(ErrorCode::InvalidArgument, reason));
     }
 
     if grow_in_place(&mut segments, end, new_size - old_size)? {
@@ -220,7 +234,7 @@ fn relocate(
                         );
                     }
                 }
-                unlock_and_discard(segments, pieces);
+                unlock_and_discard(segments, pieces, Vec::new());
                 return Err(error);
             },
         };
@@ -230,7 +244,7 @@ fn relocate(
     }
 
     // Release the lock before unmapping the old pages.
-    unlock_and_discard(segments, removed);
+    unlock_and_discard(segments, removed, Vec::new());
 
     Ok(new_base)
 }
