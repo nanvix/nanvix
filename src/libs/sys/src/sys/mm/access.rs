@@ -12,6 +12,20 @@ use crate::error::{
 use ::vstd::prelude::*;
 
 //==================================================================================================
+// Constants
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Flag that the access argument of the `MemoryMap` kernel call holds, above the bits of the
+/// [`AccessPermission`] of the pages, to map shared pages. A shared page stays shared with the
+/// children of `fork()`, instead of becoming copy-on-write, so that a write to it is visible at once
+/// to every process that maps it.
+///
+pub const MEMORY_MAP_SHARED: u32 = 1 << 8;
+
+//==================================================================================================
 // Structures
 //==================================================================================================
 
@@ -125,10 +139,7 @@ impl TryFrom<u8> for AccessPermission {
     ///
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         if value > 0b111 {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                "invalid value for access permission",
-            ));
+            return Err(invalid_value());
         }
 
         Ok(Self {
@@ -185,10 +196,10 @@ impl TryFrom<u16> for AccessPermission {
     /// # Returns
     ///
     /// Upon successful completion, an [`AccessPermission`] is returned. Upon failure, an error is
-    /// returned instead.
+    /// returned instead, also if `value` does not fit in a [u8].
     ///
     fn try_from(value: u16) -> Result<Self, Self::Error> {
-        Self::try_from(value as u8)
+        Self::try_from(u8::try_from(value).map_err(|_| invalid_value())?)
     }
 }
 
@@ -226,10 +237,10 @@ impl TryFrom<u32> for AccessPermission {
     /// # Returns
     ///
     /// Upon successful completion, an [`AccessPermission`] is returned. Upon failure, an error is
-    /// returned instead.
+    /// returned instead, also if `value` does not fit in a [u8].
     ///
     fn try_from(value: u32) -> Result<Self, Self::Error> {
-        Self::try_from(value as u8)
+        Self::try_from(u8::try_from(value).map_err(|_| invalid_value())?)
     }
 }
 
@@ -267,10 +278,10 @@ impl TryFrom<usize> for AccessPermission {
     /// # Returns
     ///
     /// Upon successful completion, an [`AccessPermission`] is returned. Upon failure, an error is
-    /// returned instead.
+    /// returned instead, also if `value` does not fit in a [u8].
     ///
     fn try_from(value: usize) -> Result<Self, Self::Error> {
-        Self::try_from(value as u8)
+        Self::try_from(u8::try_from(value).map_err(|_| invalid_value())?)
     }
 }
 
@@ -479,3 +490,19 @@ impl core::fmt::Debug for AccessPermission {
         )
     }
 }
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+/// Returns the error of a conversion from a value that does not encode an [`AccessPermission`].
+fn invalid_value() -> Error {
+    Error::new(ErrorCode::InvalidArgument, "invalid value for access permission")
+}
+
+//==================================================================================================
+// Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

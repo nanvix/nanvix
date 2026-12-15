@@ -25,6 +25,7 @@ use ::arch::mem::paging::{
     PresentFlag,
     PteWord,
     ReadWriteFlag,
+    SharedFlag,
     UserSupervisorFlag,
 };
 use ::core::ops::DerefMut;
@@ -283,6 +284,7 @@ impl<T: DerefMut<Target = [PteWord]>> PageTable<T> {
     /// Explicit read-only access also cancels copy-on-write eligibility.
     /// For writable access, `Some(cow)` sets CoW eligibility and defers hardware writes
     /// when CoW is requested. `None` preserves the existing kernel-page CoW policy.
+    /// The shared mark of the page is kept, and a shared page cannot be made copy-on-write.
     pub fn ctrl(
         &mut self,
         supervisor: bool,
@@ -316,6 +318,12 @@ impl<T: DerefMut<Target = [PteWord]>> PageTable<T> {
 
         // Modify page table entry.
         if access.is_writable() {
+            // Other address spaces map the frame of a shared page, so writes to it cannot be copied.
+            if cow == Some(CopyOnWriteFlag::CopyOnWrite) && pte.is_shared() {
+                let reason: &str = "page is shared";
+                error!("change_access_permissions(): {reason} (page_address={page_address:?})");
+                return Err(Error::new(ErrorCode::InvalidArgument, reason));
+            }
             pte.set_read_write(if cow == Some(CopyOnWriteFlag::CopyOnWrite) {
                 ReadWriteFlag::ReadOnly
             } else {
@@ -357,7 +365,8 @@ impl<T: DerefMut<Target = [PteWord]>> PageTable<T> {
     /// The page must be currently writable. Pages that are already read-only must not
     /// be marked copy-on-write: stamping the AVL copy-on-write bit on a genuinely
     /// read-only mapping would cause a subsequent user-mode write to be silently
-    /// resolved as a copy-on-write fault instead of raising a protection fault.
+    /// resolved as a copy-on-write fault instead of raising a protection fault. Nor
+    /// may the page be shared (see [`Self::mark_shared`]).
     ///
     /// # Parameters
     ///
@@ -385,6 +394,12 @@ impl<T: DerefMut<Target = [PteWord]>> PageTable<T> {
 
         if !pte.flags().is_writable() {
             let reason: &str = "page is already read-only";
+            error!("mark_cow(): {reason} (page_address={page_address:?})");
+            return Err(Error::new(ErrorCode::InvalidArgument, reason));
+        }
+
+        if pte.is_shared() {
+            let reason: &str = "page is shared";
             error!("mark_cow(): {reason} (page_address={page_address:?})");
             return Err(Error::new(ErrorCode::InvalidArgument, reason));
         }
@@ -511,6 +526,53 @@ impl<T: DerefMut<Target = [PteWord]>> PageTable<T> {
         unsafe { ::arch::mem::paging::invlpg(page_address.into_raw_value()) };
 
         Ok(old_frame)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Marks a present page as shared: sets the AVL shared bit, which tells that the frame of the
+    /// page may be mapped by other address spaces too, and that writes to the page go to that frame.
+    /// A shared page is never copy-on-write (see [`Self::mark_cow`] and [`Self::ctrl`]).
+    ///
+    /// The page must not be copy-on-write: the address spaces that share its frame copy-on-write
+    /// must not see the writes to it.
+    ///
+    /// # Parameters
+    ///
+    /// - `page_address`: Page address of the entry to mark.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, `Ok(())` is returned. Upon failure, an error is returned instead.
+    ///
+    pub fn mark_shared(&mut self, page_address: PageAddress) -> Result<(), Error> {
+        let mut pte: PageTableEntry = match self.read_pte(page_address) {
+            Some(pte) => pte,
+            None => {
+                let reason: &str = "failed to read page table entry";
+                error!("mark_shared(): {reason} (page_address={page_address:?})");
+                return Err(Error::new(ErrorCode::TryAgain, reason));
+            },
+        };
+
+        if !pte.is_present() {
+            let reason: &str = "page is not present";
+            error!("mark_shared(): {reason} (page_address={page_address:?})");
+            return Err(Error::new(ErrorCode::NoSuchEntry, reason));
+        }
+
+        if pte.is_cow() {
+            let reason: &str = "page is copy-on-write";
+            error!("mark_shared(): {reason} (page_address={page_address:?})");
+            return Err(Error::new(ErrorCode::InvalidArgument, reason));
+        }
+
+        // The MMU ignores the AVL bits, so no TLB entry needs to be invalidated.
+        pte.set_shared(SharedFlag::Shared);
+        self.write_pte(page_address, pte);
+
+        Ok(())
     }
 
     ///

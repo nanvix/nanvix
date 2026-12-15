@@ -132,6 +132,22 @@ pub enum CopyOnWriteFlag {
     CopyOnWrite = (1 << Self::SHIFT),
 }
 
+///
+/// # Description
+///
+/// A type that represents the shared flag of a page table entry. This is an OS-defined flag that
+/// lives in one of the architecturally-available bits (AVL, bit 10 of the x86 PTE). When set, the
+/// page maps a frame that other address spaces may map too, and writes to it go to that frame: the
+/// page is never copy-on-write, so that every address space that maps the frame sees them.
+///
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedFlag {
+    /// The page is private, or shared via copy-on-write.
+    NotShared = 0,
+    /// The page is shared, writes included.
+    Shared = (1 << Self::SHIFT),
+}
+
 //==================================================================================================
 // Implementations
 //==================================================================================================
@@ -297,6 +313,25 @@ impl CopyOnWriteFlag {
         match value & Self::MASK {
             0 => CopyOnWriteFlag::NotCopyOnWrite,
             _ => CopyOnWriteFlag::CopyOnWrite,
+        }
+    }
+
+    pub fn into_raw_value(self) -> PteWord {
+        self as PteWord
+    }
+}
+
+impl SharedFlag {
+    /// Bit shift of the shared flag in the page table entry. This lives in one of the OS-available
+    /// (AVL) bits (9..=11) of the x86 PTE.
+    const SHIFT: PteWord = 10;
+    /// Bit mask of the shared flag in the page table entry.
+    const MASK: PteWord = (1 << Self::SHIFT);
+
+    pub fn from_raw_value(value: PteWord) -> Self {
+        match value & Self::MASK {
+            0 => SharedFlag::NotShared,
+            _ => SharedFlag::Shared,
         }
     }
 

@@ -19,6 +19,7 @@ use crate::{
             PageWriteThroughFlag,
             PresentFlag,
             ReadWriteFlag,
+            SharedFlag,
             UserSupervisorFlag,
         },
         frame::FrameNumber,
@@ -53,6 +54,8 @@ pub struct PageTableEntryFlags {
     dirty: DirtyFlag,
     /// Copy-on-write flag (OS-defined, stored in an AVL bit).
     cow: CopyOnWriteFlag,
+    /// Shared flag (OS-defined, stored in an AVL bit).
+    shared: SharedFlag,
 }
 
 impl PageTableEntryFlags {
@@ -93,6 +96,7 @@ impl PageTableEntryFlags {
             accessed,
             dirty,
             cow: CopyOnWriteFlag::NotCopyOnWrite,
+            shared: SharedFlag::NotShared,
         }
     }
 
@@ -119,6 +123,7 @@ impl PageTableEntryFlags {
             accessed: AccessedFlag::from_raw_value(value),
             dirty: DirtyFlag::from_raw_value(value),
             cow: CopyOnWriteFlag::from_raw_value(value),
+            shared: SharedFlag::from_raw_value(value),
         }
     }
 
@@ -142,6 +147,7 @@ impl PageTableEntryFlags {
         value |= self.accessed.into_raw_value();
         value |= self.dirty.into_raw_value();
         value |= self.cow.into_raw_value();
+        value |= self.shared.into_raw_value();
 
         value
     }
@@ -242,6 +248,34 @@ impl PageTableEntryFlags {
     #[inline(always)]
     pub fn set_cow(&mut self, cow: CopyOnWriteFlag) {
         self.cow = cow;
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Checks if the shared flag is set.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the shared flag is set, `false` otherwise.
+    ///
+    #[inline(always)]
+    pub fn is_shared(&self) -> bool {
+        matches!(self.shared, SharedFlag::Shared)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Sets the shared flag.
+    ///
+    /// # Parameters
+    ///
+    /// - `shared`: The shared flag.
+    ///
+    #[inline(always)]
+    pub fn set_shared(&mut self, shared: SharedFlag) {
+        self.shared = shared;
     }
 }
 
@@ -426,6 +460,32 @@ impl PageTableEntry {
     ///
     pub fn set_cow(&mut self, cow: CopyOnWriteFlag) {
         self.flags.set_cow(cow);
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Checks whether the target page table entry is marked shared.
+    ///
+    /// # Returns
+    ///
+    /// `true` if the entry is marked shared, `false` otherwise.
+    ///
+    pub fn is_shared(&self) -> bool {
+        self.flags.is_shared()
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Sets the shared flag in the target page table entry.
+    ///
+    /// # Parameters
+    ///
+    /// - `shared`: The shared flag.
+    ///
+    pub fn set_shared(&mut self, shared: SharedFlag) {
+        self.flags.set_shared(shared);
     }
 }
 

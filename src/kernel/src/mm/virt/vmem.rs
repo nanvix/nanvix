@@ -554,6 +554,81 @@ impl Vmem {
     ///
     /// # Description
     ///
+    /// Maps a frame to the target virtual address space as a shared page, as [`Self::map`] maps a
+    /// private one. Other address spaces may map the frame of a shared page too, and writes to the
+    /// page go to that frame: [`VirtMemoryManager::link_user_pages`] links the page into the child
+    /// of a `fork()` as is, and the page keeps its frame when its access permissions change, so that
+    /// neither a write fault nor a kernel write ever gives it a private copy.
+    ///
+    /// Every other page that maps the frame must be shared too, so that no address space that
+    /// expects a private copy of the frame sees the writes to it.
+    ///
+    /// # Parameters
+    ///
+    /// - `uframe`: Frame to map. The page takes over its reference.
+    /// - `vaddr`: Virtual address of the page.
+    /// - `access`: Access permissions of the page.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Upon failure, an error is returned instead: no new mapping
+    /// or page table is published, and the reference of `uframe` is released.
+    ///
+    pub fn map_shared(
+        &mut self,
+        uframe: UserFrame,
+        vaddr: PageAligned<VirtualAddress>,
+        access: AccessPermission,
+    ) -> Result<(), Error> {
+        self.map(uframe, vaddr, access)?;
+        if let Err(error) = self.mark_user_page_shared(vaddr) {
+            // Unmapping the page releases the reference that it took over.
+            if let Err(e) = self.unmap(vaddr) {
+                warn!("map_shared(): rollback unmap failed (vaddr={vaddr:?}, error={e:?})");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Marks the `count` user pages that start at `vaddr` as shared (see [`Self::map_shared`]). No
+    /// other page may map their frames, as is the case for pages that were just mapped.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Upon failure, an error is returned instead, and the pages
+    /// marked before the failure stay marked.
+    ///
+    pub(super) fn mark_user_pages_shared(
+        &mut self,
+        vaddr: PageAligned<VirtualAddress>,
+        count: usize,
+    ) -> Result<(), Error> {
+        for index in 0..count {
+            let page: PageAligned<VirtualAddress> =
+                PageAligned::from_raw_value(vaddr.into_raw_value() + index * mem::PAGE_SIZE)?;
+            self.mark_user_page_shared(page)?;
+        }
+        Ok(())
+    }
+
+    /// Marks the user page at `vaddr`, which must be mapped, as shared (see [`Self::map_shared`]).
+    fn mark_user_page_shared(&mut self, vaddr: PageAligned<VirtualAddress>) -> Result<(), Error> {
+        let pgtable_vaddr: PageTableAddress =
+            PageTableAddress::new(PageTableAligned::from_raw_value(::sys::mm::align_down(
+                vaddr.into_raw_value(),
+                PGTAB_ALIGNMENT,
+            ))?);
+        self.lookup_user_page_table(pgtable_vaddr)?
+            .mark_shared(PageAddress::new(vaddr))
+    }
+
+    ///
+    /// # Description
+    ///
     /// Maps a run of physically contiguous user frames to consecutive pages of the target virtual
     /// address space. Each page table that the range spans is looked up (or allocated) and filled
     /// once, instead of once per page as with [`Self::map`].
@@ -2300,8 +2375,10 @@ impl Vmem {
 
     /// Changes access permissions on a user page.
     ///
-    /// Writable access to a shared frame remains hardware read-only until a CoW fault
-    /// isolates the writer. Read-only access cancels that deferred write permission.
+    /// Writable access to a frame that other address spaces share copy-on-write remains hardware
+    /// read-only until a CoW fault isolates the writer. Read-only access cancels that deferred write
+    /// permission. A shared page (see [`Self::map_shared`]) keeps its frame, and becomes writable in
+    /// place.
     pub fn uctrl(
         &mut self,
         vaddr: PageAligned<VirtualAddress>,
@@ -2347,7 +2424,12 @@ impl Vmem {
             // As in resolve_cow_at(), observe the mapped reference without releasing it.
             // Single-threaded execution with interrupts disabled keeps the count stable.
             let probe: ManuallyDrop<UserFrame> = ManuallyDrop::new(UserFrame::new(frame));
-            if probe.refcount()? > 1 {
+            // A shared page is writable in place: the other pages that map its frame are shared
+            // too, and must see the writes to it.
+            let shared: bool = page_table
+                .read_pte_at(page_address)
+                .is_some_and(|pte: PageTableEntry| pte.is_shared());
+            if !shared && probe.refcount()? > 1 {
                 CopyOnWriteFlag::CopyOnWrite
             } else {
                 CopyOnWriteFlag::NotCopyOnWrite
