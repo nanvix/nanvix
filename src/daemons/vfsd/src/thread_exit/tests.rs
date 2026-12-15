@@ -27,7 +27,20 @@ use ::sys::{
         ThreadIdentifier,
     },
 };
-use alloc::vec;
+use ::sysapi::fcntl::file_creation_flags::O_CREAT;
+use ::syscall::{
+    SystemCallMessage,
+    SystemCallMessageKind,
+    semaphore::message::{
+        SemaphoreOpenRequest,
+        SemaphoreRequest,
+        SemaphoreResponse,
+    },
+};
+use alloc::{
+    string::String,
+    vec,
+};
 
 /// Identifier of the pipe on which the test threads park.
 const PIPE_ID: u64 = 5;
@@ -37,6 +50,11 @@ const PIPE_READ_REQUEST: RequestIdentifier = RequestIdentifier::from_raw(1);
 const PIPE_WRITE_REQUEST: RequestIdentifier = RequestIdentifier::from_raw(2);
 const CONSOLE_READ_REQUEST: RequestIdentifier = RequestIdentifier::from_raw(3);
 const HOSTFS_REQUEST: RequestIdentifier = RequestIdentifier::from_raw(4);
+const SEMAPHORE_WAIT_REQUEST: RequestIdentifier = RequestIdentifier::from_raw(5);
+const SEMAPHORE_CANCEL_REQUEST: RequestIdentifier = RequestIdentifier::from_raw(6);
+
+/// Address of the `sem_t` of the semaphore on which the test threads wait.
+const SEMAPHORE_ADDRESS: u64 = 0x1000;
 
 fn thread_termination_event(source: MessageSender, info: ThreadTerminationInfo) -> Message {
     let mut message: Message = Message {
@@ -109,6 +127,33 @@ fn park_requests(
             },
         )
         .expect("the pending table should have room");
+}
+
+/// Sends a request of kind `kind` of thread `tid` of `pid` on the semaphore of the tests, and
+/// returns the response to send at once, if any.
+fn semaphore_request(
+    pid: ProcessIdentifier,
+    tid: ThreadIdentifier,
+    kind: SystemCallMessageKind,
+    request_id: RequestIdentifier,
+    target: RequestIdentifier,
+) -> Option<Message> {
+    let message: Message = SemaphoreRequest::build(tid, kind, SEMAPHORE_ADDRESS, target);
+    let message: SystemCallMessage =
+        SystemCallMessage::try_from_bytes(message.payload).expect("request should decode");
+    let request: SemaphoreRequest = SemaphoreRequest::from_bytes(message.payload);
+    handler::semaphore::handle_request(response_context(pid, tid, request_id), kind, request)
+}
+
+/// Cancels the `sem_wait()` of thread `tid` of `pid`, and returns whether it was still queued.
+fn cancel_semaphore_wait(pid: ProcessIdentifier, tid: ThreadIdentifier) -> bool {
+    let kind: SystemCallMessageKind = SystemCallMessageKind::SemaphoreWaitCancelRequest;
+    let response: Message =
+        semaphore_request(pid, tid, kind, SEMAPHORE_CANCEL_REQUEST, SEMAPHORE_WAIT_REQUEST)
+            .expect("the cancellation should be answered");
+    let message: SystemCallMessage =
+        SystemCallMessage::try_from_bytes(response.payload).expect("response should decode");
+    SemaphoreResponse::from_bytes(message.payload).value() != 0
 }
 
 #[test]
@@ -191,4 +236,40 @@ fn thread_termination_reclaims_only_the_terminated_thread() {
     assert_eq!(pipe_wait.cancel(process, sibling, PIPE_READ_REQUEST), Some(0));
     assert_eq!(pipe_wait.cancel(process, sibling, PIPE_WRITE_REQUEST), Some(0));
     assert!(console_wait.cancel(process, sibling, CONSOLE_READ_REQUEST));
+}
+
+#[test]
+fn thread_termination_drops_the_semaphore_waits_of_the_thread() {
+    // The tests share the semaphores of the daemon, so this one uses a process of its own.
+    let process: ProcessIdentifier = ProcessIdentifier::from(12);
+    let terminated: ThreadIdentifier = ThreadIdentifier::from(30);
+    let sibling: ThreadIdentifier = ThreadIdentifier::from(31);
+    let open: SemaphoreOpenRequest = SemaphoreOpenRequest {
+        oflag: O_CREAT,
+        value: 0,
+        address: SEMAPHORE_ADDRESS,
+        name: String::from("thread-exit"),
+    };
+    let context: ResponseContext = response_context(process, sibling, SEMAPHORE_WAIT_REQUEST);
+    let opened: Message = handler::semaphore::handle_open(context, open);
+    let status: i32 = opened.status;
+    assert_eq!(status, 0, "the semaphore should open");
+    for tid in [terminated, sibling] {
+        let kind: SystemCallMessageKind = SystemCallMessageKind::SemaphoreWaitRequest;
+        let queued: Option<Message> =
+            semaphore_request(process, tid, kind, SEMAPHORE_WAIT_REQUEST, RequestIdentifier::NONE);
+        assert!(queued.is_none(), "the wait should be queued");
+    }
+
+    purge_thread_requests(
+        process,
+        terminated,
+        &mut BTreeMap::new(),
+        &mut PendingQueue::new(),
+        &mut ConsoleWaitTable::new(),
+        &mut PipeWaitTable::new(),
+    );
+
+    assert!(!cancel_semaphore_wait(process, terminated), "the wait should be dropped");
+    assert!(cancel_semaphore_wait(process, sibling), "the sibling wait should stay queued");
 }

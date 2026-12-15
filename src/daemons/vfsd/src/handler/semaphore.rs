@@ -168,6 +168,11 @@ pub(crate) fn release_process(pid: ProcessIdentifier) {
     fail_orphans(orphans);
 }
 
+/// Drops the waits of thread `tid` of process `pid`, which terminated.
+pub(crate) fn purge_tid(pid: ProcessIdentifier, tid: ThreadIdentifier) {
+    SEMAPHORES.lock().purge_tid(pid, tid);
+}
+
 /// Posts a semaphore, handing it over to its waiters until one of them takes it.
 fn post(table: &mut SemaphoreTable, pid: ProcessIdentifier, address: u64) -> Result<(), ErrorCode> {
     while let Some(waiter) = table.post(pid, address)? {

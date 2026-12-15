@@ -485,7 +485,8 @@ the semaphore was granted first: the client completes its pull and takes the res
 comes after the kernel duplicated the parent, so the C library keeps the other threads of the
 parent from opening or closing named semaphores until `vfsd` acknowledged it. `exec()` and
 process exit close every semaphore that the process has open and drop its queued waits. A thread
-that still waits for a semaphore when it is destroyed fails with `EINVAL`.
+that terminates while its siblings keep running only loses its queued wait (see Thread
+Termination). A thread that still waits for a semaphore when it is destroyed fails with `EINVAL`.
 
 ### Process-Management Protocol
 
@@ -527,12 +528,13 @@ every message that the thread sent before it terminated, so `vfsd` has handled t
 accepted only from the kernel sender.
 
 On such an event, `vfsd` drops what the terminated thread left behind: its incomplete multipart
-requests, its parked console reads, its parked pipe reads, and its parked pipe writes, whose bytes
-that the pipe did not accept yet are discarded as on cancellation. Its pending HostFS operations
-become tombstones, so a late reply completes no operation of another thread, and a successful late
-open is closed remotely. The requests of sibling threads are kept, and the pipes and the console
-queue that lost a request are serviced again, so that a request that waited behind a dropped one
-proceeds as soon as it can.
+requests, its parked console reads, its queued semaphore waits, its parked pipe reads, and its
+parked pipe writes, whose bytes that the pipe did not accept yet are discarded as on cancellation.
+Its pending HostFS operations become tombstones, so a late reply completes no operation of another
+thread, and a successful late open is closed remotely. The requests of sibling threads are kept, and
+the pipes and the console queue that lost a request are serviced again, so that a request that
+waited behind a dropped one proceeds as soon as it can. A dropped semaphore wait holds up no other
+request: a semaphore that has waiters has the value zero.
 
 ### Network Descriptor Protocol
 

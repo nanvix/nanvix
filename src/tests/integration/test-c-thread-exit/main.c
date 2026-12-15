@@ -9,14 +9,15 @@
  * with pthread_exit() from a signal handler, which runs before the C library can cancel the
  * request. The main thread then checks that the daemon no longer acts on behalf of the dead thread:
  * procd must not hand a child's exit status to the dead waiter, vfsd must not complete the write of
- * a dead pipe writer, and vfsd must serve the reads and writes that wait behind a dead reader or
- * writer.
+ * a dead pipe writer, vfsd must serve the reads and writes that wait behind a dead reader or
+ * writer, and a post of a named semaphore must reach a live waiter queued behind dead ones.
  */
 
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -35,6 +36,11 @@
 #define PIPE_FILL_BYTE 0x31
 #define ORPHAN_WRITE_BYTE 0xa7
 #define SIBLING_DATA_BYTE 0x5c
+
+#define SEMAPHORE_NAME "/test-c-thread-exit"
+
+/* Number of threads that die waiting for the named semaphore before a sibling waits for it. */
+#define DEAD_SEMAPHORE_WAITERS 3
 
 #define CHECK(step, condition) \
     do {                       \
@@ -173,6 +179,23 @@ static void *write_sibling_byte_later(void *arg)
         return ((void *)1);
     }
     return (write(fd, &value, sizeof(value)) == sizeof(value) ? NULL : (void *)1);
+}
+
+static void *wait_orphan_semaphore(void *arg)
+{
+    sem_t *sem = arg;
+
+    atomic_store(&helper_ready, 1);
+    (void)sem_wait(sem);
+    return ((void *)1);
+}
+
+static void *wait_sibling_semaphore(void *arg)
+{
+    sem_t *sem = arg;
+
+    atomic_store(&helper_ready, 1);
+    return (sem_wait(sem) == 0 ? NULL : (void *)1);
 }
 
 /* Fills a pipe until a write would block, then makes the descriptor blocking again. */
@@ -352,6 +375,38 @@ static int test_dead_head_pipe_writer(void)
     return (0);
 }
 
+/*
+ * Threads that die while they wait for a named semaphore must not take the post that a sibling
+ * queued behind them waits for, nor any later post.
+ */
+static int test_dead_semaphore_waiters(void)
+{
+    sem_t *sem = sem_open(SEMAPHORE_NAME, O_CREAT | O_EXCL, 0600, 0);
+    CHECK(60, sem != SEM_FAILED);
+    CHECK(61, sem_unlink(SEMAPHORE_NAME) == 0);
+
+    for (int i = 0; i < DEAD_SEMAPHORE_WAITERS; i++) {
+        pthread_t waiter;
+        CHECK(62, start_helper(&waiter, wait_orphan_semaphore, sem) == 0);
+        CHECK(63, stop_parked_helper(waiter) == 0);
+    }
+
+    pthread_t sibling;
+    CHECK(64, start_helper(&sibling, wait_sibling_semaphore, sem) == 0);
+    CHECK(65, wait_parked() == 0);
+    CHECK(66, sem_post(sem) == 0);
+    void *retval = (void *)1;
+    CHECK(67, pthread_join(sibling, &retval) == 0);
+    CHECK(68, retval == NULL);
+
+    // The sibling took the post, and the next one raises the value.
+    CHECK(69, sem_trywait(sem) == -1 && errno == EAGAIN);
+    CHECK(70, sem_post(sem) == 0);
+    CHECK(71, sem_trywait(sem) == 0);
+    CHECK(72, sem_close(sem) == 0);
+    return (0);
+}
+
 int main(int argc, char *argv[])
 {
     (void)argc;
@@ -377,6 +432,10 @@ int main(int argc, char *argv[])
         return (status);
     }
     status = test_dead_head_pipe_writer();
+    if (status != 0) {
+        return (status);
+    }
+    status = test_dead_semaphore_waiters();
     if (status != 0) {
         return (status);
     }

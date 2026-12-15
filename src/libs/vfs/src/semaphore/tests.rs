@@ -123,6 +123,22 @@ fn fork_and_release_process_share_and_drop_semaphores() {
 }
 
 #[test]
+fn purge_tid_drops_only_the_waits_of_the_thread() {
+    let mut table: SemaphoreTable = table_with(0);
+    table.fork(pid(), other_pid());
+    let dead: SemaphoreWaiter = waiter(pid(), 20, 1);
+    let sibling: SemaphoreWaiter = waiter(pid(), 21, 1);
+    let other: SemaphoreWaiter = waiter(other_pid(), 30, 1);
+    assert_eq!(table.wait(pid(), 0x1000, Some(dead)), Ok(false));
+    assert_eq!(table.wait(pid(), 0x1000, Some(sibling)), Ok(false));
+    assert_eq!(table.wait(other_pid(), 0x1000, Some(other)), Ok(false));
+    table.purge_tid(pid(), dead.tid);
+    assert_eq!(table.post(pid(), 0x1000), Ok(Some(sibling)), "dead waiter dropped");
+    assert_eq!(table.post(pid(), 0x1000), Ok(Some(other)));
+    assert_eq!(table.post(pid(), 0x1000), Ok(None), "no waiter left, and the semaphore is open");
+}
+
+#[test]
 fn destroying_a_semaphore_returns_its_waiters() {
     let mut table: SemaphoreTable = table_with(0);
     let orphan: SemaphoreWaiter = waiter(pid(), 20, 1);
