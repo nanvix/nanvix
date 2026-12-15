@@ -311,6 +311,13 @@ the kernel checks the deadline, must still fail with `ETIMEDOUT` once its deadli
 within a second of it: the kernel restarts it with the deadline that it started with, so that the
 signal cannot extend it. It also covers `sem_trywait()`, `sem_timedwait()`, and `sem_getvalue()`
 on unnamed semaphores.
+The `posix/test-c-mqueue` suite covers message queues: creating, reopening, and unlinking them,
+also while they are open, invalid names, attributes, and access modes, `EMFILE`, `EMSGSIZE`, and
+`EINVAL`, the order of priorities, `O_NONBLOCK` and `mq_setattr()`, descriptors and descriptions
+shared across `fork()` with blocking calls that another process ends, a blocked `mq_send()` and a
+blocked `mq_receive()` interrupted by a signal, `mq_timedsend()` and `mq_timedreceive()`, also with
+deadlines that passed, and cleanup at process exit: the waits of killed processes, and four 256 KiB
+queues that fill the space of all queues (`ENOSPC`) and that exit reclaims.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges

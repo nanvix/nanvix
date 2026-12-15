@@ -44,7 +44,14 @@ use ::sys::{
         ThreadIdentifier,
     },
 };
-use ::sysapi::mqueue::mqd_t;
+use ::sysapi::{
+    fcntl::file_status_flags::O_NONBLOCK,
+    ffi::c_long,
+    mqueue::{
+        mq_attr,
+        mqd_t,
+    },
+};
 use ::syscall::{
     SystemCallMessageKind,
     mqueue::message::{
@@ -179,6 +186,29 @@ pub(crate) fn handle_request(
             closed.map(|orphans| {
                 fail_orphans(orphans);
                 (SystemCallMessageKind::MessageQueueCloseResponse, [0; 4])
+            })
+        },
+        SystemCallMessageKind::MessageQueueGetAttrRequest
+        | SystemCallMessageKind::MessageQueueSetAttrRequest => {
+            // `mq_setattr()` sets only `O_NONBLOCK`, and answers with the attributes before.
+            let (nonblock, kind): (Option<bool>, SystemCallMessageKind) =
+                if kind == SystemCallMessageKind::MessageQueueSetAttrRequest {
+                    let nonblock: bool = (request.flags() & O_NONBLOCK) != 0;
+                    (Some(nonblock), SystemCallMessageKind::MessageQueueSetAttrResponse)
+                } else {
+                    (None, SystemCallMessageKind::MessageQueueGetAttrResponse)
+                };
+            let attributes: Result<mq_attr, ErrorCode> =
+                QUEUES.lock().table.attributes(pid, descriptor, nonblock);
+            // The attributes are not negative.
+            attributes.map(|attributes| {
+                let values: [c_long; 4] = [
+                    attributes.mq_flags,
+                    attributes.mq_maxmsg,
+                    attributes.mq_msgsize,
+                    attributes.mq_curmsgs,
+                ];
+                (kind, values.map(|value| value as u32))
             })
         },
         SystemCallMessageKind::MessageQueueCancelRequest => {

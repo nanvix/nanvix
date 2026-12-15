@@ -61,6 +61,7 @@ ALL_POSIX_TESTS := \
 	test-c-memory \
 	test-c-misc \
 	test-c-mprotect \
+	test-c-mqueue \
 	test-c-netdb \
 	test-c-network \
 	test-c-noop \

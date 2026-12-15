@@ -34,6 +34,7 @@ use ::sysapi::{
         c_ssize_t,
         mode_t,
     },
+    time::timespec,
 };
 use ::syslog::trace_libcall;
 
@@ -185,6 +186,46 @@ pub unsafe extern "C" fn mq_send(
 ///
 /// # Description
 ///
+/// Sends a message like `mq_send()`, but fails if the queue has no room for it before the
+/// real-time clock reaches `abstime`.
+///
+/// # Parameters
+///
+/// - `mqdes`: Descriptor of the queue.
+/// - `msg_ptr`: Message to send.
+/// - `msg_len`: Length of the message, in bytes.
+/// - `msg_prio`: Priority of the message, below `MQ_PRIO_MAX`.
+/// - `abstime`: Absolute time at which the call times out.
+///
+/// # Returns
+///
+/// Upon successful completion, `0` is returned. Otherwise, `-1` is returned and `errno` is set to
+/// indicate the error, which is `ETIMEDOUT` if the call timed out.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences raw pointers.
+///
+/// It is safe to call this function if `msg_ptr` points to `msg_len` readable bytes, which may be
+/// uninitialized, and `abstime` points to a valid `timespec` structure.
+///
+#[unsafe(no_mangle)]
+#[trace_libcall]
+pub unsafe extern "C" fn mq_timedsend(
+    mqdes: mqd_t,
+    msg_ptr: *const c_char,
+    msg_len: c_size_t,
+    msg_prio: c_uint,
+    abstime: *const timespec,
+) -> c_int {
+    let result: Result<(), ErrorCode> = deadline_from(abstime)
+        .and_then(|deadline| send(mqdes, msg_ptr, msg_len, msg_prio, Some(deadline)));
+    to_status("mq_timedsend", result)
+}
+
+///
+/// # Description
+///
 /// Receives the oldest message of the highest priority of the message queue of `mqdes` into the
 /// buffer of `msg_len` bytes at `msg_ptr`, and stores its priority at `msg_prio`, if it is not
 /// null. If the queue is empty, the call fails if the description of `mqdes` has `O_NONBLOCK`, and
@@ -220,8 +261,134 @@ pub unsafe extern "C" fn mq_receive(
     to_length("mq_receive", receive(mqdes, msg_ptr, msg_len, msg_prio, None))
 }
 
-/// Sends the message of `msg_len` bytes at `msg_ptr` on behalf of `mq_send()`, waiting for room
-/// until the real-time clock reaches `deadline`, if any.
+///
+/// # Description
+///
+/// Receives a message like `mq_receive()`, but fails if the queue has no message before the
+/// real-time clock reaches `abstime`.
+///
+/// # Parameters
+///
+/// - `mqdes`: Descriptor of the queue.
+/// - `msg_ptr`: Buffer for the message, of at least the maximum message size of the queue.
+/// - `msg_len`: Length of the buffer, in bytes.
+/// - `msg_prio`: Storage for the priority of the message, or null.
+/// - `abstime`: Absolute time at which the call times out.
+///
+/// # Returns
+///
+/// Upon successful completion, the length of the message is returned. Otherwise, `-1` is returned
+/// and `errno` is set to indicate the error, which is `ETIMEDOUT` if the call timed out.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences raw pointers.
+///
+/// It is safe to call this function if `abstime` points to a valid `timespec` structure,
+/// `msg_ptr` points to `msg_len` writable bytes, and `msg_prio` is null or points to a writable
+/// `unsigned int`, which may all be uninitialized.
+///
+#[unsafe(no_mangle)]
+#[trace_libcall]
+pub unsafe extern "C" fn mq_timedreceive(
+    mqdes: mqd_t,
+    msg_ptr: *mut c_char,
+    msg_len: c_size_t,
+    msg_prio: *mut c_uint,
+    abstime: *const timespec,
+) -> c_ssize_t {
+    let result: Result<c_ssize_t, ErrorCode> = deadline_from(abstime)
+        .and_then(|deadline| receive(mqdes, msg_ptr, msg_len, msg_prio, Some(deadline)));
+    to_length("mq_timedreceive", result)
+}
+
+///
+/// # Description
+///
+/// Stores the attributes of the message queue of `mqdes` at `mqstat`: the flags of the description
+/// of `mqdes` (`O_NONBLOCK` or zero), the maximum number of messages, the maximum message size, and
+/// the number of messages in the queue.
+///
+/// # Parameters
+///
+/// - `mqdes`: Descriptor of the queue.
+/// - `mqstat`: Storage for the attributes.
+///
+/// # Returns
+///
+/// Upon successful completion, `0` is returned. Otherwise, `-1` is returned and `errno` is set to
+/// indicate the error.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences a raw pointer.
+///
+/// It is safe to call this function if `mqstat` points to a writable `mq_attr` structure, which may
+/// be uninitialized.
+///
+#[unsafe(no_mangle)]
+#[trace_libcall]
+pub unsafe extern "C" fn mq_getattr(mqdes: mqd_t, mqstat: *mut mq_attr) -> c_int {
+    let result: Result<(), ErrorCode> = if mqstat.is_null() {
+        Err(ErrorCode::InvalidArgument)
+    } else {
+        // The storage may be uninitialized, so it is written without forming a reference to it.
+        crate::mqueue::mq_attributes(mqdes, None)
+            .map(|attributes| mqstat.write(attributes))
+            .map_err(|error| error.code)
+    };
+    to_status("mq_getattr", result)
+}
+
+///
+/// # Description
+///
+/// Sets the `O_NONBLOCK` flag of the description of `mqdes` to the one in the flags of `mqstat`,
+/// and stores the attributes before the call at `omqstat`, if it is not null. The other flags and
+/// attributes are ignored.
+///
+/// # Parameters
+///
+/// - `mqdes`: Descriptor of the queue.
+/// - `mqstat`: New attributes.
+/// - `omqstat`: Storage for the attributes before the call, or null.
+///
+/// # Returns
+///
+/// Upon successful completion, `0` is returned. Otherwise, `-1` is returned and `errno` is set to
+/// indicate the error.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences raw pointers.
+///
+/// It is safe to call this function if `mqstat` points to an `mq_attr` structure whose `mq_flags`
+/// is initialized, and `omqstat` is null or points to a writable one, which may be uninitialized.
+///
+#[unsafe(no_mangle)]
+#[trace_libcall]
+pub unsafe extern "C" fn mq_setattr(
+    mqdes: mqd_t,
+    mqstat: *const mq_attr,
+    omqstat: *mut mq_attr,
+) -> c_int {
+    let result: Result<(), ErrorCode> = if mqstat.is_null() {
+        Err(ErrorCode::InvalidArgument)
+    } else {
+        // The caller may initialize only the flags of `mqstat`, and the storage at `omqstat` may be
+        // uninitialized, so neither is accessed through a reference.
+        crate::mqueue::mq_attributes(mqdes, Some((*mqstat).mq_flags))
+            .map(|attributes| {
+                if !omqstat.is_null() {
+                    omqstat.write(attributes);
+                }
+            })
+            .map_err(|error| error.code)
+    };
+    to_status("mq_setattr", result)
+}
+
+/// Sends the message of `msg_len` bytes at `msg_ptr` on behalf of `mq_send()` and `mq_timedsend()`.
 ///
 /// # Safety
 ///
@@ -242,8 +409,8 @@ unsafe fn send(
         .map_err(|error| error.code)
 }
 
-/// Receives a message into the buffer of `msg_len` bytes at `msg_ptr` on behalf of `mq_receive()`,
-/// waiting for one until the real-time clock reaches `deadline`, if any.
+/// Receives a message into the buffer of `msg_len` bytes at `msg_ptr` on behalf of `mq_receive()`
+/// and `mq_timedreceive()`.
 ///
 /// # Safety
 ///
@@ -268,6 +435,31 @@ unsafe fn receive(
         msg_prio.write(priority);
     }
     c_ssize_t::try_from(length).map_err(|_| ErrorCode::ValueOverflow)
+}
+
+/// Converts the absolute time `abstime` of the real-time clock into a deadline. A time before the
+/// epoch has passed already, so it becomes the epoch once its nanoseconds are checked.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: `abstime` is null, or its nanoseconds are out of range.
+///
+/// # Safety
+///
+/// `abstime` must be null or point to a valid `timespec` structure.
+unsafe fn deadline_from(abstime: *const timespec) -> Result<SystemTime, ErrorCode> {
+    if abstime.is_null() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let nanoseconds: u32 = u32::try_from((*abstime).tv_nsec)
+        .ok()
+        .and_then(|nanoseconds| SystemTime::new(0, nanoseconds))
+        .ok_or(ErrorCode::InvalidArgument)?
+        .nanoseconds();
+    Ok(u64::try_from((*abstime).tv_sec)
+        .ok()
+        .and_then(|seconds| SystemTime::new(seconds, nanoseconds))
+        .unwrap_or(SystemTime::EPOCH))
 }
 
 /// Converts the result of `function`, a message length, into its C return value, and sets `errno`

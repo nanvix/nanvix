@@ -54,12 +54,16 @@ use ::sysapi::{
         },
         file_status_flags::O_NONBLOCK,
     },
-    ffi::c_int,
+    ffi::{
+        c_int,
+        c_long,
+    },
     limits::{
         MQ_OPEN_MAX,
         MQ_PRIO_MAX,
     },
     mqueue::{
+        mq_attr,
         mqd_t,
         MQ_MAXMSG_MAX,
         MQ_MSGSIZE_MAX,
@@ -294,6 +298,42 @@ impl MessageQueueTable {
             }
         }
         Ok(orphans)
+    }
+
+    /// Returns the attributes of the queue that `pid` has open at `descriptor`, with the flags of
+    /// the description, and then sets the `O_NONBLOCK` flag of the description to `nonblock`, if
+    /// any.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::BadFile`]: The process has no descriptor `descriptor`.
+    pub fn attributes(
+        &mut self,
+        pid: ProcessIdentifier,
+        descriptor: mqd_t,
+        nonblock: Option<bool>,
+    ) -> Result<mq_attr, ErrorCode> {
+        let id: u64 = self.lookup(pid, descriptor)?;
+        let description: &mut Description =
+            self.descriptions.get_mut(&id).ok_or(ErrorCode::BadFile)?;
+        let flags: c_int = description.flags & O_NONBLOCK;
+        if let Some(nonblock) = nonblock {
+            description.flags &= !O_NONBLOCK;
+            if nonblock {
+                description.flags |= O_NONBLOCK;
+            }
+        }
+        let queue: &MessageQueue = self
+            .queues
+            .get(&description.queue)
+            .ok_or(ErrorCode::BadFile)?;
+        // The attributes are bounded by `MQ_MAXMSG_MAX` and `MQ_MSGSIZE_MAX`.
+        Ok(mq_attr {
+            mq_flags: c_long::from(flags),
+            mq_maxmsg: queue.max_messages as c_long,
+            mq_msgsize: queue.message_size as c_long,
+            mq_curmsgs: queue.count as c_long,
+        })
     }
 
     /// Returns the maximum size of the messages of the queue that `pid` has open for writing at
