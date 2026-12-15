@@ -517,7 +517,7 @@ impl pthread_once_t {
 ///
 /// # Description
 ///
-/// Unnamed semaphore.
+/// Semaphore.
 ///
 /// This is the backing storage for a POSIX unnamed semaphore. It is built on top of the kernel
 /// mutex and condition variable primitives: `lock` serializes access to `count`, while `cond`
@@ -525,12 +525,15 @@ impl pthread_once_t {
 /// identified by their addresses, exactly like a `pthread_mutex_t` / `pthread_cond_t`, so each
 /// distinct `sem_t` owns a distinct pair of kernel synchronization objects.
 ///
+/// `sem_open()` returns a named semaphore instead, whose state lives in the VFS daemon. Its `lock`
+/// holds [`sem_t::NAMED`], and the daemon identifies it by its address in the process.
+///
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct sem_t {
     /// Current value of the semaphore.
     pub count: c_int,
-    /// Mutex that guards the semaphore value.
+    /// Mutex that guards the semaphore value, or [`sem_t::NAMED`] for a named semaphore.
     pub lock: pthread_mutex_t,
     /// Condition variable used to block waiters.
     pub cond: pthread_cond_t,
@@ -547,6 +550,20 @@ impl sem_t {
 
     /// Size of `sem_t` structure.
     pub const SIZE: usize = Self::SIZE_OF_COUNT + Self::SIZE_OF_LOCK + Self::SIZE_OF_COND;
+
+    /// Value of `lock` that marks a named semaphore. `sem_init()` sets the `lock` of an unnamed
+    /// semaphore to `PTHREAD_MUTEX_INITIALIZER`, and no operation writes it afterwards, so reading
+    /// it does not race with the operations of other threads on the semaphore.
+    pub const NAMED: pthread_mutex_t = 0;
+
+    /// Returns the storage of a named semaphore.
+    pub const fn named() -> Self {
+        Self {
+            count: 0,
+            lock: Self::NAMED,
+            cond: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -8,3 +8,20 @@
 //==================================================================================================
 
 pub mod message;
+
+cfg_if::cfg_if! {
+    if #[cfg(feature = "syscall")] {
+        mod syscall;
+        pub(crate) use self::syscall::HandlesGuard;
+        pub use self::syscall::{
+            is_named,
+            sem_close,
+            sem_open,
+            sem_post,
+            sem_unlink,
+            sem_wait,
+        };
+
+        pub mod bindings;
+    }
+}

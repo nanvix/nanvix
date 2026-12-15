@@ -85,6 +85,9 @@ pub mod pwd;
 /// Execution scheduling.
 pub mod sched;
 
+/// Semaphores.
+pub mod semaphore;
+
 /// Signal handling.
 pub mod signal;
 

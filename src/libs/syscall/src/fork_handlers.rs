@@ -55,6 +55,9 @@
 //! 8. The request state. Its holders allocate memory.
 //! 9. The heap. Its holders take no other lock.
 //!
+//! Before all of them, `fork()` takes the lock on the named semaphores of the process (see
+//! `crate::semaphore`), which it holds until the filesystem daemon copied them to the child.
+//!
 //! A lock that comes after the gate is held across kernel calls, or is taken by threads that hold
 //! such locks. The holders of the locks that `fork()` takes block the signals that they could catch
 //! (see [`lock_masked()`]), because a handler may call `fork()`, which would wait forever for the

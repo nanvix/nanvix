@@ -746,7 +746,10 @@ pub(crate) fn prepare_read_error(
     }
 }
 
-fn register_deferred_empty(response_context: ResponseContext) -> Result<(), ::sys::error::Error> {
+/// Registers an empty transfer that releases the tagged pull of a request, now or once it pulls.
+pub(crate) fn register_deferred_empty(
+    response_context: ResponseContext,
+) -> Result<(), ::sys::error::Error> {
     match ::sys::kcall::ipc::__kcall_push_tagged_deferred(
         response_context.source_pid(),
         response_context.source_tid(),

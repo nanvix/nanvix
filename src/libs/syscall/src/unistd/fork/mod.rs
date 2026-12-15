@@ -304,6 +304,12 @@ fn fork_and_sync() -> Result<pid_t, ErrorCode> {
             return Err(ErrorCode::TryAgain);
         },
     };
+    // Keep the other threads from opening or closing named semaphores until the filesystem daemon
+    // copied the records of this process to the child, after the duplication. A signal handler that
+    // calls `fork()` would wait for the lock forever, so the lock is released before the signals are
+    // restored, or, in the parent, which restores them earlier, before the request token, which
+    // makes a nested `fork()` fail at once.
+    let named_semaphores: crate::semaphore::HandlesGuard = crate::semaphore::HandlesGuard::lock();
     // Quiesce the process-wide locks of the library while the kernel copies the address space, so
     // that the child does not inherit a lock that another thread of the parent holds, with no thread
     // left to release it. The locks are copied with the address space, and each process releases
@@ -322,6 +328,7 @@ fn fork_and_sync() -> Result<pid_t, ErrorCode> {
     let child: ProcessIdentifier = match fork_result {
         Ok(child) => child,
         Err(e) => {
+            drop(named_semaphores);
             let _result: Result<(), Error> = restore_signal_mask(&previous_signal_mask);
             return Err(map_duplicate_error(e.code));
         },
@@ -331,6 +338,7 @@ fn fork_and_sync() -> Result<pid_t, ErrorCode> {
         // Child: block until the daemon confirms that the inherited descriptors have been
         // duplicated into the filesystem daemon.
         let synchronization: Result<(), Error> = sync_child_after_fork(token).and_then(|()| {
+            drop(named_semaphores);
             restore_signal_mask(&previous_signal_mask)?;
             Ok(())
         });
