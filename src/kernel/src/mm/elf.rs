@@ -9,6 +9,13 @@
 #![allow(dead_code)]
 
 //==================================================================================================
+// Modules
+//==================================================================================================
+
+#[cfg(feature = "test")]
+pub(super) mod test;
+
+//==================================================================================================
 // Imports
 //==================================================================================================
 
@@ -18,6 +25,7 @@ use crate::{
         ExecutePermission,
         PageAligned,
         ReadPermission,
+        UserAddress,
         VirtualAddress,
         WritePermission,
     },
@@ -54,10 +62,7 @@ use ::elf::{
     },
 };
 use ::sys::{
-    config::memory_layout::{
-        USER_BASE,
-        USER_BASE_RAW,
-    },
+    config::memory_layout::USER_BASE_RAW,
     error::{
         Error,
         ErrorCode,
@@ -117,6 +122,45 @@ fn merge_access(a: AccessPermission, b: AccessPermission) -> AccessPermission {
             ExecutePermission::Deny
         },
     )
+}
+
+///
+/// # Description
+///
+/// Computes the entry point of an ELF image and checks that it lies in user space.
+///
+/// # Parameters
+///
+/// - `e_entry`: Entry point recorded in the ELF header.
+/// - `load_base`: Offset by which the image is relocated (zero unless the image is a PIE).
+///
+/// # Returns
+///
+/// Upon success, the entry point is returned. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::BadFile`]: The entry point overflows the address space or does not lie in user
+///   space.
+///
+fn entry_point(e_entry: usize, load_base: usize) -> Result<VirtualAddress, Error> {
+    let entry_raw: usize = e_entry.checked_add(load_base).ok_or_else(|| {
+        let reason: &str = "entry address overflow";
+        error!("{reason} (e_entry={:#x}, load_base={:#x})", e_entry, load_base);
+        Error::new(ErrorCode::BadFile, reason)
+    })?;
+    let entry: VirtualAddress = VirtualAddress::new(entry_raw);
+
+    // Check if the entry point does not lie in user space. The segments of a valid image lie in
+    // user space, and so does its entry point. On x86_64, returning to user mode at a
+    // non-canonical entry point would also fault in kernel mode.
+    if UserAddress::new(entry).is_err() {
+        let reason: &str = "invalid binary entry point";
+        error!("{} (entry={:?})", reason, entry);
+        return Err(Error::new(ErrorCode::BadFile, "invalid entry point"));
+    }
+
+    Ok(entry)
 }
 
 //==================================================================================================
@@ -474,19 +518,7 @@ fn do_elf32_load(
         0
     };
 
-    let entry_raw: usize = header.e_entry.checked_add(load_base).ok_or_else(|| {
-        let reason: &str = "entry address overflow";
-        error!("{reason} (e_entry={:#x}, load_base={:#x})", header.e_entry, load_base);
-        Error::new(ErrorCode::BadFile, reason)
-    })?;
-    let entry: VirtualAddress = VirtualAddress::new(entry_raw);
-
-    // Check if entry point does not match what we expect.
-    if entry < USER_BASE {
-        let reason: &str = "invalid binary entry point";
-        error!("{} (entry={:?})", reason, entry);
-        return Err(Error::new(ErrorCode::BadFile, "invalid entry point"));
-    }
+    let entry: VirtualAddress = entry_point(header.e_entry, load_base)?;
 
     // Load segments.
     for phdr_index in 0..e_phnum {
@@ -549,7 +581,8 @@ fn do_elf32_load(
             })?;
 
         // Reject a segment outside user space before the per-page loops below walk its pages.
-        if size != 0 && !Vmem::is_user_region(VirtualAddress::new(virt_addr_base), size) {
+        if size != 0 && UserAddress::from_region(VirtualAddress::new(virt_addr_base), size).is_err()
+        {
             return Err(Error::new(ErrorCode::BadFile, "elf segment outside user space"));
         }
 
@@ -590,7 +623,7 @@ fn do_elf32_load(
 
             for page_addr in (virt_addr_base..virt_addr_end).step_by(mem::PAGE_SIZE) {
                 let page_vaddr: VirtualAddress = VirtualAddress::new(page_addr);
-                if page_vaddr < USER_BASE {
+                if UserAddress::new(page_vaddr).is_err() {
                     let reason: &str = "invalid load address";
                     error!("{reason}");
                     return Err(Error::new(ErrorCode::BadFile, reason));
@@ -675,7 +708,7 @@ fn do_elf32_load(
             let vaddr: VirtualAddress = VirtualAddress::new(vaddr);
 
             // This check is also required during dry-run validation, when allocation is skipped.
-            if vaddr < USER_BASE {
+            if UserAddress::new(vaddr).is_err() {
                 let reason: &str = "invalid load address";
                 error!("{reason}");
                 return Err(Error::new(ErrorCode::BadFile, reason));

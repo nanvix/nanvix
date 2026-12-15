@@ -21,12 +21,14 @@ use crate::{
             AccessPermission,
             Address,
             FrameAddress,
+            KernelAddress,
             PageAddress,
             PageAligned,
             PageDirectoryAddress,
             PageTableAddress,
             PageTableAligned,
             PhysicalAddress,
+            UserAddress,
             VirtualAddress,
         },
     },
@@ -78,12 +80,9 @@ use ::core::{
     },
     ops::ControlFlow,
 };
-use ::sys::{
-    config,
-    error::{
-        Error,
-        ErrorCode,
-    },
+use ::sys::error::{
+    Error,
+    ErrorCode,
 };
 
 //==================================================================================================
@@ -496,7 +495,7 @@ impl Vmem {
         access: AccessPermission,
     ) -> Result<(), Error> {
         // Check if the provided address lies outside the user space.
-        if !Self::is_user_addr(vaddr.into_inner()) {
+        if UserAddress::new(vaddr.into_inner()).is_err() {
             let reason: &str = "address is not in user space";
             error!("{reason} (uframe={uframe:?}, vaddr={vaddr:?}, access={access:?})",);
             return Err(Error::new(ErrorCode::BadAddress, reason));
@@ -702,7 +701,7 @@ impl Vmem {
     /// Checks that the `count` pages that start at `vaddr` lie entirely in user space.
     fn check_user_range(vaddr: PageAligned<VirtualAddress>, count: usize) -> Result<(), Error> {
         match count.checked_mul(mem::PAGE_SIZE) {
-            Some(size) if Self::is_user_region(vaddr.into_inner(), size) => Ok(()),
+            Some(size) if UserAddress::from_region(vaddr.into_inner(), size).is_ok() => Ok(()),
             _ => {
                 let reason: &str = "range is not entirely in user space";
                 error!("{reason} (vaddr={vaddr:?}, count={count})");
@@ -776,43 +775,11 @@ impl Vmem {
     ///
     pub fn is_user_page_mapped(&self, vaddr: PageAligned<VirtualAddress>) -> Result<bool, Error> {
         // Check if the provided address lies outside user space.
-        if !Self::is_user_addr(vaddr.into_inner()) {
+        if UserAddress::new(vaddr.into_inner()).is_err() {
             let reason: &str = "address is not in user space";
             return Err(Error::new(ErrorCode::BadAddress, reason));
         }
         Ok(self.try_find_user_frame(vaddr)?.is_some())
-    }
-
-    /// Asserts whether an address lies in the user space.
-    pub fn is_user_addr(virt_addr: VirtualAddress) -> bool {
-        virt_addr >= config::memory_layout::USER_BASE && virt_addr < config::memory_layout::USER_END
-    }
-
-    ///
-    /// # Description
-    ///
-    /// Asserts whether a memory region lies entirely in user space.
-    ///
-    /// # Parameters
-    ///
-    /// - `start`: Starting virtual address of the region.
-    /// - `size`: Size of the region in bytes.
-    ///
-    /// # Returns
-    ///
-    /// Returns `true` if the entire region lies in user space, `false` otherwise.
-    ///
-    pub fn is_user_region(start: VirtualAddress, size: usize) -> bool {
-        // Reject zero-length regions.
-        if size == 0 {
-            return false;
-        }
-
-        // Check if the start and end addresses of the region lie in user space.
-        match start.checked_add(size - 1) {
-            Some(end) => Self::is_user_addr(start) && Self::is_user_addr(end),
-            None => false,
-        }
     }
 
     ///
@@ -922,13 +889,11 @@ impl Vmem {
         mut accept: impl FnMut(&PageTableEntry) -> bool,
     ) -> Option<()> {
         // The region must first lie entirely in user space; this also rejects empty regions.
-        if !Self::is_user_region(start, size) {
-            return None;
-        }
+        let start: UserAddress = UserAddress::from_region(start, size).ok()?;
 
         let first_page: usize = ::sys::mm::align_down(start.into_raw_value(), PAGE_ALIGNMENT);
-        // `is_user_region` already rejected zero-length and overflowing regions, so the subtraction
-        // and the inclusive end are well defined.
+        // `UserAddress::from_region` already rejected zero-length and overflowing regions, so the
+        // subtraction and the inclusive end are well defined.
         let end_inclusive: usize = start.into_raw_value().checked_add(size - 1)?;
         let last_page: usize = ::sys::mm::align_down(end_inclusive, PAGE_ALIGNMENT);
 
@@ -945,38 +910,6 @@ impl Vmem {
                 return Some(());
             }
             page = page.checked_add(mem::PAGE_SIZE)?;
-        }
-    }
-
-    /// Asserts whether an address lies in the kernel space.
-    fn is_kernel_addr(virt_addr: VirtualAddress) -> bool {
-        !Self::is_user_addr(virt_addr)
-    }
-
-    ///
-    /// # Description
-    ///
-    /// Asserts whether a memory region lies entirely in kernel space.
-    ///
-    /// # Parameters
-    ///
-    /// - `start`: Starting virtual address of the region.
-    /// - `size`: Size of the region in bytes.
-    ///
-    /// # Returns
-    ///
-    /// Returns `true` if the entire region lies in kernel space, `false` otherwise.
-    ///
-    fn is_kernel_region(start: VirtualAddress, size: usize) -> bool {
-        // Reject zero-length regions.
-        if size == 0 {
-            return false;
-        }
-
-        // Check if the start and end addresses of the region lie in kernel space.
-        match start.checked_add(size - 1) {
-            Some(end) => Self::is_kernel_addr(start) && Self::is_kernel_addr(end),
-            None => false,
         }
     }
 
@@ -1121,11 +1054,14 @@ impl Vmem {
         vaddr: PageAligned<VirtualAddress>,
     ) -> Result<Rc<RefCell<(PageTableAddress, PageTable<PageTableStorage>)>>, Error> {
         // Check if the provided address lies outside the kernel space.
-        if !Self::is_kernel_addr(vaddr.into_inner()) {
-            let reason: &str = "address is not in kernel space";
-            error!("{reason}");
-            return Err(Error::new(ErrorCode::BadAddress, reason));
-        }
+        let vaddr: KernelAddress = match KernelAddress::new(vaddr.into_inner()) {
+            Ok(vaddr) => vaddr,
+            Err(_) => {
+                let reason: &str = "address is not in kernel space";
+                error!("{reason}");
+                return Err(Error::new(ErrorCode::BadAddress, reason));
+            },
+        };
 
         let pgtable_vaddr: PageTableAligned<VirtualAddress> = PageTableAligned::from_raw_value(
             ::sys::mm::align_down(vaddr.into_raw_value(), PGTAB_ALIGNMENT),
@@ -1408,7 +1344,7 @@ impl Vmem {
     /// Upon success, `Ok(())` is returned. Upon failure, an error is returned instead.
     ///
     pub fn mark_user_page_cow(&mut self, vaddr: PageAligned<VirtualAddress>) -> Result<(), Error> {
-        if !Self::is_user_addr(vaddr.into_inner()) {
+        if UserAddress::new(vaddr.into_inner()).is_err() {
             let reason: &str = "address is not in user space";
             error!("{reason}");
             return Err(Error::new(ErrorCode::BadAddress, reason));
@@ -1445,7 +1381,7 @@ impl Vmem {
         &mut self,
         vaddr: PageAligned<VirtualAddress>,
     ) -> Result<(), Error> {
-        if !Self::is_user_addr(vaddr.into_inner()) {
+        if UserAddress::new(vaddr.into_inner()).is_err() {
             let reason: &str = "address is not in user space";
             error!("{reason}");
             return Err(Error::new(ErrorCode::BadAddress, reason));
@@ -1487,7 +1423,7 @@ impl Vmem {
         vaddr: PageAligned<VirtualAddress>,
         new_frame: FrameAddress,
     ) -> Result<FrameAddress, Error> {
-        if !Self::is_user_addr(vaddr.into_inner()) {
+        if UserAddress::new(vaddr.into_inner()).is_err() {
             let reason: &str = "address is not in user space";
             error!("{reason}");
             return Err(Error::new(ErrorCode::BadAddress, reason));
@@ -1531,7 +1467,7 @@ impl Vmem {
     /// - `Err(_)` if the resolution failed (e.g. out of frames).
     ///
     pub fn resolve_cow_at(&mut self, vaddr: PageAligned<VirtualAddress>) -> Result<bool, Error> {
-        if !Self::is_user_addr(vaddr.into_inner()) {
+        if UserAddress::new(vaddr.into_inner()).is_err() {
             return Ok(false);
         }
 
@@ -1710,7 +1646,7 @@ impl Vmem {
         // Check if the source memory region lies entirely in user space.
         // NOTE: This check is sufficient because, by design, the kernel and user spaces do not
         // share any memory page.
-        if !Self::is_user_region(src, size) {
+        if UserAddress::from_region(src, size).is_err() {
             let reason: &str = "source memory region does not lie entirely in user space";
             error!(
                 "copy_from_user_unaligned(): {reason} (dst={dst:?}, src={src:?}, size={size:?})"
@@ -1721,7 +1657,7 @@ impl Vmem {
         // Check if the destination region lies entirely in kernel space.
         // NOTE: This check is sufficient because, by design, the kernel and user spaces do not
         // share any memory page.
-        if !Self::is_kernel_region(dst, size) {
+        if KernelAddress::from_region(dst, size).is_err() {
             let reason: &str = "destination region does not lie entirely in kernel space";
             error!(
                 "copy_from_user_unaligned(): {reason} (dst={dst:?}, src={src:?}, size={size:?})"
@@ -1863,7 +1799,7 @@ impl Vmem {
         // Check if the source memory region lies entirely in kernel space.
         // NOTE: This check is sufficient because, by design, the kernel and user spaces do not
         // share any memory page.
-        if !Self::is_kernel_region(src, size) {
+        if KernelAddress::from_region(src, size).is_err() {
             let reason: &str = "source memory region does not lie entirely in kernel space";
             error!(
                 "copy_to_user_unaligned_unchecked(): {reason} (dst={dst:?}, src={src:?}, \
@@ -1875,7 +1811,7 @@ impl Vmem {
         // Check if the destination memory region lies entirely in user space.
         // NOTE: This check is sufficient because, by design, the kernel and user spaces do not
         // share any memory page.
-        if !Self::is_user_region(dst, size) {
+        if UserAddress::from_region(dst, size).is_err() {
             let reason: &str = "destination memory region does not lie entirely in user space";
             error!(
                 "copy_to_user_unaligned_unchecked(): {reason} (dst={dst:?}, src={src:?}, \
@@ -2096,14 +2032,14 @@ impl Vmem {
         }
 
         // Check if the source memory region lies entirely in user space.
-        if !Self::is_user_region(src, size) {
+        if UserAddress::from_region(src, size).is_err() {
             let reason: &str = "source memory region does not lie entirely in user space";
             error!("copy_user_to_user(): {reason} (src={src:?}, dst={dst:?}, size={size:?})");
             return Err(Error::new(ErrorCode::BadAddress, reason));
         }
 
         // Check if the destination memory region lies entirely in user space.
-        if !Self::is_user_region(dst, size) {
+        if UserAddress::from_region(dst, size).is_err() {
             let reason: &str = "destination memory region does not lie entirely in user space";
             error!("copy_user_to_user(): {reason} (src={src:?}, dst={dst:?}, size={size:?})");
             return Err(Error::new(ErrorCode::BadAddress, reason));
@@ -2213,7 +2149,7 @@ impl Vmem {
         vaddr: PageAligned<VirtualAddress>,
     ) -> Result<Option<UserFrame>, Error> {
         // Check if the provided address lies outside the user space.
-        if !Self::is_user_addr(vaddr.into_inner()) {
+        if UserAddress::new(vaddr.into_inner()).is_err() {
             let reason: &str = "address is not in user space";
             error!("{reason}");
             return Err(Error::new(ErrorCode::BadAddress, reason));
@@ -2308,7 +2244,7 @@ impl Vmem {
         access: AccessPermission,
     ) -> Result<(), Error> {
         // Check if the provided address lies outside the user space.
-        if !Self::is_user_addr(vaddr.into_inner()) {
+        if UserAddress::new(vaddr.into_inner()).is_err() {
             let reason: &str = "address is not in user space";
             error!("{reason}");
             return Err(Error::new(ErrorCode::BadAddress, reason));

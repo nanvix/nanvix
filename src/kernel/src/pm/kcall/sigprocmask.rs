@@ -6,8 +6,8 @@
 //==================================================================================================
 
 use crate::{
+    hal::mem::UserAddress,
     kcall::KcallResult,
-    mm::Vmem,
     pm::{
         self,
         ProcessManager,
@@ -102,7 +102,7 @@ pub fn sigprocmask(
     // into a partial success.
     if oldset_ptr != 0 {
         let oldset_addr: VirtualAddress = VirtualAddress::from_raw_value(oldset_ptr);
-        if !Vmem::is_user_region(oldset_addr, size_of::<SigSet>()) {
+        if UserAddress::from_region(oldset_addr, size_of::<SigSet>()).is_err() {
             let reason: &str = "old signal set buffer does not lie in user space";
             error!("{reason} (oldset={oldset_addr:?})");
             return KcallResult::Error(ErrorCode::InvalidArgument.into());
@@ -117,7 +117,7 @@ pub fn sigprocmask(
     // Read the signals to apply from user space, if provided.
     let set: Option<SigSet> = if set_ptr != 0 {
         let set_addr: VirtualAddress = VirtualAddress::from_raw_value(set_ptr);
-        if !Vmem::is_user_region(set_addr, size_of::<SigSet>()) {
+        if UserAddress::from_region(set_addr, size_of::<SigSet>()).is_err() {
             let reason: &str = "signal set does not lie in user space";
             error!("{reason} (set={set_addr:?})");
             return KcallResult::Error(ErrorCode::InvalidArgument.into());

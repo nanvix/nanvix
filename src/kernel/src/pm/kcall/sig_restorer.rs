@@ -6,8 +6,8 @@
 //==================================================================================================
 
 use crate::{
+    hal::mem::UserAddress,
     kcall::KcallResult,
-    mm::Vmem,
     pm::ProcessManager,
 };
 use ::sys::{
@@ -43,7 +43,7 @@ pub fn sig_restorer(caller_pid: ProcessIdentifier, arg0: u32) -> KcallResult {
     let restorer: VirtualAddress = VirtualAddress::from_raw_value(arg0 as usize);
 
     // The restorer must lie in the user address space.
-    if !Vmem::is_user_addr(restorer) {
+    if UserAddress::new(restorer).is_err() {
         let reason: &str = "restorer does not lie in user space";
         error!("{reason} (restorer={restorer:?})");
         return KcallResult::Error(ErrorCode::InvalidArgument.into());

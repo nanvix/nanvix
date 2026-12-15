@@ -5,6 +5,7 @@
 
 use super::*;
 use ::alloc::vec::Vec;
+use ::sys::config;
 
 /// Page-table storage deliberately offset from a page boundary.
 #[repr(C, align(4096))]

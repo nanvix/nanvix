@@ -6,8 +6,8 @@
 //==================================================================================================
 
 use crate::{
+    hal::mem::UserAddress,
     kcall::KcallResult,
-    mm::Vmem,
     pm::{
         self,
         process::state::signal::DefaultAction,
@@ -89,7 +89,7 @@ pub fn sigsuspend(
         return KcallResult::Error(ErrorCode::InvalidArgument.into());
     }
     let mask_addr: VirtualAddress = VirtualAddress::from_raw_value(mask_ptr);
-    if !Vmem::is_user_region(mask_addr, size_of::<SigSet>()) {
+    if UserAddress::from_region(mask_addr, size_of::<SigSet>()).is_err() {
         let reason: &str = "signal mask buffer does not lie in user space";
         error!("{reason} (mask={mask_addr:?})");
         return KcallResult::Error(ErrorCode::InvalidArgument.into());

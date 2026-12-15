@@ -21,6 +21,7 @@ use crate::{
             FrameAddress,
             PageAligned,
             PageTableAddress,
+            UserAddress,
             VirtualAddress,
         },
     },
@@ -627,7 +628,7 @@ impl VirtMemoryManager {
             error!("{reason} (nframes={nframes})");
             Error::new(ErrorCode::InvalidArgument, reason)
         })?;
-        if !Vmem::is_user_region(vaddr.into_inner(), range_size) {
+        if UserAddress::from_region(vaddr.into_inner(), range_size).is_err() {
             let reason: &str = "range is not entirely in user space";
             error!("{reason} (vaddr={vaddr:?}, nframes={nframes})");
             return Err(Error::new(ErrorCode::BadAddress, reason));

@@ -6,9 +6,11 @@
 //==================================================================================================
 
 use crate::{
-    hal::arch::x86::mem::gdt::Gdt,
+    hal::{
+        arch::x86::mem::gdt::Gdt,
+        mem::UserAddress,
+    },
     kcall::KcallResult,
-    mm::Vmem,
     pm::ProcessManager,
 };
 use ::sys::pm::{
@@ -63,7 +65,7 @@ pub fn set_thread_data_area(
 
     // Check if thread-local storage does not lie within the user space.
     let user_tda: Option<VirtualAddress> = if user_tda != VirtualAddress::from_raw_value(0) {
-        if !Vmem::is_user_addr(user_tda) {
+        if UserAddress::new(user_tda).is_err() {
             error!(
                 "invalid base address for the user-space thread data area (tid={tid:?}, \
                  pid={pid:?}, user_tda={user_tda:?})"

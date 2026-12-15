@@ -84,13 +84,16 @@ fn test_try_box_out_of_memory() -> bool {
 // Standalone Functions
 //==================================================================================================
 
-/// Runs all in-kernel tests of the fallible kernel heap allocation helpers.
+/// Runs all in-kernel tests of the fallible kernel heap allocation helpers and of the ELF loader.
 pub fn test() -> bool {
     let mut passed: bool = true;
 
     passed &= run_test!(test_try_box_zero_sized);
     passed &= run_test!(test_try_box_over_aligned);
     passed &= run_test!(test_try_box_out_of_memory);
+
+    // Tests for the ELF loader.
+    passed &= super::elf::test::test();
 
     passed
 }

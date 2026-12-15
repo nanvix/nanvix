@@ -789,5 +789,8 @@ pub fn test() -> bool {
     passed &= run_test!(test_page_range_new_unaligned_size);
     passed &= run_test!(test_page_range_new_overflow);
 
+    // Tests for `UserAddress` and `KernelAddress`.
+    passed &= super::space::test::test();
+
     passed
 }

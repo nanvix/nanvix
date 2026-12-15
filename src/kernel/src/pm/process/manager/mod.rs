@@ -45,6 +45,7 @@ use crate::{
             Address,
             PageAligned,
             PageRange,
+            UserAddress,
             VirtualAddress,
         },
         platform,
@@ -618,8 +619,8 @@ impl ProcessManager {
         }
 
         // Assert pre-conditions (these should have been checked by the caller).
-        debug_assert!(Vmem::is_user_region(args.user_stack_base, args.user_stack_size));
-        debug_assert!(Vmem::is_user_addr(args.user_fn));
+        debug_assert!(UserAddress::from_region(args.user_stack_base, args.user_stack_size).is_ok());
+        debug_assert!(UserAddress::new(args.user_fn).is_ok());
 
         let kernel_func: VirtualAddress =
             VirtualAddress::from_raw_value(__leave_kernel_to_user_mode as *const () as usize);
@@ -684,7 +685,7 @@ impl ProcessManager {
         trace!("pid={pid:?}, thread_create_args={thread_create_args:?}");
 
         // Assert pre-conditions (these should have been checked by the caller).
-        debug_assert!(Vmem::is_user_addr(thread_create_args.user_fn));
+        debug_assert!(UserAddress::new(thread_create_args.user_fn).is_ok());
         debug_assert!(
             self.get_running().state().pid() == pid,
             "create_thread: pid must match the running process"
@@ -2022,12 +2023,12 @@ impl ProcessManager {
         );
 
         // Validate user-supplied entry point and stack range.
-        if !Vmem::is_user_addr(args.user_fn) {
+        if UserAddress::new(args.user_fn).is_err() {
             let reason: &str = "user function does not lie within the user address space";
             error!("{reason} (user_fn={:?})", args.user_fn);
             return Err(Error::new(ErrorCode::InvalidArgument, reason));
         }
-        if !Vmem::is_user_region(args.user_stack_base, args.user_stack_size) {
+        if UserAddress::from_region(args.user_stack_base, args.user_stack_size).is_err() {
             let reason: &str = "user stack does not lie within the user address space";
             error!(
                 "{reason} (user_stack_base={:?}, user_stack_size={})",
@@ -2036,7 +2037,7 @@ impl ProcessManager {
             return Err(Error::new(ErrorCode::InvalidArgument, reason));
         }
         if let Some(user_tda) = args.user_tda {
-            if !Vmem::is_user_addr(user_tda) {
+            if UserAddress::new(user_tda).is_err() {
                 let reason: &str =
                     "user-space thread data area does not lie within the user address space";
                 error!("{reason} (user_tda={:?})", user_tda);
