@@ -324,10 +324,11 @@ impl NetBackend {
         });
         match (result, wait) {
             // The connection goes on in the background, and the socket polls as writable once it
-            // completes or fails. Only the call that started it reads its result.
+            // completes or fails. Only the call that started it reads its result, which commits
+            // the call.
             (Err(NetError::Errno(ErrorCode::OperationInProgress)), Some(cancellation)) => {
                 cancellation.wait(sockfd, PLATFORM_POLLOUT, Duration::ZERO)?;
-                self.connection_result(sockfd)
+                cancellation.attempt(|| self.connection_result(sockfd))
             },
             (result, _) => result,
         }

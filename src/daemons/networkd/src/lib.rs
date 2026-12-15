@@ -5,6 +5,7 @@
 // Modules
 //==================================================================================================
 
+mod calls;
 mod dispatch;
 pub(crate) mod endpoint;
 #[cfg(target_os = "linux")]
@@ -18,12 +19,19 @@ pub mod wire;
 // Imports
 //==================================================================================================
 
-use crate::endpoint::EndpointTable;
+use crate::{
+    calls::{
+        CallKey,
+        CallTable,
+    },
+    endpoint::EndpointTable,
+};
 use ::net_backend::{
     HostFilter,
     NetBackend,
     error::NetError,
 };
+use ::std::sync::Arc;
 use ::sys::ipc::{
     Message,
     MessageReceiver,
@@ -54,6 +62,8 @@ pub struct NetworkDaemon {
     filter: HostFilter,
     /// Host endpoints that the daemon created for the guest.
     endpoints: EndpointTable,
+    /// Calls in flight that their guest thread can cancel.
+    calls: Arc<CallTable>,
 }
 
 //==================================================================================================
@@ -85,7 +95,32 @@ impl NetworkDaemon {
             backend: NetBackend::new()?,
             filter,
             endpoints: EndpointTable::default(),
+            calls: Arc::new(CallTable::default()),
         })
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Records the call that `msg` starts, if its guest thread can cancel it, such as an
+    /// `accept()`.
+    ///
+    /// The host runtime must admit each message in the order in which the guest sent it, before it
+    /// hands the message to a thread that runs it, so that a cancellation request finds the call that
+    /// it targets even if the call has not started yet (see [`NetworkDaemon::handle_message`]).
+    ///
+    /// # Parameters
+    ///
+    /// - `msg`: The incoming IKC message from the guest.
+    ///
+    pub fn admit(&self, msg: &Message) {
+        let Ok(syscall_msg) = SystemCallMessage::try_from_bytes(msg.payload) else {
+            return;
+        };
+        if dispatch::is_cancellable_kind(&syscall_msg.kind()) {
+            self.calls
+                .admit(CallKey::new(msg.source, syscall_msg.request_id()));
+        }
     }
 
     ///
@@ -94,6 +129,11 @@ impl NetworkDaemon {
     /// Processes a single IKC message containing a networking system call request and returns
     /// the response message.
     ///
+    /// A `SocketCancelRequest` cancels a call of the same guest thread (see the `calls` module),
+    /// and is answered at once: the host runtime handles it in the order in which the guest sent its
+    /// messages, after it admitted the call that the request targets (see
+    /// [`NetworkDaemon::admit`]).
+    ///
     /// # Parameters
     ///
     /// - `msg`: The incoming IKC message from the guest.
@@ -101,15 +141,18 @@ impl NetworkDaemon {
     /// # Returns
     ///
     /// On success, returns the response message to send back to the guest.
-    /// Returns `None` if the payload cannot be parsed into a system call message, or if
+    /// Returns `None` if the payload cannot be parsed into a system call message, if
     /// [`dispatch::dispatch_message`] rejects the request (e.g., unrecognized header or
-    /// missing thread identifier).
+    /// missing thread identifier), or if the guest cancelled the call, which is then not answered.
     ///
     pub fn handle_message(&self, msg: Message) -> Option<Message> {
         let source: MessageSender = msg.source;
         let syscall_msg: SystemCallMessage = match SystemCallMessage::try_from_bytes(msg.payload) {
             Ok(m) => m,
-            Err(_) => return None,
+            Err(_) => {
+                ::log::warn!("handle_message(): failed to parse a request (source={source:?})");
+                return None;
+            },
         };
         let request_id: RequestIdentifier = syscall_msg.request_id();
 
@@ -117,6 +160,7 @@ impl NetworkDaemon {
             &self.backend,
             &self.filter,
             &self.endpoints,
+            &self.calls,
             source,
             syscall_msg,
         )

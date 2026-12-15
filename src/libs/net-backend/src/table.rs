@@ -11,11 +11,12 @@
 //! host reuses after the server closed it.
 //!
 //! Every call pins its socket with [`SocketTable::pin`] until it returns, so the host cannot hand
-//! the descriptor out to another socket while the call is in flight, and waits with the
-//! [`Cancellation`] of the socket (see [`PinnedSocket::cancellation`]). Closing a pinned socket
-//! removes it from the table at once and cancels the calls in flight on it, for good: the waits in
-//! progress end at once, and the calls that were about to wait do not. These calls then fail with
-//! `EBADF`, whatever the host reported for them, and the last of them closes the descriptor.
+//! the descriptor out to another socket while the call is in flight, and waits with a
+//! [`Cancellation`] of its own (see [`PinnedSocket::cancellation`]), which the server can cancel to
+//! end that call alone (see [`SocketTable::pin_with`]). Closing a pinned socket removes it from the
+//! table at once and cancels the calls in flight on it, for good: the waits in progress end at
+//! once, and the calls that were about to wait do not. These calls then fail with `EBADF`, whatever
+//! the host reported for them, and the last of them closes the descriptor.
 
 //==================================================================================================
 // Imports
@@ -50,12 +51,10 @@ use ::syscall::sys::socket::SocketAddress;
 struct Entry<T> {
     /// Information that the server recorded with the socket.
     info: T,
-    /// Number of calls in flight that pinned the socket.
-    pins: usize,
+    /// Cancellations of the calls in flight that pinned the socket, one for each pin.
+    calls: Vec<Arc<Cancellation>>,
     /// Whether the server closed the socket while it was pinned.
     closed: bool,
-    /// Cancellation of the waits of the calls on the socket.
-    cancellation: Arc<Cancellation>,
 }
 
 /// Host sockets that a server opened, by descriptor, with information of type `T` on each.
@@ -82,9 +81,8 @@ impl<T: Copy> SocketTable<T> {
     pub fn insert(&self, fd: i32, info: T) {
         let entry: Entry<T> = Entry {
             info,
-            pins: 0,
+            calls: Vec::new(),
             closed: false,
-            cancellation: Arc::new(Cancellation::new()),
         };
         // Sockets leave the table before their descriptor is closed, and the host does not hand out
         // a descriptor that is still open, so a new socket never replaces another one.
@@ -96,9 +94,9 @@ impl<T: Copy> SocketTable<T> {
     ///
     /// # Description
     ///
-    /// Pins the open socket of the descriptor `fd` for a call on that descriptor. Until the
-    /// returned guard is dropped, the descriptor stays open, even if the server closes the socket;
-    /// `backend` closes it then.
+    /// Pins the open socket of the descriptor `fd` for a call on that descriptor, which waits with
+    /// a new cancellation. Until the returned guard is dropped, the descriptor stays open, even if
+    /// the server closes the socket; `backend` closes it then.
     ///
     /// # Errors
     ///
@@ -109,15 +107,35 @@ impl<T: Copy> SocketTable<T> {
         backend: &'a NetBackend,
         fd: i32,
     ) -> Result<PinnedSocket<'a, T>, ErrorCode> {
+        self.pin_with(backend, fd, Arc::new(Cancellation::new()))
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Pins the open socket of the descriptor `fd`, as [`SocketTable::pin`] does, for a call that
+    /// waits with `cancellation`, which the server keeps to cancel that call alone. Closing the
+    /// socket cancels it as well.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::BadFile`]: `fd` does not name an open socket of the table.
+    ///
+    pub fn pin_with<'a>(
+        &'a self,
+        backend: &'a NetBackend,
+        fd: i32,
+        cancellation: Arc<Cancellation>,
+    ) -> Result<PinnedSocket<'a, T>, ErrorCode> {
         match self.entries().get_mut(&fd) {
             Some(entry) if !entry.closed => {
-                entry.pins += 1;
+                entry.calls.push(Arc::clone(&cancellation));
                 Ok(PinnedSocket {
                     table: self,
                     backend,
                     fd,
                     info: entry.info,
-                    cancellation: Arc::clone(&entry.cancellation),
+                    cancellation,
                 })
             },
             _ => Err(ErrorCode::BadFile),
@@ -140,12 +158,14 @@ impl<T: Copy> SocketTable<T> {
     pub fn close(&self, backend: &NetBackend, fd: i32) -> Result<(), NetError> {
         let mut entries: MutexGuard<'_, HashMap<i32, Entry<T>>> = self.entries();
         match entries.get_mut(&fd) {
-            Some(entry) if !entry.closed && entry.pins > 0 => {
+            Some(entry) if !entry.closed && !entry.calls.is_empty() => {
                 entry.closed = true;
-                // If the waits cannot be woken up now, they still end within a second, when they
-                // check the cancellation again, so the close succeeds all the same.
-                if let Err(error) = entry.cancellation.cancel() {
-                    error!("close(): failed to wake up calls (fd={fd}, error={error:?})");
+                for call in &entry.calls {
+                    // If the wait of a call cannot be woken up now, it still ends within a second,
+                    // when it checks its cancellation again, so the close succeeds all the same.
+                    if let Err(error) = call.cancel() {
+                        error!("close(): failed to wake up a call (fd={fd}, error={error:?})");
+                    }
                 }
                 Ok(())
             },
@@ -160,16 +180,22 @@ impl<T: Copy> SocketTable<T> {
 }
 
 impl<T> SocketTable<T> {
-    /// Releases a pin of a socket once its call returned. If the server closed the socket, the
-    /// last pin closes its descriptor.
-    fn unpin(&self, backend: &NetBackend, fd: i32) {
+    /// Releases the pin of a socket that the call with `cancellation` took, once the call
+    /// returned. If the server closed the socket, the last pin closes its descriptor.
+    fn unpin(&self, backend: &NetBackend, fd: i32, cancellation: &Arc<Cancellation>) {
         let mut entries: MutexGuard<'_, HashMap<i32, Entry<T>>> = self.entries();
         let Some(entry) = entries.get_mut(&fd) else {
             error!("unpin(): socket is not in the table (fd={fd})");
             return;
         };
-        entry.pins = entry.pins.saturating_sub(1);
-        if !entry.closed || entry.pins > 0 {
+        if let Some(index) = entry
+            .calls
+            .iter()
+            .position(|call| Arc::ptr_eq(call, cancellation))
+        {
+            entry.calls.swap_remove(index);
+        }
+        if !entry.closed || !entry.calls.is_empty() {
             return;
         }
         entries.remove(&fd);
@@ -203,7 +229,7 @@ pub struct PinnedSocket<'a, T> {
     fd: i32,
     /// Information that the server recorded with the socket.
     info: T,
-    /// Cancellation of the waits of the calls on the socket.
+    /// Cancellation with which the call waits.
     cancellation: Arc<Cancellation>,
 }
 
@@ -218,7 +244,8 @@ impl<T: Copy> PinnedSocket<'_, T> {
         self.info
     }
 
-    /// Returns the cancellation with which the call waits, which closing the socket cancels.
+    /// Returns the cancellation with which the call waits, which closing the socket cancels, as the
+    /// server may do on its own (see [`SocketTable::pin_with`]).
     pub fn cancellation(&self) -> &Cancellation {
         &self.cancellation
     }
@@ -272,7 +299,7 @@ impl<T: Copy> PinnedSocket<'_, T> {
 
 impl<T> Drop for PinnedSocket<'_, T> {
     fn drop(&mut self) {
-        self.table.unpin(self.backend, self.fd);
+        self.table.unpin(self.backend, self.fd, &self.cancellation);
     }
 }
 

@@ -436,6 +436,9 @@ pub enum SystemCallMessageKind {
     /// Request to cancel a `SemaphoreWaitRequest` that a signal or a timeout interrupted.
     SemaphoreWaitCancelRequest = 211,
     SemaphoreWaitCancelResponse = 212,
+    /// Request to cancel a networkd call that a signal interrupted.
+    SocketCancelRequest = 213,
+    SocketCancelResponse = 214,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -667,6 +670,8 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == SemaphoreGetValueResponse as u16 => Ok(SemaphoreGetValueResponse),
             x if x == SemaphoreWaitCancelRequest as u16 => Ok(SemaphoreWaitCancelRequest),
             x if x == SemaphoreWaitCancelResponse as u16 => Ok(SemaphoreWaitCancelResponse),
+            x if x == SocketCancelRequest as u16 => Ok(SocketCancelRequest),
+            x if x == SocketCancelResponse as u16 => Ok(SocketCancelResponse),
             _ => Err(()),
         }
     }

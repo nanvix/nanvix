@@ -12,6 +12,13 @@
 //! call blocks: a call that cannot complete at once waits this way until its socket is ready, and
 //! then runs again.
 //!
+//! Each attempt of a call runs with the state of its cancellation locked, so that a cancellation
+//! comes either before an attempt, which then does not run, or after it. The first attempt that
+//! does not fail with a would-block or in-progress error commits the call to its result, which a
+//! later cancellation no longer takes back: [`Cancellation::cancel_before_commit`] tells whether a
+//! cancellation came first, in which case the call consumed nothing, such as a connection that it
+//! would have accepted.
+//!
 //! The latch is an `eventfd` on Linux, and on Windows, where `WSAPoll()` polls only sockets, a UDP
 //! socket bound to the loopback address. No one reads it, so it stays readable once set, and any
 //! number of calls can wait on the same cancellation. A cancellation creates its latch when a call
@@ -84,6 +91,8 @@ pub struct Cancellation {
 struct State {
     /// Whether the cancellation was cancelled.
     cancelled: bool,
+    /// Whether a call that uses the cancellation committed to its result.
+    committed: bool,
     /// Latch that the waits poll, once a call waited.
     latch: Option<Latch>,
 }
@@ -94,6 +103,7 @@ impl Cancellation {
         Self {
             state: Mutex::new(State {
                 cancelled: false,
+                committed: false,
                 latch: None,
             }),
         }
@@ -112,15 +122,52 @@ impl Cancellation {
     /// the waits in progress then end within a second, when they check it again.
     ///
     pub fn cancel(&self) -> Result<(), NetError> {
+        Self::cancel_locked(&mut self.state())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Cancels the calls that use the cancellation, as [`Cancellation::cancel`] does, and returns
+    /// whether the cancellation came before any of them committed to its result (see the
+    /// [module](self) documentation). If it did, the calls fail with `ECANCELED` and consumed
+    /// nothing. Otherwise, a call has its result, which it returns promptly, since its waits end.
+    ///
+    pub fn cancel_before_commit(&self) -> bool {
+        let mut state: MutexGuard<'_, State> = self.state();
+        if let Err(error) = Self::cancel_locked(&mut state) {
+            // The waits in progress still end within a second, when they check the cancellation.
+            error!("cancel_before_commit(): failed to wake up calls (error={error:?})");
+        }
+        !state.committed
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Runs `call`, one attempt of a call that uses the cancellation, unless the cancellation was
+    /// cancelled, which fails the call with `ECANCELED` instead. The attempt runs with the state of
+    /// the cancellation locked, so it must not block. Unless it fails with a would-block or an
+    /// in-progress error, it commits the call to its result.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::OperationCanceled`]: the cancellation was cancelled.
+    /// - Any error of `call`.
+    ///
+    pub(crate) fn attempt<R>(
+        &self,
+        call: impl FnOnce() -> Result<R, NetError>,
+    ) -> Result<R, NetError> {
         let mut state: MutexGuard<'_, State> = self.state();
         if state.cancelled {
-            return Ok(());
+            return Err(cancelled());
         }
-        state.cancelled = true;
-        match &state.latch {
-            Some(latch) => latch.set(),
-            None => Ok(()),
+        let result: Result<R, NetError> = call();
+        if !matches!(&result, Err(error) if error.is_would_block() || error.is_in_progress()) {
+            state.committed = true;
         }
+        result
     }
 
     ///
@@ -196,6 +243,18 @@ impl Cancellation {
         // Every update leaves the state consistent before it can panic.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Cancels the cancellation whose state is `state` (see [`Cancellation::cancel`]).
+    fn cancel_locked(state: &mut State) -> Result<(), NetError> {
+        if state.cancelled {
+            return Ok(());
+        }
+        state.cancelled = true;
+        match &state.latch {
+            Some(latch) => latch.set(),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Default for Cancellation {
@@ -256,7 +315,8 @@ impl Drop for Latch {
 ///
 /// Runs `call`, a non-blocking call on the socket `sockfd`, until it does not fail with a
 /// would-block error, waiting in between until the socket reports one of the platform poll
-/// `events`, unless `wait` is `None`, which runs it once.
+/// `events`, unless `wait` is `None`, which runs it once. Each attempt runs with
+/// [`Cancellation::attempt`].
 ///
 /// The host does not report every event that a call waits for: an unconnected Unix socket polls as
 /// writable while its `connect()` finds the backlog of the listener full, or its `sendto()` the
@@ -279,8 +339,7 @@ pub(crate) fn block<R>(
     };
     let mut delay: Duration = Duration::ZERO;
     loop {
-        cancellation.check()?;
-        match call() {
+        match cancellation.attempt(&mut call) {
             Err(error) if error.is_would_block() => {},
             result => return result,
         }

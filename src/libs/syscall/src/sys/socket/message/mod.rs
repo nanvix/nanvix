@@ -17,6 +17,7 @@ use ::sysapi::ffi::c_int;
 
 mod accept;
 mod bind;
+mod cancel;
 mod connect;
 mod getpeername;
 mod getsockname;
@@ -42,6 +43,7 @@ pub use self::{
         BindSocketRequest,
         BindSocketResponse,
     },
+    cancel::SocketCancel,
     connect::{
         ConnectSocketRequest,
         ConnectSocketResponse,
