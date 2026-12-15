@@ -79,7 +79,7 @@ pub fn getsockname(sockfd: c_int, sockaddr: &mut SocketAddr) -> Result<(), Error
                     GetSockNameResponse::from_bytes(message.payload);
 
                 // Copy address.
-                *sockaddr = SocketAddr::try_from(&response.sockaddr)?;
+                *sockaddr = SocketAddr::try_from(&response.address()?)?;
 
                 Ok(())
             },

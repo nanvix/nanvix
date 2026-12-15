@@ -65,7 +65,7 @@ pub fn accept(sockfd: c_int) -> Result<(c_int, SocketAddr), Error> {
                     let response: AcceptSocketResponse =
                         AcceptSocketResponse::from_bytes(message.payload);
                     let remote_fd: c_int = response.sockfd;
-                    let sockaddr: SocketAddr = SocketAddr::try_from(&response.sockaddr)?;
+                    let sockaddr: SocketAddr = SocketAddr::try_from(&response.address()?)?;
 
                     // `networkd` created the accepted endpoint (the remote fd); `vfsd` allocates the
                     // application-visible flat descriptor that routes to it.

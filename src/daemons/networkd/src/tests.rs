@@ -23,16 +23,18 @@ use ::sys::{
     pm::ThreadIdentifier,
 };
 use ::sysapi::{
+    netinet_in::{
+        in6_addr,
+        sockaddr_in6,
+    },
     poll::{
         poll_errors::POLLNVAL,
         poll_flags::POLLIN,
     },
     sys_socket::{
-        sockaddr,
-        socket_address_family::AF_UNIX,
-        socklen_t,
+        sa_family_t,
+        socket_address_family::AF_INET6,
     },
-    sys_types::c_size_t,
 };
 use ::syscall::{
     SOCKET_FD_BASE,
@@ -45,25 +47,32 @@ use ::syscall::{
         PollSocketRequest,
         PollSocketResponse,
     },
-    sys::socket::{
-        AddressFamily,
-        Shutdown,
-        SocketType,
-        message::{
-            AcceptSocketRequest,
-            AcceptSocketResponse,
-            BindSocketRequest,
-            ConnectSocketRequest,
-            CreateSocketRequest,
-            CreateSocketResponse,
-            GetSockNameRequest,
-            GetSockNameResponse,
-            ListenSocketRequest,
-            ReceiveSocketRequest,
-            ReceiveSocketResponse,
-            SendToSocketRequest,
-            ShutdownSocketRequest,
+    sys::{
+        socket::{
+            AddressFamily,
+            Shutdown,
+            SocketAddr,
+            SocketAddress,
+            SocketType,
+            message::{
+                AcceptSocketRequest,
+                AcceptSocketResponse,
+                BindSocketRequest,
+                ConnectSocketRequest,
+                CreateSocketRequest,
+                CreateSocketResponse,
+                GetSockNameRequest,
+                GetSockNameResponse,
+                ListenSocketRequest,
+                ReceiveFromSocketRequest,
+                ReceiveFromSocketResponse,
+                ReceiveSocketRequest,
+                ReceiveSocketResponse,
+                SendToSocketRequest,
+                ShutdownSocketRequest,
+            },
         },
+        un::SocketAddrUnix,
     },
     unistd::message::CloseRequest,
 };
@@ -86,9 +95,35 @@ fn tid() -> ThreadIdentifier {
     ThreadIdentifier::from(TID)
 }
 
+/// Returns the IPv4 address `octets` with `port`.
+fn ipv4(octets: [u8; 4], port: u16) -> SocketAddress {
+    let addr: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(octets), port));
+    SocketAddress::try_from(&addr).expect("an IPv4 address should encode")
+}
+
 /// Returns the IPv4 loopback address with `port`.
-fn loopback(port: u16) -> sockaddr {
-    sockaddr::from(&SocketAddrV4::new(Ipv4Addr::new([127, 0, 0, 1]), port))
+fn loopback(port: u16) -> SocketAddress {
+    ipv4([127, 0, 0, 1], port)
+}
+
+/// Returns the IPv6 address `octets` with `port`, flow information, and a scope.
+fn ipv6(octets: [u8; 16], port: u16) -> SocketAddress {
+    SocketAddress::from(&sockaddr_in6 {
+        sin6_len: size_of::<sockaddr_in6>() as u8,
+        sin6_family: AF_INET6 as sa_family_t,
+        sin6_port: port.to_be(),
+        sin6_flowinfo: 0,
+        sin6_addr: in6_addr { s6_addr: octets },
+        sin6_scope_id: 0,
+    })
+}
+
+/// Returns the IPv4 address that `address` holds.
+fn as_ipv4(address: &SocketAddress) -> SocketAddrV4 {
+    match SocketAddr::try_from(address) {
+        Ok(SocketAddr::V4(addr)) => addr,
+        other => panic!("{address:?} should be an IPv4 address, not {other:?}"),
+    }
 }
 
 /// Sends `request` to `daemon`, and returns the system call message of a successful response.
@@ -122,9 +157,8 @@ fn close(daemon: &NetworkDaemon, sockfd: i32) -> Result<(), ErrorCode> {
 }
 
 /// Connects the socket `sockfd` to `addr` through `daemon`.
-fn connect(daemon: &NetworkDaemon, sockfd: i32, addr: &sockaddr) -> Result<(), ErrorCode> {
-    let socklen: socklen_t = size_of::<sockaddr>() as socklen_t;
-    call(daemon, ConnectSocketRequest::build(tid(), sockfd, addr, socklen)).map(|_| ())
+fn connect(daemon: &NetworkDaemon, sockfd: i32, addr: &SocketAddress) -> Result<(), ErrorCode> {
+    call(daemon, ConnectSocketRequest::build(tid(), sockfd, addr)).map(|_| ())
 }
 
 /// Returns the effective properties that `daemon` recorded for the socket `sockfd`.
@@ -223,8 +257,10 @@ fn accepted_socket_inherits_listener_properties() {
     call(&daemon, ListenSocketRequest::build(tid(), listener, 1)).expect("listen");
     let response: SystemCallMessage =
         call(&daemon, GetSockNameRequest::build(tid(), listener)).expect("getsockname");
-    let addr: sockaddr = GetSockNameResponse::from_bytes(response.payload).sockaddr;
-    let port: u16 = SocketAddrV4::from(&addr).port();
+    let addr: SocketAddress = GetSockNameResponse::from_bytes(response.payload)
+        .address()
+        .expect("the response should carry a valid address");
+    let port: u16 = as_ipv4(&addr).port();
 
     let _client: TcpStream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     let response: SystemCallMessage =
@@ -278,8 +314,10 @@ fn close_cancels_blocked_calls() {
     call(&daemon, ListenSocketRequest::build(tid(), listener, 1)).expect("listen");
     let response: SystemCallMessage =
         call(&daemon, GetSockNameRequest::build(tid(), listener)).expect("getsockname");
-    let addr: sockaddr = GetSockNameResponse::from_bytes(response.payload).sockaddr;
-    let port: u16 = SocketAddrV4::from(&addr).port();
+    let addr: SocketAddress = GetSockNameResponse::from_bytes(response.payload)
+        .address()
+        .expect("the response should carry a valid address");
+    let port: u16 = as_ipv4(&addr).port();
 
     let host: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a host listener");
     let host_port: u16 = host.local_addr().expect("host listener address").port();
@@ -330,20 +368,14 @@ fn daemon_allowing(allow: &str) -> NetworkDaemon {
     NetworkDaemon::new(filter).expect("networkd")
 }
 
-/// Returns the IPv4 address `octets` with `port`.
-fn ipv4(octets: [u8; 4], port: u16) -> sockaddr {
-    sockaddr::from(&SocketAddrV4::new(Ipv4Addr::new(octets), port))
-}
-
 /// Sends `data` to `addr` from the socket `sockfd` through `daemon`.
 fn sendto(
     daemon: &NetworkDaemon,
     sockfd: i32,
     data: &[u8],
-    addr: &sockaddr,
+    addr: &SocketAddress,
 ) -> Result<(), ErrorCode> {
-    let count: c_size_t = c_size_t::try_from(data.len()).expect("the datagram should fit");
-    let request: Message = SendToSocketRequest::build(tid(), sockfd, count, 0, addr);
+    let request: Message = SendToSocketRequest::build(tid(), sockfd, 0, addr);
     let source: MessageSender = request.source;
     let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
         .expect("the request should carry a system call message");
@@ -377,7 +409,7 @@ fn allowed_tcp_endpoint_is_the_only_reachable_one() {
     let other_port: u16 = other.local_addr().expect("listener address").port();
     let daemon: NetworkDaemon = daemon_allowing(&format!("tcp:127.0.0.1:{port}"));
 
-    let destinations: [(sockaddr, Result<(), ErrorCode>); 4] = [
+    let destinations: [(SocketAddress, Result<(), ErrorCode>); 4] = [
         (loopback(port), Ok(())),
         (loopback(other_port), Err(ErrorCode::PermissionDenied)),
         (ipv4([127, 0, 0, 2], port), Err(ErrorCode::PermissionDenied)),
@@ -387,7 +419,7 @@ fn allowed_tcp_endpoint_is_the_only_reachable_one() {
         // The default protocol of a stream socket is TCP.
         let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Ip)
             .expect("create a stream socket");
-        let destination: SocketAddrV4 = SocketAddrV4::from(&addr);
+        let destination: SocketAddrV4 = as_ipv4(&addr);
         assert_eq!(connect(&daemon, stream, &addr), expected, "connect() to {destination:?}");
         close(&daemon, stream).expect("close the stream socket");
     }
@@ -452,10 +484,8 @@ fn sockets_without_ports_or_ipv4_are_restricted() {
     let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("create a stream socket");
     // An AF_UNIX destination would lead to host-local sockets.
-    let path: sockaddr = sockaddr {
-        sa_family: AF_UNIX as u8,
-        ..loopback(0)
-    };
+    let path: SocketAddress = SocketAddress::try_from(&SocketAddr::Unix(SocketAddrUnix::new("s")))
+        .expect("a Unix address should encode");
     for sockfd in [sockets[2], stream] {
         assert_eq!(connect(&daemon, sockfd, &path), Err(ErrorCode::PermissionDenied));
     }
@@ -538,4 +568,139 @@ fn unspecified_udp_destination_is_denied_under_restrictions() {
         assert_eq!(connect(&daemon, datagram, &ipv4([0; 4], port)), denied, "connect()");
         close(&daemon, datagram).expect("close the datagram socket");
     }
+}
+
+/// Tests that IPv6 destinations, which the IPv4 rules do not name, are denied with `EACCES` under
+/// any restriction, even to IPv4 sockets.
+#[test]
+fn ipv6_destinations_are_denied_under_restrictions() {
+    let mut loopback6: [u8; 16] = [0; 16];
+    loopback6[15] = 1;
+    let destination: SocketAddress = ipv6(loopback6, 8080);
+    let denied: Result<(), ErrorCode> = Err(ErrorCode::PermissionDenied);
+    for daemon in [
+        daemon_allowing("tcp:127.0.0.1:8080"),
+        daemon_blocking("tcp:127.0.0.2:8080"),
+    ] {
+        for (domain, typ) in [
+            (AddressFamily::Inet, SocketType::Stream),
+            (AddressFamily::Inet, SocketType::Datagram),
+            (AddressFamily::Inet6, SocketType::Datagram),
+        ] {
+            let sockfd: i32 =
+                socket_recorded_as(&daemon, EndpointInfo::new(domain, typ, Protocol::Ip));
+            assert_eq!(connect(&daemon, sockfd, &destination), denied, "connect() on {domain:?}");
+            assert_eq!(sendto(&daemon, sockfd, b"ping", &destination), denied, "sendto()");
+            close(&daemon, sockfd).expect("close the socket");
+        }
+    }
+}
+
+//==================================================================================================
+// Socket Addresses
+//==================================================================================================
+
+/// Returns `message` with the byte at `index` of the encoding of `address`, which it carries, set
+/// to `value`.
+fn corrupt(mut message: Message, address: &SocketAddress, index: usize, value: u8) -> Message {
+    let mut syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(message.payload)
+        .expect("the request should carry a system call message");
+    let offset: usize = syscall_msg
+        .payload
+        .windows(SocketAddress::SIZE)
+        .position(|bytes| bytes == address.to_bytes())
+        .expect("the request should carry the address");
+    syscall_msg.payload[offset + index] = value;
+    message.payload = syscall_msg.into_bytes();
+    message
+}
+
+/// Tests that a request whose address has a length that is not valid for its family fails with
+/// `EINVAL`, and one whose address has an unsupported family fails with `EAFNOSUPPORT`, before it
+/// reaches the host, even if the policy allows everything.
+#[test]
+fn malformed_addresses_are_rejected() {
+    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all()).expect("networkd");
+    let datagram: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Datagram, Protocol::Udp)
+        .expect("create a datagram socket");
+    let address: SocketAddress = loopback(9);
+    for (index, value, expected) in [
+        (0, 15, ErrorCode::InvalidArgument),
+        (0, 29, ErrorCode::InvalidArgument),
+        (1, 3, ErrorCode::AddressFamilyNotSupported),
+    ] {
+        let bind: Message = BindSocketRequest::build(tid(), datagram, &address);
+        let bind: Result<SystemCallMessage, ErrorCode> =
+            call(&daemon, corrupt(bind, &address, index, value));
+        assert_eq!(bind.err(), Some(expected), "bind() with byte {index} set to {value}");
+        let connect: Message = ConnectSocketRequest::build(tid(), datagram, &address);
+        let connect: Result<SystemCallMessage, ErrorCode> =
+            call(&daemon, corrupt(connect, &address, index, value));
+        assert_eq!(connect.err(), Some(expected), "connect() with byte {index} set to {value}");
+        let sendto: Message = corrupt(
+            SendToSocketRequest::build(tid(), datagram, 0, &address),
+            &address,
+            index,
+            value,
+        );
+        let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(sendto.payload)
+            .expect("the request should carry a system call message");
+        let status: i32 = daemon
+            .handle_sendto(sendto.source, syscall_msg, b"ping")
+            .status;
+        assert_eq!(ErrorCode::try_from(status).ok(), Some(expected), "sendto() with {index}");
+    }
+    close(&daemon, datagram).expect("close the datagram socket");
+}
+
+/// Tests that complete IPv6 socket addresses cross networkd and the host without truncation: a
+/// datagram socket binds to the IPv6 loopback address, reports it, and exchanges datagrams with a
+/// host socket. The test does nothing on a host without IPv6.
+#[test]
+fn ipv6_addresses_cross_networkd_unchanged() {
+    let Ok(peer) = UdpSocket::bind("[::1]:0") else {
+        eprintln!("skipping the test: the host has no IPv6 loopback address");
+        return;
+    };
+    peer.set_read_timeout(Some(RETURN_TIMEOUT))
+        .expect("set the read timeout");
+    let peer_port: u16 = peer.local_addr().expect("peer address").port();
+    let mut loopback6: [u8; 16] = [0; 16];
+    loopback6[15] = 1;
+
+    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all()).expect("networkd");
+    let datagram: i32 = socket(&daemon, AddressFamily::Inet6, SocketType::Datagram, Protocol::Udp)
+        .expect("create an IPv6 datagram socket");
+    call(&daemon, BindSocketRequest::build(tid(), datagram, &ipv6(loopback6, 0))).expect("bind");
+    let response: SystemCallMessage =
+        call(&daemon, GetSockNameRequest::build(tid(), datagram)).expect("getsockname");
+    let local: SocketAddress = GetSockNameResponse::from_bytes(response.payload)
+        .address()
+        .expect("the response should carry a valid address");
+    let local: sockaddr_in6 = sockaddr_in6::try_from(&local).expect("the address is IPv6");
+    assert_eq!(local.sin6_addr.s6_addr, loopback6, "the local address should be ::1");
+    let port: u16 = u16::from_be(local.sin6_port);
+    assert_ne!(port, 0, "the socket should have a port");
+
+    sendto(&daemon, datagram, b"ping", &ipv6(loopback6, peer_port)).expect("send to the peer");
+    let mut buffer: [u8; 8] = [0; 8];
+    let (count, source): (usize, ::std::net::SocketAddr) =
+        peer.recv_from(&mut buffer).expect("receive the datagram");
+    assert_eq!(&buffer[..count], b"ping", "the peer should receive the datagram");
+    assert_eq!(source.port(), port, "the datagram should come from the socket");
+
+    peer.send_to(b"pong", source).expect("send to the socket");
+    let request: Message = ReceiveFromSocketRequest::build(tid(), datagram, 8, 0);
+    let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
+        .expect("the request should carry a system call message");
+    let (response, data): (Message, Vec<u8>) = daemon.handle_recvfrom(request.source, syscall_msg);
+    assert_eq!({ response.status }, 0, "recvfrom() should succeed");
+    assert_eq!(data, b"pong", "the socket should receive the datagram");
+    let response: SystemCallMessage = SystemCallMessage::try_from_bytes(response.payload)
+        .expect("the response should carry a system call message");
+    let source: SocketAddress = ReceiveFromSocketResponse::from_bytes(response.payload)
+        .address()
+        .expect("the response should carry a valid address");
+    assert_eq!(source, ipv6(loopback6, peer_port), "the source should be the complete address");
+    close(&daemon, datagram).expect("close the datagram socket");
 }

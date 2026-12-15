@@ -46,7 +46,6 @@ use ::sys::{
         ThreadIdentifier,
     },
 };
-use ::sysapi::sys_socket::sockaddr;
 use ::syscall::{
     SystemCallMessage,
     netinet::in_::{
@@ -57,6 +56,7 @@ use ::syscall::{
     sys::socket::{
         AddressFamily,
         SocketAddr,
+        SocketAddress,
         SocketType,
         message::{
             BindSocketRequest,
@@ -195,13 +195,12 @@ fn new_networkd_datagram_socket(tid: ThreadIdentifier) -> Result<(i32, SocketAdd
         CreateSocketRequest::build(tid, AddressFamily::Inet, SocketType::Datagram, Protocol::Udp);
     let sockfd: i32 = CreateSocketResponse::from_bytes(call_networkd(tid, request)?.payload).sockfd;
 
-    let loopback: sockaddr = sockaddr::from(&SocketAddrV4::new(Ipv4Addr::new([127, 0, 0, 1]), 0));
-    let address: Result<SocketAddr, Error> =
-        call_networkd(tid, BindSocketRequest::build(tid, sockfd, &loopback))
-            .and_then(|_| call_networkd(tid, GetSockNameRequest::build(tid, sockfd)))
-            .and_then(|response| {
-                SocketAddr::try_from(&GetSockNameResponse::from_bytes(response.payload).sockaddr)
-            });
+    let loopback: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new([127, 0, 0, 1]), 0));
+    let address: Result<SocketAddr, Error> = SocketAddress::try_from(&loopback)
+        .and_then(|local| call_networkd(tid, BindSocketRequest::build(tid, sockfd, &local)))
+        .and_then(|_| call_networkd(tid, GetSockNameRequest::build(tid, sockfd)))
+        .and_then(|response| GetSockNameResponse::from_bytes(response.payload).address())
+        .and_then(|bound| SocketAddr::try_from(&bound));
     match address {
         Ok(address) => Ok((sockfd, address)),
         Err(error) => {

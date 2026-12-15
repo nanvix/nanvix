@@ -6,7 +6,7 @@
 //==================================================================================================
 
 use crate::{
-    sys::socket::sockaddr,
+    sys::socket::SocketAddress,
     SystemCallMessage,
     SystemCallMessageKind,
 };
@@ -15,6 +15,7 @@ use ::core::{
     mem,
 };
 use ::sys::{
+    error::Error,
     ipc::{
         Message,
         MessageReceiver,
@@ -32,27 +33,55 @@ use ::sysapi::ffi::c_int;
 // BindSocketRequest
 //==================================================================================================
 
+///
+/// # Description
+///
+/// Request to bind a socket to an address.
+///
+/// The address holds the encoded bytes, because the receiver decodes the request from a payload
+/// that another process wrote. The accessor validates them.
+///
 #[repr(C, packed)]
 pub struct BindSocketRequest {
     pub sockfd: c_int,
-    pub sockaddr: sockaddr,
+    /// Address to bind the socket to (an encoded [`SocketAddress`]).
+    address: [u8; SocketAddress::SIZE],
     _padding: [u8; Self::PADDING_SIZE],
 }
 ::static_assert::assert_eq_size!(BindSocketRequest, SystemCallMessage::PAYLOAD_SIZE);
 
 impl BindSocketRequest {
     pub const PADDING_SIZE: usize =
-        SystemCallMessage::PAYLOAD_SIZE - mem::size_of::<c_int>() - mem::size_of::<sockaddr>();
+        SystemCallMessage::PAYLOAD_SIZE - mem::size_of::<c_int>() - SocketAddress::SIZE;
 
-    pub fn new(sockfd: c_int, sockaddr: &sockaddr) -> Self {
+    pub fn new(sockfd: c_int, address: &SocketAddress) -> Self {
         Self {
             sockfd,
-            sockaddr: *sockaddr,
+            address: address.to_bytes(),
             _padding: [0; Self::PADDING_SIZE],
         }
     }
 
+    ///
+    /// # Description
+    ///
+    /// Returns the address to bind the socket to.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns the address. On failure, it returns an error instead.
+    ///
+    /// # Errors
+    ///
+    /// - `ErrorCode::AddressFamilyNotSupported`: the address is of an unsupported family.
+    /// - `ErrorCode::InvalidArgument`: the length of the address is not valid for its family.
+    ///
+    pub fn address(&self) -> Result<SocketAddress, Error> {
+        SocketAddress::try_from_bytes(self.address).map_err(Error::from)
+    }
+
     pub fn from_bytes(bytes: [u8; SystemCallMessage::PAYLOAD_SIZE]) -> Self {
+        // SAFETY: every field is an integer or a byte array, so every bit pattern is valid.
         unsafe { mem::transmute(bytes) }
     }
 
@@ -60,8 +89,8 @@ impl BindSocketRequest {
         unsafe { mem::transmute(self) }
     }
 
-    pub fn build(tid: ThreadIdentifier, sockfd: c_int, sockaddr: &sockaddr) -> Message {
-        let message: Self = Self::new(sockfd, sockaddr);
+    pub fn build(tid: ThreadIdentifier, sockfd: c_int, address: &SocketAddress) -> Message {
+        let message: Self = Self::new(sockfd, address);
         let message: SystemCallMessage =
             SystemCallMessage::new(SystemCallMessageKind::BindSocketRequest, message.into_bytes());
         let message: Message = Message::new(
@@ -80,9 +109,9 @@ impl Debug for BindSocketRequest {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "BindSocketRequest {{ sockfd: {}, sockaddr: {:?} }}",
+            "BindSocketRequest {{ sockfd: {}, address: {:?} }}",
             { self.sockfd },
-            self.sockaddr
+            self.address()
         )
     }
 }

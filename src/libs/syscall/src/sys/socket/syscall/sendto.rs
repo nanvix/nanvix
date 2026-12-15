@@ -11,9 +11,8 @@ use crate::{
             SendToSocketRequest,
             SendToSocketResponse,
         },
-        sockaddr,
-        socklen_t,
         SocketAddr,
+        SocketAddress,
     },
     SystemCallMessage,
     SystemCallMessageKind,
@@ -32,10 +31,7 @@ use ::sys::{
         ThreadIdentifier,
     },
 };
-use ::sysapi::{
-    ffi::c_int,
-    sys_types::c_size_t,
-};
+use ::sysapi::ffi::c_int;
 
 //==================================================================================================
 // Standalone Functions
@@ -65,7 +61,7 @@ pub fn sendto(
 ) -> Result<usize, Error> {
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
 
-    let (sockaddr, _socklen): (sockaddr, socklen_t) = From::<&SocketAddr>::from(sockaddr);
+    let address: SocketAddress = SocketAddress::try_from(sockaddr)?;
 
     // Address networkd by the descriptor it assigned: the caller passes a flat descriptor.
     let sockfd: c_int = crate::fdtable::resolve_socket(sockfd, "sendto")?;
@@ -83,9 +79,9 @@ pub fn sendto(
         ));
     }
 
-    // Build metadata-only request and send it via IPC message.
-    let mut request: Message =
-        SendToSocketRequest::build(tid, sockfd, buffer.len() as c_size_t, flags, &sockaddr);
+    // Build metadata-only request and send it via IPC message. The push below carries the length
+    // of the datagram.
+    let mut request: Message = SendToSocketRequest::build(tid, sockfd, flags, &address);
     let token: RequestToken = crate::rpc::send_request(&mut request)?;
 
     // Push the datagram payload via data chunk transfer.

@@ -8,8 +8,8 @@
 use crate::{
     sys::socket::{
         message::BindSocketRequest,
-        sockaddr,
         SocketAddr,
+        SocketAddress,
     },
     SystemCallMessage,
     SystemCallMessageKind,
@@ -34,13 +34,13 @@ use ::sysapi::ffi::c_int;
 pub fn bind(sockfd: c_int, sockaddr: &SocketAddr) -> Result<(), Error> {
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
 
-    let sockaddr: sockaddr = sockaddr::from(sockaddr);
+    let address: SocketAddress = SocketAddress::try_from(sockaddr)?;
 
     // Address networkd by the descriptor it assigned: the caller passes a flat descriptor.
     let sockfd = crate::fdtable::resolve_socket(sockfd, "bind")?;
 
     // Build request and send it.
-    let mut request: Message = BindSocketRequest::build(tid, sockfd, &sockaddr);
+    let mut request: Message = BindSocketRequest::build(tid, sockfd, &address);
     let token: RequestToken = crate::rpc::send_request(&mut request)?;
 
     // Receive response.

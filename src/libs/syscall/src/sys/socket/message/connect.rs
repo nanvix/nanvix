@@ -6,10 +6,7 @@
 //==================================================================================================
 
 use crate::{
-    sys::socket::{
-        sockaddr,
-        socklen_t,
-    },
+    sys::socket::SocketAddress,
     SystemCallMessage,
     SystemCallMessageKind,
 };
@@ -18,6 +15,7 @@ use ::core::{
     mem,
 };
 use ::sys::{
+    error::Error,
     ipc::{
         Message,
         MessageReceiver,
@@ -35,31 +33,55 @@ use ::sysapi::ffi::c_int;
 // ConnectSocketRequest
 //==================================================================================================
 
+///
+/// # Description
+///
+/// Request to connect a socket to an address.
+///
+/// The address holds the encoded bytes, because the receiver decodes the request from a payload
+/// that another process wrote. The accessor validates them.
+///
 #[repr(C, packed)]
 pub struct ConnectSocketRequest {
     pub sockfd: c_int,
-    pub sockaddr: sockaddr,
-    pub socklen: socklen_t,
+    /// Address to connect the socket to (an encoded [`SocketAddress`]).
+    address: [u8; SocketAddress::SIZE],
     _padding: [u8; Self::PADDING_SIZE],
 }
 ::static_assert::assert_eq_size!(ConnectSocketRequest, SystemCallMessage::PAYLOAD_SIZE);
 
 impl ConnectSocketRequest {
-    pub const PADDING_SIZE: usize = SystemCallMessage::PAYLOAD_SIZE
-        - mem::size_of::<c_int>()
-        - mem::size_of::<sockaddr>()
-        - mem::size_of::<socklen_t>();
+    pub const PADDING_SIZE: usize =
+        SystemCallMessage::PAYLOAD_SIZE - mem::size_of::<c_int>() - SocketAddress::SIZE;
 
-    pub fn new(sockfd: c_int, sockaddr: &sockaddr, socklen: socklen_t) -> Self {
+    pub fn new(sockfd: c_int, address: &SocketAddress) -> Self {
         Self {
             sockfd,
-            sockaddr: *sockaddr,
-            socklen,
+            address: address.to_bytes(),
             _padding: [0; Self::PADDING_SIZE],
         }
     }
 
+    ///
+    /// # Description
+    ///
+    /// Returns the address to connect the socket to.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns the address. On failure, it returns an error instead.
+    ///
+    /// # Errors
+    ///
+    /// - `ErrorCode::AddressFamilyNotSupported`: the address is of an unsupported family.
+    /// - `ErrorCode::InvalidArgument`: the length of the address is not valid for its family.
+    ///
+    pub fn address(&self) -> Result<SocketAddress, Error> {
+        SocketAddress::try_from_bytes(self.address).map_err(Error::from)
+    }
+
     pub fn from_bytes(bytes: [u8; SystemCallMessage::PAYLOAD_SIZE]) -> Self {
+        // SAFETY: every field is an integer or a byte array, so every bit pattern is valid.
         unsafe { mem::transmute(bytes) }
     }
 
@@ -67,13 +89,8 @@ impl ConnectSocketRequest {
         unsafe { mem::transmute(self) }
     }
 
-    pub fn build(
-        tid: ThreadIdentifier,
-        sockfd: c_int,
-        sockaddr: &sockaddr,
-        socklen: socklen_t,
-    ) -> Message {
-        let message: Self = Self::new(sockfd, sockaddr, socklen);
+    pub fn build(tid: ThreadIdentifier, sockfd: c_int, address: &SocketAddress) -> Message {
+        let message: Self = Self::new(sockfd, address);
         let message: SystemCallMessage = SystemCallMessage::new(
             SystemCallMessageKind::ConnectSocketRequest,
             message.into_bytes(),
@@ -94,10 +111,9 @@ impl Debug for ConnectSocketRequest {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         write!(
             f,
-            "ConnectSocketRequest {{ sockfd: {}, sockaddr: {:?}, socklen: {} }}",
+            "ConnectSocketRequest {{ sockfd: {}, address: {:?} }}",
             { self.sockfd },
-            self.sockaddr,
-            { self.socklen }
+            self.address()
         )
     }
 }
