@@ -2073,6 +2073,10 @@ impl Vmem {
     /// [`ProcessManager::vmcopy_user_to_user`](crate::pm::ProcessManager::vmcopy_user_to_user)
     /// does.
     ///
+    /// The source and the destination may overlap in physical memory, within an address space or
+    /// across address spaces that share frames (see [`Self::map_shared`]). The copy then runs as
+    /// `memmove()` does, so that the destination ends up with the bytes that the source held.
+    ///
     /// # Parameters
     ///
     /// - `src_vmem`: Source process's virtual memory space.
@@ -2120,55 +2124,78 @@ impl Vmem {
             return Err(Error::new(ErrorCode::BadAddress, reason));
         }
 
-        let copy_user_to_user_impl = |dry_run: bool,
-                                      mut cur_src: VirtualAddress,
-                                      mut cur_dst: VirtualAddress,
-                                      mut remaining: usize|
-         -> Result<(), Error> {
+        // Within an address space, each page maps a frame of its own, and the address spaces that
+        // share a frame map it at the same virtual address, as `fork()` is the only way to share
+        // frames. So the source and the destination overlap in physical memory only where they
+        // overlap in virtual memory, and the copy runs backward when the destination starts within
+        // the source, so that it reads each byte of the source before it overwrites it.
+        // TODO (#2850): revisit this once address spaces can share frames at other addresses.
+        let backward: bool = dst > src && dst.into_raw_value() - src.into_raw_value() < size;
+
+        let copy_user_to_user_impl = |dry_run: bool| -> Result<(), Error> {
+            let mut remaining: usize = size;
             while remaining > 0 {
+                // Each iteration copies the part of the remaining bytes that lies at their start,
+                // or at their end when the copy runs backward, up to the nearest page boundary on
+                // either side.
+                let (offset, copy_size): (usize, usize) = if backward {
+                    let src_end: usize = src.into_raw_value() + remaining;
+                    let dst_end: usize = dst.into_raw_value() + remaining;
+                    let copy_size: usize = remaining
+                        .min((src_end - 1) % mem::PAGE_SIZE + 1)
+                        .min((dst_end - 1) % mem::PAGE_SIZE + 1);
+                    (remaining - copy_size, copy_size)
+                } else {
+                    let offset: usize = size - remaining;
+                    let copy_size: usize = remaining
+                        .min(mem::PAGE_SIZE - (src.into_raw_value() + offset) % mem::PAGE_SIZE)
+                        .min(mem::PAGE_SIZE - (dst.into_raw_value() + offset) % mem::PAGE_SIZE);
+                    (offset, copy_size)
+                };
+                let cur_src: VirtualAddress = VirtualAddress::new(src.into_raw_value() + offset);
+                let cur_dst: VirtualAddress = VirtualAddress::new(dst.into_raw_value() + offset);
+
                 // Resolve source page and offset within it.
                 let src_page: PageAligned<VirtualAddress> =
                     PageAligned::from_address(cur_src.align_down(PAGE_ALIGNMENT))?;
                 let src_offset: usize = cur_src.into_raw_value() - src_page.into_raw_value();
-                let src_avail: usize = mem::PAGE_SIZE - src_offset;
 
                 // Resolve destination page and offset within it.
                 let dst_page: PageAligned<VirtualAddress> =
                     PageAligned::from_address(cur_dst.align_down(PAGE_ALIGNMENT))?;
                 let dst_offset: usize = cur_dst.into_raw_value() - dst_page.into_raw_value();
-                let dst_avail: usize = mem::PAGE_SIZE - dst_offset;
-
-                // Copy size is bounded by the nearest page boundary on either side.
-                let copy_size: usize = remaining.min(src_avail).min(dst_avail);
 
                 let src_frame: FrameAddress = src_vmem.find_user_frame(src_page)?;
                 let dst_frame: FrameAddress = dst_vmem.find_user_frame(dst_page)?;
 
                 if !dry_run {
                     // The wrapper switches to the kernel address space and ensures identity
-                    // mappings for the full source and destination ranges before copying.
+                    // mappings for the full source and destination ranges before copying, which
+                    // may overlap within a page.
                     let src_phys_addr: usize = src_frame.into_raw_value() + src_offset;
                     let dst_phys_addr: usize = dst_frame.into_raw_value() + dst_offset;
-                    super::memcpy(dst_phys_addr as *mut u8, src_phys_addr as *const u8, copy_size)?;
+                    super::memmove(
+                        dst_phys_addr as *mut u8,
+                        src_phys_addr as *const u8,
+                        copy_size,
+                    )?;
                 }
 
                 remaining -= copy_size;
-                cur_src = VirtualAddress::new(cur_src.into_raw_value() + copy_size);
-                cur_dst = VirtualAddress::new(cur_dst.into_raw_value() + copy_size);
             }
 
             Ok(())
         };
 
         if cfg!(feature = "nightly-performance-optimizations") {
-            copy_user_to_user_impl(false, src, dst, size)?;
+            copy_user_to_user_impl(false)?;
         } else {
             // Two-pass: the dry run walks all page tables to verify that every source and
             // destination page is mapped before any bytes are copied. This prevents partial
             // transfers that would leave the destination in an inconsistent state if a page
             // fault were encountered mid-copy.
-            copy_user_to_user_impl(true, src, dst, size)?;
-            copy_user_to_user_impl(false, src, dst, size)?;
+            copy_user_to_user_impl(true)?;
+            copy_user_to_user_impl(false)?;
         }
 
         Ok(())

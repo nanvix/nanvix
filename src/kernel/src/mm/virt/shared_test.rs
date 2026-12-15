@@ -52,6 +52,12 @@ const INITIAL_BYTE: u8 = 0x5a;
 /// Byte that a test writes to a page.
 const WRITTEN_BYTE: u8 = 0xa5;
 
+/// Number of bytes that the tests copy between shared pages, which span three pages.
+const COPY_SIZE: usize = mem::PAGE_SIZE + 64;
+
+/// Number of bytes of the buffer through which the tests fill and check test pages.
+const BUFFER_SIZE: usize = 256;
+
 //==================================================================================================
 // Helpers
 //==================================================================================================
@@ -100,6 +106,48 @@ fn write(vmem: &mut Vmem, index: usize, byte: u8) -> Result<(), Error> {
         VirtualAddress::new(::core::ptr::addr_of!(byte) as usize),
         1,
     )
+}
+
+/// Returns the byte that the test pattern holds at `offset`. The pattern repeats every 251 bytes,
+/// a prime, so that it differs from its copies a few bytes or a page away.
+fn pattern(offset: usize) -> u8 {
+    (offset % 251) as u8
+}
+
+/// Fills `size` bytes of user memory at `start` with the test pattern, as the kernel writes user
+/// memory.
+fn fill_pattern(vmem: &mut Vmem, start: usize, size: usize) {
+    let mut bytes: [u8; BUFFER_SIZE] = [0; BUFFER_SIZE];
+    for done in (0..size).step_by(BUFFER_SIZE) {
+        let count: usize = (size - done).min(BUFFER_SIZE);
+        for (index, byte) in bytes.iter_mut().take(count).enumerate() {
+            *byte = pattern(done + index);
+        }
+        vmem.copy_to_user_unaligned(
+            VirtualAddress::new(start + done),
+            VirtualAddress::new(bytes.as_ptr() as usize),
+            count,
+        )
+        .expect("failed to fill test pages");
+    }
+}
+
+/// Asserts that `size` bytes of user memory at `start` hold the test pattern from offset `from` on.
+fn assert_pattern(vmem: &Vmem, start: usize, size: usize, from: usize) {
+    let mut bytes: [u8; BUFFER_SIZE] = [0; BUFFER_SIZE];
+    for done in (0..size).step_by(BUFFER_SIZE) {
+        let count: usize = (size - done).min(BUFFER_SIZE);
+        vmem.copy_from_user_unaligned(
+            VirtualAddress::new(bytes.as_mut_ptr() as usize),
+            VirtualAddress::new(start + done),
+            count,
+        )
+        .expect("failed to read test pages");
+        for (index, byte) in bytes.iter().take(count).enumerate() {
+            let expected: u8 = pattern(from + done + index);
+            assert_eq!(*byte, expected, "copy holds a wrong byte at offset {}", done + index);
+        }
+    }
 }
 
 /// Asserts that a test page is shared and not copy-on-write, that it is writable or not, and that
@@ -369,6 +417,54 @@ fn test_fork_without_references_fails(root: &Vmem) -> bool {
     true
 }
 
+/// Copies between overlapping ranges of three pages that a parent and a child share, as an IPC
+/// transfer between them does, and within the parent. The ranges alias each other in physical
+/// memory, and the destination must end up with the bytes that the source held, as with
+/// `memmove()`, whether it starts before the source, at it, or past it, a few bytes or a page away.
+fn test_copy_between_shared_pages(root: &Vmem) -> bool {
+    // SAFETY: the memory manager is initialized and these tests run sequentially.
+    let mm: &mut VirtMemoryManager = unsafe { VirtMemoryManager::get_mut() };
+    let mut parent: Vmem = mm
+        .new_vmem(root)
+        .expect("failed to create parent address space");
+    let mut child: Vmem = mm
+        .new_vmem(root)
+        .expect("failed to create child address space");
+    let baseline: usize = free_frames();
+
+    mm.alloc_shared_upages(&mut parent, page(0), AccessPermission::RDWR, 3)
+        .expect("failed to map shared test pages");
+    mm.link_user_pages(&mut parent, &mut child)
+        .expect("failed to link test pages");
+
+    let base: usize = page(0).into_raw_value();
+    let src: usize = base + mem::PAGE_SIZE / 2;
+    for dst in [base, src - 8, src, src + 8, src + mem::PAGE_SIZE] {
+        for into_child in [true, false] {
+            fill_pattern(&mut parent, base, 3 * mem::PAGE_SIZE);
+            let target: &Vmem = if into_child { &child } else { &parent };
+            Vmem::copy_user_to_user(
+                &parent,
+                VirtualAddress::new(src),
+                target,
+                VirtualAddress::new(dst),
+                COPY_SIZE,
+            )
+            .expect("failed to copy between overlapping shared pages");
+            assert_pattern(target, dst, COPY_SIZE, src - base);
+        }
+    }
+
+    for vmem in [&mut parent, &mut child] {
+        vmem.clear_user_space()
+            .expect("failed to reclaim test pages");
+    }
+    assert_eq!(free_frames(), baseline, "test pages leaked frames");
+
+    info!("passed: test_copy_between_shared_pages");
+    true
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
@@ -380,5 +476,6 @@ pub fn test(root: &Vmem) -> bool {
     passed &= test_mprotect_keeps_shared_pages_shared(root);
     passed &= test_munmap_releases_shared_pages(root);
     passed &= test_fork_without_references_fails(root);
+    passed &= test_copy_between_shared_pages(root);
     passed
 }
