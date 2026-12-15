@@ -55,6 +55,9 @@ pub mod iconv;
 /// Implementation-defined constants.
 pub mod limits;
 
+/// Message queues.
+pub mod mqueue;
+
 /// Definitions for Network Database Operations
 pub mod netdb;
 
