@@ -42,7 +42,10 @@ use ::syslog::trace_syscall;
 /// # Returns
 ///
 /// The `accept()` function returns a non-negative file descriptor for the new socket on success.
-/// On error, it returns `-1` and sets `errno` to indicate the error.
+/// On error, it returns `-1` and sets `errno` to indicate the error. A caught signal that interrupts
+/// the wait for a connection makes it fail with `EINTR`, unless its handler was installed with
+/// `SA_RESTART`, which resumes the wait; a connection accepted before the interruption took effect
+/// is returned instead.
 ///
 /// # Safety
 ///

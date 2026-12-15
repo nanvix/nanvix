@@ -22,10 +22,7 @@ use ::sys::{
         Error,
         ErrorCode,
     },
-    ipc::{
-        Message,
-        RequestToken,
-    },
+    ipc::Message,
     pm::ThreadIdentifier,
 };
 use ::sysapi::ffi::c_int;
@@ -58,12 +55,10 @@ pub fn connect(sockfd: c_int, sockaddr: &SocketAddr) -> Result<(), Error> {
     // Address networkd by the descriptor it assigned: the caller passes a flat descriptor.
     let sockfd = crate::fdtable::resolve_socket(sockfd, "connect")?;
 
-    // Build request and send it.
+    // Build request and send it, and receive the response, unless a caught signal cancels the call
+    // first. The connection then goes on in the background.
     let mut request: Message = ConnectSocketRequest::build(tid, sockfd, &address);
-    let token: RequestToken = crate::rpc::send_request(&mut request)?;
-
-    // Receive response.
-    let response: Message = crate::rpc::recv_response(&token)?;
+    let response: Message = super::cancel::call(tid, sockfd, &mut request)?;
 
     // Check whether system call succeeded or not.
     if response.status != 0 {

@@ -76,6 +76,7 @@ ALL_POSIX_TESTS := \
 	test-c-signal-locks \
 	test-c-signal-progress \
 	test-c-signal-rpc \
+	test-c-signal-socket \
 	test-c-sigmask \
 	test-c-stdio \
 	test-c-syslog \
