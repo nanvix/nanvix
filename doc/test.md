@@ -188,6 +188,13 @@ thread could receive, one addressed to it or to the whole process, is buffered, 
 `fork()` of the `posix/test-c-signal-rpc`, `posix/test-c-signal-exec`, and
 `test-rust-pipe-write-drop` suites still detects a response left for the forking thread. Children
 are polled until a deadline and killed if they hang, and `alarm()` bounds the run.
+The `posix/test-c-fork-keys` suite checks that the thread of a child of `fork()` keeps the
+thread-specific data and the cleanup handlers of the thread that forked, and only those. The main
+thread, or another thread, sets a key or pushes a cleanup handler, and forks while the other thread
+holds another value or handler. The child and a grandchild read the value of the thread that
+forked, a thread that the child creates reads none, and the child runs only the cleanup handler of
+the thread that forked. Children are polled until a deadline and killed if they hang, and `alarm()`
+bounds the run.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges

@@ -528,6 +528,30 @@ fn try_pthread_self() -> Result<pthread_t, Error> {
 ///
 /// # Description
 ///
+/// Drops, in a child that `fork()` created, the thread-specific data and the cancellation cleanup
+/// handlers of the threads of its parent but the one that forked, which do not exist in the child.
+/// This state is indexed by the identifier that [`pthread_self()`] returns, which a thread caches
+/// before it sets any of this state, and which the only thread of the child inherits from the
+/// thread that forked, so the child keeps the state of that thread. The child calls it from
+/// [`unlock_registries_in_child()`], once the locks of these registries are released.
+///
+fn forget_other_threads() {
+    match try_pthread_self() {
+        Ok(thread) => {
+            tda::retain_thread(thread);
+            cleanup::retain_thread(thread);
+        },
+        Err(_error) => {
+            ::syslog::warn!(
+                "forget_other_threads(): failed to resolve thread identifier ({_error:?})"
+            );
+        },
+    }
+}
+
+///
+/// # Description
+///
 /// Returns the identifier of the calling thread.
 ///
 /// # Return Value
@@ -583,8 +607,9 @@ pub(crate) unsafe fn unlock_registries_in_parent() {
 /// # Description
 ///
 /// Releases, in the child, the locks of the registries that [`lock_registries_for_fork()`] took in
-/// the parent, and the lock of the state of each read-write lock. This is the `child` fork handler
-/// of the registries.
+/// the parent, and the lock of the state of each read-write lock. Then drops the thread-specific
+/// data and the cleanup handlers of the threads of the parent that do not exist in the child (see
+/// [`forget_other_threads()`]). This is the `child` fork handler of the registries.
 ///
 /// # Safety
 ///
@@ -600,4 +625,5 @@ pub(crate) unsafe fn unlock_registries_in_child() {
         unlock_after_fork(&cond::CONDITIONS);
         unlock_after_fork(&cleanup::CLEANUP_HANDLERS);
     }
+    forget_other_threads();
 }

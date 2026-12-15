@@ -11,16 +11,16 @@ use ::spin::{
     Lazy,
     Mutex,
 };
-use ::sys::{
-    error::{
-        Error,
-        ErrorCode,
-    },
-    pm::ThreadIdentifier,
+use ::sys::error::{
+    Error,
+    ErrorCode,
 };
 use ::sysapi::{
     limits::PTHREAD_KEYS_MAX,
-    sys_types::pthread_key_t,
+    sys_types::{
+        pthread_key_t,
+        pthread_t,
+    },
 };
 
 //==================================================================================================
@@ -77,7 +77,9 @@ impl<T> From<Pointer> for *mut T {
 
 #[derive(Default, Debug, Clone)]
 pub struct ThreadData {
-    value: BTreeMap<ThreadIdentifier, Pointer>,
+    /// Values of the key, indexed by the identifier of the thread that set them, which `fork()`
+    /// preserves (see `calling_thread()`).
+    value: BTreeMap<pthread_t, Pointer>,
 }
 
 //==================================================================================================
@@ -161,7 +163,7 @@ pub fn pthread_key_delete(key: pthread_key_t) -> Result<(), Error> {
 ///
 pub fn pthread_getspecific(key: pthread_key_t) -> Result<Pointer, Error> {
     // Lookup thread identifier before locking up the table of thread data keys.
-    let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid().unwrap();
+    let tid: pthread_t = calling_thread("pthread_getspecific")?;
 
     // Lookup thread-specific data.
     match lock_masked(&THREAD_DATA).get(key as usize) {
@@ -197,7 +199,7 @@ pub fn pthread_getspecific(key: pthread_key_t) -> Result<Pointer, Error> {
 ///
 pub fn pthread_setspecific(key: pthread_key_t, value: Pointer) -> Result<(), Error> {
     // Lookup thread identifier before locking up the table of thread data keys.
-    let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid().unwrap();
+    let tid: pthread_t = calling_thread("pthread_setspecific")?;
 
     // Lookup thread-specific data.
     match lock_masked(&THREAD_DATA).get_mut(key as usize) {
@@ -213,4 +215,48 @@ pub fn pthread_setspecific(key: pthread_key_t, value: Pointer) -> Result<(), Err
             Err(Error::new(ErrorCode::NoSuchEntry, reason))
         },
     }
+}
+
+///
+/// # Description
+///
+/// Drops the thread-specific data of every thread but one, without invoking destructors. The child
+/// of `fork()` keeps the data of its only thread, so that the data of the other threads of its
+/// parent, which do not exist in the child, does not stay behind.
+///
+/// # Parameters
+///
+/// - `thread`: Identifier of the thread whose thread-specific data is kept.
+///
+pub(super) fn retain_thread(thread: pthread_t) {
+    // Only the fork handler of the child calls this function, once it released the lock of the
+    // table, with signals blocked, while no other thread runs.
+    for tda in THREAD_DATA.lock().iter_mut().flatten() {
+        tda.value.retain(|owner, _| *owner == thread);
+    }
+}
+
+///
+/// # Description
+///
+/// Looks up the identifier of the calling thread, which indexes thread-specific data. It is the
+/// identifier that `pthread_self()` returns, rather than the identifier of the thread in the kernel:
+/// a thread caches the former in its thread data area the first time that it looks it up, which it
+/// does before it sets thread-specific data, and the thread of a child of `fork()` inherits that
+/// cache. The child's thread thus keeps the data of the thread that forked, although the kernel
+/// identifies it differently.
+///
+/// # Parameters
+///
+/// - `operation`: Name of the calling operation, for diagnostics.
+///
+/// # Returns
+///
+/// On success, the identifier of the calling thread is returned. On failure, an error is returned
+/// instead.
+///
+fn calling_thread(operation: &str) -> Result<pthread_t, Error> {
+    super::try_pthread_self().inspect_err(|error| {
+        ::syslog::warn!("{operation}(): failed to get thread identifier ({error:?})");
+    })
 }

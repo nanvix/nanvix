@@ -126,6 +126,15 @@ pub(super) fn run() {
     }
 }
 
+/// Removes the cancellation cleanup handlers of every thread but `thread`, without invoking them.
+/// The child of `fork()` keeps the handlers of its only thread, so that the handlers of the other
+/// threads of its parent, which do not exist in the child, do not stay behind.
+pub(super) fn retain_thread(thread: pthread_t) {
+    // Only the fork handler of the child calls this function, once it released the lock of the
+    // registry, with signals blocked, while no other thread runs.
+    CLEANUP_HANDLERS.lock().retain(|owner, _| *owner == thread);
+}
+
 /// Removes all cancellation cleanup handlers for the calling thread without invoking them.
 pub(super) fn discard() {
     let Some(tid): Option<pthread_t> = current_thread("pthread_start") else {
