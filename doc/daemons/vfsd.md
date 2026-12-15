@@ -21,6 +21,7 @@ the protocols used at its boundaries, and the state machines observed by clients
 - Tracking deferred HostFS requests until their IKC responses arrive.
 - Parking and reviving blocking console and pipe operations.
 - Keeping the namespace of POSIX named semaphores and parking blocked `sem_wait()` calls.
+- Keeping the POSIX message queues and parking blocked `mq_send()` and `mq_receive()` calls.
 - Cloning and reclaiming filesystem state on fork, exec, and process exit.
 - Reclaiming the requests of client threads that terminate while their siblings keep running.
 - Tracking socket descriptors in the flat descriptor table and forwarding final endpoint closes to
@@ -142,6 +143,7 @@ The daemon keeps protocol state separate from filesystem object state:
 | Console wait table    | Global FIFO       | Blocked reads, input token, and delivery-retry marker.  |
 | Long HostFS responses | One slot per kind | In-progress readlink or readdir response stream.        |
 | Named semaphores      | Name, or PID and `sem_t` address | Value, FIFO waiters, and references.        |
+| Message queues        | Name, or PID and descriptor | Messages, FIFO senders and receivers.            |
 
 Pipe bytes and endpoint reference counts live in the VFS library, not in the wait table. File
 descriptor slots reference shared open-file descriptions, so duplicated and inherited descriptors
@@ -516,6 +518,54 @@ process exit close every semaphore that the process has open and drop its queued
 that terminates while its siblings keep running only loses its queued wait (see Thread
 Termination). A thread that still waits for a semaphore when it is destroyed fails with `EINVAL`.
 
+### Message Queue Protocol
+
+`vfsd` keeps POSIX message queues in the `MessageQueueTable` of the VFS library. A queue holds its
+messages by priority, oldest first, and FIFOs of the sends that wait for room and of the receives
+that wait for a message. It persists until `mq_unlink()` removes its name and no open description
+refers to it. Each `mq_open()` creates an open message queue description, which holds the access
+mode and `O_NONBLOCK`, and gives the process the lowest free descriptor below `MQ_OPEN_MAX` for it.
+The other requests name the queue by that descriptor, which `vfsd` resolves for the kernel-attested
+caller PID, so the C library keeps no table of its own. A queue holds at most 256 messages of at
+most 64 KiB. At most 256 queues exist, and each reserves room for its maximum number of messages of
+the maximum size, within 1 MiB for all queues; beyond, creating one fails with `ENOSPC`. A full
+queue keeps as many waiting sends as it holds messages, so that their messages, which `vfsd` holds,
+take at most the room that it reserves; another send fails with `ENOMEM`.
+
+`mq_open()` and `mq_unlink()` send the name, without its leading slashes, in multipart requests,
+and `mq_open()` also sends its flags and the attributes of a queue that it creates. The other calls
+send a single `MessageQueueRequest`. `mq_setattr()` sets only `O_NONBLOCK`. A send or a receive
+follows the pipe-style parking:
+
+1. The client blocks catchable signals and sends `MessageQueueSendRequest`, with the length and the
+   priority of the message, or `MessageQueueReceiveRequest`, with the length of its buffer.
+2. A send pushes its message, which `vfsd` pulls first, with the bounded wait of a pipe write: all
+   of it if the queue can hold it, or a byte otherwise. `vfsd` drops a request whose message does
+   not arrive in time, and the client submits it again.
+3. `vfsd` queues the message, fails the send, or keeps it waiting for room, and it queues a receive
+   until it gets a message. It answers a send with a deferred empty push and then
+   `MessageQueueSendResponse`. It hands the next message to the first ready receive of those that
+   a queued message is reserved for, with a zero-duration push, so that a receiver that has not
+   registered its pull yet holds up no other; the message stays queued until a receive takes it,
+   and `vfsd` retries through the event loop (`MessageQueueRetry`), as for pipe reads. Then it sends
+   `MessageQueueReceiveResponse` with the length and the priority of the message. Each delivery
+   makes room for the first waiting send. A waiter whose thread is gone is skipped.
+4. The client waits for the transfer in a tagged pull that restores its signal mask, bounded by the
+   deadline of `mq_timedsend()` or `mq_timedreceive()`, and receives the response.
+
+If a signal or the deadline ends the pull, the client sends `MessageQueueCancelRequest`. If `vfsd`
+still has the call waiting, it removes it, discarding the message of a send, and the call fails with
+`EINTR` or `ETIMEDOUT`. Otherwise the call completes. A receive for which the queue holds a message,
+as it comes before as many receives as the queue has messages, is not removed: it moves to the
+front, so that it takes the next delivery once its thread pulls again. A receive thus never times
+out while the queue has a message for it, even if its deadline passed before the call.
+
+`fork()` gives the child the descriptors of its parent, which refer to the same descriptions.
+`exec()` and process exit close the descriptors of the process and drop the waits of its threads,
+and the termination of a thread drops its own waits and keeps the descriptors of its process open
+(see [Thread Termination](#thread-termination)). A thread that still waits for a queue when it is
+destroyed fails with `EBADF`. `mq_notify()` is not supported.
+
 ### Process-Management Protocol
 
 Process-management messages are nested under `SystemMessageHeader::ProcessManagement`. Only IPC
@@ -538,8 +588,8 @@ request ID is echoed in each acknowledgement, so a stale acknowledgement cannot 
 barrier for the same process.
 
 Exec and process exit purge incomplete request assemblers, pending HostFS operations, and parked
-console and pipe operations for the affected process. They also close its named semaphores, and a
-successful fork clone gives the child those of its parent.
+console and pipe operations for the affected process. They also close its named semaphores and its
+message queue descriptors, and a successful fork clone gives the child those of its parent.
 
 `vfsd` also sends fire-and-forget terminal-access and terminal-signal notifications to `procd` for
 job-control policy and delivery.
@@ -556,13 +606,16 @@ every message that the thread sent before it terminated, so `vfsd` has handled t
 accepted only from the kernel sender.
 
 On such an event, `vfsd` drops what the terminated thread left behind: its incomplete multipart
-requests, its parked console reads, its queued semaphore waits, its parked pipe reads, and its
-parked pipe writes, whose bytes that the pipe did not accept yet are discarded as on cancellation.
-Its pending HostFS operations become tombstones, so a late reply completes no operation of another
-thread, and a successful late open is closed remotely. The requests of sibling threads are kept, and
-the pipes and the console queue that lost a request are serviced again, so that a request that
-waited behind a dropped one proceeds as soon as it can. A dropped semaphore wait holds up no other
-request: a semaphore that has waiters has the value zero.
+requests, its parked console reads, its queued semaphore waits, its waiting message queue sends and
+receives, its parked pipe reads, and its parked pipe writes, whose bytes that the pipe did not
+accept yet are discarded as on cancellation, as is the message of a dropped send. Its pending
+HostFS operations become tombstones, so a late reply completes no operation of another thread, and
+a successful late open is closed remotely. The requests of sibling threads are kept, and the pipes
+and the console queue that lost a request are serviced again, so that a request that waited behind
+a dropped one proceeds as soon as it can. A dropped semaphore wait holds up no other request: a
+semaphore that has waiters has the value zero. Neither does a dropped message queue send, which
+made no room, and a message that was reserved for a dropped receive is already being retried, so
+that it goes to the next receive.
 
 ### Network Descriptor Protocol
 

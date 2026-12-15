@@ -384,6 +384,13 @@ expected_exit_code = 0
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
+name = "posix/test-c-mqueue"
+program = "./bin/test-c-mqueue.initrd"
+expected_exit_code = 0
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
 name = "posix/test-c-netdb"
 program = "./bin/test-c-netdb.initrd"
 expected_exit_code = 0

@@ -604,6 +604,8 @@ pub(crate) fn handle_ipc_message(
         SystemCallMessageKind::MessageQueueCloseRequest
         | SystemCallMessageKind::MessageQueueSendRequest
         | SystemCallMessageKind::MessageQueueReceiveRequest
+        | SystemCallMessageKind::MessageQueueGetAttrRequest
+        | SystemCallMessageKind::MessageQueueSetAttrRequest
         | SystemCallMessageKind::MessageQueueCancelRequest
         | SystemCallMessageKind::MessageQueueRetry => {
             let request: MessageQueueRequest = MessageQueueRequest::from_bytes(syscall_msg.payload);

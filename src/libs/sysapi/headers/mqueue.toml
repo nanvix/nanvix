@@ -28,7 +28,11 @@ functions = [
     "mq_close",
     "mq_unlink",
     "mq_send",
+    "mq_timedsend",
     "mq_receive",
+    "mq_timedreceive",
+    "mq_getattr",
+    "mq_setattr",
 ]
 
 [overrides]

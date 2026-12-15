@@ -294,7 +294,7 @@ pub(crate) unsafe fn wait_parked(
 }
 
 /// Returns the time left until the real-time clock reaches `deadline`, or zero if it has.
-fn time_left(deadline: SystemTime) -> Result<Duration, Error> {
+pub(crate) fn time_left(deadline: SystemTime) -> Result<Duration, Error> {
     let mut now: SystemTime = SystemTime::default();
     ::sys::kcall::pm::__kcall_gettime(&mut now)?;
     Ok(deadline.checked_sub(&now).unwrap_or(Duration::ZERO))
