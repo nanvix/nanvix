@@ -265,3 +265,114 @@ fn from_lists_translates_legacy_postures() {
     assert_eq!(blocklist, policy(HostAction::Allow, &[], &["8.8.8.8"], false));
     assert_eq!(HostFilter::from_lists(&[], &[], true).unwrap(), HostFilter::allow_all());
 }
+
+//==================================================================================================
+// Endpoint rules
+//==================================================================================================
+
+/// IPv4 loopback address.
+const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+
+#[test]
+fn rule_parses_transport_and_port() {
+    let cases: [(&str, Option<Transport>, Option<u16>); 6] = [
+        ("127.0.0.1", None, None),
+        ("tcp:127.0.0.1:8080", Some(Transport::Tcp), Some(8080)),
+        ("udp:0.0.0.0/0:53", Some(Transport::Udp), Some(53)),
+        ("tcp:10.0.0.0/8", Some(Transport::Tcp), None),
+        ("10.0.0.1:22", None, Some(22)),
+        (" udp:10.0.0.1:65535 ", Some(Transport::Udp), Some(65535)),
+    ];
+    for (entry, transport, port) in cases {
+        let rule: HostRule = HostRule::parse(entry).expect(entry);
+        assert_eq!(rule.transport(), transport, "transport of {entry}");
+        assert_eq!(rule.port().map(NonZeroU16::get), port, "port of {entry}");
+        assert_eq!(rule.is_address_only(), transport.is_none() && port.is_none(), "{entry}");
+    }
+    let any: HostRule = HostRule::parse("udp:0.0.0.0/0:53").expect("valid rule");
+    assert!(any.cidr().contains([8, 8, 8, 8]));
+    let block: Ipv4Cidr = Ipv4Cidr::parse("10.0.0.0/8").expect("valid block");
+    assert_eq!(HostRule::parse("10.0.0.0/8"), Some(HostRule::from(block)));
+}
+
+#[test]
+fn rule_rejects_malformed_entries() {
+    for entry in [
+        "tcp:",
+        "tcp:1.2.3.4:",
+        "1.2.3.4:0",
+        "1.2.3.4:65536",
+        "1.2.3.4:+80",
+        "1.2.3.4:80:90",
+        "1.2.3.4:http",
+        "TCP:1.2.3.4",
+        "sctp:1.2.3.4",
+        "udp:tcp:1.2.3.4",
+        "tcp:1.2.3.4/33:80",
+    ] {
+        assert_eq!(HostRule::parse(entry), None, "{entry} should be rejected");
+    }
+    let err = HostFilter::from_rules(HostAction::Deny, &rules(&["tcp:1.2.3.4:0"]), &[], false)
+        .expect_err("port 0 must be rejected");
+    assert_eq!(err.entry(), "tcp:1.2.3.4:0");
+}
+
+#[test]
+fn endpoint_rule_permits_only_its_transport_and_port() {
+    let f = policy(HostAction::Deny, &["tcp:127.0.0.1:8080"], &[], false);
+    assert!(f.permits_endpoint(Some(Transport::Tcp), LOOPBACK, 8080));
+    // The same address on another port, or over another transport, stays denied.
+    assert!(!f.permits_endpoint(Some(Transport::Tcp), LOOPBACK, 8081));
+    assert!(!f.permits_endpoint(Some(Transport::Udp), LOOPBACK, 8080));
+    assert!(!f.permits_endpoint(None, LOOPBACK, 8080));
+    assert!(!f.permits(LOOPBACK));
+    // So do DNS and every other destination.
+    assert!(!f.permits_endpoint(Some(Transport::Udp), [8, 8, 8, 8], 53));
+    assert!(!f.permits_endpoint(Some(Transport::Tcp), LOOPBACK, 53));
+    assert!(!f.permits_endpoint(Some(Transport::Tcp), [127, 0, 0, 2], 8080));
+}
+
+#[test]
+fn transport_and_port_rules_widen_independently() {
+    let tcp_any_port = policy(HostAction::Deny, &["tcp:10.0.0.0/8"], &[], false);
+    assert!(tcp_any_port.permits_endpoint(Some(Transport::Tcp), [10, 1, 2, 3], 1));
+    assert!(!tcp_any_port.permits_endpoint(Some(Transport::Udp), [10, 1, 2, 3], 1));
+    assert!(!tcp_any_port.permits_endpoint(None, [10, 1, 2, 3], 0));
+
+    let both_transports = policy(HostAction::Deny, &["10.0.0.1:22"], &[], false);
+    assert!(both_transports.permits_endpoint(Some(Transport::Tcp), [10, 0, 0, 1], 22));
+    assert!(both_transports.permits_endpoint(Some(Transport::Udp), [10, 0, 0, 1], 22));
+    assert!(!both_transports.permits_endpoint(Some(Transport::Tcp), [10, 0, 0, 1], 23));
+    assert!(!both_transports.permits_endpoint(None, [10, 0, 0, 1], 22));
+
+    // An address-only rule keeps its meaning: every port, over every transport.
+    let address_only = policy(HostAction::Deny, &["127.0.0.1"], &[], false);
+    for transport in [Some(Transport::Tcp), Some(Transport::Udp), None] {
+        assert!(address_only.permits_endpoint(transport, LOOPBACK, 9));
+    }
+}
+
+#[test]
+fn deny_rules_cover_sockets_without_ports() {
+    let f = policy(HostAction::Allow, &[], &["tcp:10.0.0.1:22"], false);
+    assert!(!f.permits_endpoint(Some(Transport::Tcp), [10, 0, 0, 1], 22));
+    assert!(f.permits_endpoint(Some(Transport::Tcp), [10, 0, 0, 1], 23));
+    assert!(f.permits_endpoint(Some(Transport::Udp), [10, 0, 0, 1], 22));
+    // A raw socket could reach the denied port, so any deny rule for its address denies it.
+    assert!(!f.permits_endpoint(None, [10, 0, 0, 1], 0));
+    assert!(f.permits_endpoint(None, [10, 0, 0, 2], 0));
+    assert!(!f.is_allow_all());
+}
+
+#[test]
+fn dns_exception_covers_tcp_and_udp_only() {
+    let f = policy(HostAction::Deny, &[], &[], true);
+    assert!(f.permits_endpoint(Some(Transport::Tcp), [8, 8, 8, 8], 53));
+    assert!(f.permits_endpoint(Some(Transport::Udp), [8, 8, 8, 8], 53));
+    assert!(!f.permits_endpoint(Some(Transport::Udp), [8, 8, 8, 8], 54));
+    assert!(!f.permits_endpoint(None, [8, 8, 8, 8], 53));
+    // A deny rule for one transport still wins over the exception.
+    let f = policy(HostAction::Deny, &[], &["udp:0.0.0.0/0:53"], true);
+    assert!(!f.permits_endpoint(Some(Transport::Udp), [8, 8, 8, 8], 53));
+    assert!(f.permits_endpoint(Some(Transport::Tcp), [8, 8, 8, 8], 53));
+}

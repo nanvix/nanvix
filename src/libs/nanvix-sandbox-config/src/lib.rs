@@ -67,8 +67,10 @@ impl std::str::FromStr for NetworkingMode {
 pub use ::net_backend::{
     HostAction,
     HostFilter,
+    HostRule,
     InvalidHostRule,
     Ipv4Cidr,
+    Transport,
 };
 
 //==================================================================================================
