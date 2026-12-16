@@ -103,6 +103,11 @@ pub use ::sysapi::{
     },
 };
 
+pub use self::address::{
+    SocketAddress,
+    SocketAddressError,
+};
+
 cfg_if::cfg_if! {
     if #[cfg(feature = "syscall")] {
         pub use self::bindings::socketpair::socketpair;
@@ -113,6 +118,7 @@ cfg_if::cfg_if! {
 // Modules
 //==================================================================================================
 
+mod address;
 pub mod family;
 pub mod message;
 
