@@ -47,8 +47,9 @@ pub fn set_stdio_exit_hook(hook: unsafe fn()) {
 /// # Description
 ///
 /// Terminates the calling process. Registered `atexit` handlers are called in reverse order, then
-/// the output of all open streams is flushed, through the hook that the C runtime registered with
-/// [`set_stdio_exit_hook()`], before the process exits.
+/// all open streams are flushed, as `fclose()` would (their output is written, and the input that
+/// they read ahead is given back to a seekable descriptor), through the hook that the C runtime
+/// registered with [`set_stdio_exit_hook()`], before the process exits.
 ///
 /// # Parameters
 ///

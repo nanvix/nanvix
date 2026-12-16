@@ -103,8 +103,8 @@ pub unsafe extern "C" fn freopen(
         _ => return core::ptr::null_mut(),
     };
 
-    // Flush any pending output, and give back a pushed-back byte, before detaching from the old
-    // file. The new mode tells whether the stream can write.
+    // Flush any pending output, and give back the input read ahead and a pushed-back byte, before
+    // detaching from the old file. The new mode tells whether the stream can write.
     // SAFETY: stream is a valid FILE pointer.
     unsafe { buffer::sync(stream) };
     (*stream).no_writes = c_int::from(first == b'r' && !has_plus);
@@ -140,8 +140,8 @@ pub unsafe extern "C" fn freopen(
         unsafe { close(newfd) };
     }
 
-    // Reset the stream's status indicators and buffer for the new file, whose first write picks the
-    // buffering mode of the stream again.
+    // Reset the stream's status indicators and buffer for the new file, whose first read or write
+    // picks the buffering mode of the stream again.
     (*stream).eof = 0;
     (*stream).error = 0;
     (*stream).ungetc_buf = -1;

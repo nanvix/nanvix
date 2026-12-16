@@ -10,14 +10,8 @@ use crate::{
     streams::FILE,
 };
 use ::sysapi::{
-    ffi::{
-        c_int,
-        c_void,
-    },
-    sys_types::{
-        c_size_t,
-        c_ssize_t,
-    },
+    ffi::c_void,
+    sys_types::c_size_t,
 };
 
 //==================================================================================================
@@ -28,7 +22,10 @@ use ::sysapi::{
 /// # Description
 ///
 /// Reads `nmemb` elements, each `size` bytes long, from the stream pointed to by `stream` into
-/// the buffer pointed to by `ptr`.
+/// the buffer pointed to by `ptr`. The pushed-back character and the input that the stream read
+/// ahead come first. The rest comes from the file descriptor of the stream, through its buffer,
+/// unless it is at least as large as the buffer, or the stream is unbuffered: such a read goes
+/// straight to `ptr`.
 ///
 /// # Parameters
 ///
@@ -59,10 +56,6 @@ pub unsafe extern "C" fn fread(
     nmemb: c_size_t,
     stream: *mut FILE,
 ) -> c_size_t {
-    extern "C" {
-        fn read(fd: c_int, buf: *mut c_void, count: c_size_t) -> c_ssize_t;
-    }
-
     if ptr.is_null() || stream.is_null() || size == 0 || nmemb == 0 {
         return 0;
     }
@@ -76,6 +69,7 @@ pub unsafe extern "C" fn fread(
             return 0;
         },
     };
+    // The buffer of the caller may be uninitialized, so it is only written through raw pointers.
     let buf: *mut u8 = ptr.cast::<u8>();
     let mut offset: usize = 0;
 
@@ -86,27 +80,10 @@ pub unsafe extern "C" fn fread(
         offset = 1;
     }
 
-    // Before reading from the descriptor, write the pending output of the stream, and, for standard
-    // input, that of line-buffered standard output.
-    // SAFETY: stream is a valid FILE.
-    if offset < total && unsafe { buffer::begin_input(stream) } {
-        let fd: c_int = (*stream).fd;
-        // Loop until the request is satisfied: a single `read` may return fewer
-        // bytes than requested without being at end-of-file, and `fread` must
-        // only report a short count on a genuine EOF or error.
-        while offset < total {
-            let remaining: c_size_t = (total - offset) as c_size_t;
-            // SAFETY: buf + offset is valid for remaining bytes, fd comes from a valid FILE.
-            let ret: c_ssize_t = unsafe { read(fd, buf.add(offset).cast::<c_void>(), remaining) };
-            if ret < 0 {
-                (*stream).error = 1;
-                break;
-            } else if ret == 0 {
-                (*stream).eof = 1;
-                break;
-            }
-            offset += ret as usize;
-        }
+    // A short count means end-of-file or an error, which set the matching indicator of the stream.
+    if offset < total {
+        // SAFETY: stream is a valid FILE, and buf + offset is valid for writes of the rest.
+        offset += unsafe { buffer::read_bytes(stream, buf.add(offset), total - offset) };
     }
 
     let size_usize: usize = size as usize;

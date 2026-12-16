@@ -15,7 +15,10 @@ use ::sysapi::ffi::c_int;
 ///
 /// # Description
 ///
-/// Returns the integer file descriptor associated with the stream pointed to by `stream`.
+/// Returns the integer file descriptor associated with the stream pointed to by `stream`. While
+/// the stream holds input that it read ahead, the offset of the descriptor is ahead of the position
+/// of the stream: a program that switches to the descriptor gives that input back first with
+/// [`fflush`](`crate::fflush::fflush`), which a descriptor that cannot seek does not allow.
 ///
 /// # Parameters
 ///

@@ -9,16 +9,7 @@ use crate::{
     buffer,
     streams::FILE,
 };
-use ::sysapi::{
-    ffi::{
-        c_int,
-        c_void,
-    },
-    sys_types::{
-        c_size_t,
-        c_ssize_t,
-    },
-};
+use ::sysapi::ffi::c_int;
 
 //==================================================================================================
 // Standalone Functions
@@ -30,8 +21,9 @@ use ::sysapi::{
 /// Reads the next character from the given file stream and returns it as an `unsigned char` cast
 /// to [`c_int`], or `EOF` (`-1`) on end-of-file or error. If a character was pushed back via
 /// [`crate::ungetc::ungetc`], it is returned first. Once EOF is reached, no more input is read until
-/// the end-of-file indicator is cleared. Before reading from its file descriptor, the stream writes
-/// its pending output, and standard input also that of line-buffered standard output.
+/// the end-of-file indicator is cleared. The character comes from the input that the stream read
+/// ahead: once that runs out, the stream writes its pending output, and standard input also that of
+/// line-buffered standard output, before it reads more from its file descriptor.
 ///
 /// # Parameters
 ///
@@ -53,11 +45,6 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fgetc(stream: *mut FILE) -> c_int {
-    extern "C" {
-        #[cfg_attr(target_os = "windows", link_name = "_read")]
-        fn read(fd: c_int, buf: *mut c_void, count: c_size_t) -> c_ssize_t;
-    }
-
     if stream.is_null() {
         return -1;
     }
@@ -74,24 +61,7 @@ pub unsafe extern "C" fn fgetc(stream: *mut FILE) -> c_int {
     }
 
     // SAFETY: stream is a valid FILE.
-    if !unsafe { buffer::begin_input(stream) } {
-        return -1;
-    }
-
-    let fd: c_int = (*stream).fd;
-    let mut byte: u8 = 0;
-    // SAFETY: byte is a valid 1-byte buffer on the stack, fd comes from a valid FILE.
-    let ret: c_ssize_t = unsafe { read(fd, (&raw mut byte).cast::<c_void>(), 1 as c_size_t) };
-
-    if ret < 0 {
-        (*stream).error = 1;
-        -1
-    } else if ret == 0 {
-        (*stream).eof = 1;
-        -1
-    } else {
-        byte as c_int
-    }
+    unsafe { buffer::read_byte(stream) }
 }
 
 ///

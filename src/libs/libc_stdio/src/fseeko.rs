@@ -29,7 +29,9 @@ use ::sysapi::{
 ///
 /// Sets the file position indicator for the stream pointed to by `stream`. This is identical to
 /// [`fseek`](`crate::fseek::fseek`) except that the `offset` argument has type [`off_t`], allowing
-/// the full range of file offsets to be expressed.
+/// the full range of file offsets to be expressed. It writes the pending output of the stream
+/// first, and a successful call discards the input that the stream read ahead and its pushed-back
+/// character.
 ///
 /// # Parameters
 ///
@@ -56,8 +58,10 @@ pub unsafe extern "C" fn fseeko(stream: *mut FILE, offset: off_t, whence: c_int)
         return -1;
     }
 
-    let offset: off_t = if whence == SEEK_CUR && (*stream).ungetc_buf != EOF {
-        match offset.checked_sub(1) {
+    // The position of the stream is behind the descriptor offset by the input that the stream read
+    // ahead and its pushed-back byte.
+    let offset: off_t = if whence == SEEK_CUR {
+        match offset.checked_sub(unsafe { buffer::unread(stream) } as off_t) {
             Some(offset) => offset,
             None => {
                 unsafe { *__errno_location() = EOVERFLOW };
@@ -73,9 +77,10 @@ pub unsafe extern "C" fn fseeko(stream: *mut FILE, offset: off_t, whence: c_int)
         return -1;
     }
 
-    // A successful seek clears the end-of-file indicator and the push-back buffer.
+    // A successful seek clears the end-of-file indicator, and discards the input read ahead and the
+    // push-back buffer, which a failed one keeps.
     (*stream).eof = 0;
-    (*stream).ungetc_buf = -1;
+    unsafe { buffer::discard_input(stream) };
 
     0
 }

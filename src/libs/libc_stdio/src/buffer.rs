@@ -1,14 +1,30 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-//! Stream I/O: every function that writes to a stream goes through [`write_bytes()`] or
+//! Stream I/O: every function that reads from a stream goes through [`read_byte()`] or
+//! [`read_bytes()`], every function that writes to a stream goes through [`write_bytes()`] or
 //! [`write_text()`], and every function that moves or reports the position of a stream goes through
 //! [`seek()`].
 //!
-//! The first write to a stream picks its buffering mode, unless `setvbuf()` picked one before:
-//! standard error is unbuffered, a stream on a terminal is line buffered, and any other stream is
-//! fully buffered. Input is not buffered, and reading from a stream first writes its pending
-//! output.
+//! The first read or write of a stream picks its buffering mode, unless `setvbuf()` picked one
+//! before: standard error is unbuffered, a stream on a terminal is line buffered, and any other
+//! stream is fully buffered. The buffer of a stream holds either output that was not written yet,
+//! or input that was read ahead from the descriptor, never both:
+//!
+//! - Reading serves the input read ahead first. Once that runs out, the stream writes its pending
+//!   output, and refills its buffer with a single `read()` of its capacity, which returns the bytes
+//!   that are available on a pipe or a terminal, rather than wait for more. A request at least as
+//!   large as the buffer, or one to an unbuffered stream, reads straight into the memory of the
+//!   caller instead.
+//! - Writing discards the input read ahead, after it gives it back to a descriptor that can seek,
+//!   by moving the descriptor offset back to the position of the stream.
+//! - The position of a stream is the offset of its descriptor, minus the input read ahead and the
+//!   pushed-back byte, which were read from the descriptor but not from the stream.
+//!
+//! The descriptor offset of a stream that reads is thus ahead of its position. A program that
+//! switches from the stream to its descriptor, or to another stream or process that shares the
+//! descriptor, must first give back that input with `fflush()`, `fseek()`, or `fclose()`, as POSIX
+//! requires, which a descriptor that cannot seek does not allow.
 //!
 //! Streams are single-threaded: a program that uses a stream in several threads must serialize
 //! those uses itself. Standard input and output count as one stream here, as reading the former
@@ -37,6 +53,7 @@ use ::sysapi::{
     errno::{
         __errno_location,
         EBADF,
+        EINVAL,
     },
     ffi::{
         c_int,
@@ -53,7 +70,7 @@ use ::sysapi::{
 // Constants
 //==================================================================================================
 
-/// Buffering mode of a stream whose first write did not pick one yet.
+/// Buffering mode of a stream whose first read or write did not pick one yet.
 pub(crate) const MODE_UNSET: c_int = -1;
 
 /// Size of the buffers that the library allocates.
@@ -70,6 +87,8 @@ extern "C" {
     fn isatty(fd: c_int) -> c_int;
     #[cfg_attr(target_os = "windows", link_name = "_lseeki64")]
     fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t;
+    #[cfg_attr(target_os = "windows", link_name = "_read")]
+    fn read(fd: c_int, buf: *mut c_void, count: c_size_t) -> c_ssize_t;
     #[cfg_attr(target_os = "windows", link_name = "_write")]
     fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
 }
@@ -140,7 +159,8 @@ unsafe fn prepare(stream: *mut FILE) -> Option<(*mut u8, usize)> {
 ///
 /// # Safety
 ///
-/// `stream` must be a valid stream. Its pending output is lost, so callers write it out first.
+/// `stream` must be a valid stream. Its pending output and the input that it read ahead are lost,
+/// so callers write out the former and give back the latter first.
 pub(crate) unsafe fn release(stream: *mut FILE) {
     unsafe {
         if (*stream).owns_buf != 0 && !(*stream).buf.is_null() {
@@ -150,6 +170,8 @@ pub(crate) unsafe fn release(stream: *mut FILE) {
         (*stream).buf_size = 0;
         (*stream).owns_buf = 0;
         (*stream).wlen = 0;
+        (*stream).rpos = 0;
+        (*stream).rend = 0;
     }
 }
 
@@ -257,7 +279,9 @@ unsafe fn put(
 ///
 /// The bytes go through the buffer of the stream, unless it is unbuffered, and a line-buffered
 /// stream, which cannot look for the ends of lines in them, writes them at once. A stream opened
-/// for reading only fails, with `errno` set to `EBADF`.
+/// for reading only fails, with `errno` set to `EBADF`. Any other stream first discards the input
+/// that it read ahead and its pushed-back byte, after it gives them back to a descriptor that can
+/// seek, so that the bytes land at the position of the stream.
 ///
 /// # Returns
 ///
@@ -321,6 +345,11 @@ unsafe fn write_lines(
             *__errno_location() = EBADF;
             return Err(0);
         }
+        // A descriptor that cannot seek, such as a terminal, still loses the input read ahead, as
+        // on musl: the buffer holds either input or output.
+        if !give_back(stream) {
+            discard_input(stream);
+        }
         let Some((buf, size)) = prepare(stream) else {
             let written: usize = write_fd(stream, data, len);
             return if written == len { Ok(()) } else { Err(written) };
@@ -337,7 +366,7 @@ unsafe fn write_lines(
 }
 
 //==================================================================================================
-// Input and Positioning
+// Input
 //==================================================================================================
 
 /// Readies `stream` for reading from its descriptor, by writing its pending output. If `stream` is
@@ -348,7 +377,7 @@ unsafe fn write_lines(
 /// # Safety
 ///
 /// `stream` must be a valid stream.
-pub(crate) unsafe fn begin_input(stream: *mut FILE) -> bool {
+unsafe fn begin_input(stream: *mut FILE) -> bool {
     unsafe {
         if (*stream).wlen > 0 && !flush_output(stream) {
             return false;
@@ -360,6 +389,180 @@ pub(crate) unsafe fn begin_input(stream: *mut FILE) -> bool {
         true
     }
 }
+
+/// Reads up to `len` bytes from the descriptor of `stream` to `dst`, with a single `read()`. End
+/// of file sets the end-of-file indicator of the stream, and an error its error indicator. Returns
+/// the number of bytes read, which is zero in both cases.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream, and `dst` must be valid for writes of `len` bytes.
+unsafe fn read_fd(stream: *mut FILE, dst: *mut u8, len: usize) -> usize {
+    let ret: c_ssize_t = unsafe { read((*stream).fd, dst.cast::<c_void>(), len as c_size_t) };
+    if ret < 0 {
+        unsafe { (*stream).error = 1 };
+        0
+    } else if ret == 0 {
+        unsafe { (*stream).eof = 1 };
+        0
+    } else {
+        (ret as usize).min(len)
+    }
+}
+
+/// Moves up to `len` bytes of the input that `stream` read ahead to `dst`. Returns the number of
+/// bytes moved.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream, and `dst` must be valid for writes of `len` bytes.
+unsafe fn take(stream: *mut FILE, dst: *mut u8, len: usize) -> usize {
+    unsafe {
+        let count: usize = read_ahead(stream).min(len);
+        if count > 0 {
+            ptr::copy_nonoverlapping((*stream).buf.add((*stream).rpos), dst, count);
+            (*stream).rpos += count;
+        }
+        count
+    }
+}
+
+/// Returns the number of bytes of input that `stream` read ahead and that were not read from it.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream.
+pub(crate) unsafe fn read_ahead(stream: *mut FILE) -> usize {
+    unsafe { (*stream).rend.saturating_sub((*stream).rpos) }
+}
+
+/// Returns the number of bytes that `stream` holds for its next reads: the input that it read
+/// ahead, and its pushed-back byte.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream.
+pub(crate) unsafe fn unread(stream: *mut FILE) -> usize {
+    unsafe { read_ahead(stream) + usize::from((*stream).ungetc_buf != EOF) }
+}
+
+/// Discards the input that `stream` read ahead and its pushed-back byte.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream.
+pub(crate) unsafe fn discard_input(stream: *mut FILE) {
+    unsafe {
+        (*stream).rpos = 0;
+        (*stream).rend = 0;
+        (*stream).ungetc_buf = EOF;
+    }
+}
+
+/// Gives back the input that `stream` read ahead and its pushed-back byte, by moving the descriptor
+/// offset back to the position of the stream, and discards them, unless the descriptor cannot seek,
+/// such as a pipe or a terminal. Leaves `errno` unchanged. Returns `false` if the stream still
+/// holds such input.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream.
+unsafe fn give_back(stream: *mut FILE) -> bool {
+    unsafe {
+        let count: usize = unread(stream);
+        if count > 0 {
+            let saved_errno: c_int = *__errno_location();
+            let moved: bool = lseek((*stream).fd, -(count as off_t), SEEK_CUR) >= 0;
+            *__errno_location() = saved_errno;
+            if !moved {
+                return false;
+            }
+        }
+        discard_input(stream);
+        true
+    }
+}
+
+///
+/// # Description
+///
+/// Reads the next byte of `stream`, after its pushed-back byte, which the caller returns first:
+/// from the input that the stream read ahead, or else from its descriptor, as [`read_bytes()`]
+/// does.
+///
+/// # Returns
+///
+/// The byte, as an `unsigned char` converted to `c_int`, or `EOF` at end of file or on error, which
+/// set the end-of-file or the error indicator of the stream.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream.
+///
+pub(crate) unsafe fn read_byte(stream: *mut FILE) -> c_int {
+    unsafe {
+        if (*stream).rpos < (*stream).rend {
+            let byte: u8 = (*stream).buf.add((*stream).rpos).read();
+            (*stream).rpos += 1;
+            return c_int::from(byte);
+        }
+        let mut byte: u8 = 0;
+        if read_bytes(stream, &raw mut byte, 1) == 1 {
+            c_int::from(byte)
+        } else {
+            EOF
+        }
+    }
+}
+
+///
+/// # Description
+///
+/// Reads `len` bytes of `stream` to `dst`, after its pushed-back byte, which the caller reads
+/// first: the input that the stream read ahead, and then more from its descriptor, once it wrote
+/// its pending output. A buffered stream refills its buffer with a single `read()` of its capacity,
+/// so that it does not wait for more input than is available on a pipe or a terminal, unless the
+/// rest of the request is at least as large as the buffer: that part, like any read of an
+/// unbuffered stream, goes straight to `dst`.
+///
+/// # Returns
+///
+/// The number of bytes read, which is less than `len` only at end of file or on error, which set
+/// the end-of-file or the error indicator of the stream.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream, and `dst` must be valid for writes of `len` bytes, which may be
+/// uninitialized: they are written, but never read.
+///
+pub(crate) unsafe fn read_bytes(stream: *mut FILE, dst: *mut u8, len: usize) -> usize {
+    unsafe {
+        let mut done: usize = take(stream, dst, len);
+        while done < len {
+            if !begin_input(stream) {
+                break;
+            }
+            let remaining: usize = len - done;
+            let count: usize = match prepare(stream) {
+                Some((buf, size)) if remaining < size => {
+                    (*stream).rpos = 0;
+                    (*stream).rend = read_fd(stream, buf, size);
+                    take(stream, dst.add(done), remaining)
+                },
+                _ => read_fd(stream, dst.add(done), remaining),
+            };
+            if count == 0 {
+                break;
+            }
+            done += count;
+        }
+        done
+    }
+}
+
+//==================================================================================================
+// Positioning
+//==================================================================================================
 
 ///
 /// # Description
@@ -394,8 +597,8 @@ pub(crate) unsafe fn seek(stream: *mut FILE, offset: off_t, whence: c_int) -> of
 ///
 /// # Description
 ///
-/// Returns the position of `stream`: the offset of its descriptor, minus its pushed-back byte,
-/// which was read from the descriptor.
+/// Returns the position of `stream`: the offset of its descriptor, minus the input that it read
+/// ahead and its pushed-back byte, which were read from the descriptor, but not from the stream.
 ///
 /// # Parameters
 ///
@@ -420,12 +623,24 @@ pub(crate) unsafe fn position(stream: *mut FILE) -> off_t {
     if offset < 0 {
         return -1;
     }
-    offset - off_t::from(unsafe { (*stream).ungetc_buf } != EOF)
+    let position: off_t = offset - unsafe { unread(stream) } as off_t;
+    // As on glibc, a negative position fails with `EINVAL`: it is unspecified once a byte is pushed
+    // back at the start of a file, and lost if the descriptor moved behind the back of the stream.
+    if position < 0 {
+        unsafe {
+            (*stream).error = 1;
+            *__errno_location() = EINVAL;
+        }
+        return -1;
+    }
+    position
 }
 
 /// Synchronizes `stream` with its descriptor, as `fflush()` does: writes its pending output, and
-/// gives back its pushed-back byte, by moving the descriptor offset back to the position of the
-/// stream, if the descriptor can seek. Returns `EOF` if writing the pending output failed.
+/// gives back the input that it read ahead and its pushed-back byte, so that the descriptor offset
+/// is the position of the stream. A descriptor that cannot seek, such as a pipe or a terminal,
+/// cannot take that input back, which the stream then keeps, as glibc does. Returns `EOF` if
+/// writing the pending output failed.
 ///
 /// # Safety
 ///
@@ -435,13 +650,7 @@ pub(crate) unsafe fn sync(stream: *mut FILE) -> c_int {
         if (*stream).wlen > 0 && !flush_output(stream) {
             return EOF;
         }
-        if (*stream).ungetc_buf != EOF {
-            let saved_errno: c_int = *__errno_location();
-            if lseek((*stream).fd, -1, SEEK_CUR) >= 0 {
-                (*stream).ungetc_buf = EOF;
-            }
-            *__errno_location() = saved_errno;
-        }
+        let _ = give_back(stream);
         0
     }
 }
