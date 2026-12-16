@@ -46,6 +46,13 @@ struct _IO_FILE {
     int error;             /**< Error indicator.                           */
     int ungetc_buf;        /**< Push-back character buffer.                */
     int orientation;       /**< 0 unoriented, >0 wide, <0 byte.            */
+    int mode;              /**< Buffering mode (-1 until the first write). */
+    int owns_buf;          /**< Whether the library allocated the buffer.  */
+    int no_writes;         /**< Whether the stream is read-only.           */
+    unsigned char *buf;    /**< Stream buffer, or NULL.                    */
+    size_t buf_size;       /**< Size of the stream buffer.                 */
+    size_t wlen;           /**< Length of buffered output.                 */
+    struct _IO_FILE *next; /**< Next open stream.                          */
 };'''
 
 [[rust_constants]]
@@ -191,7 +198,7 @@ extern FILE *tmpfile(void);
 extern int sscanf(const char *s, const char *format, ...);
 extern int vsscanf(const char *s, const char *format, __builtin_va_list ap);
 
-/* Stream buffering modes (Nanvix streams are unbuffered). */
+/* Stream buffering modes. */
 #define _IOFBF 0
 #define _IOLBF 1
 #define _IONBF 2

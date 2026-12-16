@@ -1635,6 +1635,7 @@ dependencies = [
 name = "libc_stdio"
 version = "0.24.323"
 dependencies = [
+ "spin",
  "sysapi",
 ]
 

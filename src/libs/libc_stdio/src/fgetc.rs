@@ -5,7 +5,10 @@
 // Imports
 //==================================================================================================
 
-use crate::streams::FILE;
+use crate::{
+    buffer,
+    streams::FILE,
+};
 use ::sysapi::{
     ffi::{
         c_int,
@@ -27,7 +30,8 @@ use ::sysapi::{
 /// Reads the next character from the given file stream and returns it as an `unsigned char` cast
 /// to [`c_int`], or `EOF` (`-1`) on end-of-file or error. If a character was pushed back via
 /// [`crate::ungetc::ungetc`], it is returned first. Once EOF is reached, no more input is read until
-/// the end-of-file indicator is cleared.
+/// the end-of-file indicator is cleared. Before reading from its file descriptor, the stream writes
+/// its pending output, and standard input also that of line-buffered standard output.
 ///
 /// # Parameters
 ///
@@ -66,6 +70,11 @@ pub unsafe extern "C" fn fgetc(stream: *mut FILE) -> c_int {
     }
 
     if (*stream).eof != 0 {
+        return -1;
+    }
+
+    // SAFETY: stream is a valid FILE.
+    if !unsafe { buffer::begin_input(stream) } {
         return -1;
     }
 

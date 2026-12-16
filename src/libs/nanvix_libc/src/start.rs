@@ -159,6 +159,12 @@ pub unsafe extern "C" fn __nanvix_libc_start_main(argp: *mut c_char, envp: *mut 
     // archive in the final link may depend on `sysalloc`.
     runtime_init();
 
+    // `exit()` flushes the stdio streams through a hook, because `libc_stdlib` does not depend on
+    // `libc_stdio`: guests that do not use streams link the former only. Register it before any
+    // constructor runs, as a constructor may call `exit()`.
+    #[cfg(feature = "staticlib")]
+    ::libc_stdlib::set_stdio_exit_hook(::libc_stdio::fflush::flush_at_exit);
+
     // Parse the kernel-supplied argv / envp blobs.  Now safe because
     // the heap is up.
     //
@@ -275,6 +281,14 @@ pub unsafe extern "C" fn __nanvix_libc_start_main(argp: *mut c_char, envp: *mut 
     // must too. A no-op for executables with no shared-library dependencies.
     unsafe {
         ::syscall::dlfcn::dlfini_executable();
+    }
+
+    // Flush the stdio streams last, as `exit()` does after the `atexit()` handlers, so that the
+    // output of every handler and destructor reaches its file. The streams are buffered on the
+    // heap, so this must happen before `runtime_cleanup` tears it down.
+    #[cfg(feature = "staticlib")]
+    unsafe {
+        ::libc_stdio::fflush::flush_at_exit();
     }
 
     // Tear down the runtime.  `argv` / `env` are leaked above (see the
