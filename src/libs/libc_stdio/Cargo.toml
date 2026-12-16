@@ -13,6 +13,7 @@ homepage.workspace = true
 crate-type = ["lib"]
 
 [dependencies]
+spin = { workspace = true, features = ["spin_mutex"] }
 sysapi = { workspace = true }
 
 [features]

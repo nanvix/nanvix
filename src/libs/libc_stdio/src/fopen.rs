@@ -5,7 +5,10 @@
 // Imports
 //==================================================================================================
 
-use crate::streams::FILE;
+use crate::streams::{
+    self,
+    FILE,
+};
 use ::sysapi::{
     fcntl::{
         file_access_mode::{
@@ -104,8 +107,13 @@ pub unsafe extern "C" fn fopen(pathname: *const c_char, mode: *const c_char) -> 
     }
 
     let file: *mut FILE = ptr.cast::<FILE>();
-    // SAFETY: `file` points to freshly allocated memory of the size of a FILE.
-    unsafe { file.write(FILE::new(fd)) };
+    // SAFETY: `file` points to freshly allocated memory of the size of a FILE, and fclose() removes
+    // it from the list of open streams before it frees it.
+    unsafe {
+        file.write(FILE::new(fd));
+        (*file).no_writes = c_int::from(first == b'r' && !has_plus);
+        streams::register(file);
+    }
 
     file
 }

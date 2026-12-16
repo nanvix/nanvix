@@ -5,7 +5,10 @@
 // Imports
 //==================================================================================================
 
-use crate::streams::FILE;
+use crate::{
+    buffer,
+    streams::FILE,
+};
 use ::sysapi::{
     ffi::{
         c_int,
@@ -83,7 +86,10 @@ pub unsafe extern "C" fn fread(
         offset = 1;
     }
 
-    if offset < total {
+    // Before reading from the descriptor, write the pending output of the stream, and, for standard
+    // input, that of line-buffered standard output.
+    // SAFETY: stream is a valid FILE.
+    if offset < total && unsafe { buffer::begin_input(stream) } {
         let fd: c_int = (*stream).fd;
         // Loop until the request is satisfied: a single `read` may return fewer
         // bytes than requested without being at end-of-file, and `fread` must

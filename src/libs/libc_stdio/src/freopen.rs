@@ -5,7 +5,13 @@
 // Imports
 //==================================================================================================
 
-use crate::streams::FILE;
+use crate::{
+    buffer::{
+        self,
+        MODE_UNSET,
+    },
+    streams::FILE,
+};
 use ::sysapi::{
     fcntl::{
         file_access_mode::{
@@ -97,9 +103,11 @@ pub unsafe extern "C" fn freopen(
         _ => return core::ptr::null_mut(),
     };
 
-    // Flush any pending output before detaching from the old file.
+    // Flush any pending output, and give back a pushed-back byte, before detaching from the old
+    // file. The new mode tells whether the stream can write.
     // SAFETY: stream is a valid FILE pointer.
-    unsafe { crate::fflush::fflush(stream) };
+    unsafe { buffer::sync(stream) };
+    (*stream).no_writes = c_int::from(first == b'r' && !has_plus);
 
     // With no pathname, leave the stream attached to its current descriptor.
     if pathname.is_null() {
@@ -132,11 +140,15 @@ pub unsafe extern "C" fn freopen(
         unsafe { close(newfd) };
     }
 
-    // Reset the stream's status indicators for the new file.
+    // Reset the stream's status indicators and buffer for the new file, whose first write picks the
+    // buffering mode of the stream again.
     (*stream).eof = 0;
     (*stream).error = 0;
     (*stream).ungetc_buf = -1;
     (*stream).orientation = 0;
+    // SAFETY: stream is a valid FILE pointer.
+    unsafe { buffer::release(stream) };
+    (*stream).mode = MODE_UNSET;
 
     stream
 }

@@ -9,6 +9,7 @@
 
 #include <assert.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,8 @@
 //==================================================================================================
 
 extern void test_scanners(void);
+extern void test_buffering(void);
+extern bool test_return_from_main(void);
 
 // Calls vdprintf() with a freshly built variable argument list.
 static int call_vdprintf(int fd, const char *format, ...)
@@ -136,6 +139,12 @@ int main(int argc, const char *argv[])
     test_descriptor_and_line_io();
     test_freopen();
     test_scanners();
+    test_buffering();
+
+    // A child returns from main() with buffered output, which the C runtime must flush.
+    if (test_return_from_main()) {
+        return (0);
+    }
 
     // Write magic string to signal that the test passed.
     {

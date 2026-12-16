@@ -5,9 +5,12 @@
 // Imports
 //==================================================================================================
 
-use crate::streams::{
-    self,
-    FILE,
+use crate::{
+    buffer,
+    streams::{
+        self,
+        FILE,
+    },
 };
 use ::sysapi::ffi::{
     c_int,
@@ -22,8 +25,8 @@ use ::sysapi::ffi::{
 /// # Description
 ///
 /// Flushes and closes the stream associated with `stream`. The underlying file descriptor is
-/// closed and the [`FILE`] memory is freed. Standard streams (stdin, stdout, stderr) are not
-/// closed or freed.
+/// closed, and the [`FILE`] memory and the buffer that the library allocated for it are freed.
+/// Standard streams (stdin, stdout, stderr) are flushed, but not closed or freed.
 ///
 /// # Parameters
 ///
@@ -54,21 +57,32 @@ pub unsafe extern "C" fn fclose(stream: *mut FILE) -> c_int {
         return -1;
     }
 
+    // SAFETY: stream is a valid FILE.
+    let mut result: c_int = unsafe { buffer::sync(stream) };
+
     // Do not close or free the standard streams.
     if streams::is_standard(stream) {
-        return 0;
+        return result;
     }
 
+    // Close the descriptor before leaving the list of open streams, as musl does: fflush(NULL) may
+    // hold the lock of the list while it waits for the reader of a pipe to close. Drop the output
+    // that could not be written first, so that fflush(NULL) skips the stream.
     let fd: c_int = (*stream).fd;
-    let mut result: c_int = 0;
+    (*stream).wlen = 0;
 
     // SAFETY: fd is a valid open file descriptor.
     if unsafe { close(fd) } != 0 {
         result = -1;
     }
 
-    // SAFETY: stream was allocated by malloc in fopen.
-    unsafe { free(stream.cast::<c_void>()) };
+    // SAFETY: stream is a valid FILE, and it and its buffer, if the library allocated it, were
+    // allocated by malloc.
+    unsafe {
+        streams::unregister(stream);
+        buffer::release(stream);
+        free(stream.cast::<c_void>());
+    }
 
     result
 }

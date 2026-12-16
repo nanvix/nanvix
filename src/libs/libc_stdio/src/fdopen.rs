@@ -5,7 +5,10 @@
 // Imports
 //==================================================================================================
 
-use crate::streams::FILE;
+use crate::streams::{
+    self,
+    FILE,
+};
 use ::sysapi::{
     ffi::{
         c_char,
@@ -25,7 +28,7 @@ use ::sysapi::{
 /// Associates a stream with the already-open file descriptor `fd`. The `mode` string must be
 /// compatible with the mode the descriptor was opened with; it is validated for a recognized
 /// first character but otherwise advisory, since a [`FILE`] in this library is a thin wrapper
-/// around the descriptor.
+/// around the descriptor. A stream for reading only (`"r"` without `"+"`) fails every write.
 ///
 /// # Parameters
 ///
@@ -62,6 +65,9 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut FILE {
         b'r' | b'w' | b'a' => {},
         _ => return core::ptr::null_mut(),
     }
+    let second: u8 = *mode.add(1) as u8;
+    let has_plus: bool = second == b'+' || (second != 0 && *mode.add(2) as u8 == b'+');
+    let no_writes: c_int = c_int::from(*mode as u8 == b'r' && !has_plus);
 
     // SAFETY: allocating memory for a FILE struct.
     let ptr: *mut c_void = unsafe { malloc(core::mem::size_of::<FILE>() as c_size_t) };
@@ -70,8 +76,13 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut FILE {
     }
 
     let file: *mut FILE = ptr.cast::<FILE>();
-    // SAFETY: `file` points to freshly allocated memory of the size of a FILE.
-    unsafe { file.write(FILE::new(fd)) };
+    // SAFETY: `file` points to freshly allocated memory of the size of a FILE, and fclose() removes
+    // it from the list of open streams before it frees it.
+    unsafe {
+        file.write(FILE::new(fd));
+        (*file).no_writes = no_writes;
+        streams::register(file);
+    }
 
     file
 }

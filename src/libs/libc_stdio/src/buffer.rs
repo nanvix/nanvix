@@ -4,17 +4,40 @@
 //! Stream I/O: every function that writes to a stream goes through [`write_bytes()`] or
 //! [`write_text()`], and every function that moves or reports the position of a stream goes through
 //! [`seek()`].
+//!
+//! The first write to a stream picks its buffering mode, unless `setvbuf()` picked one before:
+//! standard error is unbuffered, a stream on a terminal is line buffered, and any other stream is
+//! fully buffered. Input is not buffered, and reading from a stream first writes its pending
+//! output.
+//!
+//! Streams are single-threaded: a program that uses a stream in several threads must serialize
+//! those uses itself. Standard input and output count as one stream here, as reading the former
+//! writes the latter.
 
 //==================================================================================================
 // Imports
 //==================================================================================================
 
 use crate::{
-    streams::FILE,
+    streams::{
+        stderr,
+        stdin,
+        stdout,
+        FILE,
+    },
+    _IOFBF,
+    _IOLBF,
+    _IONBF,
+    BUFSIZ,
     EOF,
     SEEK_CUR,
 };
+use ::core::ptr;
 use ::sysapi::{
+    errno::{
+        __errno_location,
+        EBADF,
+    },
     ffi::{
         c_int,
         c_void,
@@ -27,10 +50,24 @@ use ::sysapi::{
 };
 
 //==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Buffering mode of a stream whose first write did not pick one yet.
+pub(crate) const MODE_UNSET: c_int = -1;
+
+/// Size of the buffers that the library allocates.
+const DEFAULT_BUFFER_SIZE: usize = BUFSIZ as usize;
+
+//==================================================================================================
 // External Functions
 //==================================================================================================
 
 extern "C" {
+    fn malloc(size: c_size_t) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+    #[cfg_attr(target_os = "windows", link_name = "_isatty")]
+    fn isatty(fd: c_int) -> c_int;
     #[cfg_attr(target_os = "windows", link_name = "_lseeki64")]
     fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t;
     #[cfg_attr(target_os = "windows", link_name = "_write")]
@@ -38,7 +75,86 @@ extern "C" {
 }
 
 //==================================================================================================
-// Standalone Functions
+// Buffer Management
+//==================================================================================================
+
+/// Picks the default buffering mode of `stream`. ISO C requires standard error not to be fully
+/// buffered, and standard input and output to be fully buffered only if they do not refer to an
+/// interactive device. As on glibc, the latter rule applies to every other stream.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream.
+unsafe fn default_mode(stream: *mut FILE) -> c_int {
+    if ptr::eq(stream, unsafe { stderr() }) {
+        return _IONBF;
+    }
+    // `isatty()` sets `errno` for a descriptor that is not a terminal, which is no error here.
+    let saved_errno: c_int = unsafe { *__errno_location() };
+    let interactive: bool = unsafe { isatty((*stream).fd) } == 1;
+    unsafe { *__errno_location() = saved_errno };
+    if interactive {
+        _IOLBF
+    } else {
+        _IOFBF
+    }
+}
+
+/// Picks the buffering mode of `stream` and allocates its buffer, unless this was done already. A
+/// stream whose buffer cannot be allocated becomes unbuffered. Returns the buffer and its
+/// capacity, or `None` if the stream is unbuffered.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream.
+unsafe fn prepare(stream: *mut FILE) -> Option<(*mut u8, usize)> {
+    unsafe {
+        if (*stream).mode == MODE_UNSET {
+            (*stream).mode = default_mode(stream);
+        }
+        if (*stream).mode == _IONBF {
+            return None;
+        }
+        if (*stream).buf.is_null() {
+            let size: usize = match (*stream).buf_size {
+                0 => DEFAULT_BUFFER_SIZE,
+                size => size,
+            };
+            let buf: *mut u8 = malloc(size as c_size_t).cast::<u8>();
+            if buf.is_null() {
+                (*stream).mode = _IONBF;
+                return None;
+            }
+            (*stream).buf = buf;
+            (*stream).buf_size = size;
+            (*stream).owns_buf = 1;
+        }
+        match (*stream).buf_size {
+            0 => None,
+            size => Some(((*stream).buf, size)),
+        }
+    }
+}
+
+/// Releases the buffer of `stream`, if the library allocated it, and discards its content.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream. Its pending output is lost, so callers write it out first.
+pub(crate) unsafe fn release(stream: *mut FILE) {
+    unsafe {
+        if (*stream).owns_buf != 0 && !(*stream).buf.is_null() {
+            free((*stream).buf.cast::<c_void>());
+        }
+        (*stream).buf = ptr::null_mut();
+        (*stream).buf_size = 0;
+        (*stream).owns_buf = 0;
+        (*stream).wlen = 0;
+    }
+}
+
+//==================================================================================================
+// Output
 //==================================================================================================
 
 ///
@@ -73,12 +189,75 @@ unsafe fn write_fd(stream: *mut FILE, data: *const u8, len: usize) -> usize {
     written
 }
 
+/// Writes the pending output of `stream` to its descriptor. Returns `false` on error, with the
+/// error indicator set and the bytes that were not written left in the buffer.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream.
+pub(crate) unsafe fn flush_output(stream: *mut FILE) -> bool {
+    unsafe {
+        let buf: *mut u8 = (*stream).buf;
+        let len: usize = (*stream).wlen.min((*stream).buf_size);
+        if buf.is_null() || len == 0 {
+            (*stream).wlen = 0;
+            return true;
+        }
+        let written: usize = write_fd(stream, buf, len);
+        if written < len {
+            ptr::copy(buf.add(written), buf, len - written);
+            (*stream).wlen = len - written;
+            return false;
+        }
+        (*stream).wlen = 0;
+        true
+    }
+}
+
+/// Appends the `len` bytes at `data` to the pending output of `stream`, whose buffer is `buf`, of
+/// `size` bytes. The pending output is written first if they do not fit, and they are written
+/// directly if they do not fit in the buffer at all. On error, returns the number of these bytes
+/// that were buffered or written.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream whose buffer is `buf`, of `size` bytes, and `data` must be valid
+/// for reads of `len` bytes.
+unsafe fn put(
+    stream: *mut FILE,
+    buf: *mut u8,
+    size: usize,
+    data: *const u8,
+    len: usize,
+) -> Result<(), usize> {
+    unsafe {
+        let mut pending: usize = (*stream).wlen.min(size);
+        if len > size - pending {
+            if !flush_output(stream) {
+                return Err(0);
+            }
+            pending = 0;
+            if len >= size {
+                let written: usize = write_fd(stream, data, len);
+                return if written == len { Ok(()) } else { Err(written) };
+            }
+        }
+        ptr::copy_nonoverlapping(data, buf.add(pending), len);
+        (*stream).wlen = pending + len;
+        Ok(())
+    }
+}
+
 ///
 /// # Description
 ///
 /// Writes the `len` bytes at `data` to `stream`. The bytes are opaque: they are written, but never
 /// read, as they may include uninitialized padding, such as those of the objects that `fwrite()`
 /// writes.
+///
+/// The bytes go through the buffer of the stream, unless it is unbuffered, and a line-buffered
+/// stream, which cannot look for the ends of lines in them, writes them at once. A stream opened
+/// for reading only fails, with `errno` set to `EBADF`.
 ///
 /// # Returns
 ///
@@ -94,19 +273,15 @@ pub(crate) unsafe fn write_bytes(
     data: *const u8,
     len: usize,
 ) -> Result<(), usize> {
-    let written: usize = unsafe { write_fd(stream, data, len) };
-    if written == len {
-        Ok(())
-    } else {
-        Err(written)
-    }
+    unsafe { write_lines(stream, data, len, len) }
 }
 
 ///
 /// # Description
 ///
 /// Writes `text` to `stream`, as [`write_bytes()`] does. Unlike those of [`write_bytes()`], the
-/// bytes of `text` are initialized, such as those of a string, so that the stream may read them.
+/// bytes of `text` are initialized, such as those of a string, so that the stream may read them: a
+/// line-buffered stream writes the complete lines of `text` at once, and keeps the rest.
 ///
 /// # Returns
 ///
@@ -117,13 +292,79 @@ pub(crate) unsafe fn write_bytes(
 /// `stream` must be a valid stream.
 ///
 pub(crate) unsafe fn write_text(stream: *mut FILE, text: &[u8]) -> Result<(), usize> {
-    unsafe { write_bytes(stream, text.as_ptr(), text.len()) }
+    let lines: usize = text
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |index| index + 1);
+    unsafe { write_lines(stream, text.as_ptr(), text.len(), lines) }
+}
+
+/// Writes the `len` bytes at `data` to `stream`, as [`write_bytes()`] does, except that a
+/// line-buffered stream writes only the first `lines` of them at once.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream, and `data` must be valid for reads of `len` bytes.
+unsafe fn write_lines(
+    stream: *mut FILE,
+    data: *const u8,
+    len: usize,
+    lines: usize,
+) -> Result<(), usize> {
+    if len == 0 {
+        return Ok(());
+    }
+    unsafe {
+        // Fail before buffering anything, as the error would otherwise show up at the next flush.
+        if (*stream).no_writes != 0 {
+            (*stream).error = 1;
+            *__errno_location() = EBADF;
+            return Err(0);
+        }
+        let Some((buf, size)) = prepare(stream) else {
+            let written: usize = write_fd(stream, data, len);
+            return if written == len { Ok(()) } else { Err(written) };
+        };
+        let head: usize = if (*stream).mode == _IOLBF { lines } else { 0 };
+        if head > 0 {
+            put(stream, buf, size, data, head)?;
+            if !flush_output(stream) {
+                return Err(head);
+            }
+        }
+        put(stream, buf, size, data.add(head), len - head).map_err(|written| head + written)
+    }
+}
+
+//==================================================================================================
+// Input and Positioning
+//==================================================================================================
+
+/// Readies `stream` for reading from its descriptor, by writing its pending output. If `stream` is
+/// standard input, it also writes the pending output of line-buffered standard output, as glibc
+/// does, so that a prompt shows up before the program waits for its answer. Returns `false` if
+/// writing the output of `stream` failed.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream.
+pub(crate) unsafe fn begin_input(stream: *mut FILE) -> bool {
+    unsafe {
+        if (*stream).wlen > 0 && !flush_output(stream) {
+            return false;
+        }
+        let output: *mut FILE = stdout();
+        if ptr::eq(stream, stdin()) && (*output).mode == _IOLBF && (*output).wlen > 0 {
+            let _ = flush_output(output);
+        }
+        true
+    }
 }
 
 ///
 /// # Description
 ///
-/// Moves the descriptor offset of `stream`.
+/// Moves the descriptor offset of `stream`, after writing its pending output.
 ///
 /// # Parameters
 ///
@@ -140,6 +381,9 @@ pub(crate) unsafe fn write_text(stream: *mut FILE, text: &[u8]) -> Result<(), us
 /// `stream` must be a valid stream.
 ///
 pub(crate) unsafe fn seek(stream: *mut FILE, offset: off_t, whence: c_int) -> off_t {
+    if unsafe { (*stream).wlen } > 0 && !unsafe { flush_output(stream) } {
+        return -1;
+    }
     let ret: off_t = unsafe { lseek((*stream).fd, offset, whence) };
     if ret < 0 {
         unsafe { (*stream).error = 1 };
@@ -166,9 +410,38 @@ pub(crate) unsafe fn seek(stream: *mut FILE, offset: off_t, whence: c_int) -> of
 /// `stream` must be a valid stream.
 ///
 pub(crate) unsafe fn position(stream: *mut FILE) -> off_t {
+    // A descriptor that cannot seek, such as a pipe, fails before the stream writes its pending
+    // output, which could block.
+    if unsafe { (*stream).wlen > 0 && lseek((*stream).fd, 0, SEEK_CUR) < 0 } {
+        unsafe { (*stream).error = 1 };
+        return -1;
+    }
     let offset: off_t = unsafe { seek(stream, 0, SEEK_CUR) };
     if offset < 0 {
         return -1;
     }
     offset - off_t::from(unsafe { (*stream).ungetc_buf } != EOF)
+}
+
+/// Synchronizes `stream` with its descriptor, as `fflush()` does: writes its pending output, and
+/// gives back its pushed-back byte, by moving the descriptor offset back to the position of the
+/// stream, if the descriptor can seek. Returns `EOF` if writing the pending output failed.
+///
+/// # Safety
+///
+/// `stream` must be a valid stream.
+pub(crate) unsafe fn sync(stream: *mut FILE) -> c_int {
+    unsafe {
+        if (*stream).wlen > 0 && !flush_output(stream) {
+            return EOF;
+        }
+        if (*stream).ungetc_buf != EOF {
+            let saved_errno: c_int = *__errno_location();
+            if lseek((*stream).fd, -1, SEEK_CUR) >= 0 {
+                (*stream).ungetc_buf = EOF;
+            }
+            *__errno_location() = saved_errno;
+        }
+        0
+    }
 }

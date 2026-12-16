@@ -5,6 +5,7 @@
 // Imports
 //==================================================================================================
 
+use ::spin::Once;
 use ::sysapi::ffi::c_int;
 
 //==================================================================================================
@@ -16,19 +17,38 @@ extern "C" {
 }
 
 //==================================================================================================
+// Global State
+//==================================================================================================
+
+/// Function that flushes the standard I/O streams at process exit, if one was registered.
+static STDIO_EXIT_HOOK: Once<unsafe fn()> = Once::new();
+
+//==================================================================================================
 // Standalone Functions
 //==================================================================================================
 
 ///
 /// # Description
 ///
-/// Terminates the calling process. Registered `atexit` handlers are called in reverse order
-/// before the process exits.
+/// Registers the function that [`exit()`] calls to flush the standard I/O streams, once the
+/// `atexit` handlers ran. This library does not depend on the standard I/O library, which guests
+/// that do not use streams do not link, so the C runtime registers this function when it starts a
+/// process that links both. Only the first registration takes effect.
 ///
-/// POSIX also requires `exit()` to flush all open streams with unwritten buffered data and close
-/// their file descriptors before terminating. That flush is not performed here: `libc_stdio` is
-/// currently unbuffered (so there is no buffered state to lose), and `libc_stdlib` is linked by
-/// guests that do not link `libc_stdio`, so referencing `fflush` directly would break their link.
+/// # Parameters
+///
+/// - `hook`: Function that flushes the standard I/O streams.
+///
+pub fn set_stdio_exit_hook(hook: unsafe fn()) {
+    STDIO_EXIT_HOOK.call_once(|| hook);
+}
+
+///
+/// # Description
+///
+/// Terminates the calling process. Registered `atexit` handlers are called in reverse order, then
+/// the output of all open streams is flushed, through the hook that the C runtime registered with
+/// [`set_stdio_exit_hook()`], before the process exits.
 ///
 /// # Parameters
 ///
@@ -45,8 +65,9 @@ extern "C" {
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn exit(status: c_int) -> ! {
     crate::atexit::call_atexit_handlers();
-    // TODO (#2631): flush and close open stdio streams once `libc_stdio` supports buffering,
-    // without creating a hard `libc_stdlib -> libc_stdio` link dependency for non-stdio guests.
+    if let Some(flush_streams) = STDIO_EXIT_HOOK.get() {
+        flush_streams();
+    }
     _exit(status)
 }
 

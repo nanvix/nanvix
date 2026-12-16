@@ -181,6 +181,7 @@ pub use div_fn::{
 pub use exit::{
     _Exit,
     exit,
+    set_stdio_exit_hook,
 };
 pub use free::free;
 pub use getenv::getenv;
