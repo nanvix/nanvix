@@ -8,6 +8,7 @@ use ::sys::error::Error;
 //==================================================================================================
 
 mod inet;
+mod pull_timeout;
 
 //==================================================================================================
 // Standalone Functions
@@ -16,5 +17,6 @@ mod inet;
 /// Runs every network socket test.
 pub fn run_all() -> Result<(), Error> {
     inet::run()?;
+    pull_timeout::run()?;
     Ok(())
 }

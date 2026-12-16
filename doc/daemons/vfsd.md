@@ -258,6 +258,12 @@ Direct host-I/O and socket transfers carry the request ID through `GuestSgBulkHe
 arriving bulk frame by source PID, source TID, and request ID instead of assuming frame adjacency.
 Ordinary unmatched metadata expires after five seconds; counted console polls are trusted VFSD
 traffic and retain reserved queue capacity.
+UserVM gives each pull from the host a transfer identifier, which it writes into the
+`GuestSgBulkHeader` of the pull. The completion of the pull carries it, and the kernel wakes the
+puller by it. A pull that ends before its reply arrives, because its timeout expires or a signal
+interrupts it, cancels its transfer with a `GuestSgBulkCancel` vmbus message before it returns, so
+the host never writes the buffer of the pull afterwards: UserVM discards the data of the reply, and
+still delivers its completion, which matches no pull.
 
 A read exchange is ordered as follows:
 

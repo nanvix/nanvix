@@ -181,6 +181,7 @@ pub fn push(
             args.len,
             tag,
         )
+        .map(|_| ())
         .map_err(SleepError::Generic);
     }
 

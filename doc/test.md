@@ -169,6 +169,11 @@ receiver sleeping again after its masked sibling consumes the message.
 A push-interruption case gives a thread a pending caught signal and lets the kernel restore its
 mask while registering a tagged push: the push must fail with `EINTR`, and a pull with the same tag,
 made while the pusher sleeps, must time out without data.
+The `test-rust-network` pull-timeout cases issue the `recvfrom()` exchange by hand, so that they
+control the wait of the bulk pull of the datagram from the host, and send the datagram only after
+the pull ended: after its timeout expired, or after `SIGALRM` interrupted a pull without a timeout.
+The reply of the host must not write the buffer of the pull, which the caller reused, and the thread
+must be able to pull again with the same tag at once.
 The `test-rust-pipe-write-drop` suite has a helper thread send vfsd `WriteRequest` messages whose
 payload it never pushes, each of which vfsd drops after a 100 ms pull timeout. Such a request delays
 the next one only by that timeout; a `write()` behind enough of them, kept queued until it starts,

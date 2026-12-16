@@ -294,7 +294,8 @@ impl Default for Message {
 /// # Notes
 ///
 /// - The `message_addr` field stores a guest virtual address (32-bit) pointing to the actual
-///   message bytes.
+///   message bytes, except in a [`VmBusMessageKind::GuestSgBulkCancel`] envelope, where it stores a
+///   transfer identifier.
 /// - All fields are private and accessed via getter/setter methods.
 /// - Fields are stored as `u64` (not `u32`) for performance on host side.
 ///
@@ -328,6 +329,12 @@ pub enum VmBusMessageKind {
     /// buffer in a single transfer (delivered on `DEFAULT_KLOG_PORT`), so a whole buffer flush
     /// costs one VM exit instead of one per byte.
     KlogBlock = 3,
+    /// Cancellation of a guest scatter/gather pull whose completion has not arrived. The
+    /// `message_addr` field of the envelope carries the transfer identifier of the pull (see
+    /// [`GuestSgBulkHeader::transfer_id`]) instead of an address. UserVM handles it before the write
+    /// of the envelope returns: from then on, it writes nothing to the segments of the pull, and it
+    /// discards the data of the reply of the host, whose completion it still delivers.
+    GuestSgBulkCancel = 4,
 }
 
 impl TryFrom<u64> for VmBusMessageKind {
@@ -341,6 +348,7 @@ impl TryFrom<u64> for VmBusMessageKind {
             value if value == Self::Ikc as u64 => Ok(Self::Ikc),
             value if value == Self::GuestSgBulk as u64 => Ok(Self::GuestSgBulk),
             value if value == Self::KlogBlock as u64 => Ok(Self::KlogBlock),
+            value if value == Self::GuestSgBulkCancel as u64 => Ok(Self::GuestSgBulkCancel),
             _ => Err(Error::new(ErrorCode::InvalidArgument, "invalid vmbus message kind")),
         }
     }
@@ -940,14 +948,20 @@ pub struct GuestSgBulkHeader {
     total_len: u32,
     /// Request correlation tag.
     tag: u32,
+    /// Transfer identifier of a pull, which UserVM writes into the header while it registers the
+    /// pull, before the write of the envelope returns. Zero before, and for a push.
+    transfer_id: u32,
     /// First segment descriptor.
     first: GuestSgSegment,
 }
-::static_assert::assert_eq_size!(GuestSgBulkHeader, 10 * mem::size_of::<u32>());
+::static_assert::assert_eq_size!(GuestSgBulkHeader, 11 * mem::size_of::<u32>());
 
 impl GuestSgBulkHeader {
     /// Size of the scatter/gather bulk header in bytes.
     pub const SIZE: usize = mem::size_of::<Self>();
+
+    /// Offset, in bytes, of the transfer identifier in the header, where UserVM writes it.
+    pub const TRANSFER_ID_OFFSET: usize = mem::offset_of!(Self, transfer_id);
 
     ///
     /// # Description
@@ -987,6 +1001,7 @@ impl GuestSgBulkHeader {
             segment_count: segment_count.get(),
             total_len,
             tag,
+            transfer_id: 0,
             first,
         }
     }
@@ -1043,6 +1058,22 @@ impl GuestSgBulkHeader {
     /// Returns the request correlation tag.
     pub fn tag(&self) -> u32 {
         self.tag
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the transfer identifier that UserVM assigned to a pull. UserVM gives each pull an
+    /// identifier that none of its other pulls whose reply has not arrived has, the completion of
+    /// the pull carries it (see [`HostBulkTransferHeader::data_addr`]), and the guest cancels the
+    /// pull with it (see [`VmBusMessageKind::GuestSgBulkCancel`]).
+    ///
+    /// # Returns
+    ///
+    /// The transfer identifier, or zero if UserVM assigned none.
+    ///
+    pub fn transfer_id(&self) -> u32 {
+        self.transfer_id
     }
 
     /// Returns the first segment descriptor.

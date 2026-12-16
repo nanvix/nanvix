@@ -2,6 +2,10 @@
 // Licensed under the MIT License.
 
 use super::{
+    PendingSgPull,
+    SgBulkRegistry,
+    SgPull,
+    SgSegmentRange,
     forward_frame,
     get_stderr_writer,
     receive_frame,
@@ -51,6 +55,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Time during which a vCPU thread is checked to keep waiting on a channel.
 const WAIT_PERIOD: Duration = Duration::from_millis(100);
+
+/// First transfer identifier of the registries of the tests, as for 256 MiB of guest memory.
+const FIRST_TRANSFER_ID: u32 = 0x1000_0000;
 
 fn unique_log_path(suffix: &str) -> AnyResult<(String, PathBuf)> {
     let mut path: PathBuf = env::temp_dir();
@@ -280,4 +287,51 @@ fn shutdown_request_stops_waiting_for_a_frame() {
         .recv_timeout(TIMEOUT)
         .expect("the vCPU kept waiting for a frame");
     assert!(outcome.is_err(), "unexpected outcome: {outcome:?}");
+}
+
+/// Builds a scatter/gather pull of one segment.
+fn sg_pull() -> PendingSgPull {
+    PendingSgPull {
+        total_len: 8,
+        segments: vec![SgSegmentRange {
+            data_gpa: 0x1000,
+            data_len: 8,
+        }],
+    }
+}
+
+#[test]
+fn reply_to_cancelled_pull_is_discarded() {
+    let mut registry: SgBulkRegistry = SgBulkRegistry::default();
+    let transfer_id: u32 = registry
+        .insert(sg_pull(), FIRST_TRANSFER_ID)
+        .expect("failed to register the pull");
+
+    assert!(registry.cancel(transfer_id), "the pending pull was not cancelled");
+    assert!(!registry.cancel(transfer_id), "the pull was cancelled twice");
+    assert!(
+        matches!(registry.remove(transfer_id), Some(SgPull::Cancelled)),
+        "the reply to the cancelled pull would reach its segments"
+    );
+    assert!(registry.remove(transfer_id).is_none(), "the reply did not release the identifier");
+}
+
+#[test]
+fn cancelled_pull_keeps_its_identifier_until_its_reply_arrives() {
+    let mut registry: SgBulkRegistry = SgBulkRegistry::default();
+    let cancelled: u32 = registry
+        .insert(sg_pull(), FIRST_TRANSFER_ID)
+        .expect("failed to register the pull");
+    assert!(registry.cancel(cancelled), "the pending pull was not cancelled");
+
+    // Wrap the identifiers around, so that the identifier of the cancelled pull comes next.
+    registry.next_transfer_id = u32::MAX;
+    let next: u32 = registry
+        .insert(sg_pull(), FIRST_TRANSFER_ID)
+        .expect("failed to register the next pull");
+    assert_ne!(next, cancelled, "the reply to the cancelled pull would reach the next pull");
+    assert!(
+        matches!(registry.remove(next), Some(SgPull::Pending(_))),
+        "the next pull is not pending"
+    );
 }

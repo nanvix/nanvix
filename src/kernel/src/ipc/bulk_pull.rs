@@ -15,6 +15,7 @@ use ::alloc::{
     sync::Arc,
 };
 use ::core::sync::atomic::{
+    AtomicBool,
     AtomicUsize,
     Ordering,
 };
@@ -46,12 +47,23 @@ const ORDER: Ordering = Ordering::Relaxed;
 /// Maximum number of pending host bulk pulls.
 const MAX_PENDING_BULK_PULLS: usize = ::config::kernel::MAX_THREADS * MAX_ACTIVE_REQUESTS;
 
-/// Correlation key for one pending host bulk pull.
-type PendingBulkPullKey = (ThreadIdentifier, u32);
-
 //==================================================================================================
 // Structures
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Outcome of a pending bulk pull, which the completion handler records before it wakes the pulling
+/// thread.
+///
+#[derive(Default)]
+struct BulkPullOutcome {
+    /// Whether the completion arrived.
+    completed: AtomicBool,
+    /// Actual bytes transferred, valid once `completed` is set.
+    bytes_transferred: AtomicUsize,
+}
 
 ///
 /// # Description
@@ -62,18 +74,20 @@ type PendingBulkPullKey = (ThreadIdentifier, u32);
 struct PendingBulkPull {
     /// Process that owns the pulling thread.
     pid: ProcessIdentifier,
+    /// Pulling thread.
+    tid: ThreadIdentifier,
     /// Condition variable on which the pulling thread is sleeping.
     condvar: Condvar,
-    /// Actual bytes transferred, written by the completion handler before waking.
-    bytes_transferred: Arc<AtomicUsize>,
+    /// Outcome of the pull, shared with the pulling thread.
+    outcome: Arc<BulkPullOutcome>,
 }
 
 //==================================================================================================
 // Global Variables
 //==================================================================================================
 
-/// Pending bulk pull requests keyed by thread identifier and request correlation tag.
-static mut PENDING_BULK_PULLS: BTreeMap<PendingBulkPullKey, PendingBulkPull> = BTreeMap::new();
+/// Pending bulk pull requests keyed by the transfer identifier that UserVM assigned to them.
+static mut PENDING_BULK_PULLS: BTreeMap<u32, PendingBulkPull> = BTreeMap::new();
 
 //==================================================================================================
 // Private Functions
@@ -93,8 +107,8 @@ static mut PENDING_BULK_PULLS: BTreeMap<PendingBulkPullKey, PendingBulkPull> = B
 /// The caller must run on the single-core kernel with interrupts disabled and must not hold
 /// another reference returned by this function at the same time.
 ///
-unsafe fn pending_bulk_pulls<'a>() -> &'a mut BTreeMap<PendingBulkPullKey, PendingBulkPull> {
-    let pending: *mut BTreeMap<PendingBulkPullKey, PendingBulkPull> = &raw mut PENDING_BULK_PULLS;
+unsafe fn pending_bulk_pulls<'a>() -> &'a mut BTreeMap<u32, PendingBulkPull> {
+    let pending: *mut BTreeMap<u32, PendingBulkPull> = &raw mut PENDING_BULK_PULLS;
     // SAFETY: guaranteed by the caller.
     unsafe { &mut *pending }
 }
@@ -102,22 +116,27 @@ unsafe fn pending_bulk_pulls<'a>() -> &'a mut BTreeMap<PendingBulkPullKey, Pendi
 ///
 /// # Description
 ///
-/// Tests whether a sleep error was caused by a timeout rather than by a real abort condition.
+/// Removes the pending host bulk pulls that `owned` selects, and cancels their transfers, so that
+/// the host no longer writes the buffers of the pulls.
 ///
 /// # Parameters
 ///
-/// - `error`: Sleep error to inspect.
+/// - `owned`: Selects the pulls to remove.
 ///
-/// # Returns
+/// # Safety
 ///
-/// This function returns `true` if the wait timed out, and `false` otherwise.
+/// The caller must run on the single-core kernel with interrupts disabled.
 ///
-fn is_timeout(error: &SleepError) -> bool {
-    match error {
-        SleepError::Interrupted(InterruptReason::TimedOut) => true,
-        SleepError::Generic(error) if error.code == ErrorCode::OperationTimedOut => true,
-        _ => false,
-    }
+unsafe fn cancel_pending(owned: impl Fn(&PendingBulkPull) -> bool) {
+    // SAFETY: guaranteed by the caller.
+    let pending: &mut BTreeMap<u32, PendingBulkPull> = unsafe { pending_bulk_pulls() };
+    pending.retain(|&transfer_id, pull| {
+        if !owned(pull) {
+            return true;
+        }
+        crate::stdio::cancel_bulk_pull(transfer_id);
+        false
+    });
 }
 
 //==================================================================================================
@@ -130,11 +149,16 @@ fn is_timeout(error: &SleepError) -> bool {
 /// Registers a pending bulk pull for the calling thread and puts it to sleep. The thread is woken
 /// by [`complete`] when the host responds with the bulk data.
 ///
+/// A pull that ends without its completion is cancelled before this function returns, whether the
+/// deadline expires, a signal interrupts the wait, or the pull cannot be registered: UserVM then
+/// writes nothing to the buffer of the pull, which the caller may reuse at once, and it discards the
+/// data of the reply of the host.
+///
 /// # Parameters
 ///
 /// - `caller_pid`: Process identifier of the thread requesting the pull.
 /// - `caller_tid`: Thread identifier of the thread requesting the pull.
-/// - `tag`: Request correlation tag carried by the host bulk transfer.
+/// - `transfer_id`: Transfer identifier that UserVM assigned to the pull.
 /// - `alarm`: Optional absolute deadline that bounds the wait. [`None`] blocks until the host
 ///   responds; [`Some`] reports [`ErrorCode::OperationTimedOut`](sys::error::ErrorCode) once the
 ///   deadline elapses, so a slow or wedged host cannot block the guest thread forever.
@@ -142,101 +166,98 @@ fn is_timeout(error: &SleepError) -> bool {
 /// # Returns
 ///
 /// Upon successful completion (after being woken), the number of bytes transferred is returned.
-/// On failure, a sleep error is returned instead.
+/// A completion that arrives after the wait ended, but before the calling thread runs again, also
+/// counts as a successful completion, because the data is in the buffer. On failure, a sleep error
+/// is returned instead.
 ///
 /// # Errors
 ///
-/// Fails with [`ErrorCode::ResourceBusy`] if the pending table is full or the same thread already
-/// owns an in-flight bulk pull with the same correlation tag.
-///
-/// # Caveats
-///
-/// A finite `alarm` bounds only the *guest* wait; it does **not** cancel the transfer already in
-/// flight on the host. UserVM has been handed the caller's buffer as guest physical segments and
-/// will scatter the host reply into them whenever it eventually arrives, with no liveness check. A
-/// finite deadline is therefore safe only against a host that never responds: if the host is merely
-/// slow and replies *after* the deadline, it can write into buffer pages the caller may have since
-/// freed or reused. Because of this, finite timeouts on the bulk (host) pull path must not be
-/// exposed to callers until the guest-to-host cancel protocol is in place; all current callers use
-/// the infinite variant. Tracked in issue #2908
-/// (<https://github.com/nanvix/nanvix/issues/2908>).
+/// Fails with [`ErrorCode::ResourceBusy`] if the pending table is full or already holds a pull with
+/// the same transfer identifier.
 ///
 pub fn register_and_sleep(
     caller_pid: ProcessIdentifier,
     caller_tid: ThreadIdentifier,
-    tag: u32,
+    transfer_id: u32,
     alarm: Option<SystemTime>,
 ) -> Result<usize, SleepError> {
     let condvar: Condvar = Condvar::new();
-    let bytes_transferred: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
-    let key: PendingBulkPullKey = (caller_tid, tag);
-
-    // Keep a local clone of the condvar and bytes counter so they remain valid after the entry is
-    // removed from the map by `complete()`.
-    let condvar_clone: Condvar = condvar.clone();
-    let bytes_transferred_clone: Arc<AtomicUsize> = bytes_transferred.clone();
+    let outcome: Arc<BulkPullOutcome> = Arc::new(BulkPullOutcome::default());
 
     // SAFETY: single-core system with interrupts disabled.
-    let pending: &mut BTreeMap<PendingBulkPullKey, PendingBulkPull> =
-        unsafe { pending_bulk_pulls() };
+    let pending: &mut BTreeMap<u32, PendingBulkPull> = unsafe { pending_bulk_pulls() };
 
-    if pending.len() >= MAX_PENDING_BULK_PULLS {
-        let reason: &str = "too many pending host bulk pulls";
-        warn!("register_and_sleep(): {reason} (caller_tid={caller_tid:?}, tag={tag})");
+    if pending.len() >= MAX_PENDING_BULK_PULLS || pending.contains_key(&transfer_id) {
+        let reason: &str = "cannot register host bulk pull";
+        error!(
+            "register_and_sleep(): {reason} (caller_tid={caller_tid:?}, \
+             transfer_id={transfer_id}, pending={})",
+            pending.len()
+        );
+        crate::stdio::cancel_bulk_pull(transfer_id);
         return Err(SleepError::Generic(Error::new(ErrorCode::ResourceBusy, reason)));
     }
-    if pending.contains_key(&key) {
-        let reason: &str = "a host bulk pull with this tag is still in flight";
-        warn!("register_and_sleep(): {reason} (caller_tid={caller_tid:?}, tag={tag})");
-        return Err(SleepError::Generic(Error::new(ErrorCode::ResourceBusy, reason)));
-    }
 
+    // Keep local clones of the condition variable and outcome, so that they remain valid after
+    // `complete()` removes the entry.
     pending.insert(
-        key,
+        transfer_id,
         PendingBulkPull {
             pid: caller_pid,
-            condvar: condvar_clone,
-            bytes_transferred: bytes_transferred_clone,
+            tid: caller_tid,
+            condvar: condvar.clone(),
+            outcome: outcome.clone(),
         },
     );
 
-    trace!("bulk pull sleeping (caller_tid={caller_tid:?}, tag={tag})");
+    trace!("bulk pull sleeping (caller_tid={caller_tid:?}, transfer_id={transfer_id})");
 
     // Sleep on the condition variable until the completion handler wakes us up or the deadline
-    // expires.
-    // SAFETY: no global resources are held, the calling thread is not the kernel.
-    match unsafe { condvar.wait(alarm) } {
-        Ok(()) => {
-            let actual: usize = bytes_transferred.load(ORDER);
-            Ok(actual)
-        },
-        Err(error) => {
-            if !is_timeout(&error) {
-                // Remove the pending entry only if the wait was truly aborted. On timeout the
-                // host request is still in flight, so a late completion must be allowed to consume
-                // the entry rather than being dropped as stale. The entry is left keyed by this
-                // thread; a subsequent bulk pull from the same thread is refused (see the guard
-                // above) until that late completion drains it, so the completion can never be
-                // mis-delivered to a different request.
-                // SAFETY: single-core system with interrupts disabled.
-                let pending: &mut BTreeMap<PendingBulkPullKey, PendingBulkPull> =
-                    unsafe { pending_bulk_pulls() };
-                pending.remove(&key);
-            }
-            Err(error)
-        },
+    // expires. Only the completion handler notifies the condition variable, but a wakeup without
+    // the completion would leave the transfer to the host, so wait again in that case.
+    let error: SleepError = loop {
+        // SAFETY: no global resources are held, the calling thread is not the kernel.
+        match unsafe { condvar.wait(alarm) } {
+            Ok(()) if outcome.completed.load(ORDER) => {
+                return Ok(outcome.bytes_transferred.load(ORDER));
+            },
+            Ok(()) => continue,
+            Err(error) => break error,
+        }
+    };
+
+    // SAFETY: single-core system with interrupts disabled.
+    let pending: &mut BTreeMap<u32, PendingBulkPull> = unsafe { pending_bulk_pulls() };
+    // Once the completion removed the entry, UserVM may give the identifier to a later pull, whose
+    // entry this thread must leave alone.
+    let still_pending: bool = pending
+        .get(&transfer_id)
+        .is_some_and(|entry| Arc::ptr_eq(&entry.outcome, &outcome));
+    if still_pending {
+        // The host may still reply, and UserVM would write the reply to the buffer, which the
+        // caller owns again once this function returns: cancel the transfer first.
+        pending.remove(&transfer_id);
+        crate::stdio::cancel_bulk_pull(transfer_id);
+    } else if outcome.completed.load(ORDER)
+        && !matches!(error, SleepError::Interrupted(InterruptReason::Killed))
+    {
+        // The completion arrived after the wait ended, but before this thread ran again, so the
+        // data is in the buffer. A killed thread exits instead.
+        return Ok(outcome.bytes_transferred.load(ORDER));
     }
+    Err(error)
 }
 
 ///
 /// # Description
 ///
-/// Completes a pending bulk pull by extracting the source thread identifier and transfer length
-/// from a [`PullResponse`] message, storing the result, and waking the sleeping thread.
+/// Completes a pending bulk pull by extracting the transfer identifier and transfer length from a
+/// [`PullResponse`] message, storing the result, and waking the sleeping thread.
 ///
 /// The message payload must contain a serialized [`DataChunkHeader`] starting at byte offset 0.
-/// The `source_tid` and `tag` fields identify the pending request to wake, and `data_len` holds the
-/// actual number of bytes transferred.
+/// The `data_addr` field holds the transfer identifier of the pending request to wake, and
+/// `data_len` holds the actual number of bytes transferred. The completion of a pull that was
+/// cancelled, or whose thread exited, matches no pending request: UserVM discarded its data.
 ///
 /// # Parameters
 ///
@@ -258,45 +279,47 @@ pub fn complete(message: &Message) -> bool {
         },
     };
 
-    let caller_tid: ThreadIdentifier = header.source_tid();
-    let tag: u32 = header.tag();
+    let transfer_id: u32 = header.data_addr();
     let bytes_transferred: usize = header.data_len() as usize;
-    let key: PendingBulkPullKey = (caller_tid, tag);
 
     // SAFETY: single-core system with interrupts disabled.
-    let pending: &mut BTreeMap<PendingBulkPullKey, PendingBulkPull> =
-        unsafe { pending_bulk_pulls() };
+    let pending: &mut BTreeMap<u32, PendingBulkPull> = unsafe { pending_bulk_pulls() };
 
     // Find and remove the exact pending pull.
-    if let Some(entry) = pending.remove(&key) {
-        // Store the actual bytes transferred so the woken thread can read it.
-        entry.bytes_transferred.store(bytes_transferred, ORDER);
+    let Some(entry): Option<PendingBulkPull> = pending.remove(&transfer_id) else {
+        return false;
+    };
 
-        // Wake up the sleeping thread via the condition variable.
-        // SAFETY: the calling process does not hold a reference to the process manager.
-        if let Err(e) = unsafe { entry.condvar.notify_thread(caller_tid) } {
-            error!(
-                "complete(): failed to wake up sleeping pull thread (tid={caller_tid:?}, \
-                 error={e:?})"
-            );
-        }
+    // Store the actual bytes transferred so the woken thread can read it.
+    entry
+        .outcome
+        .bytes_transferred
+        .store(bytes_transferred, ORDER);
+    entry.outcome.completed.store(true, ORDER);
 
-        trace!(
-            "bulk pull completed (caller_tid={caller_tid:?}, tag={tag}, \
-             bytes_transferred={bytes_transferred})"
+    // Wake up the sleeping thread via the condition variable.
+    // SAFETY: the calling process does not hold a reference to the process manager.
+    if let Err(e) = unsafe { entry.condvar.notify_thread(entry.tid) } {
+        error!(
+            "complete(): failed to wake up sleeping pull thread (tid={:?}, error={e:?})",
+            entry.tid
         );
-
-        true
-    } else {
-        warn!("complete(): no pending bulk pull found (tid={caller_tid:?}, tag={tag})");
-        false
     }
+
+    trace!(
+        "bulk pull completed (caller_tid={:?}, transfer_id={transfer_id}, \
+         bytes_transferred={bytes_transferred})",
+        entry.tid
+    );
+
+    true
 }
 
 ///
 /// # Description
 ///
-/// Removes pending host bulk pulls owned by a terminated process.
+/// Removes, and cancels, the pending host bulk pulls owned by a terminated process, whose buffers
+/// the process releases.
 ///
 /// # Parameters
 ///
@@ -309,15 +332,13 @@ pub fn complete(message: &Message) -> bool {
 ///
 pub unsafe fn cleanup_process(pid: ProcessIdentifier) {
     // SAFETY: guaranteed by the caller.
-    let pending: &mut BTreeMap<PendingBulkPullKey, PendingBulkPull> =
-        unsafe { pending_bulk_pulls() };
-    pending.retain(|_, pull| pull.pid != pid);
+    unsafe { cancel_pending(|pull| pull.pid == pid) };
 }
 
 ///
 /// # Description
 ///
-/// Removes pending host bulk pulls owned by an exiting thread.
+/// Removes, and cancels, the pending host bulk pulls owned by an exiting thread.
 ///
 /// # Parameters
 ///
@@ -330,7 +351,5 @@ pub unsafe fn cleanup_process(pid: ProcessIdentifier) {
 ///
 pub unsafe fn cleanup_thread(tid: ThreadIdentifier) {
     // SAFETY: guaranteed by the caller.
-    let pending: &mut BTreeMap<PendingBulkPullKey, PendingBulkPull> =
-        unsafe { pending_bulk_pulls() };
-    pending.retain(|(pending_tid, _), _| *pending_tid != tid);
+    unsafe { cancel_pending(|pull| pull.tid == tid) };
 }
