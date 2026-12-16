@@ -19,6 +19,7 @@ pub(crate) type RawSocket = libc::SOCKET;
 // Socket Constants
 //==================================================================================================
 
+pub(crate) const AF_UNSPEC: libc::c_int = 0;
 pub(crate) const AF_INET: libc::c_int = 2;
 pub(crate) const AF_INET6: libc::c_int = 23;
 pub(crate) const AF_UNIX: libc::c_int = 1;
@@ -162,14 +163,19 @@ pub(crate) fn raw_latch() -> RawSocket {
         if latch == INVALID_SOCKET {
             return INVALID_SOCKET;
         }
-        let mut addr: libc::sockaddr = libc::sockaddr {
-            sa_family: AF_INET as SaFamilyT,
-            sa_data: sa_data_from_u8([0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+        let mut addr: SockaddrIn = SockaddrIn {
+            sin_family: AF_INET as SaFamilyT,
+            sin_port: 0,
+            sin_addr: InAddr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            },
+            sin_zero: [0; 8],
         };
-        let mut len: SocklenT = size_of::<libc::sockaddr>() as SocklenT;
-        if libc::bind(latch, &addr, len) != 0
-            || libc::getsockname(latch, &mut addr, &mut len) != 0
-            || libc::connect(latch, &addr, len) != 0
+        let name: *mut libc::sockaddr = (&raw mut addr).cast();
+        let mut len: SocklenT = size_of::<SockaddrIn>() as SocklenT;
+        if libc::bind(latch, name, len) != 0
+            || libc::getsockname(latch, name, &mut len) != 0
+            || libc::connect(latch, name, len) != 0
         {
             let error: libc::c_int = winsock::WSAGetLastError();
             winsock::closesocket(latch);
@@ -196,26 +202,68 @@ pub(crate) unsafe fn raw_set_latch(latch: RawSocket) -> libc::c_int {
 }
 
 //==================================================================================================
-// Address Helpers
+// Address Types
 //==================================================================================================
 
-/// Platform-specific `sockaddr.sa_data` conversion from `[u8; 14]`.
-#[inline]
-pub(crate) fn sa_data_from_u8(data: [u8; 14]) -> [libc::c_char; 14] {
-    unsafe { core::mem::transmute::<[u8; 14], [libc::c_char; 14]>(data) }
+/// Storage of the host for a socket address of any family (`SOCKADDR_STORAGE`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct SockaddrStorage {
+    pub(crate) ss_family: SaFamilyT,
+    _ss_pad1: [u8; 6],
+    _ss_align: i64,
+    _ss_pad2: [u8; 112],
+}
+const _: () = assert!(size_of::<SockaddrStorage>() == 128);
+
+/// IPv4 socket address of the host (`SOCKADDR_IN`). The backend writes some fields only.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct SockaddrIn {
+    pub(crate) sin_family: SaFamilyT,
+    pub(crate) sin_port: u16,
+    pub(crate) sin_addr: InAddr,
+    pub(crate) sin_zero: [u8; 8],
+}
+const _: () = assert!(size_of::<SockaddrIn>() == 16);
+
+/// IPv4 address of the host (`IN_ADDR`), in network byte order.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct InAddr {
+    pub(crate) s_addr: u32,
 }
 
-/// Platform-specific `sockaddr.sa_data` conversion to `[u8; 14]`.
-#[inline]
-pub(crate) fn sa_data_to_u8(data: [libc::c_char; 14]) -> [u8; 14] {
-    unsafe { core::mem::transmute::<[libc::c_char; 14], [u8; 14]>(data) }
+/// IPv6 socket address of the host (`SOCKADDR_IN6`). The backend writes some fields only.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct SockaddrIn6 {
+    pub(crate) sin6_family: SaFamilyT,
+    pub(crate) sin6_port: u16,
+    pub(crate) sin6_flowinfo: u32,
+    pub(crate) sin6_addr: In6Addr,
+    pub(crate) sin6_scope_id: u32,
+}
+const _: () = assert!(size_of::<SockaddrIn6>() == 28);
+
+/// IPv6 address of the host (`IN6_ADDR`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct In6Addr {
+    pub(crate) s6_addr: [u8; 16],
 }
 
-/// Platform-specific `sa_family_t` for sockaddr construction.
-#[inline]
-pub(crate) fn to_sa_family(fam: SaFamilyT) -> libc::c_ushort {
-    fam
+/// Unix socket address of the host (`SOCKADDR_UN`). The backend writes some fields only.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct SockaddrUn {
+    pub(crate) sun_family: SaFamilyT,
+    pub(crate) sun_path: [libc::c_char; 108],
 }
+const _: () = assert!(size_of::<SockaddrUn>() == 110);
 
 //==================================================================================================
 // Winsock Initialization

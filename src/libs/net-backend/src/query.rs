@@ -11,9 +11,8 @@ use crate::{
         i32_to_raw,
         is_interrupted,
         last_socket_error,
-        sa_data_to_u8,
-        SocklenT,
     },
+    types::LibcSocketAddress,
     NetBackend,
 };
 use ::log::{
@@ -24,7 +23,7 @@ use ::sys::error::{
     errno_to_error_code,
     ErrorCode,
 };
-use ::sysapi::sys_socket::sockaddr;
+use ::syscall::sys::socket::SocketAddress;
 
 //==================================================================================================
 // Query Operations
@@ -32,14 +31,13 @@ use ::sysapi::sys_socket::sockaddr;
 
 impl NetBackend {
     /// Gets the address of the peer connected to a socket.
-    pub fn getpeername(&self, sockfd: i32) -> Result<sockaddr, NetError> {
-        let mut address: libc::sockaddr = unsafe { core::mem::zeroed() };
-        let mut address_len: SocklenT = core::mem::size_of::<libc::sockaddr>() as SocklenT;
+    pub fn getpeername(&self, sockfd: i32) -> Result<SocketAddress, NetError> {
+        let mut address: LibcSocketAddress = LibcSocketAddress::empty();
 
         debug!("libc::getpeername(): sockfd={sockfd:?}");
 
         let raw = i32_to_raw(sockfd);
-        match unsafe { libc::getpeername(raw, &mut address, &mut address_len) } {
+        match unsafe { libc::getpeername(raw, address.as_mut_ptr(), address.length_mut()) } {
             -1 => {
                 let errno: i32 = last_socket_error();
                 if is_interrupted(errno) {
@@ -49,26 +47,18 @@ impl NetBackend {
                 let error: ErrorCode = errno_to_error_code(errno);
                 Err(NetError::Errno(error))
             },
-            _ => {
-                let addr: sockaddr = sockaddr {
-                    sa_len: address_len as u8,
-                    sa_family: address.sa_family as u8,
-                    sa_data: sa_data_to_u8(address.sa_data),
-                };
-                Ok(addr)
-            },
+            _ => SocketAddress::try_from(&address).map_err(|e| NetError::Errno(e.code)),
         }
     }
 
     /// Gets the local address of a socket.
-    pub fn getsockname(&self, sockfd: i32) -> Result<sockaddr, NetError> {
-        let mut address: libc::sockaddr = unsafe { core::mem::zeroed() };
-        let mut address_len: SocklenT = core::mem::size_of::<libc::sockaddr>() as SocklenT;
+    pub fn getsockname(&self, sockfd: i32) -> Result<SocketAddress, NetError> {
+        let mut address: LibcSocketAddress = LibcSocketAddress::empty();
 
         debug!("libc::getsockname(): sockfd={sockfd:?}");
 
         let raw = i32_to_raw(sockfd);
-        match unsafe { libc::getsockname(raw, &mut address, &mut address_len) } {
+        match unsafe { libc::getsockname(raw, address.as_mut_ptr(), address.length_mut()) } {
             -1 => {
                 let errno: i32 = last_socket_error();
                 if is_interrupted(errno) {
@@ -78,14 +68,7 @@ impl NetBackend {
                 let error: ErrorCode = errno_to_error_code(errno);
                 Err(NetError::Errno(error))
             },
-            _ => {
-                let addr: sockaddr = sockaddr {
-                    sa_len: address_len as u8,
-                    sa_family: address.sa_family as u8,
-                    sa_data: sa_data_to_u8(address.sa_data),
-                };
-                Ok(addr)
-            },
+            _ => SocketAddress::try_from(&address).map_err(|e| NetError::Errno(e.code)),
         }
     }
 }

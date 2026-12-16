@@ -3,24 +3,6 @@
 
 use super::*;
 
-// ---- sa_data roundtrip ----------------------------------------------------------------------
-
-/// Tests that `sa_data_from_u8` / `sa_data_to_u8` roundtrips zeros.
-#[test]
-fn sa_data_roundtrip_zeros() {
-    let input: [u8; 14] = [0u8; 14];
-    let result: [u8; 14] = sa_data_to_u8(sa_data_from_u8(input));
-    assert_eq!(result, input, "zero roundtrip should be identity");
-}
-
-/// Tests that `sa_data_from_u8` / `sa_data_to_u8` roundtrips non-zero data.
-#[test]
-fn sa_data_roundtrip_nonzero() {
-    let input: [u8; 14] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
-    let result: [u8; 14] = sa_data_to_u8(sa_data_from_u8(input));
-    assert_eq!(result, input, "non-zero roundtrip should be identity");
-}
-
 // ---- Boolean helpers ------------------------------------------------------------------------
 
 /// Tests that `is_interrupted` returns true for `WSAEINTR`.

@@ -40,7 +40,7 @@ use ::std::{
     },
 };
 use ::sys::error::ErrorCode;
-use ::sysapi::sys_socket::sockaddr;
+use ::syscall::sys::socket::SocketAddress;
 
 //==================================================================================================
 // SocketTable
@@ -256,8 +256,8 @@ impl<T: Copy> PinnedSocket<'_, T> {
     ///
     pub fn complete_accept(
         &self,
-        result: Result<(i32, sockaddr), NetError>,
-    ) -> Result<(i32, sockaddr), NetError> {
+        result: Result<(i32, SocketAddress), NetError>,
+    ) -> Result<(i32, SocketAddress), NetError> {
         if !self.is_closed() {
             return result;
         }

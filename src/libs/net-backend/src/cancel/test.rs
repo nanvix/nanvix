@@ -15,16 +15,12 @@ use ::std::{
 use ::sysapi::{
     ffi::c_short,
     poll::poll_flags::POLLIN,
-    sys_socket::sockaddr,
 };
 use ::syscall::{
-    netinet::in_::{
-        Ipv4Addr,
-        Protocol,
-        SocketAddrV4,
-    },
+    netinet::in_::Protocol,
     sys::socket::{
         AddressFamily,
+        SocketAddress,
         SocketType,
     },
 };
@@ -50,10 +46,11 @@ fn udp_socket(backend: &NetBackend) -> (i32, u16) {
     let fd: i32 = backend
         .socket(AddressFamily::Inet, SocketType::Datagram, Protocol::Udp)
         .expect("create a socket");
-    let addr: sockaddr = sockaddr::from(&SocketAddrV4::new(Ipv4Addr::new([127, 0, 0, 1]), 0));
-    backend.bind(fd, &addr).expect("bind the socket");
-    let addr: sockaddr = backend.getsockname(fd).expect("get the address");
-    (fd, SocketAddrV4::from(&addr).port())
+    backend
+        .bind(fd, &crate::test::loopback(0))
+        .expect("bind the socket");
+    let addr: SocketAddress = backend.getsockname(fd).expect("get the address");
+    (fd, crate::test::port(&addr))
 }
 
 /// Polls the socket `fd` for input on another thread, with a wait that `cancellation` ends, and

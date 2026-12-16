@@ -8,10 +8,10 @@ use crate::{
         connected_socket,
         full_listener,
         listening_socket,
+        loopback,
         spawn_call,
         BLOCK_DELAY,
         RETURN_TIMEOUT,
-        SOCKLEN,
         WAIT,
     },
 };
@@ -92,23 +92,16 @@ fn poll_socket_hangup_is_not_writable() {
     backend.close(left).expect("close local socket");
 }
 
-/// Tests that `connect()` rejects a socklen larger than `size_of::<sockaddr>()`.
+/// Tests that `connect()` rejects an address that names no socket before it reaches the host.
 #[test]
-fn connect_socklen_too_large() {
+fn connect_unspecified_address_rejected() {
     let backend: NetBackend = NetBackend::new().expect("platform initialization should succeed");
-    let addr: sockaddr = sockaddr {
-        sa_len: 0,
-        sa_family: 2, // AF_INET
-        sa_data: [0; 14],
-    };
-    let oversized: socklen_t = (core::mem::size_of::<libc::sockaddr>() + 1) as socklen_t;
-    let result: Result<(), NetError> = backend.connect(0, &addr, oversized, None);
-    assert!(result.is_err(), "connect with oversized socklen should fail");
+    let result: Result<(), NetError> = backend.connect(0, &SocketAddress::UNSPECIFIED, None);
     match result {
         Err(NetError::Errno(code)) => {
-            assert_eq!(code, ErrorCode::InvalidArgument, "error should be InvalidArgument");
+            assert_eq!(code, ErrorCode::AddressFamilyNotSupported, "error should be EAFNOSUPPORT");
         },
-        other => panic!("expected Errno(InvalidArgument), got {other:?}"),
+        other => panic!("expected Errno(AddressFamilyNotSupported), got {other:?}"),
     }
 }
 
@@ -172,18 +165,14 @@ fn nonblocking_recvfrom_would_block() {
     let sockfd: i32 = backend
         .socket(AddressFamily::Inet, SocketType::Datagram, Protocol::Udp)
         .expect("creating a UDP socket should succeed");
-    let addr: sockaddr = sockaddr {
-        sa_len: core::mem::size_of::<sockaddr>() as u8,
-        sa_family: 2, // AF_INET
-        sa_data: [0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-    };
+    let addr: SocketAddress = loopback(0);
     backend
         .bind(sockfd, &addr)
         .expect("binding UDP socket should succeed");
 
     let mut buf: [u8; 16] = [0; 16];
     let buf_len: usize = buf.len();
-    let result: Result<(isize, sockaddr), NetError> =
+    let result: Result<(isize, SocketAddress), NetError> =
         backend.recvfrom(sockfd, &mut buf, buf_len, 0, None);
     match result {
         Err(ref e) => assert!(e.is_would_block(), "expected would-block, got {e:?}"),
@@ -213,25 +202,20 @@ fn bind_and_getsockname() {
         .expect("creating socket should succeed");
 
     // Build sockaddr_in for 127.0.0.1:0 (port 0 = OS-assigned).
-    let addr: sockaddr = sockaddr {
-        sa_len: core::mem::size_of::<sockaddr>() as u8,
-        sa_family: 2, // AF_INET
-        // sa_data: [port_hi, port_lo, ip0, ip1, ip2, ip3, 0..]
-        sa_data: [0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-    };
+    let addr: SocketAddress = loopback(0);
 
     backend
         .bind(sockfd, &addr)
         .expect("bind to loopback should succeed");
 
-    let local: sockaddr = backend
+    let local: SocketAddress = backend
         .getsockname(sockfd)
         .expect("getsockname should succeed");
 
     // Verify the address family matches.
-    assert_eq!(local.sa_family, 2, "returned family should be AF_INET");
-    // Verify the IP is 127.0.0.1 (bytes 2..6 of sa_data).
-    assert_eq!(&local.sa_data[2..6], &[127, 0, 0, 1], "IP should be 127.0.0.1");
+    assert_eq!(local.family(), 2, "returned family should be AF_INET");
+    // Verify the IP is 127.0.0.1 (bytes 2..6 of the address data, after the port).
+    assert_eq!(&local.data()[2..6], &[127, 0, 0, 1], "IP should be 127.0.0.1");
 
     backend
         .close(sockfd)
@@ -249,18 +233,14 @@ fn tcp_listen_connect_accept_send_recv() {
         .expect("creating server socket should succeed");
 
     // Bind to loopback port 0.
-    let bind_addr: sockaddr = sockaddr {
-        sa_len: core::mem::size_of::<sockaddr>() as u8,
-        sa_family: 2,
-        sa_data: [0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-    };
+    let bind_addr: SocketAddress = loopback(0);
     backend
         .bind(server_fd, &bind_addr)
         .expect("server bind should succeed");
     backend.listen(server_fd, 1).expect("listen should succeed");
 
     // Retrieve the OS-assigned port.
-    let server_addr: sockaddr = backend
+    let server_addr: SocketAddress = backend
         .getsockname(server_fd)
         .expect("getsockname should succeed");
 
@@ -269,14 +249,8 @@ fn tcp_listen_connect_accept_send_recv() {
         .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("creating client socket should succeed");
 
-    let connect_addr: sockaddr = sockaddr {
-        sa_len: core::mem::size_of::<sockaddr>() as u8,
-        sa_family: server_addr.sa_family,
-        sa_data: server_addr.sa_data,
-    };
-    let socklen: socklen_t = core::mem::size_of::<sockaddr>() as socklen_t;
     backend
-        .connect(client_fd, &connect_addr, socklen, Some(&WAIT))
+        .connect(client_fd, &server_addr, Some(&WAIT))
         .expect("connect should succeed");
 
     // Accept on server side.
@@ -320,17 +294,13 @@ fn getpeername_after_connect() {
     let server_fd: i32 = backend
         .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("creating server socket should succeed");
-    let bind_addr: sockaddr = sockaddr {
-        sa_len: core::mem::size_of::<sockaddr>() as u8,
-        sa_family: 2,
-        sa_data: [0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-    };
+    let bind_addr: SocketAddress = loopback(0);
     backend
         .bind(server_fd, &bind_addr)
         .expect("bind should succeed");
     backend.listen(server_fd, 1).expect("listen should succeed");
 
-    let server_addr: sockaddr = backend
+    let server_addr: SocketAddress = backend
         .getsockname(server_fd)
         .expect("getsockname should succeed");
 
@@ -338,9 +308,8 @@ fn getpeername_after_connect() {
     let client_fd: i32 = backend
         .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("creating client socket should succeed");
-    let socklen: socklen_t = core::mem::size_of::<sockaddr>() as socklen_t;
     backend
-        .connect(client_fd, &server_addr, socklen, Some(&WAIT))
+        .connect(client_fd, &server_addr, Some(&WAIT))
         .expect("connect should succeed");
 
     // Accept then query peer.
@@ -348,11 +317,11 @@ fn getpeername_after_connect() {
         .accept(server_fd, Some(&WAIT))
         .expect("accept should succeed");
 
-    let peer: sockaddr = backend
+    let peer: SocketAddress = backend
         .getpeername(client_fd)
         .expect("getpeername should succeed");
-    assert_eq!(peer.sa_family, 2, "peer family should be AF_INET");
-    assert_eq!(&peer.sa_data[2..6], &[127, 0, 0, 1], "peer IP should be 127.0.0.1");
+    assert_eq!(peer.family(), 2, "peer family should be AF_INET");
+    assert_eq!(&peer.data()[2..6], &[127, 0, 0, 1], "peer IP should be 127.0.0.1");
 
     backend
         .close(accepted_fd)
@@ -374,25 +343,20 @@ fn shutdown_write_then_recv_eof() {
     let server_fd: i32 = backend
         .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("creating server socket should succeed");
-    let bind_addr: sockaddr = sockaddr {
-        sa_len: core::mem::size_of::<sockaddr>() as u8,
-        sa_family: 2,
-        sa_data: [0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-    };
+    let bind_addr: SocketAddress = loopback(0);
     backend
         .bind(server_fd, &bind_addr)
         .expect("bind should succeed");
     backend.listen(server_fd, 1).expect("listen should succeed");
 
-    let server_addr: sockaddr = backend
+    let server_addr: SocketAddress = backend
         .getsockname(server_fd)
         .expect("getsockname should succeed");
     let client_fd: i32 = backend
         .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("creating client socket should succeed");
-    let socklen: socklen_t = core::mem::size_of::<sockaddr>() as socklen_t;
     backend
-        .connect(client_fd, &server_addr, socklen, Some(&WAIT))
+        .connect(client_fd, &server_addr, Some(&WAIT))
         .expect("connect should succeed");
     let (accepted_fd, _) = backend
         .accept(server_fd, Some(&WAIT))
@@ -440,21 +404,20 @@ fn tcp_socket(backend: &NetBackend) -> i32 {
 #[test]
 fn calls_that_do_not_wait_return_at_once() {
     let backend: NetBackend = NetBackend::new().expect("networking should initialize");
-    let (listener, _): (i32, sockaddr) = listening_socket(&backend, 1);
-    let accepted: Result<(i32, sockaddr), NetError> = backend.accept(listener, None);
+    let (listener, _): (i32, SocketAddress) = listening_socket(&backend, 1);
+    let accepted: Result<(i32, SocketAddress), NetError> = backend.accept(listener, None);
     assert!(matches!(&accepted, Err(error) if error.is_would_block()), "accept(): {accepted:?}");
     let (stream, _peer): (i32, TcpStream) = connected_socket(&backend);
     let mut buffer: [u8; 1] = [0; 1];
     let received: Result<isize, NetError> = backend.recv(stream, &mut buffer, 1, 0, None);
     assert!(matches!(&received, Err(error) if error.is_would_block()), "recv(): {received:?}");
-    let (full, addr, queued): (i32, sockaddr, Vec<i32>) = full_listener(&backend);
+    let (full, addr, queued): (i32, SocketAddress, Vec<i32>) = full_listener(&backend);
     let client: i32 = tcp_socket(&backend);
-    let connected: CallResult = backend.connect(client, &addr, SOCKLEN, None);
+    let connected: CallResult = backend.connect(client, &addr, None);
     assert!(matches!(&connected, Err(error) if error.is_in_progress()), "connect(): {connected:?}");
-    let again: CallResult =
-        spawn_call(move |backend| backend.connect(client, &addr, SOCKLEN, Some(&WAIT)))
-            .recv_timeout(RETURN_TIMEOUT)
-            .expect("connect() should return at once");
+    let again: CallResult = spawn_call(move |backend| backend.connect(client, &addr, Some(&WAIT)))
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("connect() should return at once");
     let already: bool =
         matches!(again, Err(NetError::Errno(ErrorCode::OperationAlreadyInProgress)));
     assert!(already, "connect() should fail with EALREADY, got {again:?}");
@@ -489,9 +452,9 @@ fn connection_without_error_needs_a_peer() {
 fn cancel_ends_blocked_calls() {
     let backend: NetBackend = NetBackend::new().expect("networking should initialize");
     let cancellation: Arc<Cancellation> = Arc::new(Cancellation::new());
-    let (listener, _): (i32, sockaddr) = listening_socket(&backend, 1);
+    let (listener, _): (i32, SocketAddress) = listening_socket(&backend, 1);
     let (stream, _peer): (i32, TcpStream) = connected_socket(&backend);
-    let (full, addr, queued): (i32, sockaddr, Vec<i32>) = full_listener(&backend);
+    let (full, addr, queued): (i32, SocketAddress, Vec<i32>) = full_listener(&backend);
     let client: i32 = tcp_socket(&backend);
 
     let mut calls: Vec<mpsc::Receiver<CallResult>> = Vec::new();
@@ -508,7 +471,7 @@ fn cancel_ends_blocked_calls() {
     #[cfg(target_os = "linux")]
     {
         let wait: Arc<Cancellation> = Arc::clone(&cancellation);
-        calls.push(spawn_call(move |backend| backend.connect(client, &addr, SOCKLEN, Some(&wait))));
+        calls.push(spawn_call(move |backend| backend.connect(client, &addr, Some(&wait))));
     }
     thread::sleep(BLOCK_DELAY);
     cancellation.cancel().expect("cancel the calls");
@@ -523,7 +486,7 @@ fn cancel_ends_blocked_calls() {
     // would not wait anyway, such as a receive of urgent data, does not even run.
     let wait: Arc<Cancellation> = Arc::clone(&cancellation);
     let connected: CallResult =
-        spawn_call(move |backend| backend.connect(client, &addr, SOCKLEN, Some(&wait)))
+        spawn_call(move |backend| backend.connect(client, &addr, Some(&wait)))
             .recv_timeout(RETURN_TIMEOUT)
             .expect("connect() should return promptly");
     assert!(is_cancelled(&connected), "connect() should be cancelled, got {connected:?}");
@@ -714,17 +677,17 @@ fn send_waits_until_everything_is_sent() {
 #[test]
 fn unix_connect_waits_for_room_in_the_backlog() {
     let backend: NetBackend = NetBackend::new().expect("networking should initialize");
-    let (listener, addr, queued): (i32, sockaddr, i32) =
+    let (listener, addr, queued): (i32, SocketAddress, i32) =
         crate::test::full_unix_listener(&backend, 1);
     let client: i32 = backend
         .socket(AddressFamily::Unix, SocketType::Stream, Protocol::Ip)
         .expect("create a socket");
 
     let connected: mpsc::Receiver<CallResult> =
-        spawn_call(move |backend| backend.connect(client, &addr, SOCKLEN, Some(&WAIT)));
+        spawn_call(move |backend| backend.connect(client, &addr, Some(&WAIT)));
     thread::sleep(BLOCK_DELAY);
     assert!(connected.try_recv().is_err(), "connect() should wait while the backlog is full");
-    let (accepted, _): (i32, sockaddr) = backend
+    let (accepted, _): (i32, SocketAddress) = backend
         .accept(listener, Some(&WAIT))
         .expect("accept the queued connection");
     let result: CallResult = connected

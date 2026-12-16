@@ -53,6 +53,7 @@ use ::syscall::{
         AddressFamily,
         Shutdown,
         SocketAddr,
+        SocketAddress,
         SocketType,
         message::{
             AcceptSocketRequest,
@@ -371,6 +372,27 @@ fn permits(filter: &HostFilter, info: EndpointInfo, sockaddr: &sockaddr) -> bool
     }
 }
 
+// TODO (#2987): Carry socket addresses in the messages, instead of converting them here.
+
+/// Converts the generic socket address of a request, which holds a complete IPv4 or Unix address,
+/// to a socket address of the backend. An address that is not valid names no socket.
+fn address_of(sockaddr: &sockaddr) -> SocketAddress {
+    SocketAddress::new(sockaddr.sa_family, &sockaddr.sa_data).unwrap_or(SocketAddress::UNSPECIFIED)
+}
+
+/// Converts a socket address of the backend to the generic socket address of a response.
+fn sockaddr_of(address: &SocketAddress) -> sockaddr {
+    let mut sa_data: [u8; 14] = [0; 14];
+    for (byte, data) in sa_data.iter_mut().zip(address.data()) {
+        *byte = *data;
+    }
+    sockaddr {
+        sa_len: address.length() as u8,
+        sa_family: address.family(),
+        sa_data,
+    }
+}
+
 fn build_error(tid: ThreadIdentifier, error: ErrorCode) -> Message {
     Message::new(
         MessageSender::new(::syscall::NETWORKD, ThreadIdentifier::NONE),
@@ -500,7 +522,7 @@ fn do_bind(
 ) -> Message {
     trace!("networkd::bind(): tid={tid:?}, request={request:?}");
     match with_endpoint(backend, endpoints, request.sockfd, |fd, _| {
-        backend.bind(fd, &request.sockaddr)
+        backend.bind(fd, &address_of(&request.sockaddr))
     }) {
         Ok(()) => BindSocketResponse::build(tid),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
@@ -552,8 +574,7 @@ fn do_connect(
     }
     let connected: Result<(), NetError> = backend.connect(
         endpoint.fd(),
-        &request.sockaddr,
-        request.socklen,
+        &address_of(&request.sockaddr),
         Some(endpoint.cancellation()),
     );
     match endpoint.complete(connected) {
@@ -587,7 +608,7 @@ fn do_getpeername(
 ) -> Message {
     trace!("networkd::getpeername(): tid={tid:?}, request={request:?}");
     match with_endpoint(backend, endpoints, request.sockfd, |fd, _| backend.getpeername(fd)) {
-        Ok(addr) => GetPeerNameResponse::build(tid, &addr),
+        Ok(addr) => GetPeerNameResponse::build(tid, &sockaddr_of(&addr)),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
     }
@@ -601,7 +622,7 @@ fn do_getsockname(
 ) -> Message {
     trace!("networkd::getsockname(): tid={tid:?}, request={request:?}");
     match with_endpoint(backend, endpoints, request.sockfd, |fd, _| backend.getsockname(fd)) {
-        Ok(addr) => GetSockNameResponse::build(tid, &addr),
+        Ok(addr) => GetSockNameResponse::build(tid, &sockaddr_of(&addr)),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
     }
@@ -622,7 +643,7 @@ fn do_accept(
         Ok((new_sockfd, addr)) => {
             // An accepted socket has the domain, type, and protocol of its listening socket.
             endpoints.insert(new_sockfd, endpoint.info());
-            AcceptSocketResponse::build(tid, to_guest_fd(new_sockfd), &addr)
+            AcceptSocketResponse::build(tid, to_guest_fd(new_sockfd), &sockaddr_of(&addr))
         },
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
@@ -723,7 +744,7 @@ fn do_sendto(
         data,
         data.len(),
         request.flags,
-        &request.sockaddr,
+        &address_of(&request.sockaddr),
         Some(endpoint.cancellation()),
     );
     match endpoint.complete(sent) {
@@ -749,11 +770,14 @@ fn do_recvfrom(
         Ok((count, addr)) => {
             // Report the actual address length supplied by the host rather than the fixed
             // struct size.
-            let addrlen: u32 = u32::from(addr.sa_len);
+            let addrlen: u32 = addr.length() as u32;
             // Trim the buffer to the bytes actually received so the bulk transfer carries only
             // the datagram payload.
             buffer.truncate(count as usize);
-            (ReceiveFromSocketResponse::build(tid, count as u32, addrlen, &addr), buffer)
+            (
+                ReceiveFromSocketResponse::build(tid, count as u32, addrlen, &sockaddr_of(&addr)),
+                buffer,
+            )
         },
         Err(NetError::Interrupted) => (build_error(tid, ErrorCode::Interrupted), Vec::new()),
         Err(NetError::Errno(code)) => (build_error(tid, code), Vec::new()),
