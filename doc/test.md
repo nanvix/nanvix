@@ -245,8 +245,16 @@ The `posix/test-c-signal-socket` suite has another thread signal the main thread
 backlog is full. Both calls must fail with `EINTR`; the next `accept()` must get the connection that
 arrives afterwards, and a second `connect()` must report that the interrupted connection is still in
 progress (`EALREADY`). With `SA_RESTART`, `accept()` must go on waiting and get the connection that
-arrives after the handler ran. A watchdog alarm bounds each case, and a final `fork()` checks that
-no response is left in the mailbox of the process.
+arrives after the handler ran. The suite also fills the buffers of a loopback TCP connection whose
+peer does not read, with `send()`, `sendto()`, and `sendmsg()` in turn, until a send stalls, and
+signals it once. The send must fail with `EINTR`, or return the count of the bytes that it sent; a
+later send must work, and the peer must receive exactly the bytes that the sends reported, in
+order. With `SA_RESTART`, the send must go on waiting through two signals, and send all of its
+bytes once the peer reads. The other thread waits until the handler of each signal ran before it
+goes on. With `SA_RESTART`, the send must still wait 200 ms after each handler ran; since a host may
+accept the data of a stalled send after a while, the other thread otherwise signals the next send
+that stalls. A watchdog alarm bounds each case, and a final `fork()` checks that no response is left
+in the mailbox of the process.
 The `posix/test-c-signal-exec` suite calls `execv()` from a `SIGCHLD` handler without `SA_RESTART`
 while a pipe `read()`, a pipe `write()`, or a `waitpid()` of the process is parked in a daemon. The
 replacement image must read the byte that a helper writes after the image replacement, must not

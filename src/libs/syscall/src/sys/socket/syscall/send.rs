@@ -19,14 +19,8 @@ use ::sys::{
         Error,
         ErrorCode,
     },
-    ipc::{
-        Message,
-        RequestToken,
-    },
-    pm::{
-        ProcessIdentifier,
-        ThreadIdentifier,
-    },
+    ipc::Message,
+    pm::ThreadIdentifier,
 };
 use ::sysapi::{
     ffi::c_int,
@@ -50,7 +44,10 @@ use ::sysapi::{
 ///
 /// # Returns
 ///
-/// On success, the number of bytes sent is returned. On error, an error is returned.
+/// On success, the number of bytes sent is returned. On error, an error is returned. A caught
+/// signal that interrupts the wait for room makes the call fail with `Interrupted` if it sent
+/// nothing, and return the number of bytes that it sent otherwise, unless the handler of the signal
+/// was installed with `SA_RESTART`, which resumes the wait.
 ///
 pub fn send(sockfd: c_int, buffer: &[u8], flags: c_int) -> Result<usize, Error> {
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
@@ -68,20 +65,12 @@ pub fn send(sockfd: c_int, buffer: &[u8], flags: c_int) -> Result<usize, Error> 
     // resubmit the remainder on a short send.
     let send_len: usize = cmp::min(SendSocketRequest::MAX_DATA_SIZE, buffer.len());
 
-    // Build metadata-only request and send it via IPC message.
+    // Build metadata-only request, send it via IPC message, followed by the payload via data chunk
+    // transfer, and receive the response, unless a caught signal cancels the call before it sent
+    // any byte.
     let mut request: Message = SendSocketRequest::build(tid, sockfd, send_len as c_size_t, flags);
-    let token: RequestToken = crate::rpc::send_request(&mut request)?;
-
-    // Push the payload via data chunk transfer.
-    ::sys::kcall::ipc::__kcall_push_tagged(
-        ProcessIdentifier::KERNEL,
-        ThreadIdentifier::KERNEL,
-        &buffer[..send_len],
-        token.identifier(),
-    )?;
-
-    // Receive response.
-    let response: Message = crate::rpc::recv_response(&token)?;
+    let response: Message =
+        super::cancel::call_with_payload(tid, sockfd, &mut request, &buffer[..send_len])?;
 
     // Check whether system call succeeded or not.
     if response.status != 0 {

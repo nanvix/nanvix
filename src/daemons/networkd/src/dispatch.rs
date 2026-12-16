@@ -138,7 +138,10 @@ pub fn is_networking_kind(kind: &SystemCallMessageKind) -> bool {
 pub fn is_cancellable_kind(kind: &SystemCallMessageKind) -> bool {
     matches!(
         kind,
-        SystemCallMessageKind::AcceptSocketRequest | SystemCallMessageKind::ConnectSocketRequest
+        SystemCallMessageKind::AcceptSocketRequest
+            | SystemCallMessageKind::ConnectSocketRequest
+            | SystemCallMessageKind::SendSocketRequest
+            | SystemCallMessageKind::SendToSocketRequest
     )
 }
 
@@ -252,24 +255,28 @@ pub fn dispatch_message(
 ///
 /// - `backend`: Reference to the networking backend.
 /// - `endpoints`: Host endpoints that the daemon created for the guest.
+/// - `calls`: Calls in flight that their guest thread can cancel.
 /// - `source`: The message source (identifies the calling thread).
 /// - `syscall_msg`: The parsed `SendSocketRequest` system call message.
 /// - `data`: The payload pulled from the caller.
 ///
 /// # Returns
 ///
-/// The response message to send back to the guest.
+/// The response message to send back to the guest, or `None` if the guest cancelled the call
+/// before it sent any byte.
 ///
 pub fn dispatch_send(
     backend: &NetBackend,
     endpoints: &EndpointTable,
+    calls: &Arc<CallTable>,
     source: MessageSender,
     syscall_msg: SystemCallMessage,
     data: &[u8],
-) -> Message {
+) -> Option<Message> {
     let tid: ThreadIdentifier = source.tid;
     let request: SendSocketRequest = SendSocketRequest::from_bytes(syscall_msg.payload);
-    do_send(backend, endpoints, tid, request, data)
+    let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()));
+    do_send(backend, endpoints, &call, tid, request, data)
 }
 
 ///
@@ -283,25 +290,29 @@ pub fn dispatch_send(
 /// - `backend`: Reference to the networking backend.
 /// - `filter`: Host egress filter applied to the destination address.
 /// - `endpoints`: Host endpoints that the daemon created for the guest.
+/// - `calls`: Calls in flight that their guest thread can cancel.
 /// - `source`: The message source (identifies the calling thread).
 /// - `syscall_msg`: The parsed `SendToSocketRequest` system call message.
 /// - `data`: The datagram payload pulled from the caller.
 ///
 /// # Returns
 ///
-/// The response message to send back to the guest.
+/// The response message to send back to the guest, or `None` if the guest cancelled the call
+/// before it sent any byte.
 ///
 pub fn dispatch_sendto(
     backend: &NetBackend,
     filter: &HostFilter,
     endpoints: &EndpointTable,
+    calls: &Arc<CallTable>,
     source: MessageSender,
     syscall_msg: SystemCallMessage,
     data: &[u8],
-) -> Message {
+) -> Option<Message> {
     let tid: ThreadIdentifier = source.tid;
     let request: SendToSocketRequest = SendToSocketRequest::from_bytes(syscall_msg.payload);
-    do_sendto(backend, filter, endpoints, tid, request, data)
+    let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()));
+    do_sendto(backend, filter, endpoints, &call, tid, request, data)
 }
 
 ///
@@ -769,33 +780,43 @@ fn do_shutdown(
 fn do_send(
     backend: &NetBackend,
     endpoints: &EndpointTable,
+    call: &Call,
     tid: ThreadIdentifier,
     request: SendSocketRequest,
     data: &[u8],
-) -> Message {
+) -> Option<Message> {
     trace!("networkd::send(): tid={tid:?}, request={request:?}, data.len={}", data.len());
     let count: usize = { request.count } as usize;
     if data.len() != count {
-        return build_error(tid, ErrorCode::InvalidArgument);
+        return answer(call, build_error(tid, ErrorCode::InvalidArgument));
     }
 
-    match with_endpoint(backend, endpoints, request.sockfd, |fd, wait| {
-        backend.send(fd, data, count, request.flags, Some(wait))
-    }) {
+    let endpoint: PinnedEndpoint<'_> =
+        match endpoints.pin_with(backend, to_host_fd(request.sockfd), call.cancellation()) {
+            Ok(endpoint) => endpoint,
+            Err(code) => return answer(call, build_error(tid, code)),
+        };
+    // A cancellation that comes after the first bytes stops the send, which then returns their
+    // count, and is answered (see the `calls` module).
+    let sent: Result<isize, NetError> =
+        backend.send(endpoint.fd(), data, count, request.flags, Some(endpoint.cancellation()));
+    let response: Message = match endpoint.complete(sent) {
         Ok(count) => SendSocketResponse::build(tid, count as i32),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
-    }
+    };
+    answer(call, response)
 }
 
 fn do_sendto(
     backend: &NetBackend,
     filter: &HostFilter,
     endpoints: &EndpointTable,
+    call: &Call,
     tid: ThreadIdentifier,
     request: SendToSocketRequest,
     data: &[u8],
-) -> Message {
+) -> Option<Message> {
     trace!("networkd::sendto(): tid={tid:?}, request={request:?}, data.len={}", data.len());
     // Enforce host egress policy before sending to an explicit destination. This mirrors the
     // check performed by `do_connect()`: a `sendto()` to an arbitrary address is equivalent to a
@@ -804,15 +825,16 @@ fn do_sendto(
     // `sendto()` request, so this check covers it too.
     let address: SocketAddress = match decode_address("sendto", tid, request.address()) {
         Ok(address) => address,
-        Err(response) => return response,
+        Err(response) => return answer(call, response),
     };
-    let endpoint: PinnedEndpoint<'_> = match endpoints.pin(backend, to_host_fd(request.sockfd)) {
-        Ok(endpoint) => endpoint,
-        Err(code) => return build_error(tid, code),
-    };
+    let endpoint: PinnedEndpoint<'_> =
+        match endpoints.pin_with(backend, to_host_fd(request.sockfd), call.cancellation()) {
+            Ok(endpoint) => endpoint,
+            Err(code) => return answer(call, build_error(tid, code)),
+        };
     if !permits(filter, endpoint.info(), &address) {
         trace!("networkd::sendto(): destination denied by host egress filter");
-        return build_error(tid, ErrorCode::PermissionDenied);
+        return answer(call, build_error(tid, ErrorCode::PermissionDenied));
     }
     let sent: Result<isize, NetError> = backend.sendto(
         endpoint.fd(),
@@ -822,11 +844,12 @@ fn do_sendto(
         &address,
         Some(endpoint.cancellation()),
     );
-    match endpoint.complete(sent) {
+    let response: Message = match endpoint.complete(sent) {
         Ok(count) => SendToSocketResponse::build(tid, count as i32),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
-    }
+    };
+    answer(call, response)
 }
 
 fn do_recvfrom(

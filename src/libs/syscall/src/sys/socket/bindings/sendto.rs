@@ -61,7 +61,10 @@ use ::syslog::trace_syscall;
 ///
 /// The `sendto()` function returns the number of bytes sent on success. On error, it returns `-1`
 /// and sets `errno` to indicate the error. The number of bytes sent may be less than the
-/// requested amount if the socket send buffer becomes full.
+/// requested amount if the socket send buffer becomes full. A caught signal that interrupts the
+/// wait for room in the send buffer makes it fail with `EINTR` if it sent nothing, and return the
+/// number of bytes that it sent otherwise, unless its handler was installed with `SA_RESTART`,
+/// which resumes the wait. A datagram is sent whole or not at all.
 ///
 /// # Safety
 ///

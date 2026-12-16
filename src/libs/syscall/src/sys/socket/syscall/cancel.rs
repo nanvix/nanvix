@@ -21,7 +21,10 @@ use ::sys::{
         RequestIdentifier,
         RequestToken,
     },
-    pm::ThreadIdentifier,
+    pm::{
+        ProcessIdentifier,
+        ThreadIdentifier,
+    },
 };
 use ::sysapi::ffi::c_int;
 
@@ -57,9 +60,57 @@ pub(super) fn call(
     sockfd: c_int,
     request: &mut Message,
 ) -> Result<Message, Error> {
+    call_pushing(tid, sockfd, request, None)
+}
+
+///
+/// # Description
+///
+/// Does what [`call`] does for a call whose payload follows its request, such as a `send()`, and
+/// pushes `payload` after the request, with signals still blocked. The push does not wait, as the
+/// kernel hands it to the host at once, so the payload precedes the cancellation, if any.
+///
+/// # Parameters
+///
+/// - `tid`: Thread identifier of the calling thread.
+/// - `sockfd`: networkd descriptor of the call, for diagnostics.
+/// - `request`: Request of the call.
+/// - `payload`: Payload of the call.
+///
+/// # Returns
+///
+/// The response of the call, unless the cancellation came before the call sent any byte, which
+/// networkd then does not answer: the call fails with `Interrupted` instead. A send that the
+/// cancellation stopped after its first bytes is answered with their count.
+///
+pub(super) fn call_with_payload(
+    tid: ThreadIdentifier,
+    sockfd: c_int,
+    request: &mut Message,
+    payload: &[u8],
+) -> Result<Message, Error> {
+    call_pushing(tid, sockfd, request, Some(payload))
+}
+
+/// Sends `request`, followed by `payload`, if any, with signals blocked, and receives the response
+/// of the call, which it cancels if a caught signal interrupts the wait (see [`call`]).
+fn call_pushing(
+    tid: ThreadIdentifier,
+    sockfd: c_int,
+    request: &mut Message,
+    payload: Option<&[u8]>,
+) -> Result<Message, Error> {
     let mut initial_epoch: Option<u32> = None;
     let signal_mask: SignalMaskGuard = SignalMaskGuard::block_all_since(&mut initial_epoch)?;
     let token: RequestToken = crate::rpc::send_request(request)?;
+    if let Some(payload) = payload {
+        ::sys::kcall::ipc::__kcall_push_tagged(
+            ProcessIdentifier::KERNEL,
+            ThreadIdentifier::KERNEL,
+            payload,
+            token.identifier(),
+        )?;
+    }
     match crate::rpc::recv_response_interruptible_after(&token, signal_mask, &mut initial_epoch) {
         Err(error) if error.code == ErrorCode::Interrupted => {
             if cancel(tid, sockfd, token.identifier())? {

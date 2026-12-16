@@ -22,14 +22,8 @@ use ::sys::{
         Error,
         ErrorCode,
     },
-    ipc::{
-        Message,
-        RequestToken,
-    },
-    pm::{
-        ProcessIdentifier,
-        ThreadIdentifier,
-    },
+    ipc::Message,
+    pm::ThreadIdentifier,
 };
 use ::sysapi::ffi::c_int;
 
@@ -51,7 +45,10 @@ use ::sysapi::ffi::c_int;
 ///
 /// # Returns
 ///
-/// On success, the number of bytes sent is returned. On error, an error is returned.
+/// On success, the number of bytes sent is returned. On error, an error is returned. A caught
+/// signal that interrupts the wait for room makes the call fail with `Interrupted` if it sent
+/// nothing, and return the number of bytes that it sent otherwise, unless the handler of the signal
+/// was installed with `SA_RESTART`, which resumes the wait. A datagram is sent whole or not at all.
 ///
 pub fn sendto(
     sockfd: c_int,
@@ -79,21 +76,11 @@ pub fn sendto(
         ));
     }
 
-    // Build metadata-only request and send it via IPC message. The push below carries the length
-    // of the datagram.
+    // Build metadata-only request, send it via IPC message, followed by the datagram payload via
+    // data chunk transfer, which carries the length of the datagram, and receive the response,
+    // unless a caught signal cancels the call before it sent any byte.
     let mut request: Message = SendToSocketRequest::build(tid, sockfd, flags, &address);
-    let token: RequestToken = crate::rpc::send_request(&mut request)?;
-
-    // Push the datagram payload via data chunk transfer.
-    ::sys::kcall::ipc::__kcall_push_tagged(
-        ProcessIdentifier::KERNEL,
-        ThreadIdentifier::KERNEL,
-        buffer,
-        token.identifier(),
-    )?;
-
-    // Receive response.
-    let response: Message = crate::rpc::recv_response(&token)?;
+    let response: Message = super::cancel::call_with_payload(tid, sockfd, &mut request, buffer)?;
 
     // Check whether system call succeeded or not.
     if response.status != 0 {

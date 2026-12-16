@@ -12,10 +12,11 @@
 //! The cancellation is exact: it reports that it cancelled the call only if the call had not
 //! committed to its result yet (see [`net_backend::cancel`]), nor finished. The call then consumed
 //! nothing, and it is not answered, since its caller returns `EINTR`. Otherwise, the call returns
-//! its result promptly and answers as usual, and the caller drains that answer. A call that the
-//! cancellation reaches before it starts does not reach its socket at all, so that it cannot act on
-//! a socket that took the descriptor of the one that the caller closed after the cancellation: a
-//! `connect()` then makes no connection, as if the signal had come before the call.
+//! its result promptly and answers as usual, and the caller drains that answer: a send that the
+//! cancellation stopped after its first bytes, which committed it, answers with their count. A call
+//! that the cancellation reaches before it starts does not reach its socket at all, so that it
+//! cannot act on a socket that took the descriptor of the one that the caller closed after the
+//! cancellation: a `connect()` then makes no connection, as if the signal had come before the call.
 //!
 //! [`SocketTable::pin_with`]: net_backend::table::SocketTable::pin_with
 
