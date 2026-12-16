@@ -307,6 +307,21 @@ struct LoadImage {
     size: usize,
     /// Memory segments mapped in the range.
     segments: Vec<MemorySegment>,
+    /// Whether the image is loaded, and how its range is released when it is unloaded.
+    state: ImageState,
+}
+
+/// State of the memory image of a dynamic library.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageState {
+    /// The segments are mapped, and the range is released to the virtual address allocator once
+    /// they are unmapped.
+    Loaded,
+    /// The segments are mapped, and the range is in flight in the map of memory segments, which
+    /// releases it once they are unmapped (see [`LoadImage::record_unloading()`]).
+    Unloading,
+    /// The segments are unmapped, and the range is released, unless a page could not be unmapped.
+    Unloaded,
 }
 
 impl LoadImage {
@@ -330,37 +345,88 @@ impl LoadImage {
             base,
             size,
             segments: Vec::new(),
+            state: ImageState::Loaded,
         })
     }
-}
 
-impl Drop for LoadImage {
-    fn drop(&mut self) {
+    ///
+    /// # Description
+    ///
+    /// Records the range of the image as in flight in the map of memory segments, before the image
+    /// is unloaded with the registry of libraries unlocked, so that the child of a `fork()` that
+    /// duplicates the process meanwhile unmaps the segments and releases the range. The caller holds
+    /// the registry, from which it removed the library, and keeps the signals that it could catch
+    /// blocked until the image is unloaded (see `crate::sys::mman::record_unmapping()`).
+    ///
+    /// # Returns
+    ///
+    /// On success, empty is returned. On failure, an error is returned instead, and the range is not
+    /// recorded.
+    ///
+    fn record_unloading(&mut self) -> Result<(), Error> {
+        crate::sys::mman::record_unmapping(
+            self.base,
+            self.size,
+            self.segments
+                .iter()
+                .map(|segment| (segment.base(), segment.capacity())),
+        )?;
+        self.state = ImageState::Unloading;
+        Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Unloads the image, unless it is unloaded already: unmaps its segments, each from its lowest
+    /// page up, and then releases its range to the virtual address allocator, so that neither
+    /// unloading a library nor failing to load it leaks address space. The range stays reserved if
+    /// a page could not be unmapped: the allocator must not hand out a page that is still mapped,
+    /// because the next owner of the page expects to map it. A range in flight is released in the
+    /// same critical section of the map of memory segments as its records are removed.
+    ///
+    fn unload(&mut self) {
+        let state: ImageState = mem::replace(&mut self.state, ImageState::Unloaded);
+        if state == ImageState::Unloaded {
+            return;
+        }
+
         let mut unmapped: bool = true;
         for segment in self.segments.drain(..) {
             let _base: VirtualAddress = segment.base();
             if let Err(_error) = segment.unmap() {
                 ::syslog::warn!(
-                    "drop(): failed to unmap segment (base={_base:?}, error={_error:?})"
+                    "unload(): failed to unmap segment (base={_base:?}, error={_error:?})"
                 );
                 unmapped = false;
             }
         }
-
         if !unmapped {
             ::syslog::warn!(
-                "drop(): leaking range of library image (base={:?}, size={})",
-                self.base,
-                self.size
-            );
-        } else if let Err(_error) = ::sysalloc::vaddr::release(self.base, self.size) {
-            ::syslog::warn!(
-                "drop(): failed to release range of library image (base={:?}, size={}, \
-                 error={_error:?})",
+                "unload(): leaking range of library image (base={:?}, size={})",
                 self.base,
                 self.size
             );
         }
+
+        if state == ImageState::Unloading {
+            crate::sys::mman::release_unmapped(self.base, self.size, unmapped);
+        } else if unmapped {
+            if let Err(_error) = ::sysalloc::vaddr::release(self.base, self.size) {
+                ::syslog::warn!(
+                    "unload(): failed to release range of library image (base={:?}, size={}, \
+                     error={_error:?})",
+                    self.base,
+                    self.size
+                );
+            }
+        }
+    }
+}
+
+impl Drop for LoadImage {
+    fn drop(&mut self) {
+        self.unload();
     }
 }
 
@@ -1745,6 +1811,28 @@ impl DynamicLibrary {
             }
         }
         dependencies
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Prepares the memory image of the library to be unloaded once `dlclose()` drops the library,
+    /// which it removed from the registry of libraries that the caller still holds. The range of the
+    /// image is recorded as in flight, so that the child of a `fork()` that duplicates the process
+    /// before the library is dropped unmaps and releases it. Recording the range requires that the
+    /// signals that the calling thread could catch stay blocked until the library is dropped.
+    /// Otherwise, or if the range cannot be recorded, the image is unloaded at once, which no
+    /// `fork()` interleaves with, as `fork()` takes the registry.
+    ///
+    /// # Parameters
+    ///
+    /// - `signals_blocked`: Whether the signals that the calling thread could catch stay blocked
+    ///   until the library is dropped.
+    ///
+    pub fn prepare_unload(&mut self, signals_blocked: bool) {
+        if !signals_blocked || self.image.record_unloading().is_err() {
+            self.image.unload();
+        }
     }
 
     /// Returns the `DT_RUNPATH` directories of the library, split on `:`.

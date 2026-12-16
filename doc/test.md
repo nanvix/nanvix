@@ -129,7 +129,9 @@ and the suite reports the latency of `fork()`. Further cases keep busy the descr
 registries of the threads library, the locks of the dynamic loader (with `lib/libmul.so` from
 `posix-tests-ramfs.img`), the environment, the registry of the handlers of `atexit()`, and the state
 of `dlerror()`, and their children take the same locks; another has a thread and children call
-`getentropy()`, which the kernel serves without a lock of the library. Three last cases have a
+`getentropy()`, which the kernel serves without a lock of the library. Other cases fork while a
+thread unmaps memory, maps memory, or unloads a library with the locks released: each child must
+get the same range back, so that it inherits no untracked range or page. Three last cases have a
 signal handler fork while its thread changes protections and maps pages, calls `getentropy()` and
 locks a mutex, or uses the environment, `atexit()` and `dlerror()`, back to back. Children are
 polled until a deadline and killed if they hang, and `alarm()` bounds the run, so that a child that

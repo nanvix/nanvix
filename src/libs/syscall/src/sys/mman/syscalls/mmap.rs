@@ -11,12 +11,14 @@ use crate::{
         syscalls::{
             lock_segments,
             mmap_reserve,
-            unmap_and_release,
+            relock_segments,
             LockedSegments,
+            Segments,
         },
         MemoryMapProtectionFlags,
     },
 };
+use ::spin::MutexGuard;
 use ::sys::{
     error::{
         Error,
@@ -35,6 +37,16 @@ use ::sysalloc::vaddr;
 ///
 /// Maps a new memory segment.
 ///
+/// The range of the segment is reserved, and recorded as in flight, with the map of memory segments
+/// locked. Its pages are mapped with the map unlocked, so that the lock is not held across the
+/// kernel call that maps them. The segment is added to the map, and the record removed, with the
+/// map locked again. So `fork()`, which locks the map, duplicates the process either before the
+/// range is reserved, or after the segment is in the map, or in between, and then the child unmaps
+/// and releases the range (see `unlock_segments_in_child()`). The signals that the calling thread
+/// could catch stay blocked throughout, so that no handler of the thread forks while the range is
+/// in flight, which would have the child both finish the mapping and resume it. No handler could
+/// run during the kernel call anyway.
+///
 /// # Parameters
 ///
 /// - `length`: Length of the memory segment to be mapped.
@@ -44,8 +56,7 @@ use ::sysalloc::vaddr;
 ///
 /// On success, this function returns the base address of the newly mapped memory segment.
 /// On failure, it returns an `Error` indicating the reason for the failure, and releases the range
-/// that it reserved for the segment, so that later mappings can reuse it, unless a page of the
-/// range could not be unmapped.
+/// that it reserved for the segment, so that later mappings can reuse it.
 ///
 pub fn mmap(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddress, Error> {
     ::syslog::trace!("mmap(): length={length}, prot={prot:?}");
@@ -59,35 +70,61 @@ pub fn mmap(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddr
             Error::new(ErrorCode::InvalidArgument, reason)
         })?;
 
-    // Reserve virtual address space from the unified mmap region.
+    // Reserve virtual address space from the unified mmap region, and record it as in flight.
+    let mut locked: LockedSegments = lock_segments()?;
     let segment_base: VirtualAddress = mmap_reserve(aligned_length)?;
-
-    // Attempt to allocate a new memory segment (maps physical pages).
-    let segment: MemorySegment = match MemorySegment::new(segment_base, aligned_length, prot.into())
+    if let Err(error) = locked
+        .segments
+        .record_in_flight(segment_base, aligned_length)
     {
-        Ok(segment) => segment,
+        release(segment_base, aligned_length);
+        return Err(error);
+    }
+
+    // Map the pages of the segment with the map unlocked.
+    let LockedSegments {
+        segments,
+        _signal_mask: signal_mask,
+    } = locked;
+    drop(segments);
+    let mapped: Result<MemorySegment, Error> =
+        MemorySegment::new(segment_base, aligned_length, prot.into());
+
+    // Add the new segment to the map, or release its range, and remove the record.
+    let mut segments: MutexGuard<'static, Segments> = relock_segments();
+    segments.forget_in_flight(segment_base, aligned_length);
+    let result: Result<VirtualAddress, Error> = match mapped {
+        Ok(segment) => {
+            segments.mapped.insert(segment_base, segment);
+            Ok(segment_base)
+        },
         Err(error) => {
             // Nothing is mapped, because the kernel rolls back a mapping that fails part-way.
-            if let Err(_error) = vaddr::release(segment_base, aligned_length) {
-                ::syslog::warn!(
-                    "mmap(): failed to release range (base={segment_base:?}, \
-                     length={aligned_length}, error={_error:?})"
-                );
-            }
-            return Err(error);
+            release(segment_base, aligned_length);
+            Err(error)
         },
     };
 
-    // Add new segment to the map of memory segments. The segment is mapped before the map is
-    // locked, so that the lock is not held across the kernel call that maps it.
-    let mut segments: LockedSegments = match lock_segments() {
-        Ok(segments) => segments,
-        Err(error) => {
-            unmap_and_release(segment);
-            return Err(error);
-        },
-    };
-    segments.insert(segment.base(), segment);
+    // The map is unlocked before the signal mask is restored.
+    drop(segments);
+    drop(signal_mask);
+    result
+}
 
-    Ok(segment_base)
+///
+/// # Description
+///
+/// Releases the range that [`mmap()`] reserved for a segment that it did not map.
+///
+/// # Parameters
+///
+/// - `base`: Base address of the range.
+/// - `length`: Length of the range in bytes.
+///
+fn release(base: VirtualAddress, length: usize) {
+    if let Err(_error) = vaddr::release(base, length) {
+        ::syslog::warn!(
+            "mmap(): failed to release range (base={base:?}, length={length}, error={_error:?})"
+        );
+    }
 }

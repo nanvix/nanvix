@@ -45,6 +45,11 @@ cfg_if::cfg_if! {
             unlock_segments_after_fork,
             unlock_segments_in_child,
         };
+        #[cfg(feature = "dlfcn")]
+        pub(crate) use self::syscalls::{
+            record_unmapping,
+            release_unmapped,
+        };
     }
 }
 

@@ -30,12 +30,13 @@
 //! 1. The dynamic loader: the registry of libraries, then the libraries pinned in the global scope,
 //!    then the global symbol table, then the search paths, then the error that `dlerror()` reports.
 //!    The holders of the registry load and unload libraries, which takes the lock of each library,
-//!    the descriptor cache, the environment, the virtual address allocator, the request state and
-//!    the heap. `fork()` does not take the lock of each library: only the holders of the registry
-//!    change a library, and other threads only read it, so the child unlocks every library. The
-//!    libraries pinned for their fork handlers come right after those pinned in the global scope. A
-//!    holder of the registry may wait for the lock of a library, so the threads that lock a library
-//!    without the registry block signals too. The holders of the error take no other lock.
+//!    the descriptor cache, the environment, the map of memory segments, the virtual address
+//!    allocator, the request state and the heap. `fork()` does not take the lock of each library:
+//!    only the holders of the registry change a library, and other threads only read it, so the
+//!    child unlocks every library. The libraries pinned for their fork handlers come right after
+//!    those pinned in the global scope. A holder of the registry may wait for the lock of a
+//!    library, so the threads that lock a library without the registry block signals too. The
+//!    holders of the error take no other lock.
 //! 2. The registries of the threads library: those of the cleanup handlers, of the condition
 //!    variables, of the mutexes, of the read-write locks, and of the thread-specific data. Their
 //!    holders allocate memory. `fork()` does not take the lock of the state of each read-write
@@ -52,9 +53,10 @@
 //! 7. The thread registry. Its holders release the stacks of threads, which takes the virtual
 //!    address allocator, and allocate memory.
 //! 8. The map of memory segments. Its holders reserve address space, which takes the virtual
-//!    address allocator, and allocate memory. Its `child` handler also finishes the unmapping of the
-//!    ranges that other threads of the parent were unmapping, which takes the virtual address
-//!    allocator and the heap, whose `child` handlers run before it.
+//!    address allocator, and allocate memory. Its `child` handler also finishes the operations that
+//!    other threads of the parent were running on the ranges that they map or unmap with the map
+//!    unlocked, which takes the virtual address allocator and the heap, whose `child` handlers run
+//!    before it.
 //! 9. The virtual address allocator. Its holders take no other lock.
 //! 10. The request state. Its holders allocate memory.
 //! 11. The heap. Its holders take no other lock.

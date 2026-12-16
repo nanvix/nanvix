@@ -15,6 +15,7 @@ use crate::{
         lock_masked,
         MaskedGuard,
     },
+    rpc::SignalMaskGuard,
 };
 use ::alloc::{
     collections::{
@@ -25,7 +26,10 @@ use ::alloc::{
     sync::Arc,
     vec::Vec,
 };
-use ::spin::Mutex;
+use ::spin::{
+    Mutex,
+    MutexGuard,
+};
 use ::sys::error::{
     Error,
     ErrorCode,
@@ -182,6 +186,21 @@ pub fn dlclose(handle: &DlHandle) -> Result<(), Error> {
     // correctly decrements that dependency's reference count without unloading
     // it. The actual unmap happens when `fini_order` is dropped below, with the
     // registry lock NOT held (segment teardown issues kernel calls).
+    //
+    // The range of each removed library is first recorded as in flight, with the
+    // registry lock held, so that the child of a fork() that duplicates the process
+    // before the range is released finds the library either loaded or in flight,
+    // and unmaps and releases it. The signals that the thread could catch stay
+    // blocked until the libraries are dropped, as in munmap(): a handler that forked
+    // meanwhile would have the child both finish the unloading and resume it. This
+    // also keeps the memory of the libraries from being freed with signals unblocked.
+    let signal_mask: Option<SignalMaskGuard> = match SignalMaskGuard::block_all() {
+        Ok(signal_mask) => Some(signal_mask),
+        Err(_error) => {
+            ::syslog::warn!("dlclose(): failed to block signals (error={_error:?})");
+            None
+        },
+    };
     {
         let mut registry: MaskedGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
             lock_masked(&DYNAMIC_LIBRARY_REGISTRY);
@@ -219,7 +238,9 @@ pub fn dlclose(handle: &DlHandle) -> Result<(), Error> {
                     handle,
                     registry.len()
                 );
-                dlfile.lock().take_dependencies();
+                let mut library: MutexGuard<'_, DynamicLibrary> = dlfile.lock();
+                library.take_dependencies();
+                library.prepare_unload(signal_mask.is_some());
             }
         }
     }
@@ -228,6 +249,7 @@ pub fn dlclose(handle: &DlHandle) -> Result<(), Error> {
     // removed from the registry, unmapping their segments, and releasing their
     // address ranges and file descriptors. The registry lock is not held here.
     drop(fini_order);
+    drop(signal_mask);
 
     Ok(())
 }
