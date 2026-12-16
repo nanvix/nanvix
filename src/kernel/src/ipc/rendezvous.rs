@@ -82,35 +82,65 @@ impl RendezvousTimeout {
     /// # Description
     ///
     /// Resolves a wire [`Timeout`] descriptor into a [`RendezvousTimeout`], computing the absolute
-    /// deadline of a finite, non-zero timeout from the monotonic clock.
+    /// deadline of a finite, non-zero timeout from the kernel clock. A call that restarts one that a
+    /// caught signal interrupted keeps the deadline of that call instead, so that restarts do not
+    /// extend the wait. Once that deadline passed, the restart only probes for its counterpart: a
+    /// thread that sleeps past its deadline may take a signal rather than time out (pending timer
+    /// signals come first when alarms are checked), so signals that keep coming, such as those of a
+    /// timer due whenever alarms are checked, would otherwise restart the wait forever.
     ///
     /// # Parameters
     ///
     /// - `timeout`: The timeout descriptor supplied by the caller.
+    /// - `restart_deadline`: Deadline of the interrupted call that this call restarts, if any.
     ///
     /// # Returns
     ///
     /// On success, the resolved timeout. On failure (a deadline that overflows the system clock),
     /// an error is returned instead.
     ///
-    pub fn resolve(timeout: Timeout) -> Result<Self, Error> {
+    pub fn resolve(timeout: Timeout, restart_deadline: Option<SystemTime>) -> Result<Self, Error> {
         match timeout.as_finite()? {
             // Infinite: block until the counterpart arrives.
             None => Ok(Self::Infinite),
             // Finite, zero duration: non-blocking probe.
             Some((0, 0)) => Ok(Self::NonBlocking),
-            // Finite, non-zero duration: compute an absolute deadline from the monotonic clock.
+            // Finite, non-zero duration: keep the deadline of the interrupted call, if any, or
+            // compute an absolute deadline from the kernel clock.
             Some((secs, nanos)) => {
-                let duration: Duration = Duration::new(secs as u64, nanos);
                 let now: SystemTime = clock::now();
-                match now.checked_add_duration(&duration) {
+                match restart_deadline {
+                    Some(deadline) if deadline <= now => Ok(Self::NonBlocking),
                     Some(deadline) => Ok(Self::Deadline(deadline)),
-                    None => Err(Error::new(
-                        ErrorCode::InvalidArgument,
-                        "rendezvous timeout overflows the system clock",
-                    )),
+                    None => {
+                        let duration: Duration = Duration::new(secs as u64, nanos);
+                        match now.checked_add_duration(&duration) {
+                            Some(deadline) => Ok(Self::Deadline(deadline)),
+                            None => Err(Error::new(
+                                ErrorCode::InvalidArgument,
+                                "rendezvous timeout overflows the system clock",
+                            )),
+                        }
+                    },
                 }
             },
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the deadline that a restart of the call keeps: that of a bounded wait. An infinite
+    /// wait has none, and neither has a non-blocking probe, which a restart probes again.
+    ///
+    /// # Returns
+    ///
+    /// The deadline of a bounded wait, or [`None`] otherwise.
+    ///
+    pub fn restart_deadline(&self) -> Option<SystemTime> {
+        match self {
+            Self::Deadline(deadline) => Some(*deadline),
+            Self::Infinite | Self::NonBlocking => None,
         }
     }
 
@@ -1018,3 +1048,13 @@ pub unsafe fn cleanup_thread(tid: ThreadIdentifier) -> Vec<ThreadIdentifier> {
 
     threads_to_interrupt
 }
+
+//==================================================================================================
+// Tests
+//==================================================================================================
+
+#[cfg(feature = "test")]
+mod test;
+
+#[cfg(feature = "test")]
+pub(crate) use test::test;

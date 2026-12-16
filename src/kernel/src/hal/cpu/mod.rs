@@ -21,6 +21,7 @@ pub use signal_frame::{
     FrameLayout,
     SigFrame,
     SigFrameError,
+    SigFrameRestart,
     FPU_AREA_SIZE,
     SIGFRAME_MAGIC,
 };

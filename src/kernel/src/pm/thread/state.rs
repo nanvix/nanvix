@@ -37,6 +37,7 @@ use ::sys::{
         ThreadIdentifier,
         SIG_MAX,
     },
+    time::SystemTime,
 };
 
 //==================================================================================================
@@ -47,19 +48,27 @@ use ::sys::{
 /// # Description
 ///
 /// Kernel-call number and raw arguments captured when a blocking kernel call is interrupted by a
-/// deliverable, caught signal.
+/// deliverable, caught signal, with the deadline that bounds the call.
 ///
 /// When the interrupting signal's handler is installed with `SA_RESTART`, the signal-delivery
 /// checkpoint uses this record to rewind the interrupted thread to its kernel-call trap instruction
 /// and reload the original argument registers, so the call is transparently restarted after the
 /// handler returns (the kernel's analog of Linux's `ERESTARTSYS`).
 ///
-#[derive(Clone, Copy, Debug)]
+/// A timed push or pull resolves its relative timeout to an absolute deadline when it starts, and
+/// its restart keeps that deadline instead of resolving the timeout again, so that restarts do not
+/// extend the wait. The signal frame of the handler records the restart, and `sigreturn()` arms it
+/// for the next kernel call of the thread, which is the restarted call (the kernel's analog of the
+/// restart blocks of Linux).
+///
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KcallRestart {
     /// Kernel-call number (the value the user left in the accumulator).
     pub number: u32,
     /// Raw kernel-call arguments, in argument-register order.
     pub args: [u32; 4],
+    /// Absolute deadline that bounds the call, if any, which its restart keeps.
+    pub deadline: Option<SystemTime>,
 }
 
 ///
@@ -113,6 +122,12 @@ pub struct ThreadState {
     /// Recorded when a caught signal interrupts a blocking call and consumed at the signal-delivery
     /// checkpoint to transparently restart the call when the handler requests it.
     restart: Option<KcallRestart>,
+    /// Restart that the thread performs with its next kernel call, if the restart keeps a deadline.
+    ///
+    /// Armed by `sigreturn()` from the signal frame that saved the context of the restart, and taken
+    /// by the next kernel call of the thread, or moved into the next signal frame, which saves that
+    /// context again before the thread performs the restart.
+    resumed_restart: Option<KcallRestart>,
     /// CPU time charged to the thread, in nanoseconds.
     cpu_time_ns: u64,
     /// Monotonic timestamp, in nanoseconds, up to which CPU time was charged while running.
@@ -122,6 +137,54 @@ pub struct ThreadState {
 //==================================================================================================
 // Implementations
 //==================================================================================================
+
+impl KcallRestart {
+    ///
+    /// # Description
+    ///
+    /// Creates the record of a kernel call.
+    ///
+    /// # Parameters
+    ///
+    /// - `number`: Kernel-call number.
+    /// - `args`: Raw kernel-call arguments, in argument-register order.
+    /// - `deadline`: Absolute deadline that bounds the call, if any.
+    ///
+    /// # Returns
+    ///
+    /// The new record.
+    ///
+    pub const fn new(number: u32, args: [u32; 4], deadline: Option<SystemTime>) -> Self {
+        Self {
+            number,
+            args,
+            deadline,
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the deadline that a kernel call keeps if it performs this restart.
+    ///
+    /// # Parameters
+    ///
+    /// - `number`: Number of the kernel call.
+    /// - `args`: Raw arguments of the kernel call, in argument-register order.
+    ///
+    /// # Returns
+    ///
+    /// The deadline of this restart if the kernel call `number` with `args` performs it, or
+    /// [`None`] otherwise.
+    ///
+    pub fn deadline_for(&self, number: u32, args: [u32; 4]) -> Option<SystemTime> {
+        if self.number == number && self.args == args {
+            self.deadline
+        } else {
+            None
+        }
+    }
+}
 
 impl ThreadState {
     ///
@@ -169,6 +232,7 @@ impl ThreadState {
             signal_epoch: 0,
             saved_blocked: None,
             restart: None,
+            resumed_restart: None,
             cpu_time_ns: 0,
             cpu_time_mark_ns: 0,
         }
@@ -637,6 +701,41 @@ impl ThreadState {
     ///
     pub(crate) fn take_restart(&mut self) -> Option<KcallRestart> {
         self.restart.take()
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Arms the restart that the thread performs with its next kernel call.
+    ///
+    /// # Parameters
+    ///
+    /// - `restart`: The restart, or [`None`] to disarm it.
+    ///
+    pub(crate) fn set_resumed_restart(&mut self, restart: Option<KcallRestart>) {
+        self.resumed_restart = restart;
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the restart that the thread performs with its next kernel call, if any.
+    ///
+    pub(crate) fn resumed_restart(&self) -> Option<KcallRestart> {
+        self.resumed_restart
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Takes the restart that the thread performs with its next kernel call, disarming it.
+    ///
+    /// # Returns
+    ///
+    /// The armed [`KcallRestart`], or [`None`] if no restart is armed.
+    ///
+    pub(crate) fn take_resumed_restart(&mut self) -> Option<KcallRestart> {
+        self.resumed_restart.take()
     }
 
     ///

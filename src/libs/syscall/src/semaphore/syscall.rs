@@ -217,8 +217,8 @@ pub fn sem_post(sem: *const sem_t) -> Result<(), Error> {
 /// Waits for the named semaphore `sem` and decrements it, until the real-time clock reaches
 /// `deadline`, if any.
 ///
-/// A signal handler installed with `SA_RESTART` restarts the wait from the kernel with the timeout
-/// that was left when the wait started, so a restarted wait may last past `deadline`.
+/// A signal handler installed with `SA_RESTART` restarts the wait from the kernel, which keeps
+/// `deadline`.
 ///
 /// # Errors
 ///

@@ -159,7 +159,11 @@ with `EAGAIN` when it interrupted the holder of the heap or of the request state
 allocates (in a child that blocks `SIGABRT`) must leave the child exiting normally, or with the
 status of `abort()`; neither may hang. Handlers and the child are waited for until a deadline, and
 `alarm()` bounds the run.
-Kernel signal-state tests also check that the alarm deadline survives `exec()`.
+Kernel signal-state tests also check that the alarm deadline survives `exec()`, that a signal frame
+records the restart of an interrupted call with the deadline that the restart keeps, and that the
+restart that `sigreturn()` arms gives its deadline only to the call that it restarts, once. The
+rendezvous tests check that a restarted timed push or pull keeps its deadline, and only probes for
+its counterpart once that deadline passed.
 The `test-rust-kernel` signal-checkpoint tests verify caught-signal delivery alongside successful
 kernel calls, nested handlers, pending and ignored signals, unsigned kernel-call results, and
 independent per-thread epochs without requiring user-space TLS. They also verify that atomically
@@ -232,8 +236,12 @@ The `posix/test-c-semaphore` suite covers named semaphores: creating and reopeni
 same address, the references that `sem_close()` releases, persistence until `sem_unlink()`,
 invalid names and values, use after `sem_unlink()`, inheritance across `fork()` with blocking
 waits that another process ends, a `sem_wait()` interrupted by a signal, `sem_timedwait()`
-timeouts, and cleanup at process exit. It also covers `sem_trywait()`, `sem_timedwait()`, and
-`sem_getvalue()` on unnamed semaphores.
+timeouts, and cleanup at process exit. A `sem_timedwait()` that a periodic `SIGALRM`, caught with
+`SA_RESTART`, interrupts every 100 ms, and then every millisecond, so that a signal is due whenever
+the kernel checks the deadline, must still fail with `ETIMEDOUT` once its deadline passed, and end
+within a second of it: the kernel restarts it with the deadline that it started with, so that the
+signal cannot extend it. It also covers `sem_trywait()`, `sem_timedwait()`, and `sem_getvalue()`
+on unnamed semaphores.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges

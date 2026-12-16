@@ -19,8 +19,14 @@
 // Imports
 //==================================================================================================
 
-use crate::hal::arch::x86::mem::gdt::SegmentSelector;
-use ::sys::pm::SI_TIMER;
+use crate::{
+    hal::arch::x86::mem::gdt::SegmentSelector,
+    pm::KcallRestart,
+};
+use ::sys::{
+    pm::SI_TIMER,
+    time::SystemTime,
+};
 
 pub(crate) use crate::hal::cpu::align_down_residue;
 pub use crate::hal::{
@@ -32,6 +38,7 @@ pub use crate::hal::{
         FrameLayout,
         SigFrame,
         SigFrameError,
+        SigFrameRestart,
         FPU_AREA_SIZE,
         SIGFRAME_MAGIC,
     },
@@ -121,6 +128,55 @@ pub fn set_timer_origin(frame: &mut SigFrame, value: usize) {
     frame.siginfo[SI_CODE_INDEX] = u32::from_ne_bytes(SI_TIMER.to_ne_bytes());
     frame.siginfo[SI_VALUE_INDEX] = value as u32;
     frame.siginfo[SI_VALUE_INDEX + 1] = (value >> 32) as u32;
+}
+
+///
+/// # Description
+///
+/// Records in a signal frame the restart that its context performs once it resumes, if the restart
+/// keeps a deadline. The frame records nothing for a restart without a deadline, which has nothing
+/// to keep.
+///
+/// # Parameters
+///
+/// - `frame`: The frame to update.
+/// - `restart`: The restart.
+///
+pub fn set_restart(frame: &mut SigFrame, restart: KcallRestart) {
+    if let Some(deadline) = restart.deadline {
+        frame.restart = SigFrameRestart {
+            valid: 1,
+            number: restart.number,
+            args: restart.args,
+            deadline_nanos: deadline.nanoseconds(),
+            reserved: 0,
+            deadline_secs: deadline.seconds(),
+        };
+    }
+}
+
+///
+/// # Description
+///
+/// Returns the restart that the context saved in a signal frame performs once it resumes. The frame
+/// that `sigreturn()` restores comes from user space, so a record whose deadline is invalid counts
+/// as none.
+///
+/// # Parameters
+///
+/// - `frame`: The frame.
+///
+/// # Returns
+///
+/// The restart, with the deadline that it keeps, or [`None`] if the frame records none.
+///
+pub fn recorded_restart(frame: &SigFrame) -> Option<KcallRestart> {
+    let record: SigFrameRestart = frame.restart;
+    if record.valid == 0 {
+        return None;
+    }
+    let deadline: SystemTime = SystemTime::new(record.deadline_secs, record.deadline_nanos)?;
+    Some(KcallRestart::new(record.number, record.args, Some(deadline)))
 }
 
 ///

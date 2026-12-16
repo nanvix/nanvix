@@ -21,7 +21,7 @@ const TEST_KERNEL_ARGS_MAGIC: &str = "test_magic=0xDEADBEEF";
 ///
 /// # Description
 ///
-/// Runs the in-kernel tests of the memory, kernel heap, clock, and event subsystems.
+/// Runs the in-kernel tests of the memory, kernel heap, clock, event, and rendezvous subsystems.
 ///
 pub(crate) fn test() {
     if !crate::hal::mem::test() {
@@ -36,6 +36,9 @@ pub(crate) fn test() {
     }
     if !crate::event::test() {
         panic!("event manager tests failed");
+    }
+    if !crate::ipc::rendezvous::test() {
+        panic!("rendezvous tests failed");
     }
 }
 

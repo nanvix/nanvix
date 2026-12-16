@@ -30,6 +30,12 @@
 //! entry masks, so each return restores only its interrupted context's mask. If no restorer is
 //! registered, delivery retains the pending signal and undoes any pending suspension's mask.
 //!
+//! A frame also records the restart of an interrupted call that its context performs once it
+//! resumes, if the restart keeps a deadline: the call that delivery restarts for an `SA_RESTART`
+//! handler, or the restart that `sigreturn()` armed and that the thread has not performed yet.
+//! `sigreturn()` arms that restart for the next kernel call of the thread, so that a timed push or
+//! pull keeps the deadline that it resolved when it started, however many times it restarts.
+//!
 //! [`sigframe`]: crate::pm::process::state::sigframe
 //!
 
@@ -76,6 +82,7 @@ use crate::{
                 validate_and_restore,
                 FrameLayout,
                 SigFrame,
+                SigFrameRestart,
                 SignalCpuContext,
                 FPU_AREA_SIZE,
                 RETADDR_SIZE,
@@ -107,6 +114,7 @@ use ::sys::{
         SA_SIGINFO,
         SIG_MAX,
     },
+    time::SystemTime,
 };
 
 //==================================================================================================
@@ -402,6 +410,36 @@ impl ProcessManager {
     ///
     /// # Description
     ///
+    /// Takes the restart that `sigreturn()` armed on the running thread, and returns the deadline
+    /// that the restart keeps if the kernel call that the thread is making performs it. Any other
+    /// call discards the restart, so that its deadline bounds no later call.
+    ///
+    /// # Parameters
+    ///
+    /// - `number`: Number of the kernel call that the running thread is making.
+    /// - `args`: Raw arguments of that call, in argument-register order.
+    ///
+    /// # Returns
+    ///
+    /// The deadline of the interrupted call that this call restarts, or [`None`] if this call
+    /// restarts none.
+    ///
+    pub fn take_running_thread_restart_deadline(
+        &mut self,
+        number: u32,
+        args: [u32; 4],
+    ) -> Option<SystemTime> {
+        let tid: ThreadIdentifier = self.get_tid();
+        let mut thread = self.get_running_mut().find_thread_mut(tid)?;
+        thread
+            .thread_state_mut()
+            .take_resumed_restart()?
+            .deadline_for(number, args)
+    }
+
+    ///
+    /// # Description
+    ///
     /// Evaluates and, if warranted, performs delivery of a pending signal to the running
     /// thread at the kernel-call return-to-user boundary.
     ///
@@ -596,10 +634,9 @@ impl ProcessManager {
         // original argument registers, so the call transparently re-executes after the handler
         // returns. Without SA_RESTART the recorded EINTR result (already in the saved accumulator)
         // stands and the record is simply discarded.
+        let restart: Option<KcallRestart> = restart.filter(|_| (sa_flags & SA_RESTART) != 0);
         if let Some(restart) = restart {
-            if (sa_flags & SA_RESTART) != 0 {
-                prepare_kcall_restart(&mut cpu, restart.number, restart.args);
-            }
+            prepare_kcall_restart(&mut cpu, restart.number, restart.args);
         }
 
         // One delivery consumes one pending instance: the thread-directed one first, else the
@@ -626,6 +663,7 @@ impl ProcessManager {
             sa_flags,
             restorer,
             timer_value,
+            restart,
         ) {
             Some(frame) => frame,
             None => return SignalDeliveryOutcome::Escalate,
@@ -743,9 +781,9 @@ impl ProcessManager {
 
         // Build the signal frame on the faulting thread's user stack. An unbuildable frame (for
         // example, a smashed user stack) escalates to the default action.
-        let (frame_top, info_ptr, ctx_ptr): (usize, usize, usize) = match self
-            .build_signal_frame(pid, tid, owner_tid, cpu, blocked, signum, sa_flags, restorer, None)
-        {
+        let (frame_top, info_ptr, ctx_ptr): (usize, usize, usize) = match self.build_signal_frame(
+            pid, tid, owner_tid, cpu, blocked, signum, sa_flags, restorer, None, None,
+        ) {
             Some(frame) => frame,
             None => return SyncSignalOutcome::Terminate,
         };
@@ -801,8 +839,9 @@ impl ProcessManager {
     ///
     /// The caller is responsible for snapshotting the interrupted context into `cpu`, redirecting
     /// the interrupted thread into the handler, and committing the blocked-mask and pending-set
-    /// changes. A pending suspension's saved mask is transferred to the frame only after every
-    /// write succeeds, so nested handlers cannot consume or overwrite that restoration.
+    /// changes. A pending suspension's saved mask, and the restart that `sigreturn()` armed, are
+    /// transferred to the frame only after every write succeeds, so nested handlers cannot consume
+    /// or overwrite them.
     ///
     /// # Parameters
     ///
@@ -818,6 +857,9 @@ impl ProcessManager {
     ///   address.
     /// - `timer_value`: Value of the POSIX timer that posted the signal, or [`None`] if no timer
     ///   posted it.
+    /// - `restart`: The interrupted call that `cpu` restarts once it resumes, or [`None`] if this
+    ///   delivery restarts none, in which case the frame records the restart that `sigreturn()`
+    ///   armed, if any.
     ///
     /// # Returns
     ///
@@ -840,6 +882,7 @@ impl ProcessManager {
         sa_flags: i32,
         restorer: usize,
         timer_value: Option<usize>,
+        restart: Option<KcallRestart>,
     ) -> Option<(usize, usize, usize)> {
         let user_sp: usize = cpu.sp as usize;
         let layout: FrameLayout = frame_layout(user_sp)?;
@@ -872,6 +915,17 @@ impl ProcessManager {
         let mut frame: SigFrame = build_frame(cpu, restore_mask, fpu, signum, has_siginfo);
         if let Some(value) = timer_value {
             sigframe::set_timer_origin(&mut frame, value);
+        }
+        // The frame records the restart that its context performs once it resumes, so that the
+        // restart keeps its deadline: the call that this delivery restarts, or else the restart
+        // that `sigreturn()` armed and that the thread has not performed yet.
+        let resumed: Option<KcallRestart> = self
+            .get_running()
+            .find_thread(tid)?
+            .thread_state()
+            .resumed_restart();
+        if let Some(restart) = restart.or(resumed) {
+            sigframe::set_restart(&mut frame, restart);
         }
 
         // Copy the save area to user space.
@@ -915,10 +969,12 @@ impl ProcessManager {
             return None;
         }
 
-        self.get_running_mut()
-            .find_thread_mut(tid)?
-            .thread_state_mut()
-            .take_saved_blocked();
+        {
+            let mut thread = self.get_running_mut().find_thread_mut(tid)?;
+            let state = thread.thread_state_mut();
+            state.take_saved_blocked();
+            state.take_resumed_restart();
+        }
 
         Some((layout.frame_top, info_ptr, ctx_ptr))
     }
@@ -1021,6 +1077,7 @@ impl ProcessManager {
             siginfo: [0u32; 8],
             cpu: SignalCpuContext::default(),
             fpu: [0u8; FPU_AREA_SIZE],
+            restart: SigFrameRestart::default(),
         };
         if self
             .vmcopy_from_user(
@@ -1038,11 +1095,14 @@ impl ProcessManager {
             Err(_) => return Err(SigReturnFailure::Forged),
         };
 
-        // Each frame owns its restoration, including the mask from an interrupted sigsuspend().
+        // Each frame owns its restoration, including the mask from an interrupted sigsuspend(), and
+        // the restart that the restored context performs with its next kernel call, which keeps the
+        // deadline of the interrupted call.
         {
             if let Some(mut thread) = self.get_running_mut().find_thread_mut(tid) {
                 let state = thread.thread_state_mut();
                 state.set_blocked(frame.blocked & !UNBLOCKABLE);
+                state.set_resumed_restart(sigframe::recorded_restart(&frame));
             }
         }
         self.restore_thread_fpu(tid, owner_tid == tid, &frame.fpu);
