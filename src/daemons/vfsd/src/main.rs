@@ -22,6 +22,7 @@ mod ipc;
 mod networkd;
 mod pending;
 mod pipe_wait;
+mod thread_exit;
 
 //==================================================================================================
 // Imports
@@ -130,6 +131,10 @@ pub fn main() {
                 // Not a signup response -- buffer it for later processing.
                 ::syslog::info!("buffered IPC message during signup");
                 buffered_messages.push_back(message);
+            } else if message.message_type == MessageType::ThreadTerminationEvent {
+                // The kernel reports the termination of a thread after the requests that the
+                // thread sent, so buffering both in arrival order keeps the termination after them.
+                buffered_messages.push_back(message);
             } else {
                 // Non-IPC messages during signup are discarded.
                 ::syslog::error!(
@@ -200,6 +205,18 @@ pub fn main() {
 
     // Process any messages that were buffered during the signup phase.
     while let Some(message) = buffered_messages.pop_front() {
+        if message.message_type == MessageType::ThreadTerminationEvent {
+            if let Err(e) = thread_exit::handle_thread_termination(
+                &message,
+                &mut assemblers,
+                &mut pending,
+                &mut console_wait,
+                &mut pipe_wait,
+            ) {
+                ::syslog::error!("failed to handle buffered thread termination (error={:?})", e);
+            }
+            continue;
+        }
         match ipc::handle_ipc_message(
             message,
             &mut assemblers,
@@ -517,7 +534,15 @@ pub fn main() {
                     ::syslog::warn!("received unexpected process creation event, ignoring");
                 },
                 MessageType::ThreadTerminationEvent => {
-                    ::syslog::warn!("received unexpected thread termination event, ignoring");
+                    if let Err(e) = thread_exit::handle_thread_termination(
+                        &message,
+                        &mut assemblers,
+                        &mut pending,
+                        &mut console_wait,
+                        &mut pipe_wait,
+                    ) {
+                        ::syslog::error!("failed to handle thread termination (error={:?})", e);
+                    }
                 },
                 MessageType::PullResponse => {
                     ::syslog::warn!("received unexpected pull response, ignoring");

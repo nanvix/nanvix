@@ -210,23 +210,61 @@ impl PipeWaitTable {
     /// Called when a process exits or replaces its image: its parked readers and writers can no
     /// longer be answered, so they are discarded before EOF/`EPIPE` wakeups run for its peers.
     pub fn purge_pid(&mut self, pid: ProcessIdentifier) {
-        Self::purge_readers(&mut self.readers, pid);
-        Self::purge_writers(&mut self.writers, pid);
+        Self::purge_readers(&mut self.readers, |reader| reader.source_pid == pid);
+        Self::purge_writers(&mut self.writers, |writer| writer.source_pid == pid);
     }
 
-    /// Removes all readers belonging to `pid`, dropping now-empty per-pipe queues.
-    fn purge_readers(map: &mut BTreeMap<u64, VecDeque<BlockedReader>>, pid: ProcessIdentifier) {
-        map.retain(|_, queue| {
-            queue.retain(|r| r.source_pid != pid);
-            !queue.is_empty()
+    /// Drops every suspended request issued by thread `tid` of process `pid`.
+    ///
+    /// Called when the thread terminates while its siblings keep running: its parked readers can no
+    /// longer take data, and the bytes of its parked writers that the pipe did not accept yet are
+    /// discarded, as they would be had the thread cancelled the request.
+    ///
+    /// Returns the pipes whose queues lost a request. A request queued behind a dropped one may
+    /// proceed now, so they must be rebalanced.
+    pub fn purge_tid(&mut self, pid: ProcessIdentifier, tid: ThreadIdentifier) -> BTreeSet<u64> {
+        let mut pipes: BTreeSet<u64> = Self::purge_readers(&mut self.readers, |reader| {
+            reader.source_pid == pid && reader.source_tid == tid
         });
+        pipes.append(&mut Self::purge_writers(&mut self.writers, |writer| {
+            writer.source_pid == pid && writer.source_tid == tid
+        }));
+        pipes
     }
 
-    /// Removes all writers belonging to `pid`, dropping now-empty per-pipe queues.
-    fn purge_writers(map: &mut BTreeMap<u64, VecDeque<BlockedWriter>>, pid: ProcessIdentifier) {
-        map.retain(|_, queue| {
-            queue.retain(|w| w.source_pid != pid);
+    /// Removes the readers selected by `purged`, dropping now-empty per-pipe queues, and returns
+    /// the pipes that lost a reader.
+    fn purge_readers(
+        map: &mut BTreeMap<u64, VecDeque<BlockedReader>>,
+        purged: impl Fn(&BlockedReader) -> bool,
+    ) -> BTreeSet<u64> {
+        let mut pipes: BTreeSet<u64> = BTreeSet::new();
+        map.retain(|pipe_id, queue| {
+            let parked: usize = queue.len();
+            queue.retain(|r| !purged(r));
+            if queue.len() != parked {
+                pipes.insert(*pipe_id);
+            }
             !queue.is_empty()
         });
+        pipes
+    }
+
+    /// Removes the writers selected by `purged`, dropping now-empty per-pipe queues, and returns
+    /// the pipes that lost a writer.
+    fn purge_writers(
+        map: &mut BTreeMap<u64, VecDeque<BlockedWriter>>,
+        purged: impl Fn(&BlockedWriter) -> bool,
+    ) -> BTreeSet<u64> {
+        let mut pipes: BTreeSet<u64> = BTreeSet::new();
+        map.retain(|pipe_id, queue| {
+            let parked: usize = queue.len();
+            queue.retain(|w| !purged(w));
+            if queue.len() != parked {
+                pipes.insert(*pipe_id);
+            }
+            !queue.is_empty()
+        });
+        pipes
     }
 }

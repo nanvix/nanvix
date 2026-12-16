@@ -22,6 +22,7 @@ the protocols used at its boundaries, and the state machines observed by clients
 - Parking and reviving blocking console and pipe operations.
 - Keeping the namespace of POSIX named semaphores and parking blocked `sem_wait()` calls.
 - Cloning and reclaiming filesystem state on fork, exec, and process exit.
+- Reclaiming the requests of client threads that terminate while their siblings keep running.
 - Tracking socket descriptors in the flat descriptor table and forwarding final endpoint closes to
   `networkd`.
 
@@ -57,6 +58,7 @@ flowchart LR
     syscall -->|stdout and stderr IKC| kernel
     procd <-->|Process-management IPC| loop
     kernel -->|Console availability IKC| loop
+    kernel -->|Thread-termination events| loop
     loop <--> vfs
     loop --- asm
     loop --- pending
@@ -86,11 +88,12 @@ Startup in [`main.rs`](../../src/daemons/vfsd/src/main.rs) proceeds as follows:
    choose the root semantics of each VM when it builds the multi-image. A legacy single image is
    always mounted writable.
 4. Send a signup request to `procd`.
-5. Wait for `SignupResponse`, buffering guest IPC that arrives before signup completes.
+5. Wait for `SignupResponse`, buffering guest IPC and thread-termination events that arrive before
+   signup completes.
 6. Send a one-way `ConsoleInputSubscribe` IKC request.
 7. Start the HostFS read-retry timer thread.
 8. Create the request assemblers, HostFS pending queue, and console and pipe wait tables.
-9. Dispatch the buffered IPC and enter the main receive loop.
+9. Dispatch the buffered messages, in arrival order, and enter the main receive loop.
 
 Root-image initialization failures are logged and startup continues. Failure to send the console
 subscription is fatal, but the subscription has no acknowledgement; a later host-side registration
@@ -101,6 +104,8 @@ The main loop receives every message through `__kcall_recv()` and dispatches by 
 - `MessageType::Ipc` carries guest system calls and trusted process-management messages.
 - `MessageType::Ikc` carries HostFS responses, console notifications, and acknowledgements for
   fire-and-forget I/O.
+- `MessageType::ThreadTerminationEvent` reports a terminated thread (see
+  [Thread Termination](#thread-termination)).
 - Other message types are unexpected and are logged and ignored.
 
 Only a `Shutdown` process-management message from `procd` terminates the loop. HostFS and console
@@ -120,6 +125,7 @@ or for terminal or pipe readiness.
 | `pending.rs`      | HostFS operation correlation and response completion.              |
 | `console_wait.rs` | FIFO of parked console readers and retry state.                    |
 | `pipe_wait.rs`    | Per-pipe FIFOs of parked readers and writers.                      |
+| `thread_exit.rs`  | Reclamation of the requests of terminated client threads.          |
 | `networkd.rs`     | Best-effort forwarding of final socket endpoint closes.            |
 | `error.rs`        | VFS error translation and response construction.                   |
 
@@ -224,7 +230,7 @@ response parts until the declared `total_parts` is complete.
 
 Incomplete assemblers have no timeout, but their count is bounded. At capacity, `vfsd` evicts one
 incomplete stream and answers it with `NoBufferSpace`; exec and process exit purge streams owned by
-the affected process.
+the affected process, and thread termination purges those of the terminated thread.
 
 ### Bulk Read and Write
 
@@ -384,11 +390,11 @@ cannot stall later I/O on the descriptor forever.
 
 The pending queue holds at most 64 operations and tombstones. Operation ID zero is reserved for
 `FIRE_AND_FORGET`, which is used for cleanup closes that have no waiting client. Responses for that
-ID are discarded. Exec, process exit, and interrupted HostFS reads turn pending operations into
-tombstones, which keep their IDs reserved for 30 seconds so that late responses cannot complete
-other operations. A successful late open is closed remotely; other late responses are discarded. An
-expired tombstone is reclaimed when the queue needs its slot, and a response that arrives afterward
-is dropped.
+ID are discarded. Exec, process exit, thread termination, and interrupted HostFS reads turn pending
+operations into tombstones, which keep their IDs reserved for 30 seconds so that late responses
+cannot complete other operations. A successful late open is closed remotely; other late responses
+are discarded. An expired tombstone is reclaimed when the queue needs its slot, and a response that
+arrives afterward is dropped.
 
 A watchdog guards the host-side worker. If callers wait on `hostfsd` for 30 seconds while no HostFS
 response arrives, `vfsd` declares the backend lost: the waiting operations fail with `IoErr`, their
@@ -509,6 +515,25 @@ successful fork clone gives the child those of its parent.
 `vfsd` also sends fire-and-forget terminal-access and terminal-signal notifications to `procd` for
 job-control policy and delivery.
 
+### Thread Termination
+
+A thread may terminate while a request that it sent is still retained by `vfsd`, for example when a
+signal handler calls `pthread_exit()` before the C library cancels an interrupted read, or when
+the kernel terminates the thread. Its siblings keep running, so no process-exit message follows.
+Instead, the kernel binds `vfsd`, which it recognizes by name when it spawns it, as the thread-exit
+observer: it delivers to `vfsd` a `ThreadTerminationEvent` for every thread that terminates, with
+the same `ThreadTerminationInfo` payload and ordering guarantees that `procd` gets. The event follows
+every message that the thread sent before it terminated, so `vfsd` has handled them all. Events are
+accepted only from the kernel sender.
+
+On such an event, `vfsd` drops what the terminated thread left behind: its incomplete multipart
+requests, its parked console reads, its parked pipe reads, and its parked pipe writes, whose bytes
+that the pipe did not accept yet are discarded as on cancellation. Its pending HostFS operations
+become tombstones, so a late reply completes no operation of another thread, and a successful late
+open is closed remotely. The requests of sibling threads are kept, and the pipes and the console
+queue that lost a request are serviced again, so that a request that waited behind a dropped one
+proceeds as soon as it can.
+
 ### Network Descriptor Protocol
 
 Socket creation and data I/O remain `networkd` operations. Once a socket endpoint exists, a
@@ -595,11 +620,11 @@ stateDiagram-v2
     PipeParked --> ReplyReady: peer progress, EOF, or broken pipe
     ConsoleParked --> Cancelled: cancel request
     PipeParked --> Cancelled: cancel request
-    Assembling --> Dropped: exec or process exit
-    HostPending --> AbandonedHostPending: exec, exit, or read cancellation
+    Assembling --> Dropped: exec, process exit, or thread exit
+    HostPending --> AbandonedHostPending: exec, exit, thread exit, or read cancellation
     HostPending --> ReplyReady: backend lost, IoErr
-    ConsoleParked --> Dropped: process exits
-    PipeParked --> Dropped: exec or process exit
+    ConsoleParked --> Dropped: process or thread exits
+    PipeParked --> Dropped: exec, process exit, or thread exit
     AbandonedHostPending --> LateCompletion: matching response
     AbandonedHostPending --> Dropped: tombstone expires
     LateCompletion --> Dropped: discard or remote-close open
@@ -676,6 +701,7 @@ The common protocol paths rely on the following invariants:
 - A caller waits on `hostfsd` only while a watchdog period is scheduled. If `vfsd` cannot schedule
   one, it refuses a new HostFS wait with `ResourceBusy` and fails the unguarded waits with `IoErr`.
 - Only `procd` may mutate process lifecycle state.
+- Only the kernel may report the termination of a thread.
 - Only `vfsd` may submit internal console, pipe, and HostFS read-retry and watchdog messages.
 
 Malformed guest messages return `InvalidMessage`. Local VFS errors are translated to the nearest
@@ -689,7 +715,7 @@ failures in essential identity, signup, or sending the console subscription are 
 ## Current Limits
 
 - Incomplete guest multipart requests have no timeout, although they are bounded and purged on
-  exec and process exit.
+  exec, process exit, and thread exit.
 - A pending HostFS operation waits as long as `hostfsd` keeps answering other requests; only 30
   seconds without any HostFS response fail it. Operations other than reads have no signal
   cancellation. Abandoned operations retain queue capacity until their late responses drain or
@@ -713,6 +739,7 @@ failures in essential identity, signup, or sending the console subscription are 
 - [HostFS operation table](../../src/libs/hostfs-api/src/table.rs)
 - [Console wait state](../../src/daemons/vfsd/src/console_wait.rs)
 - [Pipe wait state](../../src/daemons/vfsd/src/pipe_wait.rs)
+- [Thread termination](../../src/daemons/vfsd/src/thread_exit.rs)
 - [Read and write handlers](../../src/daemons/vfsd/src/handler/readwrite.rs)
 - [Pipe handlers](../../src/daemons/vfsd/src/handler/pipe.rs)
 - [Guest read client](../../src/libs/syscall/src/unistd/syscall/read.rs)

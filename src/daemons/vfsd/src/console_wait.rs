@@ -89,6 +89,16 @@ impl ConsoleWaitTable {
         self.readers.retain(|reader| reader.source_pid != pid);
     }
 
+    /// Removes all requests issued by thread `tid` of process `pid`, which terminated.
+    ///
+    /// Returns whether a request was removed.
+    pub fn purge_tid(&mut self, pid: ProcessIdentifier, tid: ThreadIdentifier) -> bool {
+        let parked: usize = self.readers.len();
+        self.readers
+            .retain(|reader| reader.source_pid != pid || reader.source_tid != tid);
+        self.readers.len() != parked
+    }
+
     /// Records that UserVM has console input or EOF available for one snapshot.
     pub fn mark_input_available(&mut self) {
         self.input_available = true;

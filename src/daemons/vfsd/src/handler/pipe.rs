@@ -723,7 +723,7 @@ fn wake_writers(pipe_id: u64, pipe_wait: &mut PipeWaitTable) -> bool {
 ///
 /// Reviving writers adds data (which may free a reader to run) and reviving readers frees space
 /// (which may let a writer run); the loop terminates once neither side can make further progress.
-fn rebalance(pipe_id: u64, pipe_wait: &mut PipeWaitTable) {
+pub(crate) fn rebalance(pipe_id: u64, pipe_wait: &mut PipeWaitTable) {
     loop {
         let writers_progressed: bool = wake_writers(pipe_id, pipe_wait);
         let readers_progressed: bool = wake_readers(pipe_id, pipe_wait);

@@ -138,3 +138,35 @@ fn purged_staged_stat_is_discarded_on_metadata() {
     assert!(queue.discard_abandoned_operation(op_id));
     assert!(!queue.discard_abandoned_operation(op_id));
 }
+
+#[test]
+fn purged_thread_open_is_closed_when_it_completes_late() {
+    let mut queue = PendingQueue::new();
+    let guest = vfs_resolve_path(0, "/mnt/file").expect("anchor hostfs path");
+    let path = RoutedHostPath::new(guest).expect("route hostfs path");
+    let open_id = OperationId::from_raw(7);
+    let open = pending(PendingOpKind::Open { path, flags: 0 });
+    let (process, thread) = (open.source_pid, open.source_tid);
+    queue.insert(open_id, open).expect("queue should have room");
+    let sibling = ThreadIdentifier::from(21);
+    let sibling_id = OperationId::from_raw(8);
+    let sibling_op = PendingOp {
+        response_context: ResponseContext::new(
+            MessageSender::new(process, sibling),
+            RequestIdentifier::from_raw(2),
+        ),
+        source_tid: sibling,
+        source_pid: process,
+        kind: PendingOpKind::Stat,
+    };
+    queue
+        .insert(sibling_id, sibling_op)
+        .expect("queue should have room");
+
+    queue.purge_tid(process, thread);
+
+    // The late reply of the open must close the descriptor that it returns.
+    assert!(queue.get_mut(open_id).is_none(), "the open should be abandoned");
+    assert_eq!(queue.table.take_tombstone(open_id), Some(LateReply::CloseOpened));
+    assert!(queue.get_mut(sibling_id).is_some(), "the sibling operation should stay pending");
+}

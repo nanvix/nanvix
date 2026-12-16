@@ -33,7 +33,8 @@ events/messages.
 - Owns the kernel's scheduling events, which are process and thread lifecycle events: process
   creation, thread termination, and process termination, delivered in production order.
 - Handles IPC-based process management requests, such as `waitpid()`, and drops the waits of a
-  thread when its termination event arrives.
+  thread when its termination event arrives. The VFS daemon (`vfsd`) receives a copy of every
+  thread-termination event too, and drops the requests of the terminated thread.
 
 ## Building Daemons
 
