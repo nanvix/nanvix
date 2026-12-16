@@ -4,26 +4,14 @@
 use super::{
     info,
     start_response,
-};
-use containerd_shim_protos::types::introspection::RuntimeInfo;
-use protobuf::{
-    well_known_types::any::Any,
-    Message,
-};
-
-#[cfg(unix)]
-use super::{
     ShimExecutor,
     TERMINATE_TIMEOUT,
 };
-#[cfg(unix)]
 use crate::args::ShimArgs;
-#[cfg(unix)]
 use chrono::{
     DateTime,
     Utc,
 };
-#[cfg(unix)]
 use containerd_shim_protos::{
     api,
     shim_async::{
@@ -31,8 +19,8 @@ use containerd_shim_protos::{
         TaskClient,
     },
     ttrpc,
+    types::introspection::RuntimeInfo,
 };
-#[cfg(unix)]
 use nanvix_shim_core::{
     runtime::{
         CancellationToken,
@@ -41,8 +29,12 @@ use nanvix_shim_core::{
     },
     state::WorkloadState,
 };
-#[cfg(unix)]
+use protobuf::{
+    well_known_types::any::Any,
+    Message,
+};
 use std::{
+    path::Path,
     sync::{
         atomic::{
             AtomicUsize,
@@ -52,7 +44,6 @@ use std::{
     },
     time::Duration,
 };
-#[cfg(unix)]
 use tokio::{
     sync::{
         oneshot,
@@ -108,14 +99,11 @@ fn info_rejects_malformed_options() {
 }
 
 /// Exit status of the workload of [`ExitedRuntime`].
-#[cfg(unix)]
 const EXIT_STATUS: u32 = 255;
 
 /// Workload runtime whose workload has exited with [`EXIT_STATUS`].
-#[cfg(unix)]
 struct ExitedRuntime;
 
-#[cfg(unix)]
 #[async_trait::async_trait]
 impl WorkloadRuntime for ExitedRuntime {
     async fn prepare(
@@ -174,14 +162,74 @@ impl Drop for StdoutGuard {
     }
 }
 
+/// Restores the standard output of the test process when dropped: `run()` closes it, after it
+/// points it at the standard error, to tell the process that started the shim that the server is
+/// ready.
+#[cfg(windows)]
+struct StdoutGuard(Option<std::os::windows::io::OwnedHandle>);
+
+#[cfg(windows)]
+impl StdoutGuard {
+    fn new() -> Self {
+        use std::os::windows::io::AsHandle;
+
+        let stdout: std::os::windows::io::OwnedHandle = std::io::stdout()
+            .as_handle()
+            .try_clone_to_owned()
+            .expect("failed to duplicate the standard output");
+        Self(Some(stdout))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StdoutGuard {
+    fn drop(&mut self) {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Console::{
+            SetStdHandle,
+            STD_OUTPUT_HANDLE,
+        };
+
+        if let Some(stdout) = self.0.take() {
+            // The standard output takes over the duplicate.
+            unsafe { SetStdHandle(STD_OUTPUT_HANDLE, stdout.into_raw_handle()) };
+        }
+    }
+}
+
+/// Returns the address on which the shim of a test serves, which is unique to the test: a socket in
+/// the directory `dir` of the test, or on Windows, a named pipe named after it.
+fn socket_address(dir: &Path) -> String {
+    if cfg!(windows) {
+        let name: String = dir
+            .file_name()
+            .expect("the directory has no name")
+            .to_string_lossy()
+            .into_owned();
+        format!(r"\\.\pipe\nanvix-shim-test-{name}")
+    } else {
+        format!("unix://{}", dir.join("shim.sock").display())
+    }
+}
+
+/// Tells whether the shim of a test left anything behind at `socket`: its socket, or on Windows,
+/// a named pipe that clients can still open.
+fn socket_exists(socket: &str) -> bool {
+    match socket.strip_prefix("unix://") {
+        Some(path) => Path::new(path).exists(),
+        None => !matches!(
+            std::fs::OpenOptions::new().read(true).write(true).open(socket),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ),
+    }
+}
+
 /// Returns the context of a ttrpc request to the shim.
-#[cfg(unix)]
 fn context() -> ttrpc::context::Context {
     ttrpc::context::with_duration(Duration::from_secs(10))
 }
 
 /// Connects to the ttrpc server of the shim, once it listens.
-#[cfg(unix)]
 async fn connect(socket: &str) -> Client {
     for _ in 0..1000 {
         if let Ok(client) = Client::connect(socket).await {
@@ -194,7 +242,6 @@ async fn connect(socket: &str) -> Client {
 
 /// `run()` serves until a `Shutdown` request finds no task left, and then removes its socket.
 /// `Delete` reports the exit status of the workload.
-#[cfg(unix)]
 #[tokio::test]
 async fn run_returns_after_shutdown_once_no_task_is_left() {
     let dir: tempfile::TempDir = tempfile::tempdir().expect("failed to create a directory");
@@ -203,8 +250,7 @@ async fn run_returns_after_shutdown_once_no_task_is_left() {
         r#"{"annotations":{"com.nanvix.os":"nanvix","com.nanvix.initrd.path":"/app.elf"}}"#,
     )
     .expect("failed to write the OCI spec");
-    let socket_path: std::path::PathBuf = dir.path().join("shim.sock");
-    let socket: String = format!("unix://{}", socket_path.display());
+    let socket: String = socket_address(dir.path());
 
     let args: ShimArgs = ShimArgs {
         id: "test".to_string(),
@@ -250,13 +296,14 @@ async fn run_returns_after_shutdown_once_no_task_is_left() {
         .expect("run() did not return")
         .expect("run() panicked")
         .expect("run() failed");
-    assert!(!socket_path.exists(), "run() did not remove its socket");
+    // An open connection may keep a named pipe alive.
+    drop(client);
+    assert!(!socket_exists(&socket), "run() did not remove its socket");
 }
 
 /// Workload runtime that counts the calls to `cleanup()`. If it is wedged, as when it waits for a
 /// nanvixd that hangs, `prepare()` completes only once it is cancelled, or `cleanup()` never
 /// completes.
-#[cfg(unix)]
 #[derive(Default)]
 struct CleanupRuntime {
     /// Whether `prepare()` waits until it is cancelled, as when nanvixd never becomes ready.
@@ -269,7 +316,6 @@ struct CleanupRuntime {
     cleanups: AtomicUsize,
 }
 
-#[cfg(unix)]
 #[async_trait::async_trait]
 impl WorkloadRuntime for CleanupRuntime {
     async fn prepare(
@@ -311,12 +357,11 @@ impl WorkloadRuntime for CleanupRuntime {
 }
 
 /// Shim that `serve()` serves in a test, until the test sends it an exit signal.
-#[cfg(unix)]
 struct TestShim {
-    /// Bundle of the task, which also holds the socket of the shim.
+    /// Bundle of the task, which also holds the socket of the shim on Unix.
     bundle: tempfile::TempDir,
-    /// Path of the socket of the shim.
-    socket_path: std::path::PathBuf,
+    /// Address of the shim.
+    socket: String,
     /// Client of the Task service of the shim.
     client: TaskClient,
     /// Sends the exit signal to the shim.
@@ -325,7 +370,6 @@ struct TestShim {
     server: JoinHandle<anyhow::Result<()>>,
 }
 
-#[cfg(unix)]
 impl TestShim {
     /// Serves the shim with `runtime`, giving `serve()` `terminate_timeout` to stop the task that
     /// is left on an exit signal.
@@ -336,8 +380,7 @@ impl TestShim {
             r#"{"annotations":{"com.nanvix.os":"nanvix","com.nanvix.initrd.path":"/app.elf"}}"#,
         )
         .expect("failed to write the OCI spec");
-        let socket_path: std::path::PathBuf = bundle.path().join("shim.sock");
-        let socket: String = format!("unix://{}", socket_path.display());
+        let socket: String = socket_address(bundle.path());
 
         let args: ShimArgs = ShimArgs {
             id: "test".to_string(),
@@ -360,7 +403,7 @@ impl TestShim {
         let client: TaskClient = TaskClient::new(connect(&socket).await);
         Self {
             bundle,
-            socket_path,
+            socket,
             client,
             signal,
             server,
@@ -387,13 +430,14 @@ impl TestShim {
             .expect("serve() did not return in time")
             .expect("serve() panicked")
             .expect("serve() failed");
-        assert!(!self.socket_path.exists(), "serve() did not remove its socket");
+        // An open connection may keep a named pipe alive.
+        drop(self.client);
+        assert!(!socket_exists(&self.socket), "serve() did not remove its socket");
     }
 }
 
 /// An exit signal makes `serve()` stop the task that is left, as `Delete` does, before it shuts the
 /// server down. Otherwise, the task (nanvixd and its VM) would outlive the shim.
-#[cfg(unix)]
 #[tokio::test]
 async fn exit_signal_stops_task_left() {
     let runtime: Arc<CleanupRuntime> = Arc::new(CleanupRuntime::default());
@@ -413,7 +457,6 @@ async fn exit_signal_stops_task_left() {
 
 /// On an exit signal, `serve()` gives up stopping the task once its timeout expires, so that a
 /// wedged runtime cannot keep the shim alive.
-#[cfg(unix)]
 #[tokio::test]
 async fn exit_signal_gives_up_on_wedged_runtime() {
     let runtime: Arc<CleanupRuntime> = Arc::new(CleanupRuntime {
@@ -433,7 +476,6 @@ async fn exit_signal_gives_up_on_wedged_runtime() {
 /// An exit signal that arrives while a `Create` waits for nanvixd to start cancels it. `serve()`
 /// then cleans up after the task, and returns at once: it neither waits for its timeout, nor
 /// leaves the task behind.
-#[cfg(unix)]
 #[tokio::test]
 async fn exit_signal_cancels_create_in_progress() {
     let runtime: Arc<CleanupRuntime> = Arc::new(CleanupRuntime {

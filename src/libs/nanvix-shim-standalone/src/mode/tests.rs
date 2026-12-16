@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use super::{
+    binary_directory,
     exit_request,
     http_request,
     kill_exit_status,
@@ -22,7 +23,10 @@ use super::{
 };
 use nanvix_oci::NanvixImageConfig;
 use std::{
-    path::PathBuf,
+    path::{
+        Path,
+        PathBuf,
+    },
     process::{
         ExitStatus,
         Stdio,
@@ -223,6 +227,18 @@ fn exit_requests_name_user_vm_and_signal() {
         body(ExitRequest::Kill(SIGTERM)),
         ("KILL", serde_json::json!({ "user_vm_id": user_vm_id, "signal": 15 }))
     );
+}
+
+/// nanvixd gets the directory of the executable that the configuration names as its binary
+/// directory, but none for a bare name (the default), so that it then looks for its binaries in its
+/// own directory, not in its working directory (the bundle of the task).
+#[test]
+fn binary_directory_is_none_for_bare_name() {
+    let bin: PathBuf = std::env::temp_dir().join("bin");
+    let nanvixd: PathBuf = bin.join("nanvixd.elf");
+    assert_eq!(binary_directory(&nanvixd), Some(bin.as_path()));
+    assert_eq!(binary_directory(Path::new("bin/nanvixd.elf")), Some(Path::new("bin")));
+    assert_eq!(binary_directory(&NanvixRuntimeConfig::default().kernel_path), None);
 }
 
 /// `http_request()` fails once its timeout expires if nanvixd accepts a request but never replies to

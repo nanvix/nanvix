@@ -3,20 +3,35 @@
 
 //! Integration tests for the Nanvix containerd shim.
 //!
-//! These tests exercise the full `StandaloneRuntime` lifecycle using real Nanvix binaries.
-//! They require Nanvix binaries. Set `NANVIX_DIR` to the Nanvix source tree root
-//! (e.g., `export NANVIX_DIR=$HOME/nanvix`). Binaries are expected at `$NANVIX_DIR/bin/`.
+//! These tests exercise the full `StandaloneRuntime` lifecycle using real Nanvix binaries, also
+//! through the shim executable, as containerd runs it. They look for the binaries in the `bin/`
+//! directory of the Nanvix source tree that `NANVIX_DIR` names, by default the one that holds this
+//! test.
 //!
-//! Run with:
+//! Run with `./z build -- test-integration-nanvix-shim` (`.\z.ps1` on Windows), or:
 //!   NANVIX_DIR=/path/to/nanvix cargo test -p containerd-shim-nanvix-v1 --test integration -- --nocapture
 //!
-//! Tests are skipped if the Nanvix binaries are not found.
+//! Tests are skipped if the Nanvix binaries are not found. On Unix, the tests that run the shim
+//! executable are also skipped unless they run as root, as the shim creates its socket in
+//! `/run/containerd`. The test that runs a task through the shim is skipped where a shim
+//! configuration is installed (`/etc/nanvix/shim-config.toml`), which the shim would use instead of
+//! the one of the test.
+
+mod common;
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{
+        Path,
+        PathBuf,
+    },
+    time::Duration,
 };
 
+use containerd_shim_protos::{
+    api,
+    shim_async::TaskClient,
+};
 use nanvix_oci::NanvixImageConfig;
 use nanvix_shim_core::{
     config::NanvixRuntimeConfig,
@@ -29,40 +44,59 @@ use nanvix_shim_core::{
 };
 use nanvix_shim_standalone::StandaloneRuntime;
 
+/// Suffix of the host executables of a Nanvix build (`.elf` on Linux, as for guest programs).
+const HOST_EXE_SUFFIX: &str = if cfg!(windows) { ".exe" } else { ".elf" };
+
+/// Device that discards what is written to it.
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// Time within which nanvixd and the shim must exit once asked to.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Signal with which containerd kills a task (`SIGTERM`, the default of `ctr task kill`).
+const SIGTERM: u32 = 15;
+
+/// Exit status of a task that the shim killed with [`SIGTERM`]: nanvixd stops its VM at once.
+const KILLED_EXIT_STATUS: u32 = 128 + SIGTERM;
+
+/// Configuration of the shim that `scripts/install-shim.sh` installs, which the shim prefers over
+/// the one in its working directory (see `NanvixRuntimeConfig::load_or_default()`).
+const INSTALLED_SHIM_CONFIG: &str = "/etc/nanvix/shim-config.toml";
+
 /// Resolve paths to the Nanvix binaries, or return None if not found.
 struct NanvixPaths {
     nanvixd: PathBuf,
     mkramfs: PathBuf,
     hello_elf: PathBuf,
+    /// Guest program that runs until it is killed: it waits for input that never comes.
+    echo_elf: PathBuf,
 }
 
 impl NanvixPaths {
     fn discover() -> Option<Self> {
-        // TODO(windows): The `HOME` env var is Unix-only. On Windows the equivalent is
-        // `USERPROFILE`. When Windows support is fully integrated, use
-        // `std::env::var("HOME").or(std::env::var("USERPROFILE"))` or `dirs::home_dir()`
-        // to resolve the home directory portably.
-
-        // Prefer NANVIX_DIR env var; fall back to $HOME/nanvix
-        let base: PathBuf = if let Ok(dir) = std::env::var("NANVIX_DIR") {
-            PathBuf::from(dir).join("bin")
-        } else if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home).join("nanvix/bin")
-        } else {
-            return None;
+        // The shim runs in the bundle of its task, so it needs absolute paths: a relative one (for
+        // example `NANVIX_DIR=.`) would name another directory there.
+        let root: PathBuf = match std::env::var_os("NANVIX_DIR") {
+            Some(dir) => std::path::absolute(dir).ok()?,
+            None => Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(3)?
+                .to_path_buf(),
         };
+        let base: PathBuf = root.join("bin");
 
-        // TODO(windows): The `.elf` extension is used for Nanvix guest binaries.
-        // On Windows the build system may produce different extensions (e.g., `.exe`).
-        // When Windows support is fully integrated, determine the correct binary names
-        // per platform or make them configurable.
         let paths = Self {
-            nanvixd: base.join("nanvixd.elf"),
-            mkramfs: base.join("mkramfs.elf"),
+            nanvixd: base.join(format!("nanvixd{HOST_EXE_SUFFIX}")),
+            mkramfs: base.join(format!("mkramfs{HOST_EXE_SUFFIX}")),
             hello_elf: base.join("hello-rust-nostd.elf"),
+            echo_elf: base.join("echo-rust-nostd.elf"),
         };
 
-        if paths.nanvixd.exists() && paths.mkramfs.exists() && paths.hello_elf.exists() {
+        if paths.nanvixd.exists()
+            && paths.mkramfs.exists()
+            && paths.hello_elf.exists()
+            && paths.echo_elf.exists()
+        {
             Some(paths)
         } else {
             None
@@ -74,10 +108,7 @@ impl NanvixPaths {
             kernel_path: self.nanvixd.clone(),
             mkramfs_path: self.mkramfs.clone(),
             temp_dir: temp_dir.to_path_buf(),
-            // TODO(windows): `/dev/null` is Unix-only. On Windows the equivalent is
-            // `NUL`. When Windows support is fully integrated, use a `cfg`-gated
-            // constant: `if cfg!(windows) { "NUL" } else { "/dev/null" }`.
-            extra_args: vec!["-console-file".to_string(), "/dev/null".to_string()],
+            extra_args: vec!["-console-file".to_string(), NULL_DEVICE.to_string()],
         }
     }
 }
@@ -169,11 +200,6 @@ async fn test_standalone_lifecycle_no_ramfs() {
     // Give the application a moment to execute.
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
-    // TODO(windows): Signal 9 (`SIGKILL`) is a Unix concept. On Windows, process
-    // termination uses `TerminateProcess` and there is no direct signal equivalent.
-    // When Windows support is fully integrated, verify that `StandaloneRuntime::kill()`
-    // handles signal translation internally, or use a platform-appropriate constant here.
-
     // Kill — terminates the application via the HTTP API and retrieves its exit code.
     runtime.kill(9).await.unwrap();
 
@@ -239,7 +265,6 @@ async fn test_standalone_lifecycle_with_ramfs() {
     // Give the application a moment to execute.
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
-    // TODO(windows): Same signal concern as `test_standalone_lifecycle_no_ramfs`.
     // Kill + Wait
     runtime.kill(9).await.unwrap();
     let (exit_code, _) = runtime.wait().await;
@@ -257,6 +282,119 @@ async fn test_standalone_lifecycle_with_ramfs() {
     // Cleanup — should remove the ramfs image
     runtime.cleanup().await.unwrap();
     assert!(!img_path.exists(), "ramfs image should have been cleaned up");
+}
+
+// ─── Full lifecycle: through the shim, as containerd runs it ────────────────
+
+/// containerd runs a task through the shim: it starts the shim, creates and starts the task, which
+/// runs in a User VM, kills and waits for it, deletes it, which stops nanvixd, and asks the shim to
+/// shut down.
+#[tokio::test]
+async fn test_shim_task_lifecycle() {
+    let paths = match NanvixPaths::discover() {
+        Some(p) => p,
+        None => {
+            eprintln!("SKIP: Nanvix binaries not found. Set NANVIX_DIR.");
+            return;
+        },
+    };
+    if !common::can_listen() {
+        eprintln!("SKIP: the shim needs root to create its socket in /run/containerd.");
+        return;
+    }
+
+    let tmp: tempfile::TempDir = tempfile::tempdir().expect("failed to create a directory");
+    let bundle: PathBuf = tmp.path().join("bundle");
+    // On Windows, the shim looks for the installed configuration on the drive of the bundle.
+    let installed_config: PathBuf = bundle.join(INSTALLED_SHIM_CONFIG);
+    if installed_config.exists() {
+        eprintln!(
+            "SKIP: the shim would use the configuration installed at {}, not the one of the test.",
+            installed_config.display()
+        );
+        return;
+    }
+    build_rootfs(&bundle.join("rootfs"), &paths.echo_elf, false);
+    std::fs::write(
+        bundle.join("config.json"),
+        r#"{"root":{"path":"rootfs"},"annotations":{"com.nanvix.os":"nanvix",
+            "com.nanvix.arch":"x86","com.nanvix.initrd.path":"/initrd/app.elf"}}"#,
+    )
+    .expect("failed to write the OCI spec");
+    // The shim reads its configuration in its working directory, which is the bundle.
+    let mut config: toml::Table = toml::Table::new();
+    for (key, path) in [
+        ("kernel_path", paths.nanvixd.as_path()),
+        ("mkramfs_path", paths.mkramfs.as_path()),
+        ("temp_dir", tmp.path()),
+    ] {
+        config.insert(key.to_string(), toml::Value::String(path.display().to_string()));
+    }
+    std::fs::write(bundle.join("shim-config.toml"), config.to_string())
+        .expect("failed to write the configuration of the shim");
+
+    let id: &str = "lifecycle";
+    let mut shim: common::Shim = common::start(&bundle, id);
+    let client: TaskClient = common::connect(&shim).await;
+
+    let mut create: api::CreateTaskRequest = api::CreateTaskRequest::new();
+    create.id = id.to_string();
+    create.bundle = bundle.display().to_string();
+    create.stdout = tmp.path().join("console.log").display().to_string();
+    client
+        .create(common::context(), &create)
+        .await
+        .expect("Create failed");
+
+    let mut start: api::StartRequest = api::StartRequest::new();
+    start.id = id.to_string();
+    let nanvixd: u32 = client
+        .start(common::context(), &start)
+        .await
+        .expect("Start failed")
+        .pid;
+    shim.daemon = Some(nanvixd);
+    assert!(common::process_runs(nanvixd), "nanvixd is not running");
+    let mut state: api::StateRequest = api::StateRequest::new();
+    state.id = id.to_string();
+    let status: api::Status = client
+        .state(common::context(), &state)
+        .await
+        .expect("State failed")
+        .status
+        .enum_value_or_default();
+    assert_eq!(status, api::Status::RUNNING);
+
+    let mut kill: api::KillRequest = api::KillRequest::new();
+    kill.id = id.to_string();
+    kill.signal = SIGTERM;
+    client
+        .kill(common::context(), &kill)
+        .await
+        .expect("Kill failed");
+    let mut wait: api::WaitRequest = api::WaitRequest::new();
+    wait.id = id.to_string();
+    let waited: api::WaitResponse = client
+        .wait(common::context(), &wait)
+        .await
+        .expect("Wait failed");
+    assert_eq!(waited.exit_status, KILLED_EXIT_STATUS);
+
+    let mut delete: api::DeleteRequest = api::DeleteRequest::new();
+    delete.id = id.to_string();
+    let deleted: api::DeleteResponse = client
+        .delete(common::context(), &delete)
+        .await
+        .expect("Delete failed");
+    assert_eq!(deleted.exit_status, KILLED_EXIT_STATUS);
+    assert!(common::wait_for_exit(nanvixd, EXIT_TIMEOUT).await, "nanvixd outlived its task");
+
+    client
+        .shutdown(common::context(), &api::ShutdownRequest::new())
+        .await
+        .expect("Shutdown failed");
+    drop(client);
+    assert!(common::wait_for_exit(shim.pid, EXIT_TIMEOUT).await, "the shim did not exit");
 }
 
 // ─── Error: missing initrd ──────────────────────────────────────────────────

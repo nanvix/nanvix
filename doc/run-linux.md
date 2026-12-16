@@ -107,6 +107,11 @@ extra_args = ["-console-file", "/dev/null"]
 > `-gateway-sockaddr` value passed in `extra_args` is stripped with a
 > warning.
 
+The shim runs in the bundle of its task, where relative paths would name files of the bundle, so use
+absolute paths. A bare name, such as the default `nanvixd.elf`, is looked up in `PATH`, and nanvixd
+then loads `kernel.elf` from its own directory; otherwise, the shim passes the directory of
+`kernel_path` to nanvixd with `-bin-dir`.
+
 ## Running Containers
 
 ### Building a Nanvix OCI image
