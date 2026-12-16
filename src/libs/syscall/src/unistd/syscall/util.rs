@@ -191,15 +191,17 @@ pub struct ReadReply {
 /// request, as a regular file does when it stops at its own per-request limit. A stream (a pipe, a
 /// terminal, or the console) never asks, so a read from it makes a single request and returns the
 /// bytes that were available, instead of waiting for more or failing after it consumed them. A
-/// signal or an error after some bytes were transferred ends the read with those bytes, so that
-/// they are not lost. A persistent error is then reported by the next read.
+/// request may cover only the start of its chunk, as one of `pread()` does, which carries at most
+/// the inline payload of a message: the next request starts after the bytes transferred. A signal
+/// or an error after some bytes were transferred ends the read with those bytes, so that they are
+/// not lost. A persistent error is then reported by the next read.
 ///
 /// # Parameters
 ///
 /// - `ptr`: Start address of the buffer.
 /// - `len`: Length of the buffer, in bytes.
 /// - `request`: Issues one request for the chunk at the given offset in the buffer and of the given
-///   length, and returns its outcome.
+///   length, or for the start of that chunk, and returns its outcome.
 ///
 /// # Returns
 ///
@@ -254,18 +256,19 @@ pub struct WriteReply {
 /// written or a reply ends the write.
 ///
 /// A short reply does not end the write: a destination may cap the bytes that one request writes,
-/// as HostFS and pipes do, so the next request starts at the first byte that was not written. A
-/// signal, or a reply that wrote nothing, ends the write. An error after some bytes were written
-/// ends the write with their count, whatever the error, because those bytes reached the
-/// destination: a caller that retried the whole buffer would write them twice. A persistent error
-/// is then reported by the next write.
+/// as HostFS and pipes do, and a request may cover only the start of its chunk, as one of
+/// `pwrite()` does, which carries at most the inline payload of a message. The next request starts
+/// at the first byte that was not written. A signal, or a reply that wrote nothing, ends the write.
+/// An error after some bytes were written ends the write with their count, whatever the error,
+/// because those bytes reached the destination: a caller that retried the whole buffer would write
+/// them twice. A persistent error is then reported by the next write.
 ///
 /// # Parameters
 ///
 /// - `ptr`: Start address of the buffer.
 /// - `len`: Length of the buffer, in bytes.
 /// - `request`: Issues one request for the chunk at the given offset in the buffer and of the given
-///   length, and returns its outcome.
+///   length, or for the start of that chunk, and returns its outcome.
 ///
 /// # Returns
 ///

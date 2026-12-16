@@ -5,6 +5,10 @@
 // Imports
 //==================================================================================================
 
+use super::util::{
+    write_chunks,
+    WriteReply,
+};
 use crate::{
     safe::RawFileDescriptor,
     unistd::message::{
@@ -48,8 +52,9 @@ use ::sysapi::sys_types::{
 ///
 /// # Returns
 ///
-/// Upon successful completion, `pwrite()` returns the number of bytes written. Otherwise, it
-/// returns an error.
+/// Upon successful completion, `pwrite()` returns the number of bytes written. An error after some
+/// bytes were written ends the write with their count, or returns the error if no bytes were
+/// written.
 ///
 pub fn pwrite(fd: RawFileDescriptor, buffer: &[u8], offset: off_t) -> Result<c_size_t, Error> {
     ::syslog::trace!("pwrite(): fd={}, buffer={:?}, offset={}", fd, buffer, offset);
@@ -79,14 +84,14 @@ pub fn pwrite(fd: RawFileDescriptor, buffer: &[u8], offset: off_t) -> Result<c_s
         }
     };
 
-    let mut total_written: c_size_t = 0;
-    let mut buffer_offset: usize = 0;
-
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
+    let ptr: usize = buffer.as_ptr() as usize;
+    let len: usize = buffer.len();
 
-    while buffer_offset < buffer.len() {
-        let chunk_size: usize =
-            cmp::min(PartialWriteRequest::BUFFER_SIZE, buffer.len() - buffer_offset);
+    // Each request carries at most the inline payload of one message. `write_chunks()` sends the
+    // next one after every reply that wrote some bytes, until the whole buffer is written.
+    let total_written: usize = write_chunks(ptr, len, |buffer_offset, size| {
+        let chunk_size: usize = cmp::min(PartialWriteRequest::BUFFER_SIZE, size);
         let mut chunk: [u8; PartialWriteRequest::BUFFER_SIZE] =
             [0; PartialWriteRequest::BUFFER_SIZE];
         chunk[..chunk_size].copy_from_slice(&buffer[buffer_offset..buffer_offset + chunk_size]);
@@ -117,11 +122,11 @@ pub fn pwrite(fd: RawFileDescriptor, buffer: &[u8], offset: off_t) -> Result<c_s
 
             match ErrorCode::try_from(response.status) {
                 // Error code was successfully parsed.
-                Ok(error_code) => return Err(Error::new(error_code, "pwritev() failed")),
+                Ok(error_code) => Err(Error::new(error_code, "pwritev() failed")),
                 // Error code was not parsed.
                 Err(error) => {
                     ::syslog::warn!("pwrite(): failed to convert error code (error={:?})", error);
-                    return Err(Error::new(ErrorCode::TryAgain, "pwritev() failed"));
+                    Err(Error::new(ErrorCode::TryAgain, "pwritev() failed"))
                 },
             }
         } else {
@@ -135,9 +140,22 @@ pub fn pwrite(fd: RawFileDescriptor, buffer: &[u8], offset: off_t) -> Result<c_s
                     let message: PartialWriteResponse =
                         PartialWriteResponse::from_bytes(message.payload);
 
-                    // Update total written count.
-                    total_written += message.count as c_size_t;
-                    buffer_offset += message.count as usize;
+                    // Reject a count that is negative or larger than the request.
+                    let count: i32 = message.count;
+                    if count < 0 || (count as usize) > chunk_size {
+                        ::syslog::warn!(
+                            "pwrite(): invalid count (fd={}, count={}, chunk_size={})",
+                            fd,
+                            count,
+                            chunk_size
+                        );
+                        return Err(Error::new(ErrorCode::InvalidMessage, "invalid write count"));
+                    }
+
+                    Ok(WriteReply {
+                        count: count as usize,
+                        interrupted: false,
+                    })
                 },
                 // Response was not expected.
                 header => {
@@ -147,11 +165,11 @@ pub fn pwrite(fd: RawFileDescriptor, buffer: &[u8], offset: off_t) -> Result<c_s
                         buffer.len(),
                         header
                     );
-                    return Err(Error::new(ErrorCode::InvalidMessage, "failed to parse response"));
+                    Err(Error::new(ErrorCode::InvalidMessage, "failed to parse response"))
                 },
             }
         }
-    }
+    })?;
 
-    Ok(total_written)
+    Ok(total_written as c_size_t)
 }

@@ -148,6 +148,10 @@ extern void test_realpath_hostfs(void);
 // Tests whether we can read from a file using vectorized I/O.
 extern void test_readv(void);
 
+// Tests whether a readv() of more bytes than a pipe holds returns the bytes that the pipe held, at
+// once, without reading into a buffer after a short one.
+extern void test_readv_partial(void);
+
 // Tests whether one read() returns every byte of a regular file that fits in its buffer.
 extern void test_read_multipage(void);
 
@@ -224,6 +228,10 @@ extern void test_write_visibility(void);
 
 // Tests whether we can write to a file using vectorized I/O.
 extern void test_writev(void);
+
+// Tests whether a writev() of more bytes than a pipe that does not block has room for returns the
+// number of bytes that the pipe accepted, and writes no byte of a buffer after a short one.
+extern void test_writev_partial(void);
 
 // Tests whether we can poll a file descriptor for read/write readiness.
 extern void test_poll(void);
