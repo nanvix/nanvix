@@ -34,7 +34,7 @@ use ::core::{
 };
 use ::rand_chacha::{
     rand_core::{
-        RngCore,
+        Rng,
         SeedableRng,
     },
     ChaCha20Rng,
