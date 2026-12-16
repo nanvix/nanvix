@@ -8,12 +8,8 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
-    fs::{
-        self,
-        File,
-    },
+    fs::File,
     io,
-    path::PathBuf,
 };
 
 /// Maximum number of open file descriptors per guest.
@@ -37,8 +33,6 @@ pub struct FdEntry {
     pub execute_only: bool,
     /// Virtual seek position for execute/search descriptors.
     pub execute_position: u64,
-    /// The path of the file (for stat and readdir operations).
-    pub path: String,
     /// Cached directory entries (rebuilt whenever a listing starts at its first entry).
     dir_cache: Option<Vec<DirCacheEntry>>,
 }
@@ -62,34 +56,22 @@ impl FdEntry {
     /// after the guest rewound the directory) rebuilds the cache, so that it reflects the contents
     /// of the directory when it starts, as POSIX `rewinddir()` requires. Later offsets read the
     /// cache, so they may miss files that are created or deleted outside hostfsd after the listing
-    /// started. Every listing reads `path`, the host path of the directory at open time, so it does
-    /// not follow a rename of the open directory.
+    /// started. Every listing reads the directory that the descriptor refers to, so it follows a
+    /// rename of the open directory.
     pub fn readdir_at(&mut self, offset: usize) -> Option<&DirCacheEntry> {
         if offset == 0 || self.dir_cache.is_none() {
-            self.dir_cache = Some(Self::build_dir_cache(&self.path));
+            self.dir_cache = Some(Self::build_dir_cache(&self.file));
         }
         self.dir_cache
             .as_ref()
             .and_then(|entries| entries.get(offset))
     }
 
-    fn build_dir_cache(path: &str) -> Vec<DirCacheEntry> {
-        let dir_path: PathBuf = PathBuf::from(path);
-        match fs::read_dir(&dir_path) {
-            Ok(rd) => rd
-                .filter_map(|e| e.ok())
-                .map(|e| {
-                    let meta = e.metadata().or_else(|_| fs::metadata(e.path())).ok();
-                    let (is_dir, size) = match meta {
-                        Some(m) => (m.is_dir(), m.len()),
-                        None => (false, 0),
-                    };
-                    DirCacheEntry {
-                        name: e.file_name(),
-                        is_dir,
-                        size,
-                    }
-                })
+    fn build_dir_cache(dir: &File) -> Vec<DirCacheEntry> {
+        match crate::sandbox::read_dir(dir) {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|(name, is_dir, size)| DirCacheEntry { name, is_dir, size })
                 .collect(),
             Err(_) => Vec::new(),
         }
@@ -108,13 +90,7 @@ impl FdTable {
     /// Allocates a new remote FD for the given file.
     ///
     /// Returns the remote FD, or an error if the table is full.
-    pub fn alloc(
-        &mut self,
-        file: File,
-        is_dir: bool,
-        path: String,
-        execute_only: bool,
-    ) -> io::Result<i32> {
+    pub fn alloc(&mut self, file: File, is_dir: bool, execute_only: bool) -> io::Result<i32> {
         if self.entries.len() >= MAX_OPEN_FDS {
             return Err(io::Error::other("too many open file descriptors"));
         }
@@ -142,7 +118,6 @@ impl FdTable {
                 is_dir,
                 execute_only,
                 execute_position: 0,
-                path,
                 dir_cache: None,
             },
         );

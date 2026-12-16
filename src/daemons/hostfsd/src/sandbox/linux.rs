@@ -12,6 +12,7 @@ use ::std::{
     fs::{
         self,
         File,
+        Metadata,
     },
     io::{
         self,
@@ -113,6 +114,25 @@ pub(super) fn read_link(link: &File) -> io::Result<PathBuf> {
     }
     target.truncate(length);
     Ok(PathBuf::from(OsString::from_vec(target)))
+}
+
+/// Reads the target of a symbolic link for the guest, which is its stored bytes on Linux.
+pub(super) fn link_text(link: &File) -> io::Result<PathBuf> {
+    read_link(link)
+}
+
+/// Lists an open directory through its `/proc/self/fd` entry, which reopens that directory.
+pub(super) fn read_dir(dir: &File) -> io::Result<Vec<(OsString, bool, u64)>> {
+    let entries: fs::ReadDir = fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+    Ok(entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            // The metadata describes the entry itself, not the target of a link.
+            let metadata: Option<Metadata> = entry.metadata().ok();
+            let is_dir: bool = metadata.as_ref().is_some_and(Metadata::is_dir);
+            (entry.file_name(), is_dir, metadata.map_or(0, |metadata| metadata.len()))
+        })
+        .collect())
 }
 
 /// Whether a trailing separator or `/.` requires `path` to name a directory, as for the kernel.

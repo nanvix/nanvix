@@ -4,6 +4,7 @@
 //! Handle-relative storage and filesystem access for the shared path walk.
 
 use super::{
+    Lookup,
     Sandbox,
     sys,
 };
@@ -31,13 +32,16 @@ use ::std::{
 };
 
 /// The last name that a walk reached.
-struct Entry {
+pub(super) struct Entry {
     /// The name in the current directory.
-    name: OsString,
+    pub(super) name: OsString,
     /// A handle to the entry itself, which is never its link target, once inspected.
-    file: Option<File>,
+    pub(super) file: Option<File>,
     /// The kind of the entry, once inspected.
-    kind: Option<EntryKind>,
+    pub(super) kind: Option<EntryKind>,
+    /// Whether the walk found no entry with the name, which no later inspection replaces with an
+    /// entry, such as a link, that was created since.
+    pub(super) missing: bool,
 }
 
 /// Walks a path from the pinned root while holding a handle to every directory that it enters.
@@ -78,15 +82,13 @@ impl<'a> Walker<'a> {
         })
     }
 
-    /// Returns the path that the walk reached, relative to the root, and the kind of its final
-    /// entry, or `None` for a final name that the walk did not inspect or found missing.
-    pub(super) fn finish(mut self) -> (PathBuf, Option<EntryKind>) {
-        match self.entry.take() {
-            Some(entry) => {
-                self.path.push(entry.name);
-                (self.path, entry.kind)
-            },
-            None => (self.path, Some(EntryKind::Directory)),
+    /// Ends the walk, keeping the directories that it holds for operations on its final entry.
+    pub(super) fn finish(self) -> Lookup<'a> {
+        Lookup {
+            sandbox: self.sandbox,
+            dirs: self.dirs,
+            path: self.path,
+            entry: self.entry,
         }
     }
 
@@ -138,6 +140,7 @@ impl Adapter for Walker<'_> {
             name,
             file: None,
             kind: None,
+            missing: false,
         });
         Ok(())
     }
@@ -161,11 +164,13 @@ impl Adapter for Walker<'_> {
         let Some(entry) = self.entry.as_mut() else {
             return Ok(EntryKind::Directory);
         };
-        let file: File = sys::open_entry(directory, &entry.name)?;
-        let metadata: Metadata = file.metadata()?;
+        let file: File = sys::open_entry(directory, &entry.name).inspect_err(|error| {
+            entry.missing = error.kind() == ErrorKind::NotFound;
+        })?;
+        let kind: EntryKind = kind(&file.metadata()?);
         entry.file = Some(file);
-        entry.kind = Some(kind(&metadata));
-        Ok(kind(&metadata))
+        entry.kind = Some(kind);
+        Ok(kind)
     }
 
     fn expand_link(&mut self, (): ()) -> io::Result<()> {
@@ -199,7 +204,7 @@ impl Adapter for Walker<'_> {
 }
 
 /// Classifies an entry from metadata that describes the entry itself, not a link target.
-fn kind(metadata: &Metadata) -> EntryKind {
+pub(super) fn kind(metadata: &Metadata) -> EntryKind {
     if metadata.file_type().is_symlink() {
         EntryKind::Symlink
     } else if metadata.is_dir() {

@@ -11,7 +11,10 @@ use crate::{
         FdEntry,
         FdTable,
     },
-    sandbox::Sandbox,
+    sandbox::{
+        Final,
+        Sandbox,
+    },
     statvfs::{
         self,
         HostStatVfs,
@@ -805,11 +808,7 @@ impl HostFsHandler {
             }
         }
 
-        let path_string: String = host_path.to_string_lossy().into_owned();
-        match self
-            .fd_table
-            .alloc(file, is_dir, path_string, flags & O_EXEC != 0)
-        {
+        match self.fd_table.alloc(file, is_dir, flags & O_EXEC != 0) {
             Ok(fd) => {
                 let resp: OpenResponse = OpenResponse {
                     fd,
@@ -1390,22 +1389,16 @@ impl HostFsHandler {
             return;
         };
 
-        let host_path = match if no_follow {
-            self.sandbox.resolve_nofollow(&path)
+        let last: Final = if no_follow {
+            Final::NoFollow
         } else {
-            self.sandbox.resolve(&path)
-        } {
-            Ok(path) => path,
-            Err(error) => {
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
+            Final::Follow
         };
-        let metadata = match if no_follow {
-            fs::symlink_metadata(&host_path)
-        } else {
-            fs::metadata(&host_path)
-        } {
+        let metadata = match self
+            .sandbox
+            .lookup(&path, last)
+            .and_then(|mut lookup| lookup.metadata())
+        {
             Ok(metadata) => metadata,
             Err(error) => {
                 set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
@@ -1561,45 +1554,13 @@ impl HostFsHandler {
     ) {
         set_kind(response, SystemCallMessageKind::HostFsReadlinkResponse as u16);
 
-        let host_path = match self.sandbox.resolve_nofollow(path) {
-            Ok(p) => p,
-            Err(error) => {
-                let err = ReadlinkResponse {
-                    status: io_error_to_code(&error),
-                    target_len: 0,
-                    target: [0u8; MAX_INLINE_READLINK_TARGET],
-                };
-                err.encode(response);
-                return;
-            },
-        };
-
-        // Refuse to follow any symlink before reading: `read_link` itself never follows
-        // the final component, but `symlink_metadata` lets us produce ENOENT for missing
-        // paths and EINVAL for non-symlinks (matching POSIX readlink semantics).
-        let meta = match fs::symlink_metadata(&host_path) {
-            Ok(m) => m,
-            Err(e) => {
-                let err = ReadlinkResponse {
-                    status: io_error_to_code(&e),
-                    target_len: 0,
-                    target: [0u8; MAX_INLINE_READLINK_TARGET],
-                };
-                err.encode(response);
-                return;
-            },
-        };
-        if !meta.file_type().is_symlink() {
-            let err = ReadlinkResponse {
-                status: HOSTFS_ERR_INVALID,
-                target_len: 0,
-                target: [0u8; MAX_INLINE_READLINK_TARGET],
-            };
-            err.encode(response);
-            return;
-        }
-
-        match fs::read_link(&host_path) {
+        // Read the link itself, as POSIX readlink requires: ENOENT for a missing entry and
+        // EINVAL for an entry that is not a symbolic link.
+        let target: io::Result<PathBuf> = self
+            .sandbox
+            .lookup(path, Final::NoFollow)
+            .and_then(|mut lookup| lookup.read_link());
+        match target {
             Ok(target_path) => {
                 // Preserve the verbatim target bytes on Unix: `to_string_lossy` would
                 // replace invalid UTF-8 sequences with U+FFFD, silently corrupting
@@ -1733,21 +1694,11 @@ impl HostFsHandler {
     ) {
         set_kind(response, SystemCallMessageKind::HostFsLstatResponse as u16);
 
-        let host_path = match self.sandbox.resolve_nofollow(path) {
-            Ok(p) => p,
-            Err(error) => {
-                let err = LstatResponse {
-                    status: io_error_to_code(&error),
-                    size: 0,
-                    mode: 0,
-                    kind: file_kind::OTHER,
-                };
-                err.encode(response);
-                return;
-            },
-        };
-
-        match fs::symlink_metadata(&host_path) {
+        let metadata: io::Result<fs::Metadata> = self
+            .sandbox
+            .lookup(path, Final::NoFollow)
+            .and_then(|mut lookup| lookup.metadata());
+        match metadata {
             Ok(meta) => {
                 let kind: u8 = metadata_kind(&meta);
                 let mode: u32 = metadata_mode(&meta, kind);
@@ -1775,9 +1726,8 @@ impl HostFsHandler {
     /// Shared path-based *following* stat implementation used by both the inline and
     /// multi-part request handlers.
     ///
-    /// This is the following counterpart to [`Self::do_lstat`]: it resolves the path
-    /// with [`Sandbox::resolve`] (which follows symbolic links within the sandbox) and
-    /// queries [`fs::metadata`] (which follows the final component). It is the host-side
+    /// This is the following counterpart to [`Self::do_lstat`]: its lookup follows symbolic
+    /// links within the sandbox, including the final component. It is the host-side
     /// implementation of a following `fstatat`/`stat(2)` over hostfs.
     ///
     /// The response reuses [`LstatResponse`] (identical wire shape: status, size, mode,
@@ -1793,21 +1743,11 @@ impl HostFsHandler {
     ) {
         set_kind(response, SystemCallMessageKind::HostFsPathStatResponse as u16);
 
-        let host_path = match self.sandbox.resolve(path) {
-            Ok(p) => p,
-            Err(error) => {
-                let err = LstatResponse {
-                    status: io_error_to_code(&error),
-                    size: 0,
-                    mode: 0,
-                    kind: file_kind::OTHER,
-                };
-                err.encode(response);
-                return;
-            },
-        };
-
-        match fs::metadata(&host_path) {
+        let metadata: io::Result<fs::Metadata> = self
+            .sandbox
+            .lookup(path, Final::Follow)
+            .and_then(|mut lookup| lookup.metadata());
+        match metadata {
             Ok(meta) => {
                 let kind: u8 = metadata_kind(&meta);
                 let mode: u32 = metadata_mode(&meta, kind);
@@ -1937,11 +1877,7 @@ impl HostFsHandler {
             }
         }
 
-        let path_string: String = host_path.to_string_lossy().into_owned();
-        match self
-            .fd_table
-            .alloc(file, is_dir, path_string, flags & O_EXEC != 0)
-        {
+        match self.fd_table.alloc(file, is_dir, flags & O_EXEC != 0) {
             Ok(fd) => {
                 let resp: OpenResponse = OpenResponse {
                     fd,
@@ -2160,8 +2096,8 @@ impl HostFsHandler {
             },
         };
 
-        let path: PathBuf = PathBuf::from(&entry.path);
-        match fs::metadata(&path) {
+        // The open handle is the object that the guest opened, even if its path has changed since.
+        match entry.file.metadata() {
             Ok(meta) => {
                 #[cfg(unix)]
                 let mode: u32 = meta.permissions().mode();
@@ -2182,7 +2118,7 @@ impl HostFsHandler {
                 self.queue_stat_times(get_op_id(payload), metadata_times(&meta));
             },
             Err(e) => {
-                log::debug!("hostfsd: stat failed (path={:?}, kind={:?}): {}", path, e.kind(), e);
+                log::debug!("hostfsd: stat failed (fd={}, kind={:?}): {}", req.fd, e.kind(), e);
                 let resp: StatResponse = StatResponse {
                     status: io_error_to_code(&e),
                     size: 0,
@@ -2212,8 +2148,7 @@ impl HostFsHandler {
     ) {
         let req: StatRequest = StatRequest::decode(payload);
         let stats: Result<HostStatVfs, i32> = match self.fd_table.get(req.fd) {
-            Some(entry) => statvfs::of_file(&entry.file, Path::new(&entry.path))
-                .map_err(|error| io_error_to_code(&error)),
+            Some(entry) => statvfs::of_file(&entry.file).map_err(|error| io_error_to_code(&error)),
             None => Err(HOSTFS_ERR_BAD_FD),
         };
         self.answer_statvfs(get_op_id(payload), stats, response);
@@ -2239,20 +2174,19 @@ impl HostFsHandler {
 
     /// Gets the statistics of the file system that holds a path, which must name an entry.
     ///
-    /// The path is resolved as a following stat resolves it. A trailing separator, `.` or `..`
-    /// requires a directory, which the sandbox does not check on Windows.
+    /// The path is looked up as a following stat looks it up, and the statistics come from the
+    /// handle of the entry that the lookup reached. A trailing separator, `.` or `..` requires a
+    /// directory, which the sandbox does not check on Windows.
     fn path_statvfs(&self, path: &HostResolvedPath) -> Result<HostStatVfs, i32> {
-        let host_path: PathBuf = self
-            .sandbox
-            .resolve(path)
-            .map_err(|error| io_error_to_code(&error))?;
-        let metadata: fs::Metadata =
-            fs::metadata(&host_path).map_err(|error| io_error_to_code(&error))?;
+        let code = |error: io::Error| io_error_to_code(&error);
+        let mut lookup = self.sandbox.lookup(path, Final::Follow).map_err(code)?;
+        let metadata: fs::Metadata = lookup.metadata().map_err(code)?;
         let final_name: &str = path.as_str().rsplit('/').next().unwrap_or("");
         if matches!(final_name, "" | "." | "..") && !metadata.is_dir() {
             return Err(HOSTFS_ERR_NOT_DIR);
         }
-        statvfs::of_path(&host_path).map_err(|error| io_error_to_code(&error))
+        let entry: &File = lookup.handle().map_err(code)?.ok_or(HOSTFS_ERR_NOT_FOUND)?;
+        statvfs::of_file(entry).map_err(code)
     }
 
     /// Answers a file-system statistics request, and queues the file-node counts after a success.

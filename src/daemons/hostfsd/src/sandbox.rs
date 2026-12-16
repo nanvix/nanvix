@@ -13,6 +13,7 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+mod lookup;
 mod walk;
 #[cfg(windows)]
 mod windows;
@@ -22,6 +23,7 @@ compile_error!("hostfsd confines paths with Linux or Windows handle-relative loo
 
 #[cfg(target_os = "linux")]
 use self::linux as sys;
+pub(crate) use self::lookup::Lookup;
 use self::walk::Walker;
 #[cfg(windows)]
 use self::windows as sys;
@@ -33,6 +35,7 @@ use ::fs_core::path::{
 };
 use ::hostfs_api::HostResolvedPath;
 use std::{
+    ffi::OsString,
     fs::File,
     io::{
         self,
@@ -51,6 +54,17 @@ const MAX_SYMLINK_EXPANSIONS: usize = 40;
 /// Windows reports cyclic symlink traversal with this error; the hostfs error mapper preserves it.
 #[cfg(windows)]
 const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+
+/// How a lookup treats the final component of a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Final {
+    /// Follow a final link, which must lead to an existing entry. A missing entry may be created.
+    Follow,
+    /// As [`Final::Follow`], but on Linux a final link to a missing entry names the link itself.
+    FollowOrLink,
+    /// Name the final entry itself, without inspecting or following it.
+    NoFollow,
+}
 
 /// A sandbox that constrains all filesystem operations to a root directory.
 pub struct Sandbox {
@@ -99,19 +113,11 @@ impl Sandbox {
     /// # Symlink TOCTOU Limitation
     ///
     /// The returned path names the location that the walk reached, from the current path of the
-    /// pinned root. An operation that later acts on that path still races with a component being
-    /// replaced in the meantime.
+    /// pinned root. A later operation on that path races with a component being replaced in the
+    /// meantime, unlike an operation on a [`Lookup`].
     pub fn resolve(&self, relative_path: &HostResolvedPath) -> io::Result<PathBuf> {
-        // Strip leading '/' — wire paths are relative to the mount point.
-        let cleaned = relative_path.as_str().trim_start_matches('/');
-        let (resolved, kind): (PathBuf, Option<EntryKind>) =
-            self.walk(cleaned, FinalComponent::FollowOrMissing)?;
-        if sys::names_directory(Path::new(cleaned))
-            && kind.is_some_and(|kind| kind != EntryKind::Directory)
-        {
-            return Err(ErrorKind::NotADirectory.into());
-        }
-        Ok(resolved)
+        self.lookup(relative_path, Final::Follow)
+            .and_then(|lookup| lookup.path())
     }
 
     /// Resolves a checked host-relative path as [`Self::resolve`] does, except that on Linux, a final
@@ -119,35 +125,71 @@ impl Sandbox {
     /// fallback did, for `mkdir`, `rmdir` and `rename`, which act on such a link instead of
     /// following it; Windows reports the missing target.
     pub fn resolve_or_link(&self, relative_path: &HostResolvedPath) -> io::Result<PathBuf> {
-        let resolved: io::Result<PathBuf> = self.resolve(relative_path);
-        #[cfg(target_os = "linux")]
-        if let Err(error) = &resolved
-            && error.kind() == ErrorKind::NotFound
-        {
-            let cleaned = relative_path.as_str().trim_start_matches('/');
-            return Ok(self.walk(cleaned, FinalComponent::LeaveUninspected)?.0);
-        }
-        resolved
+        self.lookup(relative_path, Final::FollowOrLink)
+            .and_then(|lookup| lookup.path())
     }
 
-    /// Walks a host-relative path from the pinned root, and returns the host path that it reached,
-    /// from the current path of the root, which follows the root if it moved, and the kind of its
-    /// final entry, which is `None` if the walk did not inspect that entry or found it missing.
-    fn walk(
+    /// Looks up a checked host-relative path from the pinned root.
+    ///
+    /// # Parameters
+    ///
+    /// - `relative_path`: A decoded path relative to the sandbox root. Leading `/` characters are
+    ///   removed; the guest mount prefix is not stripped again.
+    /// - `last`: How the final component is treated.
+    ///
+    /// # Returns
+    ///
+    /// The directories that the walk holds and its final entry, which operations act on.
+    ///
+    /// # Errors
+    ///
+    /// Returns a permission error for sandbox rejection, including a `.` or `..` final component
+    /// under [`Final::NoFollow`], and preserves filesystem errors such as missing ancestors and
+    /// symlink loops.
+    pub(crate) fn lookup(
         &self,
-        relative: &str,
-        policy: FinalComponent,
-    ) -> io::Result<(PathBuf, Option<EntryKind>)> {
+        relative_path: &HostResolvedPath,
+        last: Final,
+    ) -> io::Result<Lookup<'_>> {
+        // Strip leading '/' — wire paths are relative to the mount point.
+        let cleaned = relative_path.as_str().trim_start_matches('/');
+        if last == Final::NoFollow {
+            // Check the raw final component before the walk consumes any parent components.
+            if let Some(last_component) = Path::new(cleaned).components().next_back()
+                && !matches!(last_component, Component::Normal(_))
+            {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            return self.walk(cleaned, FinalComponent::LeaveUninspected);
+        }
+        match self.walk(cleaned, FinalComponent::FollowOrMissing) {
+            Ok(lookup) => {
+                if sys::names_directory(Path::new(cleaned))
+                    && lookup
+                        .kind()
+                        .is_some_and(|kind| kind != EntryKind::Directory)
+                {
+                    return Err(ErrorKind::NotADirectory.into());
+                }
+                Ok(lookup)
+            },
+            #[cfg(target_os = "linux")]
+            Err(error) if last == Final::FollowOrLink && error.kind() == ErrorKind::NotFound => {
+                self.walk(cleaned, FinalComponent::LeaveUninspected)
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Walks a host-relative path from the pinned root.
+    fn walk(&self, relative: &str, policy: FinalComponent) -> io::Result<Lookup<'_>> {
         let mut walker: Walker<'_> = Walker::new(self, Path::new(relative))?;
         walk(&mut walker, policy, MAX_SYMLINK_EXPANSIONS).map_err(|error| match error {
             WalkError::Backend(error) => error,
             WalkError::TooManySymlinks => too_many_links(),
             WalkError::NotDirectory => ErrorKind::NotADirectory.into(),
         })?;
-        let (reached, kind): (PathBuf, Option<EntryKind>) = walker.finish();
-        let mut path: PathBuf = sys::current_path(&self.dir)?;
-        path.extend(&reached);
-        Ok((path, kind))
+        Ok(walker.finish())
     }
 
     /// Anchors a stored Windows target without consulting process-global per-drive cwd state.
@@ -201,24 +243,11 @@ impl Sandbox {
     ///
     /// # Symlink TOCTOU
     ///
-    /// The same TOCTOU caveat as [`Self::resolve`] applies: an operation on the returned path
-    /// still races with a component being replaced after the walk.
+    /// The same TOCTOU caveat as [`Self::resolve`] applies.
     ///
     pub fn resolve_nofollow(&self, relative_path: &HostResolvedPath) -> io::Result<PathBuf> {
-        let cleaned = relative_path.as_str().trim_start_matches('/');
-        if cleaned.is_empty() {
-            // Refers to the sandbox root itself; resolve normally.
-            return sys::current_path(&self.dir);
-        }
-        // Check the raw final component before the walk consumes any parent components.
-        let last_component = Path::new(cleaned)
-            .components()
-            .next_back()
-            .ok_or(ErrorKind::PermissionDenied)?;
-        if !matches!(last_component, Component::Normal(_)) {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
-        Ok(self.walk(cleaned, FinalComponent::LeaveUninspected)?.0)
+        self.lookup(relative_path, Final::NoFollow)
+            .and_then(|lookup| lookup.path())
     }
 
     /// Locates the target of a link that a walk expands.
@@ -280,6 +309,14 @@ fn too_many_links() -> io::Error {
     {
         io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME)
     }
+}
+
+/// Lists the entries of an open directory: name, whether it is a directory, and size.
+///
+/// The listing reads the directory that `dir` refers to, so renaming it or one of its ancestors
+/// cannot redirect the listing to another directory.
+pub(crate) fn read_dir(dir: &File) -> io::Result<Vec<(OsString, bool, u64)>> {
+    sys::read_dir(dir)
 }
 
 //==================================================================================================
