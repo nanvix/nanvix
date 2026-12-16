@@ -432,7 +432,8 @@ push so a client that has not registered its pull cannot stall the event loop. I
 
 If a signal interrupts the client's pull, the client sends `ConsoleReadCancelRequest`. `vfsd`
 removes reads for that PID/TID and returns `ConsoleReadCancelResponse`, which the client drains
-before reporting interruption.
+before reporting interruption. If it removed a read, `vfsd` first serves the reads that now head the
+queue, as after a thread termination, so that one with a queued error or `TryAgain` gets it at once.
 
 ### Pipe Protocol
 
@@ -453,9 +454,11 @@ through the event loop.
 
 When a signal interrupts a parked pipe operation, the client sends `PipeOpCancelRequest`. The
 daemon removes operations matching the kernel-attested PID/TID and request ID, then returns
-`PipeOpCancelResponse`, including the number of write bytes already accepted. A normal completion
-may race with cancellation, so the client drains matching `ReadResponse` or `WriteResponse`
-messages until it receives the cancellation acknowledgement.
+`PipeOpCancelResponse`, including the number of write bytes already accepted. It then rebalances
+the pipe of the removed operation, so that a request queued behind it, such as a write that fits in
+the free space, proceeds at once. A normal completion may race with cancellation, so the client
+drains matching `ReadResponse` or `WriteResponse` messages until it receives the cancellation
+acknowledgement.
 
 ### Named Semaphore Protocol
 

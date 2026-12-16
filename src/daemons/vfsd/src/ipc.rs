@@ -419,6 +419,11 @@ pub(crate) fn handle_ipc_message(
         SystemCallMessageKind::ConsoleReadCancelRequest => {
             let request_id: RequestIdentifier = ConsoleReadCancel::target(&syscall_msg.payload);
             let cancelled: bool = console_wait.cancel(source_pid, source_tid, request_id);
+            // A read queued behind the cancelled one may proceed now: it may take a queued error,
+            // `EAGAIN`, or the input that is pending.
+            if cancelled {
+                handler::service_console_readers(console_wait);
+            }
             let _ = handler::service_pending_console_input(console_wait);
             response_context.send(&ConsoleReadCancel::build_response(source_tid, cancelled));
         },
@@ -426,9 +431,10 @@ pub(crate) fn handle_ipc_message(
             let request: PipeOpCancelRequest = PipeOpCancelRequest::from_bytes(syscall_msg.payload);
             // The parked request is keyed by exact caller and request identity. `fd` and operation
             // remain diagnostic. Always acknowledge so the cancelling client cannot be wedged.
-            let cancellation: Option<usize> = pipe_wait
-                .cancel(source_pid, source_tid, request.request_id())
-                .or_else(|| {
+            let parked: Option<(u64, usize)> =
+                pipe_wait.cancel(source_pid, source_tid, request.request_id());
+            let cancellation: Option<usize> =
+                parked.map(|(_, transferred)| transferred).or_else(|| {
                     pending
                         .cancel_read_request(source_pid, source_tid, request.request_id())
                         .then_some(0)
@@ -448,6 +454,11 @@ pub(crate) fn handle_ipc_message(
                 transferred as u32,
                 cancellation.is_some(),
             ));
+            // A request queued behind the cancelled one may proceed now: a write may fit in the
+            // free space.
+            if let Some((pipe_id, _)) = parked {
+                handler::pipe::rebalance(pipe_id, pipe_wait);
+            }
         },
         SystemCallMessageKind::ConsoleReadRetry => {
             if source_pid == ProcessIdentifier::VFSD {

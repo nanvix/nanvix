@@ -105,7 +105,10 @@ waited for in `procd`, must not read the byte of a dead writer that `vfsd` held 
 must get the data of a pipe on which a dead reader waited ahead of it, and must complete a write
 queued behind a dead writer once the pipe has room for it. A post of a named semaphore must also
 reach a sibling that waits for it behind threads that died waiting, and the next post must raise
-its value. `alarm()` bounds the run, so that a request starved behind a dead one fails the suite
+its value. Another scenario kills a child process whose write heads the writers of a full pipe: the
+write of another child queued behind it must complete once the pipe has room for it, as the kernel
+reports the termination of the thread of the killed child to `vfsd` before `procd` reports its
+exit. `alarm()` bounds the run, so that a request starved behind a dead one fails the suite
 instead of hanging it.
 The `posix/test-c-alarm` suite covers one-shot `SIGALRM` delivery, timer replacement and
 cancellation with rounded remaining time, sleep interruption, pending blocked signals, ignored
@@ -205,7 +208,9 @@ bytes that the pipe accepted, after which the next `write()` fails with `EAGAIN`
 prefix of its buffers, without a byte of a buffer after a short one, and a `readv()` of more bytes
 than the pipe holds returns them at once, also in blocking mode under an `alarm()`.
 The existing `posix/test-c-signal-rpc` suite additionally checks nested handler RPCs and mailbox
-correlation.
+correlation. It also sends a caught signal to a child whose write heads the writers of a full pipe,
+so that `vfsd` cancels that write: the write of another child queued behind it must then complete
+in the room left, without a further read. `alarm()` bounds that scenario.
 The `posix/test-c-signal-exec` suite calls `execv()` from a `SIGCHLD` handler without `SA_RESTART`
 while a pipe `read()`, a pipe `write()`, or a `waitpid()` of the process is parked in a daemon. The
 replacement image must read the byte that a helper writes after the image replacement, must not
