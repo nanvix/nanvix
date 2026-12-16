@@ -103,8 +103,10 @@ thread with `pthread_exit()` from a signal handler, which runs before the C libr
 request, while its siblings keep running. A sibling must still reap the child that the dead thread
 waited for in `procd`, must not read the byte of a dead writer that `vfsd` held for a full pipe,
 must get the data of a pipe on which a dead reader waited ahead of it, and must complete a write
-queued behind a dead writer once the pipe has room for it. `alarm()` bounds the run, so that a
-request starved behind a dead one fails the suite instead of hanging it.
+queued behind a dead writer once the pipe has room for it. A post of a named semaphore must also
+reach a sibling that waits for it behind threads that died waiting, and the next post must raise
+its value. `alarm()` bounds the run, so that a request starved behind a dead one fails the suite
+instead of hanging it.
 The `posix/test-c-alarm` suite covers one-shot `SIGALRM` delivery, timer replacement and
 cancellation with rounded remaining time, sleep interruption, pending blocked signals, ignored
 signals (including discarding an already pending alarm), fatal default delivery after unblocking

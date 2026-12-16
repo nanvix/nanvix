@@ -6,8 +6,9 @@
 //! The kernel sends vfsd a copy of every thread-termination record, ordered after every message that
 //! the thread sent before it terminated. Once the record arrives, the thread can send no further
 //! request and no response can reach it, so vfsd drops the requests that the thread left behind:
-//! incomplete multipart requests, parked console and pipe requests, and pending hostfs operations,
-//! which become tombstones until their late replies drain. The requests of sibling threads stay.
+//! incomplete multipart requests, parked console and pipe requests, queued semaphore waits, and
+//! pending hostfs operations, which become tombstones until their late replies drain. The requests
+//! of sibling threads stay.
 
 //==================================================================================================
 // Imports
@@ -96,6 +97,8 @@ fn purge_thread_requests(
 ) -> (BTreeSet<u64>, bool) {
     purge_thread(assemblers, pid, tid);
     pending.purge_tid(pid, tid);
+    // Unlike a dropped pipe or console request, a dropped semaphore wait holds up no other request.
+    handler::semaphore::purge_tid(pid, tid);
     (pipe_wait.purge_tid(pid, tid), console_wait.purge_tid(pid, tid))
 }
 

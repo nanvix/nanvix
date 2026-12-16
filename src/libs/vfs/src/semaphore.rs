@@ -339,6 +339,19 @@ impl SemaphoreTable {
         orphans
     }
 
+    /// Drops the waits of thread `tid` of process `pid`, which terminated while its siblings keep
+    /// running, so their semaphores stay open.
+    ///
+    /// A semaphore that has waiters has the value zero, so dropping a wait lets no other waiter
+    /// proceed.
+    pub fn purge_tid(&mut self, pid: ProcessIdentifier, tid: ThreadIdentifier) {
+        for semaphore in self.semaphores.values_mut() {
+            semaphore
+                .waiters
+                .retain(|waiter| waiter.pid != pid || waiter.tid != tid);
+        }
+    }
+
     /// Returns the semaphore that `pid` has open at `address`.
     fn lookup(
         &mut self,
