@@ -897,8 +897,14 @@ impl VirtMemoryManager {
         // or re-entrant access to the physical memory manager is possible.
         unsafe { PhysMemoryManager::get_mut() }.alloc_many_kernel_frames(count, kframes)?;
         if clear {
-            let clear_result = kframes.iter_mut().try_for_each(|kframe| kframe.clear());
+            // The frames are physically contiguous, so clear them with a single fill rather than
+            // one fill per frame: on x86, each fill switches to the kernel address space and back.
+            let size: usize = kframes.len() * mem::PAGE_SIZE;
+            let clear_result: Result<(), Error> = kframes.first().map_or(Ok(()), |kframe| {
+                crate::mm::virt::memset(kframe.base().into_raw_value() as *mut u8, 0, size)
+            });
             if let Err(e) = clear_result {
+                error!("failed to clear kernel frames: {e:?}");
                 // Drop all allocated frames to free them back to the physical memory manager.
                 kframes.clear();
                 return Err(e);
