@@ -46,6 +46,7 @@ extern crate alloc;
 mod buffer;
 mod float_fmt;
 mod format_engine;
+mod fpos;
 mod streams;
 
 pub mod asprintf;
@@ -57,6 +58,7 @@ pub mod feof;
 pub mod ferror;
 pub mod fflush;
 pub mod fgetc;
+pub mod fgetpos;
 pub mod fgets;
 pub mod fileno;
 pub mod flockfile;
@@ -69,6 +71,7 @@ pub mod freopen;
 pub mod fscanf;
 pub mod fseek;
 pub mod fseeko;
+pub mod fsetpos;
 pub mod ftell;
 pub mod ftello;
 pub mod fwrite;
@@ -134,6 +137,7 @@ pub const _IONBF: ::sysapi::ffi::c_int = 2;
 // Exports
 //==================================================================================================
 
+pub use fpos::fpos_t;
 pub use streams::{
     stderr,
     stdin,

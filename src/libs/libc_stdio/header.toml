@@ -57,6 +57,10 @@ struct _IO_FILE {
     struct _IO_FILE *next; /**< Next open stream.                          */
 };'''
 
+[[rust_types]]
+path = "fpos_t"
+field_renames = { pos = "__pos", reserved = "__reserved" }
+
 [[rust_constants]]
 path = "EOF"
 group = "constants"
@@ -225,7 +229,7 @@ functions = ["stdin", "stdout", "stderr"]
 
 [[sections]]
 title = "Positioning"
-functions = ["fseek", "fseeko", "ftell", "ftello", "rewind"]
+functions = ["fgetpos", "fseek", "fseeko", "fsetpos", "ftell", "ftello", "rewind"]
 
 [[sections]]
 title = "Character I/O"

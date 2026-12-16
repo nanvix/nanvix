@@ -278,6 +278,10 @@ the buffer, which do not read ahead; a pipe, from which a stream returns the inp
 than wait to fill its buffer (`alarm()` bounds these reads), and which keeps the input read ahead
 across `fflush()`, `setvbuf()`, `ftell()`, and `fseek()`; and a child of `fork()`, which gives back
 the input that its copy of a stream read ahead when it calls `exit()`, but not `_exit()`.
+It covers `fgetpos()` and `fsetpos()` too: a position saved and restored around reads, writes, and
+`ungetc()`, which counts neither the input read ahead nor a pushed-back byte, also across a refill
+of a small buffer; at the end of a file, whose indicator `fsetpos()` clears; and on a pipe, where
+`fgetpos()` fails with `ESPIPE` and does not write the pending output.
 
 ### Test Modes
 

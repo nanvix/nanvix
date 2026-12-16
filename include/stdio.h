@@ -95,6 +95,12 @@ struct _IO_FILE {
     struct _IO_FILE *next; /**< Next open stream.                          */
 };
 
+/** @brief Position of a stream, which `fgetpos()` saves and `fsetpos()` restores. */
+typedef struct {
+    off_t __pos;       /**< Offset of the stream from the start of the file. */
+    int __reserved[2]; /**< Reserved for later use.                          */
+} fpos_t;
+
 /*==================================================================================================
  * Standard Streams
  *==================================================================================================*/
@@ -142,8 +148,10 @@ extern int pclose(FILE *stream);
  * Positioning
  *==================================================================================================*/
 
+extern int fgetpos(FILE *stream, fpos_t *pos);
 extern int fseek(FILE *stream, long offset, int whence);
 extern int fseeko(FILE *stream, off_t offset, int whence);
+extern int fsetpos(FILE *stream, const fpos_t *pos);
 extern long ftell(FILE *stream);
 extern off_t ftello(FILE *stream);
 extern void rewind(FILE *stream);
