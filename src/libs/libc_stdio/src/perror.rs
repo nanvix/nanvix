@@ -5,24 +5,11 @@
 // Imports
 //==================================================================================================
 
-use ::sysapi::{
-    ffi::{
-        c_char,
-        c_int,
-        c_void,
-    },
-    sys_types::{
-        c_size_t,
-        c_ssize_t,
-    },
+use crate::{
+    buffer,
+    streams::FILE,
 };
-
-//==================================================================================================
-// Constants
-//==================================================================================================
-
-/// File descriptor for standard error.
-const STDERR_FD: c_int = 2;
+use ::sysapi::ffi::c_char;
 
 //==================================================================================================
 // Standalone Functions
@@ -31,9 +18,9 @@ const STDERR_FD: c_int = 2;
 ///
 /// # Description
 ///
-/// Prints an error message to standard error. If `s` is not null and does not point to a null
-/// byte, the string `s` is printed followed by a colon and a space. A generic error message is
-/// then printed, followed by a newline.
+/// Prints an error message to the standard error stream. If `s` is not null and does not point to
+/// a null byte, the string `s` is printed followed by a colon and a space. A generic error message
+/// is then printed, followed by a newline.
 ///
 /// # Note
 ///
@@ -55,26 +42,20 @@ const STDERR_FD: c_int = 2;
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn perror(s: *const c_char) {
-    extern "C" {
-        fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
-    }
+    // SAFETY: stderr() returns a valid stream, and a non-null s is a valid, null-terminated string.
+    unsafe {
+        let stream: *mut FILE = crate::stderr();
 
-    // Write prefix string if provided.
-    if !s.is_null() {
-        let first_byte: c_char = *s;
-        if first_byte != 0 {
-            // Compute string length.
-            let mut len: usize = 0;
-            while *s.add(len) != 0 {
-                len += 1;
+        // Write prefix string if provided.
+        if !s.is_null() {
+            let prefix: &[u8] = ::core::ffi::CStr::from_ptr(s).to_bytes();
+            if !prefix.is_empty() {
+                let _ = buffer::write_text(stream, prefix);
+                let _ = buffer::write_text(stream, b": ");
             }
-            let _ = write(STDERR_FD, s.cast::<c_void>(), len as c_size_t);
-            let sep: &[u8] = b": ";
-            let _ = write(STDERR_FD, sep.as_ptr().cast::<c_void>(), sep.len() as c_size_t);
         }
-    }
 
-    // Write a generic error message (errno-to-string mapping is not available in no_std).
-    let msg: &[u8] = b"error\n";
-    let _ = write(STDERR_FD, msg.as_ptr().cast::<c_void>(), msg.len() as c_size_t);
+        // Write a generic error message (errno-to-string mapping is not available in no_std).
+        let _ = buffer::write_text(stream, b"error\n");
+    }
 }

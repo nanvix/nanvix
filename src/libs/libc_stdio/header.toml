@@ -30,6 +30,9 @@ content_order = [
 
 [[rust_types]]
 path = "FILE"
+style = "typedef_tag"
+tag_name = "_IO_FILE"
+forward_declare = true
 c_declaration = '''
 /**
  * @brief Opaque file stream type.
@@ -37,13 +40,13 @@ c_declaration = '''
  * The internal layout matches the Rust FILE struct in libc_stdio::streams.
  * Fields should not be accessed directly; use the accessor functions below.
  */
-typedef struct {
-    int fd;          /**< Underlying file descriptor.       */
-    int eof;         /**< End-of-file indicator.            */
-    int error;       /**< Error indicator.                  */
-    int ungetc_buf;  /**< Push-back character buffer.       */
-    int orientation; /**< 0 unoriented, >0 wide, <0 byte.   */
-} FILE;'''
+struct _IO_FILE {
+    int fd;                /**< Underlying file descriptor.                */
+    int eof;               /**< End-of-file indicator.                     */
+    int error;             /**< Error indicator.                           */
+    int ungetc_buf;        /**< Push-back character buffer.                */
+    int orientation;       /**< 0 unoriented, >0 wide, <0 byte.            */
+};'''
 
 [[rust_constants]]
 path = "EOF"

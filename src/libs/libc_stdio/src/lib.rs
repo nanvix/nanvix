@@ -43,6 +43,7 @@ extern crate alloc;
 // Modules
 //==================================================================================================
 
+mod buffer;
 mod float_fmt;
 mod format_engine;
 mod streams;

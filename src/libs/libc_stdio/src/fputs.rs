@@ -5,17 +5,14 @@
 // Imports
 //==================================================================================================
 
-use crate::streams::FILE;
-use ::sysapi::{
-    ffi::{
-        c_char,
-        c_int,
-        c_void,
-    },
-    sys_types::{
-        c_size_t,
-        c_ssize_t,
-    },
+use crate::{
+    buffer,
+    streams::FILE,
+    EOF,
+};
+use ::sysapi::ffi::{
+    c_char,
+    c_int,
 };
 
 //==================================================================================================
@@ -49,47 +46,17 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fputs(s: *const c_char, stream: *mut FILE) -> c_int {
-    extern "C" {
-        fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
-    }
-
     if s.is_null() || stream.is_null() {
-        return -1;
+        return EOF;
     }
 
-    let fd: c_int = (*stream).fd;
-
-    // Compute string length.
-    let mut len: usize = 0;
-    // SAFETY: s is non-null; we walk until the null terminator.
-    unsafe {
-        while *s.add(len) != 0 {
-            len += 1;
-        }
+    // SAFETY: s is a valid, null-terminated string.
+    let bytes: &[u8] = unsafe { ::core::ffi::CStr::from_ptr(s) }.to_bytes();
+    // SAFETY: stream is a valid FILE. On a write error, its error indicator is set.
+    match unsafe { buffer::write_text(stream, bytes) } {
+        Ok(()) => 0,
+        Err(_) => EOF,
     }
-
-    if len == 0 {
-        return 0;
-    }
-
-    // Loop until every byte is written: a single `write` may transfer fewer bytes than requested
-    // without an error, and `fputs` must not stop short in that case.
-    let mut offset: usize = 0;
-    while offset < len {
-        // SAFETY: s is valid for len bytes, fd comes from a valid FILE.
-        let ret: c_ssize_t = unsafe {
-            write(fd, s.cast::<u8>().add(offset).cast::<c_void>(), (len - offset) as c_size_t)
-        };
-        // A negative return is an error; a zero return makes no forward progress. In either case
-        // POSIX requires the stream's error indicator to be set and EOF returned.
-        if ret <= 0 {
-            (*stream).error = 1;
-            return -1;
-        }
-        offset += ret as usize;
-    }
-
-    0
 }
 
 ///

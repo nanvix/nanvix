@@ -6,6 +6,7 @@
 //==================================================================================================
 
 use crate::{
+    buffer,
     streams::FILE,
     EOF,
     SEEK_CUR,
@@ -51,10 +52,6 @@ use ::sysapi::{
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn fseeko(stream: *mut FILE, offset: off_t, whence: c_int) -> c_int {
-    extern "C" {
-        fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t;
-    }
-
     if stream.is_null() {
         return -1;
     }
@@ -71,11 +68,8 @@ pub unsafe extern "C" fn fseeko(stream: *mut FILE, offset: off_t, whence: c_int)
     } else {
         offset
     };
-    let fd: c_int = (*stream).fd;
-    // SAFETY: fd comes from a valid FILE, offset and whence are caller-provided.
-    let ret: off_t = unsafe { lseek(fd, offset, whence) };
-    if ret < 0 {
-        (*stream).error = 1;
+    // SAFETY: stream is a valid FILE, offset and whence are caller-provided.
+    if unsafe { buffer::seek(stream, offset, whence) } < 0 {
         return -1;
     }
 

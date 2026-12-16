@@ -362,3 +362,115 @@ fn test_buf_writer_truncation() {
     assert_eq!(writer.total(), 11);
     assert_eq!(&buf, b"hello\0");
 }
+
+extern "C" {
+    #[cfg_attr(target_os = "windows", link_name = "_close")]
+    fn close(fd: c_int) -> c_int;
+}
+
+/// Turns `file` into a descriptor of the C library of the host, which then owns it.
+#[cfg(unix)]
+fn into_fd(file: ::std::fs::File) -> c_int {
+    ::std::os::fd::IntoRawFd::into_raw_fd(file)
+}
+
+/// Turns `file` into a descriptor of the C library of the host, which then owns it.
+#[cfg(windows)]
+fn into_fd(file: ::std::fs::File) -> c_int {
+    extern "C" {
+        fn _open_osfhandle(handle: isize, flags: c_int) -> c_int;
+    }
+    let handle: ::std::os::windows::io::RawHandle =
+        ::std::os::windows::io::IntoRawHandle::into_raw_handle(file);
+    // SAFETY: `handle` is an open file handle. Without `_O_TEXT`, the descriptor is in binary mode,
+    // so that it writes bytes unchanged.
+    unsafe { _open_osfhandle(handle as isize, 0) }
+}
+
+/// Runs `write` on a [`StreamWriter`] to an unbuffered stream on a new file, which the stream can
+/// write if `writable` is set. Returns the result of the writer, the error indicator of the stream,
+/// and the content of the file.
+fn run_stream_writer(
+    name: &str,
+    writable: bool,
+    write: impl FnOnce(&mut StreamWriter),
+) -> (c_int, c_int, Vec<u8>) {
+    let path: ::std::path::PathBuf = ::std::env::temp_dir()
+        .join(format!("libc_stdio-stream-writer-{}-{name}", ::std::process::id()));
+    ::std::fs::write(&path, b"").expect("cannot create the file");
+    let file: ::std::fs::File = ::std::fs::OpenOptions::new()
+        .read(!writable)
+        .write(writable)
+        .open(&path)
+        .expect("cannot open the file");
+    let fd: c_int = into_fd(file);
+    let mut stream: FILE = FILE::new(fd);
+    let null: *mut c_char = ::core::ptr::null_mut();
+    // SAFETY: `stream` is a valid stream.
+    let ret: c_int = unsafe { crate::setbuf::setvbuf(&raw mut stream, null, crate::_IONBF, 0) };
+    assert_eq!(ret, 0, "cannot make the stream unbuffered");
+    let mut writer: StreamWriter = StreamWriter::new(&raw mut stream);
+    write(&mut writer);
+    let ret: c_int = writer.finish();
+    // SAFETY: `fd` is open, and the stream does not use it anymore.
+    assert_eq!(unsafe { close(fd) }, 0, "cannot close the file");
+    let content: Vec<u8> = ::std::fs::read(&path).expect("cannot read the file");
+    ::std::fs::remove_file(&path).expect("cannot remove the file");
+    (ret, stream.error, content)
+}
+
+#[test]
+fn test_stream_writer_moves_output_at_the_staging_boundary() {
+    let sizes: [usize; 4] = [
+        STREAM_STAGE_SIZE - 1,
+        STREAM_STAGE_SIZE,
+        STREAM_STAGE_SIZE + 1,
+        2 * STREAM_STAGE_SIZE + 1,
+    ];
+    for size in sizes {
+        let data: Vec<u8> = (0..size).map(|i| b'a' + (i % 26) as u8).collect();
+        let (ret, error, content) = run_stream_writer(&format!("bytes-{size}"), true, |writer| {
+            for &byte in &data {
+                assert!(writer.write_byte(byte).is_ok(), "writing a byte failed");
+            }
+        });
+        assert_eq!((ret, error), (size as c_int, 0), "the writer counts every byte");
+        assert_eq!(content, data, "the file holds every byte, in order");
+    }
+}
+
+#[test]
+fn test_stream_writer_keeps_staged_and_long_output_in_order() {
+    let long: Vec<u8> = ::std::vec![b'l'; 3 * STREAM_STAGE_SIZE];
+    let most: Vec<u8> = ::std::vec![b'm'; STREAM_STAGE_SIZE - 8];
+    let some: Vec<u8> = ::std::vec![b's'; 16];
+    let chunks: [&[u8]; 5] = [b"ab", &long, &most, &some, b"e"];
+    let (ret, error, content) = run_stream_writer("slices", true, |writer| {
+        for chunk in chunks {
+            assert!(writer.write_bytes(chunk).is_ok(), "writing a slice failed");
+        }
+    });
+    let expected: Vec<u8> = chunks.concat();
+    assert_eq!((ret, error), (expected.len() as c_int, 0), "the writer counts every byte");
+    assert_eq!(content, expected, "the file holds every slice, in order");
+}
+
+#[test]
+fn test_stream_writer_fails_when_it_moves_a_full_staging_area() {
+    let (ret, error, _) = run_stream_writer("full", false, |writer| {
+        for _ in 0..STREAM_STAGE_SIZE {
+            assert!(writer.write_byte(b'x').is_ok(), "staging a byte failed");
+        }
+        assert!(writer.write_byte(b'y').is_err(), "moving the staging area succeeded");
+        assert!(writer.write_bytes(b"z").is_err(), "a failed writer took more output");
+    });
+    assert_eq!((ret, error), (-1, 1), "the failure reaches the result and the stream");
+}
+
+#[test]
+fn test_stream_writer_fails_when_it_finishes() {
+    let (ret, error, _) = run_stream_writer("finish", false, |writer| {
+        assert!(writer.write_bytes(b"abc").is_ok(), "staging a slice failed");
+    });
+    assert_eq!((ret, error), (-1, 1), "the failure reaches the result and the stream");
+}

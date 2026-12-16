@@ -5,7 +5,14 @@
 // Imports
 //==================================================================================================
 
-use crate::streams::FILE;
+use crate::{
+    format_engine::{
+        format_core,
+        StreamWriter,
+    },
+    streams::FILE,
+    vdprintf::VaListArgs,
+};
 use ::core::ffi::VaList;
 use ::sysapi::ffi::{
     c_char,
@@ -19,9 +26,8 @@ use ::sysapi::ffi::{
 ///
 /// # Description
 ///
-/// Writes formatted output to the given file stream. This is a wrapper around
-/// [`crate::vdprintf::vdprintf`] for the stream's file descriptor, and it sets the stream's error
-/// indicator on failure.
+/// Writes formatted output to the given file stream, and sets the stream's error indicator on
+/// failure.
 ///
 /// # Parameters
 ///
@@ -49,13 +55,15 @@ pub unsafe extern "C" fn vfprintf(stream: *mut FILE, fmt: *const c_char, ap: VaL
     if stream.is_null() {
         return -1;
     }
-    let fd: c_int = (*stream).fd;
-    // SAFETY: forwarding the argument list to vdprintf with the stream's file descriptor.
-    let ret: c_int = unsafe { crate::vdprintf::vdprintf(fd, fmt, ap) };
-    if ret < 0 {
+    let mut writer: StreamWriter = StreamWriter::new(stream);
+    let mut args: VaListArgs<'_> = VaListArgs::new(ap);
+    let formatted: c_int = format_core(&mut writer, fmt, &mut args);
+    let written: c_int = writer.finish();
+    if formatted < 0 || written < 0 {
         // Reflect the failure (write error or invalid format) in the stream's error indicator
         // so ferror() reports it.
         (*stream).error = 1;
+        return -1;
     }
-    ret
+    written
 }

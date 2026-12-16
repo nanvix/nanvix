@@ -7,11 +7,8 @@ use crate::streams::FILE;
 /// Builds a stream with the end-of-file indicator set and an empty push-back slot.
 fn make_file() -> FILE {
     FILE {
-        fd: 0,
         eof: 1,
-        error: 0,
-        ungetc_buf: -1,
-        orientation: 0,
+        ..FILE::new(0)
     }
 }
 

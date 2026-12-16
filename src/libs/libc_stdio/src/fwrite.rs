@@ -5,16 +5,13 @@
 // Imports
 //==================================================================================================
 
-use crate::streams::FILE;
+use crate::{
+    buffer,
+    streams::FILE,
+};
 use ::sysapi::{
-    ffi::{
-        c_int,
-        c_void,
-    },
-    sys_types::{
-        c_size_t,
-        c_ssize_t,
-    },
+    ffi::c_void,
+    sys_types::c_size_t,
 };
 
 //==================================================================================================
@@ -56,15 +53,10 @@ pub unsafe extern "C" fn fwrite(
     nmemb: c_size_t,
     stream: *mut FILE,
 ) -> c_size_t {
-    extern "C" {
-        fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
-    }
-
     if ptr.is_null() || stream.is_null() || size == 0 || nmemb == 0 {
         return 0;
     }
 
-    let fd: c_int = (*stream).fd;
     // Compute the request size with overflow checking: a wrapping multiply could silently
     // change the number of bytes written.
     let total_bytes: usize = match (size as usize).checked_mul(nmemb as usize) {
@@ -75,28 +67,14 @@ pub unsafe extern "C" fn fwrite(
         },
     };
 
-    // Loop until every byte is written: a single `write` may transfer fewer
-    // bytes than requested (a short write) without an error, and `fwrite` must
-    // not report a short count in that case.
-    let mut written: usize = 0;
-    while written < total_bytes {
-        // SAFETY: ptr is valid for total_bytes, fd comes from a valid FILE.
-        let ret: c_ssize_t = unsafe {
-            write(
-                fd,
-                ptr.cast::<u8>().add(written).cast::<c_void>(),
-                (total_bytes - written) as c_size_t,
-            )
-        };
-        if ret <= 0 {
-            // A negative result is a write error; a zero result means no progress can be
-            // made. Either way, flag the stream's error indicator and stop to keep the
-            // stream state consistent and avoid an infinite loop.
-            (*stream).error = 1;
-            break;
-        }
-        written += ret as usize;
-    }
+    // The elements may include uninitialized padding, so they are written as opaque bytes.
+    // SAFETY: ptr is valid for total_bytes, and stream is a valid FILE.
+    let result: Result<(), usize> =
+        unsafe { buffer::write_bytes(stream, ptr.cast::<u8>(), total_bytes) };
+    let written: usize = match result {
+        Ok(()) => total_bytes,
+        Err(written) => written,
+    };
 
     let size_usize: usize = size as usize;
     (written / size_usize) as c_size_t

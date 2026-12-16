@@ -5,6 +5,7 @@
 // Imports
 //==================================================================================================
 
+use ::core::ptr;
 use ::sysapi::ffi::c_int;
 
 //==================================================================================================
@@ -27,33 +28,47 @@ pub struct FILE {
 }
 
 //==================================================================================================
+// Implementations
+//==================================================================================================
+
+impl FILE {
+    ///
+    /// # Description
+    ///
+    /// Creates a stream for the file descriptor `fd`, with clear status indicators.
+    ///
+    /// # Parameters
+    ///
+    /// - `fd`: File descriptor.
+    ///
+    /// # Returns
+    ///
+    /// The new stream.
+    ///
+    // Inlined, so that a crate that only builds a stream (such as the unit tests of another crate)
+    // does not link the code of this crate, which calls the I/O functions of the C runtime.
+    #[inline]
+    pub const fn new(fd: c_int) -> Self {
+        Self {
+            fd,
+            eof: 0,
+            error: 0,
+            ungetc_buf: -1,
+            orientation: 0,
+        }
+    }
+}
+
+//==================================================================================================
 // Static Data
 //==================================================================================================
 
 /// Standard input stream.
-static mut STDIN_FILE: FILE = FILE {
-    fd: 0,
-    eof: 0,
-    error: 0,
-    ungetc_buf: -1,
-    orientation: 0,
-};
+static mut STDIN_FILE: FILE = FILE::new(0);
 /// Standard output stream.
-static mut STDOUT_FILE: FILE = FILE {
-    fd: 1,
-    eof: 0,
-    error: 0,
-    ungetc_buf: -1,
-    orientation: 0,
-};
+static mut STDOUT_FILE: FILE = FILE::new(1);
 /// Standard error stream.
-static mut STDERR_FILE: FILE = FILE {
-    fd: 2,
-    eof: 0,
-    error: 0,
-    ungetc_buf: -1,
-    orientation: 0,
-};
+static mut STDERR_FILE: FILE = FILE::new(2);
 
 //==================================================================================================
 // Standalone Functions
@@ -111,6 +126,14 @@ pub unsafe extern "C" fn stdout() -> *mut FILE {
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn stderr() -> *mut FILE {
     &raw mut STDERR_FILE
+}
+
+/// Tells whether `stream` is one of the standard streams, which are never closed or freed.
+pub(crate) fn is_standard(stream: *mut FILE) -> bool {
+    // Identify the standard streams by pointer identity rather than by descriptor value, because a
+    // regular stream may legitimately own descriptor 0, 1, or 2 if a standard descriptor was closed.
+    // SAFETY: the accessors only return the addresses of the static standard streams.
+    unsafe { ptr::eq(stream, stdin()) || ptr::eq(stream, stdout()) || ptr::eq(stream, stderr()) }
 }
 
 //==================================================================================================
