@@ -3,11 +3,20 @@
 
 use super::*;
 use crate::{
-    netinet::in_::Protocol,
-    sys::socket::{
-        AddressFamily,
-        Shutdown,
-        SocketType,
+    netinet::in_::{
+        Ipv4Addr,
+        Protocol,
+        SocketAddrV4,
+    },
+    sys::{
+        socket::{
+            AddressFamily,
+            Shutdown,
+            SocketAddr,
+            SocketAddress,
+            SocketType,
+        },
+        un::SocketAddrUnix,
     },
     SystemCallMessage,
 };
@@ -16,7 +25,11 @@ use ::sys::{
     ipc::Message,
     pm::ThreadIdentifier,
 };
-use ::sysapi::sys_socket::socket_shutdown_how::SHUT_RDWR;
+use ::sysapi::sys_socket::{
+    sa_family_t,
+    socket_address_family::AF_INET6,
+    socket_shutdown_how::SHUT_RDWR,
+};
 
 //==================================================================================================
 // Helpers
@@ -186,6 +199,131 @@ fn shutdown_request_rejects_out_of_range_operation() {
             request.how().map_err(|error| error.code),
             Err(ErrorCode::InvalidArgument),
             "operation {how} should be rejected"
+        );
+    }
+}
+
+//==================================================================================================
+// Address-Bearing Messages
+//==================================================================================================
+
+/// Decoder of the address that a message carries.
+type AddressDecoder = fn([u8; SystemCallMessage::PAYLOAD_SIZE]) -> Result<SocketAddress, Error>;
+
+/// Returns a complete IPv6 socket address, whose bytes are all nonzero, so that a truncation would
+/// show.
+fn ipv6_address() -> SocketAddress {
+    let data: [u8; SocketAddress::SIZE - 2] = ::core::array::from_fn(|i| i as u8 + 1);
+    SocketAddress::new(AF_INET6 as sa_family_t, &data).expect("a complete IPv6 address is valid")
+}
+
+/// Returns every address-bearing message built with `address`, with the decoder of its address.
+fn address_messages(address: &SocketAddress) -> [(&'static str, Message, AddressDecoder); 7] {
+    let tid: ThreadIdentifier = ThreadIdentifier::from(TID);
+    [
+        ("bind", BindSocketRequest::build(tid, 5, address), |payload| {
+            BindSocketRequest::from_bytes(payload).address()
+        }),
+        ("connect", ConnectSocketRequest::build(tid, 5, address), |payload| {
+            ConnectSocketRequest::from_bytes(payload).address()
+        }),
+        ("sendto", SendToSocketRequest::build(tid, 5, 0, address), |payload| {
+            SendToSocketRequest::from_bytes(payload).address()
+        }),
+        ("accept", AcceptSocketResponse::build(tid, 6, address), |payload| {
+            AcceptSocketResponse::from_bytes(payload).address()
+        }),
+        ("getpeername", GetPeerNameResponse::build(tid, address), |payload| {
+            GetPeerNameResponse::from_bytes(payload).address()
+        }),
+        ("getsockname", GetSockNameResponse::build(tid, address), |payload| {
+            GetSockNameResponse::from_bytes(payload).address()
+        }),
+        ("recvfrom", ReceiveFromSocketResponse::build(tid, 4, address), |payload| {
+            ReceiveFromSocketResponse::from_bytes(payload).address()
+        }),
+    ]
+}
+
+/// Tests that every address-bearing message carries a complete IPv6 socket address, an IPv4
+/// address, and a Unix address, and decodes them unchanged.
+#[test]
+fn address_bearing_messages_round_trip_addresses_without_truncation() {
+    let ipv4: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new([127, 0, 0, 1]), 80));
+    let unix: SocketAddr = SocketAddr::Unix(SocketAddrUnix::new("bin/n/socket"));
+    let addresses: [SocketAddress; 3] = [
+        ipv6_address(),
+        SocketAddress::try_from(&ipv4).expect("the IPv4 address should encode"),
+        SocketAddress::try_from(&unix).expect("the Unix address should encode"),
+    ];
+    for address in addresses {
+        for (name, message, decode) in address_messages(&address) {
+            let payload: [u8; SystemCallMessage::PAYLOAD_SIZE] = payload_of(message);
+            assert!(
+                payload
+                    .windows(SocketAddress::SIZE)
+                    .any(|bytes| bytes == address.to_bytes()),
+                "{name}() should carry the complete address {address:?}"
+            );
+            assert_eq!(
+                decode(payload).map_err(|error| error.code),
+                Ok(address),
+                "{name}() should round trip {address:?}"
+            );
+        }
+    }
+}
+
+/// Tests that the fields next to the address keep their values.
+#[test]
+fn address_bearing_messages_keep_their_other_fields() {
+    let tid: ThreadIdentifier = ThreadIdentifier::from(TID);
+    let address: SocketAddress = ipv6_address();
+    let bind: BindSocketRequest =
+        BindSocketRequest::from_bytes(payload_of(BindSocketRequest::build(tid, 5, &address)));
+    assert_eq!({ bind.sockfd }, 5, "bind() should keep the descriptor");
+    let connect: ConnectSocketRequest =
+        ConnectSocketRequest::from_bytes(payload_of(ConnectSocketRequest::build(tid, 6, &address)));
+    assert_eq!({ connect.sockfd }, 6, "connect() should keep the descriptor");
+    let sendto: SendToSocketRequest = SendToSocketRequest::from_bytes(payload_of(
+        SendToSocketRequest::build(tid, 7, 0x40, &address),
+    ));
+    assert_eq!(({ sendto.sockfd }, { sendto.flags }), (7, 0x40), "sendto() should keep its fields");
+    let accept: AcceptSocketResponse =
+        AcceptSocketResponse::from_bytes(payload_of(AcceptSocketResponse::build(tid, 8, &address)));
+    assert_eq!({ accept.sockfd }, 8, "accept() should keep the descriptor");
+    let recvfrom: ReceiveFromSocketResponse = ReceiveFromSocketResponse::from_bytes(payload_of(
+        ReceiveFromSocketResponse::build(tid, 1234, &address),
+    ));
+    assert_eq!({ recvfrom.count }, 1234, "recvfrom() should keep the count");
+}
+
+/// Tests that every address-bearing message rejects an address whose length is not valid for its
+/// family with `EINVAL`, and an address of an unsupported family with `EAFNOSUPPORT`.
+#[test]
+fn address_bearing_messages_reject_malformed_addresses() {
+    let address: SocketAddress = ipv6_address();
+    for (name, message, decode) in address_messages(&address) {
+        let payload: [u8; SystemCallMessage::PAYLOAD_SIZE] = payload_of(message);
+        let offset: usize = payload
+            .windows(SocketAddress::SIZE)
+            .position(|bytes| bytes == address.to_bytes())
+            .expect("the message should carry the address");
+
+        let mut short: [u8; SystemCallMessage::PAYLOAD_SIZE] = payload;
+        short[offset] -= 1;
+        assert_eq!(
+            decode(short).map_err(|error| error.code),
+            Err(ErrorCode::InvalidArgument),
+            "{name}() should reject a short address"
+        );
+
+        let mut unsupported: [u8; SystemCallMessage::PAYLOAD_SIZE] = payload;
+        unsupported[offset + 1] = 3;
+        assert_eq!(
+            decode(unsupported).map_err(|error| error.code),
+            Err(ErrorCode::AddressFamilyNotSupported),
+            "{name}() should reject an unsupported family"
         );
     }
 }

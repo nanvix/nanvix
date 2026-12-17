@@ -6,7 +6,7 @@
 //==================================================================================================
 
 use crate::{
-    sys::socket::sockaddr,
+    sys::socket::SocketAddress,
     SystemCallMessage,
     SystemCallMessageKind,
 };
@@ -15,6 +15,7 @@ use ::core::{
     mem,
 };
 use ::sys::{
+    error::Error,
     ipc::{
         Message,
         MessageReceiver,
@@ -27,10 +28,7 @@ use ::sys::{
         ThreadIdentifier,
     },
 };
-use ::sysapi::{
-    sys_socket::socklen_t,
-    sys_types::c_size_t,
-};
+use ::sysapi::sys_types::c_size_t;
 
 //==================================================================================================
 // ReceiveFromSocketRequest
@@ -90,11 +88,20 @@ impl ReceiveFromSocketRequest {
 // ReceiveFromSocketResponse
 //==================================================================================================
 
+///
+/// # Description
+///
+/// Response to a request to receive a datagram on a socket.
+///
+/// The datagram precedes the response in a scatter/gather pull. The address holds the encoded
+/// bytes, because the receiver decodes the response from a payload that another process wrote. The
+/// accessor validates them.
+///
 #[repr(C, packed)]
 pub struct ReceiveFromSocketResponse {
     pub count: c_size_t,
-    pub addrlen: socklen_t,
-    pub sockaddr: sockaddr,
+    /// Source address of the datagram (an encoded [`SocketAddress`]).
+    address: [u8; SocketAddress::SIZE],
     _padding: [u8; Self::PADDING_SIZE],
 }
 ::static_assert::assert_eq_size!(ReceiveFromSocketResponse, SystemCallMessage::PAYLOAD_SIZE);
@@ -105,21 +112,37 @@ impl ReceiveFromSocketResponse {
     /// transfer size rather than by a single page or by the IPC message payload.
     pub const MAX_DATA_SIZE: usize = SG_BULK_MAX_BYTES;
 
-    pub const PADDING_SIZE: usize = SystemCallMessage::PAYLOAD_SIZE
-        - mem::size_of::<c_size_t>()
-        - mem::size_of::<socklen_t>()
-        - mem::size_of::<sockaddr>();
+    pub const PADDING_SIZE: usize =
+        SystemCallMessage::PAYLOAD_SIZE - mem::size_of::<c_size_t>() - SocketAddress::SIZE;
 
-    pub fn new(count: c_size_t, addrlen: socklen_t, sockaddr: &sockaddr) -> Self {
+    pub fn new(count: c_size_t, address: &SocketAddress) -> Self {
         Self {
             count,
-            addrlen,
-            sockaddr: *sockaddr,
+            address: address.to_bytes(),
             _padding: [0; Self::PADDING_SIZE],
         }
     }
 
+    ///
+    /// # Description
+    ///
+    /// Returns the source address of the datagram.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns the address. On failure, it returns an error instead.
+    ///
+    /// # Errors
+    ///
+    /// - `ErrorCode::AddressFamilyNotSupported`: the address is of an unsupported family.
+    /// - `ErrorCode::InvalidArgument`: the length of the address is not valid for its family.
+    ///
+    pub fn address(&self) -> Result<SocketAddress, Error> {
+        SocketAddress::try_from_bytes(self.address).map_err(Error::from)
+    }
+
     pub fn from_bytes(bytes: [u8; SystemCallMessage::PAYLOAD_SIZE]) -> Self {
+        // SAFETY: every field is an integer or a byte array, so every bit pattern is valid.
         unsafe { mem::transmute(bytes) }
     }
 
@@ -127,14 +150,8 @@ impl ReceiveFromSocketResponse {
         unsafe { mem::transmute(self) }
     }
 
-    pub fn build(
-        tid: ThreadIdentifier,
-        count: c_size_t,
-        addrlen: socklen_t,
-        sockaddr: &sockaddr,
-    ) -> Message {
-        let message: ReceiveFromSocketResponse =
-            ReceiveFromSocketResponse::new(count, addrlen, sockaddr);
+    pub fn build(tid: ThreadIdentifier, count: c_size_t, address: &SocketAddress) -> Message {
+        let message: ReceiveFromSocketResponse = ReceiveFromSocketResponse::new(count, address);
         let message: SystemCallMessage = SystemCallMessage::new(
             SystemCallMessageKind::ReceiveFromSocketResponse,
             message.into_bytes(),
@@ -154,10 +171,9 @@ impl Debug for ReceiveFromSocketResponse {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         write!(
             f,
-            "ReceiveFromSocketResponse {{ count: {}, addrlen: {}, sockaddr: {:?} }}",
+            "ReceiveFromSocketResponse {{ count: {}, address: {:?} }}",
             { self.count },
-            { self.addrlen },
-            self.sockaddr
+            self.address()
         )
     }
 }

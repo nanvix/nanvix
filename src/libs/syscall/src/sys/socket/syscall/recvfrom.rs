@@ -121,7 +121,7 @@ pub fn recvfrom(
                     }
 
                     // Convert source address.
-                    let sockaddr: SocketAddr = SocketAddr::try_from(&response.sockaddr)?;
+                    let sockaddr: SocketAddr = SocketAddr::try_from(&response.address()?)?;
 
                     Ok((count, sockaddr))
                 },

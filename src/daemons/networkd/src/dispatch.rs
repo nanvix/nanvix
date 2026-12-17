@@ -36,10 +36,7 @@ use ::sys::{
         ThreadIdentifier,
     },
 };
-use ::sysapi::{
-    poll::poll_errors::POLLNVAL,
-    sys_socket::sockaddr,
-};
+use ::sysapi::poll::poll_errors::POLLNVAL;
 use ::syscall::{
     SOCKET_FD_BASE,
     SystemCallMessage,
@@ -355,16 +352,17 @@ fn with_endpoint<T>(
     endpoint.complete(call(endpoint.fd(), endpoint.cancellation()))
 }
 
-/// Returns whether the egress policy `filter` permits the endpoint `info` to reach `sockaddr`.
+/// Returns whether the egress policy `filter` permits the endpoint `info` to reach `address`.
 ///
 /// The rules name IPv4 destinations, so the IPv4 destination of an IPv4 endpoint is matched
 /// against them with the transport of the endpoint. Anything else is permitted only when the
 /// policy is allow-all: an IPv6 endpoint, which can reach IPv4 destinations through mapped
 /// addresses, a Unix endpoint, an `AF_UNIX` destination, which leads to host-local sockets, a
-/// destination that does not parse, and `0.0.0.0`, which Linux sends to the address that the socket
-/// is bound to, which a `bind()` on another thread can change, or else to the loopback address.
-fn permits(filter: &HostFilter, info: EndpointInfo, sockaddr: &sockaddr) -> bool {
-    match (info.domain(), SocketAddr::try_from(sockaddr)) {
+/// destination that the guest does not interpret, such as an IPv6 one, and `0.0.0.0`, which Linux
+/// sends to the address that the socket is bound to, which a `bind()` on another thread can
+/// change, or else to the loopback address.
+fn permits(filter: &HostFilter, info: EndpointInfo, address: &SocketAddress) -> bool {
+    match (info.domain(), SocketAddr::try_from(address)) {
         (AddressFamily::Inet, Ok(SocketAddr::V4(addr))) if addr.addr().octets() != [0; 4] => {
             filter.permits_endpoint(info.transport(), addr.addr().octets(), addr.port())
         },
@@ -372,25 +370,31 @@ fn permits(filter: &HostFilter, info: EndpointInfo, sockaddr: &sockaddr) -> bool
     }
 }
 
-// TODO (#2987): Carry socket addresses in the messages, instead of converting them here.
-
-/// Converts the generic socket address of a request, which holds a complete IPv4 or Unix address,
-/// to a socket address of the backend. An address that is not valid names no socket.
-fn address_of(sockaddr: &sockaddr) -> SocketAddress {
-    SocketAddress::new(sockaddr.sa_family, &sockaddr.sa_data).unwrap_or(SocketAddress::UNSPECIFIED)
-}
-
-/// Converts a socket address of the backend to the generic socket address of a response.
-fn sockaddr_of(address: &SocketAddress) -> sockaddr {
-    let mut sa_data: [u8; 14] = [0; 14];
-    for (byte, data) in sa_data.iter_mut().zip(address.data()) {
-        *byte = *data;
-    }
-    sockaddr {
-        sa_len: address.length() as u8,
-        sa_family: address.family(),
-        sa_data,
-    }
+///
+/// # Description
+///
+/// Decodes the address that a request carries.
+///
+/// # Parameters
+///
+/// - `call`: Name of the call that the request is for.
+/// - `tid`: Thread that issued the request.
+/// - `address`: Result of decoding the address.
+///
+/// # Returns
+///
+/// On success, this function returns the address. On failure, it returns the error response
+/// instead.
+///
+fn decode_address(
+    call: &str,
+    tid: ThreadIdentifier,
+    address: Result<SocketAddress, Error>,
+) -> Result<SocketAddress, Message> {
+    address.map_err(|error| {
+        error!("networkd::{call}(): {error:?} (tid={tid:?})");
+        build_error(tid, error.code)
+    })
 }
 
 fn build_error(tid: ThreadIdentifier, error: ErrorCode) -> Message {
@@ -521,9 +525,11 @@ fn do_bind(
     request: BindSocketRequest,
 ) -> Message {
     trace!("networkd::bind(): tid={tid:?}, request={request:?}");
-    match with_endpoint(backend, endpoints, request.sockfd, |fd, _| {
-        backend.bind(fd, &address_of(&request.sockaddr))
-    }) {
+    let address: SocketAddress = match decode_address("bind", tid, request.address()) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
+    match with_endpoint(backend, endpoints, request.sockfd, |fd, _| backend.bind(fd, &address)) {
         Ok(()) => BindSocketResponse::build(tid),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
@@ -553,30 +559,24 @@ fn do_connect(
     // enables the DNS exception, unless a deny rule matches (see
     // `HostFilter::permits_endpoint`).
     //
-    // Reject sockaddrs too short to hold a `sockaddr` before parsing. `socklen`
-    // is copied out of the packed request first so the trace below does not take
-    // a reference to an unaligned field; `size_of_val` reuses the in-scope
-    // `sockaddr` value to avoid naming its (private) type path.
-    let socklen: usize = request.socklen as usize;
-    if socklen < core::mem::size_of_val(&request.sockaddr) {
-        trace!("networkd::connect(): invalid sockaddr length (socklen={socklen})");
-        return build_error(tid, ErrorCode::InvalidArgument);
-    }
+    // Reject malformed addresses before the check: an address carries its length,
+    // which decoding validates against its family.
+    let address: SocketAddress = match decode_address("connect", tid, request.address()) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
     // Pin the endpoint, so that the check and the connect apply to the same socket even if the
     // guest closes its descriptor concurrently.
     let endpoint: PinnedEndpoint<'_> = match endpoints.pin(backend, to_host_fd(request.sockfd)) {
         Ok(endpoint) => endpoint,
         Err(code) => return build_error(tid, code),
     };
-    if !permits(filter, endpoint.info(), &request.sockaddr) {
+    if !permits(filter, endpoint.info(), &address) {
         trace!("networkd::connect(): destination denied by host egress filter");
         return build_error(tid, ErrorCode::PermissionDenied);
     }
-    let connected: Result<(), NetError> = backend.connect(
-        endpoint.fd(),
-        &address_of(&request.sockaddr),
-        Some(endpoint.cancellation()),
-    );
+    let connected: Result<(), NetError> =
+        backend.connect(endpoint.fd(), &address, Some(endpoint.cancellation()));
     match endpoint.complete(connected) {
         Ok(()) => ConnectSocketResponse::build(tid),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
@@ -608,7 +608,7 @@ fn do_getpeername(
 ) -> Message {
     trace!("networkd::getpeername(): tid={tid:?}, request={request:?}");
     match with_endpoint(backend, endpoints, request.sockfd, |fd, _| backend.getpeername(fd)) {
-        Ok(addr) => GetPeerNameResponse::build(tid, &sockaddr_of(&addr)),
+        Ok(addr) => GetPeerNameResponse::build(tid, &addr),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
     }
@@ -622,7 +622,7 @@ fn do_getsockname(
 ) -> Message {
     trace!("networkd::getsockname(): tid={tid:?}, request={request:?}");
     match with_endpoint(backend, endpoints, request.sockfd, |fd, _| backend.getsockname(fd)) {
-        Ok(addr) => GetSockNameResponse::build(tid, &sockaddr_of(&addr)),
+        Ok(addr) => GetSockNameResponse::build(tid, &addr),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
     }
@@ -643,7 +643,7 @@ fn do_accept(
         Ok((new_sockfd, addr)) => {
             // An accepted socket has the domain, type, and protocol of its listening socket.
             endpoints.insert(new_sockfd, endpoint.info());
-            AcceptSocketResponse::build(tid, to_guest_fd(new_sockfd), &sockaddr_of(&addr))
+            AcceptSocketResponse::build(tid, to_guest_fd(new_sockfd), &addr)
         },
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
@@ -731,11 +731,15 @@ fn do_sendto(
     // `connect()` followed by a `send()`, so the same unbypassable boundary applies, on a pinned
     // endpoint as well (see `permits()`). A `sendmsg()` with a destination reaches the daemon as a
     // `sendto()` request, so this check covers it too.
+    let address: SocketAddress = match decode_address("sendto", tid, request.address()) {
+        Ok(address) => address,
+        Err(response) => return response,
+    };
     let endpoint: PinnedEndpoint<'_> = match endpoints.pin(backend, to_host_fd(request.sockfd)) {
         Ok(endpoint) => endpoint,
         Err(code) => return build_error(tid, code),
     };
-    if !permits(filter, endpoint.info(), &request.sockaddr) {
+    if !permits(filter, endpoint.info(), &address) {
         trace!("networkd::sendto(): destination denied by host egress filter");
         return build_error(tid, ErrorCode::PermissionDenied);
     }
@@ -744,7 +748,7 @@ fn do_sendto(
         data,
         data.len(),
         request.flags,
-        &address_of(&request.sockaddr),
+        &address,
         Some(endpoint.cancellation()),
     );
     match endpoint.complete(sent) {
@@ -768,16 +772,10 @@ fn do_recvfrom(
         backend.recvfrom(fd, &mut buffer, recv_len, request.flags, Some(wait))
     }) {
         Ok((count, addr)) => {
-            // Report the actual address length supplied by the host rather than the fixed
-            // struct size.
-            let addrlen: u32 = addr.length() as u32;
             // Trim the buffer to the bytes actually received so the bulk transfer carries only
             // the datagram payload.
             buffer.truncate(count as usize);
-            (
-                ReceiveFromSocketResponse::build(tid, count as u32, addrlen, &sockaddr_of(&addr)),
-                buffer,
-            )
+            (ReceiveFromSocketResponse::build(tid, count as u32, &addr), buffer)
         },
         Err(NetError::Interrupted) => (build_error(tid, ErrorCode::Interrupted), Vec::new()),
         Err(NetError::Errno(code)) => (build_error(tid, code), Vec::new()),

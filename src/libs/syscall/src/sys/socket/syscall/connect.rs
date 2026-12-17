@@ -11,9 +11,8 @@ use crate::{
             ConnectSocketRequest,
             ConnectSocketResponse,
         },
-        sockaddr,
-        socklen_t,
         SocketAddr,
+        SocketAddress,
     },
     SystemCallMessage,
     SystemCallMessageKind,
@@ -54,13 +53,13 @@ pub fn connect(sockfd: c_int, sockaddr: &SocketAddr) -> Result<(), Error> {
 
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
 
-    let (sockaddr, socklen): (sockaddr, socklen_t) = From::<&SocketAddr>::from(sockaddr);
+    let address: SocketAddress = SocketAddress::try_from(sockaddr)?;
 
     // Address networkd by the descriptor it assigned: the caller passes a flat descriptor.
     let sockfd = crate::fdtable::resolve_socket(sockfd, "connect")?;
 
     // Build request and send it.
-    let mut request: Message = ConnectSocketRequest::build(tid, sockfd, &sockaddr, socklen);
+    let mut request: Message = ConnectSocketRequest::build(tid, sockfd, &address);
     let token: RequestToken = crate::rpc::send_request(&mut request)?;
 
     // Receive response.

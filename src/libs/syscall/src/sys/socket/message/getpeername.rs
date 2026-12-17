@@ -6,7 +6,7 @@
 //==================================================================================================
 
 use crate::{
-    sys::socket::sockaddr,
+    sys::socket::SocketAddress,
     SystemCallMessage,
     SystemCallMessageKind,
 };
@@ -15,6 +15,7 @@ use ::core::{
     mem,
 };
 use ::sys::{
+    error::Error,
     ipc::{
         Message,
         MessageReceiver,
@@ -77,24 +78,52 @@ impl GetPeerNameRequest {
 // GetPeerNameResponse
 //==================================================================================================
 
+///
+/// # Description
+///
+/// Response to a request to get the address of the peer of a socket.
+///
+/// The address holds the encoded bytes, because the receiver decodes the response from a payload
+/// that another process wrote. The accessor validates them.
+///
 #[repr(C, packed)]
 pub struct GetPeerNameResponse {
-    pub sockaddr: sockaddr,
+    /// Address of the peer of the socket (an encoded [`SocketAddress`]).
+    address: [u8; SocketAddress::SIZE],
     _padding: [u8; Self::PADDING_SIZE],
 }
 ::static_assert::assert_eq_size!(GetPeerNameResponse, SystemCallMessage::PAYLOAD_SIZE);
 
 impl GetPeerNameResponse {
-    pub const PADDING_SIZE: usize = SystemCallMessage::PAYLOAD_SIZE - mem::size_of::<sockaddr>();
+    pub const PADDING_SIZE: usize = SystemCallMessage::PAYLOAD_SIZE - SocketAddress::SIZE;
 
-    fn new(sockaddr: &sockaddr) -> Self {
+    fn new(address: &SocketAddress) -> Self {
         Self {
-            sockaddr: *sockaddr,
+            address: address.to_bytes(),
             _padding: [0; Self::PADDING_SIZE],
         }
     }
 
+    ///
+    /// # Description
+    ///
+    /// Returns the address of the peer of the socket.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns the address. On failure, it returns an error instead.
+    ///
+    /// # Errors
+    ///
+    /// - `ErrorCode::AddressFamilyNotSupported`: the address is of an unsupported family.
+    /// - `ErrorCode::InvalidArgument`: the length of the address is not valid for its family.
+    ///
+    pub fn address(&self) -> Result<SocketAddress, Error> {
+        SocketAddress::try_from_bytes(self.address).map_err(Error::from)
+    }
+
     pub fn from_bytes(bytes: [u8; SystemCallMessage::PAYLOAD_SIZE]) -> Self {
+        // SAFETY: every field is a byte array, so every bit pattern is valid.
         unsafe { mem::transmute(bytes) }
     }
 
@@ -102,8 +131,8 @@ impl GetPeerNameResponse {
         unsafe { mem::transmute(self) }
     }
 
-    pub fn build(tid: ThreadIdentifier, sockaddr: &sockaddr) -> Message {
-        let message: Self = Self::new(sockaddr);
+    pub fn build(tid: ThreadIdentifier, address: &SocketAddress) -> Message {
+        let message: Self = Self::new(address);
         let message: SystemCallMessage = SystemCallMessage::new(
             SystemCallMessageKind::GetPeerNameResponse,
             message.into_bytes(),
