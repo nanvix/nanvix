@@ -10,6 +10,7 @@ use ::std::{
     ffi::{
         OsStr,
         OsString,
+        c_void,
     },
     fs::{
         File,
@@ -43,16 +44,38 @@ use ::windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE,
+            FILE_DISPOSITION_DELETE,
+            FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
+            FILE_DISPOSITION_INFORMATION,
+            FILE_DISPOSITION_INFORMATION_EX,
+            FILE_DISPOSITION_POSIX_SEMANTICS,
+            FILE_INFORMATION_CLASS,
             FILE_OPEN,
             FILE_OPEN_REPARSE_POINT,
+            FILE_RENAME_INFORMATION,
+            FILE_RENAME_INFORMATION_0,
+            FILE_RENAME_POSIX_SEMANTICS,
+            FILE_RENAME_REPLACE_IF_EXISTS,
             FILE_SYNCHRONOUS_IO_NONALERT,
+            FileDispositionInformation,
+            FileDispositionInformationEx,
+            FileLinkInformation,
+            FileRenameInformation,
+            FileRenameInformationEx,
             NtCreateFile,
+            NtSetInformationFile,
             SYMLINK_FLAG_RELATIVE,
         },
     },
     Win32::{
         Foundation::{
+            ERROR_ACCESS_DENIED,
+            ERROR_INVALID_FUNCTION,
+            ERROR_INVALID_PARAMETER,
             ERROR_NO_MORE_FILES,
+            ERROR_NOT_SUPPORTED,
             HANDLE,
             OBJ_CASE_INSENSITIVE,
             OBJ_DONT_REPARSE,
@@ -65,6 +88,7 @@ use ::windows_sys::{
             CompareStringOrdinal,
         },
         Storage::FileSystem::{
+            DELETE,
             FILE_ATTRIBUTE_DIRECTORY,
             FILE_ATTRIBUTE_NORMAL,
             FILE_ATTRIBUTE_REPARSE_POINT,
@@ -77,6 +101,7 @@ use ::windows_sys::{
             FILE_SHARE_DELETE,
             FILE_SHARE_READ,
             FILE_SHARE_WRITE,
+            FILE_WRITE_ATTRIBUTES,
             FileFullDirectoryInfo,
             FileFullDirectoryRestartInfo,
             FileIdInfo,
@@ -174,11 +199,11 @@ pub(super) fn create(
 ) -> io::Result<File> {
     let reparse: u32 = if name.is_none() { OBJ_DONT_REPARSE } else { 0 };
     let name: &OsStr = name.unwrap_or_default();
-    // The walk passes single names only; anything else would let the system parse a path.
-    if name.encode_wide().any(|unit| unit == u16::from(b'\\')) || name == "." || name == ".." {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    let mut name: Vec<u16> = name.encode_wide().collect();
+    let mut name: Vec<u16> = if name.is_empty() {
+        Vec::new()
+    } else {
+        entry_name(name)?
+    };
     let length: u16 = u16::try_from(name.len() * mem::size_of::<u16>())
         .map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
     let object_name: UNICODE_STRING = UNICODE_STRING {
@@ -213,12 +238,151 @@ pub(super) fn create(
         )
     };
     if status < 0 {
-        // SAFETY: the conversion only reads its argument.
-        let error: u32 = unsafe { RtlNtStatusToDosError(status) };
-        return Err(io::Error::from_raw_os_error(error as i32));
+        return Err(nt_error(status));
     }
     // SAFETY: the call succeeded, so `handle` is a new handle that the `File` now owns.
     Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+/// Converts a single name to UTF-16 for a lookup relative to a directory.
+fn entry_name(name: &OsStr) -> io::Result<Vec<u16>> {
+    // The walk passes single names only; anything else would let the system parse a path.
+    if name.is_empty()
+        || name.encode_wide().any(|unit| unit == u16::from(b'\\'))
+        || name == "."
+        || name == ".."
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    Ok(name.encode_wide().collect())
+}
+
+/// Converts an `NTSTATUS` failure to the Win32 error that it maps to.
+fn nt_error(status: i32) -> io::Error {
+    // SAFETY: the conversion only reads its argument.
+    let error: u32 = unsafe { RtlNtStatusToDosError(status) };
+    io::Error::from_raw_os_error(error as i32)
+}
+
+/// Sets information of class `class`, at `info` and `length` bytes long, on `file`.
+fn set_information(
+    file: &File,
+    class: FILE_INFORMATION_CLASS,
+    info: *const c_void,
+    length: usize,
+) -> io::Result<()> {
+    let mut status_block: IO_STATUS_BLOCK = IO_STATUS_BLOCK::default();
+    // SAFETY: the caller passes `length` valid bytes at `info`, and `file` is an open handle.
+    let status: i32 = unsafe {
+        NtSetInformationFile(file.as_raw_handle(), &mut status_block, info, length as u32, class)
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    Ok(())
+}
+
+/// Whether a failure means that the file system does not support a newer information class.
+fn unsupported(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        [
+            ERROR_INVALID_PARAMETER,
+            ERROR_NOT_SUPPORTED,
+            ERROR_INVALID_FUNCTION,
+        ]
+        .contains(&(code as u32))
+    })
+}
+
+/// Deletes the entry that `file` refers to, with POSIX semantics, which remove its name at once,
+/// where the file system supports them, as `std::fs` does.
+fn delete(file: &File, ignore_readonly: bool) -> io::Result<()> {
+    let mut flags: u32 = FILE_DISPOSITION_DELETE | FILE_DISPOSITION_POSIX_SEMANTICS;
+    if ignore_readonly {
+        flags |= FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
+    }
+    let info: FILE_DISPOSITION_INFORMATION_EX = FILE_DISPOSITION_INFORMATION_EX { Flags: flags };
+    let class: FILE_INFORMATION_CLASS = FileDispositionInformationEx;
+    match set_information(file, class, (&raw const info).cast(), mem::size_of_val(&info)) {
+        Err(error) if unsupported(&error) => {
+            let info: FILE_DISPOSITION_INFORMATION = FILE_DISPOSITION_INFORMATION {
+                DeleteFile: u8::from(true),
+            };
+            let class: FILE_INFORMATION_CLASS = FileDispositionInformation;
+            set_information(file, class, (&raw const info).cast(), mem::size_of_val(&info))
+        },
+        result => result,
+    }
+}
+
+/// Gives the entry that `file` refers to the name `name` in `dir`: a rename, or a hard link,
+/// whose information classes share their layout.
+fn set_name(
+    file: &File,
+    class: FILE_INFORMATION_CLASS,
+    flags: u32,
+    dir: &File,
+    name: &OsStr,
+) -> io::Result<()> {
+    let name: Vec<u16> = entry_name(name)?;
+    let header: usize = mem::offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let length: usize =
+        (header + mem::size_of_val(name.as_slice())).max(mem::size_of::<FILE_RENAME_INFORMATION>());
+    // `u64` elements align the structure.
+    let mut buffer: Vec<u64> = vec![0; length.div_ceil(mem::size_of::<u64>())];
+    let info: *mut FILE_RENAME_INFORMATION = buffer.as_mut_ptr().cast();
+    // SAFETY: the buffer is aligned for the structure and holds its header and the name.
+    unsafe {
+        (&raw mut (*info).Anonymous).write(FILE_RENAME_INFORMATION_0 { Flags: flags });
+        (&raw mut (*info).RootDirectory).write(dir.as_raw_handle());
+        (&raw mut (*info).FileNameLength).write(mem::size_of_val(name.as_slice()) as u32);
+        ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast(), name.len());
+    }
+    set_information(file, class, buffer.as_ptr().cast(), length)
+}
+
+/// Creates the directory `name` in `dir`; Windows has no mode bits.
+pub(super) fn create_dir(dir: &File, name: &OsStr, _mode: u32) -> io::Result<()> {
+    let options: u32 = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
+    create(dir, Some(name), 0, FILE_CREATE, options).map(drop)
+}
+
+/// Removes the entry `name` of `dir`, which must not be a directory, as `DeleteFileW()` does: a
+/// link or junction to a directory is removed, a directory is refused.
+pub(super) fn unlink(dir: &File, name: &OsStr) -> io::Result<()> {
+    let file: File = create(dir, Some(name), DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?;
+    if file.metadata()?.is_dir() {
+        return Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32));
+    }
+    delete(&file, true)
+}
+
+/// Removes the entry `name` of `dir`, which must be an empty directory or a link to a directory,
+/// as `RemoveDirectoryW()` does.
+pub(super) fn remove_dir(dir: &File, name: &OsStr) -> io::Result<()> {
+    let options: u32 = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT;
+    let file: File = create(dir, Some(name), DELETE, FILE_OPEN, options)?;
+    delete(&file, false)
+}
+
+/// Renames the entry `from` of `from_dir` to `to` in `to_dir`, replacing an existing entry.
+pub(super) fn rename(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
+    let file: File = create(from_dir, Some(from), DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?;
+    let flags: u32 = FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS;
+    match set_name(&file, FileRenameInformationEx, flags, to_dir, to) {
+        Err(error) if unsupported(&error) => {
+            set_name(&file, FileRenameInformation, FILE_RENAME_REPLACE_IF_EXISTS, to_dir, to)
+        },
+        result => result,
+    }
+}
+
+/// Creates `to` in `to_dir` as a hard link to the entry `from` of `from_dir` itself, which needs
+/// write access to its attributes, as for `CreateHardLinkW()`.
+pub(super) fn link(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
+    let access: u32 = FILE_WRITE_ATTRIBUTES;
+    let file: File = create(from_dir, Some(from), access, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?;
+    set_name(&file, FileLinkInformation, 0, to_dir, to)
 }
 
 /// Identifies the object that `file` refers to by its volume and file identifier.

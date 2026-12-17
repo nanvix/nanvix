@@ -12,6 +12,11 @@ use super::{
     },
 };
 use ::fs_core::path::EntryKind;
+#[cfg(target_os = "linux")]
+use ::std::fs::{
+    self,
+    Permissions,
+};
 use ::std::{
     ffi::OsStr,
     fs::{
@@ -120,10 +125,56 @@ impl Lookup<'_> {
         }
     }
 
-    /// Removes the final entry, which must not be a directory, without following it.
-    #[cfg(target_os = "linux")]
+    /// Returns the name of the final entry, or fails with `error` when the path names
+    /// [`Self::dir`] itself, which operations on entries neither create, remove, nor rename.
+    fn entry_name(&self, error: ErrorKind) -> io::Result<&OsStr> {
+        self.name().ok_or_else(|| error.into())
+    }
+
+    /// Creates the final entry as a directory with `mode`, before the umask (Linux only).
+    pub(crate) fn create_dir(&mut self, mode: u32) -> io::Result<()> {
+        sys::create_dir(self.dir(), self.entry_name(ErrorKind::AlreadyExists)?, mode)?;
+        // The entry is the new directory now, even if the lookup found it missing, or found an
+        // entry that a host process has moved away since: inspect it again.
+        if let Some(entry) = self.entry.as_mut() {
+            entry.file = None;
+            entry.kind = None;
+            entry.missing = false;
+        }
+        Ok(())
+    }
+
+    /// Removes the final entry itself, which must not be a directory.
     pub(crate) fn unlink(&self) -> io::Result<()> {
-        let name: &OsStr = self.name().ok_or(ErrorKind::PermissionDenied)?;
-        sys::unlink_at(self.dir(), name, 0)
+        sys::unlink(self.dir(), self.entry_name(ErrorKind::PermissionDenied)?)
+    }
+
+    /// Removes the final entry itself, which must be an empty directory.
+    pub(crate) fn remove_dir(&self) -> io::Result<()> {
+        sys::remove_dir(self.dir(), self.entry_name(ErrorKind::PermissionDenied)?)
+    }
+
+    /// Renames the final entry itself to the final entry of `to`, which it replaces if it exists.
+    pub(crate) fn rename(&self, to: &mut Lookup<'_>) -> io::Result<()> {
+        let from: &OsStr = self.entry_name(ErrorKind::PermissionDenied)?;
+        // Do not keep the entry that the rename replaces open.
+        if let Some(entry) = to.entry.as_mut() {
+            entry.file = None;
+        }
+        sys::rename(self.dir(), from, to.dir(), to.entry_name(ErrorKind::PermissionDenied)?)
+    }
+
+    /// Creates the final entry of `to` as a hard link to the final entry itself.
+    pub(crate) fn link(&self, to: &Lookup<'_>) -> io::Result<()> {
+        let from: &OsStr = self.entry_name(ErrorKind::PermissionDenied)?;
+        sys::link(self.dir(), from, to.dir(), to.entry_name(ErrorKind::AlreadyExists)?)
+    }
+
+    /// Sets the permissions of the final entry, which must not be a link.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_permissions(&mut self, permissions: Permissions) -> io::Result<()> {
+        let entry: &File = self.handle()?.ok_or(ErrorKind::NotFound)?;
+        // `chmod()` follows the `/proc` link of the descriptor to the object that it refers to.
+        fs::set_permissions(sys::proc_path(entry), permissions)
     }
 }
