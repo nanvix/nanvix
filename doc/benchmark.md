@@ -100,10 +100,11 @@ save the results (`--output-dir`): after a successful benchmark, it prints the s
 which it saves to a file. With `--strict`, it passes `-strict` to `nanvix-bench`.
 
 The bare-metal benchmark jobs in `ci.yml` are disabled; the self-hosted fleet is reserved for tests.
-The separate opt-in GitHub-hosted A/B workflow remains available (see
-[Hosted Benchmarks in CI](#hosted-benchmarks-in-ci)). It does not use `NANVIX_BENCH_STRICT` or
-require dedicated self-hosted benchmark runners. For local measurements, pass `-strict` to make
-environment warnings fail the run.
+CI therefore no longer runs the bare-metal regression gates or updates their baseline data. The
+separate GitHub-hosted A/B workflow remains available (see
+[Hosted Benchmarks in CI](#hosted-benchmarks-in-ci)); it reports comparisons but does not update
+those baselines. It does not use `NANVIX_BENCH_STRICT` or require dedicated self-hosted benchmark
+runners. For local measurements, pass `-strict` to make environment warnings fail the run.
 
 ## A/B Comparisons
 
