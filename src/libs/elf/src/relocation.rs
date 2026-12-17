@@ -15,7 +15,10 @@ use ::core::{
 };
 // Architecture-independent ELF symbol/section constants (identical between ELF32 and ELF64).
 use ::goblin::elf::{
-    section_header::SHN_UNDEF,
+    section_header::{
+        SHN_ABS,
+        SHN_UNDEF,
+    },
     sym::{
         st_bind,
         st_type,
@@ -527,6 +530,20 @@ impl Symbol {
     ///
     pub fn is_undefined(&self) -> bool {
         self.0.st_shndx as u32 == SHN_UNDEF
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Tests if the symbol is absolute (`SHN_ABS`): its value is an address, which no relocation
+    /// of the object that defines it changes.
+    ///
+    /// # Returns
+    ///
+    /// True if the symbol is absolute, false otherwise.
+    ///
+    pub fn is_absolute(&self) -> bool {
+        self.0.st_shndx as u32 == SHN_ABS
     }
 
     ///

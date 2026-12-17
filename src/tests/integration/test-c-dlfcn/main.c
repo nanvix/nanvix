@@ -279,8 +279,8 @@ static unsigned char *read_file(const char *path, size_t *size)
 // Returns the number of bytes that the loadable segments of a library span, from the lowest page of
 // the lowest one to the end of the highest page of the highest one, as the program headers of its
 // file describe them, and stores the address of that lowest page, the link base of the library, in
-// `link_base`.
-static size_t load_span(const char *path, uint64_t *link_base)
+// `link_base`, and the end of the highest page of the lowest segment in `low_end`.
+static size_t load_span(const char *path, uint64_t *link_base, uint64_t *low_end)
 {
     size_t size = 0;
     unsigned char *bytes = read_file(path, &size);
@@ -310,7 +310,10 @@ static size_t load_span(const char *path, uint64_t *link_base)
         }
         const uint64_t first_page = vaddr / page_size * page_size;
         const uint64_t end = (vaddr + memsz + page_size - 1) / page_size * page_size;
-        low = (first_page < low) ? first_page : low;
+        if (first_page < low) {
+            low = first_page;
+            *low_end = end;
+        }
         high = (end > high) ? end : high;
     }
     free(bytes);
@@ -327,7 +330,8 @@ static size_t load_span(const char *path, uint64_t *link_base)
 void test_load_range(const char *path, uint64_t expected_link_base)
 {
     uint64_t link_base = 0;
-    const size_t span = load_span(path, &link_base);
+    uint64_t low_end = 0;
+    const size_t span = load_span(path, &link_base, &low_end);
     assert(link_base == expected_link_base);
     void *handle = open_library(path);
 
@@ -353,6 +357,57 @@ void test_load_range(const char *path, uint64_t expected_link_base)
     assert((uintptr_t)mapping == base);
     memset(mapping, 0xab, span);
     assert(munmap(mapping, span) == 0);
+}
+
+// Types of the program headers of loadable segments (PT_LOAD), and of the one that tells the
+// permissions of the stack (PT_GNU_STACK).
+#define PROGRAM_HEADER_LOAD 1
+#define PROGRAM_HEADER_GNU_STACK 0x6474e551
+
+// Returns the offset in an ELF file of its first program header of type `type`, which must exist.
+static size_t find_program_header(const unsigned char *bytes, size_t size, uint64_t type)
+{
+    const int is_64bit = (bytes[4] == 2);
+    const uint64_t phoff = read_field(bytes, is_64bit ? 32 : 28, is_64bit ? 8 : 4);
+    const uint64_t phentsize = read_field(bytes, is_64bit ? 54 : 42, 2);
+    const uint64_t phnum = read_field(bytes, is_64bit ? 56 : 44, 2);
+    assert(phentsize >= (is_64bit ? 56 : 32));
+    assert((phoff <= size) && (phnum * phentsize <= size - phoff));
+    for (uint64_t i = 0; i < phnum; i++) {
+        const size_t header = (size_t)(phoff + i * phentsize);
+        if (read_field(bytes, header, 4) == type) {
+            return (header);
+        }
+    }
+    assert(0);
+    return (0);
+}
+
+// Tests if dlopen() loads a copy of a library whose program header table also describes an empty
+// loadable segment at address 0, below the lowest segment that occupies memory, as it loads the
+// library itself: the loader must skip the empty segment when it computes the link base of the
+// library, as it does when it maps the segments, or the base of the range that dladdr() reports
+// would be an unmapped page. The copy turns the PT_GNU_STACK entry of the library, which describes
+// no memory, into a PT_LOAD one.
+void test_empty_load_segment(const char *path)
+{
+    const char *copy = "./libmul-high-empty.so";
+    size_t size = 0;
+    unsigned char *bytes = read_file(path, &size);
+    const int is_64bit = (bytes[4] == 2);
+    const size_t header = find_program_header(bytes, size, PROGRAM_HEADER_GNU_STACK);
+    assert(read_field(bytes, header + (is_64bit ? 16 : 8), is_64bit ? 8 : 4) == 0);
+    assert(read_field(bytes, header + (is_64bit ? 40 : 20), is_64bit ? 8 : 4) == 0);
+    write_field(bytes, header, 4, PROGRAM_HEADER_LOAD);
+
+    FILE *stream = fopen(copy, "wb");
+    assert(stream != NULL);
+    assert(fwrite(bytes, 1, size, stream) == size);
+    assert(fclose(stream) == 0);
+    free(bytes);
+
+    test_load_range(copy, 0x10000000);
+    assert(unlink(copy) == 0);
 }
 
 // Tests if dlopen() fails to load a library that is linked above every address at which it could
@@ -421,30 +476,81 @@ static size_t find_section(const unsigned char *bytes, size_t size, const char *
     return (0);
 }
 
-// Tests if dlopen() fails to load a copy of a library that holds an address outside of the image of
-// the library, or a misaligned one, with the error `expected`, and releases the addresses that it
-// reserved for the copy. The copy places the section `section` at `address` (sh_addr), or, if
-// `relocation` is set, places the target of the first relocation of that section (r_offset, at the
-// start of the section, which sh_offset locates) at `address`.
-void test_dlopen_bad_address(const char *path, const char *copy, const char *section,
-                             int relocation, uint64_t address, const char *expected)
+// Fields of a section of a library: its address (sh_addr), the target (r_offset) of its first
+// entry, a relocation, and the name (st_name), section index (st_shndx) and value (st_value) of its
+// last entry, a symbol.
+enum section_field { SH_ADDR, R_OFFSET, ST_NAME, ST_SHNDX, ST_VALUE };
+
+// Section index of the absolute symbols (SHN_ABS).
+#define SECTION_INDEX_ABSOLUTE 0xfff1
+
+// Returns the offset in the file of a library of a field of a section of the library. The entries
+// of the section span sh_size bytes from sh_offset, sh_entsize bytes each: an Elf32_Rel or
+// Elf64_Rela record for a relocation (the guest ABIs use REL on i386 and RELA on x86-64), and an
+// Elf32_Sym or Elf64_Sym record for a symbol. The section must hold a complete one: the first one,
+// a relocation, whose target (r_offset) starts it, or the last one, a symbol. The name of a symbol
+// starts it, and its value lies as far from its start as an address is wide; its section index
+// lies at byte 14 of an Elf32_Sym and 6 of an Elf64_Sym.
+static size_t find_field(const char *path, const char *section, enum section_field field)
 {
     size_t size = 0;
     unsigned char *bytes = read_file(path, &size);
     const int is_64bit = (bytes[4] == 2);
     const size_t width = is_64bit ? 8 : 4;
     const size_t header = find_section(bytes, size, section);
-    size_t field = header + (is_64bit ? 16 : 12);
-    if (relocation) {
-        // The section holds a complete first entry, an Elf32_Rel or Elf64_Rela record (the guest
-        // ABIs use REL on i386 and RELA on x86-64), which its r_offset starts.
+    size_t offset = header + (is_64bit ? 16 : 12);
+    if (field != SH_ADDR) {
+        const uint64_t record_size =
+            (field == R_OFFSET) ? (is_64bit ? 24 : 8) : (is_64bit ? 24 : 16);
         const uint64_t section_size = read_field(bytes, header + (is_64bit ? 32 : 20), width);
         const uint64_t entry_size = read_field(bytes, header + (is_64bit ? 56 : 36), width);
-        field = (size_t)read_field(bytes, header + (is_64bit ? 24 : 16), width);
-        assert((entry_size == (is_64bit ? 24 : 8)) && (section_size >= entry_size));
-        assert((field <= size) && (entry_size <= size - field));
+        offset = (size_t)read_field(bytes, header + (is_64bit ? 24 : 16), width);
+        assert((entry_size == record_size) && (section_size >= entry_size));
+        assert((offset <= size) && (section_size <= size - offset));
+        if (field != R_OFFSET) {
+            assert(section_size % entry_size == 0);
+            offset += (size_t)(section_size - entry_size);
+            if (field == ST_SHNDX) {
+                offset += is_64bit ? 6 : 14;
+            } else if (field == ST_VALUE) {
+                offset += width;
+            }
+        }
     }
-    write_field(bytes, field, width, address);
+    free(bytes);
+    return (offset);
+}
+
+// Returns the name of the last symbol of a library, which the caller frees.
+static char *last_symbol_name(const char *path)
+{
+    size_t size = 0;
+    unsigned char *bytes = read_file(path, &size);
+    const int is_64bit = (bytes[4] == 2);
+    const size_t width = is_64bit ? 8 : 4;
+    const size_t strings = find_section(bytes, size, ".dynstr");
+    const uint64_t start = read_field(bytes, strings + (is_64bit ? 24 : 16), width);
+    const uint64_t length = read_field(bytes, strings + (is_64bit ? 32 : 20), width);
+    const uint64_t name = read_field(bytes, find_field(path, ".dynsym", ST_NAME), 4);
+    assert((start <= size) && (length <= size - start) && (name < length));
+    assert(memchr(&bytes[start + name], '\0', (size_t)(length - name)) != NULL);
+    char *result = strdup((const char *)&bytes[start + name]);
+    assert(result != NULL);
+    free(bytes);
+    return (result);
+}
+
+// Tests if dlopen() fails to load a copy of a library whose file holds `value` in its `width` bytes
+// at `offset`, with the error `expected`, and releases the addresses that it reserved for the copy.
+// The copy is loaded with RTLD_GLOBAL, so that the loader would also publish its symbols.
+void test_dlopen_bad_value(const char *path, size_t offset, size_t width, uint64_t value,
+                           const char *expected)
+{
+    const char *copy = "./libmul-high-broken.so";
+    size_t size = 0;
+    unsigned char *bytes = read_file(path, &size);
+    assert(offset <= size - width);
+    write_field(bytes, offset, width, value);
 
     FILE *stream = fopen(copy, "wb");
     assert(stream != NULL);
@@ -453,10 +559,45 @@ void test_dlopen_bad_address(const char *path, const char *copy, const char *sec
     free(bytes);
 
     void *base = load_and_unload(path);
-    assert(dlopen(copy, RTLD_LAZY) == NULL);
+    assert(dlopen(copy, RTLD_LAZY | RTLD_GLOBAL) == NULL);
     const char *error = dlerror();
     assert((error != NULL) && (strcmp(error, expected) == 0));
     assert(load_and_unload(path) == base);
+    assert(unlink(copy) == 0);
+}
+
+// Tests if dlopen() fails to load a copy of a library that holds `address` in a field of a section,
+// with the error `expected`, as test_dlopen_bad_value() does.
+void test_dlopen_bad_address(const char *path, const char *section, enum section_field field,
+                             uint64_t address, const char *expected)
+{
+    test_dlopen_bad_value(path, find_field(path, section, field), sizeof(uintptr_t), address,
+                          expected);
+}
+
+// Tests if dlopen() loads a copy of a library whose last symbol is absolute (SHN_ABS) and holds the
+// highest address, and if dlsym() resolves that symbol to its value: no load bias applies to an
+// absolute symbol, so its address does not overflow.
+void test_dlopen_absolute_symbol(const char *path)
+{
+    const char *copy = "./libmul-high-absolute.so";
+    size_t size = 0;
+    unsigned char *bytes = read_file(path, &size);
+    write_field(bytes, find_field(path, ".dynsym", ST_SHNDX), 2, SECTION_INDEX_ABSOLUTE);
+    write_field(bytes, find_field(path, ".dynsym", ST_VALUE), sizeof(uintptr_t), UINTPTR_MAX);
+
+    FILE *stream = fopen(copy, "wb");
+    assert(stream != NULL);
+    assert(fwrite(bytes, 1, size, stream) == size);
+    assert(fclose(stream) == 0);
+    free(bytes);
+
+    char *name = last_symbol_name(path);
+    void *handle = dlopen(copy, RTLD_LAZY);
+    assert(handle != NULL);
+    assert((uintptr_t)dlsym(handle, name) == UINTPTR_MAX);
+    assert(dlclose(handle) == 0);
+    free(name);
     assert(unlink(copy) == 0);
 }
 
@@ -511,26 +652,52 @@ int main(int argc, const char *argv[])
     test_dlsym("lib/libmul-high.so");
     test_dladdr("lib/libmul-high.so");
     test_load_range("lib/libmul-high.so", 0x10000000);
+    test_empty_load_segment("lib/libmul-high.so");
     test_relative_relocation_sign_bit("lib/libmul-high.so");
     test_dlopen_link_base_too_high("lib/libmul-too-high.so", "lib/libmul.so");
 
-    // Copies of that library that hold an address outside of its image, which spans `span` bytes
-    // from 0x10000000, or a misaligned one: below the image, or across its end.
+    // Copies of that library that hold a bad value: an address outside of its image, which spans
+    // `span` bytes from 0x10000000, below the image, across its end, or across the end of its
+    // lowest segment, at `low_end`, where the next segment starts; a misaligned address; the
+    // address of the relocation itself, in the first entry of its table, which the lowest segment
+    // maps from the start of the file; a symbol whose address overflows with the bias; or another
+    // byte order (ELFDATA2MSB in e_ident[EI_DATA]) or machine (EM_ARM in e_machine). Last, a copy
+    // whose last symbol is absolute and holds the highest address, which loads.
     {
         const char *path = "lib/libmul-high.so";
-        const char *copy = "./libmul-high-broken.so";
         const char *section_error = "section lies outside the library image";
         const char *target_error = "relocation target lies outside the library image";
+        const char *table_error = "relocation target overlaps a table of the library";
         uint64_t base = 0;
-        const uint64_t span = load_span(path, &base);
-        test_dlopen_bad_address(path, copy, ".dynsym", 0, base - 0x1000, section_error);
-        test_dlopen_bad_address(path, copy, ".dynstr", 0, base + span - 8, section_error);
-        test_dlopen_bad_address(path, copy, ".hash", 0, base - 0x1000, section_error);
-        test_dlopen_bad_address(path, copy, DYNAMIC_RELOCATIONS, 0, base - 0x1000, section_error);
-        test_dlopen_bad_address(path, copy, PLT_RELOCATIONS, 0, base - 0x1000, section_error);
-        test_dlopen_bad_address(path, copy, ".dynsym", 0, base + 1, "misaligned section");
-        test_dlopen_bad_address(path, copy, DYNAMIC_RELOCATIONS, 1, base - 4, target_error);
-        test_dlopen_bad_address(path, copy, DYNAMIC_RELOCATIONS, 1, base + span - 2, target_error);
+        uint64_t low_end = 0;
+        const uint64_t span = load_span(path, &base, &low_end);
+        const uint64_t relocation = base + find_field(path, DYNAMIC_RELOCATIONS, R_OFFSET);
+        test_dlopen_bad_address(path, ".dynsym", SH_ADDR, base - 0x1000, section_error);
+        test_dlopen_bad_address(path, ".dynstr", SH_ADDR, base + span - 8, section_error);
+        test_dlopen_bad_address(path, ".dynstr", SH_ADDR, low_end - 8, section_error);
+        test_dlopen_bad_address(path, ".hash", SH_ADDR, base - 0x1000, section_error);
+        test_dlopen_bad_address(path, DYNAMIC_RELOCATIONS, SH_ADDR, base - 0x1000, section_error);
+        test_dlopen_bad_address(path, PLT_RELOCATIONS, SH_ADDR, base - 0x1000, section_error);
+        test_dlopen_bad_address(path, ".dynsym", SH_ADDR, base + 1, "misaligned section");
+        test_dlopen_bad_address(path, DYNAMIC_RELOCATIONS, R_OFFSET, base - 4, target_error);
+        test_dlopen_bad_address(path, DYNAMIC_RELOCATIONS, R_OFFSET, base + span - 2, target_error);
+        test_dlopen_bad_address(path, DYNAMIC_RELOCATIONS, R_OFFSET, relocation, table_error);
+        test_dlopen_bad_address(path, ".dynsym", ST_VALUE, UINT64_MAX, "symbol address overflows");
+        test_dlopen_bad_value(path, 5, 1, 2, "wrong ELF byte order");
+        test_dlopen_bad_value(path, 18, 2, 40, "wrong ELF machine");
+        test_dlopen_absolute_symbol(path);
+    }
+
+    // A copy of libmul-high.so with a GNU hash table only (.gnu.hash), which the loader prefers to
+    // a SysV one: the same check of the bounds of its hash table, which lies 4 KiB below its image.
+    {
+        const char *path = "lib/libmul-high-gnu.so";
+        uint64_t base = 0;
+        uint64_t low_end = 0;
+        load_span(path, &base, &low_end);
+        assert(base == 0x10000000);
+        test_dlopen_bad_address(path, ".gnu.hash", SH_ADDR, base - 0x1000,
+                                "section lies outside the library image");
     }
 
     // Last, because RTLD_GLOBAL keeps the library loaded.

@@ -68,6 +68,18 @@ fn is_undefined_and_is_weak_are_independent() {
 }
 
 #[test]
+fn is_absolute_matches_shn_abs_only() {
+    // An absolute symbol is defined, and its value takes no load bias.
+    let absolute = make_symbol(STB_GLOBAL, STT_OBJECT, SHN_ABS as u16);
+    assert!(absolute.is_absolute());
+    assert!(!absolute.is_undefined());
+
+    // Neither an undefined symbol nor one defined in a section is absolute.
+    assert!(!make_symbol(STB_GLOBAL, STT_NOTYPE, SHN_UNDEF as u16).is_absolute());
+    assert!(!make_symbol(STB_GLOBAL, STT_FUNC, 1).is_absolute());
+}
+
+#[test]
 fn binding_does_not_depend_on_type_nibble() {
     // The low 4 bits encode the symbol type; the high 4 bits encode the binding.
     // Changing the type must not affect the binding decoding.
