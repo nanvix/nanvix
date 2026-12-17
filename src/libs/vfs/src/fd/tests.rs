@@ -3767,6 +3767,133 @@ fn fcntl_fd_flags_are_per_descriptor_after_dup() {
     forget_processes(&[pid]);
 }
 
+/// Asserts that `open`, called with each combination of `O_CLOEXEC` and `O_CLOFORK`, creates a
+/// descriptor that has exactly the matching `FD_CLOEXEC` and `FD_CLOFORK` flags.
+fn assert_open_sets_descriptor_flags(
+    kind: &str,
+    open: impl Fn(c_int) -> Result<c_int, Fat32Error>,
+) {
+    for (open_flags, fd_flags) in [
+        (0, 0),
+        (file_creation_flags::O_CLOEXEC, FD_CLOEXEC),
+        (file_creation_flags::O_CLOFORK, FD_CLOFORK),
+        (file_creation_flags::O_CLOEXEC | file_creation_flags::O_CLOFORK, FD_CLOEXEC | FD_CLOFORK),
+    ] {
+        let fd: c_int = open(open_flags).unwrap_or_else(|error| panic!("open {kind}: {error:?}"));
+        assert_eq!(
+            vfs_get_fd_flags(fd).map(FdFlags::bits),
+            Some(fd_flags),
+            "descriptor flags of a {kind} opened with flags {open_flags:#x}"
+        );
+        vfs_close(fd).expect("close descriptor");
+    }
+}
+
+/// Tests that `O_CLOEXEC` and `O_CLOFORK` set `FD_CLOEXEC` and `FD_CLOFORK` on the descriptor that
+/// an open creates, for every kind of file: the files and directories of local mounts, the devfs
+/// directory, the devices, and the files and directories of the host file system.
+#[test]
+fn open_sets_requested_descriptor_flags() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7430);
+    set_current_process(pid);
+    let mount: &str = "/open-fd-flags";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    let read_only: c_int = file_access_mode::O_RDONLY;
+    let read_write: c_int = file_access_mode::O_RDWR;
+
+    assert_open_sets_descriptor_flags("local file", |flags| {
+        vfs_open("/open-fd-flags/file", read_write | file_creation_flags::O_CREAT | flags)
+    });
+    assert_open_sets_descriptor_flags("local directory", |flags| {
+        vfs_open(mount, read_only | file_creation_flags::O_DIRECTORY | flags)
+    });
+    assert_open_sets_descriptor_flags("devfs directory", |flags| {
+        vfs_open("/dev", read_only | flags)
+    });
+    assert_open_sets_descriptor_flags("null device", |flags| {
+        vfs_open("/dev/null", read_write | flags)
+    });
+    assert_open_sets_descriptor_flags("terminal device", |flags| {
+        vfs_open("/dev/console", read_write | flags)
+    });
+    assert_open_sets_descriptor_flags("host file", |flags| {
+        vfs_alloc_hostfs(80, false, None, read_write | flags)
+    });
+    assert_open_sets_descriptor_flags("host directory", |flags| {
+        vfs_alloc_hostfs(81, true, Some(String::from("/host-fd-flags")), read_only | flags)
+    });
+
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
+/// Tests that the descriptor flags that an open sets take effect: a forked child does not inherit a
+/// descriptor opened with `O_CLOFORK`, and replacing the image of a process closes a descriptor
+/// opened with `O_CLOEXEC`, while a descriptor opened without them survives both.
+#[test]
+fn open_descriptor_flags_apply_at_fork_and_exec() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let (parent, child): (ProcessIdentifier, ProcessIdentifier) =
+        (ProcessIdentifier::from(0x7431), ProcessIdentifier::from(0x7432));
+    set_current_process(parent);
+    let mount: &str = "/open-fd-fork";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    let plain: c_int =
+        vfs_open("/open-fd-fork/file", file_access_mode::O_RDWR | file_creation_flags::O_CREAT)
+            .expect("create file");
+    let both: c_int = vfs_open(
+        "/open-fd-fork/file",
+        file_access_mode::O_RDONLY
+            | file_creation_flags::O_CLOEXEC
+            | file_creation_flags::O_CLOFORK,
+    )
+    .expect("open file with O_CLOEXEC and O_CLOFORK");
+    let cloexec: c_int = vfs_open(
+        mount,
+        file_access_mode::O_RDONLY
+            | file_creation_flags::O_DIRECTORY
+            | file_creation_flags::O_CLOEXEC,
+    )
+    .expect("open directory with O_CLOEXEC");
+    let clofork: c_int = vfs_alloc_hostfs(
+        82,
+        false,
+        None,
+        file_access_mode::O_RDONLY | file_creation_flags::O_CLOFORK,
+    )
+    .expect("open host file with O_CLOFORK");
+
+    // The child inherits every descriptor but those opened with `O_CLOFORK`.
+    vfs_fork_clone(parent, child).expect("fork clone should succeed");
+    set_current_process(child);
+    assert_eq!(vfs_get_fd_flags(both), None, "a close-on-fork file must not be inherited");
+    assert_eq!(vfs_get_fd_flags(clofork), None, "a close-on-fork host file must not be inherited");
+    assert_eq!(
+        vfs_get_fd_flags(cloexec).map(FdFlags::bits),
+        Some(FD_CLOEXEC),
+        "a close-on-exec directory is inherited with its flag"
+    );
+    assert_eq!(vfs_get_fd_flags(plain).map(FdFlags::bits), Some(0), "a plain file is inherited");
+
+    // Replacing the image of the child closes the descriptor opened with `O_CLOEXEC`.
+    drop(vfs_exec_cloexec(child));
+    assert_eq!(vfs_get_fd_flags(cloexec), None, "a close-on-exec directory must be closed at exec");
+    assert_eq!(vfs_get_fd_flags(plain).map(FdFlags::bits), Some(0), "a plain file survives exec");
+
+    // The parent keeps the descriptors opened with `O_CLOFORK`.
+    set_current_process(parent);
+    assert_eq!(vfs_get_fd_flags(both).map(FdFlags::bits), Some(FD_CLOEXEC | FD_CLOFORK));
+    assert_eq!(vfs_get_fd_flags(clofork).map(FdFlags::bits), Some(FD_CLOFORK));
+
+    drop(vfs_process_exit(child));
+    drop(vfs_process_exit(parent));
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[parent, child]);
+}
+
 /// Tests that at process exit a lone socket token surfaces its `networkd` descriptor in
 /// [`ProcessExitReclaim::orphaned_socket_fds`] (so the daemon closes the endpoint), while a lone
 /// console token contributes nothing. Crucially, neither is mistaken for a hostfs or pipe

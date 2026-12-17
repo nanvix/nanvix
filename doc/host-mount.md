@@ -259,6 +259,10 @@ so no extra initialization occurs on open. `O_NOCTTY` is satisfied by design bec
 assigns a controlling terminal. `O_NONBLOCK` remains effective for guest pipes and terminals;
 ordinary file opens accept it without changing their I/O behavior.
 
+`O_CLOEXEC` sets `FD_CLOEXEC` on the guest descriptor, which is then closed when the process
+replaces its image, and `O_CLOFORK` sets `FD_CLOFORK`, which keeps a child of `fork()` from
+inheriting it, as for local files. hostfsd does not use them.
+
 #### Not Supported
 
 | Operation                   | Reason                                              |
