@@ -16,6 +16,12 @@
 //! root without inspecting anything outside it. Operations then act on the entry that the lookup
 //! reached, relative to the handles that it holds, so a component that a host process replaces in
 //! the meantime cannot redirect them outside the root.
+//!
+//! # Host Mounts
+//!
+//! The handler serves one or more host mounts ([`HostMount`]), each of which maps a host directory
+//! to a guest directory at or beneath the hostfs mount point. Each mount has a root of its own, and
+//! the guest directories form a namespace whose walks select the mount that serves a path.
 
 mod fd_table;
 mod handler;

@@ -19,6 +19,30 @@ use std::{
 /// Statistics of a host file system, as the two responses to a statistics request carry them.
 pub(crate) type HostStatVfs = (StatVfsResponse, StatVfsFilesResponse);
 
+/// Block size that a synthetic directory reports, as the pseudo file systems of Linux do.
+const SYNTHETIC_BLOCK_SIZE: u32 = 4096;
+
+/// Maximum filename length that a synthetic directory reports.
+const SYNTHETIC_NAME_MAX: u32 = 255;
+
+/// Returns the statistics of a synthetic directory of the namespace: a read-only file system
+/// without blocks or file nodes.
+pub(crate) fn synthetic() -> HostStatVfs {
+    (
+        StatVfsResponse {
+            status: 0,
+            frsize: u64::from(SYNTHETIC_BLOCK_SIZE),
+            ..StatVfsResponse::default()
+        },
+        StatVfsFilesResponse {
+            bsize: SYNTHETIC_BLOCK_SIZE,
+            namemax: SYNTHETIC_NAME_MAX,
+            flags: STATVFS_READ_ONLY,
+            ..StatVfsFilesResponse::default()
+        },
+    )
+}
+
 /// Converts a host value into a 32-bit field, saturating it if it does not fit.
 fn narrow<T: TryInto<u32>>(value: T) -> u32 {
     value.try_into().unwrap_or(u32::MAX)

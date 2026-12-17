@@ -15,7 +15,11 @@ use crate::{
         HostMount,
         MountAccess,
     },
-    namespace::Namespace,
+    namespace::{
+        MountId,
+        Namespace,
+        NodeId,
+    },
     sandbox::{
         Final,
         Lookup,
@@ -62,7 +66,10 @@ use ::syscall::{
     message::SystemCallMessagePart,
 };
 use std::{
-    ffi::OsStr,
+    ffi::{
+        OsStr,
+        OsString,
+    },
     fs::{
         self,
         File,
@@ -88,6 +95,25 @@ use std::{
 
 #[cfg(windows)]
 const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
+
+/// Mode of a synthetic directory of the namespace: a directory that its owner may read, write, and
+/// search, as the guest reports for its own synthetic directories, such as `/dev`, although the
+/// guest cannot create entries in it.
+const SYNTHETIC_DIR_MODE: u32 = 0o040_700;
+
+/// Timestamp of a synthetic directory: the FAT epoch (1980-01-01T00:00:00Z), which the guest reports
+/// for its own synthetic directories.
+const SYNTHETIC_DIR_TIME: StatTime = StatTime {
+    tv_sec: 315_532_800,
+    tv_nsec: 0,
+};
+
+/// Timestamps of a synthetic directory.
+const SYNTHETIC_DIR_TIMES: StatTimesResponse = StatTimesResponse {
+    atim: SYNTHETIC_DIR_TIME,
+    mtim: SYNTHETIC_DIR_TIME,
+    ctim: SYNTHETIC_DIR_TIME,
+};
 
 #[cfg(unix)]
 use std::os::unix::fs::{
@@ -152,19 +178,27 @@ fn file_times(times: &[::sysapi::time::timespec; 2]) -> io::Result<FileTimes> {
 }
 
 /// Uses the pinned inode for metadata updates, including Linux O_PATH descriptors.
+///
+/// The update fails with a read-only file system error on a descriptor of a read-only mount or of
+/// a synthetic directory, whatever the permissions of the host.
 fn update_metadata(
     entry: &FdEntry,
     by_fd: impl FnOnce(&File) -> io::Result<()>,
     by_path: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    if entry.access.is_read_only() {
+        log::debug!("hostfsd: metadata update through a read-only descriptor ({:?})", entry.mount);
+        return Err(io::ErrorKind::ReadOnlyFilesystem.into());
+    }
+    let file: &File = entry.host()?;
     #[cfg(target_os = "linux")]
     if entry.execute_only {
         use std::os::fd::AsRawFd;
-        return by_path(Path::new(&format!("/proc/self/fd/{}", entry.file.as_raw_fd())));
+        return by_path(Path::new(&format!("/proc/self/fd/{}", file.as_raw_fd())));
     }
     #[cfg(not(target_os = "linux"))]
     let _ = by_path;
-    by_fd(&entry.file)
+    by_fd(file)
 }
 
 /// Opens an executable without requiring read permission or granting guest data access.
@@ -313,8 +347,18 @@ impl HostFsHandler {
     pub fn new(root: PathBuf) -> std::io::Result<Self> {
         let mount: HostMount = HostMount::new(MountAccess::ReadWrite, root, HOSTFS_MOUNT_PATH)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        Self::with_mounts(vec![mount])
+    }
+
+    /// Creates a new handler that serves `mounts`, whose positions in the list identify them.
+    ///
+    /// # Errors
+    ///
+    /// Fails if two mounts have the same guest directory, or if the host directory of a mount does
+    /// not exist or is not a directory.
+    pub fn with_mounts(mounts: Vec<HostMount>) -> std::io::Result<Self> {
         Ok(Self {
-            namespace: Namespace::new(vec![mount])?,
+            namespace: Namespace::new(mounts)?,
             fd_table: FdTable::new(),
             assembler: HostFsAssembler::new(),
             extra_responses: std::collections::VecDeque::new(),
@@ -732,6 +776,15 @@ impl HostFsHandler {
             return;
         }
 
+        let execute_only: bool = flags & O_EXEC != 0;
+        let mount: Option<MountId> = lookup.mount();
+        let nodes: Vec<OsString> = self.nodes(lookup.node());
+        if lookup.synthetic().is_some() {
+            let entry: FdEntry = FdEntry::new(None, true, execute_only, None, self.access(None));
+            self.answer_open(entry.with_nodes(nodes), response);
+            return;
+        }
+
         let (file, created): (File, bool) = if is_dir {
             match open_dir_handle(&mut lookup, flags) {
                 Ok(file) => (file, false),
@@ -766,20 +819,35 @@ impl HostFsHandler {
             }
         }
 
-        match self.fd_table.alloc(file, is_dir, flags & O_EXEC != 0) {
-            Ok(fd) => {
-                let resp: OpenResponse = OpenResponse {
-                    fd,
-                    is_dir: if is_dir { 1 } else { 0 },
-                };
-                resp.encode(response);
-                set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
-            },
-            Err(_) => {
-                set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
-                set_payload_data(response, &HOSTFS_ERR_IO.to_le_bytes());
-            },
+        let entry: FdEntry =
+            FdEntry::new(Some(file), is_dir, execute_only, mount, self.access(mount));
+        self.answer_open(entry.with_nodes(nodes), response);
+    }
+
+    /// Allocates a remote descriptor for `entry`, and answers an open with it.
+    fn answer_open(&mut self, entry: FdEntry, response: &mut [u8; Message::PAYLOAD_SIZE]) {
+        let is_dir: u8 = u8::from(entry.is_dir);
+        set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
+        match self.fd_table.alloc(entry) {
+            Ok(fd) => OpenResponse { fd, is_dir }.encode(response),
+            Err(_) => set_payload_data(response, &HOSTFS_ERR_IO.to_le_bytes()),
         }
+    }
+
+    /// Returns the access of `mount`; synthetic directories, which no mount serves, are read-only.
+    fn access(&self, mount: Option<MountId>) -> MountAccess {
+        mount.map_or(MountAccess::ReadOnly, |mount| self.namespace.mount(mount).access())
+    }
+
+    /// Returns the names of the nodes of the mount tree below `node`, if any.
+    fn nodes(&self, node: Option<NodeId>) -> Vec<OsString> {
+        node.map(|node| {
+            self.namespace
+                .children(node)
+                .map(OsStr::to_os_string)
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     /// Handles a fully assembled long RENAME request.
@@ -810,7 +878,7 @@ impl HostFsHandler {
         let result: io::Result<()> = self
             .namespace
             .lookup(&new_relative, Final::FollowOrLink)
-            .and_then(|mut to| from.rename(&mut to));
+            .and_then(|mut to| rename_entry(&from, &mut to));
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -862,7 +930,7 @@ impl HostFsHandler {
         };
         let result: io::Result<()> = self.namespace.lookup(&old_relative, last).and_then(|from| {
             let to: Lookup<'_> = self.namespace.lookup(&new_relative, Final::NoFollow)?;
-            from.link(&to)
+            link_entry(&from, &to)
         });
         match result {
             Ok(()) => {
@@ -896,7 +964,7 @@ impl HostFsHandler {
         let result: io::Result<()> = self
             .namespace
             .lookup(&path, Final::NoFollow)
-            .and_then(|lookup| lookup.unlink());
+            .and_then(|lookup| unlink_entry(&lookup));
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -958,7 +1026,7 @@ impl HostFsHandler {
         let result: io::Result<()> = self
             .namespace
             .lookup(&path, Final::FollowOrLink)
-            .and_then(|lookup| lookup.remove_dir());
+            .and_then(|lookup| remove_dir_entry(&lookup));
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -1234,7 +1302,7 @@ impl HostFsHandler {
         let permissions = fs::Permissions::from_mode(request.mode());
         #[cfg(not(unix))]
         let permissions = {
-            let mut permissions = match entry.file.metadata() {
+            let mut permissions = match entry.host().and_then(File::metadata) {
                 Ok(metadata) => metadata.permissions(),
                 Err(error) => {
                     set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
@@ -1302,11 +1370,24 @@ impl HostFsHandler {
         } else {
             Final::Follow
         };
-        let metadata = match self
-            .namespace
-            .lookup(&path, last)
-            .and_then(|mut lookup| lookup.metadata())
-        {
+        let mut lookup: Lookup<'_> = match self.namespace.lookup(&path, last) {
+            Ok(lookup) => lookup,
+            Err(error) => {
+                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
+                return;
+            },
+        };
+        // A synthetic directory may be read and searched, but never changed.
+        if lookup.synthetic().is_some() {
+            let status: i32 = if mode & W_OK != 0 {
+                HOSTFS_ERR_READ_ONLY
+            } else {
+                0
+            };
+            set_payload_data(response, &status.to_le_bytes());
+            return;
+        }
+        let metadata: fs::Metadata = match lookup.metadata() {
             Ok(metadata) => metadata,
             Err(error) => {
                 set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
@@ -1602,12 +1683,13 @@ impl HostFsHandler {
     ) {
         set_kind(response, SystemCallMessageKind::HostFsLstatResponse as u16);
 
-        let metadata: io::Result<fs::Metadata> = self
+        let metadata: io::Result<Option<fs::Metadata>> = self
             .namespace
             .lookup(path, Final::NoFollow)
-            .and_then(|mut lookup| lookup.metadata());
+            .and_then(metadata_unless_synthetic);
         match metadata {
-            Ok(meta) => {
+            Ok(None) => self.answer_synthetic_stat(op_id, response),
+            Ok(Some(meta)) => {
                 let kind: u8 = metadata_kind(&meta);
                 let mode: u32 = metadata_mode(&meta, kind);
                 let resp = LstatResponse {
@@ -1651,12 +1733,13 @@ impl HostFsHandler {
     ) {
         set_kind(response, SystemCallMessageKind::HostFsPathStatResponse as u16);
 
-        let metadata: io::Result<fs::Metadata> = self
+        let metadata: io::Result<Option<fs::Metadata>> = self
             .namespace
             .lookup(path, Final::Follow)
-            .and_then(|mut lookup| lookup.metadata());
+            .and_then(metadata_unless_synthetic);
         match metadata {
-            Ok(meta) => {
+            Ok(None) => self.answer_synthetic_stat(op_id, response),
+            Ok(Some(meta)) => {
                 let kind: u8 = metadata_kind(&meta);
                 let mode: u32 = metadata_mode(&meta, kind);
                 let resp = LstatResponse {
@@ -1678,6 +1761,22 @@ impl HostFsHandler {
                 err.encode(response);
             },
         }
+    }
+
+    /// Answers a path-based stat of a synthetic directory, and queues its timestamps.
+    fn answer_synthetic_stat(
+        &mut self,
+        op_id: OperationId,
+        response: &mut [u8; Message::PAYLOAD_SIZE],
+    ) {
+        let resp: LstatResponse = LstatResponse {
+            status: 0,
+            size: 0,
+            mode: SYNTHETIC_DIR_MODE,
+            kind: file_kind::DIRECTORY,
+        };
+        resp.encode(response);
+        self.queue_stat_times(op_id, SYNTHETIC_DIR_TIMES);
     }
 
     fn handle_open(
@@ -1738,6 +1837,15 @@ impl HostFsHandler {
             return;
         }
 
+        let execute_only: bool = flags & O_EXEC != 0;
+        let mount: Option<MountId> = lookup.mount();
+        let nodes: Vec<OsString> = self.nodes(lookup.node());
+        if lookup.synthetic().is_some() {
+            let entry: FdEntry = FdEntry::new(None, true, execute_only, None, self.access(None));
+            self.answer_open(entry.with_nodes(nodes), response);
+            return;
+        }
+
         let (file, created): (File, bool) = if is_dir {
             // For directories, open as read-only. Readdir lists the directory through the handle.
             match open_dir_handle(&mut lookup, flags) {
@@ -1786,20 +1894,9 @@ impl HostFsHandler {
             }
         }
 
-        match self.fd_table.alloc(file, is_dir, flags & O_EXEC != 0) {
-            Ok(fd) => {
-                let resp: OpenResponse = OpenResponse {
-                    fd,
-                    is_dir: if is_dir { 1 } else { 0 },
-                };
-                resp.encode(response);
-                set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
-            },
-            Err(_) => {
-                set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
-                set_payload_data(response, &HOSTFS_ERR_IO.to_le_bytes());
-            },
-        }
+        let entry: FdEntry =
+            FdEntry::new(Some(file), is_dir, execute_only, mount, self.access(mount));
+        self.answer_open(entry.with_nodes(nodes), response);
     }
 
     fn handle_close(
@@ -1833,26 +1930,29 @@ impl HostFsHandler {
             },
         };
 
-        // Reject reads on directory file descriptors.
-        if entry.is_dir || entry.execute_only {
-            let resp: ReadResponse = ReadResponse {
-                bytes_read: if entry.execute_only {
-                    HOSTFS_ERR_BAD_FD
-                } else {
-                    -1
-                },
-                data: [0u8; MAX_INLINE_READ_DATA],
-            };
-            resp.encode(response);
-            set_kind(response, SystemCallMessageKind::HostFsReadResponse as u16);
-            return;
-        }
+        // Reject reads on directory file descriptors, synthetic ones included.
+        let file: &mut File = match entry.file.as_mut() {
+            Some(file) if !entry.is_dir && !entry.execute_only => file,
+            _ => {
+                let resp: ReadResponse = ReadResponse {
+                    bytes_read: if entry.execute_only {
+                        HOSTFS_ERR_BAD_FD
+                    } else {
+                        -1
+                    },
+                    data: [0u8; MAX_INLINE_READ_DATA],
+                };
+                resp.encode(response);
+                set_kind(response, SystemCallMessageKind::HostFsReadResponse as u16);
+                return;
+            },
+        };
 
         // For positional reads (offset >= 0), save and restore the current position
         // to provide pread() semantics: the file position is not affected.
         let saved_pos: Option<u64> = if req.offset >= 0 {
-            let pos: Option<u64> = entry.file.stream_position().ok();
-            if entry.file.seek(SeekFrom::Start(req.offset as u64)).is_err() {
+            let pos: Option<u64> = file.stream_position().ok();
+            if file.seek(SeekFrom::Start(req.offset as u64)).is_err() {
                 let resp: ReadResponse = ReadResponse {
                     bytes_read: -1,
                     data: [0u8; MAX_INLINE_READ_DATA],
@@ -1869,11 +1969,11 @@ impl HostFsHandler {
         let read_count: usize = (req.count as usize).min(MAX_INLINE_READ_DATA);
         let mut data: [u8; MAX_INLINE_READ_DATA] = [0u8; MAX_INLINE_READ_DATA];
 
-        let result = entry.file.read(&mut data[..read_count]);
+        let result = file.read(&mut data[..read_count]);
 
         // Restore position after positional read.
         if let Some(pos) = saved_pos {
-            let _ = entry.file.seek(SeekFrom::Start(pos));
+            let _ = file.seek(SeekFrom::Start(pos));
         }
 
         match result {
@@ -1916,26 +2016,36 @@ impl HostFsHandler {
             },
         };
 
-        // Reject writes on directory file descriptors.
-        if entry.is_dir || entry.execute_only {
-            let resp: WriteResponse = WriteResponse {
-                bytes_written: if entry.execute_only {
-                    HOSTFS_ERR_BAD_FD
-                } else {
-                    -1
-                },
-                offset: -1,
-            };
-            resp.encode(response);
-            set_kind(response, SystemCallMessageKind::HostFsWriteResponse as u16);
-            return;
-        }
+        // Reject writes on directory file descriptors, synthetic ones included, and on descriptors
+        // of read-only mounts, whatever the permissions of the host.
+        let rejection: Option<i32> = if entry.execute_only {
+            Some(HOSTFS_ERR_BAD_FD)
+        } else if entry.is_dir {
+            Some(-1)
+        } else if entry.access.is_read_only() {
+            log::debug!("hostfsd: write through a read-only descriptor ({:?})", entry.mount);
+            Some(HOSTFS_ERR_READ_ONLY)
+        } else {
+            None
+        };
+        let file: &mut File = match (rejection, entry.file.as_mut()) {
+            (None, Some(file)) => file,
+            (rejection, _) => {
+                let resp: WriteResponse = WriteResponse {
+                    bytes_written: rejection.unwrap_or(-1),
+                    offset: -1,
+                };
+                resp.encode(response);
+                set_kind(response, SystemCallMessageKind::HostFsWriteResponse as u16);
+                return;
+            },
+        };
 
         // For positional writes (offset >= 0), save and restore the current position
         // to provide pwrite() semantics: the file position is not affected.
         let saved_pos: Option<u64> = if req.offset >= 0 {
-            let pos: Option<u64> = entry.file.stream_position().ok();
-            if entry.file.seek(SeekFrom::Start(req.offset as u64)).is_err() {
+            let pos: Option<u64> = file.stream_position().ok();
+            if file.seek(SeekFrom::Start(req.offset as u64)).is_err() {
                 let resp: WriteResponse = WriteResponse {
                     bytes_written: -1,
                     offset: -1,
@@ -1950,9 +2060,8 @@ impl HostFsHandler {
         };
 
         let write_count: usize = (req.data_len as usize).min(MAX_INLINE_WRITE_DATA);
-        let result = entry.file.write(&req.data[..write_count]);
-        let resulting_offset: i64 = entry
-            .file
+        let result = file.write(&req.data[..write_count]);
+        let resulting_offset: i64 = file
             .stream_position()
             .ok()
             .and_then(|offset| i64::try_from(offset).ok())
@@ -1960,7 +2069,7 @@ impl HostFsHandler {
 
         // Restore position after positional write.
         if let Some(pos) = saved_pos {
-            let _ = entry.file.seek(SeekFrom::Start(pos));
+            let _ = file.seek(SeekFrom::Start(pos));
         }
 
         match result {
@@ -2006,7 +2115,19 @@ impl HostFsHandler {
         };
 
         // The open handle is the object that the guest opened, even if its path has changed since.
-        match entry.file.metadata() {
+        let Some(file) = entry.file.as_ref() else {
+            let resp: StatResponse = StatResponse {
+                status: 0,
+                size: 0,
+                mode: SYNTHETIC_DIR_MODE,
+                is_dir: 1,
+            };
+            resp.encode(response);
+            set_kind(response, SystemCallMessageKind::HostFsStatResponse as u16);
+            self.queue_stat_times(get_op_id(payload), SYNTHETIC_DIR_TIMES);
+            return;
+        };
+        match file.metadata() {
             Ok(meta) => {
                 #[cfg(unix)]
                 let mode: u32 = meta.permissions().mode();
@@ -2057,7 +2178,10 @@ impl HostFsHandler {
     ) {
         let req: StatRequest = StatRequest::decode(payload);
         let stats: Result<HostStatVfs, i32> = match self.fd_table.get(req.fd) {
-            Some(entry) => statvfs::of_file(&entry.file).map_err(|error| io_error_to_code(&error)),
+            Some(entry) => match &entry.file {
+                Some(file) => statvfs::of_file(file).map_err(|error| io_error_to_code(&error)),
+                None => Ok(statvfs::synthetic()),
+            },
             None => Err(HOSTFS_ERR_BAD_FD),
         };
         self.answer_statvfs(get_op_id(payload), stats, response);
@@ -2089,6 +2213,9 @@ impl HostFsHandler {
     fn path_statvfs(&self, path: &HostResolvedPath) -> Result<HostStatVfs, i32> {
         let code = |error: io::Error| io_error_to_code(&error);
         let mut lookup = self.namespace.lookup(path, Final::Follow).map_err(code)?;
+        if lookup.synthetic().is_some() {
+            return Ok(statvfs::synthetic());
+        }
         let metadata: fs::Metadata = lookup.metadata().map_err(code)?;
         let final_name: &str = path.as_str().rsplit('/').next().unwrap_or("");
         if matches!(final_name, "" | "." | "..") && !metadata.is_dir() {
@@ -2326,7 +2453,7 @@ impl HostFsHandler {
         let result: io::Result<()> = self
             .namespace
             .lookup(&path, Final::FollowOrLink)
-            .and_then(|lookup| lookup.remove_dir());
+            .and_then(|lookup| remove_dir_entry(&lookup));
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -2359,7 +2486,7 @@ impl HostFsHandler {
         let result: io::Result<()> = self
             .namespace
             .lookup(&path, Final::NoFollow)
-            .and_then(|lookup| lookup.unlink());
+            .and_then(|lookup| unlink_entry(&lookup));
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -2414,7 +2541,7 @@ impl HostFsHandler {
             .and_then(|from| {
                 let mut to: Lookup<'_> =
                     self.namespace.lookup(&new_relative, Final::FollowOrLink)?;
-                from.rename(&mut to)
+                rename_entry(&from, &mut to)
             });
         match result {
             Ok(()) => {
@@ -2472,10 +2599,16 @@ impl HostFsHandler {
             },
         };
 
-        let result: Result<u64, i32> = if entry.execute_only {
+        // A synthetic directory has no data, so its offset is virtual, as that of an execute-only
+        // descriptor.
+        let virtual_offset: bool = entry.execute_only || entry.file.is_none();
+        let result: Result<u64, i32> = if virtual_offset {
             seek_execute(entry, seek_from)
         } else {
-            entry.file.seek(seek_from).map_err(|_| HOSTFS_ERR_IO)
+            entry
+                .host_mut()
+                .and_then(|file| file.seek(seek_from))
+                .map_err(|_| HOSTFS_ERR_IO)
         };
         match result {
             Ok(pos) => {
@@ -2527,7 +2660,19 @@ impl HostFsHandler {
             return;
         }
 
-        match entry.file.set_len(req.length as u64) {
+        // The guest cannot truncate a file of a read-only mount, whatever the permissions of the
+        // host.
+        if entry.access.is_read_only() {
+            log::debug!("hostfsd: truncate through a read-only descriptor ({:?})", entry.mount);
+            set_kind(response, SystemCallMessageKind::HostFsTruncateResponse as u16);
+            set_payload_data(response, &HOSTFS_ERR_READ_ONLY.to_le_bytes());
+            return;
+        }
+
+        match entry
+            .host()
+            .and_then(|file| file.set_len(req.length as u64))
+        {
             Ok(()) => {
                 set_kind(response, SystemCallMessageKind::HostFsTruncateResponse as u16);
                 set_payload_data(response, &0i32.to_le_bytes());
@@ -2566,8 +2711,13 @@ impl HostFsHandler {
         };
         #[cfg(not(unix))]
         let result: io::Result<()> = {
-            let _ = entry;
-            Err(io::Error::new(io::ErrorKind::Unsupported, "ownership changes are not supported"))
+            let unsupported = || {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "ownership changes are not supported",
+                ))
+            };
+            update_metadata(entry, |_: &File| unsupported(), |_: &Path| unsupported())
         };
 
         let status: i32 = result.as_ref().map_or_else(io_error_to_code, |_| 0);
@@ -2628,7 +2778,8 @@ impl HostFsHandler {
             set_payload_data(response, &HOSTFS_ERR_BAD_FD.to_le_bytes());
             return;
         }
-        match entry.file.flush() {
+        // A synthetic directory has no data to flush.
+        match entry.file.as_mut().map_or(Ok(()), Write::flush) {
             Ok(()) => {
                 set_kind(response, SystemCallMessageKind::HostFsFlushResponse as u16);
                 set_payload_data(response, &0i32.to_le_bytes());
@@ -2680,8 +2831,63 @@ fn io_error_to_code(e: &io::Error) -> i32 {
         io::ErrorKind::IsADirectory => HOSTFS_ERR_IS_DIR,
         io::ErrorKind::DirectoryNotEmpty => HOSTFS_ERR_NOT_EMPTY,
         io::ErrorKind::Unsupported => HOSTFS_ERR_NOT_SUPPORTED,
+        io::ErrorKind::ReadOnlyFilesystem => HOSTFS_ERR_READ_ONLY,
+        io::ErrorKind::ResourceBusy => HOSTFS_ERR_BUSY,
         _ => HOSTFS_ERR_IO,
     }
+}
+
+/// Renames the final entry of `from` to the final entry of `to`.
+///
+/// The root of a mount and the directories of the namespace keep their names, so renaming or
+/// replacing one fails with `EBUSY`, and an entry cannot move to another mount (`EXDEV`).
+fn rename_entry(from: &Lookup<'_>, to: &mut Lookup<'_>) -> io::Result<()> {
+    if from.node().is_some() || to.node().is_some() {
+        return Err(io::ErrorKind::ResourceBusy.into());
+    }
+    if from.mount() != to.mount() {
+        return Err(io::ErrorKind::CrossesDevices.into());
+    }
+    from.rename(to)
+}
+
+/// Creates the final entry of `to` as a hard link to the final entry of `from`, which must be in
+/// the same mount (`EXDEV`). The root of a mount and the directories of the namespace exist.
+fn link_entry(from: &Lookup<'_>, to: &Lookup<'_>) -> io::Result<()> {
+    if to.node().is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    if from.mount() != to.mount() {
+        return Err(io::ErrorKind::CrossesDevices.into());
+    }
+    from.link(to)
+}
+
+/// Removes the final entry of `lookup`, which must not be a directory: the root of a mount and the
+/// directories of the namespace are directories.
+fn unlink_entry(lookup: &Lookup<'_>) -> io::Result<()> {
+    if lookup.node().is_some() {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    lookup.unlink()
+}
+
+/// Removes the final entry of `lookup`, which must be an empty directory: removing the root of a
+/// mount or a directory of the namespace fails with `EBUSY`.
+fn remove_dir_entry(lookup: &Lookup<'_>) -> io::Result<()> {
+    if lookup.node().is_some() {
+        return Err(io::ErrorKind::ResourceBusy.into());
+    }
+    lookup.remove_dir()
+}
+
+/// Returns the metadata of the entry that `lookup` reached, or `None` for a synthetic directory,
+/// which has no host metadata.
+fn metadata_unless_synthetic(mut lookup: Lookup<'_>) -> io::Result<Option<fs::Metadata>> {
+    if lookup.synthetic().is_some() {
+        return Ok(None);
+    }
+    lookup.metadata().map(Some)
 }
 
 /// Keeps seek state without requiring data access on metadata-only native handles.
@@ -2690,11 +2896,14 @@ fn seek_execute(entry: &mut FdEntry, from: SeekFrom) -> Result<u64, i32> {
         SeekFrom::Start(position) => (position, 0),
         SeekFrom::Current(offset) => (entry.execute_position, offset),
         SeekFrom::End(offset) => (
-            entry
-                .file
-                .metadata()
-                .map_err(|error| io_error_to_code(&error))?
-                .len(),
+            match &entry.file {
+                Some(file) => file
+                    .metadata()
+                    .map_err(|error| io_error_to_code(&error))?
+                    .len(),
+                // A synthetic directory has no data.
+                None => 0,
+            },
             offset,
         ),
     };

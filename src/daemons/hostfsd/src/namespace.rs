@@ -13,10 +13,13 @@
 //! A node that no mount serves is a namespace directory. Inside a mount, it is the directory of the
 //! mount at that place if there is one, and otherwise a synthetic directory, which holds the nodes
 //! below it and nothing else, and which the guest cannot change. A node hides the entry of the
-//! enclosing mount that has its name.
+//! enclosing mount that has its name, and listings of the directory that holds it show it instead.
 
 use crate::{
-    mount::HostMount,
+    mount::{
+        HostMount,
+        MountAccess,
+    },
     sandbox::{
         self,
         Final,
@@ -59,6 +62,8 @@ impl NodeId {
 
 /// A mount of the namespace.
 pub(crate) struct Mount {
+    /// Access that the mount grants the guest.
+    access: MountAccess,
     /// Sandbox of the host directory of the mount.
     sandbox: Sandbox,
 }
@@ -86,6 +91,11 @@ pub(crate) struct Namespace {
 //==================================================================================================
 
 impl Mount {
+    /// Returns the access that the mount grants the guest.
+    pub(crate) fn access(&self) -> MountAccess {
+        self.access
+    }
+
     /// Returns the sandbox of the host directory of the mount.
     pub(crate) fn sandbox(&self) -> &Sandbox {
         &self.sandbox
@@ -135,7 +145,10 @@ impl Namespace {
                     )
                 })?;
             namespace.nodes[node.0].mount = Some(MountId(namespace.mounts.len()));
-            namespace.mounts.push(Mount { sandbox });
+            namespace.mounts.push(Mount {
+                access: mount.access(),
+                sandbox,
+            });
         }
         Ok(namespace)
     }
@@ -185,6 +198,14 @@ impl Namespace {
             .iter()
             .copied()
             .find(|child| sandbox::same_name(&self.nodes[child.0].name, name))
+    }
+
+    /// Returns the names of the nodes below `node`, which listings of its directory show.
+    pub(crate) fn children(&self, node: NodeId) -> impl Iterator<Item = &OsStr> {
+        self.nodes[node.0]
+            .children
+            .iter()
+            .map(|child| self.nodes[child.0].name.as_os_str())
     }
 }
 
