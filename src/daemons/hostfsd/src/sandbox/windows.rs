@@ -30,6 +30,7 @@ use ::std::{
         io::{
             AsRawHandle,
             FromRawHandle,
+            OwnedHandle,
         },
     },
     path::{
@@ -52,6 +53,7 @@ use ::windows_sys::{
             FILE_DISPOSITION_INFORMATION_EX,
             FILE_DISPOSITION_POSIX_SEMANTICS,
             FILE_INFORMATION_CLASS,
+            FILE_NON_DIRECTORY_FILE,
             FILE_OPEN,
             FILE_OPEN_REPARSE_POINT,
             FILE_RENAME_INFORMATION,
@@ -77,6 +79,7 @@ use ::windows_sys::{
             ERROR_NO_MORE_FILES,
             ERROR_NOT_SUPPORTED,
             HANDLE,
+            LUID,
             OBJ_CASE_INSENSITIVE,
             OBJ_DONT_REPARSE,
             RtlNtStatusToDosError,
@@ -86,6 +89,18 @@ use ::windows_sys::{
         Globalization::{
             CSTR_EQUAL,
             CompareStringOrdinal,
+        },
+        Security::{
+            AdjustTokenPrivileges,
+            ImpersonateSelf,
+            LUID_AND_ATTRIBUTES,
+            LookupPrivilegeValueW,
+            RevertToSelf,
+            SE_CREATE_SYMBOLIC_LINK_NAME,
+            SE_PRIVILEGE_ENABLED,
+            SecurityImpersonation,
+            TOKEN_ADJUST_PRIVILEGES,
+            TOKEN_PRIVILEGES,
         },
         Storage::FileSystem::{
             DELETE,
@@ -102,6 +117,7 @@ use ::windows_sys::{
             FILE_SHARE_READ,
             FILE_SHARE_WRITE,
             FILE_WRITE_ATTRIBUTES,
+            FILE_WRITE_DATA,
             FileFullDirectoryInfo,
             FileFullDirectoryRestartInfo,
             FileIdInfo,
@@ -116,10 +132,17 @@ use ::windows_sys::{
                 DeviceIoControl,
                 IO_STATUS_BLOCK,
             },
-            Ioctl::FSCTL_GET_REPARSE_POINT,
+            Ioctl::{
+                FSCTL_GET_REPARSE_POINT,
+                FSCTL_SET_REPARSE_POINT,
+            },
             SystemServices::{
                 IO_REPARSE_TAG_MOUNT_POINT,
                 IO_REPARSE_TAG_SYMLINK,
+            },
+            Threading::{
+                GetCurrentThread,
+                OpenThreadToken,
             },
         },
     },
@@ -133,6 +156,9 @@ const SYMLINK_FLAGS_OFFSET: usize = 16;
 const SYMLINK_PATH_OFFSET: usize = 20;
 const MOUNT_POINT_PATH_OFFSET: usize = 16;
 
+/// Length of the reparse data buffer header: the tag, the data length, and a reserved field.
+const REPARSE_HEADER_LENGTH: usize = 8;
+
 /// The reparse tag bit of name surrogates, such as symbolic links and junctions.
 const NAME_SURROGATE: u64 = 0x2000_0000;
 
@@ -145,6 +171,9 @@ const LEGACY_MAX_PATH: usize = 260;
 
 /// The NT object-manager prefix of an absolute reparse target (`\??\`).
 const NT_PREFIX: [u16; 4] = [b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
+
+/// The NT name of the UNC provider, after [`NT_PREFIX`] (`UNC\`).
+const UNC: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
 
 /// Sharing that lets other users of an entry keep reading, writing, renaming, and deleting it.
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
@@ -347,6 +376,11 @@ pub(super) fn create_dir(dir: &File, name: &OsStr, _mode: u32) -> io::Result<()>
     create(dir, Some(name), 0, FILE_CREATE, options).map(drop)
 }
 
+/// Opens the object that `file` refers to again, without following it, to write its attributes.
+pub(super) fn open_attributes(file: &File) -> io::Result<File> {
+    create(file, None, FILE_WRITE_ATTRIBUTES, FILE_OPEN, FILE_OPEN_REPARSE_POINT)
+}
+
 /// Removes the entry `name` of `dir`, which must not be a directory, as `DeleteFileW()` does: a
 /// link or junction to a directory is removed, a directory is refused.
 pub(super) fn unlink(dir: &File, name: &OsStr) -> io::Result<()> {
@@ -383,6 +417,200 @@ pub(super) fn link(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> 
     let access: u32 = FILE_WRITE_ATTRIBUTES;
     let file: File = create(from_dir, Some(from), access, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?;
     set_name(&file, FileLinkInformation, 0, to_dir, to)
+}
+
+/// Returns the full path that a link to `target` stores, as `CreateSymbolicLinkW()` does for a
+/// target with a drive, share, or device prefix, or `None` for a relative or rooted target, which a
+/// link stores as it is.
+pub(super) fn full_target(target: &OsStr) -> io::Result<Option<OsString>> {
+    if !matches!(Path::new(target).components().next(), Some(Component::Prefix(_))) {
+        return Ok(None);
+    }
+    let mut input: Vec<u16> = target.encode_wide().collect();
+    input.push(0);
+    let mut full: Vec<u16> = Vec::new();
+    loop {
+        // SAFETY: `input` is NUL-terminated, and `full` is valid for its length.
+        let length: usize = unsafe {
+            GetFullPathNameW(input.as_ptr(), full.len() as u32, full.as_mut_ptr(), ptr::null_mut())
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length < full.len() {
+            full.truncate(length);
+            return Ok(Some(OsString::from_wide(&full)));
+        }
+        // The buffer was too small: `length` counts the terminating NUL.
+        full.resize(length, 0);
+    }
+}
+
+/// Creates the entry `name` of `dir` as a symbolic link to `target`, typed as a link to a
+/// directory if `directory` is set, and stored as `CreateSymbolicLinkW()` stores it, given `full`,
+/// the [`full_target()`] of `target`.
+pub(super) fn symlink(
+    target: &OsStr,
+    full: Option<&OsStr>,
+    directory: bool,
+    dir: &File,
+    name: &OsStr,
+) -> io::Result<()> {
+    let data: Vec<u8> = symlink_data(target, full)?;
+    let kind: u32 = if directory {
+        FILE_DIRECTORY_FILE
+    } else {
+        FILE_NON_DIRECTORY_FILE
+    };
+    let access: u32 = FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | DELETE;
+    let link: File = create(dir, Some(name), access, FILE_CREATE, kind | FILE_OPEN_REPARSE_POINT)?;
+    let set: io::Result<()> = {
+        let _privilege: Option<SymlinkPrivilege> = SymlinkPrivilege::acquire();
+        let mut returned: u32 = 0;
+        // SAFETY: the input buffer is valid for its length, and `link` is an open handle.
+        let succeeded: i32 = unsafe {
+            DeviceIoControl(
+                link.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                data.as_ptr().cast(),
+                data.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        // Read the error before the privilege is released.
+        if succeeded == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    if let Err(error) = set {
+        // Remove the entry that was created to hold the link.
+        let _ = delete(&link, true);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Enables `SeCreateSymbolicLinkPrivilege` for the calling thread while it lives, if the process
+/// holds it, as `CreateSymbolicLinkW()` does: an elevated process holds the privilege, but
+/// disabled. Without it, Developer Mode still lets the file system create links.
+struct SymlinkPrivilege;
+
+impl SymlinkPrivilege {
+    /// Impersonates the process with the privilege enabled if it holds it, or returns `None` if
+    /// the thread cannot impersonate the process.
+    fn acquire() -> Option<Self> {
+        // SAFETY: the call gives the calling thread a copy of the token of the process.
+        if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+            return None;
+        }
+        let privilege: Self = Self;
+        let mut token: HANDLE = ptr::null_mut();
+        // SAFETY: `token` is valid for writes.
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES, TRUE, &mut token) }
+            == 0
+        {
+            return Some(privilege);
+        }
+        // SAFETY: the call succeeded, so `token` is a new handle that the `OwnedHandle` now owns.
+        let token: OwnedHandle = unsafe { OwnedHandle::from_raw_handle(token) };
+        let mut privileges: TOKEN_PRIVILEGES = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: LUID {
+                    LowPart: 0,
+                    HighPart: 0,
+                },
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let luid: *mut LUID = &raw mut privileges.Privileges[0].Luid;
+        // SAFETY: the name is NUL-terminated, and `luid` is valid for writes.
+        if unsafe { LookupPrivilegeValueW(ptr::null(), SE_CREATE_SYMBOLIC_LINK_NAME, luid) } != 0 {
+            // SAFETY: `token` may adjust its privileges, and `privileges` is valid. A token
+            // without the privilege stays as it is.
+            unsafe {
+                AdjustTokenPrivileges(
+                    token.as_raw_handle(),
+                    0,
+                    &privileges,
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+        }
+        Some(privilege)
+    }
+}
+
+impl Drop for SymlinkPrivilege {
+    fn drop(&mut self) {
+        // SAFETY: the thread impersonates the process since `acquire()`, and impersonates nothing
+        // else in hostfsd.
+        unsafe { RevertToSelf() };
+    }
+}
+
+/// Builds the reparse data of a symbolic link to `target`, as `CreateSymbolicLinkW()` does: the
+/// print name `target`, then the substitute name, the NT path of `full` if set, or else `target`,
+/// relative to the directory of the link.
+fn symlink_data(target: &OsStr, full: Option<&OsStr>) -> io::Result<Vec<u8>> {
+    let print: Vec<u16> = target.encode_wide().collect();
+    let (substitute, flags): (Vec<u16>, u32) = match full {
+        Some(full) => (nt_path(full), 0),
+        None => (print.clone(), SYMLINK_FLAG_RELATIVE),
+    };
+    let print_length: u16 = u16::try_from(mem::size_of_val(print.as_slice()))
+        .map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+    let substitute_length: u16 = u16::try_from(mem::size_of_val(substitute.as_slice()))
+        .map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+    let data_length: u16 = (SYMLINK_PATH_OFFSET - REPARSE_HEADER_LENGTH) as u16;
+    let data_length: u16 = [print_length, substitute_length]
+        .into_iter()
+        .try_fold(data_length, u16::checked_add)
+        .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+    let mut data: Vec<u8> = Vec::with_capacity(REPARSE_HEADER_LENGTH + usize::from(data_length));
+    data.extend(IO_REPARSE_TAG_SYMLINK.to_le_bytes());
+    data.extend(data_length.to_le_bytes());
+    // The reserved field, then the offsets and lengths of the substitute and print names.
+    for field in [0, print_length, substitute_length, 0, print_length] {
+        data.extend(field.to_le_bytes());
+    }
+    data.extend(flags.to_le_bytes());
+    data.extend(
+        print
+            .iter()
+            .chain(&substitute)
+            .flat_map(|unit| unit.to_le_bytes()),
+    );
+    Ok(data)
+}
+
+/// Converts the full path of a link target to the NT path that it names: with the `\??\` prefix
+/// for a drive or a device, and `\??\UNC\` for a share.
+fn nt_path(full: &OsStr) -> Vec<u16> {
+    const SEP: u16 = b'\\' as u16;
+    const QUERY: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+    let full: Vec<u16> = full.encode_wide().collect();
+    let (provider, rest): (&[u16], &[u16]) = match full.as_slice() {
+        // `\\?\X` and `\\.\X` name `\??\X`.
+        [SEP, SEP, QUERY | DOT, SEP, rest @ ..] => (&[], rest),
+        // `\\server\share` names `\??\UNC\server\share`.
+        [SEP, SEP, rest @ ..] => (&UNC, rest),
+        rest => (&[], rest),
+    };
+    NT_PREFIX
+        .iter()
+        .chain(provider)
+        .chain(rest)
+        .copied()
+        .collect()
 }
 
 /// Identifies the object that `file` refers to by its volume and file identifier.

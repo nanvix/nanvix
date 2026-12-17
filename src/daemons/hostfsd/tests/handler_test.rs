@@ -3485,6 +3485,71 @@ fn test_symlink_creates_link() {
     assert_eq!(target, std::path::PathBuf::from("target.txt"));
 }
 
+/// Links that hostfsd creates on Windows match those of `CreateSymbolicLinkW()`: they store the
+/// same target, and link to a directory as such if Windows follows them to a directory within the
+/// root, applying the `..` components of their target lexically.
+#[cfg(windows)]
+#[test]
+fn test_windows_symlink_matches_create_symbolic_link() {
+    use std::os::windows::fs::{
+        FileTypeExt,
+        symlink_dir,
+        symlink_file,
+    };
+
+    let (mut handler, tmp) = setup();
+    let root: PathBuf = tmp.path().canonicalize().expect("canonical root");
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(root.join("file"), b"file").unwrap();
+    // Skip if the host cannot create links, but not if only hostfsd cannot.
+    if let Err(error) = symlink_dir(r"missing\..\dir", root.join("alias")) {
+        assert!(is_privilege_error(&error), "create directory link: {error}");
+        println!("skipping: host cannot create symlinks");
+        return;
+    }
+    let outside: TempDir = TempDir::new().expect("create outside directory");
+    host_dir_link(outside.path(), &tmp.path().join("escape"));
+    let spell = |path: PathBuf| path.to_string_lossy().replace(r"\\?\", "");
+    let absolute: String = spell(root.join("dir"));
+    // Format the strings: pushing `..` onto a verbatim path would remove it.
+    let name: String = root.file_name().unwrap().to_string_lossy().into_owned();
+    let reentering: String = format!(r"{}\..\{name}\dir", spell(root.clone()));
+    // Without its drive, a rooted target leads from the drive of the link.
+    let spelled: String = spell(root.clone());
+    let rooted: String = format!(r"{}\missing\..\dir", &spelled[spelled.find('\\').unwrap()..]);
+    symlink_dir(&rooted, root.join("rooted-alias")).expect("create rooted directory link");
+    let targets: [(&str, bool); 12] = [
+        ("file", false),
+        ("dir", true),
+        (r"dir\..\file", false),
+        ("missing", false),
+        (&absolute, true),
+        (&reentering, true),
+        (r"missing\..\dir", true),
+        (r"escape\..\dir", true),
+        (r"missing\..", true),
+        ("alias", true),
+        (&rooted, true),
+        ("rooted-alias", true),
+    ];
+    for (index, (target, directory)) in targets.into_iter().enumerate() {
+        let reference: PathBuf = root.join(format!("reference{index}"));
+        let create = if directory { symlink_dir } else { symlink_file };
+        if let Err(error) = create(target, &reference) {
+            assert!(is_privilege_error(&error), "create reference link: {error}");
+            println!("skipping: host cannot create symlinks");
+            return;
+        }
+        let name: String = format!("link{index}");
+        let parts = make_long_symlink_parts(target, &name, OperationId::from_raw(170));
+        assert_eq!(response_status(&feed_parts(&mut handler, &parts)), 0, "{target}");
+        let link: PathBuf = root.join(&name);
+        assert_eq!(fs::read_link(&link).unwrap(), fs::read_link(&reference).unwrap(), "{target}");
+        let file_type = fs::symlink_metadata(&link).unwrap().file_type();
+        assert_eq!(file_type.is_symlink_dir(), directory, "{target}");
+    }
+}
+
 #[test]
 fn test_symlink_rejects_empty_target() {
     let (mut handler, _tmp) = setup();
@@ -3565,6 +3630,53 @@ fn test_namespace_operations_reject_outward_links() {
     assert_eq!(names, ["dir", "file"]);
     assert_eq!(fs::read(outside.path().join("file")).unwrap(), b"outside");
     assert_eq!(fs::read(tmp.path().join("inside")).unwrap(), b"inside");
+}
+
+/// Every metadata operation by path rejects a path that leaves the root through a link (a
+/// junction on Windows), as an intermediate component or as a final component that it follows,
+/// and leaves the file outside the root unchanged.
+#[test]
+fn test_metadata_operations_reject_outward_links() {
+    let (mut handler, tmp) = setup();
+    let outside: TempDir = TempDir::new().expect("create outside directory");
+    let file: PathBuf = outside.path().join("file");
+    fs::write(&file, b"outside").unwrap();
+    let before: fs::Metadata = fs::metadata(&file).unwrap();
+    host_dir_link(outside.path(), &tmp.path().join("escape"));
+
+    let op_id: OperationId = OperationId::from_raw(180);
+    let times: [timespec; 2] = [timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    }; 2];
+    for path in ["escape/file", "escape"] {
+        let path_bytes: &[u8] = path.as_bytes();
+        let requests = [
+            (
+                "chmod",
+                SystemCallMessageKind::HostFsChmodRequestPart,
+                long_msg::serialize_long_mode_path_request(op_id, 0o600, 0, path_bytes),
+            ),
+            (
+                "chown",
+                SystemCallMessageKind::HostFsChownAtRequestPart,
+                long_msg::serialize_long_chownat_request(op_id, u32::MAX, u32::MAX, 0, path_bytes),
+            ),
+            (
+                "utimes",
+                SystemCallMessageKind::HostFsUpdateTimesAtRequestPart,
+                long_msg::serialize_long_update_times_request(op_id, 0, &times, path_bytes),
+            ),
+        ];
+        for (name, kind, data) in requests {
+            let parts = split_into_parts(kind, &data.expect("serialize request"));
+            let status: i32 = response_status(&feed_parts(&mut handler, &parts));
+            assert_eq!(status, HOSTFS_ERR_PERMISSION, "{name} {path}");
+        }
+    }
+    let after: fs::Metadata = fs::metadata(&file).unwrap();
+    assert_eq!(after.permissions(), before.permissions());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
 }
 
 /// Reassembles a sequence of multi-part response messages into the raw body.

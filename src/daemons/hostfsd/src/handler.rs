@@ -58,6 +58,7 @@ use ::syscall::{
     message::SystemCallMessagePart,
 };
 use std::{
+    ffi::OsStr,
     fs::{
         self,
         File,
@@ -969,12 +970,11 @@ impl HostFsHandler {
     ///
     /// Creates a symbolic link at `linkpath` pointing to the verbatim `target` string.
     /// The `target` is not sandbox-validated at creation time (POSIX semantics: a link's
-    /// target is stored as-is and only resolved on dereference). However, when the link
-    /// is later opened/stat'd through hostfsd, [`Sandbox::resolve`] will reject any
-    /// access that escapes the mount root, so an out-of-sandbox target simply produces
-    /// an unusable link rather than a security hole.
+    /// target is stored as-is and only resolved on dereference). However, a lookup through
+    /// the link later rejects any target that escapes the mount root, so an out-of-sandbox
+    /// target simply produces an unusable link rather than a security hole.
     ///
-    /// The `linkpath` is resolved with [`Sandbox::resolve_nofollow`] so an existing
+    /// The `linkpath` is looked up without following its final component, so an existing
     /// link at that name is not followed.
     fn handle_long_symlink(
         &mut self,
@@ -996,21 +996,17 @@ impl HostFsHandler {
             return;
         };
 
-        let link_path = match self.sandbox.resolve_nofollow(&path) {
-            Ok(p) => p,
-            Err(error) => {
-                log::warn!("hostfsd: symlink linkpath resolution failed: {:?}", path.as_str());
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
-
-        match create_symlink(&req.target, &link_path) {
+        let result: io::Result<()> = self
+            .sandbox
+            .lookup(&path, Final::NoFollow)
+            .and_then(|lookup| lookup.symlink(OsStr::new(&req.target)));
+        match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
                 set_payload_data(response, &0i32.to_le_bytes());
             },
             Err(e) => {
+                log::debug!("hostfsd: symlink failed ({:?}): {}", path.as_str(), e);
                 set_payload_data(response, &symlink_error_to_code(&e).to_le_bytes());
             },
         }
@@ -1079,33 +1075,22 @@ impl HostFsHandler {
             return;
         };
 
-        let host_path = match if req.flags == nofollow {
-            self.sandbox.resolve_nofollow(&path)
+        let last: Final = if req.flags == nofollow {
+            Final::NoFollow
         } else {
-            self.sandbox.resolve(&path)
-        } {
-            Ok(path) => path,
-            Err(error) => {
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
+            Final::Follow
         };
-
+        let lookup: io::Result<Lookup<'_>> = self.sandbox.lookup(&path, last);
         #[cfg(unix)]
         let result: io::Result<()> = {
             let owner: Option<u32> = (req.owner != u32::MAX).then_some(req.owner);
             let group: Option<u32> = (req.group != u32::MAX).then_some(req.group);
-            if req.flags == nofollow {
-                ::std::os::unix::fs::lchown(&host_path, owner, group)
-            } else {
-                ::std::os::unix::fs::chown(&host_path, owner, group)
-            }
+            lookup.and_then(|mut lookup| lookup.chown(owner, group))
         };
         #[cfg(not(unix))]
-        let result: io::Result<()> = {
-            let _ = host_path;
+        let result: io::Result<()> = lookup.and_then(|_| {
             Err(io::Error::new(io::ErrorKind::Unsupported, "ownership changes are not supported"))
-        };
+        });
 
         let status: i32 = result.as_ref().map_or_else(io_error_to_code, |_| 0);
         set_payload_data(response, &status.to_le_bytes());
@@ -1130,12 +1115,13 @@ impl HostFsHandler {
             return;
         };
 
-        let host_path = match if no_follow {
-            self.sandbox.resolve_nofollow(&path)
+        let last: Final = if no_follow {
+            Final::NoFollow
         } else {
-            self.sandbox.resolve(&path)
-        } {
-            Ok(path) => path,
+            Final::Follow
+        };
+        let mut lookup: Lookup<'_> = match self.sandbox.lookup(&path, last) {
+            Ok(lookup) => lookup,
             Err(error) => {
                 set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
                 return;
@@ -1148,11 +1134,8 @@ impl HostFsHandler {
                 return;
             },
         };
-        let result: io::Result<()> = if no_follow {
-            fs::set_times_nofollow(host_path, times)
-        } else {
-            fs::set_times(host_path, times)
-        };
+        // A following lookup already followed a final link, so the entry itself is updated.
+        let result: io::Result<()> = lookup.set_times(times);
         let status: i32 = result.map(|()| 0).unwrap_or_else(|e| io_error_to_code(&e));
         set_payload_data(response, &status.to_le_bytes());
     }
@@ -1179,12 +1162,13 @@ impl HostFsHandler {
             return;
         };
 
-        let host_path = match if no_follow {
-            self.sandbox.resolve_nofollow(&path)
+        let last: Final = if no_follow {
+            Final::NoFollow
         } else {
-            self.sandbox.resolve(&path)
-        } {
-            Ok(path) => path,
+            Final::Follow
+        };
+        let mut lookup: Lookup<'_> = match self.sandbox.lookup(&path, last) {
+            Ok(lookup) => lookup,
             Err(error) => {
                 set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
                 return;
@@ -1192,8 +1176,8 @@ impl HostFsHandler {
         };
 
         if no_follow {
-            match fs::symlink_metadata(&host_path) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
+            match lookup.inspect() {
+                Ok(Some(EntryKind::Symlink)) => {
                     set_payload_data(response, &HOSTFS_ERR_NOT_SUPPORTED.to_le_bytes());
                     return;
                 },
@@ -1209,7 +1193,7 @@ impl HostFsHandler {
         let permissions = fs::Permissions::from_mode(req.mode() as u32);
         #[cfg(not(unix))]
         let permissions = {
-            let mut permissions = match fs::metadata(&host_path) {
+            let mut permissions = match lookup.metadata() {
                 Ok(metadata) => metadata.permissions(),
                 Err(error) => {
                     set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
@@ -1220,7 +1204,7 @@ impl HostFsHandler {
                 .set_readonly(req.mode() as u32 & ::sysapi::sys_stat::file_mode::S_IWUSR == 0);
             permissions
         };
-        let status: i32 = match fs::set_permissions(&host_path, permissions) {
+        let status: i32 = match lookup.set_permissions(permissions) {
             Ok(()) => 0,
             Err(error) => io_error_to_code(&error),
         };
@@ -2798,59 +2782,6 @@ fn open_checked(lookup: &mut Lookup<'_>, options: &OpenOptions, flags: i32) -> i
     Ok(file)
 }
 
-/// Creates a symbolic link at `linkpath` pointing to the verbatim `target` string.
-///
-/// On Unix, [`std::os::unix::fs::symlink`] is used directly: the resulting link is
-/// type-agnostic, matching POSIX `symlink(2)` semantics.
-///
-/// On Windows, symbolic links are typed at creation time (file vs. directory). The
-/// best-effort policy is:
-/// 1. If the target resolves (relative to the link's parent) to an existing directory,
-///    use [`std::os::windows::fs::symlink_dir`].
-/// 2. Otherwise — including the common case of a target that does not yet exist or is a
-///    file — use [`std::os::windows::fs::symlink_file`].
-///
-/// On Windows, creating a symbolic link requires either administrative privileges or
-/// Developer Mode (which grants `SeCreateSymbolicLinkPrivilege` to standard users).
-/// Without those, the call fails with `ERROR_PRIVILEGE_NOT_HELD`, which is mapped to
-/// [`HOSTFS_ERR_NOT_SUPPORTED`] by [`symlink_error_to_code`].
-///
-/// Note: the Windows file-vs-directory probe uses `fs::metadata`, which *follows*
-/// symbolic links. If `target` itself resolves through another link to a directory,
-/// the directory variant is selected; if it resolves to a file or does not exist,
-/// the file variant is used. This is best-effort classification at creation time and
-/// does not affect the verbatim storage of the link target.
-fn create_symlink(target: &str, linkpath: &std::path::Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, linkpath)
-    }
-    #[cfg(windows)]
-    {
-        // Resolve `target` relative to the link's parent to decide which variant of the
-        // Windows symlink API to use. If the target's type cannot be determined (e.g.,
-        // it does not exist yet), default to the file variant — this matches the most
-        // common case and lets the link become valid once the target is created.
-        let parent: &std::path::Path = linkpath
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let absolute_target: std::path::PathBuf = parent.join(target);
-        let is_dir: bool = fs::metadata(&absolute_target)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        if is_dir {
-            std::os::windows::fs::symlink_dir(target, linkpath)
-        } else {
-            std::os::windows::fs::symlink_file(target, linkpath)
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (target, linkpath);
-        Err(io::Error::new(io::ErrorKind::Unsupported, "symlink not supported on this platform"))
-    }
-}
-
 /// Translates an `io::Error` from a symlink creation attempt into a hostfs error code.
 ///
 /// Has the same behaviour as [`io_error_to_code`] for the cases it can handle, plus a
@@ -2861,8 +2792,8 @@ fn create_symlink(target: &str, linkpath: &std::path::Path) -> io::Result<()> {
 fn symlink_error_to_code(e: &io::Error) -> i32 {
     #[cfg(windows)]
     {
-        // ERROR_PRIVILEGE_NOT_HELD: returned by CreateSymbolicLinkW when the caller
-        // lacks SeCreateSymbolicLinkPrivilege (e.g., no Developer Mode).
+        // ERROR_PRIVILEGE_NOT_HELD: returned when setting a symbolic link's reparse point
+        // without SeCreateSymbolicLinkPrivilege (e.g., no Developer Mode).
         const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
         if e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) {
             return HOSTFS_ERR_NOT_SUPPORTED;

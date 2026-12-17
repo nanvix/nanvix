@@ -186,10 +186,38 @@ pub(super) fn link(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> 
     })
 }
 
+/// Creates the entry `name` of `dir` as a symbolic link to `target`, stored verbatim.
+pub(super) fn symlink(target: &OsStr, dir: &File, name: &OsStr) -> io::Result<()> {
+    let target: CString =
+        CString::new(target.as_bytes()).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+    // SAFETY: `at()` passes an open descriptor and a NUL-terminated name, and `target` is
+    // NUL-terminated.
+    at(dir, name, |dir, name| unsafe { libc::symlinkat(target.as_ptr(), dir, name) })
+}
+
 /// Returns the `/proc` path of the object that `file` refers to, for calls that only take paths: a
 /// host process cannot replace that object, as it can replace any entry of a path.
 pub(super) fn proc_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+/// Changes the owner and group of the object that `file` refers to, which may be a link itself.
+pub(super) fn chown(file: &File, owner: Option<u32>, group: Option<u32>) -> io::Result<()> {
+    // An id of `-1` stays unchanged, and an empty path acts on the descriptor itself.
+    // SAFETY: the path is NUL-terminated, and `file` is an open descriptor.
+    let result: libc::c_int = unsafe {
+        libc::fchownat(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            owner.unwrap_or(u32::MAX),
+            group.unwrap_or(u32::MAX),
+            libc::AT_EMPTY_PATH,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Lists an open directory through its `/proc/self/fd` entry, which reopens that directory.

@@ -3,6 +3,11 @@
 
 //! The result of a confined lookup, which operations act on.
 
+#[cfg(windows)]
+use super::{
+    MAX_SYMLINK_EXPANSIONS,
+    walk::Walker,
+};
 use super::{
     Sandbox,
     sys,
@@ -12,22 +17,31 @@ use super::{
     },
 };
 use ::fs_core::path::EntryKind;
-#[cfg(target_os = "linux")]
-use ::std::fs::{
-    self,
-    Permissions,
+#[cfg(windows)]
+use ::fs_core::path::{
+    FinalComponent,
+    walk,
 };
+#[cfg(target_os = "linux")]
+use ::std::fs;
 use ::std::{
     ffi::OsStr,
     fs::{
         File,
+        FileTimes,
         Metadata,
+        Permissions,
     },
     io::{
         self,
         ErrorKind,
     },
     path::PathBuf,
+};
+#[cfg(windows)]
+use ::std::{
+    ffi::OsString,
+    path::Path,
 };
 
 /// An entry that a lookup reached, with the directories that the lookup holds.
@@ -170,11 +184,57 @@ impl Lookup<'_> {
         sys::link(self.dir(), from, to.dir(), to.entry_name(ErrorKind::AlreadyExists)?)
     }
 
-    /// Sets the permissions of the final entry, which must not be a link.
-    #[cfg(target_os = "linux")]
+    /// Creates the final entry as a symbolic link to `target`, which is stored verbatim.
+    pub(crate) fn symlink(&self, target: &OsStr) -> io::Result<()> {
+        let name: &OsStr = self.entry_name(ErrorKind::AlreadyExists)?;
+        #[cfg(target_os = "linux")]
+        return sys::symlink(target, self.dir(), name);
+        #[cfg(windows)]
+        {
+            // Windows links are typed: a link is a directory link if it leads to a directory
+            // within the root, from the directory of the link.
+            let full: Option<OsString> = sys::full_target(target)?;
+            let directory: bool =
+                self.target_kind(target, full.as_deref()) == Some(EntryKind::Directory);
+            sys::symlink(target, full.as_deref(), directory, self.dir(), name)
+        }
+    }
+
+    /// Returns the kind of the entry within the root that a link to `target` in [`Self::dir`]
+    /// leads to as Windows follows it, or `None` if it leads to no entry there: to `full`, the full
+    /// path that the link stores for an absolute target, and through relative or rooted targets, of
+    /// this link and of those on the way, whose `..` components Windows applies lexically.
+    #[cfg(windows)]
+    fn target_kind(&self, target: &OsStr, full: Option<&OsStr>) -> Option<EntryKind> {
+        let mut walker: Walker<'_> = Walker::at(self, Path::new(full.unwrap_or(target))).ok()?;
+        walk(&mut walker, FinalComponent::FollowExisting, MAX_SYMLINK_EXPANSIONS).ok()?;
+        walker.finish().kind()
+    }
+
+    /// Sets the permissions of the final entry, which must not be a link on Linux.
     pub(crate) fn set_permissions(&mut self, permissions: Permissions) -> io::Result<()> {
         let entry: &File = self.handle()?.ok_or(ErrorKind::NotFound)?;
         // `chmod()` follows the `/proc` link of the descriptor to the object that it refers to.
-        fs::set_permissions(sys::proc_path(entry), permissions)
+        #[cfg(target_os = "linux")]
+        return fs::set_permissions(sys::proc_path(entry), permissions);
+        #[cfg(windows)]
+        sys::open_attributes(entry)?.set_permissions(permissions)
+    }
+
+    /// Sets the times of the final entry itself, without following it.
+    pub(crate) fn set_times(&mut self, times: FileTimes) -> io::Result<()> {
+        let entry: &File = self.handle()?.ok_or(ErrorKind::NotFound)?;
+        // `utimensat()` follows the `/proc` link of the descriptor to the object that it refers
+        // to, even a link, whose target it does not follow then.
+        #[cfg(target_os = "linux")]
+        return fs::set_times(sys::proc_path(entry), times);
+        #[cfg(windows)]
+        sys::open_attributes(entry)?.set_times(times)
+    }
+
+    /// Changes the owner and group of the final entry itself, without following it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn chown(&mut self, owner: Option<u32>, group: Option<u32>) -> io::Result<()> {
+        sys::chown(self.handle()?.ok_or(ErrorKind::NotFound)?, owner, group)
     }
 }

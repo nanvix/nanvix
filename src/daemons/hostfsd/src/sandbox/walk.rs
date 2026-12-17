@@ -61,6 +61,10 @@ pub(super) struct Walker<'a> {
     pending: VecDeque<WalkComponent<OsString>>,
     /// The last name pushed in the innermost directory.
     entry: Option<Entry>,
+    /// Whether the walk follows links as Windows does, rather than as a guest path does: Windows
+    /// applies the `..` components of a relative or rooted target lexically.
+    #[cfg(windows)]
+    lexical: bool,
 }
 
 impl<'a> Walker<'a> {
@@ -79,6 +83,8 @@ impl<'a> Walker<'a> {
             path: PathBuf::new(),
             pending: components(relative).chain(final_dot(relative)).collect(),
             entry: None,
+            #[cfg(windows)]
+            lexical: false,
         })
     }
 
@@ -90,6 +96,60 @@ impl<'a> Walker<'a> {
             path: self.path,
             entry: self.entry,
         }
+    }
+
+    /// Prepares a walk of `target`, as the target of a link in the innermost directory of
+    /// `lookup`, which follows links as Windows does.
+    #[cfg(windows)]
+    pub(super) fn at(lookup: &Lookup<'a>, target: &Path) -> io::Result<Self> {
+        let mut walker: Self = Self {
+            sandbox: lookup.sandbox,
+            dirs: lookup
+                .dirs
+                .iter()
+                .map(File::try_clone)
+                .collect::<io::Result<_>>()?,
+            path: lookup.path.clone(),
+            pending: VecDeque::new(),
+            entry: None,
+            lexical: true,
+        };
+        walker.expand(target)?;
+        Ok(walker)
+    }
+
+    /// Continues the walk with the target of a link, from the directory of the link.
+    fn expand(&mut self, target: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        let lexical_target: PathBuf;
+        // Windows applies the `..` components of a relative or rooted target lexically.
+        #[cfg(windows)]
+        let target: &Path =
+            if self.lexical && !matches!(target.components().next(), Some(Component::Prefix(_))) {
+                lexical_target = lexical(target);
+                &lexical_target
+            } else {
+                target
+            };
+        let directory: bool = sys::names_directory(target);
+        let mut expanded: Vec<WalkComponent<OsString>> = match self.sandbox.below_root(target)? {
+            None => components(target).collect(),
+            Some(suffix) => {
+                // An absolute target restarts from the pinned root, not from the host's root.
+                self.dirs.clear();
+                self.path.clear();
+                components(&suffix).collect()
+            },
+        };
+        expanded.extend(final_dot(target));
+        if directory {
+            // A trailing separator requires the target to be a directory, as on the host.
+            expanded.push(WalkComponent::Current);
+        }
+        for component in expanded.into_iter().rev() {
+            self.pending.push_front(component);
+        }
+        Ok(())
     }
 
     /// Makes the last inspected entry, which the walk requires to be a directory, current.
@@ -176,26 +236,7 @@ impl Adapter for Walker<'_> {
     fn expand_link(&mut self, (): ()) -> io::Result<()> {
         let entry: Entry = self.entry.take().ok_or(ErrorKind::InvalidInput)?;
         let link: File = entry.file.ok_or(ErrorKind::InvalidInput)?;
-        let target: PathBuf = sys::read_link(&link)?;
-        let directory: bool = sys::names_directory(&target);
-        let mut expanded: Vec<WalkComponent<OsString>> = match self.sandbox.below_root(&target)? {
-            None => components(&target).collect(),
-            Some(suffix) => {
-                // An absolute target restarts from the pinned root, not from the host's root.
-                self.dirs.clear();
-                self.path.clear();
-                components(&suffix).collect()
-            },
-        };
-        expanded.extend(final_dot(&target));
-        if directory {
-            // A trailing separator requires the target to be a directory, as on the host.
-            expanded.push(WalkComponent::Current);
-        }
-        for component in expanded.into_iter().rev() {
-            self.pending.push_front(component);
-        }
-        Ok(())
+        self.expand(&sys::read_link(&link)?)
     }
 
     fn is_not_found(error: &io::Error) -> bool {
@@ -232,4 +273,22 @@ fn final_dot(path: &Path) -> Option<WalkComponent<OsString>> {
     }
     (cfg!(target_os = "linux") && matches!(path, b"." | [.., b'/', b'.']))
         .then(|| WalkComponent::Name(OsString::from(".")))
+}
+
+/// Applies `..` components lexically, as Windows does in a relative or rooted link target: each one
+/// cancels the name before it, so `a\..\b` leads to `b`, whatever `a` is, and the root is its own
+/// parent.
+#[cfg(windows)]
+fn lexical(target: &Path) -> PathBuf {
+    let mut lexical: Vec<Component<'_>> = Vec::new();
+    for component in target.components() {
+        match (component, lexical.last()) {
+            (Component::ParentDir, Some(Component::Normal(_))) => {
+                lexical.pop();
+            },
+            (Component::ParentDir, Some(Component::RootDir)) => {},
+            (component, _) => lexical.push(component),
+        }
+    }
+    lexical.iter().collect()
 }
