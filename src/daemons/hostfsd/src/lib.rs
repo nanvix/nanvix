@@ -19,8 +19,14 @@
 
 mod fd_table;
 mod handler;
+mod mount;
 mod sandbox;
 mod statvfs;
 
 pub use handler::HostFsHandler;
+pub use mount::{
+    HostMount,
+    InvalidHostMount,
+    MountAccess,
+};
 pub use sandbox::Sandbox;
