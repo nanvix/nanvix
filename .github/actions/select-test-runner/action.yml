@@ -1,0 +1,71 @@
+# Copyright(c) The Maintainers of Nanvix.
+# Licensed under the MIT License.
+
+name: "Select Test Runner"
+description: "Decide whether the test jobs of a platform run on the self-hosted 'test' runners or
+  on GitHub-hosted runners. Self-hosted runners are used when one is online and idle, and the run
+  is not for a merge group and does not execute code from a fork."
+
+inputs:
+  github-token:
+    description: "Token with administration:read scope for listing runners (see check-runners)."
+    required: true
+  os:
+    description: "Runner OS label to match (e.g. 'Linux' or 'Windows')."
+    required: true
+
+outputs:
+  self-hosted:
+    description: "'true' if the test jobs must run on a self-hosted runner, 'false' if they must
+      run on GitHub-hosted runners"
+    value: ${{ steps.select.outputs.self-hosted }}
+
+runs:
+  using: "composite"
+  steps:
+    # The 'test' runners are not benchmark runners: they carry no 'benchmark' label, so no name
+    # prefix is needed to tell them apart, and benchmark jobs can never be scheduled on them. A
+    # platform has few of them, and a workflow run keeps one busy for the whole of its tests, so a
+    # runner that is running a job is not used: the tests of another run do not queue behind it.
+    - name: "Check Self-Hosted Test Runners"
+      id: check
+      uses: ./.github/actions/check-runners
+      with:
+        github-token: ${{ inputs.github-token }}
+        os: ${{ inputs.os }}
+        runner-label: "test"
+        require-idle: "true"
+
+    - name: "Select Runner"
+      id: select
+      shell: bash
+      env:
+        CHECK_OS: ${{ inputs.os }}
+        EVENT_NAME: ${{ github.event_name }}
+        REPO: ${{ github.repository }}
+        PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        RUNNERS_AVAILABLE: ${{ steps.check.outputs.available }}
+      run: |
+        set -euo pipefail
+
+        self_hosted=false
+        if [[ "${REPO}" != "nanvix/nanvix" ]]; then
+          echo "GitHub-hosted: repository is not nanvix/nanvix"
+        elif [[ "${EVENT_NAME}" == "pull_request" && "${PR_HEAD_REPO}" != "${REPO}" ]]; then
+          # Code from a fork must not run on self-hosted runners.
+          echo "GitHub-hosted: pull request from a fork"
+        elif [[ "${EVENT_NAME}" == "merge_group" ]]; then
+          # A merge group also runs the code of the pull requests ahead of it in the queue, and
+          # the queue has a time limit for its checks that a self-hosted runner, which takes
+          # several times as long as a GitHub-hosted one for the tests, could exceed.
+          echo "GitHub-hosted: merge groups do not use self-hosted runners"
+        elif [[ "${RUNNERS_AVAILABLE}" != "true" ]]; then
+          # Fail closed: treat empty or unknown values (e.g., the check failed) as unavailable, so
+          # that test jobs do not queue indefinitely for a runner that is offline.
+          echo "GitHub-hosted: no ${CHECK_OS} test runner is online and idle (status='${RUNNERS_AVAILABLE}')"
+        else
+          echo "Self-hosted: a ${CHECK_OS} test runner is online and idle"
+          self_hosted=true
+        fi
+        echo "Decision: self-hosted=${self_hosted}"
+        echo "self-hosted=${self_hosted}" >> "${GITHUB_OUTPUT}"

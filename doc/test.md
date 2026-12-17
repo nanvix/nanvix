@@ -14,6 +14,9 @@ This document guides you through testing Nanvix.
 - [Running System Integration Tests (MicroVM Only)](#running-system-integration-tests-microvm-only)
   - [Test Modes](#test-modes)
 - [Running All Tests](#running-all-tests)
+- [Self-Hosted Test Runners](#self-hosted-test-runners)
+  - [Runner Selection](#runner-selection)
+  - [Host Requirements](#host-requirements)
 - [Test Layout](#test-layout)
   - [Rules](#rules)
   - [Writing Unit Tests](#writing-unit-tests)
@@ -268,6 +271,74 @@ The `nanvix-test.elf` utility supports two execution modes:
 
 `./z build -- test` runs both unit tests and system
 integration tests.
+
+## Self-Hosted Test Runners
+
+The Test jobs of the CI run on self-hosted runners with the `test` label when one is available for
+their platform, and on GitHub-hosted runners otherwise. This lets a maintainer lend a workstation to
+the CI. These runners only run tests: they do not have the `benchmark` label that the Benchmark jobs
+require, so no benchmark is ever scheduled on them. Their names do not matter, only their labels.
+
+### Runner Selection
+
+The Test Runner (Linux) and Test Runner (Windows) jobs choose where the Test jobs of their platform
+run, right before the tests start (see the
+[select-test-runner](../.github/actions/select-test-runner/action.yml) action). They choose
+GitHub-hosted runners when any of the following holds:
+
+- The repository is not `nanvix/nanvix`.
+- The run executes code from a fork, which must not run on a self-hosted runner: it is for a pull
+  request from a fork.
+- The run is for a merge group. A merge group also runs the code of the pull requests ahead of it in
+  the merge queue, and the queue has a time limit for its checks that a self-hosted runner, which
+  takes several times as long as a GitHub-hosted one for the tests, could exceed.
+- No runner with the labels `self-hosted`, the OS of the platform, and `test` is online and idle, or
+  the list of runners cannot be queried. Listing the runners needs the `RUNNER_ADMIN_TOKEN` secret.
+  A runner that is running a job is not used, so that a workstation, which runs one job at a time,
+  serves the Test jobs of one workflow run at a time, and the tests of the other runs do not queue
+  behind it.
+
+A job that requests a self-hosted runner waits for it if it goes offline after the decision. Cancel
+and re-run the workflow to choose again.
+
+A self-hosted runner runs one job at a time and takes 2 to 3 times as long as a GitHub-hosted one
+for a job, so a run takes longer to finish there, and the Test jobs get twice the time (60 minutes
+on Linux and 90 on Windows) before they time out.
+
+### Host Requirements
+
+A self-hosted runner runs the jobs directly on its host, not in the CI container
+(`ghcr.io/nanvix/ci`), and the jobs do not need administrator privileges. The host provides what the
+container provides, because the jobs do not install it:
+
+- **Linux:** the packages that `scripts/setup/ubuntu-core.sh` installs (see
+  [setup-linux.md](setup-linux.md)), `rustup`, and `python3-venv`. The jobs install the pinned Rust
+  toolchain and the Python virtual environment. The user of the runner must be able to read and
+  write `/dev/kvm` (for example, by belonging to the `kvm` group), because the jobs do not use
+  `sudo`. The user must also be able to create files in `/run/containerd/s`, where the shim of
+  containerd creates its socket during the Shim Integration Test, and the host must not have an
+  installed configuration (`/etc/nanvix/shim-config.toml`), which the shim would use instead of the
+  configuration of the test. Otherwise, the test skips itself, and passes, so the Test Extras job
+  fails before it. With `systemd`, `TemporaryFileSystem=/run/containerd:mode=1777` in the service of
+  the runner gives it an empty `/run/containerd` of its own, which also hides the one of a
+  containerd that runs on the host. There is no Docker daemon, so the Docker Smoke Test step is
+  skipped.
+- **Windows:** the tools described in [setup-windows.md](setup-windows.md), the Windows Hypervisor
+  Platform, PowerShell 7 (`pwsh`), and `zstd`. Developer Mode, and `core.symlinks=true` in the
+  global Git configuration of the runner account, so that `actions/checkout` creates the symbolic
+  links of the repository: the system configuration of Git for Windows disables them, and the
+  builds fail on the text files that a checkout leaves in their place. Git Bash must come before
+  `C:\Windows\System32` in `PATH`, because the latter has the launcher of WSL as `bash.exe`. The
+  Check Windows Hypervisor Platform step does not query the feature, which needs elevation, and
+  relies on its probe, which boots a guest.
+
+### Availability
+
+A job fails when its runner stops answering GitHub for a few minutes, and a job that requests a
+self-hosted runner waits for it while it is offline. A laptop does both when it sleeps, so a
+workstation that serves as a runner has to stay awake while it runs jobs: for a laptop, set the
+action of closing the lid to "Do nothing" when plugged in. Re-run the failed jobs if a runner goes
+away.
 
 ## Test Layout
 

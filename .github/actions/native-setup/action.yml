@@ -56,8 +56,10 @@ runs:
           done
         fi
 
+    # Self-hosted runners are provisioned by their owners with the same dependencies, and run
+    # unprivileged: they cannot install packages.
     - name: "Install System Dependencies"
-      if: steps.detect-container.outputs.in-container != 'true'
+      if: steps.detect-container.outputs.in-container != 'true' && runner.environment == 'github-hosted'
       shell: bash
       run: ./z setup
 

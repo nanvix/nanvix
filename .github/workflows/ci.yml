@@ -627,14 +627,47 @@ jobs:
             **/*.out
             **/*.err
 
+  # Decide where the Linux test jobs run: on the self-hosted runners with the 'test' label when one
+  # is online and idle (and the run is not for a merge group and does not execute code from a
+  # fork), or else on GitHub-hosted runners. This runs after the build, right before the tests, so
+  # that the answer is as fresh as possible: a job that requests a self-hosted runner that has
+  # since gone offline waits for it to return instead of falling back. See
+  # .github/actions/select-test-runner/action.yml.
+  #
+  # Self-hosted 'test' runners only run tests: they do not carry the 'benchmark' label, so
+  # benchmark jobs cannot be scheduled on them.
+  test-runner-linux:
+    name: "Test Runner (Linux)"
+    needs: [ ci-build ]
+    # NOTE: !cancelled() — see comment on 'checks' job (actions/runner#2205).
+    if: ${{ !cancelled() && needs.ci-build.result == 'success' }}
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      self-hosted: ${{ steps.select.outputs.self-hosted }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: "Select Runner"
+        id: select
+        uses: ./.github/actions/select-test-runner
+        with:
+          github-token: ${{ secrets.RUNNER_ADMIN_TOKEN || secrets.GITHUB_TOKEN }}
+          os: "Linux"
+
+  # The container is only for GitHub-hosted runners: a self-hosted runner runs the job directly on
+  # its host, which must provide what the CI container provides (see doc/test.md).
   ci-test:
     name: "Test (${{ matrix.build-type }}, ${{ matrix.target-arch }}, ${{
       matrix.machine-type }}, shard ${{
       matrix.shard }}/4)"
-    needs: [ ci-build ]
+    needs: [ ci-build, test-runner-linux ]
     # NOTE: !cancelled() — see comment on 'checks' job (actions/runner#2205).
     if: ${{ !cancelled() && needs.ci-build.result == 'success' }}
-    timeout-minutes: 30
+    # A self-hosted runner is slower than a GitHub-hosted one, so it gets twice the time.
+    timeout-minutes: ${{ needs.test-runner-linux.outputs.self-hosted == 'true' && 60 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -650,10 +683,10 @@ jobs:
         # change the shard count, update this list AND the `shard-total` input
         # passed to the integration-test action below so they stay in sync.
         shard: [ 1, 2, 3, 4 ]
-    runs-on: ubuntu-24.04
-    container:
-      image: ghcr.io/nanvix/ci:ubuntu-24.04
-      options: --privileged
+    runs-on: ${{ fromJSON(needs.test-runner-linux.outputs.self-hosted == 'true' &&
+      '["self-hosted","Linux","test"]' || '"ubuntu-24.04"') }}
+    container: ${{ fromJSON(needs.test-runner-linux.outputs.self-hosted == 'true' && 'null' ||
+      '{"image":"ghcr.io/nanvix/ci:ubuntu-24.04","options":"--privileged"}') }}
     permissions:
       contents: read
       packages: read
@@ -709,10 +742,11 @@ jobs:
   ci-test-extras:
     name: "Test Extras (${{ matrix.build-type }}, ${{ matrix.target-arch }}, ${{
       matrix.machine-type }})"
-    needs: [ ci-build ]
+    needs: [ ci-build, test-runner-linux ]
     # NOTE: !cancelled() — see comment on 'checks' job (actions/runner#2205).
     if: ${{ !cancelled() && needs.ci-build.result == 'success' }}
-    timeout-minutes: 30
+    # A self-hosted runner is slower than a GitHub-hosted one, so it gets twice the time.
+    timeout-minutes: ${{ needs.test-runner-linux.outputs.self-hosted == 'true' && 60 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -721,10 +755,10 @@ jobs:
           '["release"]') }}
         target-arch: [ x86, x86_64 ]
         machine-type: [ microvm ]
-    runs-on: ubuntu-24.04
-    container:
-      image: ghcr.io/nanvix/ci:ubuntu-24.04
-      options: --privileged
+    runs-on: ${{ fromJSON(needs.test-runner-linux.outputs.self-hosted == 'true' &&
+      '["self-hosted","Linux","test"]' || '"ubuntu-24.04"') }}
+    container: ${{ fromJSON(needs.test-runner-linux.outputs.self-hosted == 'true' && 'null' ||
+      '{"image":"ghcr.io/nanvix/ci:ubuntu-24.04","options":"--privileged"}') }}
     permissions:
       contents: read
       packages: read
@@ -756,6 +790,26 @@ jobs:
           machine-type: "${{ matrix.machine-type }}"
           target: "${{ matrix.target-arch }}"
 
+      - name: "Check Shim Test Prerequisites"
+        # The Shim Integration Test skips itself, and passes, where the shim cannot create its
+        # socket in /run/containerd/s, and where a configuration is installed at
+        # /etc/nanvix/shim-config.toml, which the shim would use instead of the one of the test. A
+        # self-hosted runner must not pass without testing the shim in either case, so fail here
+        # (see Host Requirements in doc/test.md).
+        if: matrix.target-arch == 'x86' && runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ -e /etc/nanvix/shim-config.toml ]]; then
+            echo "::error::/etc/nanvix/shim-config.toml exists: the shim would use it, not the test configuration"
+            exit 1
+          fi
+          if ! { mkdir -p /run/containerd/s && probe="$(mktemp -p /run/containerd/s)" &&
+            rm -f "${probe}"; }; then
+            echo "::error::Cannot create files in /run/containerd/s, where the shim creates its socket"
+            exit 1
+          fi
+
       - name: "Shim Integration Test"
         # The containerd shim is host-side and architecture-independent; run it
         # once (under x86) to avoid duplicating a slow, guest-booting test.
@@ -783,8 +837,10 @@ jobs:
         # Builds a Nanvix image with Docker and runs it through containerd and the shim. Docker and
         # containerd are downloaded, so this runs only nightly and on manual dispatch, and only once
         # (x86, release). Docker commands reach the daemon of the runner, whose socket GitHub mounts
-        # in job containers; containerd runs in the job container, which has KVM.
+        # in job containers; containerd runs in the job container, which has KVM. Self-hosted test
+        # runners have no Docker daemon, so they skip it.
         if: matrix.target-arch == 'x86' && matrix.build-type == 'release' &&
+          runner.environment == 'github-hosted' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         shell: bash
         env:
@@ -1154,18 +1210,44 @@ jobs:
           retention-days: 1
           path: bin/
 
+  # Decide where the Windows test jobs run: on the self-hosted runners with the 'test' label when
+  # one is online and idle (and the run is not for a merge group and does not execute code from a
+  # fork), or else on GitHub-hosted runners. See test-runner-linux, and
+  # .github/actions/select-test-runner/action.yml.
+  test-runner-windows:
+    name: "Test Runner (Windows)"
+    needs: [ windows-ci-build ]
+    # NOTE: !cancelled() — see comment on 'checks' job (actions/runner#2205).
+    if: ${{ !cancelled() && needs.windows-ci-build.result == 'success' }}
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      self-hosted: ${{ steps.select.outputs.self-hosted }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: "Select Runner"
+        id: select
+        uses: ./.github/actions/select-test-runner
+        with:
+          github-token: ${{ secrets.RUNNER_ADMIN_TOKEN || secrets.GITHUB_TOKEN }}
+          os: "Windows"
+
   # Run the full standalone test suite on Windows Hypervisor Platform using nanvix-test.exe,
   # mirroring the Linux CI integration-test stage.
   windows-integration-test:
     name: "Windows Integration Test (${{ matrix.build-type }}, ${{
       matrix.target-arch }}, ${{ matrix.machine-type }}, shard ${{ matrix.shard }}/4)"
-    needs: [ windows-ci-build ]
+    needs: [ windows-ci-build, test-runner-windows ]
     # NOTE: !cancelled() — see comment on 'checks' job (actions/runner#2205).
     if: ${{ !cancelled() && needs.windows-ci-build.result == 'success' }}
     # Debug guests run ~15x slower than release under WHP. Partitioning the
     # integration + POSIX suites into disjoint shards keeps each runner well
-    # under the timeout even for debug. Allow headroom over the 30 min default.
-    timeout-minutes: 45
+    # under the timeout even for debug. Allow headroom over the 30 min default. A self-hosted
+    # runner is slower (debug shard 1 takes about 30 min on one), so it gets twice the time.
+    timeout-minutes: ${{ needs.test-runner-windows.outputs.self-hosted == 'true' && 90 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -1180,7 +1262,8 @@ jobs:
         # automatically. To change the shard count, update this list AND the
         # `/4` divisors used in the test steps below so they stay in sync.
         shard: [ 1, 2, 3, 4 ]
-    runs-on: windows-latest
+    runs-on: ${{ fromJSON(needs.test-runner-windows.outputs.self-hosted == 'true' &&
+      '["self-hosted","Windows","test"]' || '"windows-latest"') }}
     permissions:
       contents: read
 
@@ -1208,7 +1291,9 @@ jobs:
             matrix.build-type }}-${{ matrix.memory-size }}mb.tar.zst
           path: bin
 
+      # Self-hosted runners run unprivileged, so they cannot add the exclusion.
       - name: "Exclude bin/ from Windows Defender"
+        if: runner.environment == 'github-hosted'
         shell: pwsh
         run: |
           # Prevent Defender from quarantining unsigned executables extracted
@@ -1247,15 +1332,21 @@ jobs:
       # The tests below boot guests under the Windows Hypervisor Platform (WHP). Fail the job when
       # WHP does not work, like the Linux test jobs do without KVM: skipping the tests instead would
       # let a runner without WHP pass the required check with no test run.
+      # Querying the feature needs elevation, which self-hosted runners lack (they run unprivileged),
+      # so they rely on the probe below, which is the stronger check: it boots a guest.
       - name: "Check Windows Hypervisor Platform"
         shell: pwsh
         run: |
-          $feature = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
-          if ($feature.State -ne 'Enabled') {
-            Write-Host "::error::Windows Hypervisor Platform is not enabled ($($feature.State))."
-            exit 1
+          if ($env:RUNNER_ENVIRONMENT -eq 'self-hosted') {
+            Write-Host "Self-hosted runner: skipping the feature query, the probe checks WHP."
+          } else {
+            $feature = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
+            if ($feature.State -ne 'Enabled') {
+              Write-Host "::error::Windows Hypervisor Platform is not enabled ($($feature.State))."
+              exit 1
+            }
+            Write-Host "HypervisorPlatform feature is enabled."
           }
-          Write-Host "HypervisorPlatform feature is enabled."
 
           # Probe whether WHP can actually boot a guest by running hello-rust-nostd
           # with a short timeout. GitHub-hosted runners may report the feature as
@@ -1994,12 +2085,14 @@ jobs:
       - lint
       - verify
       - ci-build
+      - test-runner-linux
       - ci-test
       - ci-test-extras
       - windows-format-check
       - windows-lint-check
       - windows-verify
       - windows-ci-build
+      - test-runner-windows
       - windows-integration-test
       - benchmark
       - windows-benchmark
