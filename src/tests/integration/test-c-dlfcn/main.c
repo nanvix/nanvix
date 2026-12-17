@@ -601,6 +601,85 @@ void test_dlopen_absolute_symbol(const char *path)
     assert(unlink(copy) == 0);
 }
 
+// Tests if dladdr() returns only names that end with a NUL within the string table of a library
+// (.dynstr). A copy of the library whose string table ends one byte earlier, before the NUL of its
+// last name, loads, but that name does not end within the table: dladdr() must not return it for
+// the address of the symbol that it names, which the library must define.
+void test_dladdr_unterminated_name(const char *path)
+{
+    const char *copy = "./libmul-high-unterminated.so";
+    size_t size = 0;
+    unsigned char *bytes = read_file(path, &size);
+    const int is_64bit = (bytes[4] == 2);
+    const size_t width = is_64bit ? 8 : 4;
+
+    // Locate the string table (sh_addr, sh_offset, and sh_size), which starts and ends with a NUL,
+    // and its last name, which starts after the NUL that precedes the last one.
+    const size_t strings = find_section(bytes, size, ".dynstr");
+    const uint64_t strings_address = read_field(bytes, strings + (is_64bit ? 16 : 12), width);
+    const uint64_t start = read_field(bytes, strings + (is_64bit ? 24 : 16), width);
+    const uint64_t length = read_field(bytes, strings + (is_64bit ? 32 : 20), width);
+    assert((start <= size) && (length <= size - start) && (length >= 2));
+    assert((bytes[start] == '\0') && (bytes[start + length - 1] == '\0'));
+    uint64_t last_name = length - 1;
+    while (bytes[start + last_name - 1] != '\0') {
+        last_name--;
+    }
+    assert(last_name < length - 1);
+
+    // Get the value (st_value) of a symbol that the last name names (st_name), and that a section
+    // of the library defines (st_shndx). The symbols span sh_size bytes from sh_offset, and their
+    // fields lie as find_field() describes.
+    const size_t symbols = find_section(bytes, size, ".dynsym");
+    const uint64_t first = read_field(bytes, symbols + (is_64bit ? 24 : 16), width);
+    const uint64_t symbols_size = read_field(bytes, symbols + (is_64bit ? 32 : 20), width);
+    const uint64_t symbol_size = is_64bit ? 24 : 16;
+    assert((first <= size) && (symbols_size <= size - first));
+    int found = 0;
+    uint64_t value = 0;
+    for (uint64_t offset = first; offset + symbol_size <= first + symbols_size;
+         offset += symbol_size) {
+        const uint64_t shndx = read_field(bytes, (size_t)offset + (is_64bit ? 6 : 14), 2);
+        if ((read_field(bytes, (size_t)offset, 4) == last_name) && (shndx != 0) &&
+            (shndx != SECTION_INDEX_ABSOLUTE)) {
+            value = read_field(bytes, (size_t)offset + width, width);
+            found = 1;
+        }
+    }
+    assert(found);
+
+    // Write the copy, whose string table ends before the NUL of its last name.
+    write_field(bytes, strings + (is_64bit ? 32 : 20), width, length - 1);
+    FILE *stream = fopen(copy, "wb");
+    assert(stream != NULL);
+    assert(fwrite(bytes, 1, size, stream) == size);
+    assert(fclose(stream) == 0);
+    free(bytes);
+
+    // The string table of the copy and the symbol lie as far from the base address that dladdr()
+    // reports as from the link base of the library. They are distinct objects, so their addresses
+    // are compared as integers.
+    uint64_t link_base = 0;
+    uint64_t low_end = 0;
+    load_span(path, &link_base, &low_end);
+    void *handle = open_library(copy);
+    Dl_info_t info;
+    assert(dladdr(resolve_symbol(handle, "add"), &info) == 0);
+    const uintptr_t base = (uintptr_t)info.dli_fbase;
+    const uintptr_t table = base + (uintptr_t)(strings_address - link_base);
+    const uintptr_t table_end = table + (uintptr_t)(length - 1);
+    void *symbol = (void *)(base + (uintptr_t)(value - link_base));
+
+    // dladdr() returns the name of another symbol, which ends with a NUL within the table.
+    assert(dladdr(symbol, &info) == 0);
+    const uintptr_t symbol_name = (uintptr_t)info.dli_sname;
+    assert((symbol_name >= table) && (symbol_name < table_end));
+    assert(memchr(info.dli_sname, '\0', (size_t)(table_end - symbol_name)) != NULL);
+
+    close_library(handle);
+    assert(unlink(copy) == 0);
+}
+
 // Tests if dlopen() with RTLD_GLOBAL publishes the symbols of a library at the addresses that its
 // handle resolves: the global scope must add the load bias of the library to the value of each
 // symbol, as lookups through the handle do, and not its load address. RTLD_GLOBAL keeps the library
@@ -699,6 +778,9 @@ int main(int argc, const char *argv[])
         test_dlopen_bad_address(path, ".gnu.hash", SH_ADDR, base - 0x1000,
                                 "section lies outside the library image");
     }
+
+    // A copy of libmul-high.so whose string table does not end with a NUL.
+    test_dladdr_unterminated_name("lib/libmul-high.so");
 
     // Last, because RTLD_GLOBAL keeps the library loaded.
     test_global_symbol_address("lib/libmul-high.so", "relocation_probe");

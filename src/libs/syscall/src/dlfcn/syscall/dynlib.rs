@@ -33,6 +33,7 @@ use ::alloc::{
 };
 use ::arch::mem::PAGE_ALIGNMENT;
 use ::core::{
+    ffi::CStr,
     mem,
     ptr::NonNull,
     sync::atomic::{
@@ -1579,6 +1580,8 @@ impl DynamicLibrary {
 
     /// Queries for the nearest symbol lower than the given address in the dynamic library, and
     /// returns the name and load address of the library, and the name and address of the symbol.
+    /// The name of the symbol is a C string that ends within the string table of the library:
+    /// symbols whose names do not end with a NUL within the table are skipped.
     pub fn query(
         &self,
         symbol_addr: VirtualAddress,
@@ -1608,13 +1611,19 @@ impl DynamicLibrary {
             if let Some(symbol_value) = self.load_bias.checked_add(sym.value() as usize) {
                 let sym_addr: VirtualAddress = VirtualAddress::from_raw_value(symbol_value);
                 if sym_addr <= symbol_addr {
-                    if let Some(name) = self.dynstr.get_name_bytes(sym.name_offset()) {
+                    // The caller reads the name as a C string, which must not run past the end of
+                    // the string table.
+                    if let Some(name) = self
+                        .dynstr
+                        .get_name_bytes(sym.name_offset())
+                        .and_then(|bytes| CStr::from_bytes_until_nul(bytes).ok())
+                    {
                         if let Some((_, _, _, nearest_addr)) = &nearest_symbol {
                             if sym_addr > *nearest_addr {
                                 nearest_symbol = Some((
                                     self.filename.as_ptr(),
                                     self.image.base,
-                                    name.as_ptr() as *const i8,
+                                    name.as_ptr(),
                                     sym_addr,
                                 ));
                             }
@@ -1622,7 +1631,7 @@ impl DynamicLibrary {
                             nearest_symbol = Some((
                                 self.filename.as_ptr(),
                                 self.image.base,
-                                name.as_ptr() as *const i8,
+                                name.as_ptr(),
                                 sym_addr,
                             ));
                         }
