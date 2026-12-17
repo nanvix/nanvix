@@ -13,6 +13,8 @@ use crate::{
     },
     sandbox::{
         Final,
+        Lookup,
+        OpenOptions,
         Sandbox,
     },
     statvfs::{
@@ -20,6 +22,7 @@ use crate::{
         HostStatVfs,
     },
 };
+use ::fs_core::path::EntryKind;
 use ::hostfs_api::{
     long_msg,
     *,
@@ -59,7 +62,6 @@ use std::{
         self,
         File,
         FileTimes,
-        OpenOptions,
     },
     io::{
         self,
@@ -83,16 +85,9 @@ use std::{
 const ERROR_CANT_RESOLVE_FILENAME: i32 = 1921;
 
 #[cfg(unix)]
-use std::{
-    ffi::CString,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{
-            MetadataExt,
-            PermissionsExt,
-        },
-        io::FromRawFd,
-    },
+use std::os::unix::fs::{
+    MetadataExt,
+    PermissionsExt,
 };
 
 /// Reconstructs the host-relative path type after multipart decoding, without changing its spelling.
@@ -168,27 +163,24 @@ fn update_metadata(
 }
 
 /// Opens an executable without requiring read permission or granting guest data access.
-fn open_execute_file(host_path: &PathBuf, mode: u32, flags: i32) -> io::Result<(File, bool)> {
+fn open_execute_file(lookup: &mut Lookup<'_>, mode: u32, flags: i32) -> io::Result<(File, bool)> {
     let create: bool = flags & O_CREAT != 0;
     let exclusive: bool = flags & O_EXCL != 0;
     let create_flags: i32 = (flags & !O_ACCMODE) | O_RDONLY | O_EXCL;
     if create && exclusive {
-        return open_regular_file(host_path, mode, create_flags);
+        return open_regular_file(lookup, mode, create_flags);
     }
     let mut options: OpenOptions = OpenOptions::new();
     options.read(true);
     configure_open_flags(&mut options, flags, false);
     loop {
-        match open_checked(&options, host_path, flags) {
+        match open_checked(lookup, &options, flags) {
             Ok(file) => return Ok((file, false)),
             Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-                match open_regular_file(host_path, mode, create_flags) {
+                match open_regular_file(lookup, mode, create_flags) {
                     Ok(result) => return Ok(result),
-                    Err(create_error) if create_error.kind() == io::ErrorKind::AlreadyExists => {
-                        if fs::symlink_metadata(host_path)?.file_type().is_symlink() {
-                            return Err(error);
-                        }
-                    },
+                    // The entry appeared in the meantime, so open it.
+                    Err(create_error) if create_error.kind() == io::ErrorKind::AlreadyExists => {},
                     Err(error) => return Err(error),
                 }
             },
@@ -197,9 +189,9 @@ fn open_execute_file(host_path: &PathBuf, mode: u32, flags: i32) -> io::Result<(
     }
 }
 
-fn open_regular_file(host_path: &PathBuf, mode: u32, flags: i32) -> io::Result<(File, bool)> {
+fn open_regular_file(lookup: &mut Lookup<'_>, mode: u32, flags: i32) -> io::Result<(File, bool)> {
     if flags & O_EXEC != 0 {
-        return open_execute_file(host_path, mode, flags);
+        return open_execute_file(lookup, mode, flags);
     }
     let read_only: bool = (flags & O_ACCMODE) == O_RDONLY;
     let write_only: bool = (flags & O_ACCMODE) == O_WRONLY;
@@ -214,77 +206,34 @@ fn open_regular_file(host_path: &PathBuf, mode: u32, flags: i32) -> io::Result<(
     options.read(read_only || read_write);
     #[cfg(windows)]
     if read_only {
-        use std::os::windows::fs::OpenOptionsExt;
         const GENERIC_READ: u32 = 0x8000_0000;
         const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
         options.access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES);
     }
     options.write(write_only || read_write);
-    options.create(create);
     options.truncate(truncate);
     // `append(true)` also grants write access.
     options.append(append && (write_only || read_write));
 
     if !create {
-        return open_checked(&options, host_path, flags).map(|file| (file, false));
+        return open_checked(lookup, &options, flags).map(|file| (file, false));
     }
 
+    // A read-only creation keeps a read-only handle; the host never follows a link to create.
+    let mut create_options: OpenOptions = options.clone();
+    create_options.create_new(true);
+    #[cfg(unix)]
+    create_options.mode(mode);
+    #[cfg(not(unix))]
+    let _ = mode;
     loop {
-        let create_result: io::Result<File> = if read_only {
-            #[cfg(unix)]
-            {
-                let path: CString = CString::new(host_path.as_os_str().as_bytes())
-                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-                // SAFETY: `path` is NUL-terminated, and a successful call returns a new owned fd.
-                let fd: i32 = unsafe {
-                    libc::open(
-                        path.as_ptr(),
-                        libc::O_RDONLY
-                            | libc::O_CREAT
-                            | libc::O_EXCL
-                            | libc::O_CLOEXEC
-                            | if flags & O_NOFOLLOW != 0 {
-                                libc::O_NOFOLLOW
-                            } else {
-                                0
-                            },
-                        mode as libc::mode_t,
-                    )
-                };
-                if fd < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    // SAFETY: `fd` was freshly returned by `open()` and ownership moves to `File`.
-                    Ok(unsafe { File::from_raw_fd(fd) })
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = mode;
-                let mut create_options = options.clone();
-                // Rust requires a write/append builder flag for creation. On Windows the explicit
-                // access_mode above overrides it, so the actual handle still cannot write data.
-                #[cfg(windows)]
-                create_options.write(true);
-                create_options.create_new(true);
-                open_checked(&create_options, host_path, flags)
-            }
-        } else {
-            let mut create_options: OpenOptions = options.clone();
-            create_options.create_new(true);
-            open_checked(&create_options, host_path, flags)
-        };
-
-        match create_result {
+        match open_checked(lookup, &create_options, flags) {
             Ok(file) => return Ok((file, true)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && !exclusive => {
-                let mut existing_options: OpenOptions = options.clone();
-                existing_options.create(false);
-                match open_checked(&existing_options, host_path, flags) {
+                match open_checked(lookup, &options, flags) {
                     Ok(file) => return Ok((file, false)),
-                    Err(error)
-                        if error.kind() == io::ErrorKind::NotFound
-                            && fs::symlink_metadata(host_path).is_err() => {},
+                    // The entry was removed in the meantime, so create it again.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {},
                     Err(error) => return Err(error),
                 }
             },
@@ -314,8 +263,8 @@ pub struct HostFsHandler {
 }
 
 impl HostFsHandler {
-    /// Resolves an open without losing the final link before checking its flags.
-    fn resolve_open_path(&self, path: &HostResolvedPath, flags: i32) -> Result<PathBuf, i32> {
+    /// Looks up an open's path without losing the final link before checking its flags.
+    fn resolve_open_path(&self, path: &HostResolvedPath, flags: i32) -> Result<Lookup<'_>, i32> {
         if !matches!(flags & O_ACCMODE, O_RDONLY | O_WRONLY | O_RDWR | O_EXEC)
             || (flags & O_EXEC != 0 && flags & O_TRUNC != 0)
         {
@@ -325,31 +274,32 @@ impl HostFsHandler {
         let final_name: &str = path.as_str().rsplit('/').next().unwrap_or("");
         // A trailing separator, "." or ".." requires traversal, even with O_NOFOLLOW.
         if (flags & O_NOFOLLOW == 0 && !exclusive) || matches!(final_name, "" | "." | "..") {
-            let host_path: PathBuf = self
+            let mut lookup: Lookup<'_> = self
                 .sandbox
-                .resolve(path)
+                .lookup(path, Final::Follow)
                 .map_err(|error| io_error_to_code(&error))?;
             if matches!(final_name, "" | "." | "..")
-                && !fs::metadata(&host_path)
-                    .map_err(|error| io_error_to_code(&error))?
-                    .is_dir()
+                && lookup.inspect().map_err(|error| io_error_to_code(&error))?
+                    != Some(EntryKind::Directory)
             {
-                return Err(HOSTFS_ERR_NOT_DIR);
+                return Err(match lookup.kind() {
+                    None => HOSTFS_ERR_NOT_FOUND,
+                    Some(_) => HOSTFS_ERR_NOT_DIR,
+                });
             }
-            return Ok(host_path);
+            return Ok(lookup);
         }
-        let host_path: PathBuf = self
+        let mut lookup: Lookup<'_> = self
             .sandbox
-            .resolve_nofollow(path)
+            .lookup(path, Final::NoFollow)
             .map_err(|error| io_error_to_code(&error))?;
-        match fs::symlink_metadata(&host_path) {
-            Ok(_) if exclusive => return Err(HOSTFS_ERR_EXISTS),
-            Ok(metadata) if metadata.file_type().is_symlink() => return Err(HOSTFS_ERR_LOOP),
+        match lookup.inspect() {
+            Ok(Some(_)) if exclusive => return Err(HOSTFS_ERR_EXISTS),
+            Ok(Some(EntryKind::Symlink)) => return Err(HOSTFS_ERR_LOOP),
             Ok(_) => {},
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {},
             Err(error) => return Err(io_error_to_code(&error)),
         }
-        Ok(host_path)
+        Ok(lookup)
     }
 
     /// Creates a new handler with the given root directory.
@@ -739,7 +689,7 @@ impl HostFsHandler {
             return;
         };
 
-        let host_path = match self.resolve_open_path(&path, req.flags) {
+        let mut lookup = match self.resolve_open_path(&path, req.flags) {
             Ok(p) => p,
             Err(error) => {
                 log::warn!("hostfsd: path resolution failed: {:?}", path.as_str());
@@ -755,8 +705,9 @@ impl HostFsHandler {
 
         let o_directory: bool = (flags & O_DIRECTORY) != 0;
 
-        if o_directory && !host_path.is_dir() {
-            let code: i32 = if host_path.exists() {
+        let kind: Option<EntryKind> = lookup.kind();
+        if o_directory && kind != Some(EntryKind::Directory) {
+            let code: i32 = if kind.is_some() {
                 HOSTFS_ERR_NOT_DIR
             } else {
                 HOSTFS_ERR_NOT_FOUND
@@ -766,7 +717,7 @@ impl HostFsHandler {
             return;
         }
 
-        let is_dir: bool = o_directory || host_path.is_dir();
+        let is_dir: bool = o_directory || kind == Some(EntryKind::Directory);
 
         if is_dir && !o_directory && (wronly || rdwr) {
             set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
@@ -775,7 +726,7 @@ impl HostFsHandler {
         }
 
         let (file, created): (File, bool) = if is_dir {
-            match open_dir_handle(&host_path, flags) {
+            match open_dir_handle(&mut lookup, flags) {
                 Ok(file) => (file, false),
                 Err(e) => {
                     set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
@@ -784,7 +735,7 @@ impl HostFsHandler {
                 },
             }
         } else {
-            match open_regular_file(&host_path, req.mode, flags) {
+            match open_regular_file(&mut lookup, req.mode, flags) {
                 Ok(result) => result,
                 Err(e) => {
                     set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
@@ -800,7 +751,7 @@ impl HostFsHandler {
                 let permissions: std::fs::Permissions = std::fs::Permissions::from_mode(req.mode);
                 if let Err(error) = file.set_permissions(permissions) {
                     drop(file);
-                    let _ = fs::remove_file(&host_path);
+                    let _ = lookup.unlink();
                     set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
                     set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
                     return;
@@ -1788,7 +1739,7 @@ impl HostFsHandler {
             },
         };
 
-        let host_path = match self.resolve_open_path(&path, req.flags) {
+        let mut lookup = match self.resolve_open_path(&path, req.flags) {
             Ok(p) => p,
             Err(error) => {
                 log::warn!("hostfsd: path resolution failed: {:?}", path.as_str());
@@ -1807,8 +1758,9 @@ impl HostFsHandler {
 
         // POSIX: open(path, O_DIRECTORY) requires distinguishing between
         // "path does not exist" (ENOENT) and "exists but not a directory" (ENOTDIR).
-        if o_directory && !host_path.is_dir() {
-            let code: i32 = if host_path.exists() {
+        let kind: Option<EntryKind> = lookup.kind();
+        if o_directory && kind != Some(EntryKind::Directory) {
+            let code: i32 = if kind.is_some() {
                 HOSTFS_ERR_NOT_DIR
             } else {
                 HOSTFS_ERR_NOT_FOUND
@@ -1818,7 +1770,7 @@ impl HostFsHandler {
             return;
         }
 
-        let is_dir: bool = o_directory || host_path.is_dir();
+        let is_dir: bool = o_directory || kind == Some(EntryKind::Directory);
 
         // Reject write-mode opens on directories without O_DIRECTORY. Without this
         // check, opening a directory with O_RDWR silently succeeds as read-only,
@@ -1830,13 +1782,13 @@ impl HostFsHandler {
         }
 
         let (file, created): (File, bool) = if is_dir {
-            // For directories, open as read-only. Readdir uses the stored path.
-            match open_dir_handle(&host_path, flags) {
+            // For directories, open as read-only. Readdir lists the directory through the handle.
+            match open_dir_handle(&mut lookup, flags) {
                 Ok(file) => (file, false),
                 Err(e) => {
                     log::debug!(
                         "hostfsd: directory open failed (path={:?}, kind={:?}): {}",
-                        host_path,
+                        path.as_str(),
                         e.kind(),
                         e
                     );
@@ -1846,12 +1798,12 @@ impl HostFsHandler {
                 },
             }
         } else {
-            match open_regular_file(&host_path, req.mode, flags) {
+            match open_regular_file(&mut lookup, req.mode, flags) {
                 Ok(result) => result,
                 Err(e) => {
                     log::debug!(
                         "hostfsd: open failed (path={:?}, flags={:#x}, kind={:?}): {}",
-                        host_path,
+                        path.as_str(),
                         flags,
                         e.kind(),
                         e
@@ -1869,7 +1821,7 @@ impl HostFsHandler {
                 let permissions: std::fs::Permissions = std::fs::Permissions::from_mode(req.mode);
                 if let Err(error) = file.set_permissions(permissions) {
                     drop(file);
-                    let _ = fs::remove_file(&host_path);
+                    let _ = lookup.unlink();
                     set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
                     set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
                     return;
@@ -2827,36 +2779,28 @@ fn seek_execute(entry: &mut FdEntry, from: SeekFrom) -> Result<u64, i32> {
 
 /// Opens a directory as a [`File`] in a cross-platform way.
 ///
-/// On Unix, `File::open()` works for directories. On Windows, `File::open()`
-/// fails with `PermissionDenied` for directories because the underlying
-/// `CreateFileW` call requires `FILE_FLAG_BACKUP_SEMANTICS` to open a
-/// directory handle. This helper sets that flag on Windows so that directory
-/// handles (e.g., dirfds opened with `O_DIRECTORY`) can be obtained.
-fn open_dir_handle(path: &std::path::Path, flags: i32) -> io::Result<File> {
+/// On Windows, a directory handle requires `FILE_FLAG_BACKUP_SEMANTICS`. This helper sets that
+/// flag so that directory handles (e.g., dirfds opened with `O_DIRECTORY`) can be obtained.
+fn open_dir_handle(lookup: &mut Lookup<'_>, flags: i32) -> io::Result<File> {
     let mut options: OpenOptions = OpenOptions::new();
     options.read(true);
     configure_open_flags(&mut options, flags, true);
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
         const GENERIC_READ: u32 = 0x8000_0000;
         const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
         if flags & O_EXEC == 0 {
             options.access_mode(GENERIC_READ | FILE_WRITE_ATTRIBUTES);
         }
     }
-    open_checked(&options, path, flags)
+    open_checked(lookup, &options, flags)
 }
 
 /// Keeps final-component checks in the native open, including after sandbox preflight.
 fn configure_open_flags(options: &mut OpenOptions, flags: i32, directory: bool) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "linux")]
         let execute_flags: i32 = if flags & O_EXEC != 0 { libc::O_PATH } else { 0 };
-        #[cfg(not(target_os = "linux"))]
-        let execute_flags: i32 = 0;
         options.custom_flags(
             (if flags & O_NOFOLLOW != 0 {
                 libc::O_NOFOLLOW
@@ -2868,7 +2812,6 @@ fn configure_open_flags(options: &mut OpenOptions, flags: i32, directory: bool) 
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         const FILE_EXECUTE: u32 = 0x0000_0020;
@@ -2891,10 +2834,11 @@ fn configure_open_flags(options: &mut OpenOptions, flags: i32, directory: bool) 
     }
 }
 
-/// Checks handles that may refer to a link itself, and the existing execute permission model.
-fn open_checked(options: &OpenOptions, path: &Path, flags: i32) -> io::Result<File> {
-    let file: File = options.open(path)?;
-    if flags & O_NOFOLLOW != 0 && file.metadata()?.file_type().is_symlink() {
+/// Opens the looked-up entry and rejects a handle to a link, which `O_NOFOLLOW` kept or which
+/// replaced the entry after the lookup. Also checks the existing execute permission model.
+fn open_checked(lookup: &mut Lookup<'_>, options: &OpenOptions, flags: i32) -> io::Result<File> {
+    let file: File = lookup.open(options)?;
+    if file.metadata()?.file_type().is_symlink() {
         #[cfg(windows)]
         return Err(io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME));
         #[cfg(unix)]

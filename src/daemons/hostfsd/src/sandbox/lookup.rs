@@ -13,6 +13,7 @@ use super::{
 };
 use ::fs_core::path::EntryKind;
 use ::std::{
+    ffi::OsStr,
     fs::{
         File,
         Metadata,
@@ -44,6 +45,11 @@ impl Lookup<'_> {
     /// Returns the directory that holds the final entry, or that the path names.
     pub(crate) fn dir(&self) -> &File {
         self.dirs.last().unwrap_or(&self.sandbox.dir)
+    }
+
+    /// Returns the name of the final entry, or `None` when the path names [`Self::dir`] itself.
+    pub(crate) fn name(&self) -> Option<&OsStr> {
+        self.entry.as_ref().map(|entry| entry.name.as_os_str())
     }
 
     /// Returns the kind of the final entry as the lookup found it, or `None` if the lookup found
@@ -112,5 +118,12 @@ impl Lookup<'_> {
             Some(_) => Err(ErrorKind::InvalidInput.into()),
             None => Err(ErrorKind::NotFound.into()),
         }
+    }
+
+    /// Removes the final entry, which must not be a directory, without following it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unlink(&self) -> io::Result<()> {
+        let name: &OsStr = self.name().ok_or(ErrorKind::PermissionDenied)?;
+        sys::unlink_at(self.dir(), name, 0)
     }
 }

@@ -14,6 +14,7 @@
 #[cfg(target_os = "linux")]
 mod linux;
 mod lookup;
+mod open;
 mod walk;
 #[cfg(windows)]
 mod windows;
@@ -23,10 +24,13 @@ compile_error!("hostfsd confines paths with Linux or Windows handle-relative loo
 
 #[cfg(target_os = "linux")]
 use self::linux as sys;
-pub(crate) use self::lookup::Lookup;
 use self::walk::Walker;
 #[cfg(windows)]
 use self::windows as sys;
+pub(crate) use self::{
+    lookup::Lookup,
+    open::OpenOptions,
+};
 use ::fs_core::path::{
     EntryKind,
     FinalComponent,

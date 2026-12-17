@@ -68,16 +68,30 @@ pub(super) fn current_path(dir: &File) -> io::Result<PathBuf> {
 
 /// Opens the entry `name` of `dir` without following it, so a link yields the link itself.
 pub(super) fn open_entry(dir: &File, name: &OsStr) -> io::Result<File> {
-    let name: CString = entry_name(name)?;
-    // SAFETY: `name` is NUL-terminated and `dir` is an open descriptor. `name` is a single
-    // component, so the kernel follows no link and resolves no `..` on the way.
-    let fd: libc::c_int = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
+    open_at(dir, Some(name), libc::O_PATH, 0)
+}
+
+/// Opens the entry `name` of `dir`, or `dir` itself, with `flags` and without following a link.
+pub(super) fn open_at(
+    dir: &File,
+    name: Option<&OsStr>,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> io::Result<File> {
+    let (dir, name, flags): (libc::c_int, CString, libc::c_int) = match name {
+        Some(name) => (dir.as_raw_fd(), entry_name(name)?, flags | libc::O_NOFOLLOW),
+        // As on the host, opening `dir` itself needs no search permission on it, unlike a lookup of
+        // `.` there: its `/proc/self/fd` entry, a link to `dir` itself, reopens it.
+        None => (
+            libc::AT_FDCWD,
+            CString::new(format!("/proc/self/fd/{}", dir.as_raw_fd()))?,
+            flags & !libc::O_NOFOLLOW,
+        ),
     };
+    // SAFETY: `name` is NUL-terminated, and `dir` is an open descriptor or `AT_FDCWD`. `name` is a
+    // single component, which the kernel does not follow, or the `/proc/self/fd` entry of `dir`.
+    let fd: libc::c_int =
+        unsafe { libc::openat(dir, name.as_ptr(), flags | libc::O_CLOEXEC, mode) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -119,6 +133,16 @@ pub(super) fn read_link(link: &File) -> io::Result<PathBuf> {
 /// Reads the target of a symbolic link for the guest, which is its stored bytes on Linux.
 pub(super) fn link_text(link: &File) -> io::Result<PathBuf> {
     read_link(link)
+}
+
+/// Removes the entry `name` of `dir` with `unlinkat()`, without following it.
+pub(super) fn unlink_at(dir: &File, name: &OsStr, flags: libc::c_int) -> io::Result<()> {
+    let name: CString = entry_name(name)?;
+    // SAFETY: `name` is NUL-terminated and `dir` is an open descriptor.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Lists an open directory through its `/proc/self/fd` entry, which reopens that directory.

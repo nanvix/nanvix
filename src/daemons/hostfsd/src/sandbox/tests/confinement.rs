@@ -5,6 +5,60 @@
 
 use super::*;
 
+/// Asserts that following and, through an ancestor, no-following lookups of `path` escape.
+#[allow(clippy::expect_used)]
+fn assert_escape(sandbox: &Sandbox, path: &str) {
+    let mut results: Vec<io::Result<PathBuf>> = vec![sandbox.resolve(&wire_path(path))];
+    if path.contains('/') {
+        results.push(sandbox.resolve_nofollow(&wire_path(path)));
+    }
+    for result in results {
+        assert_eq!(result.expect_err("escape").kind(), ErrorKind::PermissionDenied, "{path}");
+    }
+}
+
+#[test]
+fn followed_dangling_links_are_not_returned() {
+    if !symlinks_supported() {
+        return;
+    }
+    let tmp: TempDir = TempDir::new().expect("create tempdir");
+    let outside: TempDir = TempDir::new().expect("create outside directory");
+    fs::write(outside.path().join("victim"), b"outside").expect("create outside file");
+    let root: PathBuf = tmp.path().join("root");
+    fs::create_dir(&root).expect("create root");
+    let sandbox: Sandbox = Sandbox::new(root.clone()).expect("create sandbox");
+    // The link spells the root path, and its target is missing there.
+    symlink_file(&sandbox.root().join("victim"), &root.join("link")).expect("create link");
+    // A host process moves the root and puts an outward link at its former path, which the host
+    // would follow from a returned path to the link.
+    fs::rename(&root, tmp.path().join("moved")).expect("move root");
+    symlink_dir(outside.path(), &root).expect("create outward link");
+    let error: io::Error = sandbox
+        .resolve(&wire_path("link"))
+        .expect_err("the target is missing in the pinned root");
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+}
+
+/// Opening the directory that a lookup holds needs no search permission on it, unlike a lookup of
+/// `.` there, so a root that may be read but not searched opens, as on the host.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_held_directories_open_without_search_permission() {
+    use ::std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, sandbox) = make_sandbox();
+    fs::set_permissions(sandbox.root(), fs::Permissions::from_mode(0o444)).expect("block root");
+    let native: Option<ErrorKind> = File::open(sandbox.root()).err().map(|error| error.kind());
+    let opened: Option<ErrorKind> = sandbox
+        .lookup(&wire_path("/"), Final::Follow)
+        .and_then(|mut lookup| lookup.open(OpenOptions::new().read(true)))
+        .err()
+        .map(|error| error.kind());
+    fs::set_permissions(sandbox.root(), fs::Permissions::from_mode(0o755)).expect("unblock root");
+    assert_eq!(opened, native);
+}
+
 #[test]
 fn lookups_keep_the_directories_that_they_reached() {
     if !symlinks_supported() {
@@ -127,6 +181,54 @@ fn following_lookups_keep_a_missing_entry_missing() {
     symlink_file(Path::new("target"), &sandbox.root().join("new")).expect("create link");
     let error: io::Error = lookup.metadata().expect_err("the entry was missing");
     assert_eq!(error.kind(), ErrorKind::NotFound);
+}
+
+#[test]
+fn outward_links_are_rejected_without_probing_their_targets() {
+    if !symlinks_supported() {
+        return;
+    }
+    let outside: TempDir = TempDir::new().expect("create outside directory");
+    fs::create_dir(outside.path().join("present")).expect("create outside target");
+    let (_tmp, sandbox) = make_sandbox();
+    for name in ["present", "missing"] {
+        symlink_dir(&outside.path().join(name), &sandbox.root().join(name))
+            .expect("create outward link");
+        // A missing target fails exactly like a present one: no outside path is inspected.
+        assert_escape(&sandbox, name);
+        assert_escape(&sandbox, &format!("{name}/child"));
+        let link: PathBuf = sandbox.resolve_nofollow(&wire_path(name)).expect("link");
+        assert_eq!(link, sandbox.root().join(name));
+    }
+}
+
+#[test]
+fn absolute_links_must_spell_the_root() {
+    if !symlinks_supported() {
+        return;
+    }
+    let tmp: TempDir = TempDir::new().expect("create tempdir");
+    let real: PathBuf = tmp.path().join("real");
+    fs::create_dir_all(real.join("dir")).expect("create root");
+    let configured: PathBuf = tmp.path().join("configured");
+    let other: PathBuf = tmp.path().join("other");
+    for alias in [&configured, &other] {
+        symlink_dir(&real, alias).expect("create root alias");
+    }
+    let sandbox: Sandbox = Sandbox::new(configured.clone()).expect("create sandbox");
+    for (name, root) in [
+        ("canonical", sandbox.root()),
+        ("configured", configured.as_path()),
+        ("other", other.as_path()),
+    ] {
+        symlink_dir(&root.join("dir"), &real.join(name)).expect("create absolute link");
+    }
+    for name in ["canonical", "configured"] {
+        let resolved: PathBuf = sandbox.resolve(&wire_path(name)).expect("root spelling");
+        assert_eq!(resolved, sandbox.root().join("dir"));
+    }
+    // Another alias of the root is rejected without resolving it on the host.
+    assert_escape(&sandbox, "other");
 }
 
 #[cfg(windows)]
