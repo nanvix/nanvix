@@ -1019,6 +1019,29 @@ fn test_stat_invalid_fd() {
     assert!(handler.take_next_response_part().is_none());
 }
 
+/// A descriptor reports the file that it was opened on, even after a host process moves that file
+/// and puts a link to a file outside the root in its place.
+#[test]
+fn test_stat_reports_the_open_file_after_it_moves() {
+    let (mut handler, tmp) = setup();
+    let outside: TempDir = TempDir::new().expect("create outside directory");
+    fs::write(outside.path().join("secret"), b"a longer secret").unwrap();
+    fs::write(tmp.path().join("file"), b"data").unwrap();
+    let fd: i32 = open_file(&mut handler, "file", O_RDONLY);
+    assert!(fd > 0);
+
+    fs::rename(tmp.path().join("file"), tmp.path().join("moved")).expect("move the open file");
+    if let Err(error) = host_symlink(&outside.path().join("secret"), &tmp.path().join("file")) {
+        assert!(is_privilege_error(&error), "create link: {error}");
+        return;
+    }
+    let response: [u8; Message::PAYLOAD_SIZE] =
+        handler.handle_request(&make_stat_request(fd)).unwrap();
+    let resp: StatResponse = StatResponse::decode(&response);
+    assert_eq!(resp.status, 0);
+    assert_eq!(resp.size, 4, "stat must not follow the link that replaced the file");
+}
+
 //==================================================================================================
 // Tests: File-System Statistics
 //==================================================================================================
@@ -1092,6 +1115,23 @@ fn test_statvfs_rejects_missing_files() {
     let response: [u8; Message::PAYLOAD_SIZE] = feed_parts(&mut handler, &parts);
     assert_eq!(StatVfsResponse::decode(&response).status, HOSTFS_ERR_NOT_DIR);
     assert!(handler.take_next_response_part().is_none());
+}
+
+/// The statistics of a path come from the entry that its lookup reached: a path that leaves the
+/// root through a link (a junction on Windows), as an intermediate component or as a followed
+/// final component, fails with `EACCES` instead of reporting the file system outside the root.
+#[test]
+fn test_statvfs_rejects_outward_links() {
+    let (mut handler, tmp) = setup();
+    let outside: TempDir = TempDir::new().expect("create outside directory");
+    fs::write(outside.path().join("file"), b"outside").unwrap();
+    host_dir_link(outside.path(), &tmp.path().join("escape"));
+    for path in ["escape/file", "escape", "escape/"] {
+        let parts = make_long_statvfs_parts(path, OperationId::from_raw(25));
+        let response: [u8; Message::PAYLOAD_SIZE] = feed_parts(&mut handler, &parts);
+        assert_eq!(StatVfsResponse::decode(&response).status, HOSTFS_ERR_PERMISSION, "{path}");
+        assert!(handler.take_next_response_part().is_none());
+    }
 }
 
 //==================================================================================================
@@ -1511,6 +1551,23 @@ fn test_readdir_restart_lists_current_entries() {
 
     fs::remove_file(tmp.path().join("first.txt")).unwrap();
     assert_eq!(list_directory(&mut handler, fd), ["second.txt"]);
+}
+
+/// A directory descriptor lists the directory that it was opened on, even after a host process
+/// moves that directory and puts a link to a directory outside the root in its place.
+#[test]
+fn test_readdir_lists_the_open_directory_after_it_moves() {
+    let (mut handler, tmp) = setup();
+    let outside: TempDir = TempDir::new().expect("create outside directory");
+    fs::write(outside.path().join("secret"), b"s").unwrap();
+    fs::create_dir(tmp.path().join("dir")).unwrap();
+    fs::write(tmp.path().join("dir").join("inside"), b"i").unwrap();
+    let fd: i32 = open_file(&mut handler, "dir", O_RDONLY | O_DIRECTORY);
+    assert!(fd > 0);
+
+    fs::rename(tmp.path().join("dir"), tmp.path().join("moved")).expect("move the open directory");
+    host_dir_link(outside.path(), &tmp.path().join("dir"));
+    assert_eq!(list_directory(&mut handler, fd), ["inside"]);
 }
 
 #[test]
@@ -2640,6 +2697,23 @@ fn host_symlink_dir(target: &std::path::Path, link: &std::path::Path) -> std::io
     #[cfg(windows)]
     {
         std::os::windows::fs::symlink_dir(target, link)
+    }
+}
+
+/// Creates a link to a directory on the host, which is a junction on Windows: it needs no
+/// privilege, and the host follows it like a symbolic link.
+fn host_dir_link(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("create directory link");
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("run mklink");
+        assert!(output.status.success(), "mklink /J: {}", String::from_utf8_lossy(&output.stderr));
     }
 }
 

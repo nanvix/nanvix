@@ -40,7 +40,7 @@ pub enum Component<N> {
 ///
 /// [POSIX pathname resolution]: https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap04.html#tag_04_16
 /// [`lstat()`]: https://pubs.opengroup.org/onlinepubs/9799919799/functions/lstat.html
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
     /// A symbolic link whose target still needs walking.
     Symlink,

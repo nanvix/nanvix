@@ -52,6 +52,7 @@ use ::windows_sys::{
     },
     Win32::{
         Foundation::{
+            ERROR_NO_MORE_FILES,
             HANDLE,
             OBJ_CASE_INSENSITIVE,
             RtlNtStatusToDosError,
@@ -63,13 +64,21 @@ use ::windows_sys::{
             CompareStringOrdinal,
         },
         Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY,
             FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FULL_DIR_INFO,
+            FILE_INFO_BY_HANDLE_CLASS,
             FILE_READ_ATTRIBUTES,
             FILE_SHARE_DELETE,
             FILE_SHARE_READ,
             FILE_SHARE_WRITE,
+            FileFullDirectoryInfo,
+            FileFullDirectoryRestartInfo,
+            GetFileInformationByHandleEx,
             GetFinalPathNameByHandleW,
+            GetFullPathNameW,
             MAXIMUM_REPARSE_DATA_BUFFER_SIZE,
             SYNCHRONIZE,
         },
@@ -94,6 +103,16 @@ const SUBSTITUTE_NAME_LENGTH: usize = 10;
 const SYMLINK_FLAGS_OFFSET: usize = 16;
 const SYMLINK_PATH_OFFSET: usize = 20;
 const MOUNT_POINT_PATH_OFFSET: usize = 16;
+
+/// The reparse tag bit of name surrogates, such as symbolic links and junctions.
+const NAME_SURROGATE: u64 = 0x2000_0000;
+
+/// Buffer size for one batch of directory entries.
+const DIRECTORY_BUFFER_SIZE: usize = 64 * 1024;
+
+/// The legacy path limit, terminating NUL included, above which `std::fs::read_link()` keeps the
+/// verbatim prefix of a target.
+const LEGACY_MAX_PATH: usize = 260;
 
 /// The NT object-manager prefix of an absolute reparse target (`\??\`).
 const NT_PREFIX: [u16; 4] = [b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
@@ -178,6 +197,76 @@ pub(super) fn open_entry(dir: &File, name: &OsStr) -> io::Result<File> {
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
+/// Lists an open directory through its handle.
+pub(super) fn read_dir(dir: &File) -> io::Result<Vec<(OsString, bool, u64)>> {
+    let mut entries: Vec<(OsString, bool, u64)> = Vec::new();
+    // `u64` elements align the records that the system writes.
+    let mut buffer: Vec<u64> = vec![0; DIRECTORY_BUFFER_SIZE / mem::size_of::<u64>()];
+    let mut class: FILE_INFO_BY_HANDLE_CLASS = FileFullDirectoryRestartInfo;
+    loop {
+        // SAFETY: the buffer is valid for its size, and `dir` is an open directory handle.
+        let succeeded: i32 = unsafe {
+            GetFileInformationByHandleEx(
+                dir.as_raw_handle(),
+                class,
+                buffer.as_mut_ptr().cast(),
+                DIRECTORY_BUFFER_SIZE as u32,
+            )
+        };
+        if succeeded == 0 {
+            let error: io::Error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                return Ok(entries);
+            }
+            return Err(error);
+        }
+        class = FileFullDirectoryInfo;
+        // SAFETY: the buffer is initialized, and any byte pattern is a valid `u8`.
+        let bytes: &[u8] =
+            unsafe { ::std::slice::from_raw_parts(buffer.as_ptr().cast(), DIRECTORY_BUFFER_SIZE) };
+        let mut record: usize = 0;
+        loop {
+            let field = |offset: usize, size: usize| -> io::Result<u64> {
+                bytes
+                    .get(record + offset..record + offset + size)
+                    .map(|bytes| {
+                        bytes
+                            .iter()
+                            .rev()
+                            .fold(0, |value, byte| value << 8 | u64::from(*byte))
+                    })
+                    .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))
+            };
+            let name_start: usize = record + mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+            let name_length: usize =
+                field(mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength), 4)? as usize;
+            let name: Vec<u16> = bytes
+                .get(name_start..name_start + name_length)
+                .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            if name != [u16::from(b'.')] && name != [u16::from(b'.'); 2] {
+                let attributes: u64 =
+                    field(mem::offset_of!(FILE_FULL_DIR_INFO, FileAttributes), 4)?;
+                // For a reparse point, `EaSize` holds the tag; a name surrogate is a link.
+                let tag: u64 = field(mem::offset_of!(FILE_FULL_DIR_INFO, EaSize), 4)?;
+                let link: bool = attributes & u64::from(FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    && tag & NAME_SURROGATE != 0;
+                let is_dir: bool = attributes & u64::from(FILE_ATTRIBUTE_DIRECTORY) != 0 && !link;
+                let size: u64 = field(mem::offset_of!(FILE_FULL_DIR_INFO, EndOfFile), 8)?;
+                entries.push((OsString::from_wide(&name), is_dir, size));
+            }
+            match field(mem::offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset), 4)? {
+                0 => break,
+                next => record += next as usize,
+            }
+        }
+    }
+}
+
 /// Reads the target of a symbolic link or junction that [`open_entry`] opened.
 ///
 /// An absolute target keeps its verbatim (`\\?\`) form, which names the object that the system
@@ -241,6 +330,49 @@ pub(super) fn read_link(link: &File) -> io::Result<PathBuf> {
 /// Windows resolves trailing separators natively, so they impose no directory requirement.
 pub(super) fn names_directory(_path: &Path) -> bool {
     false
+}
+
+/// Reads the target of a symbolic link or junction for the guest, as `std::fs::read_link()`
+/// spells it: an absolute target drops its verbatim prefix if that does not change its meaning.
+pub(super) fn link_text(link: &File) -> io::Result<PathBuf> {
+    const SEP: u16 = b'\\' as u16;
+    const QUERY: u16 = b'?' as u16;
+    const COLON: u16 = b':' as u16;
+    const VERBATIM_UNC: [u16; 8] = [
+        SEP,
+        SEP,
+        QUERY,
+        SEP,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        SEP,
+    ];
+    let target: PathBuf = read_link(link)?;
+    let wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let user: Vec<u16> = if wide.len() + 1 > LEGACY_MAX_PATH {
+        return Ok(target);
+    } else if let [SEP, SEP, QUERY, SEP, _, COLON, SEP, ..] = wide.as_slice() {
+        // `\\?\C:\dir` becomes `C:\dir`.
+        wide[4..].to_vec()
+    } else if wide.starts_with(&VERBATIM_UNC) {
+        // `\\?\UNC\server\share` becomes `\\server\share`.
+        [SEP].into_iter().chain(wide[7..].iter().copied()).collect()
+    } else {
+        return Ok(target);
+    };
+    let mut input: Vec<u16> = user.clone();
+    input.push(0);
+    let mut full: Vec<u16> = vec![0; LEGACY_MAX_PATH + 1];
+    // SAFETY: `input` is NUL-terminated, and `full` is valid for its length.
+    let length: usize = unsafe {
+        GetFullPathNameW(input.as_ptr(), full.len() as u32, full.as_mut_ptr(), ptr::null_mut())
+    } as usize;
+    // Keep the prefix unless the remainder is already the normalized path that it names.
+    if length == 0 || length >= full.len() || full[..length] != user[..] {
+        return Ok(target);
+    }
+    Ok(PathBuf::from(OsString::from_wide(&user)))
 }
 
 /// Whether two components of absolute paths name the same directory by spelling alone. Names

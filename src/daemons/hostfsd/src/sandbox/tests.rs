@@ -5,6 +5,8 @@ use super::*;
 use ::std::fs;
 use ::tempfile::TempDir;
 
+mod confinement;
+
 /// Creates a sandbox rooted at a fresh temporary directory.
 #[allow(clippy::expect_used)]
 fn make_sandbox() -> (TempDir, Sandbox) {
