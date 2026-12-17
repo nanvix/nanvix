@@ -68,10 +68,11 @@ runs:
         rm -f "${api_err_file}"
         echo "Queried repository-level runners for '${GITHUB_REPOSITORY}'."
 
-        count=$(echo "${runners_json}" | jq --arg os "${CHECK_OS}" \
+        # gh emits one object per page. Count matching runners across all pages.
+        count=$(echo "${runners_json}" | jq --slurp --arg os "${CHECK_OS}" \
           --arg label "${RUNNER_LABEL}" \
           --arg idle "${REQUIRE_IDLE}" \
-          '[ .runners[]
+          '[ .[].runners[]
             | select(
                 .status == "online"
                 and ($idle != "true" or .busy == false)

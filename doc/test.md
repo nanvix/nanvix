@@ -295,15 +295,14 @@ GitHub-hosted runners when any of the following holds:
   takes several times as long as a GitHub-hosted one for the tests, could exceed.
 - No runner with the labels `self-hosted`, the OS of the platform, and `test` is online and idle, or
   the list of runners cannot be queried. Listing the runners needs the `RUNNER_ADMIN_TOKEN` secret.
-  A runner that is running a job is not used, so that a workstation, which runs one job at a time,
-  serves the Test jobs of one workflow run at a time, and the tests of the other runs do not queue
-  behind it.
 
-To add another Linux or Windows host to the test fleet, register it with the `test` custom label and
-the platform's built-in OS label. No name prefix or per-host workflow change is needed.
+To join the fleet, provision the host as described below and add the `test` label to its Linux or
+Windows runner. No name prefix or per-host workflow change is needed. The availability check scans
+all pages of the runner list and does not reserve a machine. GitHub can distribute the shards of a
+single run across several matching runners.
 
-A job that requests a self-hosted runner waits for it if it goes offline after the decision. Cancel
-and re-run the workflow to choose again.
+If all matching runners become busy or go offline after the decision, jobs wait for the next
+available runner. Cancel and re-run the workflow to choose again.
 
 A self-hosted runner runs one job at a time and takes 2 to 3 times as long as a GitHub-hosted one
 for a job, so a run takes longer to finish there, and the Test jobs get twice the time (60 minutes

@@ -512,9 +512,6 @@ jobs:
   # that the answer is as fresh as possible: a job that requests a self-hosted runner that has
   # since gone offline waits for it to return instead of falling back. See
   # .github/actions/select-test-runner/action.yml.
-  #
-  # Self-hosted 'test' runners only run tests: they do not carry the 'benchmark' label, so
-  # benchmark jobs cannot be scheduled on them.
   test-runner-linux:
     name: "Test Runner (Linux)"
     needs: [ ci-build ]
@@ -2094,9 +2091,8 @@ jobs:
       - benchmark-finalize
       - windows-benchmark-finalize
     # NOTE: !cancelled() — see comment on 'checks' job (actions/runner#2205).
-    # Benchmark finalize may be skipped when self-hosted runners are offline;
-    # release proceeds if the corresponding gate reported the benchmark
-    # pipeline should not run.
+    # Benchmark finalize is skipped while bare-metal benchmarks are disabled.
+    # The release proceeds when the corresponding benchmark gate reports skip.
     if: |
       !cancelled() &&
       github.repository == 'nanvix/nanvix' &&

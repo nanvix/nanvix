@@ -23,10 +23,8 @@ outputs:
 runs:
   using: "composite"
   steps:
-    # Runner names are intentionally not part of selection: any appropriately provisioned runner
-    # with the platform and 'test' labels can join the fleet. A platform has few of them, and a
-    # workflow run keeps one busy for the whole of its tests, so a runner that is running a job is
-    # not used: the tests of another run do not queue behind it.
+    # Check for idle capacity without reserving a runner. GitHub can distribute the test jobs
+    # across all runners with the requested labels.
     - name: "Check Self-Hosted Test Runners"
       id: check
       uses: ./.github/actions/check-runners
