@@ -30,7 +30,9 @@ use self::windows as sys;
 pub(crate) use self::{
     lookup::Lookup,
     open::OpenOptions,
+    sys::same_name,
 };
+use crate::namespace::Namespace;
 use ::fs_core::path::{
     EntryKind,
     FinalComponent,
@@ -146,45 +148,7 @@ impl Sandbox {
         relative_path: &HostResolvedPath,
         last: Final,
     ) -> io::Result<Lookup<'_>> {
-        // Strip leading '/' — wire paths are relative to the mount point.
-        let cleaned = relative_path.as_str().trim_start_matches('/');
-        if last == Final::NoFollow {
-            // Check the raw final component before the walk consumes any parent components.
-            if let Some(last_component) = Path::new(cleaned).components().next_back()
-                && !matches!(last_component, Component::Normal(_))
-            {
-                return Err(ErrorKind::PermissionDenied.into());
-            }
-            return self.walk(cleaned, FinalComponent::LeaveUninspected);
-        }
-        match self.walk(cleaned, FinalComponent::FollowOrMissing) {
-            Ok(lookup) => {
-                if sys::names_directory(Path::new(cleaned))
-                    && lookup
-                        .kind()
-                        .is_some_and(|kind| kind != EntryKind::Directory)
-                {
-                    return Err(ErrorKind::NotADirectory.into());
-                }
-                Ok(lookup)
-            },
-            #[cfg(target_os = "linux")]
-            Err(error) if last == Final::FollowOrLink && error.kind() == ErrorKind::NotFound => {
-                self.walk(cleaned, FinalComponent::LeaveUninspected)
-            },
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Walks a host-relative path from the pinned root.
-    fn walk(&self, relative: &str, policy: FinalComponent) -> io::Result<Lookup<'_>> {
-        let mut walker: Walker<'_> = Walker::new(self, Path::new(relative))?;
-        walk(&mut walker, policy, MAX_SYMLINK_EXPANSIONS).map_err(|error| match error {
-            WalkError::Backend(error) => error,
-            WalkError::TooManySymlinks => too_many_links(),
-            WalkError::NotDirectory => ErrorKind::NotADirectory.into(),
-        })?;
-        Ok(walker.finish())
+        look_up(relative_path, last, |relative| Walker::new(self, relative))
     }
 
     /// Anchors a stored Windows target without consulting process-global per-drive cwd state.
@@ -303,6 +267,62 @@ fn too_many_links() -> io::Error {
     #[cfg(windows)]
     {
         io::Error::from_raw_os_error(ERROR_CANT_RESOLVE_FILENAME)
+    }
+}
+
+/// Looks up a checked host-relative path from the root of `namespace`, following its mount tree.
+///
+/// See [`Sandbox::lookup`], whose rules apply in each mount.
+pub(crate) fn look_up_in<'a>(
+    namespace: &'a Namespace,
+    relative_path: &HostResolvedPath,
+    last: Final,
+) -> io::Result<Lookup<'a>> {
+    look_up(relative_path, last, |relative| Walker::in_namespace(namespace, relative))
+}
+
+/// Looks up a checked host-relative path with the walks that `start` prepares.
+fn look_up<'a>(
+    relative_path: &HostResolvedPath,
+    last: Final,
+    start: impl Fn(&Path) -> io::Result<Walker<'a>>,
+) -> io::Result<Lookup<'a>> {
+    // Strip leading '/' — wire paths are relative to the mount point.
+    let cleaned: &str = relative_path.as_str().trim_start_matches('/');
+    let walk_with = |policy: FinalComponent| -> io::Result<Lookup<'a>> {
+        let mut walker: Walker<'a> = start(Path::new(cleaned))?;
+        walk(&mut walker, policy, MAX_SYMLINK_EXPANSIONS).map_err(|error| match error {
+            WalkError::Backend(error) => error,
+            WalkError::TooManySymlinks => too_many_links(),
+            WalkError::NotDirectory => ErrorKind::NotADirectory.into(),
+        })?;
+        walker.finish()
+    };
+    if last == Final::NoFollow {
+        // Check the raw final component before the walk consumes any parent components.
+        if let Some(last_component) = Path::new(cleaned).components().next_back()
+            && !matches!(last_component, Component::Normal(_))
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        return walk_with(FinalComponent::LeaveUninspected);
+    }
+    match walk_with(FinalComponent::FollowOrMissing) {
+        Ok(lookup) => {
+            if sys::names_directory(Path::new(cleaned))
+                && lookup
+                    .kind()
+                    .is_some_and(|kind| kind != EntryKind::Directory)
+            {
+                return Err(ErrorKind::NotADirectory.into());
+            }
+            Ok(lookup)
+        },
+        #[cfg(target_os = "linux")]
+        Err(error) if last == Final::FollowOrLink && error.kind() == ErrorKind::NotFound => {
+            walk_with(FinalComponent::LeaveUninspected)
+        },
+        Err(error) => Err(error),
     }
 }
 

@@ -13,7 +13,7 @@ fn nofollow_rejects_link_installed_after_preflight() {
         HostResolvedPath::from_wire(String::from("file")).expect("decode path");
     let flags: i32 = O_WRONLY | O_TRUNC | O_NOFOLLOW;
     let mut lookup: Lookup<'_> = handler
-        .sandbox
+        .namespace
         .lookup(&path, Final::NoFollow)
         .expect("preflight file");
     let resolved: PathBuf = lookup.path().expect("host path");
@@ -102,7 +102,7 @@ fn open_stays_in_the_directory_that_the_lookup_reached() {
         HostResolvedPath::from_wire(String::from("dir/file")).expect("decode path");
     // Hold the directory but not the file: Windows does not move a directory with open children.
     let mut lookup: Lookup<'_> = handler
-        .sandbox
+        .namespace
         .lookup(&path, Final::NoFollow)
         .expect("look up file");
     fs::rename(&dir, tmp.path().join("moved")).expect("move directory");

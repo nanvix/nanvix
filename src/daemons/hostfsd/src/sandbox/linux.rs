@@ -246,6 +246,11 @@ pub(super) fn same_component(expected: Component<'_>, actual: Component<'_>) -> 
     expected == actual
 }
 
+/// Whether two names of entries of a directory name the same entry: their bytes are the same.
+pub(crate) fn same_name(name: &OsStr, other: &OsStr) -> bool {
+    name == other
+}
+
 /// Converts a single path component to a C string for a lookup relative to a directory.
 fn entry_name(name: &OsStr) -> io::Result<CString> {
     // The walk passes single names only; anything else would let the kernel resolve a path.

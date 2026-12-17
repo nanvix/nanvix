@@ -20,6 +20,7 @@
 mod fd_table;
 mod handler;
 mod mount;
+mod namespace;
 mod sandbox;
 mod statvfs;
 

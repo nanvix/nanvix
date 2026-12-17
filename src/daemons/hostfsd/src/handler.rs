@@ -11,11 +11,15 @@ use crate::{
         FdEntry,
         FdTable,
     },
+    mount::{
+        HostMount,
+        MountAccess,
+    },
+    namespace::Namespace,
     sandbox::{
         Final,
         Lookup,
         OpenOptions,
-        Sandbox,
     },
     statvfs::{
         self,
@@ -245,10 +249,10 @@ fn open_regular_file(lookup: &mut Lookup<'_>, mode: u32, flags: i32) -> io::Resu
 
 /// The host filesystem request handler.
 ///
-/// Holds the sandbox (root directory constraint) and the remote FD table.
+/// Holds the namespace of the host mounts and the remote FD table.
 pub struct HostFsHandler {
-    /// Path sandbox for security.
-    sandbox: Sandbox,
+    /// Namespace of the host mounts, each of which confines its paths to its root.
+    namespace: Namespace,
     /// Remote file descriptor table.
     fd_table: FdTable,
     /// Assembler for multi-part request messages.
@@ -276,7 +280,7 @@ impl HostFsHandler {
         // A trailing separator, "." or ".." requires traversal, even with O_NOFOLLOW.
         if (flags & O_NOFOLLOW == 0 && !exclusive) || matches!(final_name, "" | "." | "..") {
             let mut lookup: Lookup<'_> = self
-                .sandbox
+                .namespace
                 .lookup(path, Final::Follow)
                 .map_err(|error| io_error_to_code(&error))?;
             if matches!(final_name, "" | "." | "..")
@@ -291,7 +295,7 @@ impl HostFsHandler {
             return Ok(lookup);
         }
         let mut lookup: Lookup<'_> = self
-            .sandbox
+            .namespace
             .lookup(path, Final::NoFollow)
             .map_err(|error| io_error_to_code(&error))?;
         match lookup.inspect() {
@@ -303,12 +307,14 @@ impl HostFsHandler {
         Ok(lookup)
     }
 
-    /// Creates a new handler with the given root directory.
+    /// Creates a new handler that serves `root` at the hostfs mount point, read-write.
     ///
     /// Returns an error if the root directory does not exist or is not a directory.
     pub fn new(root: PathBuf) -> std::io::Result<Self> {
+        let mount: HostMount = HostMount::new(MountAccess::ReadWrite, root, HOSTFS_MOUNT_PATH)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         Ok(Self {
-            sandbox: Sandbox::new(root)?,
+            namespace: Namespace::new(vec![mount])?,
             fd_table: FdTable::new(),
             assembler: HostFsAssembler::new(),
             extra_responses: std::collections::VecDeque::new(),
@@ -787,7 +793,7 @@ impl HostFsHandler {
         else {
             return;
         };
-        let from: Lookup<'_> = match self.sandbox.lookup(&old_relative, Final::FollowOrLink) {
+        let from: Lookup<'_> = match self.namespace.lookup(&old_relative, Final::FollowOrLink) {
             Ok(from) => from,
             Err(error) => {
                 set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
@@ -802,7 +808,7 @@ impl HostFsHandler {
         };
 
         let result: io::Result<()> = self
-            .sandbox
+            .namespace
             .lookup(&new_relative, Final::FollowOrLink)
             .and_then(|mut to| from.rename(&mut to));
         match result {
@@ -854,8 +860,8 @@ impl HostFsHandler {
         } else {
             Final::NoFollow
         };
-        let result: io::Result<()> = self.sandbox.lookup(&old_relative, last).and_then(|from| {
-            let to: Lookup<'_> = self.sandbox.lookup(&new_relative, Final::NoFollow)?;
+        let result: io::Result<()> = self.namespace.lookup(&old_relative, last).and_then(|from| {
+            let to: Lookup<'_> = self.namespace.lookup(&new_relative, Final::NoFollow)?;
             from.link(&to)
         });
         match result {
@@ -888,7 +894,7 @@ impl HostFsHandler {
         };
 
         let result: io::Result<()> = self
-            .sandbox
+            .namespace
             .lookup(&path, Final::NoFollow)
             .and_then(|lookup| lookup.unlink());
         match result {
@@ -916,7 +922,7 @@ impl HostFsHandler {
         };
 
         let result: io::Result<()> =
-            self.sandbox
+            self.namespace
                 .lookup(&path, Final::FollowOrLink)
                 .and_then(|mut lookup| {
                     lookup.create_dir(req.mode)?;
@@ -950,7 +956,7 @@ impl HostFsHandler {
         };
 
         let result: io::Result<()> = self
-            .sandbox
+            .namespace
             .lookup(&path, Final::FollowOrLink)
             .and_then(|lookup| lookup.remove_dir());
         match result {
@@ -997,7 +1003,7 @@ impl HostFsHandler {
         };
 
         let result: io::Result<()> = self
-            .sandbox
+            .namespace
             .lookup(&path, Final::NoFollow)
             .and_then(|lookup| lookup.symlink(OsStr::new(&req.target)));
         match result {
@@ -1080,7 +1086,7 @@ impl HostFsHandler {
         } else {
             Final::Follow
         };
-        let lookup: io::Result<Lookup<'_>> = self.sandbox.lookup(&path, last);
+        let lookup: io::Result<Lookup<'_>> = self.namespace.lookup(&path, last);
         #[cfg(unix)]
         let result: io::Result<()> = {
             let owner: Option<u32> = (req.owner != u32::MAX).then_some(req.owner);
@@ -1120,7 +1126,7 @@ impl HostFsHandler {
         } else {
             Final::Follow
         };
-        let mut lookup: Lookup<'_> = match self.sandbox.lookup(&path, last) {
+        let mut lookup: Lookup<'_> = match self.namespace.lookup(&path, last) {
             Ok(lookup) => lookup,
             Err(error) => {
                 set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
@@ -1167,7 +1173,7 @@ impl HostFsHandler {
         } else {
             Final::Follow
         };
-        let mut lookup: Lookup<'_> = match self.sandbox.lookup(&path, last) {
+        let mut lookup: Lookup<'_> = match self.namespace.lookup(&path, last) {
             Ok(lookup) => lookup,
             Err(error) => {
                 set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
@@ -1297,7 +1303,7 @@ impl HostFsHandler {
             Final::Follow
         };
         let metadata = match self
-            .sandbox
+            .namespace
             .lookup(&path, last)
             .and_then(|mut lookup| lookup.metadata())
         {
@@ -1459,7 +1465,7 @@ impl HostFsHandler {
         // Read the link itself, as POSIX readlink requires: ENOENT for a missing entry and
         // EINVAL for an entry that is not a symbolic link.
         let target: io::Result<PathBuf> = self
-            .sandbox
+            .namespace
             .lookup(path, Final::NoFollow)
             .and_then(|mut lookup| lookup.read_link());
         match target {
@@ -1597,7 +1603,7 @@ impl HostFsHandler {
         set_kind(response, SystemCallMessageKind::HostFsLstatResponse as u16);
 
         let metadata: io::Result<fs::Metadata> = self
-            .sandbox
+            .namespace
             .lookup(path, Final::NoFollow)
             .and_then(|mut lookup| lookup.metadata());
         match metadata {
@@ -1646,7 +1652,7 @@ impl HostFsHandler {
         set_kind(response, SystemCallMessageKind::HostFsPathStatResponse as u16);
 
         let metadata: io::Result<fs::Metadata> = self
-            .sandbox
+            .namespace
             .lookup(path, Final::Follow)
             .and_then(|mut lookup| lookup.metadata());
         match metadata {
@@ -2082,7 +2088,7 @@ impl HostFsHandler {
     /// directory, which the sandbox does not check on Windows.
     fn path_statvfs(&self, path: &HostResolvedPath) -> Result<HostStatVfs, i32> {
         let code = |error: io::Error| io_error_to_code(&error);
-        let mut lookup = self.sandbox.lookup(path, Final::Follow).map_err(code)?;
+        let mut lookup = self.namespace.lookup(path, Final::Follow).map_err(code)?;
         let metadata: fs::Metadata = lookup.metadata().map_err(code)?;
         let final_name: &str = path.as_str().rsplit('/').next().unwrap_or("");
         if matches!(final_name, "" | "." | "..") && !metadata.is_dir() {
@@ -2284,7 +2290,7 @@ impl HostFsHandler {
         };
 
         let result: io::Result<()> = self
-            .sandbox
+            .namespace
             .lookup(&path, Final::FollowOrLink)
             .and_then(|mut lookup| lookup.create_dir(0o777));
         match result {
@@ -2318,7 +2324,7 @@ impl HostFsHandler {
         };
 
         let result: io::Result<()> = self
-            .sandbox
+            .namespace
             .lookup(&path, Final::FollowOrLink)
             .and_then(|lookup| lookup.remove_dir());
         match result {
@@ -2351,7 +2357,7 @@ impl HostFsHandler {
         };
 
         let result: io::Result<()> = self
-            .sandbox
+            .namespace
             .lookup(&path, Final::NoFollow)
             .and_then(|lookup| lookup.unlink());
         match result {
@@ -2403,10 +2409,11 @@ impl HostFsHandler {
             };
 
         let result: io::Result<()> = self
-            .sandbox
+            .namespace
             .lookup(&old_relative, Final::FollowOrLink)
             .and_then(|from| {
-                let mut to: Lookup<'_> = self.sandbox.lookup(&new_relative, Final::FollowOrLink)?;
+                let mut to: Lookup<'_> =
+                    self.namespace.lookup(&new_relative, Final::FollowOrLink)?;
                 from.rename(&mut to)
             });
         match result {

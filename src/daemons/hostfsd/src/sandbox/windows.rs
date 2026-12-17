@@ -846,7 +846,7 @@ fn same_prefix(expected: Prefix<'_>, actual: Prefix<'_>) -> bool {
 }
 
 /// Compares file names as the file system does, ignoring case.
-fn same_name(expected: &OsStr, actual: &OsStr) -> bool {
+pub(crate) fn same_name(expected: &OsStr, actual: &OsStr) -> bool {
     let expected: Vec<u16> = expected.encode_wide().collect();
     let actual: Vec<u16> = actual.encode_wide().collect();
     let (Ok(expected_length), Ok(actual_length)) =

@@ -9,10 +9,11 @@ use super::{
     walk::Walker,
 };
 use super::{
-    Sandbox,
     sys,
     walk::{
         Entry,
+        Frame,
+        HostDir,
         kind,
     },
 };
@@ -49,24 +50,46 @@ use ::std::{
 /// Operations act on the entry relative to the handle of its directory. That directory stays the
 /// one that the lookup reached, even if it or one of its ancestors is renamed or replaced with a
 /// link in the meantime.
+///
+/// The final entry is never the root of a mount or a synthetic directory: the lookup then names
+/// that directory itself. It may be a directory of a mount that is a node of the mount tree.
 pub(crate) struct Lookup<'a> {
-    /// The sandbox that the lookup started from.
-    pub(super) sandbox: &'a Sandbox,
-    /// Directories entered below the root, innermost last.
-    pub(super) dirs: Vec<File>,
-    /// The path of the innermost directory, relative to the root.
-    pub(super) path: PathBuf,
+    /// Directories that the lookup entered, innermost last.
+    pub(super) frames: Vec<Frame<'a>>,
     /// The final entry, or `None` when the path names the innermost directory itself.
     pub(super) entry: Option<Entry>,
 }
 
 impl Lookup<'_> {
-    /// Returns the directory that holds the final entry, or that the path names.
-    pub(crate) fn dir(&self) -> &File {
-        self.dirs.last().unwrap_or(&self.sandbox.dir)
+    /// Returns the innermost directory.
+    fn top(&self) -> &Frame<'_> {
+        // A lookup always holds the directory that its walk started from.
+        &self.frames[self.frames.len() - 1]
     }
 
-    /// Returns the name of the final entry, or `None` when the path names [`Self::dir`] itself.
+    /// Returns the host directory that holds the final entry, or that the path names, or `None` if
+    /// it is a synthetic directory.
+    fn host(&self) -> Option<&HostDir<'_>> {
+        self.top().host.as_ref()
+    }
+
+    /// Returns the directory that holds the final entry, which must exist: a synthetic directory
+    /// holds no entry other than the nodes below it, which the lookup entered.
+    pub(super) fn existing_dir(&self) -> io::Result<&File> {
+        self.host()
+            .map(HostDir::handle)
+            .ok_or_else(|| ErrorKind::NotFound.into())
+    }
+
+    /// Returns the directory in which to create the final entry, which the guest cannot do in a
+    /// synthetic directory.
+    pub(super) fn creating_dir(&self) -> io::Result<&File> {
+        self.host()
+            .map(HostDir::handle)
+            .ok_or_else(|| ErrorKind::ReadOnlyFilesystem.into())
+    }
+
+    /// Returns the name of the final entry, or `None` when the path names the directory itself.
     pub(crate) fn name(&self) -> Option<&OsStr> {
         self.entry.as_ref().map(|entry| entry.name.as_os_str())
     }
@@ -79,10 +102,18 @@ impl Lookup<'_> {
             .map_or(Some(EntryKind::Directory), |entry| entry.kind)
     }
 
-    /// Returns the host path of the final entry, from the current path of the pinned root.
+    /// Returns the host path of the final entry, from the current path of the pinned root of its
+    /// sandbox.
     pub(crate) fn path(&self) -> io::Result<PathBuf> {
-        let mut path: PathBuf = sys::current_path(&self.sandbox.dir)?;
-        path.extend(&self.path);
+        let host: &HostDir<'_> = self.host().ok_or(ErrorKind::NotFound)?;
+        // The directories of a sandbox are the innermost ones of the lookup, down to its root.
+        let root: usize = self
+            .frames
+            .iter()
+            .rposition(|frame| frame.host.as_ref().is_some_and(HostDir::is_root))
+            .ok_or(ErrorKind::NotFound)?;
+        let mut path: PathBuf = sys::current_path(&host.sandbox.dir)?;
+        path.extend(self.frames[root + 1..].iter().map(|frame| &frame.name));
         if let Some(entry) = &self.entry {
             path.push(&entry.name);
         }
@@ -95,12 +126,15 @@ impl Lookup<'_> {
     ///
     /// The kind of the entry, or `None` if it does not exist, or if the lookup found it missing.
     pub(crate) fn inspect(&mut self) -> io::Result<Option<EntryKind>> {
-        let dir: &File = self.dirs.last().unwrap_or(&self.sandbox.dir);
+        let dir: Option<&File> = self.frames[self.frames.len() - 1]
+            .host
+            .as_ref()
+            .map(HostDir::handle);
         let Some(entry) = self.entry.as_mut() else {
             return Ok(Some(EntryKind::Directory));
         };
         if entry.file.is_none() && !entry.missing {
-            let file: File = match sys::open_entry(dir, &entry.name) {
+            let file: File = match sys::open_entry(dir.ok_or(ErrorKind::NotFound)?, &entry.name) {
                 Ok(file) => file,
                 Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
                 Err(error) => return Err(error),
@@ -111,14 +145,15 @@ impl Lookup<'_> {
         Ok(entry.kind)
     }
 
-    /// Returns a handle to the final entry itself, or `None` if the entry does not exist.
+    /// Returns a handle to the final entry itself, or `None` if the entry does not exist. A
+    /// synthetic directory has no handle: it fails with a read-only file system error.
     pub(crate) fn handle(&mut self) -> io::Result<Option<&File>> {
         if self.inspect()?.is_none() {
             return Ok(None);
         }
         Ok(match &self.entry {
             Some(entry) => entry.file.as_ref(),
-            None => Some(self.dir()),
+            None => Some(self.host().ok_or(ErrorKind::ReadOnlyFilesystem)?.handle()),
         })
     }
 
@@ -139,15 +174,16 @@ impl Lookup<'_> {
         }
     }
 
-    /// Returns the name of the final entry, or fails with `error` when the path names
-    /// [`Self::dir`] itself, which operations on entries neither create, remove, nor rename.
+    /// Returns the name of the final entry, or fails with `error` when the path names the
+    /// innermost directory itself, which operations on entries neither create, remove, nor rename.
     fn entry_name(&self, error: ErrorKind) -> io::Result<&OsStr> {
         self.name().ok_or_else(|| error.into())
     }
 
     /// Creates the final entry as a directory with `mode`, before the umask (Linux only).
     pub(crate) fn create_dir(&mut self, mode: u32) -> io::Result<()> {
-        sys::create_dir(self.dir(), self.entry_name(ErrorKind::AlreadyExists)?, mode)?;
+        let name: &OsStr = self.entry_name(ErrorKind::AlreadyExists)?;
+        sys::create_dir(self.creating_dir()?, name, mode)?;
         // The entry is the new directory now, even if the lookup found it missing, or found an
         // entry that a host process has moved away since: inspect it again.
         if let Some(entry) = self.entry.as_mut() {
@@ -160,35 +196,42 @@ impl Lookup<'_> {
 
     /// Removes the final entry itself, which must not be a directory.
     pub(crate) fn unlink(&self) -> io::Result<()> {
-        sys::unlink(self.dir(), self.entry_name(ErrorKind::PermissionDenied)?)
+        let name: &OsStr = self.entry_name(ErrorKind::PermissionDenied)?;
+        sys::unlink(self.existing_dir()?, name)
     }
 
     /// Removes the final entry itself, which must be an empty directory.
     pub(crate) fn remove_dir(&self) -> io::Result<()> {
-        sys::remove_dir(self.dir(), self.entry_name(ErrorKind::PermissionDenied)?)
+        let name: &OsStr = self.entry_name(ErrorKind::PermissionDenied)?;
+        sys::remove_dir(self.existing_dir()?, name)
     }
 
     /// Renames the final entry itself to the final entry of `to`, which it replaces if it exists.
     pub(crate) fn rename(&self, to: &mut Lookup<'_>) -> io::Result<()> {
         let from: &OsStr = self.entry_name(ErrorKind::PermissionDenied)?;
+        let from_dir: &File = self.existing_dir()?;
         // Do not keep the entry that the rename replaces open.
         if let Some(entry) = to.entry.as_mut() {
             entry.file = None;
         }
-        sys::rename(self.dir(), from, to.dir(), to.entry_name(ErrorKind::PermissionDenied)?)
+        let name: &OsStr = to.entry_name(ErrorKind::PermissionDenied)?;
+        sys::rename(from_dir, from, to.creating_dir()?, name)
     }
 
     /// Creates the final entry of `to` as a hard link to the final entry itself.
     pub(crate) fn link(&self, to: &Lookup<'_>) -> io::Result<()> {
         let from: &OsStr = self.entry_name(ErrorKind::PermissionDenied)?;
-        sys::link(self.dir(), from, to.dir(), to.entry_name(ErrorKind::AlreadyExists)?)
+        let from_dir: &File = self.existing_dir()?;
+        let name: &OsStr = to.entry_name(ErrorKind::AlreadyExists)?;
+        sys::link(from_dir, from, to.creating_dir()?, name)
     }
 
     /// Creates the final entry as a symbolic link to `target`, which is stored verbatim.
     pub(crate) fn symlink(&self, target: &OsStr) -> io::Result<()> {
         let name: &OsStr = self.entry_name(ErrorKind::AlreadyExists)?;
+        let dir: &File = self.creating_dir()?;
         #[cfg(target_os = "linux")]
-        return sys::symlink(target, self.dir(), name);
+        return sys::symlink(target, dir, name);
         #[cfg(windows)]
         {
             // Windows links are typed: a link is a directory link if it leads to a directory
@@ -196,19 +239,20 @@ impl Lookup<'_> {
             let full: Option<OsString> = sys::full_target(target)?;
             let directory: bool =
                 self.target_kind(target, full.as_deref()) == Some(EntryKind::Directory);
-            sys::symlink(target, full.as_deref(), directory, self.dir(), name)
+            sys::symlink(target, full.as_deref(), directory, dir, name)
         }
     }
 
-    /// Returns the kind of the entry within the root that a link to `target` in [`Self::dir`]
-    /// leads to as Windows follows it, or `None` if it leads to no entry there: to `full`, the full
-    /// path that the link stores for an absolute target, and through relative or rooted targets, of
-    /// this link and of those on the way, whose `..` components Windows applies lexically.
+    /// Returns the kind of the entry within the root that a link to `target` in the innermost
+    /// directory leads to as Windows follows it, or `None` if it leads to no entry there: to
+    /// `full`, the full path that the link stores for an absolute target, and through relative or
+    /// rooted targets, of this link and of those on the way, whose `..` components Windows applies
+    /// lexically.
     #[cfg(windows)]
     fn target_kind(&self, target: &OsStr, full: Option<&OsStr>) -> Option<EntryKind> {
         let mut walker: Walker<'_> = Walker::at(self, Path::new(full.unwrap_or(target))).ok()?;
         walk(&mut walker, FinalComponent::FollowExisting, MAX_SYMLINK_EXPANSIONS).ok()?;
-        walker.finish().kind()
+        walker.finish().ok()?.kind()
     }
 
     /// Sets the permissions of the final entry, which must not be a link on Linux.
