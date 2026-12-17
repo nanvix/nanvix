@@ -117,6 +117,16 @@ endif
 	@$(RM_CMD) -rf $(BINARIES_DIR)/mount-bench-data
 	@mkdir -p $(BINARIES_DIR)/mount-bench-data
 	@dd if=/dev/zero bs=4096 count=1 2>/dev/null | tr '\0' '\253' > $(BINARIES_DIR)/mount-bench-data/bench-4k.bin
+# Reset the host directories that test-rust-host-mounts mounts similarly (see its src/main.rs).
+	@$(RM_CMD) -rf $(BINARIES_DIR)/host-mounts-root $(BINARIES_DIR)/host-mounts-ro \
+		$(BINARIES_DIR)/host-mounts-rw
+	@mkdir -p $(BINARIES_DIR)/host-mounts-root/ro $(BINARIES_DIR)/host-mounts-ro/dir \
+		$(BINARIES_DIR)/host-mounts-rw
+	@printf 'root' > $(BINARIES_DIR)/host-mounts-root/same.txt
+	@printf 'shadowed' > $(BINARIES_DIR)/host-mounts-root/ro/shadowed.txt
+	@printf 'ro' > $(BINARIES_DIR)/host-mounts-ro/same.txt
+	@printf 'inner' > $(BINARIES_DIR)/host-mounts-ro/dir/inner.txt
+	@printf 'rw' > $(BINARIES_DIR)/host-mounts-rw/same.txt
 
 check-guest-binaries:
 ifneq ($(_GUEST_BINS_COMMON_PKGS),)

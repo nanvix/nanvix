@@ -31,7 +31,7 @@ directory. Pass `-bin-dir <dir>` to load it from a different directory.
   - [Building a Nanvix OCI image](#building-a-nanvix-oci-image)
   - [Importing and running with `ctr`](#importing-and-running-with-ctr)
   - [Enabling Host Networking](#enabling-host-networking)
-  - [Mounting a Host Directory](#mounting-a-host-directory)
+  - [Mounting Host Directories](#mounting-host-directories)
   - [Passing Kernel Arguments](#passing-kernel-arguments)
 - [HTTP Mode](#http-mode)
   - [Starting the Server](#starting-the-server)
@@ -201,7 +201,7 @@ To permit only a proxy that listens on TCP port 8080 of the host:
 While any filter is active, sockets other than IPv4 ones (for example, IPv6 and `AF_UNIX` sockets),
 non-IPv4 destinations, and `0.0.0.0` are denied: name the destination instead, such as `127.0.0.1`.
 
-### Mounting a Host Directory
+### Mounting Host Directories
 
 To make a host directory accessible to the guest at `/mnt`, use the `-mount` flag:
 
@@ -210,6 +210,23 @@ To make a host directory accessible to the guest at `/mnt`, use the `-mount` fla
 ```
 
 The guest can then read and write files under `/mnt/` which map to the host directory.
+
+To mount several host directories, each read-only (`ro`) or read-write (`rw`), at `/mnt` or at
+directories beneath it, repeat the `-host-mount <rw|ro> <host-dir> <guest-dir>` option. `-mount
+<host-dir>` is a shorthand for `-host-mount rw <host-dir> /mnt`, and the two options combine:
+
+```bash
+./bin/nanvixd.elf \
+    -host-mount ro /path/to/datasets /mnt/datasets \
+    -host-mount rw /path/to/output /mnt/output \
+    -console-file /dev/stdout -- ./bin/test-rust-file.elf
+```
+
+A guest path belongs to the mount with the longest guest directory that holds it. Every change to a
+read-only mount fails with `EROFS`, whatever the permissions of the host directory, and a rename or
+a link between two mounts fails with `EXDEV`. The directories between `/mnt` and a guest directory
+that no host mount provides, such as `/mnt` itself in the example above, are read-only and list only
+the mounts beneath them. No two host mounts may share a guest directory.
 See [host-mount.md](host-mount.md) for the design and protocol details.
 
 ### Passing Kernel Arguments
@@ -497,6 +514,7 @@ replaced by underscores. Every key is optional:
 | `log_to_stdout`         | Boolean          | `-log-to-stdout`                                               |
 | `snapshot`              | String (path)    | `-snapshot <path>`                                             |
 | `mount`                 | String (path)    | `-mount <host-dir>`                                            |
+| `host_mounts`           | Array of tables  | `-host-mount`, once per entry (see below)                      |
 | `kernel_args`           | String           | `-kernel-args <args>`                                          |
 | `gdb_port`              | Integer          | `-gdb-port <port>` (builds with the `gdb` feature)             |
 | `allow_host_networking` | Boolean          | `-allow-host-networking`                                       |
@@ -516,6 +534,16 @@ allow_hosts = ["10.0.0.0/8"]
 block_hosts = ["10.0.0.1"]
 ```
 
+Each entry of `host_mounts` is a table with the `access` (`"ro"` or `"rw"`), the `host_dir`, and
+the `guest_dir` of a host mount, for example:
+
+```toml
+host_mounts = [
+    { access = "ro", host_dir = "datasets", guest_dir = "/mnt/datasets" },
+    { access = "rw", host_dir = "/srv/output", guest_dir = "/mnt/output" },
+]
+```
+
 `nanvixd` checks the whole file at startup. It fails with an error that names the file if the file
 is not valid TOML, has an unknown key or a value of the wrong type, or sets an invalid option, such
 as a snapshot that does not exist. Relative paths are resolved against the directory that contains
@@ -529,6 +557,9 @@ shared file for each run:
   `-log-to-stdout` overrides a `log_dir` that the file sets.
 - Host rules accumulate: the `allow_hosts` and `block_hosts` rules of the file apply together with
   the `-allow-host` and `-block-host` rules given on the command line.
+- Host mounts accumulate as well: the `host_mounts` of the file apply together with the
+  `-host-mount` options given on the command line. `-mount` is one option though, which overrides
+  the `mount` key of the file.
 - Flags that the file turns on, such as `allow_host_networking`, cannot be turned off on the
   command line.
 
