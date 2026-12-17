@@ -19,6 +19,16 @@ fn wire_path(path: &str) -> HostResolvedPath {
     HostResolvedPath::from_wire(path.to_owned()).expect("valid test path")
 }
 
+/// Resolves `path` with or without following its final component.
+#[cfg(windows)]
+fn candidate(sandbox: &Sandbox, path: &str, follow: bool) -> io::Result<PathBuf> {
+    if follow {
+        sandbox.resolve(&wire_path(path))
+    } else {
+        sandbox.resolve_nofollow(&wire_path(path))
+    }
+}
+
 /// Creates a file symlink in a cross-platform way.
 ///
 /// On Unix uses `std::os::unix::fs::symlink`. On Windows uses
@@ -359,8 +369,7 @@ fn windows_final_entry_policies() {
         );
         for follow in [false, true] {
             assert_eq!(
-                sandbox
-                    .candidate(&format!("{name}/new"), follow)
+                candidate(&sandbox, &format!("{name}/new"), follow)
                     .expect_err("ancestor must exist")
                     .kind(),
                 ErrorKind::NotFound
@@ -428,8 +437,7 @@ fn windows_target_parsing_keeps_native_trailing_syntax_policy() {
         );
         for follow in [false, true] {
             assert_eq!(
-                sandbox
-                    .candidate(&format!("{name}/child"), follow)
+                candidate(&sandbox, &format!("{name}/child"), follow)
                     .expect_err("a real suffix still requires a directory")
                     .kind(),
                 ErrorKind::NotADirectory
@@ -466,7 +474,7 @@ fn windows_symlink_target_preserves_non_unicode_name() {
 
 #[cfg(windows)]
 #[test]
-fn windows_unavailable_target_root_requires_directory_before_suffix() {
+fn windows_target_on_another_volume_is_rejected_without_probing() {
     if !symlinks_supported() {
         return;
     }
@@ -480,11 +488,10 @@ fn windows_unavailable_target_root_requires_directory_before_suffix() {
         symlink_dir(Path::new(&target), &sandbox.root().join(name)).expect("unavailable target");
         for follow in [false, true] {
             assert_eq!(
-                sandbox
-                    .candidate(&format!("{name}/child"), follow)
-                    .expect_err("target root must be a directory before the suffix")
+                candidate(&sandbox, &format!("{name}/child"), follow)
+                    .expect_err("an outside target is rejected before its volume is inspected")
                     .kind(),
-                ErrorKind::NotADirectory,
+                ErrorKind::PermissionDenied,
                 "target={target:?}, follow={follow}"
             );
         }

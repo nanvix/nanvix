@@ -1,0 +1,137 @@
+// Copyright(c) The Maintainers of Nanvix.
+// Licensed under the MIT License.
+
+//! Linux lookups relative to pinned directory descriptors.
+
+use ::std::{
+    ffi::{
+        CString,
+        OsStr,
+        OsString,
+    },
+    fs::{
+        self,
+        File,
+    },
+    io::{
+        self,
+        ErrorKind,
+    },
+    os::{
+        fd::{
+            AsRawFd,
+            FromRawFd,
+        },
+        unix::{
+            ffi::{
+                OsStrExt,
+                OsStringExt,
+            },
+            fs::MetadataExt,
+        },
+    },
+    path::{
+        Component,
+        Path,
+        PathBuf,
+    },
+};
+
+/// Opens the root directory as a path descriptor that later lookups start from, which needs search
+/// permission on the directory only.
+pub(super) fn open_root(path: &Path) -> io::Result<File> {
+    let path: CString = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+    // Not with `OpenOptions`, which drops `O_PATH` with musl, whose `O_ACCMODE` includes it.
+    // SAFETY: `path` is NUL-terminated.
+    let fd: libc::c_int =
+        unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded, so `fd` is a new descriptor that the `File` now owns.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Returns the current path of the directory that `dir` refers to, which follows it if it moves.
+///
+/// Fails if the directory was removed: `/proc` then reports a name that leads to no directory, or
+/// to another one. A removed directory never gets a link again, so checking after the read suffices.
+pub(super) fn current_path(dir: &File) -> io::Result<PathBuf> {
+    let path: PathBuf = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+    if dir.metadata()?.nlink() == 0 {
+        return Err(ErrorKind::NotFound.into());
+    }
+    Ok(path)
+}
+
+/// Opens the entry `name` of `dir` without following it, so a link yields the link itself.
+pub(super) fn open_entry(dir: &File, name: &OsStr) -> io::Result<File> {
+    let name: CString = entry_name(name)?;
+    // SAFETY: `name` is NUL-terminated and `dir` is an open descriptor. `name` is a single
+    // component, so the kernel follows no link and resolves no `..` on the way.
+    let fd: libc::c_int = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat()` returned a new descriptor, and ownership moves to the `File`.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Checks that names may be looked up in `dir`, which needs search permission on it: the kernel
+/// checks it to look `.` up there, but not to open `dir` itself as a path descriptor.
+pub(super) fn search(dir: &File) -> io::Result<()> {
+    // SAFETY: the name is NUL-terminated, and `dir` is an open descriptor.
+    let fd: libc::c_int =
+        unsafe { libc::openat(dir.as_raw_fd(), c".".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat()` returned a new descriptor, which the `File` closes.
+    drop(unsafe { File::from_raw_fd(fd) });
+    Ok(())
+}
+
+/// Reads the target of a symbolic link that [`open_entry`] opened.
+pub(super) fn read_link(link: &File) -> io::Result<PathBuf> {
+    // A target is shorter than `PATH_MAX`, so a full buffer means that it was truncated.
+    let mut target: Vec<u8> = vec![0; libc::PATH_MAX as usize];
+    // SAFETY: the buffer is valid for its length, and the empty path makes `readlinkat()` read
+    // the link that the descriptor itself refers to.
+    let length: isize = unsafe {
+        libc::readlinkat(link.as_raw_fd(), c"".as_ptr(), target.as_mut_ptr().cast(), target.len())
+    };
+    let length: usize = usize::try_from(length).map_err(|_| io::Error::last_os_error())?;
+    if length == target.len() {
+        return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+    }
+    target.truncate(length);
+    Ok(PathBuf::from(OsString::from_vec(target)))
+}
+
+/// Whether a trailing separator or `/.` requires `path` to name a directory, as for the kernel.
+pub(super) fn names_directory(path: &Path) -> bool {
+    let bytes: &[u8] = path.as_os_str().as_bytes();
+    bytes.ends_with(b"/") || bytes.ends_with(b"/.")
+}
+
+/// Whether two components of absolute paths are spelled alike, byte for byte. `..`, which the
+/// configured root path may keep, matches only itself, and is never looked up on the host.
+pub(super) fn same_component(expected: Component<'_>, actual: Component<'_>) -> bool {
+    expected == actual
+}
+
+/// Converts a single path component to a C string for a lookup relative to a directory.
+fn entry_name(name: &OsStr) -> io::Result<CString> {
+    // The walk passes single names only; anything else would let the kernel resolve a path.
+    if name.as_bytes().contains(&b'/') || name == "." || name == ".." {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    CString::new(name.as_bytes()).map_err(|_| ErrorKind::InvalidInput.into())
+}
