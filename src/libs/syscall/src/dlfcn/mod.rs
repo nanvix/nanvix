@@ -25,6 +25,13 @@ cfg_if::cfg_if! {
     }
 }
 
+// The relocation arithmetic of the i386 loader issues no kernel calls, so it is host-testable.
+#[cfg(any(
+    all(feature = "syscall", feature = "dlfcn", not(target_arch = "x86_64")),
+    test
+))]
+mod relocation;
+
 //==================================================================================================
 // Exports
 //==================================================================================================

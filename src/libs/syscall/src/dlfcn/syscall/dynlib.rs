@@ -1881,20 +1881,9 @@ impl DynamicLibrary {
     unsafe fn resolve_r_386_pc32(mut storage_unit: UnalignedPointer<u32>, symbol_value: u32) {
         let symbol_addend: i32 = storage_unit.read_unaligned() as i32;
         let relocation_offset: u32 = storage_unit.as_ptr() as u32;
-        // ELF arithmetic (System V ABI): `S + A - P` is performed with
-        // wrapping 32-bit semantics.  Use `wrapping_add_signed` instead of
-        // `strict_add_signed` so that the loader does not panic when
-        // resolving a weak undefined symbol (`S == 0`) against a negative
-        // addend, which is legal per spec.
-        let tmp: u32 = symbol_value.wrapping_add_signed(symbol_addend);
-
-        let final_value: i32 = if tmp > relocation_offset {
-            (tmp - relocation_offset) as i32
-        } else {
-            -((relocation_offset - tmp) as i32)
-        };
-
-        storage_unit.write_unaligned(final_value as u32);
+        let final_value: u32 =
+            crate::dlfcn::relocation::r_386_pc32(symbol_value, symbol_addend, relocation_offset);
+        storage_unit.write_unaligned(final_value);
     }
 
     /// Resolves the relocations of an x86-64 (RELA) dynamic object. Mirrors the i386 REL path but
