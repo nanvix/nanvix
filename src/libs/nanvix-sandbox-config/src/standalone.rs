@@ -13,6 +13,7 @@
 
 use crate::{
     HostFilter,
+    HostMount,
     NetworkingMode,
 };
 
@@ -38,8 +39,8 @@ pub struct StandaloneConfig {
     console_file: Option<String>,
     /// Optional snapshot path for restoring VM state instead of cold-booting.
     snapshot_path: Option<String>,
-    /// Optional host directory to mount on the guest.
-    mount_directory: Option<String>,
+    /// Host directories that the guest sees at directories of the hostfs mount point.
+    host_mounts: Vec<HostMount>,
     /// Optional kernel arguments written to guest control registers.
     kernel_args: Option<String>,
     /// Networking mode (disabled or enabled).
@@ -79,7 +80,8 @@ impl StandaloneConfig {
     /// - `ramfs_filename`: Optional path to a RAM filesystem image.
     /// - `console_file`: Optional file path for guest stderr capture.
     /// - `snapshot_path`: Optional snapshot path for restoring VM state instead of cold-booting.
-    /// - `mount_directory`: Optional host directory to mount on the guest.
+    /// - `host_mounts`: Host directories that the guest sees at distinct directories of the hostfs
+    ///   mount point.
     /// - `kernel_args`: Optional kernel arguments written to guest control registers.
     /// - `networking_mode`: Networking mode for host networking.
     /// - `host_filter`: Host egress filter applied to guest connections.
@@ -91,7 +93,7 @@ impl StandaloneConfig {
         ramfs_filename: Option<String>,
         console_file: Option<String>,
         snapshot_path: Option<String>,
-        mount_directory: Option<String>,
+        host_mounts: Vec<HostMount>,
         kernel_args: Option<String>,
         networking_mode: NetworkingMode,
         host_filter: HostFilter,
@@ -103,7 +105,7 @@ impl StandaloneConfig {
             ramfs_filename,
             console_file,
             snapshot_path,
-            mount_directory,
+            host_mounts,
             kernel_args,
             networking_mode,
             host_filter,
@@ -133,9 +135,9 @@ impl StandaloneConfig {
         self.snapshot_path.as_deref()
     }
 
-    /// Returns the optional host directory to mount on the guest.
-    pub fn mount_directory(&self) -> Option<&str> {
-        self.mount_directory.as_deref()
+    /// Returns the host directories that the guest sees at directories of the hostfs mount point.
+    pub fn host_mounts(&self) -> &[HostMount] {
+        &self.host_mounts
     }
 
     /// Returns the optional kernel arguments string.

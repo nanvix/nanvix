@@ -120,7 +120,7 @@ async fn run(
         ramfs_filename,
         stderr,
         snapshot_path,
-        None,
+        Vec::new(),
         NetworkingMode::Disabled,
         HostFilter::allow_all(),
         #[cfg(feature = "gdb")]

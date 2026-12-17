@@ -274,7 +274,7 @@ impl IoHandlerHarness {
             MessageCounters::new(),
             NetworkingMode::Disabled,
             HostFilter::default(),
-            None,
+            Vec::new(),
         ));
         Self {
             guest_tx,

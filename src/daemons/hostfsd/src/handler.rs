@@ -356,9 +356,7 @@ impl HostFsHandler {
     ///
     /// Returns an error if the root directory does not exist or is not a directory.
     pub fn new(root: PathBuf) -> std::io::Result<Self> {
-        let mount: HostMount = HostMount::new(MountAccess::ReadWrite, root, HOSTFS_MOUNT_PATH)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        Self::with_mounts(vec![mount])
+        Self::with_mounts(vec![HostMount::at_mount_point(MountAccess::ReadWrite, root)])
     }
 
     /// Creates a new handler that serves `mounts`, whose positions in the list identify them.

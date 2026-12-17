@@ -124,7 +124,7 @@ async fn async_main(args: Args) -> Result<ExitCode> {
         args.ramfs_filename().map(str::to_string),
         args.console_file(),
         args.snapshot_path().map(str::to_string),
-        args.mount_directory().map(str::to_string),
+        args.host_mounts().to_vec(),
         args.kernel_args().map(str::to_string),
         args.networking_mode(),
         args.host_filter(),
@@ -293,6 +293,15 @@ fn print_startup_info(args: &Args) {
 
     if let Some(snapshot) = args.snapshot_path() {
         info!("snapshot restore from: {snapshot}");
+    }
+
+    for mount in args.host_mounts() {
+        info!(
+            "host mount: {} at {} ({})",
+            mount.host_directory().display(),
+            mount.guest_directory(),
+            mount.access()
+        );
     }
 }
 

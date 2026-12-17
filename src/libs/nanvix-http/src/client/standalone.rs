@@ -511,7 +511,7 @@ impl super::HttpClient {
             state.config.ramfs_filename().map(|s| s.to_string()),
             state.config.console_file().map(|s| s.to_string()),
             state.config.snapshot_path().map(|s| s.to_string()),
-            state.config.mount_directory().map(|s| s.to_string()),
+            state.config.host_mounts().to_vec(),
             state.config.networking_mode(),
             state.config.host_filter(),
             #[cfg(feature = "gdb")]
