@@ -92,36 +92,18 @@ results, and prints a report to stderr (stdout carries only the results that
 Warnings are advisory: `nanvix-bench` reports them and runs the benchmark. With `-strict`, it stops
 with an error before the benchmark instead when any check warns (`unknown` never stops it).
 
-### Strict Checks in CI
+### Strict Checks
 
 `scripts/benchmark.py run` prints the report even when it captures the output of `nanvix-bench` to
 save the results (`--output-dir`): after a successful benchmark, it prints the stderr of
 `nanvix-bench` without the `PERF_TIMINGS` records (one per iteration in `PROFILER=yes` builds),
 which it saves to a file. With `--strict`, it passes `-strict` to `nanvix-bench`.
 
-The benchmark jobs of CI (`benchmark` on Linux and `windows-benchmark` on Windows) pass `--strict`
-only if the repository variable `NANVIX_BENCH_STRICT` is `true`
-(`gh variable set NANVIX_BENCH_STRICT --body true` sets it). The variable is unset by default, so
-the checks are advisory. The hosted benchmark jobs never pass `--strict` (see
-[Hosted Benchmarks in CI](#hosted-benchmarks-in-ci)). Before you set it, configure every
-self-hosted benchmark runner as follows, or the benchmark jobs fail:
-
-- Linux: select the `performance` cpufreq governor on every CPU (e.g., with
-  `cpupower frequency-set -g performance`), and pin `nanvix-bench` with `client_core_str` in
-  `$HOME/hwloc.json`, which the job passes to `-hwloc`. If the kernel isolates CPUs
-  (`isolcpus=`), list only isolated CPUs, because the check warns if `nanvix-bench` may run on a
-  CPU that is not isolated; otherwise, list a proper subset of the online CPUs.
-- Windows: select the High performance power plan with a minimum processor state of 100% (running
-  `scripts\bench\bench-setup.ps1` as administrator does both), and start the runner with a CPU
-  affinity mask that excludes some CPUs (e.g., `start /affinity <mask> run.cmd`). `-hwloc` does not
-  pin `nanvix-bench` on Windows, so `nanvix-bench` inherits the CPU affinity of the runner, like
-  every process of the job, including the build.
-- Both: keep other workloads off the runner while the benchmarks run, so that the background load
-  stays below 10%.
-
-The `benchmark-run` action passes `$HOME/hwloc.json` to `-hwloc` by default. Its `hwloc` input
-selects another file, or, if empty, runs `nanvix-bench` without CPU pinning (e.g., on a
-GitHub-hosted runner).
+The bare-metal benchmark jobs in `ci.yml` are disabled; the self-hosted fleet is reserved for tests.
+The separate opt-in GitHub-hosted A/B workflow remains available (see
+[Hosted Benchmarks in CI](#hosted-benchmarks-in-ci)). It does not use `NANVIX_BENCH_STRICT` or
+require dedicated self-hosted benchmark runners. For local measurements, pass `-strict` to make
+environment warnings fail the run.
 
 ## A/B Comparisons
 

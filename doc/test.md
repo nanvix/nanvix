@@ -274,10 +274,11 @@ integration tests.
 
 ## Self-Hosted Test Runners
 
-The Test jobs of the CI run on self-hosted runners with the `test` label when one is available for
-their platform, and on GitHub-hosted runners otherwise. This lets a maintainer lend a workstation to
-the CI. These runners only run tests: they do not have the `benchmark` label that the Benchmark jobs
-require, so no benchmark is ever scheduled on them. Their names do not matter, only their labels.
+The Test jobs of CI run on self-hosted runners with the `test` label when one is available for their
+platform, and on GitHub-hosted runners otherwise. Any appropriately provisioned runner can join the
+test fleet by using that label; runner names are not used for selection. This fleet is reserved for
+tests. The bare-metal benchmark jobs in `ci.yml` are disabled, and the separate opt-in
+GitHub-hosted A/B benchmark workflow remains available.
 
 ### Runner Selection
 
@@ -297,6 +298,9 @@ GitHub-hosted runners when any of the following holds:
   A runner that is running a job is not used, so that a workstation, which runs one job at a time,
   serves the Test jobs of one workflow run at a time, and the tests of the other runs do not queue
   behind it.
+
+To add another Linux or Windows host to the test fleet, register it with the `test` custom label and
+the platform's built-in OS label. No name prefix or per-host workflow change is needed.
 
 A job that requests a self-hosted runner waits for it if it goes offline after the decision. Cancel
 and re-run the workflow to choose again.

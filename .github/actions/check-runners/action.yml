@@ -2,8 +2,8 @@
 # Licensed under the MIT License.
 
 name: "Check Self-Hosted Runners"
-description: "Check whether repository runners matching a given OS, name
-  prefix, and label are online (and, optionally, idle). Call once per OS to
+description: "Check whether repository runners matching a given OS and label
+  are online (and, optionally, idle). Call once per OS to
   get per-platform availability."
 
 # NOTE: The /repos/{owner}/{repo}/actions/runners endpoint requires the
@@ -24,13 +24,8 @@ inputs:
   os:
     description: "Runner OS label to match (e.g. 'Linux' or 'Windows')."
     required: true
-  runner-name-prefix:
-    description: "Only consider runners whose name starts with this prefix
-      (e.g. 'Prometheus').  Leave empty to consider all self-hosted runners."
-    required: false
-    default: ""
   runner-label:
-    description: "Custom repository runner label to match (e.g. 'benchmark')."
+    description: "Custom repository runner label to match (e.g. 'test')."
     required: true
   require-idle:
     description: "Only consider runners that are not running a job, so that jobs do not queue
@@ -52,7 +47,6 @@ runs:
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         CHECK_OS: ${{ inputs.os }}
-        RUNNER_NAME_PREFIX: ${{ inputs.runner-name-prefix }}
         RUNNER_LABEL: ${{ inputs.runner-label }}
         REQUIRE_IDLE: ${{ inputs.require-idle }}
       shell: bash
@@ -75,7 +69,7 @@ runs:
         echo "Queried repository-level runners for '${GITHUB_REPOSITORY}'."
 
         count=$(echo "${runners_json}" | jq --arg os "${CHECK_OS}" \
-          --arg prefix "${RUNNER_NAME_PREFIX}" --arg label "${RUNNER_LABEL}" \
+          --arg label "${RUNNER_LABEL}" \
           --arg idle "${REQUIRE_IDLE}" \
           '[ .runners[]
             | select(
@@ -87,7 +81,6 @@ runs:
                   | ["self-hosted", $os, $label]
                   | all(. as $required | $actual | index($required) != null)
                 )
-                and ($prefix == "" or (.name | startswith($prefix)))
               )
           ] | length')
         state="online"

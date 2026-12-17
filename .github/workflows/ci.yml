@@ -75,39 +75,6 @@ jobs:
     uses: nanvix/nanvix/.github/workflows/branch-up-to-date.yml@dev
     secrets: inherit
 
-  # Check whether self-hosted runners are online so that benchmark jobs can be
-  # gracefully skipped when no runners are available instead of queuing
-  # indefinitely.  See .github/actions/check-runners/action.yml for details.
-  check-runners:
-    name: "Check Self-Hosted Runners"
-    if: github.repository == 'nanvix/nanvix'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-    outputs:
-      benchmark-linux: ${{ steps.check-linux.outputs.available }}
-      benchmark-windows: ${{ steps.check-windows.outputs.available }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: "Check Linux Runners"
-        id: check-linux
-        uses: ./.github/actions/check-runners
-        with:
-          github-token: ${{ secrets.RUNNER_ADMIN_TOKEN || secrets.GITHUB_TOKEN }}
-          os: "Linux"
-          runner-name-prefix: "prometheus"
-          runner-label: "benchmark"
-
-      - name: "Check Windows Runners"
-        id: check-windows
-        uses: ./.github/actions/check-runners
-        with:
-          github-token: ${{ secrets.RUNNER_ADMIN_TOKEN || secrets.GITHUB_TOKEN }}
-          os: "Windows"
-          runner-name-prefix: "WIN"
-          runner-label: "benchmark"
-
   # Detect pull requests that only change documentation (Markdown files and
   # anything under doc/). Builds, tests, and benchmarks are skipped for them,
   # while source checks (format, spellcheck), lint, and verify still run. Every
@@ -188,130 +155,42 @@ jobs:
           echo "docs-only=${docs_only}" >> "${GITHUB_OUTPUT}"
 
   # ==========================================================================================
-  # Benchmark Eligibility Gates
+  # Disabled Bare-Metal Benchmark Gates
   # ==========================================================================================
   #
-  # Aggregate every condition that determines whether a benchmark pipeline
-  # (build → finalize → release) should run for a given platform into a single
-  # boolean output (`should-run`). Downstream jobs depend on the relevant gate
-  # and consume `needs.<gate>.outputs.should-run == 'true'` instead of
-  # re-evaluating the same conditions in each `if:` expression. This guarantees
-  # that benchmark, benchmark-finalize, and release-archive jobs are skipped
-  # consistently when no self-hosted runners are available.
+  # Bare-metal benchmarks are disabled in CI because the self-hosted fleet is
+  # reserved for tests. Use the separate opt-in GitHub-hosted A/B workflow for
+  # comparisons.
 
   benchmark-gate-linux:
     name: "Benchmark Gate (Linux)"
-    needs: [ precheck, check-runners, changes ]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
+    permissions: {}
     outputs:
       should-run: ${{ steps.gate.outputs.should-run }}
     steps:
       - id: gate
         shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REPO: ${{ github.repository }}
-          RUNNERS_AVAILABLE: ${{ needs.check-runners.outputs.benchmark-linux }}
-          UP_TO_DATE: ${{ needs.precheck.outputs.up_to_date }}
-          IS_DRAFT: ${{ github.event.pull_request.draft }}
-          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          DOCS_ONLY: ${{ needs.changes.outputs.docs-only }}
         run: |
           set -euo pipefail
-          should_run=false
-          if [[ "${REPO}" != "nanvix/nanvix" ]]; then
-            echo "Skip: repository is not nanvix/nanvix"
-          elif [[ "${DOCS_ONLY}" == "true" ]]; then
-            echo "Skip: only documentation changed"
-          elif [[ "${RUNNERS_AVAILABLE}" != "true" ]]; then
-            # Fail closed: treat empty / unknown values (e.g. check-runners
-            # was skipped or failed) as unavailable to prevent benchmark jobs
-            # from queuing indefinitely.
-            echo "Skip: Linux self-hosted benchmark runners unavailable (status='${RUNNERS_AVAILABLE}')"
-          elif [[ "${EVENT_NAME}" == "merge_group" || "${EVENT_NAME}" == "schedule" ]]; then
-            should_run=true
-          elif [[ "${UP_TO_DATE}" == "true" ]]; then
-            if [[ "${EVENT_NAME}" == "push" && "${HEAD_COMMIT_MSG}" == "Merge "* ]]; then
-              echo "Skip: push event on a merge commit"
-            elif [[ "${EVENT_NAME}" == "pull_request" ]]; then
-              if [[ "${IS_DRAFT}" == "true" ]]; then
-                echo "Skip: draft pull request"
-              elif [[ "${PR_HEAD_REPO}" != "${REPO}" ]]; then
-                # Fork PRs are excluded from Linux benchmarks to prevent
-                # untrusted code from running on self-hosted runners.
-                echo "Skip: pull request from a fork"
-              else
-                should_run=true
-              fi
-            else
-              should_run=true
-            fi
-          else
-            echo "Skip: branch is not up to date with dev"
-          fi
-          echo "Decision: should-run=${should_run}"
-          echo "should-run=${should_run}" >> "${GITHUB_OUTPUT}"
+          echo "Skip: bare-metal benchmarks are disabled in CI; the self-hosted fleet is reserved for tests."
+          echo "should-run=false" >> "${GITHUB_OUTPUT}"
 
   benchmark-gate-windows:
     name: "Benchmark Gate (Windows)"
-    needs: [ precheck, check-runners, changes ]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
+    permissions: {}
     outputs:
       should-run: ${{ steps.gate.outputs.should-run }}
     steps:
       - id: gate
         shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REPO: ${{ github.repository }}
-          RUNNERS_AVAILABLE: ${{ needs.check-runners.outputs.benchmark-windows }}
-          UP_TO_DATE: ${{ needs.precheck.outputs.up_to_date }}
-          IS_DRAFT: ${{ github.event.pull_request.draft }}
-          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          DOCS_ONLY: ${{ needs.changes.outputs.docs-only }}
         run: |
           set -euo pipefail
-          should_run=false
-          if [[ "${REPO}" != "nanvix/nanvix" ]]; then
-            echo "Skip: repository is not nanvix/nanvix"
-          elif [[ "${DOCS_ONLY}" == "true" ]]; then
-            echo "Skip: only documentation changed"
-          elif [[ "${RUNNERS_AVAILABLE}" != "true" ]]; then
-            # Fail closed: treat empty / unknown values (e.g. check-runners
-            # was skipped or failed) as unavailable to prevent benchmark jobs
-            # from queuing indefinitely.
-            echo "Skip: Windows self-hosted benchmark runners unavailable (status='${RUNNERS_AVAILABLE}')"
-          elif [[ "${EVENT_NAME}" == "merge_group" || "${EVENT_NAME}" == "schedule" ]]; then
-            should_run=true
-          elif [[ "${UP_TO_DATE}" == "true" ]]; then
-            if [[ "${EVENT_NAME}" == "push" && "${HEAD_COMMIT_MSG}" == "Merge "* ]]; then
-              echo "Skip: push event on a merge commit"
-            elif [[ "${EVENT_NAME}" == "pull_request" ]]; then
-              if [[ "${IS_DRAFT}" == "true" ]]; then
-                echo "Skip: draft pull request"
-              elif [[ "${PR_HEAD_REPO}" != "${REPO}" ]]; then
-                # Fork PRs are excluded from Windows benchmarks to prevent
-                # untrusted code from running on self-hosted runners.
-                echo "Skip: pull request from a fork"
-              else
-                should_run=true
-              fi
-            else
-              should_run=true
-            fi
-          else
-            echo "Skip: branch is not up to date with dev"
-          fi
-          echo "Decision: should-run=${should_run}"
-          echo "should-run=${should_run}" >> "${GITHUB_OUTPUT}"
+          echo "Skip: bare-metal benchmarks are disabled in CI; the self-hosted fleet is reserved for tests."
+          echo "should-run=false" >> "${GITHUB_OUTPUT}"
 
   # ==========================================================================================
   # Stage 1: Source Checks (GitHub-Hosted Runners)
@@ -1432,11 +1311,11 @@ jobs:
             **/*.err
 
   # ==========================================================================================
-  # Stage 3: Benchmark (Self-Hosted Runners)
+  # Stage 3: Bare-Metal Benchmarks (Disabled in CI)
   # ==========================================================================================
 
-  # Build from source and run micro-benchmarks on baremetal self-hosted runners.
-  # A finalize job aggregates results after the benchmark completes.
+  # Retained for the disabled bare-metal pipeline. The platform gate always
+  # skips these jobs; hosted labels are a safety net against using the test fleet.
   benchmark:
     name: "Benchmark (${{ matrix.machine-type }})"
     needs: [ benchmark-gate-linux ]
@@ -1459,14 +1338,11 @@ jobs:
             vfs-iterations: "100"
             standalone-socket-benchmarks: "warm-start-socket"
             standalone-socket-iterations: "100"
-    runs-on: [ self-hosted, Linux, benchmark ]
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
 
-    # Eligibility (repo, event, precheck, draft, fork PR, documentation-only
-    # changes, runner availability) is consolidated in the benchmark-gate-linux
-    # job. Skip gracefully when the gate reports the benchmark pipeline should
-    # not run (e.g. no Linux self-hosted runners are online).
+    # Skip when the benchmark gate reports that the pipeline should not run.
     #
     # NOTE: !cancelled() is required so the matrix expands when an ancestor
     # in the needs graph is skipped (e.g. precheck on schedule events).
@@ -1564,11 +1440,8 @@ jobs:
             **/*.err
             bench_*.txt
 
-  # Build from source and run micro-benchmarks on self-hosted Windows baremetal
-  # runners. Only standalone-mode benchmarks are supported (boot-time, cold-start,
-  # snapshot-restore, syscall-bench, vfs-bench, warm-start-gateway, warm-start-vmm,
-  # warm-start-socket). The self-hosted runner is a dedicated machine with a known-functional WHP
-  # hypervisor, so the WHP probe and Defender exclusion steps are omitted.
+  # Retained for the disabled bare-metal pipeline. The platform gate always
+  # skips these jobs; hosted labels are a safety net against using the test fleet.
   windows-benchmark:
     name: "Windows Benchmark (${{ matrix.machine-type }})"
     needs: [ benchmark-gate-windows ]
@@ -1588,14 +1461,11 @@ jobs:
             standard-iterations: "100"
             payload-size: ""
             profiler: "PROFILER=yes"
-    runs-on: [ self-hosted, Windows, benchmark ]
+    runs-on: windows-2025
     permissions:
       contents: read
 
-    # Eligibility (repo, event, precheck, draft, fork PR, documentation-only
-    # changes, runner availability) is consolidated in the benchmark-gate-windows
-    # job. Skip gracefully when the gate reports the benchmark pipeline should
-    # not run (e.g. no Windows self-hosted runners are online).
+    # Skip when the benchmark gate reports that the pipeline should not run.
     #
     # NOTE: !cancelled() is required so the matrix expands when an ancestor
     # in the needs graph is skipped (e.g. precheck on schedule events).
@@ -1842,9 +1712,9 @@ jobs:
   benchmark-finalize:
     name: "Benchmark Finalize"
     needs: [ benchmark-gate-linux, benchmark ]
-    # Run only when the Linux benchmark gate enabled the pipeline AND every
-    # benchmark matrix leg succeeded. If the gate skipped the pipeline (e.g.
-    # no runners online), finalize is skipped as well.
+    # Run only when the Linux benchmark gate enables the pipeline and every
+    # benchmark matrix leg succeeds. The CI gate currently disables this
+    # bare-metal benchmark pipeline.
     if: ${{ !cancelled() &&
       needs.benchmark-gate-linux.outputs.should-run == 'true' &&
       needs.benchmark.result == 'success' }}
@@ -1935,9 +1805,9 @@ jobs:
   windows-benchmark-finalize:
     name: "Windows Benchmark Finalize"
     needs: [ benchmark-gate-windows, windows-benchmark, benchmark-finalize ]
-    # Run only when the Windows benchmark gate enabled the pipeline AND every
-    # windows-benchmark matrix leg succeeded. If the gate skipped the pipeline
-    # (e.g. no runners online), finalize is skipped as well.
+    # Run only when the Windows benchmark gate enables the pipeline and every
+    # Windows benchmark matrix leg succeeds. The CI gate currently disables
+    # this bare-metal benchmark pipeline.
     # Depends on benchmark-finalize to serialize pushes to dev and avoid
     # rebase conflicts on append-only CSV files within the same pipeline run.
     # Uses always() so this job is not skipped when benchmark-finalize is
@@ -2077,7 +1947,6 @@ jobs:
     name: "Required status check"
     needs:
       - precheck
-      - check-runners
       - changes
       - benchmark-gate-linux
       - benchmark-gate-windows
@@ -2119,7 +1988,7 @@ jobs:
           fi
 
           # Jobs may be skipped by design (documentation-only changes, drafts,
-          # branches behind dev, offline benchmark runners), but none may fail
+          # branches behind dev, disabled bare-metal benchmarks), but none may fail
           # or be cancelled.
           status=0
           while read -r job result; do
@@ -2162,9 +2031,8 @@ jobs:
       - benchmark-finalize
       - windows-benchmark-finalize
     # NOTE: !cancelled() — see comment on 'checks' job (actions/runner#2205).
-    # Benchmark finalize may be skipped when self-hosted runners are offline;
-    # release proceeds if the corresponding gate reported the benchmark
-    # pipeline should not run.
+    # Benchmark finalize is skipped while bare-metal benchmarks are disabled.
+    # The release proceeds when the corresponding benchmark gate reports skip.
     if: |
       !cancelled() &&
       github.repository == 'nanvix/nanvix' &&
@@ -2326,7 +2194,6 @@ jobs:
         benchmark-finalize,
         windows-benchmark,
         windows-benchmark-finalize,
-        check-runners,
         changes,
         release-archive,
         windows-release-archive,
