@@ -99,6 +99,12 @@ impl Lookup<'_> {
         self.host().and_then(|host| host.mount)
     }
 
+    /// Returns whether the guest cannot change the entries of the directory that holds the final
+    /// entry, or that the path names: a directory of a read-only mount, or a synthetic one.
+    pub(crate) fn read_only(&self) -> bool {
+        self.host().is_none_or(|host| host.read_only)
+    }
+
     /// Returns the node of the mount tree that the path leads to, if any: the root of a mount, the
     /// mount point included, or a directory of the namespace, whose name the guest cannot change.
     pub(crate) fn node(&self) -> Option<NodeId> {

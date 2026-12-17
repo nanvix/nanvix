@@ -148,18 +148,21 @@ impl FdEntry {
     }
 
     /// Lists the nodes below the directory, then its host entries, without those that the nodes
-    /// hide: those whose names the host takes for the names of nodes.
+    /// hide: those that the names of the nodes reach, however the host lists them.
     fn build_dir_cache(&self) -> Vec<DirCacheEntry> {
         let nodes = self.nodes.iter().map(|name| DirCacheEntry {
             name: name.clone(),
             is_dir: true,
             size: 0,
         });
-        let host: Vec<(OsString, bool, u64)> = match &self.file {
-            Some(dir) => crate::sandbox::read_dir(dir).unwrap_or_default(),
-            None => Vec::new(),
+        let (host, hidden): (Vec<(OsString, bool, u64)>, Vec<OsString>) = match &self.file {
+            Some(dir) => (
+                crate::sandbox::read_dir(dir).unwrap_or_default(),
+                crate::sandbox::hidden_names(dir, &self.nodes),
+            ),
+            None => (Vec::new(), Vec::new()),
         };
-        let hidden = |name: &OsString| self.nodes.iter().any(|node| same_name(node, name));
+        let hidden = |name: &OsString| hidden.iter().any(|node| same_name(node, name));
         nodes
             .chain(
                 host.into_iter()

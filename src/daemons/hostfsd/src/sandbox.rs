@@ -334,6 +334,14 @@ pub(crate) fn read_dir(dir: &File) -> io::Result<Vec<(OsString, bool, u64)>> {
     sys::read_dir(dir)
 }
 
+/// Returns the names under which `dir` lists the entries that the nodes named `nodes` hide: their
+/// own names, and the names under which the host lists the entries that they reach, if these differ,
+/// such as the long name of an entry that a node named with its Windows short name reaches.
+pub(crate) fn hidden_names(dir: &File, nodes: &[OsString]) -> Vec<OsString> {
+    let listed = nodes.iter().filter_map(|node| sys::listed_name(dir, node));
+    nodes.iter().cloned().chain(listed).collect()
+}
+
 //==================================================================================================
 // Tests
 //==================================================================================================

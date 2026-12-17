@@ -43,6 +43,15 @@ pub(crate) fn synthetic() -> HostStatVfs {
     )
 }
 
+/// Marks `stats` read-only if `read_only` is set: a read-only mount reports its host file system as
+/// read-only, whatever the host reports.
+pub(crate) fn mark_read_only((blocks, mut files): HostStatVfs, read_only: bool) -> HostStatVfs {
+    if read_only {
+        files.flags |= STATVFS_READ_ONLY;
+    }
+    (blocks, files)
+}
+
 /// Converts a host value into a 32-bit field, saturating it if it does not fit.
 fn narrow<T: TryInto<u32>>(value: T) -> u32 {
     value.try_into().unwrap_or(u32::MAX)

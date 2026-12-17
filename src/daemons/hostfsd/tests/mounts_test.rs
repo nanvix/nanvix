@@ -4,8 +4,9 @@
 //! Integration tests for the host mounts of the hostfsd handler.
 //!
 //! These tests serve several host directories in one namespace and check, through the wire format,
-//! that each path reaches the mount that serves it, and that the mount points are directories that
-//! the guest can list but not change.
+//! that each path reaches the mount that serves it, that the mount points are directories that the
+//! guest can list but not change, that read-only mounts reject every change, and that descriptors
+//! keep the policy of the mount that they were opened in.
 
 use hostfs_api::{
     OperationId,
@@ -30,10 +31,15 @@ use sysapi::{
         file_creation_flags::{
             O_CREAT,
             O_DIRECTORY,
+            O_TRUNC,
         },
     },
     sys_stat::UTIME_NOW,
     time::timespec,
+    unistd::access_mode::{
+        R_OK,
+        W_OK,
+    },
 };
 use syscall::{
     SystemCallMessageKind,
@@ -177,6 +183,13 @@ fn close(handler: &mut HostFsHandler, fd: i32) {
     assert_eq!(status(&request(handler, payload)), 0, "close {fd}");
 }
 
+/// Writes `data` at the start of the file of `fd`, and returns the count or the error code.
+fn write(handler: &mut HostFsHandler, fd: i32, data: &[u8]) -> i32 {
+    let payload: [u8; Message::PAYLOAD_SIZE] = WriteRequest::from_slice(fd, 0, data)
+        .serialize(SystemCallMessageKind::HostFsWriteRequest as u16, OP_ID);
+    WriteResponse::decode(&request(handler, payload)).bytes_written
+}
+
 /// Returns the statuses of the descriptor-based changes of `fd`: truncate, chmod, and utimens.
 fn descriptor_changes(handler: &mut HostFsHandler, fd: i32) -> [i32; 3] {
     let truncate: [u8; Message::PAYLOAD_SIZE] = TruncateRequest { fd, length: 0 }
@@ -253,6 +266,154 @@ fn paths_reach_the_deepest_mount() {
     assert_eq!(synthetic.mode & 0o777, 0o700);
     assert_eq!(stat_path(&mut handler, "data/missing").status, HOSTFS_ERR_NOT_FOUND);
     assert_eq!(stat_path(&mut handler, "data/ro").kind, file_kind::DIRECTORY);
+}
+
+/// A node hides every host entry whose name the host takes for its own, so on Windows, which
+/// ignores case, listings show no other spelling of the name of a node.
+#[test]
+fn listings_hide_every_spelling_of_a_node() {
+    let root: TempDir = host_directory(&[("Data/hidden.txt", b"hidden")]);
+    let data: TempDir = host_directory(&[]);
+    let mut handler: HostFsHandler = handler(&[
+        ("rw", root.path(), "/mnt"),
+        ("ro", data.path(), "/mnt/data"),
+    ]);
+
+    let expected: &[&str] = if cfg!(windows) {
+        &["data"]
+    } else {
+        &["Data", "data"]
+    };
+    assert_eq!(list(&mut handler, ""), expected);
+}
+
+/// On Windows, a mount point named with the short name of a host entry hides that entry from the
+/// listings of the directory that holds it, which list it under its long name.
+#[cfg(windows)]
+#[test]
+fn listings_hide_entries_that_short_names_reach() {
+    let root: TempDir = host_directory(&[("OtherLongName/secret.txt", b"hidden")]);
+    if !root.path().join("OTHERL~1").exists() {
+        println!("skipping: the volume creates no short names");
+        return;
+    }
+    let data: TempDir = host_directory(&[]);
+    let mut handler: HostFsHandler = handler(&[
+        ("rw", root.path(), "/mnt"),
+        ("ro", data.path(), "/mnt/OTHERL~1"),
+    ]);
+
+    assert_eq!(list(&mut handler, ""), ["OTHERL~1"]);
+}
+
+/// On Windows, the name of a stream of a host file that a mount point hides leads to the mount
+/// point, so no stream of that file can be created through it, whether it exists or not.
+#[cfg(windows)]
+#[test]
+fn hidden_files_get_no_streams() {
+    let root: TempDir = host_directory(&[("notes", b"hidden")]);
+    let data: TempDir = host_directory(&[]);
+    let mut handler: HostFsHandler = handler(&[
+        ("rw", root.path(), "/mnt"),
+        ("ro", data.path(), "/mnt/notes"),
+    ]);
+
+    let flags: i32 = O_WRONLY | O_CREAT | ::sysapi::fcntl::file_creation_flags::O_EXCL;
+    assert_eq!(open(&mut handler, "notes:new", flags), HOSTFS_ERR_EXISTS);
+    assert!(fs::metadata(root.path().join("notes:new")).is_err(), "a stream was created");
+}
+
+/// A read-only mount may be read, but every change fails with `EROFS`, whatever the permissions of
+/// the host, after the errors that Linux reports first.
+#[test]
+fn read_only_mount_rejects_every_change() {
+    use SystemCallMessageKind::*;
+    let ro: TempDir = host_directory(&[("file.txt", b"ro"), ("dir/inner.txt", b"inner")]);
+    let rw: TempDir = host_directory(&[]);
+    let mut handler: HostFsHandler =
+        handler(&[("ro", ro.path(), "/mnt/ro"), ("rw", rw.path(), "/mnt/rw")]);
+    let now: [timespec; 2] = [timespec {
+        tv_sec: 0,
+        tv_nsec: UTIME_NOW,
+    }; 2];
+
+    let changes: [(SystemCallMessageKind, Option<Vec<u8>>); 9] = [
+        (HostFsMkdirRequestPart, long_msg::serialize_long_mkdir_request(OP_ID, 0o755, b"ro/new")),
+        (HostFsUnlinkRequestPart, long_msg::serialize_long_unlink_request(OP_ID, b"ro/file.txt")),
+        (HostFsRmdirRequestPart, long_msg::serialize_long_rmdir_request(OP_ID, b"ro/dir")),
+        (
+            HostFsRenameRequestPart,
+            long_msg::serialize_long_rename_request(OP_ID, b"ro/file.txt", b"ro/moved.txt"),
+        ),
+        (
+            HostFsLinkRequestPart,
+            long_msg::serialize_long_link_request(OP_ID, 0, b"ro/file.txt", b"ro/link.txt"),
+        ),
+        (
+            HostFsSymlinkRequestPart,
+            long_msg::serialize_long_symlink_request(OP_ID, b"file.txt", b"ro/symlink"),
+        ),
+        (
+            HostFsChmodRequestPart,
+            long_msg::serialize_long_mode_path_request(OP_ID, 0o600, 0, b"ro/file.txt"),
+        ),
+        (
+            HostFsAccessRequestPart,
+            long_msg::serialize_long_mode_path_request(OP_ID, W_OK, 0, b"ro/dir"),
+        ),
+        (
+            HostFsUpdateTimesAtRequestPart,
+            long_msg::serialize_long_update_times_request(OP_ID, 0, &now, b"ro/file.txt"),
+        ),
+    ];
+    for (kind, data) in changes {
+        assert_eq!(path_status(&mut handler, kind, data), HOSTFS_ERR_READ_ONLY, "{kind:?}");
+    }
+    for flags in [O_WRONLY, O_RDWR, O_RDONLY | O_TRUNC, O_WRONLY | O_CREAT] {
+        assert_eq!(open(&mut handler, "ro/file.txt", flags), HOSTFS_ERR_READ_ONLY, "{flags:#x}");
+    }
+    assert_eq!(open(&mut handler, "ro/new.txt", O_RDONLY | O_CREAT), HOSTFS_ERR_READ_ONLY);
+
+    // As on Linux, an entry to create that exists fails with `EEXIST`, a missing entry to update
+    // fails with `ENOENT`, a missing entry to remove fails with `EROFS`, and moving an entry to
+    // another mount fails with `EXDEV` first.
+    let mkdir: Option<Vec<u8>> = long_msg::serialize_long_mkdir_request(OP_ID, 0o755, b"ro/dir");
+    assert_eq!(path_status(&mut handler, HostFsMkdirRequestPart, mkdir), HOSTFS_ERR_EXISTS);
+    let chmod: Option<Vec<u8>> =
+        long_msg::serialize_long_mode_path_request(OP_ID, 0o600, 0, b"ro/missing");
+    assert_eq!(path_status(&mut handler, HostFsChmodRequestPart, chmod), HOSTFS_ERR_NOT_FOUND);
+    assert_eq!(open(&mut handler, "ro/missing", O_WRONLY), HOSTFS_ERR_NOT_FOUND);
+    let unlink: Option<Vec<u8>> = long_msg::serialize_long_unlink_request(OP_ID, b"ro/missing");
+    assert_eq!(path_status(&mut handler, HostFsUnlinkRequestPart, unlink), HOSTFS_ERR_READ_ONLY);
+    let rename: Option<Vec<u8>> =
+        long_msg::serialize_long_rename_request(OP_ID, b"ro/file.txt", b"rw/file.txt");
+    assert_eq!(path_status(&mut handler, HostFsRenameRequestPart, rename), HOSTFS_ERR_CROSS_DEVICE);
+
+    // Reads, listings, searches, statistics, and opens that create nothing still work.
+    assert_eq!(read(&mut handler, "ro/file.txt"), b"ro");
+    assert_eq!(list(&mut handler, "ro"), ["dir", "file.txt"]);
+    let access: Option<Vec<u8>> =
+        long_msg::serialize_long_mode_path_request(OP_ID, R_OK, 0, b"ro/dir");
+    assert_eq!(path_status(&mut handler, HostFsAccessRequestPart, access), 0);
+    assert_ne!(statvfs_flags(&mut handler, "ro/file.txt") & STATVFS_READ_ONLY, 0);
+    assert_eq!(statvfs_flags(&mut handler, "rw") & STATVFS_READ_ONLY, 0);
+    let fd: i32 = open(&mut handler, "ro/file.txt", O_RDONLY | O_CREAT);
+    assert!(fd > 0, "open of an existing file with O_CREAT: {fd}");
+    close(&mut handler, fd);
+
+    assert_eq!(fs::read(ro.path().join("file.txt")).expect("read host file"), b"ro");
+    let mut names: Vec<String> = fs::read_dir(ro.path())
+        .expect("list host directory")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["dir", "file.txt"], "the host directory must not change");
 }
 
 /// The mount points and the synthetic directories keep their names and cannot hold new entries,
@@ -347,4 +508,32 @@ fn synthetic_directories_open_as_directories() {
     close(&mut handler, fd);
     assert_eq!(list(&mut handler, "x"), ["a"]);
     assert_ne!(statvfs_flags(&mut handler, "x") & STATVFS_READ_ONLY, 0);
+}
+
+/// A descriptor keeps the access of the mount that it was opened in for its lifetime, whatever
+/// descriptors the guest opens or closes, so changes through descriptors of read-only mounts fail.
+#[test]
+fn descriptors_keep_the_access_of_their_mount() {
+    let ro: TempDir = host_directory(&[("file.txt", b"ro")]);
+    let rw: TempDir = host_directory(&[("file.txt", b"rw")]);
+    let mut handler: HostFsHandler =
+        handler(&[("rw", rw.path(), "/mnt"), ("ro", ro.path(), "/mnt/ro")]);
+
+    let read_only: i32 = open(&mut handler, "ro/file.txt", O_RDONLY);
+    let read_write: i32 = open(&mut handler, "file.txt", O_RDWR);
+    assert!(read_only > 0 && read_write > 0);
+    assert_eq!(write(&mut handler, read_only, b"x"), HOSTFS_ERR_READ_ONLY);
+    assert_eq!(descriptor_changes(&mut handler, read_only), [HOSTFS_ERR_READ_ONLY; 3]);
+    assert_eq!(write(&mut handler, read_write, b"RW"), 2);
+    close(&mut handler, read_only);
+    let reopened: i32 = open(&mut handler, "ro/../file.txt", O_RDWR);
+    assert!(reopened > 0, "open: {reopened}");
+    assert_eq!(write(&mut handler, reopened, b"rW"), 2);
+    let flush: [u8; Message::PAYLOAD_SIZE] = FlushRequest { fd: reopened }
+        .serialize(SystemCallMessageKind::HostFsFlushRequest as u16, OP_ID);
+    assert_eq!(status(&request(&mut handler, flush)), 0);
+    close(&mut handler, reopened);
+    close(&mut handler, read_write);
+    assert_eq!(fs::read(ro.path().join("file.txt")).expect("read ro"), b"ro");
+    assert_eq!(fs::read(rw.path().join("file.txt")).expect("read rw"), b"rW");
 }

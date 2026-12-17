@@ -251,6 +251,12 @@ pub(crate) fn same_name(name: &OsStr, other: &OsStr) -> bool {
     name == other
 }
 
+/// Returns the name under which `dir` lists the entry that `name` reaches, where it differs from
+/// `name`: never on Linux, which has no other spelling of a name.
+pub(super) fn listed_name(_dir: &File, _name: &OsStr) -> Option<OsString> {
+    None
+}
+
 /// Converts a single path component to a C string for a lookup relative to a directory.
 fn entry_name(name: &OsStr) -> io::Result<CString> {
     // The walk passes single names only; anything else would let the kernel resolve a path.

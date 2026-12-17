@@ -229,6 +229,17 @@ fn open_execute_file(lookup: &mut Lookup<'_>, mode: u32, flags: i32) -> io::Resu
 }
 
 fn open_regular_file(lookup: &mut Lookup<'_>, mode: u32, flags: i32) -> io::Result<(File, bool)> {
+    if flags & O_CREAT != 0 && lookup.read_only() {
+        // A read-only mount creates nothing, even if a host process removes the entry after the
+        // lookup found it: the open then fails as a creation there would.
+        return open_regular_file(lookup, mode, flags & !O_CREAT).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                io::ErrorKind::ReadOnlyFilesystem.into()
+            } else {
+                error
+            }
+        });
+    }
     if flags & O_EXEC != 0 {
         return open_execute_file(lookup, mode, flags);
     }
@@ -776,6 +787,15 @@ impl HostFsHandler {
             return;
         }
 
+        // A read-only mount, or a synthetic directory, can neither be written, truncated, nor
+        // created in, whatever the permissions of the host.
+        if let Some(change) = open_change(flags, kind.is_some(), wronly || rdwr)
+            && let Err(error) = check_writable(&mut lookup, change)
+        {
+            set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
+            set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
+            return;
+        }
         let execute_only: bool = flags & O_EXEC != 0;
         let mount: Option<MountId> = lookup.mount();
         let nodes: Vec<OsString> = self.nodes(lookup.node());
@@ -861,7 +881,7 @@ impl HostFsHandler {
         else {
             return;
         };
-        let from: Lookup<'_> = match self.namespace.lookup(&old_relative, Final::FollowOrLink) {
+        let mut from: Lookup<'_> = match self.namespace.lookup(&old_relative, Final::FollowOrLink) {
             Ok(from) => from,
             Err(error) => {
                 set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
@@ -878,7 +898,7 @@ impl HostFsHandler {
         let result: io::Result<()> = self
             .namespace
             .lookup(&new_relative, Final::FollowOrLink)
-            .and_then(|mut to| rename_entry(&from, &mut to));
+            .and_then(|mut to| rename_entry(&mut from, &mut to));
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -929,8 +949,8 @@ impl HostFsHandler {
             Final::NoFollow
         };
         let result: io::Result<()> = self.namespace.lookup(&old_relative, last).and_then(|from| {
-            let to: Lookup<'_> = self.namespace.lookup(&new_relative, Final::NoFollow)?;
-            link_entry(&from, &to)
+            let mut to: Lookup<'_> = self.namespace.lookup(&new_relative, Final::NoFollow)?;
+            link_entry(&from, &mut to)
         });
         match result {
             Ok(()) => {
@@ -964,7 +984,7 @@ impl HostFsHandler {
         let result: io::Result<()> = self
             .namespace
             .lookup(&path, Final::NoFollow)
-            .and_then(|lookup| unlink_entry(&lookup));
+            .and_then(|mut lookup| unlink_entry(&mut lookup));
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -993,6 +1013,7 @@ impl HostFsHandler {
             self.namespace
                 .lookup(&path, Final::FollowOrLink)
                 .and_then(|mut lookup| {
+                    check_writable(&mut lookup, Change::Create)?;
                     lookup.create_dir(req.mode)?;
                     // Set the exact mode, without the umask, through the new directory itself.
                     #[cfg(unix)]
@@ -1026,7 +1047,7 @@ impl HostFsHandler {
         let result: io::Result<()> = self
             .namespace
             .lookup(&path, Final::FollowOrLink)
-            .and_then(|lookup| remove_dir_entry(&lookup));
+            .and_then(|mut lookup| remove_dir_entry(&mut lookup));
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -1070,10 +1091,13 @@ impl HostFsHandler {
             return;
         };
 
-        let result: io::Result<()> = self
-            .namespace
-            .lookup(&path, Final::NoFollow)
-            .and_then(|lookup| lookup.symlink(OsStr::new(&req.target)));
+        let result: io::Result<()> =
+            self.namespace
+                .lookup(&path, Final::NoFollow)
+                .and_then(|mut lookup| {
+                    check_writable(&mut lookup, Change::Create)?;
+                    lookup.symlink(OsStr::new(&req.target))
+                });
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -1159,10 +1183,14 @@ impl HostFsHandler {
         let result: io::Result<()> = {
             let owner: Option<u32> = (req.owner != u32::MAX).then_some(req.owner);
             let group: Option<u32> = (req.group != u32::MAX).then_some(req.group);
-            lookup.and_then(|mut lookup| lookup.chown(owner, group))
+            lookup.and_then(|mut lookup| {
+                check_writable(&mut lookup, Change::Update)?;
+                lookup.chown(owner, group)
+            })
         };
         #[cfg(not(unix))]
-        let result: io::Result<()> = lookup.and_then(|_| {
+        let result: io::Result<()> = lookup.and_then(|mut lookup| {
+            check_writable(&mut lookup, Change::Update)?;
             Err(io::Error::new(io::ErrorKind::Unsupported, "ownership changes are not supported"))
         });
 
@@ -1209,7 +1237,8 @@ impl HostFsHandler {
             },
         };
         // A following lookup already followed a final link, so the entry itself is updated.
-        let result: io::Result<()> = lookup.set_times(times);
+        let result: io::Result<()> =
+            check_writable(&mut lookup, Change::Update).and_then(|()| lookup.set_times(times));
         let status: i32 = result.map(|()| 0).unwrap_or_else(|e| io_error_to_code(&e));
         set_payload_data(response, &status.to_le_bytes());
     }
@@ -1248,6 +1277,10 @@ impl HostFsHandler {
                 return;
             },
         };
+        if let Err(error) = check_writable(&mut lookup, Change::Update) {
+            set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
+            return;
+        }
 
         if no_follow {
             match lookup.inspect() {
@@ -1377,14 +1410,15 @@ impl HostFsHandler {
                 return;
             },
         };
-        // A synthetic directory may be read and searched, but never changed.
+        // A read-only mount or a synthetic directory may be read and searched, but never changed.
+        if mode & W_OK != 0
+            && let Err(error) = check_writable(&mut lookup, Change::Update)
+        {
+            set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
+            return;
+        }
         if lookup.synthetic().is_some() {
-            let status: i32 = if mode & W_OK != 0 {
-                HOSTFS_ERR_READ_ONLY
-            } else {
-                0
-            };
-            set_payload_data(response, &status.to_le_bytes());
+            set_payload_data(response, &0i32.to_le_bytes());
             return;
         }
         let metadata: fs::Metadata = match lookup.metadata() {
@@ -1837,6 +1871,15 @@ impl HostFsHandler {
             return;
         }
 
+        // A read-only mount, or a synthetic directory, can neither be written, truncated, nor
+        // created in, whatever the permissions of the host.
+        if let Some(change) = open_change(flags, kind.is_some(), wronly || rdwr)
+            && let Err(error) = check_writable(&mut lookup, change)
+        {
+            set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
+            set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
+            return;
+        }
         let execute_only: bool = flags & O_EXEC != 0;
         let mount: Option<MountId> = lookup.mount();
         let nodes: Vec<OsString> = self.nodes(lookup.node());
@@ -2179,7 +2222,9 @@ impl HostFsHandler {
         let req: StatRequest = StatRequest::decode(payload);
         let stats: Result<HostStatVfs, i32> = match self.fd_table.get(req.fd) {
             Some(entry) => match &entry.file {
-                Some(file) => statvfs::of_file(file).map_err(|error| io_error_to_code(&error)),
+                Some(file) => statvfs::of_file(file)
+                    .map(|stats| statvfs::mark_read_only(stats, entry.access.is_read_only()))
+                    .map_err(|error| io_error_to_code(&error)),
                 None => Ok(statvfs::synthetic()),
             },
             None => Err(HOSTFS_ERR_BAD_FD),
@@ -2221,8 +2266,11 @@ impl HostFsHandler {
         if matches!(final_name, "" | "." | "..") && !metadata.is_dir() {
             return Err(HOSTFS_ERR_NOT_DIR);
         }
+        let read_only: bool = lookup.read_only();
         let entry: &File = lookup.handle().map_err(code)?.ok_or(HOSTFS_ERR_NOT_FOUND)?;
-        statvfs::of_file(entry).map_err(code)
+        statvfs::of_file(entry)
+            .map(|stats| statvfs::mark_read_only(stats, read_only))
+            .map_err(code)
     }
 
     /// Answers a file-system statistics request, and queues the file-node counts after a success.
@@ -2416,10 +2464,13 @@ impl HostFsHandler {
             },
         };
 
-        let result: io::Result<()> = self
-            .namespace
-            .lookup(&path, Final::FollowOrLink)
-            .and_then(|mut lookup| lookup.create_dir(0o777));
+        let result: io::Result<()> =
+            self.namespace
+                .lookup(&path, Final::FollowOrLink)
+                .and_then(|mut lookup| {
+                    check_writable(&mut lookup, Change::Create)?;
+                    lookup.create_dir(0o777)
+                });
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -2453,7 +2504,7 @@ impl HostFsHandler {
         let result: io::Result<()> = self
             .namespace
             .lookup(&path, Final::FollowOrLink)
-            .and_then(|lookup| remove_dir_entry(&lookup));
+            .and_then(|mut lookup| remove_dir_entry(&mut lookup));
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -2486,7 +2537,7 @@ impl HostFsHandler {
         let result: io::Result<()> = self
             .namespace
             .lookup(&path, Final::NoFollow)
-            .and_then(|lookup| unlink_entry(&lookup));
+            .and_then(|mut lookup| unlink_entry(&mut lookup));
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -2538,10 +2589,10 @@ impl HostFsHandler {
         let result: io::Result<()> = self
             .namespace
             .lookup(&old_relative, Final::FollowOrLink)
-            .and_then(|from| {
+            .and_then(|mut from| {
                 let mut to: Lookup<'_> =
                     self.namespace.lookup(&new_relative, Final::FollowOrLink)?;
-                rename_entry(&from, &mut to)
+                rename_entry(&mut from, &mut to)
             });
         match result {
             Ok(()) => {
@@ -2841,44 +2892,89 @@ fn io_error_to_code(e: &io::Error) -> i32 {
 ///
 /// The root of a mount and the directories of the namespace keep their names, so renaming or
 /// replacing one fails with `EBUSY`, and an entry cannot move to another mount (`EXDEV`).
-fn rename_entry(from: &Lookup<'_>, to: &mut Lookup<'_>) -> io::Result<()> {
+fn rename_entry(from: &mut Lookup<'_>, to: &mut Lookup<'_>) -> io::Result<()> {
     if from.node().is_some() || to.node().is_some() {
         return Err(io::ErrorKind::ResourceBusy.into());
     }
     if from.mount() != to.mount() {
         return Err(io::ErrorKind::CrossesDevices.into());
     }
+    check_writable(from, Change::Remove)?;
     from.rename(to)
 }
 
 /// Creates the final entry of `to` as a hard link to the final entry of `from`, which must be in
 /// the same mount (`EXDEV`). The root of a mount and the directories of the namespace exist.
-fn link_entry(from: &Lookup<'_>, to: &Lookup<'_>) -> io::Result<()> {
+fn link_entry(from: &Lookup<'_>, to: &mut Lookup<'_>) -> io::Result<()> {
     if to.node().is_some() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     if from.mount() != to.mount() {
         return Err(io::ErrorKind::CrossesDevices.into());
     }
+    check_writable(to, Change::Create)?;
     from.link(to)
 }
 
 /// Removes the final entry of `lookup`, which must not be a directory: the root of a mount and the
 /// directories of the namespace are directories.
-fn unlink_entry(lookup: &Lookup<'_>) -> io::Result<()> {
+fn unlink_entry(lookup: &mut Lookup<'_>) -> io::Result<()> {
     if lookup.node().is_some() {
         return Err(io::ErrorKind::IsADirectory.into());
     }
+    check_writable(lookup, Change::Remove)?;
     lookup.unlink()
 }
 
 /// Removes the final entry of `lookup`, which must be an empty directory: removing the root of a
 /// mount or a directory of the namespace fails with `EBUSY`.
-fn remove_dir_entry(lookup: &Lookup<'_>) -> io::Result<()> {
+fn remove_dir_entry(lookup: &mut Lookup<'_>) -> io::Result<()> {
     if lookup.node().is_some() {
         return Err(io::ErrorKind::ResourceBusy.into());
     }
+    check_writable(lookup, Change::Remove)?;
     lookup.remove_dir()
+}
+
+/// How an operation changes the final entry of a lookup.
+#[derive(Clone, Copy)]
+enum Change {
+    /// The operation creates the entry.
+    Create,
+    /// The operation changes the entry, which must exist.
+    Update,
+    /// The operation removes or moves the entry.
+    Remove,
+}
+
+/// Returns how an open with `flags` changes the entry that it opens, which exists if `exists` is
+/// set, and which the open `writes` if set, or `None` if the open changes nothing.
+fn open_change(flags: i32, exists: bool, writes: bool) -> Option<Change> {
+    if flags & O_CREAT != 0 && !exists {
+        Some(Change::Create)
+    } else if writes || flags & O_TRUNC != 0 {
+        Some(Change::Update)
+    } else {
+        None
+    }
+}
+
+/// Fails if the guest cannot `change` the final entry of `lookup`, because the directory that holds
+/// it, or that the path names, belongs to a read-only mount or is synthetic.
+///
+/// Such a directory rejects every change with `EROFS`, whatever the permissions of the host, after
+/// the errors that Linux reports first: `EEXIST` for an entry to create that exists, and `ENOENT`
+/// for a missing entry to update. Linux rejects a removal or a move before it looks the entry up.
+fn check_writable(lookup: &mut Lookup<'_>, change: Change) -> io::Result<()> {
+    if !lookup.read_only() {
+        return Ok(());
+    }
+    let error: io::ErrorKind = match change {
+        Change::Create if lookup.inspect()?.is_some() => io::ErrorKind::AlreadyExists,
+        Change::Update if lookup.inspect()?.is_none() => io::ErrorKind::NotFound,
+        Change::Create | Change::Update | Change::Remove => io::ErrorKind::ReadOnlyFilesystem,
+    };
+    Err(error.into())
 }
 
 /// Returns the metadata of the entry that `lookup` reached, or `None` for a synthetic directory,

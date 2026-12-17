@@ -211,6 +211,31 @@ pub(super) fn open_entry(dir: &File, name: &OsStr) -> io::Result<File> {
     create(dir, Some(name), 0, FILE_OPEN, FILE_OPEN_REPARSE_POINT)
 }
 
+/// Opens the entry `name` of `dir` as [`open_entry`] does, and returns it with the name under which
+/// `dir` lists it, or `None` if it does not exist. That name drops what other spellings of the name
+/// add, such as the short name of the entry, or `::$INDEX_ALLOCATION`, except the name of a named
+/// stream, which it keeps after a colon.
+pub(super) fn open_listed(dir: &File, name: &OsStr) -> io::Result<Option<(File, OsString)>> {
+    let entry: File = match open_entry(dir, name) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let listed: OsString = current_path(&entry)?
+        .file_name()
+        .unwrap_or_default()
+        .to_os_string();
+    Ok(Some((entry, listed)))
+}
+
+/// Returns the name under which `dir` lists the entry that `name` reaches, if it exists.
+pub(super) fn listed_name(dir: &File, name: &OsStr) -> Option<OsString> {
+    open_listed(dir, name)
+        .ok()
+        .flatten()
+        .map(|(_, listed)| listed)
+}
+
 /// Opens or creates the entry `name` of `dir` with `NtCreateFile()`, or, without a name, opens the
 /// object that `dir` refers to again, which need not be a directory.
 ///
