@@ -235,7 +235,8 @@ impl SocketType {
     }
 }
 
-/// Describes the flags that can be combined with the type of a socket when it is created.
+/// Describes the flags that can be combined with the type of a socket when it is created, or passed
+/// to `accept4()` for the socket of an accepted connection.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SocketFlags(c_int);
 

@@ -41,8 +41,10 @@ use ::sys::{
     },
 };
 use ::syscall::{
+    SystemCallMessage,
     poll::input_message::PipeReadRetry,
     unistd::message::{
+        PipeRequest,
         PipeResponse,
         ReadResponse,
         WriteResponse,
@@ -51,13 +53,14 @@ use ::syscall::{
 use ::vfs::{
     Fat32Error,
     fd::{
+        FdFlags,
         PipeReadOutcome,
         PipeWriteOutcome,
         set_current_process,
         vfs_get_status_flags,
-        vfs_pipe,
         vfs_pipe_consume,
         vfs_pipe_peek,
+        vfs_pipe_with_flags,
         vfs_pipe_write,
     },
 };
@@ -262,12 +265,21 @@ fn try_serve_reader(
 // Create
 //==================================================================================================
 
-/// Handles a `pipe()` request: allocates a pipe and its two descriptors in the caller's process.
+/// Handles a `pipe()` or `pipe2()` request: allocates a pipe and its two descriptors in the caller's
+/// process.
 ///
 /// The current process is bound by the dispatcher before this runs, so the descriptors land in the
-/// caller's table.
-pub(crate) fn handle_pipe_create(source: ThreadIdentifier) -> Message {
-    match vfs_pipe() {
+/// caller's table. Both descriptors are created with the per-descriptor flags and both open file
+/// descriptions with the status flags that the request carries, so the flags of `pipe2()` take
+/// effect atomically. Unknown flags are rejected with `EINVAL`.
+pub(crate) fn handle_pipe_create(source: ThreadIdentifier, msg: SystemCallMessage) -> Message {
+    let req: PipeRequest = PipeRequest::from_bytes(msg.payload);
+    let status_flags: i32 = req.status_flags;
+    let fd_flags: FdFlags = match FdFlags::try_from_bits(req.fd_flags) {
+        Ok(fd_flags) => fd_flags,
+        Err(e) => return build_error(source, fat32_to_error_code(&e)),
+    };
+    match vfs_pipe_with_flags(fd_flags, status_flags) {
         Ok((read_fd, write_fd)) => {
             // Both descriptors are allocated by the same `vfs_pipe` table mutation, so they share
             // the post-mutation generation; report it so libposix stamps both cache entries.

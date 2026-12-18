@@ -23,6 +23,7 @@ cfg_if::cfg_if! {
         pub mod chroot;
         pub mod dup;
         pub mod dup2;
+        pub mod dup3;
         pub mod execl;
         pub mod execle;
         pub mod execlp;

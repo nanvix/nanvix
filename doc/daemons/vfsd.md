@@ -316,6 +316,14 @@ An `openat` with `O_CLOEXEC` sets `FD_CLOEXEC` on the new descriptor, and one wi
 `FD_CLOFORK`, whatever the file, including a HostFS file once `hostfsd` opened it. `vfsd` creates
 the slot with these flags in place, so no fork or exec can observe the descriptor without them.
 
+A `PipeRequest` carries the per-descriptor flags (`FD_CLOEXEC` and `FD_CLOFORK`) of both new
+descriptors and the open file status flags (`O_NONBLOCK`) of both new open file descriptions, which
+libposix derives from the `O_CLOEXEC`, `O_CLOFORK`, and `O_NONBLOCK` flags of `pipe2()`. A
+`Dup2Request` carries the per-descriptor flags of the target descriptor, which libposix derives from
+the `O_CLOEXEC` and `O_CLOFORK` flags of `dup3()`, and which `dup2()` leaves clear. `vfsd` creates
+or re-points the slots with these flags in place, and rejects unknown flags with `EINVAL`. libposix
+rejects a `dup3()` of a descriptor onto itself with `EINVAL` before it sends a request.
+
 `/dev/stdin`, `/dev/stdout`, and `/dev/stderr` name the caller's descriptors `0`, `1`, and `2`.
 Opening one duplicates the named descriptor as if by `dup`, rather than reopening the underlying
 file as Linux does: the new descriptor shares the open file description, so the file offset and
@@ -557,9 +565,9 @@ operations such as `dup2`, fork, exec, and close have consistent lifetime semant
 
 The request also carries the per-descriptor flags (`FD_CLOEXEC` and `FD_CLOFORK`) and the open file
 status flags (`O_NONBLOCK`) of the new descriptor, which libposix derives from the `SOCK_CLOEXEC`,
-`SOCK_CLOFORK`, and `SOCK_NONBLOCK` flags of `socket()` and `socketpair()`. `vfsd` creates the slot
-with these flags in place, so no fork or exec can observe the descriptor without them. It rejects
-unknown flags with `EINVAL`.
+`SOCK_CLOFORK`, and `SOCK_NONBLOCK` flags of `socket()`, `socketpair()`, and `accept4()`. `vfsd`
+creates the slot with these flags in place, so no fork or exec can observe the descriptor without
+them. It rejects unknown flags with `EINVAL`.
 
 `vfsd` also answers `fstat` for a socket descriptor from its slot. It reports `S_IFSOCK` with no
 size or blocks on a synthetic socket device, and the registration time for all three timestamps.

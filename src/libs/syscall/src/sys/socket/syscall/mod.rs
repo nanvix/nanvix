@@ -25,7 +25,10 @@ mod socketpair;
 //==================================================================================================
 
 pub use self::{
-    accept::accept,
+    accept::{
+        accept,
+        accept_with_flags,
+    },
     bind::bind,
     connect::connect,
     getpeername::getpeername,

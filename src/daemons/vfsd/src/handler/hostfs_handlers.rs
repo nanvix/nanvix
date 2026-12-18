@@ -193,16 +193,19 @@ pub(crate) fn handle_close_with_hostfs(
     Some(super::short::handle_close(source, msg))
 }
 
-/// Handles `dup2(oldfd, newfd)` as an authoritative slot-table operation.
+/// Handles `dup2(oldfd, newfd)` and `dup3(oldfd, newfd, flags)` as an authoritative slot-table
+/// operation.
 ///
 /// `newfd` is re-pointed at `oldfd`'s open file description, which works uniformly across every
 /// backend — including the cross-backend redirections the old split descriptor model could not
-/// express (e.g. `dup2(file_fd, 1)` so a subsequent `write(1)` lands in the file). The descriptor
-/// previously held by `newfd` is closed with the *same* last-reference accounting as a real
-/// `close`: a displaced pipe end fires its EOF/`EPIPE` wakeup, and a displaced host-backed last
-/// reference has its remote handle closed on hostfsd. That remote close is fire-and-forget — POSIX
-/// specifies that `dup2`'s implicit close ignores errors — so no pending op is registered and the
-/// main loop discards hostfsd's acknowledgement via the `FIRE_AND_FORGET` sentinel.
+/// express (e.g. `dup2(file_fd, 1)` so a subsequent `write(1)` lands in the file). `newfd` gets the
+/// per-descriptor flags that the request carries (none for `dup2`), set as its slot is re-pointed,
+/// so the flags of `dup3()` take effect atomically. Unknown flags are rejected with `EINVAL`. The
+/// descriptor previously held by `newfd` is closed with the *same* last-reference accounting as a
+/// real `close`: a displaced pipe end fires its EOF/`EPIPE` wakeup, and a displaced host-backed
+/// last reference has its remote handle closed on hostfsd. That remote close is fire-and-forget —
+/// POSIX specifies that `dup2`'s implicit close ignores errors — so no pending op is registered and
+/// the main loop discards hostfsd's acknowledgement via the `FIRE_AND_FORGET` sentinel.
 ///
 /// Because the remote reclaim never blocks, this returns a response synchronously rather than
 /// deferring like the hostfs-aware close path.
@@ -214,6 +217,10 @@ pub(crate) fn handle_dup2(
     let req: Dup2Request = Dup2Request::from_bytes(msg.payload);
     let oldfd: i32 = req.oldfd;
     let newfd: i32 = req.newfd;
+    let fd_flags: ::vfs::fd::FdFlags = match ::vfs::fd::FdFlags::try_from_bits(req.fd_flags) {
+        Ok(fd_flags) => fd_flags,
+        Err(e) => return build_error(source, fat32_to_error_code(&e)),
+    };
 
     // POSIX: an invalid source descriptor fails with `EBADF` and leaves `newfd` untouched.
     if ::vfs::fd::vfs_resolve(oldfd).is_none() {
@@ -237,7 +244,7 @@ pub(crate) fn handle_dup2(
 
     // Perform the authoritative table mutation: `newfd` now aliases `oldfd`'s description. This
     // drops the displaced description locally; its external reclaim is performed below.
-    if let Err(e) = ::vfs::fd::vfs_dup2(oldfd, newfd) {
+    if let Err(e) = ::vfs::fd::vfs_dup2_with_flags(oldfd, newfd, fd_flags) {
         return build_error(source, fat32_to_error_code(&e));
     }
 

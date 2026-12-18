@@ -133,6 +133,54 @@ static void test_socketpair(void)
     assert(errno == EINVAL);
 }
 
+// Tests accept4() with socket creation flags.
+static void test_accept4(struct in_addr sin_addr)
+{
+    int server = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(server >= 0);
+    struct sockaddr_in addr = {
+        .sin_len = sizeof(addr),
+        .sin_family = AF_INET,
+        .sin_port = htons(0),
+        .sin_addr = sin_addr,
+    };
+    assert(bind(server, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
+    assert(listen(server, 1) == 0);
+    socklen_t addrlen = sizeof(addr);
+    assert(getsockname(server, (struct sockaddr *)&addr, &addrlen) == 0);
+
+    // Each socket creation flag is accepted, on its own and with the others, and a child inherits
+    // the accepted socket unless it was accepted with SOCK_CLOFORK.
+    const int flags[] = {0, SOCK_CLOEXEC, SOCK_CLOFORK, SOCK_NONBLOCK, ALL_SOCKET_FLAGS};
+    for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+        int client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        assert(client >= 0);
+        assert(connect(client, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
+        struct sockaddr_in peer = {0};
+        socklen_t peerlen = sizeof(peer);
+        int accepted = accept4(server, (struct sockaddr *)&peer, &peerlen, flags[i]);
+        assert(accepted >= 0);
+        assert(peer.sin_family == AF_INET);
+        assert(is_inherited(accepted) == ((flags[i] & SOCK_CLOFORK) == 0));
+        assert(close(accepted) == 0);
+        assert(close(client) == 0);
+    }
+
+    // A bit that is not a socket creation flag fails with EINVAL before a connection is accepted, so
+    // the pending connection is left to the next call.
+    int client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(client >= 0);
+    assert(connect(client, (const struct sockaddr *)&addr, sizeof(addr)) == 0);
+    errno = 0;
+    assert(accept4(server, NULL, NULL, UNSUPPORTED_SOCKET_FLAG) == -1);
+    assert(errno == EINVAL);
+    int accepted = accept4(server, NULL, NULL, SOCK_CLOEXEC);
+    assert(accepted >= 0);
+    assert(close(accepted) == 0);
+    assert(close(client) == 0);
+    assert(close(server) == 0);
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
@@ -144,6 +192,7 @@ void test_socket_flags(struct in_addr sin_addr)
 
     test_socket(sin_addr);
     test_socketpair();
+    test_accept4(sin_addr);
 
     fprintf(stderr, "passed\n");
 }

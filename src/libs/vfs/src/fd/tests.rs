@@ -2506,6 +2506,11 @@ fn forget_processes(pids: &[ProcessIdentifier]) {
     *CONSOLE_TERMINAL.lock() = None;
 }
 
+/// Allocates a descriptor for `handle` in the current process, with no descriptor or status flags.
+fn alloc_fd(handle: VfsFileHandle) -> Result<c_int, Fat32Error> {
+    alloc_fd_with_flags(handle, FdFlags::default(), 0)
+}
+
 /// Tests file creation mask normalization, fork inheritance, and exec preservation.
 #[test]
 fn umask_follows_process_lifecycle() {
@@ -2935,6 +2940,46 @@ fn pipe_nonblock_status_flags_round_trip() {
     );
     // Status flags are per open file description: the write end is unaffected.
     assert_eq!(vfs_get_status_flags(write_fd), 0, "the write end is unaffected");
+
+    forget_processes(&[pid]);
+}
+
+/// Tests that `vfs_pipe_with_flags` creates both ends with the requested descriptor and status
+/// flags, and that it rejects status flags other than `O_NONBLOCK` without allocating anything.
+#[test]
+fn pipe_with_flags_sets_descriptor_and_status_flags() {
+    use ::sysapi::fcntl::file_status_flags::{
+        O_APPEND,
+        O_NONBLOCK,
+    };
+    let _guard = FORK_TEST_GUARD.lock();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7151);
+    set_current_process(pid);
+
+    for (fd_flags, status_flags) in [
+        (0, 0),
+        (FD_CLOEXEC, 0),
+        (FD_CLOFORK, O_NONBLOCK),
+        (FD_CLOEXEC | FD_CLOFORK, O_NONBLOCK),
+    ] {
+        let flags: FdFlags = FdFlags::try_from_bits(fd_flags).expect("valid descriptor flags");
+        let (read_fd, write_fd): (c_int, c_int) =
+            vfs_pipe_with_flags(flags, status_flags).expect("pipe creation should succeed");
+        for fd in [read_fd, write_fd] {
+            assert_eq!(vfs_get_fd_flags(fd), Some(flags), "descriptor flags of pipe end {fd}");
+            assert_eq!(vfs_get_status_flags(fd), status_flags, "status flags of pipe end {fd}");
+        }
+        vfs_close(read_fd).expect("closing the read end should succeed");
+        vfs_close(write_fd).expect("closing the write end should succeed");
+    }
+
+    let generation: u64 = vfs_current_generation();
+    assert_eq!(
+        vfs_pipe_with_flags(FdFlags::default(), O_APPEND),
+        Err(Fat32Error::InvalidArgument),
+        "status flags other than O_NONBLOCK are rejected"
+    );
+    assert_eq!(vfs_current_generation(), generation, "a rejected pipe allocates no descriptor");
 
     forget_processes(&[pid]);
 }
@@ -4335,6 +4380,32 @@ fn dup2_noop_and_invalid_arguments() {
         Fat32Error::InvalidFd,
         "newfd outside the flat namespace is rejected"
     );
+
+    forget_processes(&[pid]);
+}
+
+/// Tests that `vfs_dup2_with_flags` gives `newfd` exactly the requested descriptor flags, whatever
+/// the flags of the descriptor that it replaces, and that it leaves the flags of `oldfd` alone.
+#[test]
+fn dup2_with_flags_sets_descriptor_flags() {
+    let _guard = FORK_TEST_GUARD.lock();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x750b);
+    set_current_process(pid);
+
+    let fd: c_int = vfs_alloc_hostfs(68, false, None, file_access_mode::O_RDONLY).expect("alloc");
+    let both: c_int = file_creation_flags::O_CLOEXEC | file_creation_flags::O_CLOFORK;
+    let target: c_int =
+        vfs_alloc_hostfs(69, false, None, file_access_mode::O_RDONLY | both).expect("alloc target");
+    for fd_flags in [FD_CLOEXEC | FD_CLOFORK, FD_CLOFORK, FD_CLOEXEC, 0] {
+        let flags: FdFlags = FdFlags::try_from_bits(fd_flags).expect("valid descriptor flags");
+        assert_eq!(vfs_dup2_with_flags(fd, target, flags), Ok(target));
+        assert_eq!(vfs_get_fd_flags(target), Some(flags), "descriptor flags of the duplicate");
+        assert_eq!(vfs_get_fd_flags(fd), Some(FdFlags::default()), "the source keeps its flags");
+        assert!(
+            Arc::ptr_eq(&entry_arc(fd).unwrap(), &entry_arc(target).unwrap()),
+            "the duplicate must alias the open file description of the source"
+        );
+    }
 
     forget_processes(&[pid]);
 }

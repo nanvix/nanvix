@@ -24,6 +24,23 @@ use ::sys::{
     },
     pm::ThreadIdentifier,
 };
+use ::sysapi::{
+    fcntl::{
+        file_creation_flags::{
+            O_CLOEXEC,
+            O_CLOFORK,
+        },
+        file_status_flags::O_NONBLOCK,
+    },
+    ffi::c_int,
+};
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Flags that `pipe2()` accepts.
+const PIPE2_FLAGS: c_int = O_CLOEXEC | O_CLOFORK | O_NONBLOCK;
 
 //==================================================================================================
 // Standalone Functions
@@ -32,19 +49,59 @@ use ::sys::{
 pub fn pipe() -> Result<[i32; 2], Error> {
     ::syslog::trace!("pipe()");
 
-    pipe_vfsd()
+    pipe_vfsd(0, 0)
+}
+
+///
+/// # Description
+///
+/// Creates a pipe with the flags that `flags` requests: `O_CLOEXEC` sets `FD_CLOEXEC` and
+/// `O_CLOFORK` sets `FD_CLOFORK` on both descriptors, and `O_NONBLOCK` sets `O_NONBLOCK` on both
+/// open file descriptions. vfsd creates the descriptors with these flags in place, so no `fork` or
+/// `exec` can observe either descriptor without them.
+///
+/// # Parameters
+///
+/// - `flags`: Bitwise OR of zero or more of `O_CLOEXEC`, `O_CLOFORK`, and `O_NONBLOCK`.
+///
+/// # Returns
+///
+/// On success, the read and write descriptors of the pipe are returned, in this order. On failure,
+/// an error is returned instead, and no descriptor is allocated.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: `flags` has a bit set other than `O_CLOEXEC`, `O_CLOFORK`, and
+///   `O_NONBLOCK`.
+///
+pub fn pipe2(flags: c_int) -> Result<[i32; 2], Error> {
+    ::syslog::trace!("pipe2(): flags={flags:#x}");
+
+    if flags & !PIPE2_FLAGS != 0 {
+        let reason: &str = "unsupported pipe flags";
+        ::syslog::warn!("pipe2(): {reason} (flags={flags:#x})");
+        return Err(Error::new(ErrorCode::InvalidArgument, reason));
+    }
+
+    pipe_vfsd(super::descriptor_flags(flags), flags & O_NONBLOCK)
 }
 
 /// Sends a `pipe` request to vfsd via IPC and parses the response.
 ///
 /// Mirrors the short-syscall convention used by `close`: send the request, then receive the reply.
-/// vfsd allocates the shared pipe buffer and the two descriptors and returns them.
-fn pipe_vfsd() -> Result<[i32; 2], Error> {
+/// vfsd allocates the shared pipe buffer and the two descriptors, with the per-descriptor flags
+/// `fd_flags` and the status flags `status_flags`, and returns them.
+fn pipe_vfsd(fd_flags: c_int, status_flags: c_int) -> Result<[i32; 2], Error> {
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
 
     // Build request and send it to vfsd over local IPC.
-    let mut request: Message =
-        PipeRequest::build(tid, crate::VFS_DESTINATION, crate::VFS_MESSAGE_TYPE);
+    let mut request: Message = PipeRequest::build(
+        tid,
+        fd_flags,
+        status_flags,
+        crate::VFS_DESTINATION,
+        crate::VFS_MESSAGE_TYPE,
+    );
     let token: RequestToken = crate::rpc::send_request(&mut request)?;
 
     // Receive response.
@@ -107,6 +164,7 @@ fn parse_pipe_response(response: Message) -> Result<[i32; 2], Error> {
 
 pub mod bindings {
     use crate::errno::__errno_location;
+    use ::sys::error::Error;
     use ::sysapi::ffi::c_int;
     use ::syslog::trace_syscall;
 
@@ -127,7 +185,45 @@ pub mod bindings {
     #[unsafe(no_mangle)]
     #[trace_syscall]
     pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
-        match super::pipe() {
+        unsafe { store_pipe(fds, super::pipe()) }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Creates a pipe with the flags that `flags` requests, which are set atomically: `O_CLOEXEC`
+    /// sets `FD_CLOEXEC` and `O_CLOFORK` sets `FD_CLOFORK` on both descriptors, and `O_NONBLOCK`
+    /// sets `O_NONBLOCK` on both open file descriptions.
+    ///
+    /// # Parameters
+    ///
+    /// - `fds`: Array to store the file descriptors of the pipe.
+    /// - `flags`: Bitwise OR of zero or more of `O_CLOEXEC`, `O_CLOFORK`, and `O_NONBLOCK`.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, `0` is returned. Otherwise, it returns -1, sets `errno` to
+    /// indicate the error, and leaves `fds` unmodified: `EINVAL` if `flags` has another bit set.
+    ///
+    /// # Safety
+    ///
+    /// This function is unsafe because it dereferences a raw pointer. The caller must ensure that
+    /// `fds` points to an array of two `int`.
+    ///
+    #[unsafe(no_mangle)]
+    #[trace_syscall]
+    pub unsafe extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
+        unsafe { store_pipe(fds, super::pipe2(flags)) }
+    }
+
+    /// Stores the descriptors of a new pipe in `fds` and returns `0`, or sets `errno` to the error
+    /// that the creation of the pipe failed with and returns `-1`.
+    ///
+    /// # Safety
+    ///
+    /// `fds` must point to an array of two `int`.
+    unsafe fn store_pipe(fds: *mut c_int, pipe: Result<[i32; 2], Error>) -> c_int {
+        match pipe {
             Ok([read_fd, write_fd]) => {
                 ::syslog::trace!("pipe(): read_fd={read_fd:?}, write_fd={write_fd:?}");
                 unsafe {

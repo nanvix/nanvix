@@ -7,7 +7,10 @@
 
 use crate::{
     errno::__errno_location,
-    sys::socket::SocketAddr,
+    sys::socket::{
+        SocketAddr,
+        SocketFlags,
+    },
 };
 use ::sysapi::{
     ffi::c_int,
@@ -65,6 +68,31 @@ pub unsafe extern "C" fn accept(
     sockaddr: *mut sockaddr,
     len: *mut socklen_t,
 ) -> c_int {
+    accept_with_flags(sockfd, sockaddr, len, SocketFlags::default())
+}
+
+///
+/// # Description
+///
+/// Accepts a connection on the listening socket `sockfd`, creating the descriptor of the accepted
+/// socket with the socket creation flags `flags`, and stores the address of its peer in `sockaddr`
+/// and `len`, if requested. This is the body of `accept()` and `accept4()`.
+///
+/// # Returns
+///
+/// The descriptor of the accepted socket on success. On error, `-1` is returned and `errno` is set
+/// to indicate the error.
+///
+/// # Safety
+///
+/// The caller must ensure the conditions that `accept()` requires.
+///
+pub(super) unsafe fn accept_with_flags(
+    sockfd: c_int,
+    sockaddr: *mut sockaddr,
+    len: *mut socklen_t,
+    flags: SocketFlags,
+) -> c_int {
     // Check if sockaddr and len is invalid.
     if !sockaddr.is_null() && len.is_null() {
         ::syslog::warn!(
@@ -74,7 +102,7 @@ pub unsafe extern "C" fn accept(
     }
 
     // Accept connection and check for errors.
-    match crate::sys::socket::syscall::accept(sockfd) {
+    match crate::sys::socket::syscall::accept_with_flags(sockfd, flags) {
         Ok((sockfd, sockaddr_)) => {
             // Store socket address, if requested.
             let (sockaddr_, len_) = From::<&SocketAddr>::from(&sockaddr_);

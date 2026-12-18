@@ -27,17 +27,31 @@ use ::sys::{
 // PipeRequest
 //==================================================================================================
 
+///
+/// # Description
+///
+/// Request message of the `pipe()` and `pipe2()` system calls. It carries the flags of the new
+/// descriptors and of their open file descriptions, which vfsd sets as it allocates them, so the
+/// flags of `pipe2()` (`O_CLOEXEC`, `O_CLOFORK`, and `O_NONBLOCK`) take effect atomically.
+///
 #[repr(C, packed)]
 pub struct PipeRequest {
+    /// Per-descriptor flags (`FD_CLOEXEC`, `FD_CLOFORK`) of both new descriptors.
+    pub fd_flags: i32,
+    /// Open file status flags (`O_NONBLOCK`) of both new open file descriptions.
+    pub status_flags: i32,
     _padding: [u8; Self::PADDING_SIZE],
 }
 ::static_assert::assert_eq_size!(PipeRequest, SystemCallMessage::PAYLOAD_SIZE);
 
 impl PipeRequest {
-    pub const PADDING_SIZE: usize = SystemCallMessage::PAYLOAD_SIZE;
+    pub const PADDING_SIZE: usize =
+        SystemCallMessage::PAYLOAD_SIZE - mem::size_of::<i32>() - mem::size_of::<i32>();
 
-    fn new() -> Self {
+    fn new(fd_flags: i32, status_flags: i32) -> Self {
         Self {
+            fd_flags,
+            status_flags,
             _padding: [0; Self::PADDING_SIZE],
         }
     }
@@ -52,10 +66,12 @@ impl PipeRequest {
 
     pub fn build(
         tid: ThreadIdentifier,
+        fd_flags: i32,
+        status_flags: i32,
         destination: ProcessIdentifier,
         message_type: MessageType,
     ) -> Message {
-        let message: PipeRequest = PipeRequest::new();
+        let message: PipeRequest = PipeRequest::new(fd_flags, status_flags);
         let message: SystemCallMessage =
             SystemCallMessage::new(SystemCallMessageKind::PipeRequest, message.into_bytes());
         let message: Message = Message::new(

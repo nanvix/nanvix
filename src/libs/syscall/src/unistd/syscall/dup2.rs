@@ -27,12 +27,12 @@ use ::sysapi::ffi::c_int;
 /// requires vfsd's authoritative slot table.
 pub fn dup2(oldfd: c_int, newfd: c_int) -> Result<c_int, Error> {
     ::syslog::trace!("dup2(): oldfd={:?}, newfd={:?}", oldfd, newfd);
-    dup2_via_vfsd(oldfd, newfd)
+    dup2_via_vfsd(oldfd, newfd, 0)
 }
 
 /// Re-points `newfd` at `oldfd` by asking vfsd to perform the slot-table mutation on its
-/// authoritative table.
-fn dup2_via_vfsd(oldfd: c_int, newfd: c_int) -> Result<c_int, Error> {
+/// authoritative table, which gives `newfd` the per-descriptor flags `fd_flags`.
+pub(super) fn dup2_via_vfsd(oldfd: c_int, newfd: c_int, fd_flags: c_int) -> Result<c_int, Error> {
     use crate::{
         unistd::message::{
             Dup2Request,
@@ -52,8 +52,14 @@ fn dup2_via_vfsd(oldfd: c_int, newfd: c_int) -> Result<c_int, Error> {
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
 
     // Build request and send it. The descriptors are the caller-facing flat numbers vfsd owns.
-    let mut request: Message =
-        Dup2Request::build(tid, oldfd, newfd, crate::VFS_DESTINATION, crate::VFS_MESSAGE_TYPE);
+    let mut request: Message = Dup2Request::build(
+        tid,
+        oldfd,
+        newfd,
+        fd_flags,
+        crate::VFS_DESTINATION,
+        crate::VFS_MESSAGE_TYPE,
+    );
     let token: RequestToken = crate::rpc::send_request(&mut request)?;
 
     // Receive response.
