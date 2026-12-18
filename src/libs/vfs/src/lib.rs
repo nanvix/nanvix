@@ -92,6 +92,9 @@ pub mod mount;
 /// Namespace of POSIX message queues.
 pub mod mqueue;
 
+/// Bound on the requests that the VFS daemon parks.
+pub mod parking;
+
 /// Resolved VFS paths.
 pub mod path;
 

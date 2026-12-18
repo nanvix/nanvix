@@ -85,37 +85,43 @@ fn park_requests(
     console_wait: &mut ConsoleWaitTable,
     pipe_wait: &mut PipeWaitTable,
 ) {
-    pipe_wait.park_reader(
-        PIPE_ID,
-        BlockedReader {
-            response_context: response_context(pid, tid, PIPE_READ_REQUEST),
-            source_tid: tid,
+    pipe_wait
+        .park_reader(
+            PIPE_ID,
+            BlockedReader {
+                response_context: response_context(pid, tid, PIPE_READ_REQUEST),
+                source_tid: tid,
+                source_pid: pid,
+                fd: 3,
+                count: 1,
+                error: None,
+            },
+        )
+        .expect("the pipe wait table should take the read");
+    pipe_wait
+        .park_writer(
+            PIPE_ID,
+            BlockedWriter {
+                response_context: response_context(pid, tid, PIPE_WRITE_REQUEST),
+                source_tid: tid,
+                source_pid: pid,
+                fd: 4,
+                data: vec![0xa7],
+                written: 0,
+                total: 1,
+            },
+        )
+        .expect("the pipe wait table should take the write");
+    console_wait
+        .park(BlockedConsoleReader {
+            response_context: response_context(pid, tid, CONSOLE_READ_REQUEST),
             source_pid: pid,
-            fd: 3,
+            source_tid: tid,
+            fd: 0,
             count: 1,
             error: None,
-        },
-    );
-    pipe_wait.park_writer(
-        PIPE_ID,
-        BlockedWriter {
-            response_context: response_context(pid, tid, PIPE_WRITE_REQUEST),
-            source_tid: tid,
-            source_pid: pid,
-            fd: 4,
-            data: vec![0xa7],
-            written: 0,
-            total: 1,
-        },
-    );
-    console_wait.park(BlockedConsoleReader {
-        response_context: response_context(pid, tid, CONSOLE_READ_REQUEST),
-        source_pid: pid,
-        source_tid: tid,
-        fd: 0,
-        count: 1,
-        error: None,
-    });
+        })
+        .expect("the console wait table should take the read");
     pending
         .insert(
             op_id,

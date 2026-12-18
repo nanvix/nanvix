@@ -2,6 +2,9 @@
 // Licensed under the MIT License.
 
 //! Suspended console readers awaiting cooked terminal input.
+//!
+//! The queue holds at most [`::vfs::parking::PARKED_PER_THREAD_MAX`] reads of a thread, each under
+//! its own request identifier, and refuses others (see [`::vfs::parking`]).
 
 extern crate alloc;
 
@@ -50,8 +53,22 @@ impl ConsoleWaitTable {
     }
 
     /// Parks a reader at the back of the console queue.
-    pub fn park(&mut self, reader: BlockedConsoleReader) {
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::ResourceBusy`]: The queue holds a read of the thread of `reader` with its
+    ///   identifier, or as many reads of the thread as it may (see [`::vfs::parking::admit()`]).
+    pub fn park(&mut self, reader: BlockedConsoleReader) -> Result<(), ErrorCode> {
+        ::vfs::parking::admit(
+            self.readers.iter().map(|parked| {
+                (parked.source_pid, parked.source_tid, parked.response_context.request_id())
+            }),
+            reader.source_pid,
+            reader.source_tid,
+            reader.response_context.request_id(),
+        )?;
         self.readers.push_back(reader);
+        Ok(())
     }
 
     /// Returns a snapshot of the front reader.
@@ -129,3 +146,10 @@ impl ConsoleWaitTable {
         self.read_retry_pending = false;
     }
 }
+
+//==================================================================================================
+// Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

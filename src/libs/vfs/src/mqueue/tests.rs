@@ -25,6 +25,14 @@ fn waiter(pid: ProcessIdentifier, tid: i32) -> MessageQueueWaiter {
     }
 }
 
+/// Returns the request `request_id` of thread `tid` of the default process.
+fn request(tid: i32, request_id: u32) -> MessageQueueWaiter {
+    MessageQueueWaiter {
+        request_id: RequestIdentifier::from_raw(request_id),
+        ..waiter(pid(), tid)
+    }
+}
+
 /// Returns a namespace in which the default process created `queue` and opened it at descriptor 0
 /// with `oflag`.
 fn table_with(oflag: c_int) -> MessageQueueTable {
@@ -206,10 +214,55 @@ fn full_and_empty_queues_wait_or_fail() {
 #[test]
 fn as_many_sends_wait_as_the_queue_holds_messages() {
     let mut table: MessageQueueTable = table_with(O_RDWR);
+    // Each send comes from a thread of its own, as a thread may have few requests waiting.
     for index in 0..2 * ATTRIBUTES.0 {
-        assert_eq!(send(&mut table, 0, b"m"), Ok(index < ATTRIBUTES.0), "send {index}");
+        let sender: MessageQueueWaiter = request(40 + index as i32, 1);
+        let sent: Result<Option<u64>, ErrorCode> =
+            table.send(pid(), 0, 1, 0, b"m".to_vec(), sender);
+        assert_eq!(sent.map(|queued| queued.is_some()), Ok(index < ATTRIBUTES.0), "send {index}");
     }
     assert_eq!(send(&mut table, 0, b"m"), Err(ErrorCode::OutOfMemory));
+}
+
+#[test]
+fn requests_of_a_thread_are_bounded_and_distinct() {
+    let mut table: MessageQueueTable = table_with(O_RDWR);
+    let queue: u64 = table.names["queue"];
+    // A full queue of two messages, on which sends wait.
+    assert_eq!(table.open(pid(), "full", O_CREAT | O_RDWR, (2, 8)), Ok(1));
+    let full: u64 = table.names["full"];
+    for request_id in 1..=2 {
+        let sender: MessageQueueWaiter = request(30, request_id);
+        assert_eq!(table.send(pid(), 1, 1, 0, b"m".to_vec(), sender), Ok(Some(full)));
+    }
+
+    // The receives and the sends of a thread that wait for any queue count alike.
+    let bound: u32 = parking::PARKED_PER_THREAD_MAX as u32;
+    for request_id in 1..bound {
+        let receiver: MessageQueueWaiter = request(20, request_id);
+        assert_eq!(table.receive(pid(), 0, 8, receiver), Ok(queue), "receive {request_id}");
+    }
+    let sender: MessageQueueWaiter = request(20, bound);
+    assert_eq!(table.send(pid(), 1, 1, 0, b"m".to_vec(), sender), Ok(None), "send");
+    let extra: MessageQueueWaiter = request(20, bound + 1);
+    let refused: Result<u64, ErrorCode> = Err(ErrorCode::ResourceBusy);
+    assert_eq!(table.receive(pid(), 0, 8, extra), refused, "receive past bound");
+    let sent: Result<Option<u64>, ErrorCode> = table.send(pid(), 1, 1, 0, b"m".to_vec(), extra);
+    assert_eq!(sent, Err(ErrorCode::ResourceBusy), "send past bound");
+    let other: MessageQueueWaiter = request(21, 1);
+    assert_eq!(table.receive(pid(), 0, 8, other), Ok(queue), "another thread");
+
+    // A request that stops waiting makes room for another.
+    assert!(table.cancel(sender), "waiting send");
+    assert_eq!(table.receive(pid(), 0, 8, extra), Ok(queue), "room was made");
+
+    // A request with the identity of a waiting one is refused, send or receive.
+    assert_eq!(table.receive(pid(), 0, 8, other), refused, "duplicate receive");
+    let sent: Result<Option<u64>, ErrorCode> = table.send(pid(), 1, 1, 0, b"m".to_vec(), other);
+    assert_eq!(sent, Err(ErrorCode::ResourceBusy), "duplicate send");
+    let receivers: usize = table.queues[&queue].receivers.len();
+    assert_eq!(receivers, bound as usize + 1, "refused receives do not wait");
+    assert!(table.queues[&full].senders.is_empty(), "refused sends do not wait");
 }
 
 #[test]
@@ -306,6 +359,8 @@ fn purge_tid_drops_only_the_waits_of_the_thread() {
         assert_eq!(table.send(pid(), 1, 1, 0, b"m".to_vec(), sender), Ok(queued));
     }
     table.purge_tid(pid(), dead.tid);
-    let sent: Result<Option<u64>, ErrorCode> = table.send(pid(), 1, 1, 0, b"m".to_vec(), sibling);
+    // The receive of the sibling still waits, so its send is another request.
+    let sent: Result<Option<u64>, ErrorCode> =
+        table.send(pid(), 1, 1, 0, b"m".to_vec(), request(21, 2));
     assert_eq!(sent, Ok(None), "the send waits");
 }
