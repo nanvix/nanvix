@@ -72,6 +72,9 @@ extern void test_thread_local(void);
 // Tests if pthread attributes can be initialized and destroyed.
 extern void test_pthread_attr_init_destroy(void);
 
+// Tests if pthread_attr_init() initializes an object regardless of its previous contents.
+extern void test_pthread_attr_init_garbage(void);
+
 // Tests if the detach state attribute can be set and retrieved.
 extern void test_pthread_attr_setdetachstate(void);
 
@@ -98,6 +101,9 @@ extern void test_pthread_mutexattr_destroy(void);
 
 // Tests if pthread_getattr_np() can retrieve attributes and they can be destroyed.
 extern void test_pthread_getattr_np_destroy(void);
+
+// Tests if pthread_getattr_np() initializes an object regardless of its previous contents.
+extern void test_pthread_getattr_np_garbage(void);
 
 // Tests if the scheduling policy and parameters of a thread can be retrieved.
 extern void test_pthread_getschedparam(void);

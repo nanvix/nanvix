@@ -132,8 +132,11 @@ fn week_of_year(yday: i32, wday: i32, week_start: i32) -> i32 {
 // Core Formatter
 //==================================================================================================
 
-/// Expands `fmt` against the broken-down time `t`, writing the result through `w`.
-unsafe fn run(w: &mut Writer, fmt: &[u8], t: &tm) {
+/// Expands `fmt` against the broken-down time that `t` points to, writing the result through `w`.
+///
+/// The caller may leave the members of the broken-down time that `fmt` does not use uninitialized,
+/// so the conversions read the members that they use without forming a reference to it.
+unsafe fn run(w: &mut Writer, fmt: &[u8], t: *const tm) {
     let mut i: usize = 0;
     while i < fmt.len() {
         let c: u8 = fmt[i];
@@ -166,59 +169,63 @@ unsafe fn run(w: &mut Writer, fmt: &[u8], t: &tm) {
     }
 }
 
-/// Emits a single conversion specifier `spec`.
-unsafe fn emit_spec(w: &mut Writer, spec: u8, t: &tm) {
+/// Emits a single conversion specifier `spec`, reading the members of the broken-down time that `t`
+/// points to that it uses.
+unsafe fn emit_spec(w: &mut Writer, spec: u8, t: *const tm) {
     match spec {
         b'a' => {
-            if let Some(name) = name_for(&DAY_NAMES, t.tm_wday, 7) {
+            if let Some(name) = name_for(&DAY_NAMES, (*t).tm_wday, 7) {
                 w.put_bytes(name);
             }
         },
         b'A' => {
-            if (0..7).contains(&t.tm_wday) {
-                w.put_bytes(FULL_DAY_NAMES[t.tm_wday as usize]);
+            let wday: i32 = (*t).tm_wday;
+            if (0..7).contains(&wday) {
+                w.put_bytes(FULL_DAY_NAMES[wday as usize]);
             }
         },
         b'b' | b'h' => {
-            if let Some(name) = name_for(&MONTH_NAMES, t.tm_mon, 12) {
+            if let Some(name) = name_for(&MONTH_NAMES, (*t).tm_mon, 12) {
                 w.put_bytes(name);
             }
         },
         b'B' => {
-            if (0..12).contains(&t.tm_mon) {
-                w.put_bytes(FULL_MONTH_NAMES[t.tm_mon as usize]);
+            let mon: i32 = (*t).tm_mon;
+            if (0..12).contains(&mon) {
+                w.put_bytes(FULL_MONTH_NAMES[mon as usize]);
             }
         },
         b'c' => run(w, b"%a %b %e %H:%M:%S %Y", t),
-        b'C' => w.put_uint(((t.tm_year as i64 + TM_YEAR_BASE) / 100) as u64, 2, b'0'),
-        b'd' => w.put_uint(t.tm_mday as u64, 2, b'0'),
+        b'C' => w.put_uint((((*t).tm_year as i64 + TM_YEAR_BASE) / 100) as u64, 2, b'0'),
+        b'd' => w.put_uint((*t).tm_mday as u64, 2, b'0'),
         b'D' => run(w, b"%m/%d/%y", t),
-        b'e' => w.put_uint(t.tm_mday as u64, 2, b' '),
+        b'e' => w.put_uint((*t).tm_mday as u64, 2, b' '),
         b'F' => run(w, b"%Y-%m-%d", t),
-        b'H' => w.put_uint(t.tm_hour as u64, 2, b'0'),
-        b'I' => w.put_uint(hour12(t.tm_hour) as u64, 2, b'0'),
-        b'j' => w.put_uint((t.tm_yday + 1) as u64, 3, b'0'),
-        b'k' => w.put_uint(t.tm_hour as u64, 2, b' '),
-        b'l' => w.put_uint(hour12(t.tm_hour) as u64, 2, b' '),
-        b'm' => w.put_uint((t.tm_mon + 1) as u64, 2, b'0'),
-        b'M' => w.put_uint(t.tm_min as u64, 2, b'0'),
+        b'H' => w.put_uint((*t).tm_hour as u64, 2, b'0'),
+        b'I' => w.put_uint(hour12((*t).tm_hour) as u64, 2, b'0'),
+        b'j' => w.put_uint(((*t).tm_yday + 1) as u64, 3, b'0'),
+        b'k' => w.put_uint((*t).tm_hour as u64, 2, b' '),
+        b'l' => w.put_uint(hour12((*t).tm_hour) as u64, 2, b' '),
+        b'm' => w.put_uint(((*t).tm_mon + 1) as u64, 2, b'0'),
+        b'M' => w.put_uint((*t).tm_min as u64, 2, b'0'),
         b'n' => w.put(b'\n'),
-        b'p' => w.put_bytes(if t.tm_hour < 12 { b"AM" } else { b"PM" }),
-        b'P' => w.put_bytes(if t.tm_hour < 12 { b"am" } else { b"pm" }),
+        b'p' => w.put_bytes(if (*t).tm_hour < 12 { b"AM" } else { b"PM" }),
+        b'P' => w.put_bytes(if (*t).tm_hour < 12 { b"am" } else { b"pm" }),
         b'r' => run(w, b"%I:%M:%S %p", t),
         b'R' => run(w, b"%H:%M", t),
-        b'S' => w.put_uint(t.tm_sec as u64, 2, b'0'),
+        b'S' => w.put_uint((*t).tm_sec as u64, 2, b'0'),
         b't' => w.put(b'\t'),
         b'T' => run(w, b"%H:%M:%S", t),
         b'u' => {
-            let iso: i32 = if t.tm_wday == 0 { 7 } else { t.tm_wday };
+            let wday: i32 = (*t).tm_wday;
+            let iso: i32 = if wday == 0 { 7 } else { wday };
             w.put_uint(iso as u64, 0, b'0');
         },
-        b'U' => w.put_uint(week_of_year(t.tm_yday, t.tm_wday, 0) as u64, 2, b'0'),
-        b'w' => w.put_uint(t.tm_wday as u64, 0, b'0'),
-        b'W' => w.put_uint(week_of_year(t.tm_yday, t.tm_wday, 1) as u64, 2, b'0'),
-        b'y' => w.put_uint((t.tm_year as i64 + TM_YEAR_BASE).rem_euclid(100) as u64, 2, b'0'),
-        b'Y' => w.put_int(t.tm_year as i64 + TM_YEAR_BASE),
+        b'U' => w.put_uint(week_of_year((*t).tm_yday, (*t).tm_wday, 0) as u64, 2, b'0'),
+        b'w' => w.put_uint((*t).tm_wday as u64, 0, b'0'),
+        b'W' => w.put_uint(week_of_year((*t).tm_yday, (*t).tm_wday, 1) as u64, 2, b'0'),
+        b'y' => w.put_uint(((*t).tm_year as i64 + TM_YEAR_BASE).rem_euclid(100) as u64, 2, b'0'),
+        b'Y' => w.put_int((*t).tm_year as i64 + TM_YEAR_BASE),
         b'z' => w.put_bytes(b"+0000"),
         b'Z' => w.put_bytes(b"UTC"),
         b'%' => w.put(b'%'),
@@ -268,7 +275,9 @@ fn name_for(table: &[&'static [u8; 3]], index: i32, len: i32) -> Option<&'static
 /// # Safety
 ///
 /// This function is unsafe because it dereferences raw pointers. The caller must ensure that `s`
-/// has room for at least `max` bytes and that `format` and `timeptr` point to valid objects.
+/// has room for at least `max` bytes and that `format` and `timeptr` point to valid objects. The
+/// members of the broken-down time that the conversions of `format` do not use may be
+/// uninitialized.
 ///
 /// # References
 ///
@@ -288,8 +297,6 @@ pub unsafe extern "C" fn strftime(
         return 0;
     }
 
-    let t: &tm = &*timeptr;
-
     // Collect the null-terminated format string into a byte slice.
     let mut len: usize = 0;
     while *format.add(len) != 0 {
@@ -304,7 +311,7 @@ pub unsafe extern "C" fn strftime(
         overflow: false,
     };
 
-    run(&mut writer, fmt, t);
+    run(&mut writer, fmt, timeptr);
 
     if writer.overflow {
         return 0;

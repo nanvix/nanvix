@@ -96,7 +96,8 @@ unsafe fn write_year(buf: *mut c_char, offset: usize, year: i32) -> usize {
 /// # Safety
 ///
 /// This function is unsafe because it dereferences raw pointers `timeptr` and `buf`. The caller
-/// must ensure `buf` has room for at least 26 bytes.
+/// must ensure `buf` has room for at least 26 bytes. The members of the structure that this
+/// function does not use, such as `tm_yday` and `tm_isdst`, may be uninitialized.
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn asctime_r(timeptr: *const tm, buf: *mut c_char) -> *mut c_char {
@@ -104,7 +105,18 @@ pub unsafe extern "C" fn asctime_r(timeptr: *const tm, buf: *mut c_char) -> *mut
         return core::ptr::null_mut();
     }
 
-    let t: &tm = &*timeptr;
+    // The caller may leave the members that this function does not use uninitialized, so copy the
+    // members that it uses without forming a reference to the structure.
+    let t: tm = tm {
+        tm_sec: (*timeptr).tm_sec,
+        tm_min: (*timeptr).tm_min,
+        tm_hour: (*timeptr).tm_hour,
+        tm_mday: (*timeptr).tm_mday,
+        tm_mon: (*timeptr).tm_mon,
+        tm_year: (*timeptr).tm_year,
+        tm_wday: (*timeptr).tm_wday,
+        ..tm::new()
+    };
 
     // Validate ranges to avoid out-of-bounds access.
     let wday: usize = if t.tm_wday >= 0 && t.tm_wday <= 6 {

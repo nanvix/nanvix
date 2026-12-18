@@ -8,6 +8,7 @@
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::c_int,
+    pthread::PTHREAD_COND_INITIALIZER,
     sys_types::{
         pthread_cond_t,
         pthread_condattr_t,
@@ -39,7 +40,8 @@ use ::syslog::trace_libcall;
 ///
 /// It is safe to call this function if the following conditions are met:
 ///
-/// - `cond` points to a valid `pthread_cond_t` structure.
+/// - `cond` points to memory that is valid for writes of a `pthread_cond_t` structure, which may be
+///   uninitialized.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]
@@ -62,6 +64,12 @@ pub unsafe extern "C" fn pthread_cond_init(
 
     // TODO: once we support custom attributes, dereference that pointer.
     let attr: pthread_condattr_t = pthread_condattr_t::default();
+
+    // The condition variable may be uninitialized, so store the value of the static initializer, to
+    // which this call is equivalent, before forming a reference to it. Condition variables are
+    // identified by their address and their value is never read, so this only initializes the
+    // memory that later calls form references over.
+    ::core::ptr::write(cond, PTHREAD_COND_INITIALIZER);
 
     match crate::pthread::pthread_cond_init(&mut *cond, &attr) {
         Ok(()) => 0,

@@ -41,8 +41,6 @@ use ::syslog::trace_libcall;
 ///
 /// - [`ErrorCode::InvalidArgument`] if `attr` points to an invalid address.
 /// - [`ErrorCode::InvalidArgument`] if `attr` points to a misaligned address.
-/// - [`ErrorCode::ResourceBusy`] if `attr` references a thread attribute object that was already
-///   initialized.
 ///
 /// # Safety
 ///
@@ -50,7 +48,8 @@ use ::syslog::trace_libcall;
 ///
 /// It is safe to call this function if the following conditions are met:
 ///
-/// - `attr` points to a valid `pthread_attr_t` structure.
+/// - `attr` points to memory that is valid for writes of a `pthread_attr_t` structure, which may be
+///   uninitialized.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]
@@ -71,14 +70,9 @@ pub unsafe extern "C" fn pthread_getattr_np(thread: pthread_t, attr: *mut pthrea
         return ErrorCode::InvalidArgument.get();
     }
 
-    match syscall::pthread_getattr_np(thread, &mut *attr) {
-        Ok(()) => {
-            ::syslog::trace!("pthread_getattr_np(): success (attr={attr:p})");
-            0
-        },
-        Err(error) => {
-            ::syslog::warn!("pthread_getattr_np(): {error:?} (attr={attr:p})");
-            error.code.get()
-        },
-    }
+    // The object may be uninitialized, so write the attributes without reading the object or
+    // forming a reference to it.
+    ::core::ptr::write(attr, syscall::thread_attributes(thread));
+    ::syslog::trace!("pthread_getattr_np(): success (attr={attr:p})");
+    0
 }

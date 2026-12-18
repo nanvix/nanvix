@@ -42,7 +42,9 @@ use ::sysapi::sys_types::time_t;
 ///
 /// # Safety
 ///
-/// This function is unsafe because it dereferences and writes to the raw pointer `timeptr`.
+/// This function is unsafe because it dereferences and writes to the raw pointer `timeptr`. The
+/// members of the structure that this function ignores on input, such as `tm_wday` and `tm_yday`,
+/// may be uninitialized.
 ///
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn mktime(timeptr: *mut tm) -> time_t {
@@ -50,7 +52,17 @@ pub unsafe extern "C" fn mktime(timeptr: *mut tm) -> time_t {
         return -1;
     }
 
-    let t: &mut tm = &mut *timeptr;
+    // The caller may leave the members that this function ignores on input uninitialized, so copy
+    // the members that it uses without forming a reference to the structure.
+    let t: tm = tm {
+        tm_sec: (*timeptr).tm_sec,
+        tm_min: (*timeptr).tm_min,
+        tm_hour: (*timeptr).tm_hour,
+        tm_mday: (*timeptr).tm_mday,
+        tm_mon: (*timeptr).tm_mon,
+        tm_year: (*timeptr).tm_year,
+        ..tm::new()
+    };
 
     // Normalize seconds → minutes.
     let mut total_min: i64 = i64::from(t.tm_min) + i64::from(t.tm_sec) / SECS_PER_MIN;

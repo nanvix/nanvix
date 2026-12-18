@@ -5,6 +5,7 @@
 // Imports
 //==================================================================================================
 
+use ::core::mem::MaybeUninit;
 use ::sys::{
     error::{
         Error,
@@ -48,6 +49,28 @@ use ::sysapi::{
 /// Upon success, an empty result is returned. Upon failure, an error is returned instead.
 ///
 pub fn sem_init(sem: &mut sem_t, value: c_uint) -> Result<(), Error> {
+    // SAFETY: `sem_init_uninit()` only writes an initialized semaphore through the reference, so
+    // `sem` remains initialized.
+    let sem: &mut MaybeUninit<sem_t> =
+        unsafe { &mut *(sem as *mut sem_t).cast::<MaybeUninit<sem_t>>() };
+    sem_init_uninit(sem, value)
+}
+
+///
+/// # Description
+///
+/// Initializes an unnamed semaphore whose memory may be uninitialized, as [`sem_init()`] does.
+///
+/// # Parameters
+///
+/// - `sem`: Semaphore to initialize.
+/// - `value`: Initial value of the semaphore.
+///
+/// # Returns
+///
+/// Upon success, an empty result is returned. Upon failure, an error is returned instead.
+///
+pub fn sem_init_uninit(sem: &mut MaybeUninit<sem_t>, value: c_uint) -> Result<(), Error> {
     // Reject values that cannot be represented by the semaphore counter.
     if value > c_int::MAX as c_uint {
         let reason: &str = "semaphore value exceeds maximum";
@@ -56,10 +79,12 @@ pub fn sem_init(sem: &mut sem_t, value: c_uint) -> Result<(), Error> {
     }
 
     // Initialize the semaphore state, giving the embedded mutex and condition variable the values
-    // of their static initializers.
-    sem.count = value as c_int;
-    sem.lock = PTHREAD_MUTEX_INITIALIZER;
-    sem.cond = PTHREAD_COND_INITIALIZER;
+    // of their static initializers. The semaphore may be uninitialized, so write it as a whole.
+    let sem: &mut sem_t = sem.write(sem_t {
+        count: value as c_int,
+        lock: PTHREAD_MUTEX_INITIALIZER,
+        cond: PTHREAD_COND_INITIALIZER,
+    });
 
     // Register the internal mutex and condition variable, keyed by their addresses.
     super::pthread_mutex_init(&mut sem.lock, &pthread_mutexattr_t::default())?;

@@ -8,6 +8,7 @@
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::c_int,
+    pthread::PTHREAD_MUTEX_INITIALIZER,
     sys_types::{
         pthread_mutex_t,
         pthread_mutexattr_t,
@@ -39,7 +40,8 @@ use ::syslog::trace_libcall;
 ///
 /// It is safe to call this function if the following conditions are met:
 ///
-/// - `mutex` points to a valid `pthread_mutex_t` structure.
+/// - `mutex` points to memory that is valid for writes of a `pthread_mutex_t` structure, which may
+///   be uninitialized.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]
@@ -60,6 +62,12 @@ pub unsafe extern "C" fn pthread_mutex_init(
 
     // TODO: once we support custom attributes, dereference that pointer.
     let attr: pthread_mutexattr_t = pthread_mutexattr_t::default();
+
+    // The mutex may be uninitialized, so store the value of the static initializer, to which this
+    // call is equivalent, before forming a reference to it. Mutexes are identified by their address
+    // and their value is never read, so this only initializes the memory that later calls form
+    // references over.
+    ::core::ptr::write(mutex, PTHREAD_MUTEX_INITIALIZER);
 
     if let Err(error) = crate::pthread::pthread_mutex_init(&mut *mutex, &attr) {
         return error.code.get();

@@ -119,6 +119,8 @@ impl DlOpenMode {
 ///
 /// It is safe to use this function if the caller ensures that:
 /// - `addr` points to a valid address.
+/// - `dlip` points to memory that is valid for writes of a `DlInfo` structure, which may be
+///   uninitialized.
 /// - No other thread modifies the error state while this function is being executed.
 ///
 #[unsafe(no_mangle)]
@@ -144,8 +146,19 @@ pub unsafe extern "C" fn dladdr(addr: *const c_void, dlip: *mut DlInfo) -> i32 {
     let addr: VirtualAddress = VirtualAddress::from_raw_value(addr as usize);
 
     // Attempt to get the symbol information.
-    match dlfcn::dladdr(addr, &mut *dlip) {
-        Ok(()) => 0,
+    let mut info: DlInfo = DlInfo {
+        dli_fname: ptr::null(),
+        dli_fbase: ptr::null_mut(),
+        dli_sname: ptr::null(),
+        dli_saddr: ptr::null_mut(),
+    };
+    match dlfcn::dladdr(addr, &mut info) {
+        Ok(()) => {
+            // The structure may be uninitialized, so write the result without forming a reference
+            // to the structure.
+            ptr::write(dlip, info);
+            0
+        },
         Err(error) => {
             dlfcn::set_last_error(error.reason);
             ::syslog::warn!("dladdr(): {:?}", error);
