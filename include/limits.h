@@ -58,6 +58,7 @@ extern "C" {
 #define NAME_MAX 255
 #define OPEN_MAX 64
 #define PATH_MAX 1024
+#define PTHREAD_DESTRUCTOR_ITERATIONS 4
 #define PTHREAD_KEYS_MAX 128
 #define SEM_VALUE_MAX 0x7fffffff
 #define SSIZE_MAX INT_MAX

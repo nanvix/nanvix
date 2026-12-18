@@ -140,7 +140,7 @@ fn set_tls_values(value: usize) {
 
 fn test_thread_specific_data() -> Result<(), Error> {
     // Create a key for thread-specific data.
-    let key = pthread_key_create()
+    let key = pthread_key_create(None)
         .ok_or_else(|| Error::new(ErrorCode::OutOfMemory, "pthread_key_create failed"))?;
 
     // Set thread-specific data in the main thread.

@@ -57,6 +57,9 @@ extern void test_pthread_cond_static_init(void);
 // Tests if thread interface for operating on thread-specific data works.
 extern void test_pthread_tda(void);
 
+// Tests if the destructors of thread-specific data keys run when threads exit.
+extern void test_pthread_key_destructor(void);
+
 // Tests if calling `test_pthread_mutex_timedlock() works.
 extern void test_pthread_mutex_timedlock(void);
 

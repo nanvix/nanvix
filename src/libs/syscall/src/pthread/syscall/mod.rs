@@ -159,6 +159,8 @@ extern "C" fn pthread_start(arg: usize) -> usize {
     // arguments commonly point into the start routine's stack frame, which is already gone.
     cleanup::discard();
 
+    tda::run_destructors();
+
     finish_thread();
 
     if let Err(error) = ::sysalloc::tda::cleanup() {
@@ -487,6 +489,8 @@ pub fn pthread_exit(retval: usize) -> Result<!, Error> {
     ::syslog::trace!("pthread_exit(): retval={:?}", retval);
 
     cleanup::run();
+
+    tda::run_destructors();
 
     finish_thread();
 
