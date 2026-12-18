@@ -89,6 +89,9 @@ pub mod line_discipline;
 /// Mount table and path resolution.
 pub mod mount;
 
+/// Namespace of POSIX message queues.
+pub mod mqueue;
+
 /// Resolved VFS paths.
 pub mod path;
 
