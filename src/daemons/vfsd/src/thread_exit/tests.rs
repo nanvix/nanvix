@@ -186,7 +186,7 @@ fn only_kernel_thread_termination_is_accepted() {
 
     assert_eq!(error.code, ErrorCode::PermissionDenied);
     assert!(pending.get_mut(op_id).is_some(), "the hostfs operation should stay pending");
-    assert_eq!(pipe_wait.cancel(process, thread, PIPE_READ_REQUEST), Some(0));
+    assert_eq!(pipe_wait.cancel(process, thread, PIPE_READ_REQUEST), Some((PIPE_ID, 0)));
     assert!(console_wait.cancel(process, thread, CONSOLE_READ_REQUEST));
 }
 
@@ -233,8 +233,8 @@ fn thread_termination_reclaims_only_the_terminated_thread() {
     assert!(!console_wait.cancel(process, terminated, CONSOLE_READ_REQUEST));
 
     assert!(pending.get_mut(sibling_op).is_some(), "the sibling operation should stay pending");
-    assert_eq!(pipe_wait.cancel(process, sibling, PIPE_READ_REQUEST), Some(0));
-    assert_eq!(pipe_wait.cancel(process, sibling, PIPE_WRITE_REQUEST), Some(0));
+    assert_eq!(pipe_wait.cancel(process, sibling, PIPE_READ_REQUEST), Some((PIPE_ID, 0)));
+    assert_eq!(pipe_wait.cancel(process, sibling, PIPE_WRITE_REQUEST), Some((PIPE_ID, 0)));
     assert!(console_wait.cancel(process, sibling, CONSOLE_READ_REQUEST));
 }
 

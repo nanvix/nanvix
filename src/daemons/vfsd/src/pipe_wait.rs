@@ -166,43 +166,45 @@ impl PipeWaitTable {
 
     /// Cancels one suspended request identified by its exact response context.
     ///
-    /// Returns the number of bytes already accepted for a cancelled writer, or zero for a
-    /// cancelled reader. If the thread has no suspended pipe request, returns `None`.
+    /// Returns the pipe on which the request was suspended, with the number of bytes already
+    /// accepted for a cancelled writer, or zero for a cancelled reader. A request queued behind the
+    /// cancelled one may proceed now, so the pipe must be rebalanced. If the thread has no
+    /// suspended pipe request, returns `None`.
     pub fn cancel(
         &mut self,
         pid: ProcessIdentifier,
         tid: ThreadIdentifier,
         request_id: ::sys::ipc::RequestIdentifier,
-    ) -> Option<usize> {
-        let mut transferred: Option<usize> = None;
+    ) -> Option<(u64, usize)> {
+        let mut cancelled: Option<(u64, usize)> = None;
 
-        self.readers.retain(|_, queue| {
+        self.readers.retain(|pipe_id, queue| {
             queue.retain(|reader| {
                 let matches: bool = reader.source_pid == pid
                     && reader.source_tid == tid
                     && reader.response_context.request_id() == request_id;
                 if matches {
-                    transferred = Some(0);
+                    cancelled = Some((*pipe_id, 0));
                 }
                 !matches
             });
             !queue.is_empty()
         });
 
-        self.writers.retain(|_, queue| {
+        self.writers.retain(|pipe_id, queue| {
             queue.retain(|writer| {
                 let matches: bool = writer.source_pid == pid
                     && writer.source_tid == tid
                     && writer.response_context.request_id() == request_id;
                 if matches {
-                    transferred = Some(writer.written);
+                    cancelled = Some((*pipe_id, writer.written));
                 }
                 !matches
             });
             !queue.is_empty()
         });
 
-        transferred
+        cancelled
     }
 
     /// Drops every suspended request issued by `pid`.
@@ -268,3 +270,10 @@ impl PipeWaitTable {
         pipes
     }
 }
+
+//==================================================================================================
+// Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

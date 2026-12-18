@@ -4,10 +4,12 @@
  */
 
 /*
- * Regression test for cancelling pipe operations parked in vfsd when SIGCHLD interrupts the
+ * Regression test for cancelling pipe operations parked in vfsd when a signal interrupts the
  * caller. The read scenario detects a stale reader stealing the next pull. The write scenario
  * releases buffer space only after cancellation returns, then checks that the cancelled byte was
- * not written. The final fork detects a response left in the caller's mailbox.
+ * not written. SIGCHLD interrupts both. The head write scenario sends SIGUSR2 to a child whose write heads
+ * the writers of a full pipe, then checks that the write queued behind it completes in the room
+ * left, without a further read. The final fork detects a response left in the caller's mailbox.
  */
 
 #include <errno.h>
@@ -23,6 +25,14 @@
 #define CANCELLED_WRITE_BYTE 0xa7
 #define COMMITTED_WRITE_BYTE 0xb8
 #define SIGNAL_RPC_BYTE 0xd4
+#define HEAD_WRITE_BYTE 0xe1
+#define QUEUED_WRITE_BYTE 0xf2
+
+/* Bounds test_cancelled_head_write(), so that a write starved behind a cancelled one fails it. */
+#define CANCEL_TIMEOUT_SECONDS 30
+
+/* Time given to a child to park its write in vfsd, or to another child to park behind it. */
+#define PARK_DELAY_MS 200
 
 #define CHECK(step, condition) \
     do {                       \
@@ -47,6 +57,12 @@ static void handle_sigchld(int signum)
         (write(signal_rpc_fd, &value, sizeof(value)) == sizeof(value)) ? 1 : -1;
     sigchld_count++;
     errno = saved_errno;
+}
+
+/* Interrupts the write of the head writer of test_cancelled_head_write(). */
+static void handle_sigusr2(int signum)
+{
+    (void)signum;
 }
 
 static int delay_ms(long milliseconds)
@@ -260,6 +276,61 @@ static int test_blocked_write(void)
     return (0);
 }
 
+/*
+ * A signal that interrupts a write at the head of the writers of a full pipe cancels it, and the
+ * write queued behind it must then complete in the room left, without a further read.
+ */
+static int test_cancelled_head_write(void)
+{
+    alarm(CANCEL_TIMEOUT_SECONDS);
+
+    struct sigaction action = {0};
+    action.sa_handler = handle_sigusr2;
+    CHECK(60, sigemptyset(&action.sa_mask) == 0);
+    CHECK(61, sigaction(SIGUSR2, &action, NULL) == 0);
+
+    int data_pipe[2];
+    CHECK(62, pipe(data_pipe) == 0);
+    size_t filled = 0;
+    CHECK(63, fill_pipe(data_pipe[1], &filled) == 0);
+
+    // The head write needs room for a whole chunk, and the queued write for a single byte.
+    pid_t head = fork();
+    CHECK(64, head >= 0);
+    if (head == 0) {
+        unsigned char chunk[PIPE_FILL_CHUNK_SIZE];
+        memset(chunk, HEAD_WRITE_BYTE, sizeof(chunk));
+        (void)close(data_pipe[0]);
+        _exit((write(data_pipe[1], chunk, sizeof(chunk)) < 0 && errno == EINTR) ? 0 : 1);
+    }
+    CHECK(65, delay_ms(PARK_DELAY_MS) == 0);
+    pid_t queued = fork();
+    CHECK(66, queued >= 0);
+    if (queued == 0) {
+        const unsigned char value = QUEUED_WRITE_BYTE;
+        (void)close(data_pipe[0]);
+        _exit((write(data_pipe[1], &value, sizeof(value)) == sizeof(value)) ? 0 : 1);
+    }
+    CHECK(67, delay_ms(PARK_DELAY_MS) == 0);
+
+    // Room for one byte does not let the head write proceed, and the queued write waits behind it.
+    unsigned char value = 0;
+    CHECK(68, read_retry(data_pipe[0], &value, sizeof(value), NULL) == sizeof(value));
+    CHECK(69, kill(head, SIGUSR2) == 0);
+
+    // Nothing reads the pipe any more, so the queued write must complete in the room left.
+    CHECK(70, wait_success(queued));
+
+    // The status of the head writer is not checked: if the signal reached it before its write
+    // parked, the write parks after the queued one completed, and only this close of the last read
+    // end ends it.
+    CHECK(71, close(data_pipe[0]) == 0);
+    (void)wait_success(head);
+    CHECK(72, close(data_pipe[1]) == 0);
+    alarm(0);
+    return (0);
+}
+
 int main(int argc, char *argv[])
 {
     (void)argc;
@@ -390,6 +461,12 @@ int main(int argc, char *argv[])
     CHECK(25, sigemptyset(&blocked) == 0);
     CHECK(26, sigaddset(&blocked, SIGCHLD) == 0);
     CHECK(27, sigprocmask(SIG_BLOCK, &blocked, NULL) == 0);
+
+    // The final fork below also detects a response left behind by this scenario.
+    int cancel_test_status = test_cancelled_head_write();
+    if (cancel_test_status != 0) {
+        return (cancel_test_status);
+    }
 
     pid_t probe = fork();
     CHECK(28, probe >= 0);

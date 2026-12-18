@@ -11,6 +11,10 @@
  * procd must not hand a child's exit status to the dead waiter, vfsd must not complete the write of
  * a dead pipe writer, vfsd must serve the reads and writes that wait behind a dead reader or
  * writer, and a post of a named semaphore must reach a live waiter queued behind dead ones.
+ *
+ * A further scenario kills a child process whose write heads the writers of a full pipe. The
+ * kernel reports the termination of its thread to vfsd before procd reports the exit of the
+ * process, and vfsd must then serve the write of another child queued behind it.
  */
 
 #include <errno.h>
@@ -375,6 +379,61 @@ static int test_dead_head_pipe_writer(void)
     return (0);
 }
 
+static pid_t waitpid_retry(pid_t pid, int *status)
+{
+    pid_t reaped;
+    do {
+        reaped = waitpid(pid, status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    return (reaped);
+}
+
+/*
+ * A process that dies while its write waits at the head of a full pipe must not hold up the write
+ * of another process queued behind it once the pipe has room for the bytes of the latter.
+ */
+static int test_dead_head_pipe_writer_process(void)
+{
+    int fds[2];
+    CHECK(80, pipe(fds) == 0);
+
+    size_t filled = 0;
+    CHECK(81, fill_pipe(fds[1], &filled) == 0);
+
+    // The dead writer needs room for a whole chunk, and the queued writer for a single byte.
+    pid_t head = fork();
+    CHECK(82, head >= 0);
+    if (head == 0) {
+        unsigned char chunk[PIPE_FILL_CHUNK_SIZE];
+        memset(chunk, ORPHAN_WRITE_BYTE, sizeof(chunk));
+        (void)write(fds[1], chunk, sizeof(chunk));
+        _exit(CHILD_EXIT_STATUS);
+    }
+    CHECK(83, delay_ms(PARK_DELAY_MS) == 0);
+    pid_t queued = fork();
+    CHECK(84, queued >= 0);
+    if (queued == 0) {
+        const unsigned char value = SIBLING_DATA_BYTE;
+        _exit(write(fds[1], &value, sizeof(value)) == sizeof(value) ? 0 : 1);
+    }
+    CHECK(85, delay_ms(PARK_DELAY_MS) == 0);
+
+    // Room for one byte does not let the head writer proceed, so the queued writer waits behind it.
+    unsigned char value = 0;
+    CHECK(86, read_retry(fds[0], &value, sizeof(value)) == sizeof(value));
+    CHECK(87, kill(head, SIGKILL) == 0);
+    int status = 0;
+    CHECK(88, waitpid_retry(head, &status) == head);
+    CHECK(89, !WIFEXITED(status) || WEXITSTATUS(status) != CHILD_EXIT_STATUS);
+
+    // Nothing reads the pipe any more, so the queued write must complete in the room left.
+    CHECK(90, waitpid_retry(queued, &status) == queued);
+    CHECK(91, WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(92, close(fds[0]) == 0);
+    CHECK(93, close(fds[1]) == 0);
+    return (0);
+}
+
 /*
  * Threads that die while they wait for a named semaphore must not take the post that a sibling
  * queued behind them waits for, nor any later post.
@@ -432,6 +491,10 @@ int main(int argc, char *argv[])
         return (status);
     }
     status = test_dead_head_pipe_writer();
+    if (status != 0) {
+        return (status);
+    }
+    status = test_dead_head_pipe_writer_process();
     if (status != 0) {
         return (status);
     }
