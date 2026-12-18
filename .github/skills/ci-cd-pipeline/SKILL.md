@@ -82,6 +82,16 @@ Matrix coverage in GitHub Actions:
   `workflow_dispatch` events only, it also runs the Docker smoke test
   (`scripts/docker-smoke-test.sh`) once (x86, release).
 
+The test steps of `ci-test` and `windows-integration-test` have their own `timeout-minutes`, below
+the timeout of their job, so that a hung test fails its step and `Upload logs in case of failures`
+still uploads the logs (a job that reaches its own timeout is cancelled, and its upload step may not
+run). The comments next to these timeouts give the step durations that they were sized from: update
+them when a shard gets slower. Keep each step timeout above the slowest run of the step plus one
+retry of a wedged terminal test (the harness retries after its stream collection timeout, 5 minutes
+on Linux and 10 on Windows), and, added to the slowest durations of the steps before it, below the
+job timeout. Steps inside a composite action cannot have a timeout of their own: the timeout of the
+step that uses the action bounds them all.
+
 Pull requests land on `dev` through a merge queue, which runs `ci.yml` again on `merge_group`
 events. The `dev` ruleset requires one check, `Required status check` (the `required-status-check`
 job), on pull requests and in the merge queue. It fails if any job that it needs fails or is
