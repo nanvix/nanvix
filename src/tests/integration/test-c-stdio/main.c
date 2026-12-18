@@ -24,6 +24,7 @@ extern void test_buffering(void);
 extern void test_input(void);
 extern void test_fpos(void);
 extern bool test_return_from_main(void);
+extern void test_open_modes(void);
 
 // Calls vdprintf() with a freshly built variable argument list.
 static int call_vdprintf(int fd, const char *format, ...)
@@ -140,6 +141,7 @@ int main(int argc, const char *argv[])
     test_formatted_buffers();
     test_descriptor_and_line_io();
     test_freopen();
+    test_open_modes();
     test_scanners();
     test_buffering();
     test_input();
