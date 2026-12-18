@@ -200,6 +200,9 @@ fn fail(waiter: SemaphoreWaiter, code: ErrorCode) {
     let context: ResponseContext = context(waiter);
     match register_deferred_empty(context) {
         Ok(()) => context.send(&build_error(waiter.tid, code)),
+        // The thread holds as many unpulled deferred pushes as the kernel allows, as a client that
+        // sends requests without pulling their transfers does, which must not flood the log.
+        Err(error) if error.code == ErrorCode::ResourceBusy => {},
         Err(error) => {
             ::syslog::warn!("semaphore waiter is gone (waiter={waiter:?}, error={error:?})")
         },

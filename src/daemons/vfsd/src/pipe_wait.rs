@@ -12,6 +12,9 @@
 //! State is keyed by the pipe's stable identity (`pipe_id`), which never recycles, so a stale
 //! wakeup can never target the wrong pipe. Only IPC identity lives here; the buffer bytes live in
 //! the VFS library next to the FD table.
+//!
+//! The table holds at most [`::vfs::parking::PARKED_PER_THREAD_MAX`] readers and writers of a
+//! thread, each under its own request identifier, and refuses others (see [`::vfs::parking`]).
 
 extern crate alloc;
 
@@ -93,13 +96,27 @@ impl PipeWaitTable {
     }
 
     /// Suspends a reader at the back of `pipe_id`'s reader queue.
-    pub fn park_reader(&mut self, pipe_id: u64, reader: BlockedReader) {
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::ResourceBusy`]: The table holds a request of the thread of `reader` with its
+    ///   identifier, or as many requests of the thread as it may (see [`::vfs::parking::admit()`]).
+    pub fn park_reader(&mut self, pipe_id: u64, reader: BlockedReader) -> Result<(), ErrorCode> {
+        self.admit(reader.source_pid, reader.source_tid, reader.response_context.request_id())?;
         self.readers.entry(pipe_id).or_default().push_back(reader);
+        Ok(())
     }
 
     /// Suspends a writer at the back of `pipe_id`'s writer queue.
-    pub fn park_writer(&mut self, pipe_id: u64, writer: BlockedWriter) {
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::ResourceBusy`]: The table holds a request of the thread of `writer` with its
+    ///   identifier, or as many requests of the thread as it may (see [`::vfs::parking::admit()`]).
+    pub fn park_writer(&mut self, pipe_id: u64, writer: BlockedWriter) -> Result<(), ErrorCode> {
+        self.admit(writer.source_pid, writer.source_tid, writer.response_context.request_id())?;
         self.writers.entry(pipe_id).or_default().push_back(writer);
+        Ok(())
     }
 
     /// Returns a snapshot of the reader at the front of `pipe_id`'s queue, if any.
@@ -232,6 +249,31 @@ impl PipeWaitTable {
             writer.source_pid == pid && writer.source_tid == tid
         }));
         pipes
+    }
+
+    /// Checks whether thread `tid` of `pid` may park the request `request_id` (see
+    /// [`::vfs::parking::admit()`]): the readers and the writers of the thread on every pipe count
+    /// alike.
+    fn admit(
+        &self,
+        pid: ProcessIdentifier,
+        tid: ThreadIdentifier,
+        request_id: ::sys::ipc::RequestIdentifier,
+    ) -> Result<(), ErrorCode> {
+        ::vfs::parking::admit(
+            self.readers
+                .values()
+                .flatten()
+                .map(|reader| {
+                    (reader.source_pid, reader.source_tid, reader.response_context.request_id())
+                })
+                .chain(self.writers.values().flatten().map(|writer| {
+                    (writer.source_pid, writer.source_tid, writer.response_context.request_id())
+                })),
+            pid,
+            tid,
+            request_id,
+        )
     }
 
     /// Removes the readers selected by `purged`, dropping now-empty per-pipe queues, and returns

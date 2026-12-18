@@ -17,6 +17,7 @@ use crate::{
         build_error,
         fat32_to_error_code,
     },
+    pending::prepare_read_error,
     pipe_wait::{
         BlockedReader,
         BlockedWriter,
@@ -306,7 +307,7 @@ pub(crate) fn handle_pipe_create(source: ThreadIdentifier, msg: SystemCallMessag
 ///
 /// Returns `Some(response)` when the request completes immediately (data available, EOF, `EAGAIN`,
 /// or error) and `None` when the caller is parked (it stays blocked in `__kcall_pull` until a
-/// writer or a close revives it).
+/// writer or a close revives it). A request that the wait table refuses to park fails at once.
 pub(crate) fn handle_pipe_read(
     response_context: ResponseContext,
     fd: i32,
@@ -318,6 +319,15 @@ pub(crate) fn handle_pipe_read(
     let source_pid: ProcessIdentifier = response_context.source_pid();
     let source_tid: ThreadIdentifier = response_context.source_tid();
     let request_id: RequestIdentifier = response_context.request_id();
+    // The caller as a parked reader, with the error to report once it registers its pull, if any.
+    let reader = |error: Option<ErrorCode>| BlockedReader {
+        response_context,
+        source_tid,
+        source_pid,
+        fd,
+        count,
+        error,
+    };
     // Reading the write end is rejected with `EBADF`, regardless of `count`. The caller is blocked
     // in `__kcall_pull`, so release it before sending the error response.
     if is_write {
@@ -326,19 +336,7 @@ pub(crate) fn handle_pipe_read(
                 Some(build_error(source_tid, ErrorCode::BadFile))
             },
             PushOutcome::Retry => {
-                pipe_wait.park_reader(
-                    pipe_id,
-                    BlockedReader {
-                        response_context,
-                        source_tid,
-                        source_pid,
-                        fd,
-                        count,
-                        error: Some(ErrorCode::BadFile),
-                    },
-                );
-                schedule_pipe_read_retry(pipe_id, pipe_wait);
-                None
+                suspend_reader(pipe_id, reader(Some(ErrorCode::BadFile)), true, pipe_wait)
             },
         };
     }
@@ -347,21 +345,7 @@ pub(crate) fn handle_pipe_read(
     if count == 0 {
         return match push_empty(source_pid, source_tid, request_id) {
             PushOutcome::Delivered | PushOutcome::Failed => Some(read_response(source_tid, 0)),
-            PushOutcome::Retry => {
-                pipe_wait.park_reader(
-                    pipe_id,
-                    BlockedReader {
-                        response_context,
-                        source_tid,
-                        source_pid,
-                        fd,
-                        count,
-                        error: None,
-                    },
-                );
-                schedule_pipe_read_retry(pipe_id, pipe_wait);
-                None
-            },
+            PushOutcome::Retry => suspend_reader(pipe_id, reader(None), true, pipe_wait),
         };
     }
 
@@ -380,54 +364,36 @@ pub(crate) fn handle_pipe_read(
                         Some(build_error(source_tid, ErrorCode::TryAgain))
                     },
                     PushOutcome::Retry => {
-                        pipe_wait.park_reader(
-                            pipe_id,
-                            BlockedReader {
-                                response_context,
-                                source_tid,
-                                source_pid,
-                                fd,
-                                count,
-                                error: Some(ErrorCode::TryAgain),
-                            },
-                        );
-                        schedule_pipe_read_retry(pipe_id, pipe_wait);
-                        None
+                        suspend_reader(pipe_id, reader(Some(ErrorCode::TryAgain)), true, pipe_wait)
                     },
                 }
             } else {
-                pipe_wait.park_reader(
-                    pipe_id,
-                    BlockedReader {
-                        response_context,
-                        source_tid,
-                        source_pid,
-                        fd,
-                        count,
-                        error: None,
-                    },
-                );
-                None
+                suspend_reader(pipe_id, reader(None), false, pipe_wait)
             }
         },
         ServeOutcome::Error => Some(build_error(source_tid, ErrorCode::BadFile)),
-        ServeOutcome::Retry => {
-            pipe_wait.park_reader(
-                pipe_id,
-                BlockedReader {
-                    response_context,
-                    source_tid,
-                    source_pid,
-                    fd,
-                    count,
-                    error: None,
-                },
-            );
-            schedule_pipe_read_retry(pipe_id, pipe_wait);
-            None
-        },
+        ServeOutcome::Retry => suspend_reader(pipe_id, reader(None), true, pipe_wait),
         ServeOutcome::Abandoned => Some(build_error(source_tid, ErrorCode::IoErr)),
     }
+}
+
+/// Parks `reader` on `pipe_id`, and schedules a delivery retry if `retry`.
+///
+/// Returns `None`, or the error response of a reader that the wait table refuses: the caller waits
+/// in a tagged pull, so the error follows a deferred empty push, which releases that pull.
+fn suspend_reader(
+    pipe_id: u64,
+    reader: BlockedReader,
+    retry: bool,
+    pipe_wait: &mut PipeWaitTable,
+) -> Option<Message> {
+    if let Err(code) = pipe_wait.park_reader(pipe_id, reader) {
+        return prepare_read_error(reader.response_context, code);
+    }
+    if retry {
+        schedule_pipe_read_retry(pipe_id, pipe_wait);
+    }
+    None
 }
 
 //==================================================================================================
@@ -438,7 +404,7 @@ pub(crate) fn handle_pipe_read(
 ///
 /// Pulls the caller's bytes immediately (releasing its `__kcall_push`), buffers what it can, and
 /// either answers now or parks the caller (which stays blocked in `__kcall_recv`) until a reader
-/// drains space or all readers close.
+/// drains space or all readers close. A writer that the wait table refuses to park fails at once.
 pub(crate) fn handle_pipe_write(
     response_context: ResponseContext,
     fd: i32,
@@ -512,7 +478,7 @@ pub(crate) fn handle_pipe_write(
                 // Park the remainder and let reviving readers drain space until it completes.
                 // SAFETY: single-threaded; momentary borrow copied into an owned vector.
                 let data: alloc::vec::Vec<u8> = unsafe { PIPE_BULK_BUFFER[..pulled].to_vec() };
-                pipe_wait.park_writer(
+                let parked: Result<(), ErrorCode> = pipe_wait.park_writer(
                     pipe_id,
                     BlockedWriter {
                         response_context,
@@ -525,7 +491,9 @@ pub(crate) fn handle_pipe_write(
                     },
                 );
                 rebalance(pipe_id, pipe_wait);
-                None
+                // A writer that the wait table refuses reports the bytes that the pipe accepted, as
+                // a cancelled one does.
+                parked.err().map(|_| write_response(source_tid, n))
             }
         },
         Ok(PipeWriteOutcome::WouldBlock) => {
@@ -534,19 +502,21 @@ pub(crate) fn handle_pipe_write(
             } else {
                 // SAFETY: single-threaded; momentary borrow copied into an owned vector.
                 let data: alloc::vec::Vec<u8> = unsafe { PIPE_BULK_BUFFER[..pulled].to_vec() };
-                pipe_wait.park_writer(
-                    pipe_id,
-                    BlockedWriter {
-                        response_context,
-                        source_tid,
-                        source_pid,
-                        fd,
-                        data,
-                        written: 0,
-                        total: pulled,
-                    },
-                );
-                None
+                let writer: BlockedWriter = BlockedWriter {
+                    response_context,
+                    source_tid,
+                    source_pid,
+                    fd,
+                    data,
+                    written: 0,
+                    total: pulled,
+                };
+                // The caller waits for the response, so a writer that the wait table refuses gets
+                // the error at once.
+                pipe_wait
+                    .park_writer(pipe_id, writer)
+                    .err()
+                    .map(|code| build_error(source_tid, code))
             }
         },
         Ok(PipeWriteOutcome::BrokenPipe) => Some(build_error(source_tid, ErrorCode::BrokenPipe)),
