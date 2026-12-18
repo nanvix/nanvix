@@ -80,9 +80,11 @@
  *      main thread.
  *
  * Every wait is bounded, so that a regression fails instead of hanging: children are polled with
- * waitpid(WNOHANG) until a deadline and killed if they hang, and alarm() bounds the whole run. The
- * cases run in turn, those whose signal handlers fork last, and the program exits with the status
- * of the first failure, whose tens tell the case and whose units tell the kind of failure.
+ * waitpid(WNOHANG) until a deadline and killed if they hang, and alarm() fires if a case goes too
+ * long without starting a round, so that a case that progresses slowly, on a slow host, does not
+ * fail. The cases run in turn, those whose signal handlers fork last, and the program exits with
+ * the status of the first failure, whose tens tell the case and whose units tell the kind of
+ * failure.
  */
 
 #include <dlfcn.h>
@@ -140,17 +142,28 @@
 #define PHASE_SPINNING 1 /* The main thread uses up its time slice. */
 #define PHASE_CREATING 2 /* The main thread is inside pthread_create(). */
 
-/* How long the whole run may take. */
-#define WATCHDOG_SECONDS 300
+/*
+ * How long a case may go without starting a round, in which it forks a child or has a signal
+ * handler fork one, or without ending after its last round. The deadlines of the waits of a round
+ * add up to at most CREATION_WAIT_NS + FORK_RETRY_DEADLINE_NS + DEADLINE_NS, when case 16 waits for
+ * the moment to fork, retries fork(), and waits for the child, so a case that makes no progress for
+ * longer hangs in a wait that no deadline bounds, such as pthread_join() or sem_wait(). As the
+ * bound applies to a round, it holds however many rounds a case has: case 16 may wait
+ * CREATION_WAIT_NS before each of its ROUNDS forks, more than a minute in all.
+ */
+#define ROUND_WATCHDOG_SECONDS 60
+
+/* The watchdog must outlast the deadlines of a round, so that it expires only if the case hangs. */
+_Static_assert((ROUND_WATCHDOG_SECONDS * NANOSECONDS_PER_SECOND) >
+                   (CREATION_WAIT_NS + FORK_RETRY_DEADLINE_NS + DEADLINE_NS),
+               "the watchdog expires before the deadlines of a round");
 
 /* Kinds of failure, which ten times the number of the case is added to. */
-#define FAILURE_SETUP 1 /* A setup step failed. */
-#define FAILURE_FORK 2  /* fork() failed. */
-#define FAILURE_HUNG 3  /* A child, a signal handler, or a busy thread missed its deadline. */
-#define FAILURE_CHILD 4 /* A child failed. */
-
-/* Exit status of the run when the watchdog expires. */
-#define STATUS_WATCHDOG 99
+#define FAILURE_SETUP 1    /* A setup step failed. */
+#define FAILURE_FORK 2     /* fork() failed. */
+#define FAILURE_HUNG 3     /* A child, a signal handler, or a busy thread missed its deadline. */
+#define FAILURE_CHILD 4    /* A child failed. */
+#define FAILURE_WATCHDOG 5 /* The case made no progress for ROUND_WATCHDOG_SECONDS. */
 
 /* Exit statuses of a child that fails. */
 #define CHILD_MMAP_FAILED 1           /* mmap() failed. */
@@ -326,11 +339,17 @@ static int wait_for_count(atomic_uint *counter, unsigned int value)
     return (0);
 }
 
-/* Ends the run once the watchdog expires, without writing anything, as abort_run() does. */
+/* Ends the run once the watchdog of the case that runs expires. */
 static void expire(int signum)
 {
     (void)signum;
-    _exit(STATUS_WATCHDOG);
+    abort_run(FAILURE_WATCHDOG);
+}
+
+/* Arms the watchdog of the case that runs, or arms it again once the case made progress. */
+static void arm_watchdog(void)
+{
+    (void)alarm(ROUND_WATCHDOG_SECONDS);
 }
 
 /* Maps a page, as execv() does to stage a new image. Runs in a child. */
@@ -835,6 +854,7 @@ static int fork_children_when(void (*wait_to_fork)(void), int (*routine)(void))
     long long total = 0;
     unsigned int retries = 0;
     for (int round = 0; round < ROUNDS; round++) {
+        arm_watchdog();
         if (wait_to_fork != NULL) {
             wait_to_fork();
         }
@@ -1286,6 +1306,7 @@ static void fork_in_handler(int signum)
  */
 static int signal_until_forked(pthread_t thread, unsigned int round)
 {
+    arm_watchdog();
     unsigned int forked = atomic_load(&forks_done);
     long long deadline = now_ns() + DEADLINE_NS;
     while (atomic_load(&forks_done) == forked) {
@@ -1411,14 +1432,19 @@ static int test_fork_in_handler_libc(void)
     return (fork_in_handler_while_busy(use_libc_state));
 }
 
-/* Runs a case, reports its outcome, and returns the exit status of the run so far. */
+/*
+ * Runs a case under its watchdog, reports its outcome, and returns the exit status of the run so
+ * far.
+ */
 static int run_case(int number, const char *name, int (*test)(void), int status)
 {
     current_case = number;
     report("case %d (%s): started\n", number, name);
+    arm_watchdog();
     long long start = now_ns();
     int failure = test();
     long long elapsed = (now_ns() - start) / NANOSECONDS_PER_MILLISECOND;
+    (void)alarm(0);
     if (failure != 0) {
         int case_status = (10 * number) + failure;
         report("case %d (%s): FAILED (status=%d, elapsed=%lld ms)\n", number, name, case_status,
@@ -1437,7 +1463,6 @@ int main(void)
         report("cannot install the watchdog (errno=%d)\n", errno);
         return (FAILURE_SETUP);
     }
-    (void)alarm(WATCHDOG_SECONDS);
 
     int status = 0;
     status = run_case(1, "segments", test_segments, status);
@@ -1459,7 +1484,6 @@ int main(void)
                       status);
     status = run_case(13, "fork in signal handler, C library", test_fork_in_handler_libc, status);
 
-    (void)alarm(0);
     if (status != 0) {
         report("FAILED (status=%d)\n", status);
         _exit(status);

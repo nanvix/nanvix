@@ -144,8 +144,9 @@ the fork comes after the stack of the new thread is reserved and before the thre
 each child must create a thread whose stack gets the same range. Three last cases have a
 signal handler fork while its thread changes protections and maps pages, calls `getentropy()` and
 locks a mutex, or uses the environment, `atexit()` and `dlerror()`, back to back. Children are
-polled until a deadline and killed if they hang, and `alarm()` bounds the run, so that a child that
-inherits a held lock fails the suite instead of hanging it. The
+polled until a deadline and killed if they hang, and `alarm()` fires if a case goes too long without
+starting a round, so that a child that inherits a held lock fails the suite, with a status that
+names the case, instead of hanging it. The
 `posix/test-c-dlfcn-init-concurrent` suite also forks while another thread runs the constructor of a
 library: the child must fail to `dlopen()` the library, instead of waiting forever for a constructor
 that no thread of the child finishes. Last, the constructor itself forks, from a signal handler that
