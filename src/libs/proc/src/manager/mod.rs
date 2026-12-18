@@ -2,17 +2,21 @@
 // Licensed under the MIT License.
 
 //==================================================================================================
+// Modules
+//==================================================================================================
+
+mod runtime;
+
+//==================================================================================================
+// Exports
+//==================================================================================================
+
+pub(crate) use self::runtime::Runtime;
+
+//==================================================================================================
 // Imports
 //==================================================================================================
 
-// Host unit tests cannot cross the kernel-call boundary, so they supply stand-ins.
-#[cfg(test)]
-use self::tests::{
-    add_children_cpu_time,
-    send_process_exit_notification,
-    send_response,
-    send_terminal_detach_notification,
-};
 use crate::{
     identity::ProcessIdentity,
     message,
@@ -50,12 +54,9 @@ use ::sys::{
         ErrorCode,
     },
     event::{
-        Event,
-        EventCtrlRequest,
         ProcessCreationInfo,
         ProcessRole,
         ProcessTerminationInfo,
-        SchedulingEvent,
         ThreadTerminationInfo,
     },
     ipc::{
@@ -68,7 +69,6 @@ use ::sys::{
         SystemMessageHeader,
     },
     pm::{
-        Capability,
         GroupIdentifier,
         ProcessIdentifier,
         ThreadIdentifier,
@@ -177,9 +177,9 @@ impl ResponseContext {
     }
 
     /// Sends a response to the exact requesting thread with the matching request identifier.
-    fn send(self, mut response: Message) -> Result<(), Error> {
+    fn send(self, runtime: &impl Runtime, mut response: Message) -> Result<(), Error> {
         self.prepare_response(&mut response);
-        send_response(&response)
+        runtime.send(&response)
     }
 }
 
@@ -366,32 +366,16 @@ fn lifecycle_payload<const N: usize>(
     }
 }
 
-/// Sends a process-exit notification through the guest kernel-call boundary.
-#[cfg(not(test))]
-fn send_process_exit_notification(request: &Message) -> Result<(), Error> {
-    ::sys::kcall::ipc::__kcall_send(request)
-}
-
-/// Sends a controlling-terminal detachment notification to vfsd.
-#[cfg(not(test))]
-fn send_terminal_detach_notification(request: &Message) -> Result<(), Error> {
-    ::sys::kcall::ipc::__kcall_send(request)
-}
-
-/// Sends a response to a request through the guest kernel-call boundary.
-#[cfg(not(test))]
-fn send_response(response: &Message) -> Result<(), Error> {
-    ::sys::kcall::ipc::__kcall_send(response)
-}
-
-/// Adds the CPU time of a terminated child to the process that waited for it, through the guest
-/// kernel-call boundary.
-#[cfg(not(test))]
-fn add_children_cpu_time(parent: ProcessIdentifier, cpu_time_ns: u64) -> Result<(), Error> {
-    ::sys::kcall::pm::__kcall_add_children_cputime(parent, cpu_time_ns)
-}
-
-pub struct ProcessDaemon {
+///
+/// # Description
+///
+/// Process-management core of the process manager daemon. It owns the process records, the pending
+/// requests and their identifiers, and the wait queues, and decides every state transition. It
+/// requests every message send, signal post, and CPU time addition from its runtime.
+///
+pub(crate) struct ProcessManager<R> {
+    /// Runtime that carries out the side effects of state transitions.
+    runtime: R,
     // FIXME: auto-signup process on process creation.
     processes: BTreeMap<ProcessIdentifier, ProcessRecord>,
     /// Process identifier of the init process, recorded from the role the kernel carries in the
@@ -427,7 +411,7 @@ pub struct ProcessDaemon {
     controlling_terminal: ControllingTerminal,
 }
 
-impl ProcessDaemon {
+impl<R: Runtime> ProcessManager<R> {
     /// Allocates an identifier that is not used by another asynchronous daemon request.
     fn allocate_request_id(&mut self) -> RequestIdentifier {
         loop {
@@ -455,30 +439,10 @@ impl ProcessDaemon {
         }
     }
 
-    /// Initializes the process manager daemon.
-    pub fn init() -> Result<Self, Error> {
-        ::syslog::info!("running process manager daemon...");
-        let mypid: ProcessIdentifier = ::sys::kcall::pm::getpid()?;
-        assert_eq!(mypid, ProcessIdentifier::PROCD, "process daemon has unexpected pid");
-
-        // Acquire process management capabilities.
-        ::syslog::info!("acquiring process management capabilities...");
-        ::sys::kcall::pm::__kcall_capctl(Capability::ProcessManagement, true)?;
-
-        // Subscribe to scheduling events, which are the process and thread lifecycle events that the
-        // kernel publishes. Scheduling events are owned as a single class: a single registration
-        // claims ownership of every scheduling event. The kernel publishes a creation event whenever
-        // a process forks a child, which the daemon uses to record the parent/child relationship
-        // without the parent having to register the child explicitly; a thread-termination event
-        // whenever a thread terminates, which releases the waits that the thread left blocked; and a
-        // process-termination event once the last thread of a process terminates.
-        ::syslog::info!("subscribing to scheduling events...");
-        ::sys::kcall::event::__kcall_evctrl(
-            Event::Scheduling(SchedulingEvent::ProcessTermination),
-            EventCtrlRequest::Register,
-        )?;
-
-        Ok(Self {
+    /// Instantiates a process-management core that carries out its side effects through `runtime`.
+    pub(crate) fn new(runtime: R) -> Self {
+        Self {
+            runtime,
             processes: BTreeMap::new(),
             init_proc: None,
             pending_fork_syncs: Vec::new(),
@@ -487,27 +451,12 @@ impl ProcessDaemon {
             pending_setsid: Vec::new(),
             blocked: Vec::new(),
             controlling_terminal: ControllingTerminal::Unassigned,
-        })
-    }
-
-    /// Runs the process manager daemon.
-    /// Returns the exit status of the non-daemon process that triggered shutdown.
-    pub fn run(&mut self) -> i32 {
-        loop {
-            match ::sys::kcall::ipc::__kcall_recv() {
-                Ok(message) => {
-                    if let Some(status) = self.handle_message(message) {
-                        return status;
-                    }
-                },
-                Err(e) => ::syslog::error!("failed to receive exception message (error={:?})", e),
-            }
         }
     }
 
     /// Handles a message received in normal operation. Returns the exit status that shuts the
     /// system down, or `None` to keep serving requests.
-    fn handle_message(&mut self, message: Message) -> Option<i32> {
+    pub(crate) fn handle_message(&mut self, message: Message) -> Option<i32> {
         ::syslog::info!("received message from={:?}", { message.source });
 
         match parse_lifecycle_message(&message) {
@@ -1106,7 +1055,7 @@ impl ProcessDaemon {
             let reply: Message = message::wait_response(waiter_pid, child, status, 0)?;
             // Account the child before the waiter can observe its reap.
             self.add_child_cpu_time(parent, child);
-            match response_context.send(reply) {
+            match response_context.send(&self.runtime, reply) {
                 Ok(()) => {},
                 Err(error) if error.code == ErrorCode::NoSuchEntry => {
                     self.blocked.swap_remove(index);
@@ -1158,7 +1107,7 @@ impl ProcessDaemon {
             )?;
             // The waiter has already been dequeued, so an unreachable requesting thread must not
             // abort the resolution of the remaining waiters.
-            if let Err(error) = waiter.response_context.send(reply) {
+            if let Err(error) = waiter.response_context.send(&self.runtime, reply) {
                 ::syslog::warn!(
                     "failed to answer ineligible wait request (waiter={:?}, tid={:?}, \
                      request_id={}, error={:?})",
@@ -1179,7 +1128,7 @@ impl ProcessDaemon {
     /// finalized (the zombie retained and any blocked waiter woken) even when the notification
     /// cannot be delivered.
     fn notify_parent_sigchld(&self, parent: ProcessIdentifier) {
-        if let Err(e) = ::sys::kcall::pm::__kcall_kill(parent, SIGCHLD as i32) {
+        if let Err(e) = self.runtime.kill(parent, SIGCHLD as i32) {
             ::syslog::warn!(
                 "notify_parent_sigchld(): failed to post SIGCHLD (parent={:?}, error={:?})",
                 parent,
@@ -1212,7 +1161,7 @@ impl ProcessDaemon {
         if cpu_time_ns == 0 {
             return;
         }
-        if let Err(error) = add_children_cpu_time(parent, cpu_time_ns) {
+        if let Err(error) = self.runtime.add_children_cpu_time(parent, cpu_time_ns) {
             ::syslog::warn!(
                 "add_child_cpu_time(): failed to add CPU time (parent={:?}, child={:?}, \
                  cpu_time_ns={}, error={:?})",
@@ -1283,7 +1232,7 @@ impl ProcessDaemon {
     /// first. Returns `0` on success or the error code otherwise.
     fn kill_one(&self, caller: ProcessIdentifier, target: ProcessIdentifier, signum: i32) -> i32 {
         match self.authorize_kill(caller, target) {
-            Ok(()) => match ::sys::kcall::pm::__kcall_kill(target, signum) {
+            Ok(()) => match self.runtime.kill(target, signum) {
                 Ok(()) => 0,
                 Err(e) => e.code.get(),
             },
@@ -1333,7 +1282,7 @@ impl ProcessDaemon {
             if self.authorize_kill(caller, target).is_err() {
                 continue;
             }
-            if ::sys::kcall::pm::__kcall_kill(target, signum).is_ok() {
+            if self.runtime.kill(target, signum).is_ok() {
                 any_sent = true;
             }
         }
@@ -1379,7 +1328,7 @@ impl ProcessDaemon {
     /// check applies (the signal originates from the controlling terminal, not from a process).
     fn post_group_signal(&self, pgid: ProcessIdentifier, signum: i32) {
         for pid in self.group_members(pgid) {
-            if let Err(e) = ::sys::kcall::pm::__kcall_kill(pid, signum) {
+            if let Err(e) = self.runtime.kill(pid, signum) {
                 ::syslog::warn!(
                     "post_group_signal(): failed (pid={:?}, signum={}, error={:?})",
                     pid,
@@ -1492,7 +1441,7 @@ impl ProcessDaemon {
         let request_id: RequestIdentifier = self.allocate_request_id();
         let mut notification: Message = message::terminal_detach_request(caller)?;
         request_id.write_to(&mut notification);
-        send_terminal_detach_notification(&notification)?;
+        self.runtime.send(&notification)?;
         self.pending_setsid.push(PendingSetSid {
             process: caller,
             request_id,
@@ -1908,12 +1857,12 @@ impl ProcessDaemon {
                 ProcessManagementMessageHeader::Signup => {
                     let message: SignupMessage = SignupMessage::from_bytes(message.payload);
                     let message: Message = self.handle_signup(caller, message)?;
-                    response_context.send(message)?;
+                    response_context.send(&self.runtime, message)?;
                 },
                 ProcessManagementMessageHeader::Lookup => {
                     let message: LookupMessage = LookupMessage::from_bytes(message.payload);
                     let message: Message = self.handle_lookup(caller, message)?;
-                    response_context.send(message)?;
+                    response_context.send(&self.runtime, message)?;
                 },
                 ProcessManagementMessageHeader::ForkSync => {
                     let message: ForkSyncMessage = ForkSyncMessage::from_bytes(message.payload);
@@ -1960,7 +1909,7 @@ impl ProcessDaemon {
                         if let Some((response_context, reply)) =
                             self.handle_terminal_detach_ack(ack.pid, ack.status, request_id)
                         {
-                            response_context.send(reply)?;
+                            response_context.send(&self.runtime, reply)?;
                         }
                     } else {
                         ::syslog::warn!(
@@ -1974,7 +1923,7 @@ impl ProcessDaemon {
                     // The reply is deferred (no send here) when the waiter blocks; it is produced
                     // later by the process-termination handler.
                     if let Some(reply) = self.handle_wait(caller, response_context, message)? {
-                        response_context.send(reply)?;
+                        response_context.send(&self.runtime, reply)?;
                     }
                 },
                 ProcessManagementMessageHeader::WaitCancel => {
@@ -1982,17 +1931,19 @@ impl ProcessDaemon {
                     let cancelled: bool =
                         self.handle_wait_cancel(caller, sender.tid, request.request_id());
                     let reply: Message = message::wait_cancel_response(caller, cancelled)?;
-                    response_context.send(reply)?;
+                    response_context.send(&self.runtime, reply)?;
                 },
                 ProcessManagementMessageHeader::Kill => {
                     let message: KillMessage = KillMessage::from_bytes(message.payload);
                     let reply: Message = self.handle_kill(caller, message)?;
-                    response_context.send(reply)?;
+                    response_context.send(&self.runtime, reply)?;
                 },
                 ProcessManagementMessageHeader::JobControl => {
                     let request: JobControlRequest = JobControlRequest::from_bytes(message.payload);
                     match self.handle_job_control(caller, response_context, request)? {
-                        JobControlDisposition::Reply(reply) => response_context.send(reply)?,
+                        JobControlDisposition::Reply(reply) => {
+                            response_context.send(&self.runtime, reply)?
+                        },
                         JobControlDisposition::Deferred => {},
                     }
                 },
@@ -2146,7 +2097,7 @@ impl ProcessDaemon {
         match message::fork_clone_request(parent, child) {
             Ok(mut request) => {
                 request_id.write_to(&mut request);
-                match ::sys::kcall::ipc::__kcall_send(&request) {
+                match self.runtime.send(&request) {
                     Ok(()) => Some(request_id),
                     Err(e) => {
                         ::syslog::warn!(
@@ -2349,7 +2300,7 @@ impl ProcessDaemon {
         ] {
             match message::fork_sync_ack(pid, status) {
                 Ok(ack) => {
-                    if let Err(e) = response_context.send(ack) {
+                    if let Err(e) = response_context.send(&self.runtime, ack) {
                         ::syslog::warn!(
                             "send_fork_sync_ack: failed to acknowledge (pid={:?}, status={:?}, \
                              error={:?})",
@@ -2382,7 +2333,7 @@ impl ProcessDaemon {
         let child_context: ResponseContext = Self::child_response_context(child, response_context);
         match message::fork_sync_ack(child, status) {
             Ok(ack) => {
-                if let Err(error) = child_context.send(ack) {
+                if let Err(error) = child_context.send(&self.runtime, ack) {
                     ::syslog::warn!(
                         "failed to acknowledge orphaned fork child (child={:?}, error={:?})",
                         child,
@@ -2407,7 +2358,7 @@ impl ProcessDaemon {
     ) {
         match message::fork_sync_ack(parent, status) {
             Ok(ack) => {
-                if let Err(error) = response_context.send(ack) {
+                if let Err(error) = response_context.send(&self.runtime, ack) {
                     ::syslog::warn!(
                         "failed to acknowledge parent of terminated fork child (parent={:?}, \
                          error={:?})",
@@ -2518,7 +2469,7 @@ impl ProcessDaemon {
     fn notify_process_exit(&self, pid: ProcessIdentifier) {
         match message::process_exit_request(pid) {
             Ok(request) => {
-                if let Err(e) = send_process_exit_notification(&request) {
+                if let Err(e) = self.runtime.send(&request) {
                     ::syslog::warn!(
                         "notify_process_exit: failed to notify vfsd (pid={:?}, error={:?})",
                         pid,
@@ -2587,7 +2538,7 @@ impl ProcessDaemon {
         match message::exec_request(ProcessIdentifier::PROCD, ProcessIdentifier::VFSD, process) {
             Ok(mut request) => {
                 request_id.write_to(&mut request);
-                match ::sys::kcall::ipc::__kcall_send(&request) {
+                match self.runtime.send(&request) {
                     Ok(()) => Some(request_id),
                     Err(e) => {
                         ::syslog::warn!(
@@ -2652,7 +2603,7 @@ impl ProcessDaemon {
     ) {
         match message::exec_ack(ProcessIdentifier::PROCD, process, process, status) {
             Ok(ack) => {
-                if let Err(e) = response_context.send(ack) {
+                if let Err(e) = response_context.send(&self.runtime, ack) {
                     ::syslog::warn!(
                         "release_exec_sync: failed to acknowledge (process={:?}, status={:?}, \
                          error={:?})",
@@ -2726,9 +2677,12 @@ impl ProcessDaemon {
         Ok(message)
     }
 
-    pub fn shutdown(&mut self) {
-        ::syslog::info!("shutting down process manager daemon...");
-
+    /// Starts shutting the system down: drops the bookkeeping of every process but the system
+    /// daemons, and asks each daemon to shut down. The shutdown completes once every daemon has
+    /// terminated (see [`is_shutdown_complete`]).
+    ///
+    /// [`is_shutdown_complete`]: Self::is_shutdown_complete
+    pub(crate) fn begin_shutdown(&mut self) -> Result<(), Error> {
         // Drop bookkeeping for forked children: only live daemons need to be shut down cleanly,
         // and dead processes will never produce further termination events. Any parent still
         // blocked in `waitpid()` is torn down with the VM, so its blocked-waiter entry is dropped.
@@ -2738,24 +2692,21 @@ impl ProcessDaemon {
 
         for (pid, record) in self.processes.iter() {
             ::syslog::info!("shutting down process (pid={:?}, name={:?})", pid, record.name);
-            let message: Message =
-                message::shutdown_request(*pid, 0).expect("failed to broadcast shutdown message");
-            ::sys::kcall::ipc::__kcall_send(&message)
-                .expect("failed to broadcast shutdown message");
+            let message: Message = message::shutdown_request(*pid, 0)?;
+            self.runtime.send(&message)?;
         }
 
-        // Wait for memory daemon to terminate.
-        while !self.processes.is_empty() {
-            match ::sys::kcall::ipc::__kcall_recv() {
-                Ok(message) => self.handle_shutdown_message(&message),
-                Err(e) => ::syslog::error!("failed to receive exception message (error={:?})", e),
-            }
-        }
+        Ok(())
+    }
+
+    /// Returns `true` once every daemon that was asked to shut down has terminated.
+    pub(crate) fn is_shutdown_complete(&self) -> bool {
+        self.processes.is_empty()
     }
 
     /// Handles a message received while shutting down. Anything that is not an authenticated
     /// lifecycle message is ignored, so that the drain neither ends early nor mutates the registry.
-    fn handle_shutdown_message(&mut self, message: &Message) {
+    pub(crate) fn handle_shutdown_message(&mut self, message: &Message) {
         match parse_lifecycle_message(message) {
             Ok(Some(lifecycle)) => self.handle_shutdown_lifecycle_message(lifecycle),
             Ok(None) => {},
@@ -2792,26 +2743,6 @@ impl ProcessDaemon {
                 self.handle_thread_termination_event(info);
             },
             LifecycleMessage::ProcessCreation(_) => {},
-        }
-    }
-}
-
-impl Drop for ProcessDaemon {
-    fn drop(&mut self) {
-        // Unsubscribe from scheduling events. Scheduling events are owned as a single class, so a
-        // single unregistration relinquishes ownership of every scheduling event (mirroring the
-        // single registration performed in `init()`).
-        ::syslog::info!("unsubscribing from scheduling events...");
-        if let Err(e) = ::sys::kcall::event::__kcall_evctrl(
-            Event::Scheduling(SchedulingEvent::ProcessTermination),
-            EventCtrlRequest::Unregister,
-        ) {
-            ::syslog::error!("failed to unsubscribe from scheduling events (error={:?})", e);
-        }
-
-        ::syslog::info!("shutting down process manager daemon...");
-        if let Err(e) = ::sys::kcall::pm::__kcall_capctl(Capability::ProcessManagement, false) {
-            ::syslog::error!("failed to release process management capabilities (error={:?})", e);
         }
     }
 }

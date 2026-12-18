@@ -11,10 +11,12 @@
 // Modules
 //==================================================================================================
 
-#[cfg(any(feature = "daemon", test))]
+#[cfg(feature = "daemon")]
 mod daemon;
+#[cfg(any(feature = "daemon", test))]
+mod manager;
 mod message;
-#[cfg(any(feature = "syscall", test))]
+#[cfg(feature = "syscall")]
 mod syscall;
 
 pub mod identity;
@@ -96,7 +98,7 @@ pub use message::{
     WaitTarget,
 };
 
-#[cfg(any(feature = "syscall", test))]
+#[cfg(feature = "syscall")]
 pub use syscall::{
     getegid,
     geteuid,
@@ -116,5 +118,5 @@ pub use syscall::{
     WaitOutcome,
 };
 
-#[cfg(any(feature = "daemon", test))]
+#[cfg(feature = "daemon")]
 pub use daemon::ProcessDaemon;

@@ -21,7 +21,6 @@ syslog = { workspace = true, default-features = true, optional = true }
 
 [dev-dependencies]
 log = { workspace = true }
-sys = { workspace = true, features = ["kcall"] }
 
 [features]
 default = ["syslog"]

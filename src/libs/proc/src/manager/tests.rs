@@ -2,66 +2,74 @@
 // Licensed under the MIT License.
 
 use super::*;
-use crate::WaitResponseMessage;
-use ::core::{
-    cell::RefCell,
-    mem::ManuallyDrop,
+use crate::{
+    KillResponseMessage,
+    WaitResponseMessage,
 };
-use ::sys::ExitStatus;
+use ::core::cell::RefCell;
+use ::sys::{
+    pm::SIGTERM,
+    ExitStatus,
+};
 
-std::thread_local! {
-    /// CPU time that the daemon added to processes in the running test, as
-    /// `(process, cpu_time_ns)` pairs in call order.
-    static CHILDREN_CPU_TIME_ADDED: RefCell<Vec<(ProcessIdentifier, u64)>> =
-        const { RefCell::new(Vec::new()) };
-    /// Responses that the daemon sent in the running test, as `(receiver, additions)` pairs in
-    /// call order, where `additions` is the number of CPU time additions made before the send.
-    static SENT_RESPONSES: RefCell<Vec<(MessageReceiver, usize)>> =
-        const { RefCell::new(Vec::new()) };
-    /// Receivers whose thread is gone in the running test.
-    static GONE_RECEIVERS: RefCell<Vec<MessageReceiver>> = const { RefCell::new(Vec::new()) };
+/// Runtime double that records the side effects that the core requests from its runtime.
+#[derive(Default)]
+struct TestRuntime {
+    /// Messages sent, in order, each with the number of CPU time additions made before it.
+    sent: RefCell<Vec<(Message, usize)>>,
+    /// CPU time additions, in order, as `(process, cpu_time_ns)` pairs.
+    cpu_time_added: RefCell<Vec<(ProcessIdentifier, u64)>>,
+    /// Signals posted, in order, as `(process, signum)` pairs.
+    signals: RefCell<Vec<(ProcessIdentifier, i32)>>,
+    /// Receivers whose thread is gone.
+    gone: RefCell<Vec<MessageReceiver>>,
 }
 
-/// Test stand-in for the process-exit notification: accepts and discards the message.
-pub(super) fn send_process_exit_notification(_request: &Message) -> Result<(), Error> {
-    Ok(())
-}
-
-/// Test stand-in for the terminal-detach notification: accepts and discards the message.
-pub(super) fn send_terminal_detach_notification(_request: &Message) -> Result<(), Error> {
-    Ok(())
-}
-
-/// Test stand-in for sending a response: records it, and fails with `ENOENT`, as the kernel does,
-/// if the thread that should receive it is gone.
-pub(super) fn send_response(response: &Message) -> Result<(), Error> {
-    // `Message` is packed, so its fields are copied out rather than borrowed.
-    let destination: MessageReceiver = response.destination;
-    let additions: usize = CHILDREN_CPU_TIME_ADDED.with(|added| added.borrow().len());
-    SENT_RESPONSES.with(|sent| sent.borrow_mut().push((destination, additions)));
-    if GONE_RECEIVERS.with(|gone| gone.borrow().contains(&destination)) {
-        return Err(Error::new(ErrorCode::NoSuchEntry, "receiving thread is gone"));
+impl Runtime for TestRuntime {
+    /// Records the message, and fails with `ENOENT`, as the kernel does, if the thread that should
+    /// receive it is gone.
+    fn send(&self, message: &Message) -> Result<(), Error> {
+        // `Message` is packed, so its fields are copied out rather than borrowed.
+        let destination: MessageReceiver = message.destination;
+        let additions: usize = self.cpu_time_added.borrow().len();
+        self.sent.borrow_mut().push((message.clone(), additions));
+        if self.gone.borrow().contains(&destination) {
+            return Err(Error::new(ErrorCode::NoSuchEntry, "receiving thread is gone"));
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn kill(&self, pid: ProcessIdentifier, signum: i32) -> Result<(), Error> {
+        self.signals.borrow_mut().push((pid, signum));
+        Ok(())
+    }
+
+    fn add_children_cpu_time(&self, pid: ProcessIdentifier, cpu_time_ns: u64) -> Result<(), Error> {
+        self.cpu_time_added.borrow_mut().push((pid, cpu_time_ns));
+        Ok(())
+    }
 }
 
-/// Returns the responses that the daemon sent in the running test.
-fn sent_responses() -> Vec<(MessageReceiver, usize)> {
-    SENT_RESPONSES.with(|sent| sent.borrow().clone())
-}
+impl TestRuntime {
+    /// Returns the receivers of the messages sent, each with the number of CPU time additions made
+    /// before the message was sent.
+    fn sent_receivers(&self) -> Vec<(MessageReceiver, usize)> {
+        self.sent
+            .borrow()
+            .iter()
+            .map(|(message, additions)| (message.destination, *additions))
+            .collect()
+    }
 
-/// Test stand-in for adding the CPU time of a terminated child to a process: records it.
-pub(super) fn add_children_cpu_time(
-    parent: ProcessIdentifier,
-    cpu_time_ns: u64,
-) -> Result<(), Error> {
-    CHILDREN_CPU_TIME_ADDED.with(|added| added.borrow_mut().push((parent, cpu_time_ns)));
-    Ok(())
-}
+    /// Returns the CPU time added to processes.
+    fn children_cpu_time_added(&self) -> Vec<(ProcessIdentifier, u64)> {
+        self.cpu_time_added.borrow().clone()
+    }
 
-/// Returns the CPU time that the daemon added to processes in the running test.
-fn children_cpu_time_added() -> Vec<(ProcessIdentifier, u64)> {
-    CHILDREN_CPU_TIME_ADDED.with(|added| added.borrow().clone())
+    /// Makes the thread of `receiver` gone, so that messages sent to it fail.
+    fn make_gone(&self, receiver: MessageReceiver) {
+        self.gone.borrow_mut().push(receiver);
+    }
 }
 
 fn process_identity(uid: usize) -> ProcessIdentity {
@@ -86,22 +94,14 @@ fn process_record(pid: ProcessIdentifier, identity: Option<ProcessIdentity>) -> 
 
 fn process_daemon(
     records: &[(ProcessIdentifier, Option<ProcessIdentity>)],
-) -> ManuallyDrop<ProcessDaemon> {
-    let mut processes: BTreeMap<ProcessIdentifier, ProcessRecord> = BTreeMap::new();
+) -> ProcessManager<TestRuntime> {
+    let mut daemon: ProcessManager<TestRuntime> = ProcessManager::new(TestRuntime::default());
     for (pid, identity) in records.iter() {
-        processes.insert(*pid, process_record(*pid, identity.clone()));
+        daemon
+            .processes
+            .insert(*pid, process_record(*pid, identity.clone()));
     }
-
-    ManuallyDrop::new(ProcessDaemon {
-        processes,
-        init_proc: None,
-        pending_fork_syncs: Vec::new(),
-        pending_execs: Vec::new(),
-        next_request_id: 1,
-        pending_setsid: Vec::new(),
-        blocked: Vec::new(),
-        controlling_terminal: ControllingTerminal::Unassigned,
-    })
+    daemon
 }
 
 fn response_context(process: ProcessIdentifier) -> ResponseContext {
@@ -112,7 +112,7 @@ fn response_context(process: ProcessIdentifier) -> ResponseContext {
 }
 
 fn assign_controlling_terminal(
-    daemon: &mut ProcessDaemon,
+    daemon: &mut ProcessManager<TestRuntime>,
     session: ProcessIdentifier,
     foreground_pgrp: Option<ProcessIdentifier>,
 ) {
@@ -122,7 +122,7 @@ fn assign_controlling_terminal(
     };
 }
 
-fn terminal_foreground_pgrp(daemon: &ProcessDaemon) -> Option<ProcessIdentifier> {
+fn terminal_foreground_pgrp(daemon: &ProcessManager<TestRuntime>) -> Option<ProcessIdentifier> {
     match daemon.controlling_terminal {
         ControllingTerminal::Unassigned => None,
         ControllingTerminal::Assigned {
@@ -194,6 +194,39 @@ fn wait_reply_error(reply: &Message) -> i32 {
     WaitResponseMessage::from_bytes(process.payload).error
 }
 
+/// Stamps `request` as the kernel does when thread `tid` of `pid` sends it with `request_id`.
+fn sent_by(
+    mut request: Message,
+    pid: ProcessIdentifier,
+    tid: ThreadIdentifier,
+    request_id: RequestIdentifier,
+) -> Message {
+    request.source = MessageSender::new(pid, tid);
+    request_id.write_to(&mut request);
+    request
+}
+
+/// Returns the receiver, the request identifier, and the process-management message of each
+/// message that the core sent, in order.
+fn sent_messages(
+    daemon: &ProcessManager<TestRuntime>,
+) -> Vec<(MessageReceiver, RequestIdentifier, ProcessManagementMessage)> {
+    daemon
+        .runtime
+        .sent
+        .borrow()
+        .iter()
+        .map(|(message, _)| {
+            let system: SystemMessage = SystemMessage::from_bytes(message.payload)
+                .expect("sent message should be a system message");
+            let process: ProcessManagementMessage =
+                ProcessManagementMessage::from_bytes(system.payload)
+                    .expect("sent message should be a process-management message");
+            (message.destination, RequestIdentifier::read_from(message), process)
+        })
+        .collect()
+}
+
 #[test]
 fn normal_mode_handles_valid_process_creation_message() {
     let child: ProcessIdentifier = ProcessIdentifier::from(10);
@@ -204,7 +237,7 @@ fn normal_mode_handles_valid_process_creation_message() {
         MessageType::ProcessCreationEvent,
         info.to_ne_bytes(),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[]);
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[]);
 
     let status: Option<i32> = daemon.handle_message(message);
 
@@ -222,7 +255,7 @@ fn normal_mode_rejects_forged_process_creation_message() {
         MessageType::ProcessCreationEvent,
         info.to_ne_bytes(),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[]);
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[]);
 
     let error: Error = parse_lifecycle_message(&message)
         .expect_err("non-kernel lifecycle message should be rejected");
@@ -248,7 +281,7 @@ fn normal_mode_handles_valid_process_termination_message() {
         MessageType::ProcessTerminationEvent,
         info.to_ne_bytes(),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
     daemon.blocked.push(BlockedWaiter {
         waiter: pid,
@@ -288,7 +321,7 @@ fn normal_mode_rejects_forged_process_termination_message() {
         MessageType::ProcessTerminationEvent,
         info.to_ne_bytes(),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
 
     let status: Option<i32> = daemon.handle_message(message);
@@ -310,7 +343,7 @@ fn normal_mode_cleans_terminated_thread_waiters() {
         MessageType::ThreadTerminationEvent,
         info.to_ne_bytes(),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (pid, Some(process_identity(0))),
         (other_pid, Some(process_identity(0))),
     ]);
@@ -383,7 +416,7 @@ fn normal_mode_rejects_forged_thread_termination_message() {
         MessageType::ThreadTerminationEvent,
         info.to_ne_bytes(),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
     let context: ResponseContext =
         ResponseContext::new(MessageSender::new(pid, tid), RequestIdentifier::from_raw(1));
@@ -408,7 +441,7 @@ fn normal_mode_rejects_forged_thread_termination_message() {
 fn normal_mode_ignores_unexpected_message_types() {
     let pid: ProcessIdentifier = ProcessIdentifier::from(10);
     let tid: ThreadIdentifier = ThreadIdentifier::from(11);
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
     let context: ResponseContext =
         ResponseContext::new(MessageSender::new(pid, tid), RequestIdentifier::from_raw(1));
@@ -449,7 +482,7 @@ fn shutdown_mode_ignores_valid_process_creation_message() {
         MessageType::ProcessCreationEvent,
         info.to_ne_bytes(),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
 
     daemon.handle_shutdown_message(&message);
@@ -470,7 +503,7 @@ fn shutdown_mode_rejects_forged_process_creation_message() {
         MessageType::ProcessCreationEvent,
         info.to_ne_bytes(),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
 
     daemon.handle_shutdown_message(&message);
@@ -494,7 +527,7 @@ fn shutdown_mode_handles_valid_process_termination_message() {
         MessageType::ProcessTerminationEvent,
         info.to_ne_bytes(),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
 
     daemon.handle_shutdown_message(&message);
@@ -516,7 +549,7 @@ fn shutdown_mode_rejects_forged_process_termination_message() {
         MessageType::ProcessTerminationEvent,
         info.to_ne_bytes(),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
 
     let error: Error = parse_lifecycle_message(&message)
@@ -539,7 +572,7 @@ fn shutdown_mode_cleans_terminated_thread_waiters() {
         MessageType::ThreadTerminationEvent,
         info.to_ne_bytes(),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
     let sibling_context: ResponseContext =
         ResponseContext::new(MessageSender::new(pid, sibling_tid), RequestIdentifier::from_raw(2));
@@ -576,7 +609,7 @@ fn shutdown_mode_rejects_forged_thread_termination_message() {
         MessageType::ThreadTerminationEvent,
         info.to_ne_bytes(),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
     let context: ResponseContext =
         ResponseContext::new(MessageSender::new(pid, tid), RequestIdentifier::from_raw(1));
@@ -597,7 +630,7 @@ fn shutdown_mode_rejects_forged_thread_termination_message() {
 fn shutdown_mode_ignores_unrelated_message() {
     let pid: ProcessIdentifier = ProcessIdentifier::from(10);
     let message: Message = lifecycle_message(MessageSender::KERNEL, MessageType::Ipc, []);
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(pid, Some(process_identity(0)))]);
 
     let parsed: Option<LifecycleMessage> = parse_lifecycle_message(&message)
@@ -611,7 +644,7 @@ fn shutdown_mode_ignores_unrelated_message() {
 #[test]
 fn relay_request_identifier_wraps_and_skips_active_identifiers() {
     let process: ProcessIdentifier = ProcessIdentifier::from(10);
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(process, Some(process_identity(1000)))]);
     let fork_request_id: RequestIdentifier = RequestIdentifier::from_raw(u32::MAX);
     let exec_request_id: RequestIdentifier = RequestIdentifier::from_raw(1);
@@ -641,7 +674,7 @@ fn relay_request_identifier_wraps_and_skips_active_identifiers() {
 fn stale_exec_ack_keeps_matching_request_pending() {
     let process: ProcessIdentifier = ProcessIdentifier::from(10);
     let expected: RequestIdentifier = RequestIdentifier::from_raw(7);
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(process, Some(process_identity(1000)))]);
     daemon.pending_execs.push(PendingExec {
         process,
@@ -663,7 +696,7 @@ fn process_waiter_cleanup_removes_all_threads() {
         MessageSender::new(other_process, ThreadIdentifier::from(20)),
         RequestIdentifier::from_raw(3),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (process, Some(process_identity(1000))),
         (other_process, Some(process_identity(1000))),
     ]);
@@ -699,7 +732,7 @@ fn process_waiter_cleanup_removes_all_threads() {
 fn stale_fork_clone_ack_keeps_matching_request_pending() {
     let child: ProcessIdentifier = ProcessIdentifier::from(11);
     let expected: RequestIdentifier = RequestIdentifier::from_raw(7);
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(child, Some(process_identity(1000)))]);
     daemon
         .processes
@@ -722,7 +755,7 @@ fn immediate_wait_response_stamps_request_id_and_exact_thread() {
     let request_id: RequestIdentifier = RequestIdentifier::from_raw(0x12345678);
     let response_context: ResponseContext =
         ResponseContext::new(MessageSender::new(process, thread), request_id);
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(process, Some(process_identity(1000)))]);
     let mut response: Message = daemon
         .handle_wait(process, response_context, WaitMessage::new(WaitTarget::Any, 0))
@@ -751,7 +784,7 @@ fn blocked_waiter_retains_response_context() {
     let request_id: RequestIdentifier = RequestIdentifier::from_raw(0x87654321);
     let response_context: ResponseContext =
         ResponseContext::new(MessageSender::new(parent, thread), request_id);
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (parent, Some(process_identity(1000))),
         (child, Some(process_identity(1000))),
     ]);
@@ -801,7 +834,7 @@ fn concurrent_blocked_waiters_retain_distinct_response_contexts() {
         MessageSender::new(parent, ThreadIdentifier::from(21)),
         RequestIdentifier::from_raw(101),
     );
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (parent, Some(process_identity(1000))),
         (child, Some(process_identity(1000))),
     ]);
@@ -831,7 +864,7 @@ fn wait_cancel_removes_only_exact_request() {
     let second_tid: ThreadIdentifier = ThreadIdentifier::from(21);
     let first_id: RequestIdentifier = RequestIdentifier::from_raw(100);
     let second_id: RequestIdentifier = RequestIdentifier::from_raw(101);
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(parent, Some(process_identity(1000)))]);
     daemon.blocked.push(BlockedWaiter {
         waiter: parent,
@@ -857,7 +890,7 @@ fn wait_cancellation_and_thread_termination_converge_in_either_order() {
     let request_id: RequestIdentifier = RequestIdentifier::from_raw(7);
 
     for cancel_first in [true, false] {
-        let mut daemon: ManuallyDrop<ProcessDaemon> =
+        let mut daemon: ProcessManager<TestRuntime> =
             process_daemon(&[(parent, Some(process_identity(1000)))]);
         daemon
             .blocked
@@ -895,7 +928,7 @@ fn terminated_wait_threads_do_not_exhaust_waiter_capacity() {
     const FIRST_LIVE_TID: i32 = 1000;
     let parent: ProcessIdentifier = ProcessIdentifier::from(10);
     let child: ProcessIdentifier = ProcessIdentifier::from(11);
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (parent, Some(process_identity(1000))),
         (child, Some(process_identity(1000))),
     ]);
@@ -952,7 +985,7 @@ fn process_exit_after_thread_terminations_cleans_every_waiting_thread() {
         ThreadIdentifier::from(12),
         ThreadIdentifier::from(13),
     ];
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (exiting, Some(process_identity(1000))),
         (survivor, Some(process_identity(1000))),
     ]);
@@ -1009,7 +1042,7 @@ fn process_exit_after_thread_terminations_cleans_every_waiting_thread() {
 fn authorize_kill_allows_root_caller() {
     let caller: ProcessIdentifier = ProcessIdentifier::from(10);
     let target: ProcessIdentifier = ProcessIdentifier::from(11);
-    let daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (caller, Some(process_identity(0))),
         (target, Some(process_identity(1000))),
     ]);
@@ -1021,7 +1054,7 @@ fn authorize_kill_allows_root_caller() {
 fn authorize_kill_allows_same_user() {
     let caller: ProcessIdentifier = ProcessIdentifier::from(10);
     let target: ProcessIdentifier = ProcessIdentifier::from(11);
-    let daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (caller, Some(process_identity(1000))),
         (target, Some(process_identity(1000))),
     ]);
@@ -1033,7 +1066,7 @@ fn authorize_kill_allows_same_user() {
 fn authorize_kill_rejects_different_user() {
     let caller: ProcessIdentifier = ProcessIdentifier::from(10);
     let target: ProcessIdentifier = ProcessIdentifier::from(11);
-    let daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (caller, Some(process_identity(1000))),
         (target, Some(process_identity(1001))),
     ]);
@@ -1048,7 +1081,7 @@ fn authorize_kill_rejects_different_user() {
 fn authorize_kill_rejects_unknown_caller() {
     let caller: ProcessIdentifier = ProcessIdentifier::from(10);
     let target: ProcessIdentifier = ProcessIdentifier::from(11);
-    let daemon: ManuallyDrop<ProcessDaemon> =
+    let daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(target, Some(process_identity(1000)))]);
     let error: Error = daemon
         .authorize_kill(caller, target)
@@ -1061,7 +1094,7 @@ fn authorize_kill_rejects_unknown_caller() {
 fn authorize_kill_rejects_unknown_target() {
     let caller: ProcessIdentifier = ProcessIdentifier::from(10);
     let target: ProcessIdentifier = ProcessIdentifier::from(11);
-    let daemon: ManuallyDrop<ProcessDaemon> =
+    let daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(caller, Some(process_identity(1000)))]);
     let error: Error = daemon
         .authorize_kill(caller, target)
@@ -1074,7 +1107,7 @@ fn authorize_kill_rejects_unknown_target() {
 fn authorize_kill_rejects_missing_caller_identity() {
     let caller: ProcessIdentifier = ProcessIdentifier::from(10);
     let target: ProcessIdentifier = ProcessIdentifier::from(11);
-    let daemon: ManuallyDrop<ProcessDaemon> =
+    let daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(caller, None), (target, Some(process_identity(1000)))]);
     let error: Error = daemon
         .authorize_kill(caller, target)
@@ -1087,7 +1120,7 @@ fn authorize_kill_rejects_missing_caller_identity() {
 fn authorize_kill_rejects_missing_target_identity() {
     let caller: ProcessIdentifier = ProcessIdentifier::from(10);
     let target: ProcessIdentifier = ProcessIdentifier::from(11);
-    let daemon: ManuallyDrop<ProcessDaemon> =
+    let daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(caller, Some(process_identity(1000))), (target, None)]);
     let error: Error = daemon
         .authorize_kill(caller, target)
@@ -1101,7 +1134,7 @@ fn terminal_session_detaches_only_after_acknowledgement() {
     let leader: ProcessIdentifier = ProcessIdentifier::from(10);
     let foreground: ProcessIdentifier = ProcessIdentifier::from(11);
     let detached: ProcessIdentifier = ProcessIdentifier::from(12);
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (leader, Some(process_identity(1000))),
         (foreground, Some(process_identity(1000))),
         (detached, Some(process_identity(1000))),
@@ -1137,7 +1170,7 @@ fn terminal_session_detaches_only_after_acknowledgement() {
 fn setpgid_rejects_process_with_pending_setsid() {
     let parent: ProcessIdentifier = ProcessIdentifier::from(10);
     let process: ProcessIdentifier = ProcessIdentifier::from(11);
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (parent, Some(process_identity(1000))),
         (process, Some(process_identity(1000))),
     ]);
@@ -1161,7 +1194,7 @@ fn setpgid_rejects_process_with_pending_setsid() {
 fn terminal_detach_failure_preserves_session() {
     let leader: ProcessIdentifier = ProcessIdentifier::from(10);
     let process: ProcessIdentifier = ProcessIdentifier::from(11);
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (leader, Some(process_identity(1000))),
         (process, Some(process_identity(1000))),
     ]);
@@ -1189,7 +1222,7 @@ fn stale_terminal_detach_ack_keeps_request_pending() {
     let leader: ProcessIdentifier = ProcessIdentifier::from(10);
     let process: ProcessIdentifier = ProcessIdentifier::from(11);
     let expected: RequestIdentifier = RequestIdentifier::from_raw(7);
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (leader, Some(process_identity(1000))),
         (process, Some(process_identity(1000))),
     ]);
@@ -1215,7 +1248,7 @@ fn stale_terminal_detach_ack_keeps_request_pending() {
 fn terminal_operations_reject_detached_session() {
     let owner: ProcessIdentifier = ProcessIdentifier::from(10);
     let detached: ProcessIdentifier = ProcessIdentifier::from(11);
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (owner, Some(process_identity(1000))),
         (detached, Some(process_identity(1000))),
     ]);
@@ -1238,7 +1271,10 @@ fn terminal_access_allows_vfsd_to_report_any_process() {
     let notification: TerminalAccessMessage = TerminalAccessMessage::new(reader, false);
 
     assert_eq!(
-        ProcessDaemon::terminal_access_subject(ProcessIdentifier::VFSD, &notification),
+        ProcessManager::<TestRuntime>::terminal_access_subject(
+            ProcessIdentifier::VFSD,
+            &notification
+        ),
         Some(reader)
     );
 }
@@ -1248,7 +1284,10 @@ fn terminal_access_allows_self_report() {
     let writer: ProcessIdentifier = ProcessIdentifier::from(10);
     let notification: TerminalAccessMessage = TerminalAccessMessage::new(writer, true);
 
-    assert_eq!(ProcessDaemon::terminal_access_subject(writer, &notification), Some(writer));
+    assert_eq!(
+        ProcessManager::<TestRuntime>::terminal_access_subject(writer, &notification),
+        Some(writer)
+    );
 }
 
 #[test]
@@ -1257,13 +1296,16 @@ fn terminal_access_rejects_cross_process_report() {
     let target: ProcessIdentifier = ProcessIdentifier::from(11);
     let notification: TerminalAccessMessage = TerminalAccessMessage::new(target, true);
 
-    assert_eq!(ProcessDaemon::terminal_access_subject(reporter, &notification), None);
+    assert_eq!(
+        ProcessManager::<TestRuntime>::terminal_access_subject(reporter, &notification),
+        None
+    );
 }
 
 #[test]
 fn foreground_pgrp_clears_when_last_member_is_removed() {
     let leader: ProcessIdentifier = ProcessIdentifier::from(10);
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         process_daemon(&[(leader, Some(process_identity(0)))]);
     assign_controlling_terminal(&mut daemon, leader, Some(leader));
 
@@ -1277,7 +1319,7 @@ fn foreground_pgrp_clears_when_last_member_is_removed() {
 fn foreground_pgrp_ignores_zombie_members() {
     let leader: ProcessIdentifier = ProcessIdentifier::from(10);
     let member: ProcessIdentifier = ProcessIdentifier::from(11);
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (leader, Some(process_identity(0))),
         (member, Some(process_identity(0))),
     ]);
@@ -1307,7 +1349,7 @@ fn foreground_pgrp_ignores_zombie_members() {
 fn foreground_pgrp_stays_when_group_has_live_member() {
     let leader: ProcessIdentifier = ProcessIdentifier::from(10);
     let member: ProcessIdentifier = ProcessIdentifier::from(11);
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (leader, Some(process_identity(0))),
         (member, Some(process_identity(0))),
     ]);
@@ -1334,8 +1376,8 @@ fn daemon_with_terminated_child(
     parent: ProcessIdentifier,
     child: ProcessIdentifier,
     cpu_time_ns: u64,
-) -> ManuallyDrop<ProcessDaemon> {
-    let mut daemon: ManuallyDrop<ProcessDaemon> = process_daemon(&[
+) -> ProcessManager<TestRuntime> {
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
         (parent, Some(process_identity(1000))),
         (child, Some(process_identity(1000))),
     ]);
@@ -1360,7 +1402,7 @@ fn waiting_for_terminated_child_adds_its_cpu_time_to_parent() {
     let parent: ProcessIdentifier = ProcessIdentifier::from(10);
     let child: ProcessIdentifier = ProcessIdentifier::from(11);
     let cpu_time_ns: u64 = 1_500_000_000;
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         daemon_with_terminated_child(parent, child, cpu_time_ns);
 
     let reply: Option<Message> = daemon
@@ -1370,7 +1412,7 @@ fn waiting_for_terminated_child_adds_its_cpu_time_to_parent() {
     assert!(reply.is_some(), "terminated child should be reaped immediately");
     assert!(!daemon.processes.contains_key(&child), "reaped child should be dropped");
     assert_eq!(
-        children_cpu_time_added(),
+        daemon.runtime.children_cpu_time_added(),
         [(parent, cpu_time_ns)],
         "CPU time of the reaped child should be added to its parent once"
     );
@@ -1382,14 +1424,14 @@ fn auto_reaped_child_does_not_add_cpu_time_to_parent() {
     // accounted to it.
     let parent: ProcessIdentifier = ProcessIdentifier::from(10);
     let child: ProcessIdentifier = ProcessIdentifier::from(11);
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         daemon_with_terminated_child(parent, child, 1_500_000_000);
 
     daemon.reap_zombie_children(parent);
 
     assert!(!daemon.processes.contains_key(&child), "terminated child should be reaped");
     assert!(
-        children_cpu_time_added().is_empty(),
+        daemon.runtime.children_cpu_time_added().is_empty(),
         "CPU time of a child that was not waited for should not be added"
     );
 }
@@ -1399,7 +1441,7 @@ fn woken_waiter_gets_cpu_time_of_child_before_its_reply() {
     let parent: ProcessIdentifier = ProcessIdentifier::from(10);
     let child: ProcessIdentifier = ProcessIdentifier::from(11);
     let cpu_time_ns: u64 = 1_500_000_000;
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         daemon_with_terminated_child(parent, child, cpu_time_ns);
     let waiter: MessageReceiver = MessageReceiver::new(parent, ThreadIdentifier::from(21));
     daemon
@@ -1411,9 +1453,9 @@ fn woken_waiter_gets_cpu_time_of_child_before_its_reply() {
         .expect("blocked waiter should be woken");
 
     assert!(!daemon.processes.contains_key(&child), "woken waiter should reap the child");
-    assert_eq!(children_cpu_time_added(), [(parent, cpu_time_ns)]);
+    assert_eq!(daemon.runtime.children_cpu_time_added(), [(parent, cpu_time_ns)]);
     assert_eq!(
-        sent_responses(),
+        daemon.runtime.sent_receivers(),
         [(waiter, 1)],
         "CPU time of the child should be added before the waiter can see its reply"
     );
@@ -1427,13 +1469,13 @@ fn gone_waiter_and_later_wait_add_cpu_time_of_child_once() {
     let parent: ProcessIdentifier = ProcessIdentifier::from(10);
     let child: ProcessIdentifier = ProcessIdentifier::from(11);
     let cpu_time_ns: u64 = 1_500_000_000;
-    let mut daemon: ManuallyDrop<ProcessDaemon> =
+    let mut daemon: ProcessManager<TestRuntime> =
         daemon_with_terminated_child(parent, child, cpu_time_ns);
     let gone: MessageReceiver = MessageReceiver::new(parent, ThreadIdentifier::from(21));
     daemon
         .blocked
         .push(blocked_waiter(parent, gone.tid, RequestIdentifier::from_raw(1)));
-    GONE_RECEIVERS.with(|receivers| receivers.borrow_mut().push(gone));
+    daemon.runtime.make_gone(gone);
 
     daemon
         .wake_waiter(parent, child, 0)
@@ -1441,7 +1483,11 @@ fn gone_waiter_and_later_wait_add_cpu_time_of_child_once() {
 
     assert!(daemon.blocked.is_empty(), "gone waiter should be dropped");
     assert!(daemon.processes.contains_key(&child), "child should stay a zombie for a later wait");
-    assert_eq!(sent_responses(), [(gone, 1)], "CPU time should be added before the reply");
+    assert_eq!(
+        daemon.runtime.sent_receivers(),
+        [(gone, 1)],
+        "CPU time should be added before the reply"
+    );
 
     let reply: Option<Message> = daemon
         .handle_wait(parent, response_context(parent), wait_for_child(child))
@@ -1450,8 +1496,212 @@ fn gone_waiter_and_later_wait_add_cpu_time_of_child_once() {
     assert!(reply.is_some(), "later wait should reap the child");
     assert!(!daemon.processes.contains_key(&child), "reaped child should be dropped");
     assert_eq!(
-        children_cpu_time_added(),
+        daemon.runtime.children_cpu_time_added(),
         [(parent, cpu_time_ns)],
         "CPU time of the child should be added to its parent once"
     );
+}
+
+#[test]
+fn fork_sync_releases_parent_and_child_after_clone_acknowledgement() {
+    let parent: ProcessIdentifier = ProcessIdentifier::from(10);
+    let child: ProcessIdentifier = ProcessIdentifier::from(11);
+    let thread: ThreadIdentifier = ThreadIdentifier::from(20);
+    let request_id: RequestIdentifier = RequestIdentifier::from_raw(7);
+    let mut daemon: ProcessManager<TestRuntime> =
+        process_daemon(&[(parent, Some(process_identity(1000)))]);
+
+    // The fork reported by the kernel makes the core ask vfsd to clone the filesystem state.
+    let creation: ProcessCreationInfo = ProcessCreationInfo::new(child, parent, ProcessRole::User);
+    daemon.handle_message(lifecycle_message(
+        MessageSender::KERNEL,
+        MessageType::ProcessCreationEvent,
+        creation.to_ne_bytes(),
+    ));
+    let clone_id: RequestIdentifier = daemon
+        .processes
+        .get(&child)
+        .and_then(|record| record.fork_clone_request_id)
+        .expect("fork-clone request should be pending");
+    let fork_sync: Message = message::fork_sync_request(parent, child).expect("fork-sync request");
+    daemon.handle_message(sent_by(fork_sync, parent, thread, request_id));
+    assert_eq!(sent_messages(&daemon).len(), 1, "fork-sync should wait for the clone");
+    let ack: Message = message::fork_clone_ack(
+        ProcessIdentifier::VFSD,
+        ProcessIdentifier::PROCD,
+        child,
+        ForkCloneAckMessage::STATUS_SUCCESS,
+    )
+    .expect("fork-clone acknowledgement");
+    daemon.handle_message(sent_by(ack, ProcessIdentifier::VFSD, ThreadIdentifier::NONE, clone_id));
+
+    let sent: Vec<(MessageReceiver, RequestIdentifier, ProcessManagementMessage)> =
+        sent_messages(&daemon);
+    assert_eq!(sent.len(), 3, "clone request and both acknowledgements should be sent");
+    let (relay_receiver, relay_id, relay) = &sent[0];
+    assert_eq!(*relay_receiver, MessageReceiver::VFSD, "clone request should go to vfsd");
+    assert_eq!(*relay_id, clone_id, "clone request should carry its own identifier");
+    assert!(matches!(relay.header, ProcessManagementMessageHeader::ForkClone));
+    let receivers: [MessageReceiver; 2] = [
+        MessageReceiver::new(parent, thread),
+        MessageReceiver::new(child, ThreadIdentifier::NONE),
+    ];
+    for ((receiver, id, ack), expected) in sent[1..].iter().zip(receivers) {
+        let status: i32 = ForkSyncAckMessage::from_bytes(ack.payload).status;
+        assert_eq!(*receiver, expected, "acknowledgement should reach the forked process");
+        assert_eq!(*id, request_id, "acknowledgement should echo the fork-sync identifier");
+        assert!(matches!(ack.header, ProcessManagementMessageHeader::ForkSyncAck));
+        assert_eq!(status, ForkSyncAckMessage::STATUS_SUCCESS);
+    }
+    assert!(daemon.pending_fork_syncs.is_empty(), "fork-sync should be released");
+}
+
+#[test]
+fn exec_sync_releases_process_after_close_on_exec_acknowledgement() {
+    let process: ProcessIdentifier = ProcessIdentifier::from(10);
+    let thread: ThreadIdentifier = ThreadIdentifier::from(20);
+    let request_id: RequestIdentifier = RequestIdentifier::from_raw(7);
+    let mut daemon: ProcessManager<TestRuntime> =
+        process_daemon(&[(process, Some(process_identity(1000)))]);
+
+    let exec: Message = message::exec_request(process, ProcessIdentifier::PROCD, process)
+        .expect("exec-sync request");
+    daemon.handle_message(sent_by(exec, process, thread, request_id));
+    let relay_id: RequestIdentifier = daemon
+        .pending_execs
+        .first()
+        .map(|pending| pending.request_id)
+        .expect("exec-sync should wait for close-on-exec");
+    assert_eq!(sent_messages(&daemon).len(), 1, "the process should be held");
+    let ack: Message = message::exec_ack(
+        ProcessIdentifier::VFSD,
+        ProcessIdentifier::PROCD,
+        process,
+        ExecAckMessage::STATUS_SUCCESS,
+    )
+    .expect("exec acknowledgement");
+    daemon.handle_message(sent_by(ack, ProcessIdentifier::VFSD, ThreadIdentifier::NONE, relay_id));
+
+    let sent: Vec<(MessageReceiver, RequestIdentifier, ProcessManagementMessage)> =
+        sent_messages(&daemon);
+    assert_eq!(sent.len(), 2, "close-on-exec request and release should be sent");
+    let (relay_receiver, id, relay) = &sent[0];
+    assert_eq!(*relay_receiver, MessageReceiver::VFSD, "close-on-exec should go to vfsd");
+    assert_eq!(*id, relay_id, "close-on-exec request should carry its own identifier");
+    assert!(matches!(relay.header, ProcessManagementMessageHeader::Exec));
+    let (receiver, id, release) = &sent[1];
+    let status: i32 = ExecAckMessage::from_bytes(release.payload).status;
+    assert_eq!(*receiver, MessageReceiver::new(process, thread), "release should reach the thread");
+    assert_eq!(*id, request_id, "release should echo the exec-sync identifier");
+    assert!(matches!(release.header, ProcessManagementMessageHeader::ExecAck));
+    assert_eq!(status, ExecAckMessage::STATUS_SUCCESS);
+    assert!(daemon.pending_execs.is_empty(), "the process should be released");
+}
+
+#[test]
+fn exec_sync_fails_when_close_on_exec_cannot_be_relayed() {
+    let process: ProcessIdentifier = ProcessIdentifier::from(10);
+    let thread: ThreadIdentifier = ThreadIdentifier::from(20);
+    let request_id: RequestIdentifier = RequestIdentifier::from_raw(7);
+    let mut daemon: ProcessManager<TestRuntime> =
+        process_daemon(&[(process, Some(process_identity(1000)))]);
+    daemon.runtime.make_gone(MessageReceiver::VFSD);
+
+    let exec: Message = message::exec_request(process, ProcessIdentifier::PROCD, process)
+        .expect("exec-sync request");
+    daemon.handle_message(sent_by(exec, process, thread, request_id));
+
+    let sent: Vec<(MessageReceiver, RequestIdentifier, ProcessManagementMessage)> =
+        sent_messages(&daemon);
+    assert!(daemon.pending_execs.is_empty(), "a failed relay should not hold the process");
+    assert_eq!(sent.len(), 2, "the failed relay should be followed by a release");
+    let (receiver, id, release) = &sent[1];
+    let status: i32 = ExecAckMessage::from_bytes(release.payload).status;
+    assert_eq!(*receiver, MessageReceiver::new(process, thread), "release should reach the thread");
+    assert_eq!(*id, request_id, "release should echo the exec-sync identifier");
+    assert_eq!(status, ErrorCode::TryAgain.get(), "release should report the failed relay");
+}
+
+#[test]
+fn kill_posts_signal_only_to_targets_that_the_caller_may_signal() {
+    let caller: ProcessIdentifier = ProcessIdentifier::from(10);
+    let peer: ProcessIdentifier = ProcessIdentifier::from(11);
+    let stranger: ProcessIdentifier = ProcessIdentifier::from(12);
+    let thread: ThreadIdentifier = ThreadIdentifier::from(20);
+    let signum: i32 = SIGTERM as i32;
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
+        (caller, Some(process_identity(1000))),
+        (peer, Some(process_identity(1000))),
+        (stranger, Some(process_identity(1001))),
+    ]);
+
+    for (target, raw_id) in [(peer, 1), (stranger, 2)] {
+        let kill: Message = message::kill_request(caller, target, signum).expect("kill request");
+        daemon.handle_message(sent_by(kill, caller, thread, RequestIdentifier::from_raw(raw_id)));
+    }
+
+    let outcomes: Vec<(MessageReceiver, RequestIdentifier, i32)> = sent_messages(&daemon)
+        .iter()
+        .map(|(receiver, id, response)| {
+            (*receiver, *id, KillResponseMessage::from_bytes(response.payload).error)
+        })
+        .collect();
+    let receiver: MessageReceiver = MessageReceiver::new(caller, thread);
+    assert_eq!(
+        *daemon.runtime.signals.borrow(),
+        [(peer, signum)],
+        "only the authorized target should be signalled"
+    );
+    assert_eq!(
+        outcomes,
+        [
+            (receiver, RequestIdentifier::from_raw(1), 0),
+            (receiver, RequestIdentifier::from_raw(2), ErrorCode::PermissionDenied.get()),
+        ],
+        "each kill should be answered with its own outcome"
+    );
+}
+
+#[test]
+fn shutdown_completes_once_every_system_daemon_terminates() {
+    let memd: ProcessIdentifier = ProcessIdentifier::MEMD;
+    let user: ProcessIdentifier = ProcessIdentifier::from(10);
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
+        (memd, Some(process_identity(0))),
+        (user, Some(process_identity(0))),
+    ]);
+    daemon.processes.get_mut(&memd).expect("memd record").name =
+        ::config::daemons::MEMD_NAME.to_string();
+    daemon.blocked.push(blocked_waiter(
+        user,
+        ThreadIdentifier::from(11),
+        RequestIdentifier::from_raw(1),
+    ));
+
+    daemon
+        .begin_shutdown()
+        .expect("shutdown requests should be sent");
+
+    let sent: Vec<(MessageReceiver, RequestIdentifier, ProcessManagementMessage)> =
+        sent_messages(&daemon);
+    assert!(daemon.blocked.is_empty(), "shutdown should drop blocked waits");
+    assert!(!daemon.processes.contains_key(&user), "shutdown should drop user processes");
+    assert_eq!(sent.len(), 1, "only the system daemon should be asked to shut down");
+    assert_eq!(sent[0].0, MessageReceiver::new(memd, ThreadIdentifier::NONE));
+    assert!(matches!(sent[0].2.header, ProcessManagementMessageHeader::Shutdown));
+    assert!(!daemon.is_shutdown_complete(), "shutdown should wait for the daemon");
+
+    let info: ProcessTerminationInfo = ProcessTerminationInfo::new(
+        memd,
+        ExitStatus::ok(),
+        ProcessIdentifier::KERNEL,
+        ProcessRole::Daemon,
+    );
+    daemon.handle_shutdown_message(&lifecycle_message(
+        MessageSender::KERNEL,
+        MessageType::ProcessTerminationEvent,
+        info.to_ne_bytes(),
+    ));
+
+    assert!(daemon.is_shutdown_complete(), "shutdown should complete once the daemon terminates");
 }
