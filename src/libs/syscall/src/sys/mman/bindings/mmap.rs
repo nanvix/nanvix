@@ -84,8 +84,21 @@ use ::syslog::trace_syscall;
 ///   wholly past the end of the file, which do not raise `SIGBUS` when touched.
 /// - The files of host-mounted file systems cannot be mapped, as positional reads do not reach
 ///   them yet: `mmap()` fails with `ENODEV` for them, unless they are empty.
-/// - A shared mapping of a file is supported only if `fd` is not open for writing, so that the
-///   mapping may never be written: it fails with `EINVAL` otherwise.
+/// - A shared mapping of a file is coherent within the calling process only: other processes, and
+///   reads and writes of the file, do not see its changes until they are written back, and it does
+///   not see later changes of the file, nor those of another mapping of it. The bytes that the
+///   process changed are written back to the file by `msync()`, and by `munmap()` and `mremap()`
+///   for the pages that they unmap, but not when the process exits or replaces its image. Only the
+///   bytes that the file had when it was mapped are written back.
+/// - After `fork()`, the parent and the child each have a copy of a shared mapping of a file, and
+///   each one writes back the bytes that it changes, the child only those that it changes after
+///   `fork()`. A byte that both change holds in the file the value that was written back last.
+/// - A shared mapping of a file that may be written keeps a copy of the bytes of the file, to tell
+///   the bytes that changed, and a duplicate of `fd`, in the upper half of the descriptor table,
+///   with `FD_CLOEXEC` set, which it writes back through while a page of it is mapped. Closing that
+///   descriptor makes the write-backs fail. The child of a `fork()` that ran while another thread
+///   mapped the file, or unmapped the last page of the mapping, keeps it open until it exits or
+///   replaces its image.
 /// - `MAP_SHARED` is not supported for anonymous mappings.
 /// - `MAP_FIXED` is not supported.
 /// - The `addr` argument is always ignored.

@@ -8,17 +8,23 @@
 //! is then anonymous memory like any other: writes to it never reach the file, and it does not see
 //! later changes of the file.
 //!
-//! A shared mapping is supported only if it may never be written, that is, if its descriptor is
-//! not open for writing. The map of memory segments holds runs of it next to its pages (see
-//! [`FileMapping`]), so that `mprotect()` does not make them writable, and `mremap()` does not grow
-//! them.
+//! A shared mapping is coherent within the process only. The map of memory segments holds runs of
+//! it (see [`FileMapping`]) next to its pages, with a snapshot of the bytes of the file, so that
+//! [`write_back()`] writes back the bytes that the process changed: `msync()` does, and `munmap()`
+//! and `mremap()` do for the pages that they unmap. The child of `fork()` resets the snapshots of
+//! its copies of the mappings (see [`reset_in_child()`]), so that each process writes back the
+//! changes that it makes.
 
 //==================================================================================================
 // Imports
 //==================================================================================================
 
 use crate::{
-    safe::RawFileDescriptor,
+    rpc::SignalMaskGuard,
+    safe::{
+        mem::segment::MemorySegment,
+        RawFileDescriptor,
+    },
     sys::mman::{
         file::{
             check_access,
@@ -26,6 +32,7 @@ use crate::{
             check_range,
             check_shared_access,
             FileMapping,
+            SharedFile,
         },
         segments::Segment,
         syscalls::{
@@ -34,13 +41,29 @@ use crate::{
             mprotect::mprotect,
             munmap::munmap,
             LockedSegments,
+            Segments,
         },
         MemoryMapProtectionFlags,
     },
 };
-use ::alloc::collections::BTreeMap;
+use ::alloc::{
+    collections::BTreeMap,
+    sync::Arc,
+};
 use ::arch::mem::PAGE_ALIGNMENT;
-use ::core::slice;
+use ::config::fds::MAX_OPEN_FDS;
+use ::core::{
+    ops::Range,
+    slice,
+    sync::atomic::{
+        AtomicUsize,
+        Ordering,
+    },
+};
+use ::spin::{
+    Mutex,
+    MutexGuard,
+};
 use ::sys::{
     error::{
         Error,
@@ -52,7 +75,10 @@ use ::sys::{
     },
 };
 use ::sysapi::{
-    fcntl::file_control_request::F_GETFL,
+    fcntl::file_control_request::{
+        F_DUPFD_CLOEXEC,
+        F_GETFL,
+    },
     ffi::c_int,
     sys_mman::prot_flags::{
         PROT_READ,
@@ -72,6 +98,69 @@ use ::sysapi::{
 /// Largest number of bytes of a file that one read into a mapping requests.
 const READ_CHUNK_SIZE: usize = 1 << 20;
 
+/// Lowest descriptor that the duplicate of the descriptor of a shared mapping takes, so that it
+/// stays clear of the low descriptors that programs expect `open()` to return.
+const SHARED_FILE_MIN_FD: c_int = MAX_OPEN_FDS / 2;
+
+/// Largest number of changed bytes that a write-back copies at once, into a buffer on its stack, so
+/// that it never allocates memory.
+const WRITE_BACK_CHUNK_SIZE: usize = 512;
+
+//==================================================================================================
+// Global Variables
+//==================================================================================================
+
+/// Number of files that shared mappings write back to. A write-back returns at once while it is
+/// zero, without taking any lock.
+static SHARED_FILES: AtomicUsize = AtomicUsize::new(0);
+
+/// Lock that serializes the write-backs of shared mappings (see [`write_back()`]).
+static WRITE_BACK: Mutex<()> = Mutex::new(());
+
+//==================================================================================================
+// Structures
+//==================================================================================================
+
+/// Guard of [`WRITE_BACK`], which keeps the signals that the calling thread could catch blocked
+/// until the lock is released.
+struct WriteBackGuard {
+    /// Guard of the lock. It is declared first so that it is dropped first.
+    _guard: MutexGuard<'static, ()>,
+    /// Guard of the signal mask of the calling thread.
+    _signal_mask: SignalMaskGuard,
+}
+
+/// Bytes of a shared mapping that a write-back copied, and writes to its file.
+struct ChangedBytes {
+    /// Address of the first byte.
+    address: VirtualAddress,
+    /// Number of bytes.
+    count: usize,
+    /// Duplicate of the descriptor of the file that the bytes are written to.
+    fd: c_int,
+    /// Offset in the file of the first byte.
+    offset: u64,
+}
+
+//==================================================================================================
+// Trait Implementations
+//==================================================================================================
+
+impl Drop for SharedFile {
+    /// Closes the duplicate of the descriptor, which no run of a shared mapping uses anymore, once
+    /// no write-back runs, as write-backs use the descriptor without a reference to the file, so
+    /// that none is left in the child of a `fork()`. The runs are dropped with the map of memory
+    /// segments unlocked, as closing a descriptor takes the descriptor cache, which comes before
+    /// the map in the lock order.
+    fn drop(&mut self) {
+        let _writer: Result<WriteBackGuard, Error> = lock_write_back();
+        if let Err(_error) = crate::unistd::close(self.fd()) {
+            ::syslog::warn!("drop(): failed to close (fd={}, error={_error:?})", self.fd());
+        }
+        SHARED_FILES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
@@ -82,7 +171,8 @@ const READ_CHUNK_SIZE: usize = 1 << 20;
 /// Maps a regular file. The mapping covers the bytes of the file from `offset`, in as many whole
 /// pages as `length` spans. Its pages hold the bytes that the file has when this function runs, and
 /// zeros past the end of the file, and later changes of the file are not visible in them. Writes to
-/// a private mapping never reach the file. A shared mapping may never be written.
+/// a private mapping never reach the file. The bytes of a shared mapping that the process changes
+/// are written back to the file (see [`write_back()`]).
 ///
 /// # Parameters
 ///
@@ -101,15 +191,15 @@ const READ_CHUNK_SIZE: usize = 1 << 20;
 ///
 /// # Errors
 ///
-/// - [`ErrorCode::InvalidArgument`]: `offset` is negative or not page-aligned, `length` cannot be
-///   rounded up, or the mapping is shared, and `fd` is open for writing.
+/// - [`ErrorCode::InvalidArgument`]: `offset` is negative or not page-aligned, or `length`
+///   cannot be rounded up.
 /// - [`ErrorCode::ValueOverflow`]: The mapping ends past the largest offset of a file.
 /// - [`ErrorCode::BadFile`]: `fd` is not an open descriptor.
 /// - [`ErrorCode::NoSuchDevice`]: `fd` does not refer to a regular file, or to one that positional
 ///   reads do not reach, such as those of hostfs.
 /// - [`ErrorCode::PermissionDenied`]: `fd` is not open for reading, or the mapping is shared and
 ///   writable, and `fd` is not open for writing.
-/// - Any error of `mmap()`, `pread()`, or `mprotect()`.
+/// - Any error of `mmap()`, `pread()`, `mprotect()`, or `fcntl(F_DUPFD_CLOEXEC)`.
 ///
 pub fn mmap_file(
     length: usize,
@@ -131,11 +221,12 @@ pub fn mmap_file(
         ::syslog::warn!("mmap_file(): {} (length={length}, offset={offset})", error.reason);
         return Err(error);
     }
-    if check_file(fd, shared, prot)? {
-        let reason: &str = "shared mapping of a descriptor open for writing is not supported";
-        ::syslog::warn!("mmap_file(): {reason} (fd={fd})");
-        return Err(Error::new(ErrorCode::InvalidArgument, reason));
-    }
+    // A shared mapping that may be written writes back through a duplicate of the descriptor, which
+    // is closed if a step fails, as the last reference to it is then dropped.
+    let file: Option<Arc<SharedFile>> = match check_file(fd, shared, prot)? {
+        true => Some(share_file(fd)?),
+        false => None,
+    };
 
     // Map zeroed pages that can be written, read the file into them, give them the protection of
     // the mapping, and then record a shared mapping, so that the child of a fork() meanwhile never
@@ -144,16 +235,16 @@ pub fn mmap_file(
         MemoryMapProtectionFlags::try_from(PROT_READ | PROT_WRITE)?;
     let base: VirtualAddress = mmap(aligned_length, writable)?;
     let filled: Result<(), Error> = read_file(base, aligned_length, fd, offset)
-        .and_then(|()| {
-            if prot == writable {
-                Ok(())
-            } else {
-                mprotect(base, aligned_length, prot)
-            }
+        .and_then(|count| match shared {
+            // The snapshot of the run is copied while the pages can be read.
+            true => run(base, aligned_length, offset, file, count).map(Some),
+            false => Ok(None),
         })
-        .and_then(|()| match shared {
-            true => record(FileMapping::new(base, aligned_length)),
-            false => Ok(()),
+        .and_then(|run| {
+            if prot != writable {
+                mprotect(base, aligned_length, prot)?;
+            }
+            run.map_or(Ok(()), record)
         });
     if let Err(error) = filled {
         ::syslog::warn!(
@@ -167,6 +258,109 @@ pub fn mmap_file(
     }
 
     Ok(base)
+}
+
+///
+/// # Description
+///
+/// Writes back to their files the bytes of the shared mappings in a range that differ from their
+/// snapshot, that is, those that the process changed, and updates their snapshot. Only the bytes
+/// that changed are written, so that those that another mapping of a file, or the other process
+/// after `fork()`, changed and wrote back are not overwritten.
+///
+/// The bytes are copied with the map of memory segments locked, and written with the map unlocked:
+/// the map comes after the descriptor cache in the lock order (see `crate::fork_handlers`), so a
+/// thread that holds it may not write to a file. A lock of their own serializes the write-backs,
+/// so that two of them never write bytes in the reverse order of that in which they copied them.
+/// Its holders block the signals that they could catch, and `fork()` does not take it, so that it
+/// never waits for their I/O: the child releases it (see [`reset_in_child()`]).
+///
+/// # Parameters
+///
+/// - `start`: Start address of the range.
+/// - `end`: End address of the range (exclusive).
+///
+/// # Returns
+///
+/// On success, empty is returned. On failure, the first error is returned instead. The bytes that
+/// could not be written back keep their snapshot, so that a later write-back writes them again.
+///
+pub(super) fn write_back(start: VirtualAddress, end: VirtualAddress) -> Result<(), Error> {
+    if SHARED_FILES.load(Ordering::Relaxed) == 0 {
+        return Ok(());
+    }
+
+    let _writer: WriteBackGuard = lock_write_back()?;
+    let mut buffer: [u8; WRITE_BACK_CHUNK_SIZE] = [0; WRITE_BACK_CHUNK_SIZE];
+    let mut result: Result<(), Error> = Ok(());
+    let mut cursor: VirtualAddress = start;
+    while let Some(changes) = copy_changes(cursor, end, &mut buffer)? {
+        // The search resumes past these bytes, even if they cannot be written, so that it ends.
+        cursor = address(changes.address, changes.count);
+        let bytes: &[u8] = &buffer[..changes.count];
+        let (written, outcome): (usize, Result<(), Error>) =
+            write_all(changes.fd, bytes, changes.offset);
+        // The bytes that were written are recorded even if the others were not, so that a later
+        // write-back does not write them again over those that another mapping wrote meanwhile.
+        if written != 0 {
+            mark_written(&changes, &bytes[..written])?;
+        }
+        if let Err(error) = outcome {
+            ::syslog::warn!(
+                "write_back(): failed to write (address={:?}, error={error:?})",
+                changes.address
+            );
+            result = result.and(Err(error));
+        }
+    }
+
+    result
+}
+
+///
+/// # Description
+///
+/// Writes back the changes of the shared mappings of files in a range whose pages are about to be
+/// unmapped. A failure is only logged, as unmapping cannot report it. Returns a guard that keeps
+/// the signals that the calling thread could catch blocked, for the caller to drop once the pages
+/// are unmapped, so that no handler changes them in between, or `None` if no mapping writes back.
+///
+pub(super) fn write_back_before_unmap(
+    start: VirtualAddress,
+    end: VirtualAddress,
+) -> Option<SignalMaskGuard> {
+    if SHARED_FILES.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let signal_mask: Option<SignalMaskGuard> = SignalMaskGuard::block_all().ok();
+    if let Err(_error) = write_back(start, end) {
+        ::syslog::warn!("write_back_before_unmap(): failed (start={start:?}, error={_error:?})");
+    }
+    signal_mask
+}
+
+///
+/// # Description
+///
+/// Releases, in the child of `fork()`, the lock of the write-backs, which a thread of the parent
+/// may have held, and resets the snapshots of the shared mappings to the bytes that their pages
+/// hold, so that the child writes back only the changes that it makes.
+///
+pub(super) fn reset_in_child(segments: &mut Segments) {
+    if WRITE_BACK.is_locked() {
+        // SAFETY: the thread that held the lock does not exist in the child.
+        unsafe { WRITE_BACK.force_unlock() };
+    }
+
+    let Segments { mapped, files, .. } = segments;
+    for (base, mapping) in files.iter_mut() {
+        if mapping.file().is_some() {
+            let read = |at: usize, bytes: &mut [u8]| read_page(mapped, address(*base, at), bytes);
+            if let Err(_error) = mapping.reset(read) {
+                ::syslog::warn!("reset_in_child(): failed to reset (base={base:?}, {_error:?})");
+            }
+        }
+    }
 }
 
 ///
@@ -194,7 +388,7 @@ pub(super) fn overlapping(
 ///
 /// Checks that a descriptor refers to a regular file, and that it gives the access that a mapping
 /// needs. Returns whether the mapping is shared and the descriptor is open for writing, so that the
-/// mapping may be written.
+/// mapping may be written, and written back.
 ///
 fn check_file(
     fd: RawFileDescriptor,
@@ -219,6 +413,13 @@ fn check_file(
         })
 }
 
+/// Duplicates the descriptor of a shared mapping, for the mapping to write back through.
+fn share_file(fd: RawFileDescriptor) -> Result<Arc<SharedFile>, Error> {
+    let duplicate: c_int = crate::fcntl::fcntl(fd, F_DUPFD_CLOEXEC, Some(SHARED_FILE_MIN_FD))?;
+    SHARED_FILES.fetch_add(1, Ordering::Relaxed);
+    Ok(Arc::new(SharedFile::new(duplicate)))
+}
+
 ///
 /// # Description
 ///
@@ -234,7 +435,7 @@ fn check_file(
 ///
 /// # Returns
 ///
-/// On success, empty is returned. On failure, an error is returned instead.
+/// On success, the number of bytes read is returned. On failure, an error is returned instead.
 ///
 /// # Errors
 ///
@@ -248,7 +449,7 @@ fn read_file(
     length: usize,
     fd: RawFileDescriptor,
     offset: off_t,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     // SAFETY: the caller mapped `length` bytes from `base`, readable and writable, and has not
     // handed the mapping out yet.
     let buffer: &mut [u8] =
@@ -287,7 +488,31 @@ fn read_file(
         return Err(Error::new(ErrorCode::NoSuchDevice, reason));
     }
 
-    Ok(())
+    Ok(filled)
+}
+
+///
+/// # Description
+///
+/// Creates the run of a shared mapping whose pages hold `count` bytes of the file from `offset`,
+/// with a snapshot of them if it writes back to `file`.
+///
+fn run(
+    base: VirtualAddress,
+    length: usize,
+    offset: off_t,
+    file: Option<Arc<SharedFile>>,
+    count: usize,
+) -> Result<FileMapping, Error> {
+    let Some(file) = file else {
+        return Ok(FileMapping::new(base, length));
+    };
+    let offset: u64 = u64::try_from(offset)
+        .map_err(|_| Error::new(ErrorCode::InvalidArgument, "negative offset"))?;
+    // SAFETY: the caller mapped `length` bytes from `base`, which can be read, and read `count` of
+    // them.
+    let bytes: &[u8] = unsafe { slice::from_raw_parts(base.into_raw_value() as *const u8, count) };
+    FileMapping::writable(base, length, offset, file, bytes)
 }
 
 ///
@@ -301,7 +526,111 @@ fn record(mapping: FileMapping) -> Result<(), Error> {
     Ok(())
 }
 
+///
+/// # Description
+///
+/// Copies into a buffer the first bytes of the shared mappings in the range from `start` to `end`
+/// that differ from their snapshot (see [`FileMapping::copy_changes()`]).
+///
+fn copy_changes(
+    start: VirtualAddress,
+    end: VirtualAddress,
+    buffer: &mut [u8],
+) -> Result<Option<ChangedBytes>, Error> {
+    let mut locked: LockedSegments = lock_segments()?;
+    let Segments { mapped, files, .. } = &mut *locked.segments;
+    for mapping in overlapping(files, start, end) {
+        let Some(file) = mapping.file() else {
+            continue;
+        };
+        let base: VirtualAddress = mapping.base();
+        let range: Range<usize> = start.into_raw_value().saturating_sub(base.into_raw_value())
+            ..end.into_raw_value() - base.into_raw_value();
+        let read = |at: usize, bytes: &mut [u8]| read_page(mapped, address(base, at), bytes);
+        if let Some((at, count)) = mapping.copy_changes(range, buffer, read)? {
+            return Ok(Some(ChangedBytes {
+                address: address(base, at),
+                count,
+                fd: file.fd(),
+                offset: mapping.file_offset(at),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Records that bytes that [`copy_changes()`] copied were written back, if the run of the shared
+/// mapping that holds them is still in the map. While a write-back runs, no duplicate of a
+/// descriptor is closed (see [`SharedFile`]), so its number identifies the file of the run.
+fn mark_written(changes: &ChangedBytes, bytes: &[u8]) -> Result<(), Error> {
+    let mut locked: LockedSegments = lock_segments()?;
+    if let Some((base, mapping)) = locked
+        .segments
+        .files
+        .range_mut(..=changes.address)
+        .next_back()
+    {
+        let at: usize = changes.address.into_raw_value() - base.into_raw_value();
+        if mapping.file().is_some_and(|file| file.fd() == changes.fd)
+            && mapping.file_offset(at) == changes.offset
+        {
+            mapping.mark_written(at, bytes);
+        }
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to the file of a descriptor, from an offset. Returns how many of them were
+/// written, and the error that stopped the writes, if any.
+fn write_all(fd: c_int, bytes: &[u8], offset: u64) -> (usize, Result<(), Error>) {
+    let mut written: usize = 0;
+    while written < bytes.len() {
+        let Some(position): Option<off_t> = u64::try_from(written)
+            .ok()
+            .and_then(|written| offset.checked_add(written))
+            .and_then(|position| off_t::try_from(position).ok())
+        else {
+            return (written, Err(Error::new(ErrorCode::ValueOverflow, "file offset overflow")));
+        };
+        match crate::unistd::pwrite(fd, &bytes[written..], position).map(usize::try_from) {
+            Ok(Ok(count)) if count != 0 && count <= bytes.len() - written => written += count,
+            Ok(_) => return (written, Err(Error::new(ErrorCode::IoErr, "write made no progress"))),
+            Err(error) => return (written, Err(error)),
+        }
+    }
+    (written, Ok(()))
+}
+
+/// Copies bytes at an address of a mapped page into a slice (see [`MemorySegment::read()`]).
+fn read_page(
+    mapped: &mut BTreeMap<VirtualAddress, MemorySegment>,
+    at: VirtualAddress,
+    bytes: &mut [u8],
+) -> Result<(), Error> {
+    match mapped.range_mut(..=at).next_back() {
+        Some((base, segment)) => segment.read(at.into_raw_value() - base.into_raw_value(), bytes),
+        None => Err(Error::new(ErrorCode::BadAddress, "page is not mapped")),
+    }
+}
+
 /// Returns the address at an offset from a base address.
 fn address(base: VirtualAddress, offset: usize) -> VirtualAddress {
     VirtualAddress::from_raw_value(base.into_raw_value() + offset)
+}
+
+/// Locks [`WRITE_BACK`], yielding the processor while another thread holds it, which it may do
+/// across file I/O.
+fn lock_write_back() -> Result<WriteBackGuard, Error> {
+    let signal_mask: SignalMaskGuard = SignalMaskGuard::block_all()?;
+    loop {
+        if let Some(_guard) = WRITE_BACK.try_lock() {
+            return Ok(WriteBackGuard {
+                _guard,
+                _signal_mask: signal_mask,
+            });
+        }
+        if let Err(_error) = ::sys::kcall::sched::__kcall_sched_yield() {
+            ::syslog::warn!("lock_write_back(): failed to yield ({_error:?})");
+        }
+    }
 }

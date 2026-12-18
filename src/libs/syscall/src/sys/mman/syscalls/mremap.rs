@@ -6,6 +6,7 @@
 //==================================================================================================
 
 use crate::{
+    rpc::SignalMaskGuard,
     safe::mem::segment::MemorySegment,
     sys::mman::{
         file::FileMapping,
@@ -14,7 +15,10 @@ use crate::{
             split_range,
         },
         syscalls::{
-            file::overlapping,
+            file::{
+                overlapping,
+                write_back_before_unmap,
+            },
             lock_segments,
             remove_pages,
             unlock_and_discard,
@@ -48,6 +52,7 @@ use ::sysalloc::vaddr;
 /// the range unmaps its pages past the new size. Growing it maps zeroed pages right past its end,
 /// with the protection of its last page, if they are free. Otherwise, if the range may move, its
 /// pages are copied to a new range, with their protection, and unmapped.
+/// Shrinking writes back first the changes of the pages of shared mappings of files that it unmaps.
 ///
 /// # Parameters
 ///
@@ -97,6 +102,16 @@ pub fn mremap(
             ::syslog::warn!("mremap(): {reason} (old_size={old_size}, new_size={new_size})");
             return Err(Error::new(ErrorCode::InvalidArgument, reason));
         },
+    };
+
+    // Write back first the changes of the pages of shared mappings of files that shrinking unmaps,
+    // and keep signals blocked until they are unmapped.
+    let _signal_mask: Option<SignalMaskGuard> = match new_size < old_size {
+        true => write_back_before_unmap(
+            VirtualAddress::from_raw_value(base.into_raw_value().saturating_add(new_size)),
+            VirtualAddress::from_raw_value(base.into_raw_value().saturating_add(old_size)),
+        ),
+        false => None,
     };
 
     // Check if every page of the range is mapped, after splitting the segments that lie partly in

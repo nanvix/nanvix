@@ -6,10 +6,12 @@
 //==================================================================================================
 
 use crate::{
+    rpc::SignalMaskGuard,
     safe::mem::segment::MemorySegment,
     sys::mman::{
         file::FileMapping,
         syscalls::{
+            file::write_back_before_unmap,
             lock_segments,
             remove_pages,
             unlock_and_discard,
@@ -45,7 +47,8 @@ use sys::{
 /// Unmaps the pages of a range of memory, and releases their addresses to the virtual address
 /// allocator, so that later mappings can reuse them. Mappings that lie partly in the range keep
 /// their pages outside of it, with their contents and protection. Pages of the range that are not
-/// mapped are skipped.
+/// mapped are skipped. The changes of the pages of shared mappings of files in the range are
+/// written back first.
 ///
 /// # Parameters
 ///
@@ -97,6 +100,10 @@ pub fn munmap(base: VirtualAddress, length: usize) -> Result<(), Error> {
         },
         Some(base_end) => VirtualAddress::from_raw_value(base_end),
     };
+
+    // Write back the changes of the shared mappings of files in the range first, and keep signals
+    // blocked until the pages are unmapped.
+    let _signal_mask: Option<SignalMaskGuard> = write_back_before_unmap(base, end);
 
     // Remove the pages of the range from the segments map, splitting the segments that lie partly in
     // the range.

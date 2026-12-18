@@ -123,7 +123,7 @@ extern void test_mknod(void);
 // Tests whether mmap() maps files privately.
 extern void test_mmap_private(void);
 
-// Tests whether mmap() maps files shared.
+// Tests whether mmap() maps files shared, and writes their changes back to the files.
 extern void test_mmap_shared(void);
 
 // Tests whether we can use posix_fadvise on a file.

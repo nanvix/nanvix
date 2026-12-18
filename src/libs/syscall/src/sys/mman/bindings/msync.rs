@@ -72,9 +72,9 @@ fn validate_msync_flags(flags: c_int) -> Result<(), ErrorCode> {
 /// Synchronizes the whole pages containing any part of the address range that starts at `addr` and
 /// spans `length` bytes with their backing store.
 ///
-/// Nanvix backs every mapping with anonymous physical memory, so the in-memory contents are always
-/// the authoritative copy and there is nothing to write back. This function therefore validates its
-/// arguments and reports success without performing any I/O.
+/// The bytes of shared mappings of files in the range that the process changed are written back to
+/// their files. Other mappings are anonymous memory, or private copies of files, which have nothing
+/// to write back.
 ///
 /// # Parameters
 ///
@@ -88,6 +88,8 @@ fn validate_msync_flags(flags: c_int) -> Result<(), ErrorCode> {
 /// - `EINVAL`: `flags` is invalid, or `addr` is not a multiple of the page size.
 /// - `ENOMEM`: the range extends past the end of the address space, or some page in the range is
 ///   not mapped.
+/// - Any error of `pwrite()`, such as `EIO` or `ENOSPC`: changes could not be written back. They
+///   are written back again by the next synchronization.
 ///
 /// # Safety
 ///
@@ -96,7 +98,8 @@ fn validate_msync_flags(flags: c_int) -> Result<(), ErrorCode> {
 ///
 /// # Known Limitations (Nanvix)
 ///
-/// - Synchronization is a no-op: mappings are anonymous and have no separate backing store.
+/// - `MS_ASYNC` writes the changes back before returning, as `MS_SYNC` does.
+/// - `MS_INVALIDATE` has no effect: a mapping never sees changes of its file made after `mmap()`.
 ///
 #[cfg(feature = "syscall")]
 #[unsafe(no_mangle)]
