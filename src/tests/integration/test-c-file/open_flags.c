@@ -11,7 +11,61 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+// Tests that O_CLOEXEC and O_CLOFORK set the descriptor flags of the descriptor that open() and
+// openat() create, and that a forked child does not inherit a descriptor opened with O_CLOFORK.
+void test_open_descriptor_flags(void)
+{
+    fprintf(stderr, "testing O_CLOEXEC/O_CLOFORK ... ");
+    assert(mkdir("ocf-dir", S_IRWXU) == 0);
+    int plain = open("ocf-dir/file", O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
+    assert(plain >= 0);
+    assert(fcntl(plain, F_GETFD) == 0);
+    int both = open("ocf-dir/file", O_RDONLY | O_CLOEXEC | O_CLOFORK);
+    assert(both >= 0);
+    assert(fcntl(both, F_GETFD) == (FD_CLOEXEC | FD_CLOFORK));
+    int dir = open("ocf-dir", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(dir >= 0);
+    assert(fcntl(dir, F_GETFD) == FD_CLOEXEC);
+    int clofork = openat(dir, "file", O_WRONLY | O_CLOFORK);
+    assert(clofork >= 0);
+    assert(fcntl(clofork, F_GETFD) == FD_CLOFORK);
+    int null = open("/dev/null", O_RDWR | O_CLOEXEC | O_CLOFORK);
+    assert(null >= 0);
+    assert(fcntl(null, F_GETFD) == (FD_CLOEXEC | FD_CLOFORK));
+
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        const int closed[] = {both, clofork, null};
+        for (unsigned int i = 0; i < sizeof(closed) / sizeof(closed[0]); i++) {
+            errno = 0;
+            assert(fcntl(closed[i], F_GETFD) == -1);
+            assert(errno == EBADF);
+        }
+        assert(fcntl(dir, F_GETFD) == FD_CLOEXEC);
+        assert(fcntl(plain, F_GETFD) == 0);
+        _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status));
+    assert(WEXITSTATUS(status) == 0);
+
+    // The parent keeps the descriptors that its child did not inherit.
+    assert(fcntl(both, F_GETFD) == (FD_CLOEXEC | FD_CLOFORK));
+    assert(fcntl(clofork, F_GETFD) == FD_CLOFORK);
+    assert(close(null) == 0);
+    assert(close(clofork) == 0);
+    assert(close(dir) == 0);
+    assert(close(both) == 0);
+    assert(close(plain) == 0);
+    assert(unlink("ocf-dir/file") == 0);
+    assert(rmdir("ocf-dir") == 0);
+    fprintf(stderr, "passed\n");
+}
 
 // Synchronization flags are accepted and retained, but do not promise storage durability.
 void test_open_sync_flags(void)

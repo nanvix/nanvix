@@ -259,12 +259,7 @@ pub(crate) fn entry_arc(fd: c_int) -> Result<OpenFile, Fat32Error> {
 /// while the `networkd` descriptor that backs it lives in `networkd`'s own space and is invisible
 /// here.
 fn alloc_fd(handle: VfsFileHandle) -> Result<c_int, Fat32Error> {
-    alloc_fd_with_status(handle, 0)
-}
-
-/// Allocates a descriptor with initial open-file status flags.
-fn alloc_fd_with_status(handle: VfsFileHandle, status_flags: c_int) -> Result<c_int, Fat32Error> {
-    alloc_fd_with_flags(handle, FdFlags::default(), status_flags)
+    alloc_fd_with_flags(handle, FdFlags::default(), 0)
 }
 
 /// Allocates a descriptor with initial per-descriptor flags and open-file status flags.
@@ -295,6 +290,17 @@ fn alloc_fd_with_flags(
     // Allocating a descriptor mutates the table; advance the coherence generation.
     state.bump_generation();
     Ok(fd)
+}
+
+/// Returns the per-descriptor flags that the `open()` flags `flags` request for a new descriptor.
+///
+/// `O_CLOEXEC` requests `FD_CLOEXEC` and `O_CLOFORK` requests `FD_CLOFORK`; no other flag affects
+/// the descriptor flags.
+fn open_fd_flags(flags: c_int) -> FdFlags {
+    let mut fd_flags: FdFlags = FdFlags::default();
+    fd_flags.set_close_on_exec(flags & file_creation_flags::O_CLOEXEC != 0);
+    fd_flags.set_close_on_fork(flags & file_creation_flags::O_CLOFORK != 0);
+    fd_flags
 }
 
 /// Duplicates the filesystem state of `parent` onto a freshly forked `child`.
@@ -676,6 +682,8 @@ pub fn vfs_pipe_is_last_ref(fd: c_int) -> bool {
 /// `open_flags` are the flags the caller passed to `open`. The access mode, `O_NONBLOCK`, and
 /// advisory synchronization flags are recorded in the open file description, as for a local open, so
 /// `F_GETFL` and duplicates of the descriptor observe the access the host file was opened with.
+/// `O_CLOEXEC` and `O_CLOFORK` set `FD_CLOEXEC` and `FD_CLOFORK` on the new descriptor as its slot is
+/// allocated, so no `fork` or `exec` can observe the descriptor without them.
 pub fn vfs_alloc_hostfs(
     remote_fd: i32,
     is_dir: bool,
@@ -684,7 +692,7 @@ pub fn vfs_alloc_hostfs(
 ) -> Result<c_int, Fat32Error> {
     let handle: VfsFileHandle = VfsFileHandle::HostFs(HostFsHandle::new(remote_fd, is_dir, path));
     let status_flags: c_int = open_flags & OPEN_STATUS_FLAGS;
-    alloc_fd_with_status(handle, status_flags)
+    alloc_fd_with_flags(handle, open_fd_flags(open_flags), status_flags)
 }
 
 /// Returns the remote FD for a HostFs file descriptor, or `None` if the FD
@@ -1191,9 +1199,7 @@ fn open_descriptor_alias(
             return Err(Fat32Error::PermissionDenied);
         }
     }
-    let mut fd_flags: FdFlags = FdFlags::default();
-    fd_flags.set_close_on_exec(flags & file_creation_flags::O_CLOEXEC != 0);
-    fd_flags.set_close_on_fork(flags & file_creation_flags::O_CLOFORK != 0);
+    let fd_flags: FdFlags = open_fd_flags(flags);
     // `file` outlives the registry guard, so a reference that a concurrent close leaves last is
     // never dropped under the registry lock.
     let mut procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
@@ -1255,6 +1261,10 @@ pub fn vfs_open(path: &str, flags: c_int) -> Result<c_int, Fat32Error> {
 /// never unmounted, serves them. Any other open of a file of a local mount gets a
 /// [`VfsFileHandle::Fat32`] handle, which a mount that can be unmounted counts as open.
 ///
+/// Whatever the file, `O_CLOEXEC` and `O_CLOFORK` set `FD_CLOEXEC` and `FD_CLOFORK` on the new
+/// descriptor as its slot is allocated, so no `fork` or `exec` can observe the descriptor without
+/// them.
+///
 /// The open of a path of a local mount takes the VFS lock once: the path is resolved, and what it
 /// names is looked up and opened, in one critical section, see [`open_local_file()`]. The
 /// descriptor is allocated once the lock is released.
@@ -1283,6 +1293,7 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
     let require_directory: bool =
         flags & file_creation_flags::O_DIRECTORY != 0 || path.has_trailing_separator();
     let status_flags: c_int = flags & OPEN_STATUS_FLAGS;
+    let fd_flags: FdFlags = open_fd_flags(flags);
     let Some(device) = path.device() else {
         // The descriptor table is not locked under the VFS lock, so the descriptor is allocated
         // once the critical section that opens the file is over.
@@ -1290,7 +1301,7 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
             let path: filesystem::VfsResolvedPath = path.resolve_locked(state);
             open_local_file(state, path, flags, require_directory)
         })?;
-        return alloc_fd_with_status(handle, status_flags);
+        return alloc_fd_with_flags(handle, fd_flags, status_flags);
     };
 
     // No mount serves a path of devfs, so resolving it takes no lock.
@@ -1314,7 +1325,7 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
     if metadata.is_ok_and(|info| info.is_dir()) {
         let normalized: String = String::from(path.normalized()?);
         let handle: VfsFileHandle = VfsFileHandle::Directory(DirectoryHandle::new(normalized));
-        return alloc_fd_with_status(handle, status_flags);
+        return alloc_fd_with_flags(handle, fd_flags, status_flags);
     }
     if require_directory {
         metadata?;
@@ -1346,7 +1357,7 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
             let access_mode: AccessMode = device_access_mode(access_mode)?;
             let handle: VfsFileHandle =
                 VfsFileHandle::Terminal(TerminalHandle::new(device, access_mode, console_device()));
-            alloc_fd_with_status(handle, status_flags)
+            alloc_fd_with_flags(handle, fd_flags, status_flags)
         },
         DevicePath::Null => {
             if flags & file_access_mode::O_EXEC != 0 {
@@ -1357,7 +1368,7 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
             }
             let access_mode: AccessMode = device_access_mode(access_mode)?;
             let handle: VfsFileHandle = VfsFileHandle::Null(NullHandle::new(access_mode));
-            alloc_fd_with_status(handle, status_flags)
+            alloc_fd_with_flags(handle, fd_flags, status_flags)
         },
         DevicePath::Missing if create_requested => Err(Fat32Error::PermissionDenied),
         DevicePath::Missing => Err(Fat32Error::NotFound),

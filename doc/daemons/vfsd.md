@@ -312,6 +312,10 @@ client-side route cache. Descriptor-table mutations update the epoch so clients 
 stale routes. Unlike ordinary dispatch, this handler selects the process table using the PID in the
 request payload.
 
+An `openat` with `O_CLOEXEC` sets `FD_CLOEXEC` on the new descriptor, and one with `O_CLOFORK` sets
+`FD_CLOFORK`, whatever the file, including a HostFS file once `hostfsd` opened it. `vfsd` creates
+the slot with these flags in place, so no fork or exec can observe the descriptor without them.
+
 `/dev/stdin`, `/dev/stdout`, and `/dev/stderr` name the caller's descriptors `0`, `1`, and `2`.
 Opening one duplicates the named descriptor as if by `dup`, rather than reopening the underlying
 file as Linux does: the new descriptor shares the open file description, so the file offset and

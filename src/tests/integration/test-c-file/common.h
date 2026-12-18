@@ -33,6 +33,9 @@ extern void test_open_access_modes(bool host);
 // Tests advisory synchronization flags and their descriptor status.
 extern void test_open_sync_flags(void);
 
+// Tests the descriptor flags that O_CLOEXEC and O_CLOFORK set, and their effect on fork().
+extern void test_open_descriptor_flags(void);
+
 // Tests whether we can create and unlink a file.
 extern void test_create_unlink(void);
 
