@@ -28,7 +28,8 @@ use ::syslog::trace_libcall;
 /// # Description
 ///
 /// The `opendir()` system call opens a directory stream corresponding to the directory named by
-/// `dirname`. The directory stream is positioned at the first entry.
+/// `dirname`. The directory stream is positioned at the first entry. Its descriptor is opened with
+/// `O_CLOEXEC`, so it is close-on-exec.
 ///
 /// # Parameters
 ///
