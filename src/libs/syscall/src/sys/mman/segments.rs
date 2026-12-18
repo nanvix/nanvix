@@ -298,6 +298,45 @@ pub(crate) fn push_pieces(
 ///
 /// # Description
 ///
+/// Checks whether runs of mapped pages cover a range of addresses.
+///
+/// # Parameters
+///
+/// - `runs`: Base address and size of the runs, in ascending address order, which do not overlap.
+/// - `start`: Start address of the range.
+/// - `len`: Size of the range in bytes.
+///
+/// # Returns
+///
+/// Whether the range does not wrap around the address space, and each of its bytes lies in a run.
+///
+#[cfg(any(feature = "dlfcn", test))]
+pub(crate) fn covers(
+    runs: impl IntoIterator<Item = (VirtualAddress, usize)>,
+    start: VirtualAddress,
+    len: usize,
+) -> bool {
+    let Some(end) = start.into_raw_value().checked_add(len) else {
+        return false;
+    };
+    // Lowest address of the range that the runs seen so far do not cover.
+    let mut next: usize = start.into_raw_value();
+    for (run_base, run_size) in runs {
+        if next >= end {
+            break;
+        }
+        // The runs that follow start even higher, so none of them covers `next` either.
+        if run_base.into_raw_value() > next {
+            return false;
+        }
+        next = next.max(run_base.into_raw_value().saturating_add(run_size));
+    }
+    next >= end
+}
+
+///
+/// # Description
+///
 /// Splits the segment of a map that contains an address, if any, so that no segment crosses it.
 ///
 /// # Parameters

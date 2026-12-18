@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use super::{
+    covers,
     merge_adjacent,
     push_pieces,
     remove_range,
@@ -351,4 +352,47 @@ fn merge_adjacent_merges_runs_of_ranges() {
         .collect();
         assert_eq!(runs, expected, "runs of {ranges:?}");
     }
+}
+
+/// Runs cover a range only if each byte of the range lies in one of them, and the range does not
+/// wrap around the address space.
+#[test]
+fn covers_requires_every_byte_of_range() {
+    // Runs of pages 1 to 3, made of two adjacent runs, and of page 5.
+    let runs: Layout = &[(1, 2), (3, 1), (5, 1)];
+    // Start address and size of the range, and whether the runs cover it.
+    let cases: [(usize, usize, bool); 8] = [
+        // In a run.
+        (PAGE_SIZE + 4, 8, true),
+        // Across adjacent runs, up to the end of the second one.
+        (2 * PAGE_SIZE - 4, 2 * PAGE_SIZE + 4, true),
+        // Up to the end of the last run.
+        (6 * PAGE_SIZE - 8, 8, true),
+        // Below the runs.
+        (0, 8, false),
+        // Across the start of the first run.
+        (PAGE_SIZE - 4, 8, false),
+        // Across the gap between runs.
+        (4 * PAGE_SIZE - 4, 8, false),
+        // In the gap between runs.
+        (4 * PAGE_SIZE, 8, false),
+        // Across the end of the last run.
+        (6 * PAGE_SIZE - 4, 8, false),
+    ];
+
+    for (start, len, covered) in cases {
+        let result: bool = covers(
+            runs.iter()
+                .map(|&(first, count)| (page(first), count * PAGE_SIZE)),
+            VirtualAddress::from_raw_value(start),
+            len,
+        );
+        assert_eq!(result, covered, "range of {len} bytes at {start:#x}");
+    }
+
+    // A range that wraps around the address space is not covered, even by a run that holds its
+    // start.
+    let last_page: VirtualAddress = page(usize::MAX / PAGE_SIZE);
+    let start: VirtualAddress = VirtualAddress::from_raw_value(usize::MAX - 3);
+    assert!(!covers([(last_page, PAGE_SIZE)], start, 8), "range that wraps around is covered");
 }
