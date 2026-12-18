@@ -147,8 +147,33 @@ pub(crate) fn recv_response_interruptible_since(
     token: &RequestToken,
     initial_epoch: &mut Option<u32>,
 ) -> Result<Message, Error> {
+    recv_response_restoring_signals(token, None, initial_epoch)
+}
+
+/// Does what [`recv_response_interruptible_since`] does, but the first receive restores the mask
+/// that `signal_mask` saved, without checking the epoch first: a signal delivered since
+/// `signal_mask` blocked signals, for example while the request was sent, interrupts that receive,
+/// which restarts if the handler of the signal was installed with `SA_RESTART`.
+pub(crate) fn recv_response_interruptible_after(
+    token: &RequestToken,
+    signal_mask: SignalMaskGuard,
+    initial_epoch: &mut Option<u32>,
+) -> Result<Message, Error> {
+    recv_response_restoring_signals(token, Some(signal_mask), initial_epoch)
+}
+
+/// Receives correlated responses, restoring signals atomically while waiting. The first receive
+/// restores the mask of `signal_mask`, if given; every other receive checks the epoch first.
+fn recv_response_restoring_signals(
+    token: &RequestToken,
+    mut signal_mask: Option<SignalMaskGuard>,
+    initial_epoch: &mut Option<u32>,
+) -> Result<Message, Error> {
     recv_response_with(token, || {
-        let signal_mask: SignalMaskGuard = SignalMaskGuard::block_all_since(initial_epoch)?;
+        let signal_mask: SignalMaskGuard = match signal_mask.take() {
+            Some(signal_mask) => signal_mask,
+            None => SignalMaskGuard::block_all_since(initial_epoch)?,
+        };
         ::sys::kcall::ipc::__kcall_recv_restoring_signals(signal_mask.previous())
     })
 }

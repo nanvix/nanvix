@@ -1053,6 +1053,26 @@ async fn standalone_io_handler(
                         let destination = { msg.destination };
                         if destination == MessageReceiver::NETWORKD {
                             if let Some(ref nd) = network_daemon {
+                                // Handle a cancellation here, in the order in which the guest sent
+                                // its messages, so that it finds the call that it targets, which
+                                // was admitted below even if it has not started yet.
+                                if header == SystemCallMessageKind::SocketCancelRequest {
+                                    if let Some(response) = nd.handle_message(msg) {
+                                        counters.increment_io_handler_messages_sent();
+                                        if vm_stdin_tx
+                                            .send(IkcFrame::Message(response))
+                                            .await
+                                            .is_err()
+                                        {
+                                            error!(
+                                                "standalone io_handler: failed to send \
+                                                 cancellation response (VM input channel closed)"
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                                nd.admit(&msg);
                                 spawn_networking_task(
                                     nd.clone(),
                                     vm_stdin_tx.clone(),
@@ -1426,7 +1446,9 @@ fn spawn_networking_task(
             }
         },
         None => {
-            warn!("standalone io_handler: networkd failed to handle message");
+            // networkd logs the requests that it cannot handle; a call that the guest cancelled is
+            // not answered.
+            debug!("standalone io_handler: networkd sent no response");
         },
     });
 

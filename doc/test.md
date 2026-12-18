@@ -231,6 +231,13 @@ The existing `posix/test-c-signal-rpc` suite additionally checks nested handler 
 correlation. It also sends a caught signal to a child whose write heads the writers of a full pipe,
 so that `vfsd` cancels that write: the write of another child queued behind it must then complete
 in the room left, without a further read. `alarm()` bounds that scenario.
+The `posix/test-c-signal-socket` suite has another thread signal the main thread, without
+`SA_RESTART`, while it waits in a loopback `accept()`, and in a `connect()` to a listener whose
+backlog is full. Both calls must fail with `EINTR`; the next `accept()` must get the connection that
+arrives afterwards, and a second `connect()` must report that the interrupted connection is still in
+progress (`EALREADY`). With `SA_RESTART`, `accept()` must go on waiting and get the connection that
+arrives after the handler ran. A watchdog alarm bounds each case, and a final `fork()` checks that
+no response is left in the mailbox of the process.
 The `posix/test-c-signal-exec` suite calls `execv()` from a `SIGCHLD` handler without `SA_RESTART`
 while a pipe `read()`, a pipe `write()`, or a `waitpid()` of the process is parked in a daemon. The
 replacement image must read the byte that a helper writes after the image replacement, must not

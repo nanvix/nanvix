@@ -45,7 +45,9 @@ use ::syslog::trace_syscall;
 /// # Returns
 ///
 /// The `connect()` function returns `0` on success. On error, it returns `-1` and sets `errno` to
-/// indicate the error.
+/// indicate the error. A caught signal that interrupts the wait for the connection makes it fail
+/// with `EINTR`, unless its handler was installed with `SA_RESTART`, which resumes the wait; the
+/// connection then goes on in the background.
 ///
 /// # Safety
 ///

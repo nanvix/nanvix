@@ -581,6 +581,17 @@ queue is full, which then fail with `EBADF` on Linux and Windows hosts alike. `n
 host socket, and frees its port, when the last of these requests returns, so that the host cannot
 hand the descriptor out again while a request may still reach it.
 
+A caught signal that interrupts an `accept()` or a `connect()` while it waits for its response,
+without `SA_RESTART`, makes the client send `SocketCancelRequest`, which names the call by its
+request ID. Each such call waits with a cancellation of its own, so that `networkd` ends that call
+alone, and answers with `SocketCancelResponse`, which tells whether the cancellation came before
+the call committed to its result: an accepted connection, or the outcome of the connection. If it
+did, the call consumed nothing and is not answered, and the client fails with `EINTR`; an
+interrupted connection goes on in the background, so a later `connect()` reports `EALREADY` or
+`EISCONN`. Otherwise, the client drains the response of the call and returns its result. UserVM
+records these calls, and handles cancellation requests, in the order in which the guest sent them,
+so that a cancellation finds the call that it targets even before the call starts.
+
 ## Client State Machines
 
 ### Framed RPC Client

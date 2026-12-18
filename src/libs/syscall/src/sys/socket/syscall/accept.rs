@@ -22,10 +22,7 @@ use ::sys::{
         Error,
         ErrorCode,
     },
-    ipc::{
-        Message,
-        RequestToken,
-    },
+    ipc::Message,
     pm::ThreadIdentifier,
 };
 use ::sysapi::ffi::c_int;
@@ -41,12 +38,10 @@ pub fn accept(sockfd: c_int) -> Result<(c_int, SocketAddr), Error> {
     // flat descriptor, which resolves to the backend (`networkd`) fd.
     let backend_fd: c_int = crate::fdtable::resolve_socket(sockfd, "accept")?;
 
-    // Build request and send it.
+    // Build request and send it, and receive the response, unless a caught signal cancels the call
+    // first.
     let mut request: Message = AcceptSocketRequest::build(tid, backend_fd);
-    let token: RequestToken = crate::rpc::send_request(&mut request)?;
-
-    // Receive response.
-    let response: Message = crate::rpc::recv_response(&token)?;
+    let response: Message = super::cancel::call(tid, backend_fd, &mut request)?;
 
     // Check whether system call succeeded or not.
     if response.status != 0 {

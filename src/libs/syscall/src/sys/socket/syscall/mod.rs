@@ -7,6 +7,7 @@
 
 mod accept;
 mod bind;
+mod cancel;
 mod connect;
 mod getpeername;
 mod getsockname;

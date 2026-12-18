@@ -472,6 +472,14 @@ expected_exit_code = 0
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
+name = "posix/test-c-signal-socket"
+program = "./bin/test-c-signal-socket.initrd"
+extra_nanvixd_args = "-allow-host-networking"
+expected_exit_code = 0
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
 name = "posix/test-c-signal-progress"
 program = "./bin/test-c-signal-progress.initrd"
 expected_exit_code = 0
