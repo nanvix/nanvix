@@ -202,6 +202,12 @@ one more page, verifying that a caught handler ends a compound write even when k
 succeed, and that a read returns the page that it consumed.
 A non-restarting variant leaves the pipe full after the handler, checking that the completion
 wait cancels a parked write without a reader freeing space.
+The `posix/test-c-file` suite maps a regular file privately with `mmap()`: the mapping holds the
+bytes of the file from a page-aligned offset, and zeros past its end, through a descriptor that is
+closed once it is mapped, and its writes do not reach the file. Mappings fail with `EACCES`,
+`EINVAL`, `EOVERFLOW`, `EBADF`, and `ENODEV` for a descriptor that is not open for reading, an
+offset that is not page-aligned, a range past the largest file offset, a descriptor that is not
+open, and a directory or a pipe.
 The `posix/test-c-file` suite checks that one `read()` returns every byte of a regular file that
 fits in its buffer, from a contiguous, a fragmented, and a read-write descriptor, and that a read
 that fails after it transferred bytes returns them. It also checks that a `read()` returns at once

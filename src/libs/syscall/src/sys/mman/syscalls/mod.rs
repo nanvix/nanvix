@@ -47,6 +47,7 @@ use ::sysalloc::vaddr;
 // Modules
 //==================================================================================================
 
+pub mod file;
 pub mod madvise;
 pub mod mlock;
 pub mod mmap;
