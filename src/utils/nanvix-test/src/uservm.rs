@@ -55,8 +55,20 @@ use ::tokio::{
         Duration,
         Instant,
         sleep,
+        timeout,
     },
 };
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Maximum time that dropping a handle waits for the KILL request that terminates its User VM.
+///
+/// The Nanvix Daemon replies at once, unless it hangs, as when the test that runs the User VM ran
+/// out of time. The handle then gives up rather than hang the runner, and the User VM goes down
+/// with the Nanvix Daemon, which the test stops next.
+const DROP_KILL_TIMEOUT: Duration = Duration::from_secs(10);
 
 //==================================================================================================
 // User VM Handle
@@ -537,6 +549,49 @@ impl UserVm {
     ///
     /// # Description
     ///
+    /// Terminates a User VM with a KILL request, unless the Nanvix Daemon does not reply in time.
+    ///
+    /// # Parameters
+    ///
+    /// - `request_url`: Endpoint used to reach the Nanvix Daemon.
+    /// - `user_vm_id`: Identifier of the User VM.
+    /// - `cleanup_delay`: Time to wait after the User VM exits.
+    /// - `time_limit`: Maximum time to wait for the reply of the Nanvix Daemon.
+    ///
+    /// # Return Value
+    ///
+    /// Returns the exit code reported by the User VM on success; returns an error if the request
+    /// fails or if the Nanvix Daemon does not reply in time.
+    ///
+    async fn kill_within(
+        request_url: String,
+        user_vm_id: UserVmIdentifier,
+        cleanup_delay: Duration,
+        time_limit: Duration,
+    ) -> Result<i32> {
+        let request: ExitCodeRequest = ExitCodeRequest::Kill(None);
+        match timeout(
+            time_limit,
+            Self::request_exit_code(request_url, user_vm_id, request, cleanup_delay),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_elapsed) => {
+                let reason: String = format!(
+                    "nanvixd did not reply to the KILL request in time (user_vm_id={user_vm_id}, \
+                     timeout_ms={})",
+                    time_limit.as_millis()
+                );
+                error!("kill_within(): {reason}");
+                Err(::anyhow::anyhow!(reason))
+            },
+        }
+    }
+
+    ///
+    /// # Description
+    ///
     /// Returns the address of the gateway endpoint of the User VM, as reported by the Nanvix
     /// Daemon.
     ///
@@ -555,7 +610,8 @@ impl Drop for UserVm {
     /// # Description
     ///
     /// Ensures the User VM is terminated when this handle goes out of scope by synchronously
-    /// sending a KILL request. Skips termination if `wait()` reported that the User VM exited.
+    /// sending a KILL request, for at most [`DROP_KILL_TIMEOUT`]. Skips termination if `wait()`
+    /// reported that the User VM exited.
     ///
     /// # Return Value
     ///
@@ -575,11 +631,11 @@ impl Drop for UserVm {
             let user_vm_id: UserVmIdentifier = self.user_vm_id;
 
             let kill_result: Result<i32> = block_in_place(|| {
-                handle.block_on(Self::request_exit_code(
+                handle.block_on(Self::kill_within(
                     request_url,
                     user_vm_id,
-                    ExitCodeRequest::Kill(None),
                     self.cleanup_delay(),
+                    DROP_KILL_TIMEOUT,
                 ))
             });
 
@@ -601,11 +657,11 @@ impl Drop for UserVm {
             }
         } else {
             match ::tokio::runtime::Runtime::new() {
-                Ok(runtime) => match runtime.block_on(Self::request_exit_code(
+                Ok(runtime) => match runtime.block_on(Self::kill_within(
                     self.request_url.clone(),
                     self.user_vm_id,
-                    ExitCodeRequest::Kill(None),
                     self.cleanup_delay(),
+                    DROP_KILL_TIMEOUT,
                 )) {
                     Ok(exit_code) if exit_code != 0 => {
                         debug!(

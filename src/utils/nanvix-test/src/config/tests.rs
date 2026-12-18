@@ -96,6 +96,7 @@ fn validate_accepts_expected_exit_code() -> Result<()> {
         wait_in_flight: false,
         kill_signal: None,
         distinct_output: false,
+        time_limit_ms: None,
     };
     config.validate(0)?;
     Ok(())
@@ -124,6 +125,7 @@ fn validate_accepts_absent_expected_exit_code() -> Result<()> {
         wait_in_flight: false,
         kill_signal: None,
         distinct_output: false,
+        time_limit_ms: None,
     };
     config.validate(0)?;
     Ok(())
@@ -220,6 +222,7 @@ fn validate_rejects_both_program_args_and_padding_len() {
         wait_in_flight: false,
         kill_signal: None,
         distinct_output: false,
+        time_limit_ms: None,
     };
     let result = config.validate(0);
     assert!(
@@ -251,6 +254,7 @@ fn config_with_build_modes(build_modes: Vec<String>) -> TestCaseConfig {
         wait_in_flight: false,
         kill_signal: None,
         distinct_output: false,
+        time_limit_ms: None,
     }
 }
 
@@ -542,4 +546,35 @@ fn validate_rejects_distinct_output_for_other_executors() {
     config.distinct_output = true;
     let result: Result<()> = config.validate(0);
     assert!(result.is_err(), "validate() must reject 'distinct_output' for other executors");
+}
+
+#[test]
+fn time_limit_of_a_test_overrides_the_default() -> Result<()> {
+    let mut table: Table = build_test_table("terminal", None);
+    table.insert("program".to_string(), Value::String("./bin/test-program".to_string()));
+    let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
+    assert_eq!(config.time_limit_ms, None);
+
+    table.insert("time_limit_ms".to_string(), Value::Integer(1500));
+    let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
+    config.validate(0)?;
+    for build_mode in TestCaseConfig::KNOWN_BUILD_MODES {
+        assert_eq!(config.time_limit(build_mode), Duration::from_millis(1500));
+    }
+    Ok(())
+}
+
+#[test]
+fn time_limit_rejects_zero_negative_and_malformed_values() {
+    for time_limit in [
+        Value::Integer(0),
+        Value::Integer(-1),
+        Value::String("60s".to_string()),
+    ] {
+        let mut table: Table = build_test_table("empty", None);
+        table.insert("time_limit_ms".to_string(), time_limit);
+        let result: Result<()> =
+            TestCaseConfig::from_table(&table, 0).and_then(|config| config.validate(0));
+        assert!(result.is_err(), "invalid time limits must not fail every test at once");
+    }
 }

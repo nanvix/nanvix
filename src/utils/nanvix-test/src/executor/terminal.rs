@@ -37,7 +37,11 @@ use ::std::{
             Ordering,
         },
     },
-    time::Duration,
+    thread,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 use ::tokio::{
     io::{
@@ -51,9 +55,13 @@ use ::tokio::{
     },
     sync::{
         Mutex as AsyncMutex,
+        MutexGuard as AsyncMutexGuard,
         Notify,
     },
-    task::JoinHandle,
+    task::{
+        AbortHandle,
+        JoinHandle,
+    },
 };
 use ::tokio_util::sync::CancellationToken;
 
@@ -78,6 +86,21 @@ const CHUNK_SIZE: usize = 4096;
 /// times out on every attempt).
 ///
 const TERMINAL_STREAM_TIMEOUT_RETRIES: usize = 2;
+
+///
+/// # Description
+///
+/// Maximum time that an attempt that ends early waits for its stream collectors to read what
+/// nanvixd printed until it stopped, before it writes the collected output to its log files.
+///
+const PARTIAL_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+///
+/// # Description
+///
+/// Delay between two checks for the end of the stream collectors of an attempt that ended early.
+///
+const PARTIAL_OUTPUT_DRAIN_INTERVAL: Duration = Duration::from_millis(10);
 
 //==================================================================================================
 // Type Definitions
@@ -119,6 +142,70 @@ impl StreamCollectError {
         match self {
             StreamCollectError::Timeout(reason) => TerminalAttemptError::StreamTimeout(reason),
             StreamCollectError::Failed(error) => TerminalAttemptError::Fatal(error),
+        }
+    }
+}
+
+///
+/// # Description
+///
+/// Writes the output that a terminal-executor attempt collected to the log files of its iteration
+/// when the attempt ends early: when it fails, or when it is dropped because its test ran out of
+/// time. The guard is dropped after nanvixd, and waits for the stream collectors to read what
+/// nanvixd printed until it stopped, before it aborts those that are left. An attempt that
+/// completes disarms the guard, and its caller writes the complete output.
+///
+struct PartialOutputGuard<'a> {
+    /// Buffers that collect stdout and stderr, each with the log file where it is written.
+    streams: [(Arc<AsyncMutex<Vec<u8>>>, &'a Path); 2],
+    /// Tasks that collect the streams into the buffers.
+    collectors: Vec<AbortHandle>,
+    /// Whether the guard writes the collected output when dropped.
+    armed: bool,
+}
+
+impl Drop for PartialOutputGuard<'_> {
+    ///
+    /// # Description
+    ///
+    /// Writes the collected output to the log files, unless the guard was disarmed or nothing was
+    /// collected.
+    ///
+    fn drop(&mut self) {
+        if !self.armed || self.collectors.is_empty() {
+            return;
+        }
+
+        // The collectors run on other threads of the runtime, and end at the end of their streams,
+        // once nanvixd is stopped. Abort those that do not end in time, so that none is left.
+        let deadline: Instant = Instant::now() + PARTIAL_OUTPUT_DRAIN_TIMEOUT;
+        while self
+            .collectors
+            .iter()
+            .any(|collector| !collector.is_finished())
+            && Instant::now() < deadline
+        {
+            thread::sleep(PARTIAL_OUTPUT_DRAIN_INTERVAL);
+        }
+        self.collectors.iter().for_each(AbortHandle::abort);
+
+        for (buffer, path) in &self.streams {
+            // An aborted collector holds the lock until it has appended its last chunk.
+            let mut bytes: Option<AsyncMutexGuard<'_, Vec<u8>>> = buffer.try_lock().ok();
+            if bytes.is_none() {
+                thread::sleep(PARTIAL_OUTPUT_DRAIN_INTERVAL);
+                bytes = buffer.try_lock().ok();
+            }
+            let Some(bytes) = bytes else {
+                warn!("drop(): output buffer is busy, not writing it (path={})", path.display());
+                continue;
+            };
+            if let Err(error) = write(path, bytes.as_slice()) {
+                warn!(
+                    "drop(): failed to write partial output (path={}, error={error})",
+                    path.display()
+                );
+            }
         }
     }
 }
@@ -221,6 +308,7 @@ pub async fn test_with_terminal_executor(
                             runner_config,
                             &nanvixd_terminal_args,
                             workload.input(),
+                            (stdout_file_path.as_path(), stderr_file_path.as_path()),
                             collection_timeout,
                             iteration,
                         )
@@ -327,13 +415,17 @@ pub async fn test_with_terminal_executor(
 /// The spawned nanvixd is owned by this function, so it is dropped -- and thereby killed via its
 /// `Drop` implementation -- whenever this function returns early with an error (including a
 /// stream-collection timeout). This guarantees the previous nanvixd is gone before the caller
-/// re-spawns for a retry.
+/// re-spawns for a retry. An attempt that ends early, because it fails or because it is dropped
+/// when its test runs out of time, writes the output that it collected to the log files of its
+/// iteration, so that these logs show how far it got.
 ///
 /// # Parameters
 ///
 /// - `runner_config`: Configuration required to spawn the Nanvix Daemon.
 /// - `nanvixd_terminal_args`: Arguments describing the interactive workload to launch.
 /// - `input`: Optional payload forwarded to the workload over stdin.
+/// - `log_paths`: Log files of the iteration for stdout and stderr, written if the attempt ends
+///   early.
 /// - `collection_timeout`: Maximum time to wait for each of stdout and stderr to be collected.
 /// - `iteration`: Index of the current iteration, used for diagnostics.
 ///
@@ -347,9 +439,23 @@ async fn run_terminal_attempt(
     runner_config: &RunnerConfig,
     nanvixd_terminal_args: &NanvixdTerminalArgs,
     input: Option<&str>,
+    log_paths: (&Path, &Path),
     collection_timeout: Duration,
     iteration: usize,
 ) -> ::std::result::Result<(Vec<u8>, Vec<u8>, i32), TerminalAttemptError> {
+    let stdout_buffer: Arc<AsyncMutex<Vec<u8>>> = Arc::new(AsyncMutex::new(Vec::new()));
+    let stderr_buffer: Arc<AsyncMutex<Vec<u8>>> = Arc::new(AsyncMutex::new(Vec::new()));
+    // Declared before nanvixd, so that it is dropped once nanvixd is stopped.
+    let (stdout_log_path, stderr_log_path): (&Path, &Path) = log_paths;
+    let mut partial_output: PartialOutputGuard<'_> = PartialOutputGuard {
+        streams: [
+            (Arc::clone(&stdout_buffer), stdout_log_path),
+            (Arc::clone(&stderr_buffer), stderr_log_path),
+        ],
+        collectors: Vec::new(),
+        armed: true,
+    };
+
     let mut nanvixd: NanvixdTerminal = NanvixdTerminal::spawn(runner_config, nanvixd_terminal_args)
         .await
         .map_err(TerminalAttemptError::Fatal)?;
@@ -359,10 +465,10 @@ async fn run_terminal_attempt(
         error!("run_terminal_attempt(): {reason}");
         TerminalAttemptError::Fatal(::anyhow::anyhow!(reason))
     })?;
-    let stdout_buffer: Arc<AsyncMutex<Vec<u8>>> = Arc::new(AsyncMutex::new(Vec::new()));
     let stdout_handle: JoinHandle<::std::io::Result<()>> = ::tokio::spawn(
         collect_stream_to_buffer(stdout_pipe, Arc::clone(&stdout_buffer), None, None),
     );
+    partial_output.collectors.push(stdout_handle.abort_handle());
 
     let stderr_pipe: ChildStderr = match nanvixd.take_stderr() {
         Some(pipe) => pipe,
@@ -373,10 +479,10 @@ async fn run_terminal_attempt(
             return Err(TerminalAttemptError::Fatal(::anyhow::anyhow!(reason)));
         },
     };
-    let stderr_buffer: Arc<AsyncMutex<Vec<u8>>> = Arc::new(AsyncMutex::new(Vec::new()));
     let stderr_handle: JoinHandle<::std::io::Result<()>> = ::tokio::spawn(
         collect_stream_to_buffer(stderr_pipe, Arc::clone(&stderr_buffer), None, None),
     );
+    partial_output.collectors.push(stderr_handle.abort_handle());
 
     let stdin_pipe: ChildStdin = match nanvixd.take_stdin() {
         Some(pipe) => pipe,
@@ -405,9 +511,8 @@ async fn run_terminal_attempt(
     {
         Ok(bytes) => bytes,
         Err(error) => {
-            // Abort the still-running stderr collector before bailing so a retry does not
-            // accumulate a detached task holding pipe fds / buffers.
-            stderr_handle.abort();
+            // The stderr collector keeps running: once nanvixd is stopped, the guard of the
+            // partial output gives it the time to read what nanvixd printed, and then aborts it.
             return Err(error.into_attempt_error());
         },
     };
@@ -428,6 +533,8 @@ async fn run_terminal_attempt(
         .await
         .map_err(TerminalAttemptError::Fatal)?;
 
+    // The caller writes the complete output.
+    partial_output.armed = false;
     Ok((stdout_bytes, stderr_bytes, exit_code))
 }
 
@@ -584,9 +691,8 @@ async fn wait_stream_collector(
                 iteration,
                 timeout.as_millis()
             );
-            // Abort the still-running collector task so its Arc buffer / pipe reader is
-            // released now instead of being detached to run until the process exits.
-            handle.abort();
+            // The collector task keeps running: once nanvixd is stopped, the guard of the partial
+            // output gives it the time to read what nanvixd printed, and then aborts it.
             // Logged at debug here because the caller decides whether this is recoverable
             // (retryable) or final, and emits the user-facing warning/error accordingly.
             debug!("wait_stream_collector(): {reason}");

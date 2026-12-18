@@ -13,6 +13,7 @@ use ::std::{
         Path,
         PathBuf,
     },
+    time::Duration,
 };
 use ::toml::{
     Value,
@@ -84,6 +85,33 @@ const DEFAULT_STREAM_COLLECTION_TIMEOUT_MS: u64 = 300_000;
 /// Default stream collection timeout (in milliseconds) on Windows hosts.
 #[cfg(windows)]
 const DEFAULT_STREAM_COLLECTION_TIMEOUT_MS: u64 = 600_000;
+
+// -------------------------------------------------------------------------------------------------
+// Test Time Limit Configuration
+// -------------------------------------------------------------------------------------------------
+// Maximum time that a test may take, all its iterations included, before the runner stops it and
+// fails it. Tests take about as long in debug and release builds, and the slowest one takes a few
+// minutes. Each default exceeds the stream collection timeout of the host, after which the terminal
+// executor retries a run that wedged, by enough for a typical test to run again (4 minutes on Unix,
+// 1 on Windows), and stays short enough for the other tests of a CI shard to run afterwards before
+// the timeout of their step. A test that needs more time sets its own limit.
+// -------------------------------------------------------------------------------------------------
+
+/// Default time limit (in milliseconds) of a test in debug builds on Unix hosts.
+#[cfg(unix)]
+const DEFAULT_TEST_TIME_LIMIT_DEBUG_MS: u64 = 540_000;
+
+/// Default time limit (in milliseconds) of a test in release builds on Unix hosts.
+#[cfg(unix)]
+const DEFAULT_TEST_TIME_LIMIT_RELEASE_MS: u64 = 540_000;
+
+/// Default time limit (in milliseconds) of a test in debug builds on Windows hosts.
+#[cfg(windows)]
+const DEFAULT_TEST_TIME_LIMIT_DEBUG_MS: u64 = 660_000;
+
+/// Default time limit (in milliseconds) of a test in release builds on Windows hosts.
+#[cfg(windows)]
+const DEFAULT_TEST_TIME_LIMIT_RELEASE_MS: u64 = 660_000;
 
 // -------------------------------------------------------------------------------------------------
 // Gateway Connection Configuration
@@ -561,6 +589,10 @@ pub struct TestCaseConfig {
     /// cold boots and restores of the same snapshot are compared. Only supported by the
     /// `snapshot-restore` executor.
     pub distinct_output: bool,
+    /// Optional maximum time (in milliseconds) that the test may take, all its iterations
+    /// included, before the runner stops it and fails it. Absent means the default of the host
+    /// and build mode (see [`TestCaseConfig::time_limit()`]).
+    pub time_limit_ms: Option<u64>,
 }
 
 impl TestCaseConfig {
@@ -613,6 +645,7 @@ impl TestCaseConfig {
         let wait_in_flight_field: String = format!("{entry_prefix}.wait_in_flight");
         let kill_signal_field: String = format!("{entry_prefix}.kill_signal");
         let distinct_output_field: String = format!("{entry_prefix}.distinct_output");
+        let time_limit_ms_field: String = format!("{entry_prefix}.time_limit_ms");
 
         Ok(Self {
             executor: read_required_string(table, "executor", executor_field.as_str())?,
@@ -679,6 +712,10 @@ impl TestCaseConfig {
                 distinct_output_field.as_str(),
                 false,
             )?,
+            time_limit_ms: table
+                .get("time_limit_ms")
+                .map(|value| parse_non_negative_integer(value, time_limit_ms_field.as_str()))
+                .transpose()?,
         })
     }
 
@@ -700,6 +737,14 @@ impl TestCaseConfig {
         if self.iterations == 0 {
             let reason: String = format!(
                 "tests[{index}] iterations must be greater than zero (executor={})",
+                self.executor
+            );
+            return Err(::anyhow::anyhow!(reason));
+        }
+
+        if self.time_limit_ms == Some(0) {
+            let reason: String = format!(
+                "tests[{index}] time_limit_ms must be greater than zero (executor={})",
                 self.executor
             );
             return Err(::anyhow::anyhow!(reason));
@@ -971,6 +1016,31 @@ impl TestCaseConfig {
     ///
     pub fn should_run_in_build_mode(&self, build_mode: &str) -> bool {
         self.build_modes.iter().any(|m| m == build_mode)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the maximum time that this test case may take, all its iterations included, before
+    /// the runner stops it and fails it.
+    ///
+    /// # Parameters
+    ///
+    /// - `build_mode`: Build mode of the run (`debug` or `release`; any other one gets the default
+    ///   of debug builds).
+    ///
+    /// # Return Value
+    ///
+    /// Returns the time limit of the test case when it sets one, or the default time limit of the
+    /// host and build mode otherwise.
+    ///
+    pub fn time_limit(&self, build_mode: &str) -> Duration {
+        let default_ms: u64 = if build_mode == "release" {
+            DEFAULT_TEST_TIME_LIMIT_RELEASE_MS
+        } else {
+            DEFAULT_TEST_TIME_LIMIT_DEBUG_MS
+        };
+        Duration::from_millis(self.time_limit_ms.unwrap_or(default_ms))
     }
 
     ///
