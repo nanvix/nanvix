@@ -8,9 +8,10 @@
 use crate::{
     safe::mem::segment::MemorySegment,
     sys::mman::{
-        segments::remove_range,
+        file::FileMapping,
         syscalls::{
             lock_segments,
+            remove_pages,
             unlock_and_discard,
             LockedSegments,
         },
@@ -100,21 +101,22 @@ pub fn munmap(base: VirtualAddress, length: usize) -> Result<(), Error> {
     // Remove the pages of the range from the segments map, splitting the segments that lie partly in
     // the range.
     let mut segments: LockedSegments = lock_segments()?;
-    let removed: Vec<MemorySegment> = match remove_range(&mut segments, base, end) {
-        Ok(removed) => removed,
-        Err(error) => {
-            syslog::warn!(
-                "munmap(): failed to remove range (base={base:?}, length={length}, \
-                 error={error:?})"
-            );
-            return Err(error);
-        },
-    };
+    let (removed, files): (Vec<MemorySegment>, Vec<FileMapping>) =
+        match remove_pages(&mut segments, base, end) {
+            Ok(removed) => removed,
+            Err(error) => {
+                syslog::warn!(
+                    "munmap(): failed to remove range (base={base:?}, length={length}, \
+                     error={error:?})"
+                );
+                return Err(error);
+            },
+        };
 
     // Release the lock before unmapping the pages of the removed segments one at a time. The range
     // of each segment is released only once its pages are unmapped, so no other mapping can overlap
     // them while they are unmapped.
-    unlock_and_discard(segments, removed);
+    unlock_and_discard(segments, removed, files);
 
     Ok(())
 }

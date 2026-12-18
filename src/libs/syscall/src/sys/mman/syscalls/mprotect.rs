@@ -9,6 +9,7 @@ use crate::sys::mman::{
     bindings::is_lock_range_mapped,
     segments::split_range,
     syscalls::{
+        file::overlapping,
         lock_segments,
         LockedSegments,
     },
@@ -30,6 +31,10 @@ use ::sys::{
         VirtualAddress,
     },
 };
+use ::sysapi::{
+    ffi::c_int,
+    sys_mman::prot_flags::PROT_WRITE,
+};
 
 //==================================================================================================
 // Standalone Functions
@@ -50,7 +55,9 @@ use ::sys::{
 /// # Returns
 ///
 /// On success, this function returns empty. On failure, it returns an `Error` indicating the reason
-/// for the failure. If a page of the range is not mapped, no protection is changed.
+/// for the failure. If a page of the range is not mapped, or if `prot` allows writes and the range
+/// holds pages of a shared mapping of a file that is not open for writing, no protection is
+/// changed.
 ///
 pub fn mprotect(
     base: VirtualAddress,
@@ -116,6 +123,17 @@ pub fn mprotect(
         let reason: &'static str = "memory range is not mapped";
         ::syslog::warn!("mprotect(): {reason} (base={base:?}, len={len}, prot={prot:?})");
         return Err(Error::new(ErrorCode::OutOfMemory, reason));
+    }
+
+    // A shared mapping of a file that is not open for writing may never be written.
+    if (c_int::from(prot) & PROT_WRITE) != 0
+        && overlapping(&segments.segments.files, base, end)
+            .next()
+            .is_some()
+    {
+        let reason: &'static str = "shared mapping of a file is not open for writing";
+        ::syslog::warn!("mprotect(): {reason} (base={base:?}, len={len}, prot={prot:?})");
+        return Err(Error::new(ErrorCode::PermissionDenied, reason));
     }
 
     // Split the segments that lie partly in the range, so that the protection of whole segments

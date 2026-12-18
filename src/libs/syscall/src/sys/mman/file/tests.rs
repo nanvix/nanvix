@@ -5,15 +5,37 @@ use super::{
     check_access,
     check_file_type,
     check_range,
+    check_shared_access,
+    FileMapping,
 };
+use crate::sys::mman::segments::{
+    remove_range,
+    Segment,
+};
+use ::alloc::collections::BTreeMap;
 use ::arch::mem::PAGE_SIZE;
-use ::sys::error::ErrorCode;
+use ::std::vec::Vec;
+use ::sys::{
+    error::{
+        Error,
+        ErrorCode,
+    },
+    mm::{
+        Address,
+        VirtualAddress,
+    },
+};
 use ::sysapi::{
     fcntl::file_access_mode::{
         O_EXEC,
         O_RDONLY,
         O_RDWR,
         O_WRONLY,
+    },
+    ffi::c_int,
+    sys_mman::prot_flags::{
+        PROT_READ,
+        PROT_WRITE,
     },
     sys_stat::file_type::{
         S_IFCHR,
@@ -112,4 +134,47 @@ fn check_access_rejects_unreadable_descriptors() {
             "flags {flags:#x}"
         );
     }
+}
+
+/// A shared mapping may be written only through a descriptor that is open for writing.
+#[test]
+fn check_shared_access_requires_writable_descriptors() {
+    let cases: [(c_int, c_int, Result<bool, ErrorCode>); 4] = [
+        (O_RDWR, PROT_READ | PROT_WRITE, Ok(true)),
+        (O_RDWR, PROT_READ, Ok(true)),
+        (O_RDONLY, PROT_READ, Ok(false)),
+        (O_RDONLY, PROT_READ | PROT_WRITE, Err(ErrorCode::PermissionDenied)),
+    ];
+    for (flags, prot, expected) in cases {
+        assert_eq!(
+            check_shared_access(flags, prot).map_err(|e| e.code),
+            expected,
+            "flags {flags:#x}, prot {prot:#x}"
+        );
+    }
+}
+
+/// Returns the address of a page.
+fn page(number: usize) -> VirtualAddress {
+    VirtualAddress::from_raw_value(number * PAGE_SIZE)
+}
+
+/// Returns the runs of a map, as `(first page, number of pages)` pairs.
+fn runs<'a>(mappings: impl Iterator<Item = &'a FileMapping>) -> Vec<(usize, usize)> {
+    mappings
+        .map(|m| (m.base().into_raw_value() / PAGE_SIZE, m.capacity() / PAGE_SIZE))
+        .collect()
+}
+
+/// Unmapping pages in the middle of a shared mapping keeps the pages around them recorded.
+#[test]
+fn remove_range_splits_file_mappings() -> Result<(), Error> {
+    let mut files: BTreeMap<VirtualAddress, FileMapping> = BTreeMap::new();
+    files.insert(page(4), FileMapping::new(page(4), 4 * PAGE_SIZE));
+
+    let removed: Vec<FileMapping> = remove_range(&mut files, page(5), page(6))?;
+
+    assert_eq!(runs(removed.iter()), [(5, 1)], "removed runs");
+    assert_eq!(runs(files.values()), [(4, 1), (6, 2)], "remaining runs");
+    Ok(())
 }

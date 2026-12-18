@@ -10,10 +10,14 @@ use crate::sys::mman::segments::push_pieces;
 use crate::{
     rpc::SignalMaskGuard,
     safe::mem::segment::MemorySegment,
-    sys::mman::segments::{
-        merge_adjacent,
-        unmap_remaining_pages,
-        Segment,
+    sys::mman::{
+        file::FileMapping,
+        segments::{
+            merge_adjacent,
+            remove_range,
+            unmap_remaining_pages,
+            Segment,
+        },
     },
 };
 use ::alloc::{
@@ -68,10 +72,12 @@ pub use ::sysalloc::vaddr::reserve as mmap_reserve;
 // Global Variables
 //==================================================================================================
 
-/// Memory segments that are mapped, and ranges in flight. Lock them with [`lock_segments()`].
+/// Memory segments that are mapped, runs of shared mappings of files, and ranges in flight. Lock
+/// them with [`lock_segments()`].
 static MMAP_SEGMENTS: Lazy<Mutex<Segments>> = Lazy::new(|| {
     Mutex::new(Segments {
         mapped: BTreeMap::new(),
+        files: BTreeMap::new(),
         in_flight: Vec::new(),
     })
 });
@@ -80,12 +86,16 @@ static MMAP_SEGMENTS: Lazy<Mutex<Segments>> = Lazy::new(|| {
 // Structures
 //==================================================================================================
 
-/// Memory segments that are mapped, and ranges in flight.
+/// Memory segments that are mapped, runs of shared mappings of files, and ranges in flight.
 struct Segments {
     /// Map of memory segments that are currently mapped, keyed by base address. Segments do not
     /// overlap, and each page that `mmap()` or `mremap()` mapped and that is not unmapped yet is
     /// owned by exactly one segment.
     mapped: BTreeMap<VirtualAddress, MemorySegment>,
+    /// Map of the runs of the shared mappings of files, keyed by base address. Each page of a run
+    /// is also owned by a segment of `mapped`, and the pages of a range are removed from both maps
+    /// at once (see [`remove_pages()`]), so that no run holds a page of a range in flight.
+    files: BTreeMap<VirtualAddress, FileMapping>,
     /// Base address and size of the ranges in flight: the ranges of the mmap region that a thread
     /// maps or unmaps with the map unlocked, and that no segment of the map owns. They are the range
     /// that `mmap()` reserved for a segment that it maps, the ranges of the segments that `munmap()`
@@ -368,15 +378,58 @@ fn relock_segments() -> MutexGuard<'static, Segments> {
 ///
 /// - `segments`: Locked map of memory segments.
 /// - `removed`: Segments to unmap, which are no longer in the map, and whose ranges are reserved.
+/// - `files`: Runs of shared mappings of files that were removed with the segments.
 ///
-fn unlock_and_discard(segments: LockedSegments, removed: Vec<MemorySegment>) {
+fn unlock_and_discard(
+    segments: LockedSegments,
+    removed: Vec<MemorySegment>,
+    files: Vec<FileMapping>,
+) {
     let LockedSegments {
         segments,
         _signal_mask: signal_mask,
     } = segments;
-    // Every value that owns heap memory is dropped in discard(), before the signal mask is restored.
+    // Every value that owns heap memory is dropped in discard(), or here, before the signal mask is
+    // restored.
     discard(segments, removed);
+    drop(files);
     drop(signal_mask);
+}
+
+///
+/// # Description
+///
+/// Removes the pages of a range from the map of memory segments, and from the map of the runs of
+/// shared mappings of files, splitting the segments and the runs that lie partly in the range (see
+/// [`remove_range()`]).
+///
+/// # Parameters
+///
+/// - `segments`: Locked map of memory segments.
+/// - `start`: Page-aligned start address of the range.
+/// - `end`: Page-aligned end address of the range (exclusive).
+///
+/// # Returns
+///
+/// On success, the removed segments and runs are returned. On failure, an error is returned
+/// instead, and no page is removed.
+///
+fn remove_pages(
+    segments: &mut LockedSegments,
+    start: VirtualAddress,
+    end: VirtualAddress,
+) -> Result<(Vec<MemorySegment>, Vec<FileMapping>), Error> {
+    let files: Vec<FileMapping> = remove_range(&mut segments.segments.files, start, end)?;
+    match remove_range(&mut segments.segments.mapped, start, end) {
+        Ok(removed) => Ok((removed, files)),
+        Err(error) => {
+            // Put the runs back, as their pages stay mapped.
+            for file in files {
+                segments.segments.files.insert(file.base(), file);
+            }
+            Err(error)
+        },
+    }
 }
 
 ///

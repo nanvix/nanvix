@@ -215,6 +215,9 @@ closed once it is mapped, and its writes do not reach the file. Mappings fail wi
 `EINVAL`, `EOVERFLOW`, `EBADF`, and `ENODEV` for a descriptor that is not open for reading, an
 offset that is not page-aligned, a range past the largest file offset, a descriptor that is not
 open, and a directory or a pipe.
+It also maps a regular file shared through a read-only descriptor: the mapping holds the bytes of
+the file, and fails with `EACCES` to be mapped writable or made writable with `mprotect()`, also
+once a part of it is unmapped.
 The `posix/test-c-file` suite checks that one `read()` returns every byte of a regular file that
 fits in its buffer, from a contiguous, a fragmented, and a read-write descriptor, and that a read
 that fails after it transferred bytes returns them. It also checks that a `read()` returns at once
