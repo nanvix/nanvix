@@ -3,8 +3,8 @@
 
 name: "Benchmark A/B"
 description: >-
-  Compare two builds side by side with scripts/benchmark.py ab, check the comparison with ab-gate
-  without failing on regressions, and write both to the job summary
+  Compare two builds side by side with scripts/benchmark.py ab, check the comparison with ab-gate,
+  write both to the job summary, and fail if ab-gate finds a regression
 
 inputs:
   base-bin-dir:
@@ -69,7 +69,7 @@ runs:
           --iterations "${ITERATIONS}" \
           --output-dir "${OUTPUT_DIR}"
 
-    # The verdict is advisory: a regression is reported, but does not fail the step.
+    # Write the verdict to the job summary first, then fail the step if ab-gate failed.
     - name: "Check for Regressions"
       shell: bash
       env:
@@ -100,11 +100,16 @@ runs:
         else
           comparison="A/B comparison of head \`${HEAD_COMMIT}\` with base \`${BASE_COMMIT}\`."
         fi
+        note=""
         if [[ "${status}" -eq 0 ]]; then
           verdict="passed"
         else
           verdict="failed"
-          echo "::warning title=ab-gate::${TITLE}: ab-gate failed (advisory, see the job summary)."
+          echo "::error title=ab-gate::${TITLE}: ab-gate failed (see the job summary)."
+          # A build cannot regress against itself.
+          if [[ "${BASE_COMMIT}" == "${HEAD_COMMIT}" ]]; then
+            note="The runner was too noisy for this threshold."
+          fi
         fi
 
         # Keep a copy of the summary with the results, so that they describe themselves.
@@ -114,10 +119,15 @@ runs:
           echo "${comparison} Each benchmark ran ${ROUNDS} rounds of ${ITERATIONS} iterations per" \
             "build. Ratios are head over base, with their 95% confidence intervals."
           echo
-          echo "\`ab-gate\` ${verdict} at a ${THRESHOLD}% regression threshold (advisory):"
+          echo "\`ab-gate\` ${verdict} at a ${THRESHOLD}% regression threshold:"
           echo
           echo '```text'
           cat "${verdict_file}"
           echo '```'
+          if [[ -n "${note}" ]]; then
+            echo
+            echo "${note}"
+          fi
         } > "${OUTPUT_DIR}/summary.md"
         cat "${OUTPUT_DIR}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
+        exit "${status}"

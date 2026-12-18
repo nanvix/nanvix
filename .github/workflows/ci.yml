@@ -1341,6 +1341,34 @@ jobs:
             **/*.err
 
   # ==========================================================================================
+  # Stage 3: Hosted Benchmarks (GitHub-Hosted Runners)
+  # ==========================================================================================
+
+  # Compare base and head side by side on GitHub-hosted runners, and fail on a performance
+  # regression (benchmark-hosted.yml, see the Hosted Benchmarks section of doc/benchmark.md). The
+  # merge queue compares the merge group with the commit that it is built on. Pushes to dev and
+  # nightly runs compare a build with itself (A/A), which fails only if the runners become too noisy
+  # for the gate. Pull requests compare only on demand, with the benchmark label, which triggers
+  # benchmark-hosted.yml directly. The comparison starts once the source checks pass, so that a
+  # merge group that fails them fails without waiting for the benchmarks.
+  benchmark-hosted:
+    name: "Hosted Benchmarks"
+    needs: [ checks, lint, verify ]
+    # NOTE: !cancelled() — see comment on 'checks' job (actions/runner#2205).
+    if: |
+      !cancelled() &&
+      github.event_name != 'pull_request' &&
+      needs.checks.result == 'success' &&
+      needs.lint.result == 'success' &&
+      needs.verify.result == 'success'
+    uses: ./.github/workflows/benchmark-hosted.yml
+    permissions:
+      contents: read
+      packages: read
+      # Let the sccache GHA backend persist compilations across runs (see ci-build).
+      actions: write
+
+  # ==========================================================================================
   # Stage 3: Benchmark (Self-Hosted Runners)
   # ==========================================================================================
 
@@ -2001,6 +2029,7 @@ jobs:
       - windows-verify
       - windows-ci-build
       - windows-integration-test
+      - benchmark-hosted
       - benchmark
       - windows-benchmark
       - benchmark-finalize
@@ -2026,8 +2055,8 @@ jobs:
           fi
 
           # Jobs may be skipped by design (documentation-only changes, drafts,
-          # branches behind dev, offline benchmark runners), but none may fail
-          # or be cancelled.
+          # branches behind dev, offline benchmark runners, hosted benchmarks on
+          # pull requests), but none may fail or be cancelled.
           status=0
           while read -r job result; do
             echo "${job}: ${result}"
@@ -2038,11 +2067,11 @@ jobs:
           done <<< "${results}"
 
           # The merge queue is the last gate before dev, so source checks,
-          # builds, and tests must have actually run there.
+          # builds, tests, and hosted benchmarks must have actually run there.
           if [[ "${EVENT_NAME}" == "merge_group" ]]; then
             for job in checks lint verify ci-build ci-test ci-test-extras \
               windows-format-check windows-lint-check windows-verify \
-              windows-ci-build windows-integration-test; do
+              windows-ci-build windows-integration-test benchmark-hosted; do
               result="$(jq -r --arg job "${job}" '.[$job].result' <<< "${NEEDS}")"
               if [[ "${result}" != "success" ]]; then
                 echo "::error::Job '${job}' must succeed in the merge queue (${result})."
@@ -2243,6 +2272,7 @@ jobs:
         windows-verify,
         windows-ci-build,
         windows-integration-test,
+        benchmark-hosted,
         create-release,
       ]
     if: |

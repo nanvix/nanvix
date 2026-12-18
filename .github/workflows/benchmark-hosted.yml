@@ -3,33 +3,27 @@
 
 name: "Hosted Benchmarks"
 
-# Shadow A/B benchmarks on GitHub-hosted runners (see the Hosted Benchmarks section of
-# doc/benchmark.md). Each job builds two commits, base and head, in release mode, and runs the
-# benchmarks on both side by side with `scripts/benchmark.py ab`, which cancels out most of the
-# noise of a shared runner. The jobs gate nothing: `ab-gate` reports regressions without failing, a
-# failed job does not fail the workflow, the merge queue does not run them, and `Required status
-# check` (ci.yml) does not need them.
+# A/B benchmarks on GitHub-hosted runners (see the Hosted Benchmarks section of doc/benchmark.md).
+# Each job builds two commits, base and head, in release mode, and runs the benchmarks on both side
+# by side with `scripts/benchmark.py ab`, which cancels out most of the noise of a shared runner.
+# Then `ab-gate` fails the job if the head regresses. ci.yml calls this workflow on every event but
+# pull requests (merge queue, pushes to dev, nightly, manual runs), and `Required status check`
+# needs it there.
 #
 #   Event                           Base                                Head
-#   push to dev, schedule           the head (A/A)                      the commit
+#   merge_group (ci.yml)            the commit that the merge group     the merge group
+#                                   is built on
+#   push to dev, schedule (ci.yml)  the head (A/A)                      the commit
 #   workflow_dispatch               the merge base with the base        the selected commit
 #                                   input, or the head (A/A) if empty
 #   pull_request (benchmark label)  the merge base with dev             the head of the pull request
 #
-# The jobs are in a workflow of their own, because labeling a pull request must trigger them: in
+# Pull requests trigger this workflow directly, because labeling a pull request must trigger it: in
 # ci.yml, every label change would restart (and cancel) the whole pipeline.
 
 on:
-  push:
-    branches:
-      - "dev"
-    # As in ci.yml: these commits only update benchmark baselines.
-    paths-ignore:
-      - "www/bench/data/**"
-
-  schedule:
-    # Nightly, off the hour and away from the nightly run of ci.yml (midnight UTC).
-    - cron: "17 3 * * *"
+  # From ci.yml, with the event of its run: merge_group, push, schedule, or workflow_dispatch.
+  workflow_call:
 
   workflow_dispatch:
     inputs:
@@ -51,12 +45,15 @@ on:
     branches:
       - "dev"
 
-# One comparison per pull request or branch at a time: a push to a pull request cancels the
-# comparison of its previous head, and comparisons on branches (dev) queue. Adding another label
-# compares nothing, so its run gets a group of its own, and cancels nothing.
+# One comparison per pull request at a time: a push to a pull request cancels the comparison of its
+# previous head. Adding another label compares nothing, so its run gets a group of its own, and
+# cancels nothing. Every other run gets a group of its own too: a called workflow sees the github
+# context of its caller, so a group named after github.workflow and github.ref would be that of
+# ci.yml, and cancel the calling run. ci.yml already compares one commit of dev at a time.
 concurrency:
   group: >-
-    ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
+    hosted-benchmarks-${{ github.event_name == 'pull_request' &&
+    format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}${{
     (github.event.action == 'labeled' && github.event.label.name != 'benchmark') &&
     format('-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -72,12 +69,13 @@ env:
   NANVIX_REFRESH_WORKSPACE_LOCK: "1"
   # The regression-gated benchmarks that ab compares, except snapshot-restore, which alone takes 5
   # to 10 times as long as the other three together. Each one runs AB_ROUNDS rounds of AB_ITERATIONS
-  # iterations on each build, so that a job takes about 30 minutes at most.
+  # iterations on each build. Comparing takes about a minute; building base and head takes the rest.
   AB_BENCHMARKS: "boot-time,cold-start,cold-start-uvm"
   AB_ROUNDS: "10"
   AB_ITERATIONS: "20"
-  # Threshold of ab-gate, in percent: that of the self-hosted benchmark gate of ci.yml.
-  AB_REGRESSION_THRESHOLD: "40"
+  # Threshold of ab-gate, in percent, chosen from A/A comparisons on these runners: see the Hosted
+  # Benchmarks section of doc/benchmark.md before changing it, or AB_ROUNDS and AB_ITERATIONS.
+  AB_REGRESSION_THRESHOLD: "10"
 
 jobs:
   # Decide whether to compare, and which commits. Pull requests compare only if they have the
@@ -113,6 +111,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           BASE_INPUT: ${{ inputs.base }}
@@ -123,6 +122,11 @@ jobs:
           head="${GITHUB_SHA}"
           base="${head}"
           case "${EVENT_NAME}" in
+            merge_group)
+              # The merge group is built on the tip of dev, or on the merge group ahead of it in the
+              # queue: compare it with that commit.
+              base="${MERGE_GROUP_BASE_SHA}"
+              ;;
             push)
               # As in ci.yml, skip the merge commits that the merge queue pushes to dev: the release
               # commit that follows each of them is compared instead.
@@ -207,8 +211,6 @@ jobs:
     name: "Benchmark (Linux)"
     needs: [ resolve ]
     if: needs.resolve.outputs.should-run == 'true'
-    # A shadow job: its failures show, but do not fail the workflow.
-    continue-on-error: true
     timeout-minutes: 60
     runs-on: ubuntu-24.04
     container:
@@ -327,8 +329,6 @@ jobs:
     name: "Benchmark (Windows)"
     needs: [ resolve ]
     if: needs.resolve.outputs.should-run == 'true'
-    # A shadow job: its failures show, but do not fail the workflow.
-    continue-on-error: true
     timeout-minutes: 60
     runs-on: windows-2025
     permissions:
