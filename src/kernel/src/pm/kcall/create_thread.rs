@@ -6,11 +6,9 @@
 //==================================================================================================
 
 use crate::{
+    hal::mem::UserAddress,
     kcall::KcallResult,
-    mm::{
-        VirtMemoryManager,
-        Vmem,
-    },
+    mm::VirtMemoryManager,
     pm::{
         self,
         ProcessManager,
@@ -59,7 +57,7 @@ pub fn create_thread(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
     let unsafe_thread_create_args: VirtualAddress = VirtualAddress::from_raw_value(arg0 as usize);
 
     // Check if thread_create_args does not lie in user space.
-    if !Vmem::is_user_region(unsafe_thread_create_args, size_of::<ThreadCreateArgs>()) {
+    if UserAddress::from_region(unsafe_thread_create_args, size_of::<ThreadCreateArgs>()).is_err() {
         let reason: &str = "thread_create_args does not lie in user space";
         error!("{reason} (thread_create_args={unsafe_thread_create_args:?})");
         return KcallResult::Error(ErrorCode::InvalidArgument.into());
@@ -79,14 +77,18 @@ pub fn create_thread(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
     }
 
     // Check if the user wrapper function does not lie within the user address space.
-    if !Vmem::is_user_addr(thread_create_args.user_fn) {
+    if UserAddress::new(thread_create_args.user_fn).is_err() {
         let reason: &str = "user function does not lie within the user address space";
         error!("{reason} (user_fn={:?})", thread_create_args.user_fn);
         return KcallResult::Error(ErrorCode::InvalidArgument.into());
     }
 
     // Check if the user stack does not lie within the user address space.
-    if !Vmem::is_user_region(thread_create_args.user_stack_base, thread_create_args.user_stack_size)
+    if UserAddress::from_region(
+        thread_create_args.user_stack_base,
+        thread_create_args.user_stack_size,
+    )
+    .is_err()
     {
         let reason: &str = "user stack does not lie within the user address space";
         error!(
@@ -108,7 +110,7 @@ pub fn create_thread(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
 
     // Check if the base address of user-space thread data area does not lie in the user space.
     if let Some(user_tda) = thread_create_args.user_tda {
-        if !Vmem::is_user_addr(user_tda) {
+        if UserAddress::new(user_tda).is_err() {
             let reason: &str =
                 "user-space thread data area does not lie within the user address space";
             error!("{reason} (user_tcb={:?})", thread_create_args.user_tda);

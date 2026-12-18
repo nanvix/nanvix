@@ -6,8 +6,8 @@
 //==================================================================================================
 
 use crate::{
+    hal::mem::UserAddress,
     kcall::KcallResult,
-    mm::Vmem,
     pm::{
         self,
         process::state::signal::{
@@ -77,7 +77,7 @@ pub fn sigaction(caller_pid: ProcessIdentifier, arg0: u32, arg1: u32, arg2: u32)
     // the call into a partial success.
     if oldact_ptr != 0 {
         let oldact_addr: VirtualAddress = VirtualAddress::from_raw_value(oldact_ptr);
-        if !Vmem::is_user_region(oldact_addr, size_of::<SigAction>()) {
+        if UserAddress::from_region(oldact_addr, size_of::<SigAction>()).is_err() {
             let reason: &str = "old action buffer does not lie in user space";
             error!("{reason} (oldact={oldact_addr:?})");
             return KcallResult::Error(ErrorCode::InvalidArgument.into());
@@ -100,7 +100,7 @@ pub fn sigaction(caller_pid: ProcessIdentifier, arg0: u32, arg1: u32, arg2: u32)
 
         // Check if the new action lies in user space.
         let act_addr: VirtualAddress = VirtualAddress::from_raw_value(act_ptr);
-        if !Vmem::is_user_region(act_addr, size_of::<SigAction>()) {
+        if UserAddress::from_region(act_addr, size_of::<SigAction>()).is_err() {
             let reason: &str = "new action does not lie in user space";
             error!("{reason} (act={act_addr:?})");
             return KcallResult::Error(ErrorCode::InvalidArgument.into());
@@ -127,7 +127,7 @@ pub fn sigaction(caller_pid: ProcessIdentifier, arg0: u32, arg1: u32, arg2: u32)
             entry => {
                 // A caught signal must point to a handler in user space.
                 let entry_addr: VirtualAddress = VirtualAddress::from_raw_value(entry);
-                if !Vmem::is_user_addr(entry_addr) {
+                if UserAddress::new(entry_addr).is_err() {
                     let reason: &str = "signal handler does not lie in user space";
                     error!("{reason} (handler={entry_addr:?})");
                     return KcallResult::Error(ErrorCode::InvalidArgument.into());

@@ -6,8 +6,8 @@
 //==================================================================================================
 
 use crate::{
+    hal::mem::UserAddress,
     kcall::KcallResult,
-    mm::Vmem,
     pm::{
         self,
         ProcessManager,
@@ -61,7 +61,7 @@ pub fn execv(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
     let unsafe_args: VirtualAddress = VirtualAddress::from_raw_value(arg0 as usize);
 
     // Check that the argument structure lies entirely in user space.
-    if !Vmem::is_user_region(unsafe_args, size_of::<ExecvArgs>()) {
+    if UserAddress::from_region(unsafe_args, size_of::<ExecvArgs>()).is_err() {
         let reason: &str = "execv args do not lie in user space";
         error!("{reason} (args={unsafe_args:?})");
         return KcallResult::Error(ErrorCode::InvalidArgument.into());
@@ -86,7 +86,7 @@ pub fn execv(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
     }
 
     // Validate that the ELF image lies entirely in user space.
-    if !Vmem::is_user_region(args.elf_ptr, args.elf_len) {
+    if UserAddress::from_region(args.elf_ptr, args.elf_len).is_err() {
         let reason: &str = "execv ELF image does not lie in user space";
         error!("{reason} (elf_ptr={:?}, elf_len={})", args.elf_ptr, args.elf_len);
         return KcallResult::Error(ErrorCode::BadAddress.into());
@@ -101,12 +101,12 @@ pub fn execv(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
     }
 
     // Validate that the argument and environment strings lie in user space (when non-empty).
-    if args.args_len > 0 && !Vmem::is_user_region(args.args_ptr, args.args_len) {
+    if args.args_len > 0 && UserAddress::from_region(args.args_ptr, args.args_len).is_err() {
         let reason: &str = "execv argument string does not lie in user space";
         error!("{reason} (args_ptr={:?}, args_len={})", args.args_ptr, args.args_len);
         return KcallResult::Error(ErrorCode::BadAddress.into());
     }
-    if args.env_len > 0 && !Vmem::is_user_region(args.env_ptr, args.env_len) {
+    if args.env_len > 0 && UserAddress::from_region(args.env_ptr, args.env_len).is_err() {
         let reason: &str = "execv environment string does not lie in user space";
         error!("{reason} (env_ptr={:?}, env_len={})", args.env_ptr, args.env_len);
         return KcallResult::Error(ErrorCode::BadAddress.into());

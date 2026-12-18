@@ -6,11 +6,9 @@
 //==================================================================================================
 
 use crate::{
+    hal::mem::UserAddress,
     kcall::KcallResult,
-    mm::{
-        VirtMemoryManager,
-        Vmem,
-    },
+    mm::VirtMemoryManager,
     pm::{
         self,
         ProcessManager,
@@ -63,7 +61,7 @@ pub fn duplicate(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
     let unsafe_args: VirtualAddress = VirtualAddress::from_raw_value(arg0 as usize);
 
     // Check that the argument lies entirely in user space.
-    if !Vmem::is_user_region(unsafe_args, size_of::<ThreadCreateArgs>()) {
+    if UserAddress::from_region(unsafe_args, size_of::<ThreadCreateArgs>()).is_err() {
         let reason: &str = "duplicate args do not lie in user space";
         error!("{reason} (args={unsafe_args:?})");
         return KcallResult::Error(ErrorCode::InvalidArgument.into());

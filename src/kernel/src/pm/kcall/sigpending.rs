@@ -6,8 +6,8 @@
 //==================================================================================================
 
 use crate::{
+    hal::mem::UserAddress,
     kcall::KcallResult,
-    mm::Vmem,
     pm::{
         self,
         ProcessManager,
@@ -60,7 +60,7 @@ pub fn sigpending(
         return KcallResult::Error(ErrorCode::InvalidArgument.into());
     }
     let set_addr: VirtualAddress = VirtualAddress::from_raw_value(set_ptr);
-    if !Vmem::is_user_region(set_addr, size_of::<SigSet>()) {
+    if UserAddress::from_region(set_addr, size_of::<SigSet>()).is_err() {
         let reason: &str = "pending signal set buffer does not lie in user space";
         error!("{reason} (set={set_addr:?})");
         return KcallResult::Error(ErrorCode::InvalidArgument.into());
