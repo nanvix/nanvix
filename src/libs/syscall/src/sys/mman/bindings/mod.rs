@@ -18,7 +18,8 @@ pub mod munmap;
 // `madvise()`, `mlock()`, `mlockall()`, `msync()`, `munlock()`, and `munlockall()` are no-ops after
 // argument validation, which is host-testable, so they are compiled under the relaxed module gate
 // (see the parent module) rather than being restricted to the `syscall` feature. All but
-// `mlockall()` and `munlockall()` share the range-validation helpers below.
+// `mlockall()` and `munlockall()` share the range-validation helpers below. `msync()` then writes
+// back the changes of the shared mappings of files.
 pub mod madvise;
 pub mod mlock;
 pub mod mlockall;
