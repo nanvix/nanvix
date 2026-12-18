@@ -14,7 +14,10 @@ use crate::{
 };
 use ::alloc::vec::Vec;
 use ::core::{
-    mem,
+    mem::{
+        self,
+        MaybeUninit,
+    },
     slice,
 };
 use ::sys::error::ErrorCode;
@@ -139,8 +142,10 @@ pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int
             return -1;
         }
 
-        // Gather the scatter-gather buffers into a single contiguous datagram.
-        let mut data: Vec<u8> = Vec::new();
+        // Gather the scatter-gather buffers into a single contiguous datagram. The buffers may hold
+        // uninitialized bytes, such as the padding of a structure, so they are gathered as
+        // `MaybeUninit<u8>`, and sent as raw bytes.
+        let mut data: Vec<MaybeUninit<u8>> = Vec::new();
         for index in 0..iovlen {
             let entry: &iovec = unsafe { &*msg.msg_iov.add(index) };
             if entry.iov_len == 0 {
@@ -151,14 +156,20 @@ pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int
                 *__errno_location() = ErrorCode::InvalidArgument.get();
                 return -1;
             }
-            let chunk: &[u8] =
-                unsafe { slice::from_raw_parts(entry.iov_base.cast_const(), entry.iov_len) };
+            let chunk: &[MaybeUninit<u8>] = unsafe {
+                slice::from_raw_parts(
+                    entry.iov_base.cast_const().cast::<MaybeUninit<u8>>(),
+                    entry.iov_len,
+                )
+            };
             data.extend_from_slice(chunk);
         }
 
         // When no destination address is supplied, `sendmsg()` behaves like `send()`.
         let result: Result<usize, ::sys::error::Error> = if msg.msg_name.is_null() {
-            socket::syscall::send(sockfd, &data, flags)
+            unsafe {
+                socket::syscall::send_raw(sockfd, data.as_ptr().cast::<u8>(), data.len(), flags)
+            }
         } else {
             // Validate that `msg_namelen` covers a full `sockaddr` before dereferencing the pointer.
             let msg_namelen = msg.msg_namelen;
@@ -182,7 +193,15 @@ pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int
                 },
             };
 
-            socket::syscall::sendto(sockfd, &data, flags, &sockaddr)
+            unsafe {
+                socket::syscall::sendto_raw(
+                    sockfd,
+                    data.as_ptr().cast::<u8>(),
+                    data.len(),
+                    flags,
+                    &sockaddr,
+                )
+            }
         };
 
         // Check for errors.

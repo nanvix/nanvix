@@ -16,7 +16,7 @@ use ::alloc::vec::Vec;
 use ::core::{
     cmp,
     mem,
-    slice,
+    ptr,
 };
 use ::sys::error::ErrorCode;
 use ::sysapi::{
@@ -183,7 +183,8 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
             }
         };
 
-        // Scatter the received bytes across the caller's buffers.
+        // Scatter the received bytes across the caller's buffers. They may be uninitialized, so the
+        // bytes are copied through raw pointers rather than into slices over them.
         let mut offset: usize = 0;
         for index in 0..iovlen {
             if offset >= received {
@@ -194,8 +195,11 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
                 continue;
             }
             let chunk_len: usize = cmp::min(entry.iov_len, received - offset);
-            let chunk: &mut [u8] = unsafe { slice::from_raw_parts_mut(entry.iov_base, chunk_len) };
-            chunk.copy_from_slice(&buffer[offset..offset + chunk_len]);
+            // SAFETY: `entry` describes at least `chunk_len` writable bytes, and the bytes copied
+            // from `buffer` end at `offset + chunk_len`, which is at most `received`.
+            unsafe {
+                ptr::copy_nonoverlapping(buffer.as_ptr().add(offset), entry.iov_base, chunk_len)
+            };
             offset += chunk_len;
         }
 

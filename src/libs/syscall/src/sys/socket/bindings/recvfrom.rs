@@ -9,10 +9,7 @@ use crate::{
     errno::__errno_location,
     sys::socket,
 };
-use ::core::{
-    mem,
-    slice,
-};
+use ::core::mem;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::{
@@ -129,12 +126,13 @@ pub unsafe extern "C" fn recvfrom(
             },
         };
 
-        // Attempt to convert buffer.
-        let buf: &mut [u8] = unsafe { slice::from_raw_parts_mut(buf as *mut u8, len) };
+        // The buffer may be uninitialized, so it is passed on as a raw pointer rather than as a
+        // slice.
+        let buf: *mut u8 = buf.cast::<u8>();
 
         // When no source address is requested, `recvfrom()` behaves like `recv()`.
         if sockaddr.is_null() {
-            return match socket::syscall::recv(sockfd, buf, flags) {
+            return match unsafe { socket::syscall::recv_raw(sockfd, buf, len, flags) } {
                 Ok(bytes_received) => match bytes_received.try_into() {
                     Ok(bytes_received) => bytes_received,
                     Err(_error) => {
@@ -162,7 +160,7 @@ pub unsafe extern "C" fn recvfrom(
             return -1;
         }
 
-        match socket::syscall::recvfrom(sockfd, buf, flags) {
+        match unsafe { socket::syscall::recvfrom_raw(sockfd, buf, len, flags) } {
             Ok((bytes_received, source)) => match bytes_received.try_into() {
                 Ok(bytes_received) => {
                     let (source, source_len): (sockaddr, socklen_t) = source.into();

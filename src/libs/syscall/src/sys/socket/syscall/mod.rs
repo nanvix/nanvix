@@ -34,10 +34,22 @@ pub use self::{
     getpeername::getpeername,
     getsockname::getsockname,
     listen::listen,
-    recv::recv,
-    recvfrom::recvfrom,
-    send::send,
-    sendto::sendto,
+    recv::{
+        recv,
+        recv_raw,
+    },
+    recvfrom::{
+        recvfrom,
+        recvfrom_raw,
+    },
+    send::{
+        send,
+        send_raw,
+    },
+    sendto::{
+        sendto,
+        sendto_raw,
+    },
     shutdown::shutdown,
     socket::{
         socket,

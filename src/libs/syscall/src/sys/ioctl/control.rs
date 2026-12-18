@@ -166,10 +166,6 @@ fn tty_pull(fd: i32, request: c_int, out: *mut u8, len: usize) -> Result<c_int, 
     let tid: ::sys::pm::ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
     let signal_mask: crate::rpc::SignalMaskGuard = crate::rpc::SignalMaskGuard::block_all()?;
 
-    // Safety: `out` is non-null (checked by the caller) and points to a `len`-byte object the caller
-    // owns; vfsd pushes exactly `len` bytes into it.
-    let out: &mut [u8] = unsafe { ::core::slice::from_raw_parts_mut(out, len) };
-
     let mut req: Message = TtyControlRequest::build(
         tid,
         fd,
@@ -179,14 +175,19 @@ fn tty_pull(fd: i32, request: c_int, out: *mut u8, len: usize) -> Result<c_int, 
         crate::VFS_MESSAGE_TYPE,
     );
     let token: RequestToken = crate::rpc::send_request(&mut req)?;
-    let pull_result: Result<usize, Error> =
-        ::sys::kcall::ipc::__kcall_pull_tagged_restoring_signals(
+    // Safety: `out` is non-null (checked by the caller) and points to a `len`-byte object the caller
+    // owns; vfsd pushes exactly `len` bytes into it. The object may be uninitialized, so it is
+    // passed on as a raw pointer rather than as a slice.
+    let pull_result: Result<usize, Error> = unsafe {
+        ::sys::kcall::ipc::__kcall_pull_tagged_restoring_signals_raw(
             crate::VFS_PUSH_PULL_PID,
             crate::VFS_PUSH_PULL_TID,
             out,
+            len,
             token.identifier(),
             signal_mask.previous(),
-        );
+        )
+    };
     drop(signal_mask);
     let bytes_pulled: usize = match pull_result {
         Ok(bytes_pulled) => bytes_pulled,
