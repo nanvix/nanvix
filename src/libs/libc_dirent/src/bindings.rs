@@ -27,7 +27,8 @@ use ::syslog::trace_libcall;
 /// The `fdopendir()` function opens a directory stream for the directory that the open file
 /// descriptor `fd` refers to. Upon successful completion, the stream owns `fd`: `dirfd()` returns
 /// it, and `closedir()` closes it. The application must not use `fd` otherwise while the stream is
-/// open.
+/// open. Like the descriptor that `opendir()` opens, `fd` is then close-on-exec: `FD_CLOEXEC` is
+/// set on it, and its other flags are kept.
 ///
 /// The stream reads from the directory position of the open file description of `fd`, which the
 /// descriptors duplicated from `fd` share: it lists the whole directory unless that position was
