@@ -155,6 +155,38 @@ pub fn __kcall_push_tagged(
     )
 }
 
+///
+/// # Description
+///
+/// Pushes the `len` bytes at `buffer`, as [`__kcall_push_tagged`] does. The kernel copies the bytes
+/// without interpreting them, so they may be uninitialized, such as the padding of a C structure.
+///
+/// # Safety
+///
+/// `buffer` must be valid for reads of `len` bytes until the call returns.
+///
+pub unsafe fn __kcall_push_tagged_raw(
+    destination_pid: ProcessIdentifier,
+    destination_tid: ThreadIdentifier,
+    buffer: *const u8,
+    len: usize,
+    tag: RequestIdentifier,
+) -> Result<(), Error> {
+    // SAFETY: the caller guarantees that `buffer` is valid for reads of `len` bytes.
+    unsafe {
+        push_raw_with_timeout(
+            destination_pid,
+            destination_tid,
+            buffer,
+            len,
+            tag,
+            SignalMaskRestore::none(),
+            Timeout::infinite(),
+            0,
+        )
+    }
+}
+
 /// Pushes tagged data and atomically restores a signal mask after rendezvous registration.
 pub fn __kcall_push_tagged_restoring_signals(
     destination_pid: ProcessIdentifier,
@@ -192,6 +224,41 @@ pub fn __kcall_push_tagged_restoring_signals_timed(
         Timeout::from_duration(Some(timeout)),
         0,
     )
+}
+
+///
+/// # Description
+///
+/// Pushes the `len` bytes at `buffer`, as [`__kcall_push_tagged_restoring_signals_timed`] does. The
+/// kernel copies the bytes without interpreting them, so they may be uninitialized, such as the
+/// padding of a C structure.
+///
+/// # Safety
+///
+/// `buffer` must be valid for reads of `len` bytes until the call returns.
+///
+pub unsafe fn __kcall_push_tagged_restoring_signals_timed_raw(
+    destination_pid: ProcessIdentifier,
+    destination_tid: ThreadIdentifier,
+    buffer: *const u8,
+    len: usize,
+    tag: RequestIdentifier,
+    restore_mask: SigSet,
+    timeout: Duration,
+) -> Result<(), Error> {
+    // SAFETY: the caller guarantees that `buffer` is valid for reads of `len` bytes.
+    unsafe {
+        push_raw_with_timeout(
+            destination_pid,
+            destination_tid,
+            buffer,
+            len,
+            tag,
+            SignalMaskRestore::new(restore_mask),
+            Timeout::from_duration(Some(timeout)),
+            0,
+        )
+    }
 }
 
 /// Registers a tagged zero-length push without waiting for the destination to pull it.
@@ -308,15 +375,51 @@ fn push_with_timeout(
     timeout: Timeout,
     flags: u32,
 ) -> Result<(), Error> {
-    let transfer_len: u32 = buffer
-        .len()
+    // SAFETY: `buffer` is valid for reads of `buffer.len()` bytes.
+    unsafe {
+        push_raw_with_timeout(
+            destination_pid,
+            destination_tid,
+            buffer.as_ptr(),
+            buffer.len(),
+            tag,
+            signal_mask_restore,
+            timeout,
+            flags,
+        )
+    }
+}
+
+///
+/// # Description
+///
+/// Builds the push descriptor for the `len` bytes at `buffer` and issues the kernel call. Shared by
+/// [`push_with_timeout`] and the raw push variants. The kernel copies the bytes without
+/// interpreting them, so they may be uninitialized.
+///
+/// # Safety
+///
+/// `buffer` must be valid for reads of `len` bytes until the call returns.
+///
+#[allow(clippy::too_many_arguments)]
+unsafe fn push_raw_with_timeout(
+    destination_pid: ProcessIdentifier,
+    destination_tid: ThreadIdentifier,
+    buffer: *const u8,
+    len: usize,
+    tag: RequestIdentifier,
+    signal_mask_restore: SignalMaskRestore,
+    timeout: Timeout,
+    flags: u32,
+) -> Result<(), Error> {
+    let transfer_len: u32 = len
         .try_into()
         .map_err(|_| Error::new(ErrorCode::InvalidArgument, "transfer length exceeds u32::MAX"))?;
 
     let args: PushArgs = PushArgs {
         dst_pid: destination_pid,
         dst_tid: destination_tid,
-        buffer: buffer.as_ptr() as usize as u32,
+        buffer: buffer as usize as u32,
         len: transfer_len,
         tag: tag.raw(),
         signal_mask_restore,
@@ -395,6 +498,37 @@ pub fn __kcall_pull_tagged(
     )
 }
 
+///
+/// # Description
+///
+/// Pulls data into the `len` bytes at `buffer`, as [`__kcall_pull_tagged`] does. The kernel only
+/// writes to the buffer, so it may be uninitialized.
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `len` bytes until the call returns.
+///
+pub unsafe fn __kcall_pull_tagged_raw(
+    sender_pid: ProcessIdentifier,
+    sender_tid: ThreadIdentifier,
+    buffer: *mut u8,
+    len: usize,
+    tag: RequestIdentifier,
+) -> Result<usize, Error> {
+    // SAFETY: the caller guarantees that `buffer` is valid for writes of `len` bytes.
+    unsafe {
+        pull_raw_with_timeout(
+            sender_pid,
+            sender_tid,
+            buffer,
+            len,
+            tag,
+            SignalMaskRestore::none(),
+            Timeout::infinite(),
+        )
+    }
+}
+
 /// Pulls tagged data and atomically restores a signal mask after rendezvous registration.
 pub fn __kcall_pull_tagged_restoring_signals(
     sender_pid: ProcessIdentifier,
@@ -411,6 +545,38 @@ pub fn __kcall_pull_tagged_restoring_signals(
         SignalMaskRestore::new(restore_mask),
         Timeout::infinite(),
     )
+}
+
+///
+/// # Description
+///
+/// Pulls data into the `len` bytes at `buffer`, as [`__kcall_pull_tagged_restoring_signals`] does.
+/// The kernel only writes to the buffer, so it may be uninitialized.
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `len` bytes until the call returns.
+///
+pub unsafe fn __kcall_pull_tagged_restoring_signals_raw(
+    sender_pid: ProcessIdentifier,
+    sender_tid: ThreadIdentifier,
+    buffer: *mut u8,
+    len: usize,
+    tag: RequestIdentifier,
+    restore_mask: SigSet,
+) -> Result<usize, Error> {
+    // SAFETY: the caller guarantees that `buffer` is valid for writes of `len` bytes.
+    unsafe {
+        pull_raw_with_timeout(
+            sender_pid,
+            sender_tid,
+            buffer,
+            len,
+            tag,
+            SignalMaskRestore::new(restore_mask),
+            Timeout::infinite(),
+        )
+    }
 }
 
 ///
@@ -512,15 +678,48 @@ fn pull_with_timeout(
     signal_mask_restore: SignalMaskRestore,
     timeout: Timeout,
 ) -> Result<usize, Error> {
-    let transfer_len: u32 = buffer
-        .len()
+    // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes.
+    unsafe {
+        pull_raw_with_timeout(
+            sender_pid,
+            sender_tid,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            tag,
+            signal_mask_restore,
+            timeout,
+        )
+    }
+}
+
+///
+/// # Description
+///
+/// Builds the pull descriptor for the `len` bytes at `buffer` and issues the kernel call. Shared by
+/// [`pull_with_timeout`] and the raw pull variants. The kernel only writes to the buffer, so it may
+/// be uninitialized.
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `len` bytes until the call returns.
+///
+unsafe fn pull_raw_with_timeout(
+    sender_pid: ProcessIdentifier,
+    sender_tid: ThreadIdentifier,
+    buffer: *mut u8,
+    len: usize,
+    tag: RequestIdentifier,
+    signal_mask_restore: SignalMaskRestore,
+    timeout: Timeout,
+) -> Result<usize, Error> {
+    let transfer_len: u32 = len
         .try_into()
         .map_err(|_| Error::new(ErrorCode::InvalidArgument, "transfer length exceeds u32::MAX"))?;
 
     let args: PullArgs = PullArgs {
         src_pid: sender_pid,
         src_tid: sender_tid,
-        buffer: buffer.as_mut_ptr() as usize as u32,
+        buffer: buffer as usize as u32,
         len: transfer_len,
         tag: tag.raw(),
         signal_mask_restore,

@@ -75,17 +75,14 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: c_size_t) -
         return 0;
     }
 
-    // Construct buffer from raw parts.
-    let buffer: &mut [u8] =
-        unsafe { ::core::slice::from_raw_parts_mut(buffer as *mut u8, count as usize) };
-
-    // Attempt to read from the file descriptor and check for errors.
-    match crate::unistd::read(fd, buffer) {
+    // Attempt to read from the file descriptor and check for errors. The buffer may be
+    // uninitialized, so it is passed on as a raw pointer rather than as a slice.
+    match unsafe { crate::unistd::read_raw(fd, buffer.cast::<u8>(), count as usize) } {
         Ok(bytes_read) => bytes_read as c_ssize_t,
         Err(error) => {
             ::syslog::warn!(
                 "read(): failed (error={error:?}, fd={fd:?}, buffer={:?}, count={count:?})",
-                buffer.as_ptr()
+                buffer
             );
             *__errno_location() = error.code.get();
             -1

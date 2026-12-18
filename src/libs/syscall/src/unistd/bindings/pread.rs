@@ -10,7 +10,6 @@ use crate::{
     unistd,
 };
 
-use ::core::slice;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::{
@@ -79,11 +78,9 @@ pub unsafe extern "C" fn pread(
         return 0;
     }
 
-    // Attempt to convert `buffer`.
-    let buffer: &mut [u8] = slice::from_raw_parts_mut(buffer as *mut u8, count as usize);
-
-    // Attempt to read from the file descriptor and check for errors.
-    match unistd::pread(fd, buffer, offset) {
+    // Attempt to read from the file descriptor and check for errors. The buffer may be
+    // uninitialized, so it is passed on as a raw pointer rather than as a slice.
+    match unsafe { unistd::pread_raw(fd, buffer.cast::<u8>(), count as usize, offset) } {
         Ok(bytes_read) => bytes_read as c_ssize_t,
         Err(error) => {
             ::syslog::warn!(

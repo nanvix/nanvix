@@ -86,7 +86,8 @@ struct WriteBackend {
 ///
 /// - `tid`: Thread identifier of the calling thread.
 /// - `fd`: File descriptor.
-/// - `chunk`: Byte slice to write.
+/// - `chunk`: Start of the chunk to write.
+/// - `len`: Length of the chunk, in bytes.
 /// - `backend`: Destination and cancellation policy.
 /// - `initial_epoch`: Signal epoch retained across requests in this operation.
 ///
@@ -95,10 +96,15 @@ struct WriteBackend {
 /// Returns the token of the request and the outcome of the push. A caught signal delivered since
 /// the operation began fails the call with `Interrupted` before any request is sent.
 ///
-fn submit_chunk(
+/// # Safety
+///
+/// `chunk` must be valid for reads of `len` bytes until the call returns.
+///
+unsafe fn submit_chunk(
     tid: ThreadIdentifier,
     fd: RawFileDescriptor,
-    chunk: &[u8],
+    chunk: *const u8,
+    len: usize,
     backend: WriteBackend,
     initial_epoch: &mut Option<u32>,
 ) -> Result<(RequestToken, Result<(), Error>), Error> {
@@ -114,7 +120,7 @@ fn submit_chunk(
     let mut request: Message = WriteRequest::build(
         tid,
         fd,
-        chunk.len() as c_size_t,
+        len as c_size_t,
         empty_buf,
         backend.destination,
         backend.message_type,
@@ -122,21 +128,28 @@ fn submit_chunk(
     let token: RequestToken = crate::rpc::send_request(&mut request)?;
 
     // Push actual data via data chunk transfer.
+    // SAFETY: the caller guarantees that `chunk` is valid for reads of `len` bytes.
     let push_result: Result<(), Error> = match signal_mask.as_ref() {
-        Some(signal_mask) => ::sys::kcall::ipc::__kcall_push_tagged_restoring_signals_timed(
-            backend.push_pid,
-            backend.push_tid,
-            chunk,
-            token.identifier(),
-            signal_mask.previous(),
-            BULK_PUSH_TIMEOUT,
-        ),
-        None => ::sys::kcall::ipc::__kcall_push_tagged(
-            backend.push_pid,
-            backend.push_tid,
-            chunk,
-            token.identifier(),
-        ),
+        Some(signal_mask) => unsafe {
+            ::sys::kcall::ipc::__kcall_push_tagged_restoring_signals_timed_raw(
+                backend.push_pid,
+                backend.push_tid,
+                chunk,
+                len,
+                token.identifier(),
+                signal_mask.previous(),
+                BULK_PUSH_TIMEOUT,
+            )
+        },
+        None => unsafe {
+            ::sys::kcall::ipc::__kcall_push_tagged_raw(
+                backend.push_pid,
+                backend.push_tid,
+                chunk,
+                len,
+                token.identifier(),
+            )
+        },
     };
     drop(signal_mask);
     Ok((token, push_result))
@@ -153,7 +166,8 @@ fn submit_chunk(
 ///
 /// - `tid`: Thread identifier of the calling thread.
 /// - `fd`: File descriptor.
-/// - `chunk`: Byte slice to write.
+/// - `chunk`: Start of the chunk to write.
+/// - `len`: Length of the chunk, in bytes.
 /// - `backend`: Destination and cancellation policy.
 /// - `initial_epoch`: Signal epoch retained across requests in this operation.
 ///
@@ -162,17 +176,23 @@ fn submit_chunk(
 /// Returns the number of bytes written and whether a signal interrupted the operation. An
 /// interruption with no progress returns an error instead.
 ///
-fn write_chunk(
+/// # Safety
+///
+/// `chunk` must be valid for reads of `len` bytes until the call returns.
+///
+unsafe fn write_chunk(
     tid: ThreadIdentifier,
     fd: RawFileDescriptor,
-    chunk: &[u8],
+    chunk: *const u8,
+    len: usize,
     backend: WriteBackend,
     initial_epoch: &mut Option<u32>,
 ) -> Result<WriteReply, Error> {
     let mut retries: usize = 0;
     let (token, push_result): (RequestToken, Result<(), Error>) = loop {
+        // SAFETY: the caller guarantees that `chunk` is valid for reads of `len` bytes.
         let (token, push_result): (RequestToken, Result<(), Error>) =
-            submit_chunk(tid, fd, chunk, backend, initial_epoch)?;
+            unsafe { submit_chunk(tid, fd, chunk, len, backend, initial_epoch)? };
         match push_result {
             // The push timed out, so no pull took the payload: the kernel withdraws a push whose
             // wait expires, and a pull matches only a push whose owner still waits. Every write
@@ -214,7 +234,7 @@ fn write_chunk(
             if let Some(transferred) =
                 cancel_pipe_operation(tid, fd, PipeOperation::Write, token.identifier())?
             {
-                return cancelled_write_result(transferred, chunk.len(), error);
+                return cancelled_write_result(transferred, len, error);
             }
             return Err(error);
         },
@@ -234,7 +254,7 @@ fn write_chunk(
                 if let Some(transferred) =
                     cancel_pipe_operation(tid, fd, PipeOperation::Write, token.identifier())?
                 {
-                    return cancelled_write_result(transferred, chunk.len(), error);
+                    return cancelled_write_result(transferred, len, error);
                 }
             }
             interrupted = Some(error);
@@ -253,7 +273,7 @@ fn write_chunk(
         ::syslog::warn!(
             "write_chunk(): failed (fd={:?}, chunk.len={:?}, error_code={:?})",
             fd,
-            chunk.len(),
+            len,
             { response.status }
         );
 
@@ -285,13 +305,13 @@ fn write_chunk(
                 ));
             }
 
-            if (count as usize) > chunk.len() {
+            if (count as usize) > len {
                 ::syslog::warn!(
                     "write_chunk(): backend returned oversized count (fd={:?}, count={:?}, \
                      chunk.len={:?})",
                     fd,
                     count,
-                    chunk.len()
+                    len
                 );
                 return Err(Error::new(
                     ErrorCode::InvalidMessage,
@@ -313,7 +333,7 @@ fn write_chunk(
             ::syslog::warn!(
                 "write_chunk(): failed to parse response (fd={:?}, chunk.len={:?}, header={:?})",
                 fd,
-                chunk.len(),
+                len,
                 header
             );
             Err(Error::new(ErrorCode::InvalidMessage, "failed to parse response"))
@@ -366,9 +386,39 @@ fn cancelled_write_result(
 /// `OperationTimedOut`.
 ///
 pub fn write(fd: RawFileDescriptor, buffer: &[u8]) -> Result<c_size_t, Error> {
+    // SAFETY: `buffer` is valid for reads of `buffer.len()` bytes.
+    unsafe { write_raw(fd, buffer.as_ptr(), buffer.len()) }
+}
+
+///
+/// # Description
+///
+/// Writes the `len` bytes at `buffer` to a file descriptor, as [`write()`] does. The bytes are
+/// opaque: they are copied, but never read, so they may be uninitialized, such as the padding of a
+/// C structure that a caller writes.
+///
+/// # Parameters
+///
+/// - `fd`: File descriptor.
+/// - `buffer`: Start of the buffer to write.
+/// - `len`: Length of the buffer, in bytes.
+///
+/// # Returns
+///
+/// See [`write()`].
+///
+/// # Safety
+///
+/// `buffer` must be valid for reads of `len` bytes until the call returns.
+///
+pub unsafe fn write_raw(
+    fd: RawFileDescriptor,
+    buffer: *const u8,
+    len: usize,
+) -> Result<c_size_t, Error> {
     // Skip logging for stdout and stderr to avoid spamming the output.
     if fd != STDOUT_FILENO && fd != STDERR_FILENO {
-        ::syslog::trace!("write(): fd={:?}, buffer.len={:?}", fd, buffer.len());
+        ::syslog::trace!("write(): fd={:?}, buffer.len={:?}", fd, len);
     }
 
     // Route by the descriptor's resolved backend so flat descriptors are dispatched through vfsd's
@@ -377,41 +427,49 @@ pub fn write(fd: RawFileDescriptor, buffer: &[u8]) -> Result<c_size_t, Error> {
         resolve_result,
         Route,
     };
+    // SAFETY: the caller guarantees that `buffer` is valid for reads of `len` bytes, as each call to
+    // `write_ipc()` below requires.
     match resolve_result(fd)? {
         // stdout/stderr writes flow directly to the kernel over IKC.
         Some(res)
             if res.route == Route::Console
                 && (res.backend_fd == STDOUT_FILENO || res.backend_fd == STDERR_FILENO) =>
         {
-            if !buffer.is_empty() {
+            if len != 0 {
                 notify_terminal_write();
             }
+            unsafe {
+                write_ipc(
+                    res.backend_fd,
+                    buffer,
+                    len,
+                    WriteBackend {
+                        destination: crate::HOST_IO,
+                        message_type: MessageType::Ikc,
+                        push_pid: ProcessIdentifier::KERNEL,
+                        push_tid: ThreadIdentifier::KERNEL,
+                        cancel_pipe_on_interrupt: false,
+                        resubmit_dropped: false,
+                    },
+                )
+            }
+        },
+        // VFS-backed descriptors go to vfsd.
+        Some(res) if matches!(res.route, Route::Vfs | Route::Terminal) => unsafe {
             write_ipc(
                 res.backend_fd,
                 buffer,
+                len,
                 WriteBackend {
-                    destination: crate::HOST_IO,
-                    message_type: MessageType::Ikc,
-                    push_pid: ProcessIdentifier::KERNEL,
-                    push_tid: ThreadIdentifier::KERNEL,
-                    cancel_pipe_on_interrupt: false,
-                    resubmit_dropped: false,
+                    destination: crate::VFS_DESTINATION,
+                    message_type: crate::VFS_MESSAGE_TYPE,
+                    push_pid: crate::VFS_PUSH_PULL_PID,
+                    push_tid: crate::VFS_PUSH_PULL_TID,
+                    cancel_pipe_on_interrupt: true,
+                    resubmit_dropped: true,
                 },
             )
         },
-        // VFS-backed descriptors go to vfsd.
-        Some(res) if matches!(res.route, Route::Vfs | Route::Terminal) => write_ipc(
-            res.backend_fd,
-            buffer,
-            WriteBackend {
-                destination: crate::VFS_DESTINATION,
-                message_type: crate::VFS_MESSAGE_TYPE,
-                push_pid: crate::VFS_PUSH_PULL_PID,
-                push_tid: crate::VFS_PUSH_PULL_TID,
-                cancel_pipe_on_interrupt: true,
-                resubmit_dropped: true,
-            },
-        ),
         // stdin, sockets, and unroutable descriptors are not writable here.
         _ => {
             ::syslog::warn!("write(): bad file descriptor fd={fd}");
@@ -465,20 +523,26 @@ fn notify_terminal_write() {
 /// Forwards a write request via IPC, splitting the buffer into scatter/gather chunks.
 ///
 /// An error after some bytes were written ends the write with their count (see [`write_chunks`]).
-fn write_ipc(
+///
+/// # Safety
+///
+/// `buffer` must be valid for reads of `len` bytes until the call returns.
+unsafe fn write_ipc(
     fd: RawFileDescriptor,
-    buffer: &[u8],
+    buffer: *const u8,
+    len: usize,
     backend: WriteBackend,
 ) -> Result<c_size_t, Error> {
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
     let mut initial_epoch: Option<u32> = None;
-    let ptr: usize = buffer.as_ptr() as usize;
-    let len: usize = buffer.len();
+    let ptr: usize = buffer as usize;
 
     let total_written: usize = write_chunks(ptr, len, |offset, size| {
-        let chunk: &[u8] = &buffer[offset..offset + size];
-        super::util::retry_while_in_progress(|| {
-            write_chunk(tid, fd, chunk, backend, &mut initial_epoch)
+        // SAFETY: `write_chunks()` passes chunks that lie within the `len` bytes at `buffer`, which
+        // the caller guarantees to be valid for reads.
+        let chunk: *const u8 = unsafe { buffer.add(offset) };
+        super::util::retry_while_in_progress(|| unsafe {
+            write_chunk(tid, fd, chunk, size, backend, &mut initial_epoch)
         })
     })?;
 
