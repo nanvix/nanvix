@@ -10,20 +10,18 @@ use crate::{
         self,
         MODE_UNSET,
     },
+    mode::OpenMode,
     streams::FILE,
 };
 use ::sysapi::{
+    errno::__errno_location,
     fcntl::{
-        file_access_mode::{
-            O_RDONLY,
-            O_RDWR,
-            O_WRONLY,
+        file_control_request::{
+            F_GETFD,
+            F_SETFD,
         },
-        file_creation_flags::{
-            O_CREAT,
-            O_TRUNC,
-        },
-        file_status_flags::O_APPEND,
+        file_creation_flags::O_CLOEXEC,
+        file_descriptor_flags::FD_CLOEXEC,
     },
     ffi::{
         c_char,
@@ -41,20 +39,23 @@ use ::sysapi::{
 ///
 /// Reopens the stream `stream`, associating it with the file named by `pathname`. The original
 /// stream is flushed and its underlying file descriptor is retargeted to the newly opened file so
-/// that existing `FILE *` references (such as `stdout`) remain valid. If `pathname` is null the
-/// stream is left associated with its current descriptor (changing the access mode of an already
-/// open descriptor is not supported).
+/// that existing `FILE *` references (such as `stdout`) remain valid. The retargeted descriptor has
+/// the descriptor flags of one that `open()` creates with the same mode: `FD_CLOEXEC` if the mode
+/// has `e`, and no flag otherwise. If `pathname` is null the stream is left associated with its
+/// current descriptor (changing the access mode of an already open descriptor is not supported),
+/// on which `e` sets `FD_CLOEXEC`.
 ///
 /// # Parameters
 ///
 /// - `pathname`: Pointer to a null-terminated path string, or null to keep the current file.
-/// - `mode`: Pointer to a null-terminated mode string (`"r"`, `"w"`, `"a"`, `"r+"`, `"w+"`, or
-///   `"a+"`).
+/// - `mode`: Pointer to a null-terminated mode string, as for `fopen()`.
 /// - `stream`: Pointer to the [`FILE`] stream to reopen.
 ///
 /// # Returns
 ///
-/// `stream` on success, or a null pointer on error.
+/// `stream` on success, or a null pointer on error. If the file named by `pathname` cannot be
+/// opened, or `e` cannot be set on the descriptor of a stream reopened without a pathname, the
+/// original stream is closed as by `fclose()`, which only flushes a standard stream.
 ///
 /// # Safety
 ///
@@ -76,65 +77,64 @@ pub unsafe extern "C" fn freopen(
     extern "C" {
         fn open(path: *const c_char, flags: c_int, ...) -> c_int;
         fn close(fd: c_int) -> c_int;
-        fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+        fn dup3(oldfd: c_int, newfd: c_int, flags: c_int) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     }
 
     if mode.is_null() || stream.is_null() {
         return core::ptr::null_mut();
     }
 
-    // Parse the mode string, matching fopen(). Guard against an empty mode string so that the second
-    // and third bytes are only read when they lie within the null-terminated string.
-    let first: u8 = *mode as u8;
-    if first == 0 {
+    // SAFETY: mode is non-null and points to a null-terminated string.
+    let Some(open_mode) = (unsafe { OpenMode::from_ptr(mode) }) else {
         return core::ptr::null_mut();
-    }
-    let second: u8 = *mode.add(1) as u8;
-    let third: u8 = if second != 0 { *mode.add(2) as u8 } else { 0 };
-    let has_plus: bool = second == b'+' || third == b'+';
-
-    let flags: c_int = match (first, has_plus) {
-        (b'r', false) => O_RDONLY,
-        (b'r', true) => O_RDWR,
-        (b'w', false) => O_WRONLY | O_CREAT | O_TRUNC,
-        (b'w', true) => O_RDWR | O_CREAT | O_TRUNC,
-        (b'a', false) => O_WRONLY | O_CREAT | O_APPEND,
-        (b'a', true) => O_RDWR | O_CREAT | O_APPEND,
-        _ => return core::ptr::null_mut(),
     };
 
     // Flush any pending output, and give back the input read ahead and a pushed-back byte, before
     // detaching from the old file. The new mode tells whether the stream can write.
     // SAFETY: stream is a valid FILE pointer.
     unsafe { buffer::sync(stream) };
-    (*stream).no_writes = c_int::from(first == b'r' && !has_plus);
+    (*stream).no_writes = c_int::from(open_mode.read_only());
 
-    // With no pathname, leave the stream attached to its current descriptor.
+    // With no pathname, leave the stream attached to its current descriptor, which `e` makes
+    // close-on-exec while keeping its other flags. If that fails, close the stream, as when the new
+    // file cannot be opened.
     if pathname.is_null() {
+        if open_mode.close_on_exec() {
+            let fd: c_int = (*stream).fd;
+            // SAFETY: F_GETFD takes no argument, and F_SETFD an int.
+            let fd_flags: c_int = unsafe { fcntl(fd, F_GETFD) };
+            if fd_flags < 0 || unsafe { fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) } < 0 {
+                // SAFETY: stream is a valid FILE pointer.
+                return unsafe { close_on_failure(stream) };
+            }
+        }
         return stream;
     }
 
     let perm: mode_t = 0o666;
     // SAFETY: pathname is non-null, flags and permissions are valid.
-    let newfd: c_int = unsafe { open(pathname, flags, perm) };
+    let newfd: c_int = unsafe { open(pathname, open_mode.flags(), perm) };
     if newfd < 0 {
-        return core::ptr::null_mut();
+        // SAFETY: stream is a valid FILE pointer.
+        return unsafe { close_on_failure(stream) };
     }
 
     let oldfd: c_int = (*stream).fd;
     if oldfd < 0 {
-        // SAFETY: newfd is a valid open descriptor.
+        // SAFETY: newfd is a valid open descriptor, and stream a valid FILE pointer.
         unsafe { close(newfd) };
-        return core::ptr::null_mut();
+        return unsafe { close_on_failure(stream) };
     }
 
-    // Retarget the stream's descriptor at the freshly opened file.
+    // Retarget the stream's descriptor at the freshly opened file. dup3() sets FD_CLOEXEC on it
+    // atomically if the mode has `e`, and clears its descriptor flags otherwise.
     if newfd != oldfd {
-        // SAFETY: both descriptors are valid; dup2 closes oldfd if necessary.
-        if unsafe { dup2(newfd, oldfd) } < 0 {
-            // SAFETY: newfd is a valid open descriptor.
+        // SAFETY: both descriptors are valid and differ; dup3 closes oldfd if necessary.
+        if unsafe { dup3(newfd, oldfd, open_mode.flags() & O_CLOEXEC) } < 0 {
+            // SAFETY: newfd is a valid open descriptor, and stream a valid FILE pointer.
             unsafe { close(newfd) };
-            return core::ptr::null_mut();
+            return unsafe { close_on_failure(stream) };
         }
         // SAFETY: newfd has been duplicated onto oldfd and is no longer needed.
         unsafe { close(newfd) };
@@ -151,4 +151,21 @@ pub unsafe extern "C" fn freopen(
     (*stream).mode = MODE_UNSET;
 
     stream
+}
+
+/// Closes `stream`, as POSIX requires of a `freopen()` that fails to open the new file, and returns
+/// a null pointer, keeping the `errno` of the failure. As for `fclose()`, a standard stream is only
+/// flushed.
+///
+/// # Safety
+///
+/// `stream` must point to a valid, open [`FILE`] structure, which must not be used afterwards.
+unsafe fn close_on_failure(stream: *mut FILE) -> *mut FILE {
+    // SAFETY: __errno_location() returns a valid pointer to the errno of the calling thread.
+    let error: c_int = unsafe { *__errno_location() };
+    // SAFETY: stream is a valid, open FILE.
+    unsafe { crate::fclose::fclose(stream) };
+    // SAFETY: __errno_location() returns a valid pointer to the errno of the calling thread.
+    unsafe { *__errno_location() = error };
+    core::ptr::null_mut()
 }
