@@ -261,6 +261,15 @@ input, infinity, and NaN. As with `strtold`, `%Lf` uses double-precision convers
 native `long double` storage layout.
 Numeric regressions cover subnormal rounding, signed zero, and long significands balanced by
 exponents.
+The suite also covers the input that streams read ahead: `fgets()`, `getline()`, and `getc()` over
+a file that spans several buffers, and over lines longer than a small buffer; `ftell()`, `fseek()`,
+and `rewind()` with input read ahead and a pushed-back byte, also at the end of a buffer; output to
+an update stream after input and before more input; the offset of a shared descriptor, which
+`fflush()` and `fclose()` move back to the position of the stream; `fread()` requests larger than
+the buffer, which do not read ahead; a pipe, from which a stream returns the input available rather
+than wait to fill its buffer (`alarm()` bounds these reads), and which keeps the input read ahead
+across `fflush()`, `setvbuf()`, `ftell()`, and `fseek()`; and a child of `fork()`, which gives back
+the input that its copy of a stream read ahead when it calls `exit()`, but not `_exit()`.
 
 ### Test Modes
 

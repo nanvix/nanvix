@@ -84,12 +84,14 @@ struct _IO_FILE {
     int error;             /**< Error indicator.                           */
     int ungetc_buf;        /**< Push-back character buffer.                */
     int orientation;       /**< 0 unoriented, >0 wide, <0 byte.            */
-    int mode;              /**< Buffering mode (-1 until the first write). */
+    int mode;              /**< Buffering mode (-1 until the first I/O).   */
     int owns_buf;          /**< Whether the library allocated the buffer.  */
     int no_writes;         /**< Whether the stream is read-only.           */
     unsigned char *buf;    /**< Stream buffer, or NULL.                    */
     size_t buf_size;       /**< Size of the stream buffer.                 */
     size_t wlen;           /**< Length of buffered output.                 */
+    size_t rpos;           /**< Read position in the buffered input.       */
+    size_t rend;           /**< End of the buffered input.                 */
     struct _IO_FILE *next; /**< Next open stream.                          */
 };
 

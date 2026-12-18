@@ -63,7 +63,10 @@ pub unsafe extern "C" fn setbuf(stream: *mut FILE, buf: *mut c_char) {
 /// Sets the buffering mode of `stream` to fully buffered (`_IOFBF`), line buffered (`_IOLBF`), or
 /// unbuffered (`_IONBF`). A buffered stream uses `buf` as its buffer, of `size` bytes; if `buf` is
 /// null, the library allocates a buffer of `size` bytes (or `BUFSIZ` bytes if `size` is zero) on
-/// the next write. Output that is already buffered is written out first.
+/// the next read or write. Output that is already buffered is written out first, and input that was
+/// read ahead is given back to the descriptor, as `fflush()` does. A descriptor that cannot seek,
+/// such as a pipe, cannot take that input back, so the call fails while the stream holds some,
+/// rather than lose it.
 ///
 /// # Parameters
 ///
@@ -75,7 +78,8 @@ pub unsafe extern "C" fn setbuf(stream: *mut FILE, buf: *mut c_char) {
 /// # Returns
 ///
 /// Zero on success. Otherwise, a non-zero value: for an invalid mode (`errno` is set to `EINVAL`),
-/// or if writing out the buffered output fails.
+/// if writing out the buffered output fails, or if the stream holds input that it read ahead from a
+/// descriptor that cannot seek (`errno` is left unchanged).
 ///
 /// # Safety
 ///
@@ -98,7 +102,7 @@ pub unsafe extern "C" fn setvbuf(
         return EOF;
     }
     unsafe {
-        if buffer::sync(stream) != 0 {
+        if buffer::sync(stream) != 0 || buffer::read_ahead(stream) > 0 {
             return EOF;
         }
         buffer::release(stream);

@@ -24,9 +24,12 @@ use ::sysapi::ffi::{
 ///
 /// # Description
 ///
-/// Flushes and closes the stream associated with `stream`. The underlying file descriptor is
-/// closed, and the [`FILE`] memory and the buffer that the library allocated for it are freed.
-/// Standard streams (stdin, stdout, stderr) are flushed, but not closed or freed.
+/// Flushes and closes the stream associated with `stream`. Flushing writes the pending output of
+/// the stream, and gives back the input that it read ahead to a seekable descriptor, as `fflush()`
+/// does, so that another stream or process that shares the descriptor reads what this stream did
+/// not. The underlying file descriptor is closed, and the [`FILE`] memory and the buffer that the
+/// library allocated for it are freed. Standard streams (stdin, stdout, stderr) are flushed, but
+/// not closed or freed.
 ///
 /// # Parameters
 ///

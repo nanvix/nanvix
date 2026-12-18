@@ -17,8 +17,9 @@ use ::sysapi::ffi::c_int;
 // Types
 //==================================================================================================
 
-/// Stream: a file descriptor, its status indicators, and the buffer of its output. Streams are
-/// single-threaded: a stream must not be used by several threads at once.
+/// Stream: a file descriptor, its status indicators, and its buffer, which holds either output that
+/// was not written yet or input that was read ahead, never both. Streams are single-threaded: a
+/// stream must not be used by several threads at once.
 #[repr(C)]
 pub struct FILE {
     /// File descriptor.
@@ -31,8 +32,8 @@ pub struct FILE {
     pub ungetc_buf: c_int,
     /// Stream orientation (0 = unoriented, >0 = wide, <0 = byte).
     pub orientation: c_int,
-    /// Buffering mode (`_IOFBF`, `_IOLBF`, or `_IONBF`), or [`MODE_UNSET`] until the first write
-    /// picks the default mode.
+    /// Buffering mode (`_IOFBF`, `_IOLBF`, or `_IONBF`), or [`MODE_UNSET`] until the first read or
+    /// write picks the default mode.
     pub(crate) mode: c_int,
     /// Whether the library allocated `buf`, and must release it.
     pub(crate) owns_buf: c_int,
@@ -44,6 +45,11 @@ pub struct FILE {
     pub(crate) buf_size: usize,
     /// Length of the output that is buffered and not written to `fd` yet.
     pub(crate) wlen: usize,
+    /// Position in `buf` of the next byte of input to read.
+    pub(crate) rpos: usize,
+    /// End in `buf` of the input that was read ahead from `fd`. The bytes from `rpos` to `rend`
+    /// were read from `fd`, but not from the stream yet.
+    pub(crate) rend: usize,
     /// Next stream in the list of open streams.
     pub(crate) next: *mut FILE,
 }
@@ -67,7 +73,7 @@ impl FILE {
     /// # Description
     ///
     /// Creates a stream for the file descriptor `fd`, with clear status indicators and no buffer.
-    /// Its first write picks its buffering mode.
+    /// Its first read or write picks its buffering mode.
     ///
     /// # Parameters
     ///
@@ -93,6 +99,8 @@ impl FILE {
             buf: ptr::null_mut(),
             buf_size: 0,
             wlen: 0,
+            rpos: 0,
+            rend: 0,
             next: ptr::null_mut(),
         }
     }
