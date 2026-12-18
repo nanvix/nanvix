@@ -50,8 +50,8 @@
 //! 6. The fork gate, which is not a lock (see `crate::fork_gate`). `fork()` announces itself only
 //!    once it holds the locks that come before the gate, so that no thread waits at the gate while
 //!    it holds one of them.
-//! 7. The thread registry. Its holders release the stacks of threads, which takes the virtual
-//!    address allocator, and allocate memory.
+//! 7. The thread registry. Its holders reserve, map and release the stacks of threads, which takes
+//!    the virtual address allocator, and allocate memory.
 //! 8. The map of memory segments. Its holders reserve address space, which takes the virtual
 //!    address allocator, and allocate memory. Its `child` handler also finishes the operations that
 //!    other threads of the parent were running on the ranges that they map or unmap with the map

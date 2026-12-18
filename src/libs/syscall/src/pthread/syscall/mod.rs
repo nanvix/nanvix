@@ -48,12 +48,10 @@ mod threads;
 // Imports
 //==================================================================================================
 
-use crate::{
-    fork_handlers::{
-        lock_for_fork,
-        unlock_after_fork,
-    },
-    safe::mem::stack::Stack,
+use self::threads::PendingStack;
+use crate::fork_handlers::{
+    lock_for_fork,
+    unlock_after_fork,
 };
 use ::alloc::boxed::Box;
 use ::core::sync::atomic::{
@@ -129,9 +127,8 @@ struct ThreadStartArgs {
     func: extern "C" fn(usize) -> usize,
     /// Argument of the start routine.
     arg: usize,
-    /// Signal mask of the creator of the thread, which the thread restores once it is registered,
-    /// or `None` if the creator could not block signals.
-    mask: Option<SigSet>,
+    /// Signal mask of the creator of the thread, which the thread restores once it is registered.
+    mask: SigSet,
     /// Whether the creator of the thread registered it, which the thread waits for before running.
     registered: AtomicBool,
 }
@@ -180,7 +177,7 @@ fn finish_thread() {
     // From here on, the thread only tears itself down, and other threads may wait for it to
     // terminate. Block the signals that it could catch, so that no handler runs on it and waits for
     // one of these threads. The mask is not restored, because the thread terminates.
-    let _mask: Option<SigSet> = block_signals();
+    let _mask: Result<SigSet, Error> = block_signals();
 
     // Release the stacks of detached threads that finished before, so that they do not pile up.
     threads::reap();
@@ -200,18 +197,19 @@ fn finish_thread() {
 ///
 /// # Return Value
 ///
-/// The previous signal mask of the calling thread, or `None` if the signals could not be blocked.
+/// On success, the previous signal mask of the calling thread is returned. On failure, an error is
+/// returned instead.
 ///
-fn block_signals() -> Option<SigSet> {
+fn block_signals() -> Result<SigSet, Error> {
     // The kernel leaves the signals that cannot be blocked unblocked.
     let blocked: SigSet = !0;
     let mut previous: SigSet = 0;
     // SAFETY: `blocked` and `previous` are valid signal sets.
     match unsafe { __kcall_sigprocmask(SIG_SETMASK, &blocked, &mut previous) } {
-        Ok(()) => Some(previous),
-        Err(_error) => {
-            ::syslog::warn!("block_signals(): failed to block signals ({_error:?})");
-            None
+        Ok(()) => Ok(previous),
+        Err(error) => {
+            ::syslog::warn!("block_signals(): failed to block signals ({error:?})");
+            Err(error)
         },
     }
 }
@@ -223,12 +221,9 @@ fn block_signals() -> Option<SigSet> {
 ///
 /// # Parameters
 ///
-/// - `mask`: Signal mask to restore, or `None` to leave the signal mask unchanged.
+/// - `mask`: Signal mask to restore.
 ///
-fn restore_signals(mask: Option<SigSet>) {
-    let Some(mask) = mask else {
-        return;
-    };
+fn restore_signals(mask: SigSet) {
     // SAFETY: `mask` is a valid signal set, and no previous mask is requested.
     if let Err(_error) = unsafe { __kcall_sigprocmask(SIG_SETMASK, &mask, ::core::ptr::null_mut()) }
     {
@@ -307,22 +302,35 @@ pub fn pthread_create_with_guard(
         return Err(Error::new(ErrorCode::InvalidArgument, reason));
     }
 
-    // Create a new stack, right above its guard area.
-    // NOTE: The stack is automatically released if this object is dropped.
-    let stack: Stack = Stack::with_guard(stack_size, guard_size)?;
-
-    let user_tda_ptr: Option<*mut u8> =
-        ::sysalloc::tda::alloc(stack.base().into_raw_value(), stack.size())?;
-    let user_tda: Option<VirtualAddress> =
-        user_tda_ptr.map(|tda_ptr| VirtualAddress::new(tda_ptr as usize));
-
     // Block the signals that the calling thread could catch until the new thread is registered.
     // The new thread inherits this mask, and restores the previous one once it is registered.
     // Otherwise, a handler could run on the new thread before, and fork a child in which the
-    // thread waits forever for its creator, which does not exist in the child. This also keeps
-    // the handlers of the calling thread from forking between the creation and the registration
-    // of the thread.
-    let mask: Option<SigSet> = block_signals();
+    // thread waits forever for its creator, which does not exist in the child. Nor can a handler
+    // of the calling thread fork while the stack of the new thread is pending (see
+    // `threads::reserve_stack()`).
+    let mask: SigSet = block_signals()?;
+
+    // Create a new stack, right above its guard area, which the registry holds until the thread is
+    // registered.
+    let stack: PendingStack = match threads::reserve_stack(stack_size, guard_size) {
+        Ok(stack) => stack,
+        Err(error) => {
+            restore_signals(mask);
+            return Err(error);
+        },
+    };
+
+    let user_tda_ptr: Option<*mut u8> =
+        match ::sysalloc::tda::alloc(stack.base().into_raw_value(), stack.size()) {
+            Ok(user_tda_ptr) => user_tda_ptr,
+            Err(error) => {
+                threads::release_stack(stack);
+                restore_signals(mask);
+                return Err(error);
+            },
+        };
+    let user_tda: Option<VirtualAddress> =
+        user_tda_ptr.map(|tda_ptr| VirtualAddress::new(tda_ptr as usize));
 
     let start_args: *mut ThreadStartArgs = Box::into_raw(Box::new(ThreadStartArgs {
         func,
@@ -343,10 +351,11 @@ pub fn pthread_create_with_guard(
     let tid: ThreadIdentifier = match __kcall_create_thread(&mut args) {
         Ok(tid) => tid,
         Err(error) => {
+            // Release the stack, and the memory that the thread would have owned, before the signal
+            // mask is restored, so that no handler of the calling thread forks meanwhile.
             unsafe {
                 drop(Box::from_raw(start_args));
             }
-            restore_signals(mask);
             if let Some(tda_ptr) = user_tda_ptr {
                 if let Err(cleanup_error) = unsafe { ::sysalloc::tda::dealloc(tda_ptr) } {
                     ::syslog::warn!(
@@ -355,6 +364,8 @@ pub fn pthread_create_with_guard(
                     );
                 }
             }
+            threads::release_stack(stack);
+            restore_signals(mask);
             return Err(error);
         },
     };
@@ -362,8 +373,8 @@ pub fn pthread_create_with_guard(
         Ok(thread) => thread,
         Err(error) => {
             // The kernel call only returns non-negative thread identifiers, so conversion to
-            // `pthread_t` cannot fail. Retain the live thread's stack if this invariant is broken.
-            ::core::mem::forget(stack);
+            // `pthread_t` cannot fail. The stack of the live thread stays pending if this invariant
+            // is broken.
             unreachable!("pthread_create_with_guard(): invalid thread identifier ({error:?})");
         },
     };
