@@ -259,7 +259,15 @@ offset that is not page-aligned, a range past the largest file offset, a descrip
 open, and a directory or a pipe.
 It also maps a regular file shared through a read-only descriptor: the mapping holds the bytes of
 the file, and fails with `EACCES` to be mapped writable or made writable with `mprotect()`, also
-once a part of it is unmapped.
+once a part of it is unmapped. Through a read-write descriptor, the changes of a shared mapping,
+but not its bytes past the end of the file, reach the file after `msync()`, after `munmap()` and
+`mremap()` of the changed pages, also of a page that `mprotect()` made unreadable, and after a
+child exits, also with `pthread_exit()` from its last thread; another mapping of the file, and the
+parent and the child of `fork()`, each write back only the bytes that they change.
+The `posix/test-c-execvp` suite also checks that the changes that a child makes to a shared mapping
+of a file, and does not synchronize, reach the file when it replaces its image, before the new
+program is read: a child that breaks the ELF magic of `/bin/prog`, and restores it through such a
+mapping, still runs it.
 The `posix/test-c-file` suite checks that one `read()` returns every byte of a regular file that
 fits in its buffer, from a contiguous, a fragmented, and a read-write descriptor, and that a read
 that fails after it transferred bytes returns them. It also checks that a `read()` returns at once

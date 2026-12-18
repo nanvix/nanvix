@@ -10,10 +10,11 @@
 //!
 //! A shared mapping is coherent within the process only. The map of memory segments holds runs of
 //! it (see [`FileMapping`]) next to its pages, with a snapshot of the bytes of the file, so that
-//! [`write_back()`] writes back the bytes that the process changed: `msync()` does, and `munmap()`
-//! and `mremap()` do for the pages that they unmap. The child of `fork()` resets the snapshots of
-//! its copies of the mappings (see [`reset_in_child()`]), so that each process writes back the
-//! changes that it makes.
+//! [`write_back()`] writes back the bytes that the process changed: `msync()` does, `munmap()` and
+//! `mremap()` do for the pages that they unmap, and so do the exit of a thread or of the process
+//! (see [`sync_shared_mappings_at_exit()`]), and the image replacement of the process (see
+//! [`sync_shared_mappings()`]). The child of `fork()` resets the snapshots of its copies of the
+//! mappings (see [`reset_in_child()`]), so that each process writes back the changes that it makes.
 
 //==================================================================================================
 // Imports
@@ -51,7 +52,10 @@ use ::alloc::{
     sync::Arc,
 };
 use ::arch::mem::PAGE_ALIGNMENT;
-use ::config::fds::MAX_OPEN_FDS;
+use ::config::{
+    fds::MAX_OPEN_FDS,
+    memory_layout::USER_MMAP_END_RAW,
+};
 use ::core::{
     ops::Range,
     slice,
@@ -65,6 +69,7 @@ use ::spin::{
     MutexGuard,
 };
 use ::sys::{
+    config::memory_layout::USER_MMAP_BASE,
     error::{
         Error,
         ErrorCode,
@@ -103,7 +108,7 @@ const READ_CHUNK_SIZE: usize = 1 << 20;
 const SHARED_FILE_MIN_FD: c_int = MAX_OPEN_FDS / 2;
 
 /// Largest number of changed bytes that a write-back copies at once, into a buffer on its stack, so
-/// that it never allocates memory.
+/// that it never allocates memory: it runs as the process exits, which a signal handler may do.
 const WRITE_BACK_CHUNK_SIZE: usize = 512;
 
 //==================================================================================================
@@ -194,7 +199,9 @@ impl Drop for SharedFile {
 /// - [`ErrorCode::InvalidArgument`]: `offset` is negative or not page-aligned, or `length`
 ///   cannot be rounded up.
 /// - [`ErrorCode::ValueOverflow`]: The mapping ends past the largest offset of a file.
-/// - [`ErrorCode::BadFile`]: `fd` is not an open descriptor.
+/// - [`ErrorCode::BadFile`]: `fd` is not an open descriptor, or the mapping is shared, `fd` is
+///   open for writing, and the duplicate of `fd` that the mapping writes back through cannot be
+///   resolved.
 /// - [`ErrorCode::NoSuchDevice`]: `fd` does not refer to a regular file, or the file ended before
 ///   the size that `fstat()` reported for it, as when it shrank while it was read.
 /// - [`ErrorCode::PermissionDenied`]: `fd` is not open for reading, or the mapping is shared and
@@ -258,6 +265,53 @@ pub fn mmap_file(
     }
 
     Ok(base)
+}
+
+///
+/// # Description
+///
+/// Writes back the changes of every shared mapping of a file, before the process replaces its
+/// image, which unmaps them. A failure is only logged, as replacing the image cannot report it.
+///
+pub fn sync_shared_mappings() {
+    let end: VirtualAddress = VirtualAddress::from_raw_value(USER_MMAP_END_RAW);
+    if let Err(_error) = write_back(USER_MMAP_BASE, end) {
+        ::syslog::warn!("sync_shared_mappings(): failed to write back (error={_error:?})");
+    }
+}
+
+///
+/// # Description
+///
+/// Writes back the changes of every shared mapping of a file, before the process, or the calling
+/// thread, exits, as the process exits with its last thread, which unmaps them. The signals that
+/// the calling thread could catch are blocked first, and stay blocked, so that no handler changes a
+/// mapping once it is written back: the caller must exit. A failure is only logged, as exiting
+/// cannot report it.
+///
+/// Nothing is written back in a signal handler that interrupted its thread while it held the heap
+/// or the request state, which only that thread can release, as `fork()` checks too: the write-back
+/// could wait forever for them, or at the fork gate for a `fork()` that waits for them. This is
+/// checked whenever there is a mapping to write back, as another thread may map one meanwhile.
+///
+pub fn sync_shared_mappings_at_exit() {
+    match SignalMaskGuard::block_all() {
+        // The guard would restore the signal mask when it is dropped.
+        Ok(signal_mask) => ::core::mem::forget(signal_mask),
+        Err(_error) => {
+            ::syslog::warn!("sync_shared_mappings_at_exit(): failed to block signals ({_error:?})")
+        },
+    }
+    if SHARED_FILES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if ::sysalloc::heap_held_by_caller()
+        || ::sysalloc::tda::is_on_own_stack(::sys::ipc::request_states_holder())
+    {
+        ::syslog::warn!("sync_shared_mappings_at_exit(): lock holder interrupted, skipping");
+        return;
+    }
+    sync_shared_mappings();
 }
 
 ///
@@ -417,7 +471,17 @@ fn check_file(
 fn share_file(fd: RawFileDescriptor) -> Result<Arc<SharedFile>, Error> {
     let duplicate: c_int = crate::fcntl::fcntl(fd, F_DUPFD_CLOEXEC, Some(SHARED_FILE_MIN_FD))?;
     SHARED_FILES.fetch_add(1, Ordering::Relaxed);
-    Ok(Arc::new(SharedFile::new(duplicate)))
+    let file: Arc<SharedFile> = Arc::new(SharedFile::new(duplicate));
+    // Resolve the duplicate now, which records it in the descriptor cache, so that resolving it
+    // again to write back, which the exit of the process may do, replaces the record without
+    // allocating memory. A duplicate that is not recorded, as when `vfsd` does not answer, fails
+    // the mapping, which closes it with the last reference to the file.
+    if crate::fdtable::resolve_result(duplicate)?.is_none() {
+        let reason: &str = "cannot resolve duplicate descriptor";
+        ::syslog::warn!("share_file(): {reason} (fd={fd}, duplicate={duplicate})");
+        return Err(Error::new(ErrorCode::BadFile, reason));
+    }
+    Ok(file)
 }
 
 ///
