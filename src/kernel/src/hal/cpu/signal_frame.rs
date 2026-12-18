@@ -51,7 +51,39 @@ pub struct SigFrame {
     pub cpu: SignalCpuContext,
     /// Saved FPU state (`FXSAVE` image) of the interrupted thread.
     pub fpu: [u8; FPU_AREA_SIZE],
+    /// Restart that the saved context performs once it resumes, if the restart keeps a deadline.
+    pub restart: SigFrameRestart,
 }
+
+///
+/// # Description
+///
+/// Restart of an interrupted kernel call that the context saved in a signal frame performs once it
+/// resumes, with the deadline that the restart keeps. Every field is zero when the frame records no
+/// restart.
+///
+/// The fields are ordered so that the record has no padding, which would carry kernel data to user
+/// space.
+///
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SigFrameRestart {
+    /// Non-zero when the frame records a restart.
+    pub valid: u32,
+    /// Number of the restarted kernel call.
+    pub number: u32,
+    /// Raw arguments of the restarted kernel call, in argument-register order.
+    pub args: [u32; 4],
+    /// Nanoseconds component of the deadline that the restart keeps.
+    pub deadline_nanos: u32,
+    /// Reserved, and zero.
+    pub reserved: u32,
+    /// Seconds component of the deadline that the restart keeps.
+    pub deadline_secs: u64,
+}
+
+// `SigFrameRestart` must have no padding: 10 words.
+::static_assert::assert_eq_size!(SigFrameRestart, 40);
 
 ///
 /// # Description
@@ -141,6 +173,7 @@ pub fn build_frame(
         siginfo,
         cpu,
         fpu,
+        restart: SigFrameRestart::default(),
     }
 }
 

@@ -8,21 +8,27 @@ use super::{
 };
 use crate::{
     hal::arch::ContextInformation,
-    pm::process::state::signal::{
-        SignalDisposition,
-        SignalHandler,
+    pm::{
+        process::state::signal::{
+            SignalDisposition,
+            SignalHandler,
+        },
+        KcallRestart,
+        ProcessManager,
     },
 };
 use ::alloc::boxed::Box;
 use ::config::memory_layout::USER_BASE_RAW;
 use ::sys::{
     mm::VirtualAddress,
+    number::KcallNumber,
     pm::{
         ProcessIdentifier,
         SigSet,
         ThreadIdentifier,
         SIGUSR1,
     },
+    time::SystemTime,
 };
 
 /// Undeliverable caught signals must retain both pending sources and undo a suspension's mask.
@@ -84,7 +90,54 @@ fn test_missing_restorer_preserves_signal_and_mask() -> bool {
     true
 }
 
+/// Arms `restart` on the running thread of `manager`, as `sigreturn()` does.
+fn arm_restart(manager: &mut ProcessManager, restart: KcallRestart) {
+    manager
+        .get_running_mut()
+        .running_mut()
+        .thread_state_mut()
+        .set_resumed_restart(Some(restart));
+}
+
+/// The restart that `sigreturn()` arms keeps its deadline for the call that performs it, once. Any
+/// other call discards it, so that a later call identical to the restarted one does not keep it.
+fn test_restart_deadline_bounds_only_its_restart() -> bool {
+    let Some(mut manager) = new_user_process_manager() else {
+        return false;
+    };
+    let Some(deadline) = SystemTime::new(1_234, 567_890) else {
+        error!("failed to create the deadline of the restart");
+        return false;
+    };
+    let pull: u32 = KcallNumber::Pull.into();
+    let args: [u32; 4] = [0x0040_2000, 1, 2, 3];
+    let restart: KcallRestart = KcallRestart::new(pull, args, Some(deadline));
+
+    arm_restart(&mut manager, restart);
+    let restarted: Option<SystemTime> = manager.take_running_thread_restart_deadline(pull, args);
+    let again: Option<SystemTime> = manager.take_running_thread_restart_deadline(pull, args);
+    if restarted != Some(deadline) || again.is_some() {
+        error!(
+            "the restart must keep its deadline once (restarted={restarted:?}, again={again:?})"
+        );
+        return false;
+    }
+
+    arm_restart(&mut manager, restart);
+    let other: Option<SystemTime> =
+        manager.take_running_thread_restart_deadline(pull, [0x0040_3000, 1, 2, 3]);
+    let later: Option<SystemTime> = manager.take_running_thread_restart_deadline(pull, args);
+    if other.is_some() || later.is_some() {
+        error!("only the restarted call may keep the deadline (other={other:?}, later={later:?})");
+        return false;
+    }
+    true
+}
+
 /// Runs asynchronous signal-delivery regressions.
 pub(in crate::pm::process::manager) fn test() -> bool {
-    run_test!(test_missing_restorer_preserves_signal_and_mask)
+    let mut passed: bool = true;
+    passed &= run_test!(test_missing_restorer_preserves_signal_and_mask);
+    passed &= run_test!(test_restart_deadline_bounds_only_its_restart);
+    passed
 }

@@ -27,6 +27,7 @@ use ::sys::{
         ProcessIdentifier,
         ThreadIdentifier,
     },
+    time::SystemTime,
 };
 
 //==================================================================================================
@@ -46,6 +47,9 @@ use ::sys::{
 /// - `caller_pid`: Identifier of the calling process.
 /// - `caller_tid`: Identifier of the calling thread.
 /// - `args_ptr`: User-space pointer to the [`PushArgs`] descriptor.
+/// - `deadline`: On entry, the deadline of the interrupted push that this call restarts, if any,
+///   which a finite timeout keeps instead of resolving again. On return, the deadline that bounds
+///   the push, if any, which a restart of the push keeps.
 ///
 /// # Returns
 ///
@@ -56,6 +60,7 @@ pub fn push(
     caller_pid: ProcessIdentifier,
     caller_tid: ThreadIdentifier,
     args_ptr: u32,
+    deadline: &mut Option<SystemTime>,
 ) -> Result<(), SleepError> {
     // Copy the argument descriptor from user space into kernel space.
     let mut args: PushArgs = PushArgs::zeroed();
@@ -101,7 +106,9 @@ pub fn push(
     })?;
 
     let timeout: super::rendezvous::RendezvousTimeout =
-        super::rendezvous::RendezvousTimeout::resolve(args.timeout).map_err(SleepError::Generic)?;
+        super::rendezvous::RendezvousTimeout::resolve(args.timeout, *deadline)
+            .map_err(SleepError::Generic)?;
+    *deadline = timeout.restart_deadline();
     if (deferred || cancel_deferred)
         && (transfer_len != 0
             || signal_mask_restore.is_some()

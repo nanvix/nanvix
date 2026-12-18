@@ -6,7 +6,8 @@
 /*
  * Tests POSIX semaphores: named semaphores (sem_open(), sem_close(), and sem_unlink()), which the
  * VFS daemon keeps, within a process and across fork(), and sem_trywait(), sem_timedwait(), and
- * sem_getvalue() on named and unnamed semaphores.
+ * sem_getvalue() on named and unnamed semaphores. A sem_timedwait() on a named semaphore must also
+ * time out at its deadline while a periodic signal caught with SA_RESTART keeps restarting it.
  */
 
 //==================================================================================================
@@ -37,6 +38,17 @@
 /* Time that a process sleeps to let another one block, in milliseconds. */
 #define SETTLE_MS 100
 
+/* Timeout of the waits that a periodic signal keeps restarting, in milliseconds. */
+#define RESTART_TIMEOUT_MS 500
+
+/* Time after which the periodic signal stops, so that a wait that each restart extends ends too,
+ * long past its deadline, in milliseconds. */
+#define RESTART_STOP_MS 4000
+
+/* Time by which a wait that a periodic signal keeps restarting may end past its deadline, in
+ * milliseconds. */
+#define RESTART_SLACK_MS 1000
+
 //==================================================================================================
 // Helpers
 //==================================================================================================
@@ -44,11 +56,39 @@
 /* Number of SIGALRM signals caught. */
 static volatile sig_atomic_t alarms = 0;
 
+/* Timer that keeps restarting a wait. */
+static timer_t restarter;
+
+/* Time of CLOCK_MONOTONIC at which `restarter` stops. */
+static struct timespec restarter_stop;
+
 /* Counts a SIGALRM signal. */
 static void on_alarm(int signum)
 {
     (void)signum;
     alarms++;
+}
+
+/* Returns whether the time `now` reached the time `when` of the same clock. */
+static int reached(struct timespec now, struct timespec when)
+{
+    return ((now.tv_sec > when.tv_sec) ||
+            ((now.tv_sec == when.tv_sec) && (now.tv_nsec >= when.tv_nsec)));
+}
+
+/* Counts a SIGALRM signal of `restarter`, and stops `restarter` once `restarter_stop` passed. */
+static void on_restart(int signum)
+{
+    (void)signum;
+    int saved_errno = errno;
+    alarms++;
+    struct timespec now;
+    if ((clock_gettime(CLOCK_MONOTONIC, &now) == 0) && reached(now, restarter_stop)) {
+        struct itimerspec disarm;
+        memset(&disarm, 0, sizeof(disarm));
+        (void)timer_settime(restarter, 0, &disarm, NULL);
+    }
+    errno = saved_errno;
 }
 
 /* Returns the time of `clock` `ms` milliseconds from now. */
@@ -63,6 +103,12 @@ static struct timespec time_after(clockid_t clock, long ms)
         ts.tv_nsec -= 1000000000L;
     }
     return (ts);
+}
+
+/* Returns the time from `start` to `end`, in milliseconds. */
+static long ms_between(struct timespec start, struct timespec end)
+{
+    return (((end.tv_sec - start.tv_sec) * 1000L) + ((end.tv_nsec - start.tv_nsec) / 1000000L));
 }
 
 /* Sleeps for `ms` milliseconds. */
@@ -322,6 +368,70 @@ static void test_timedwait(void)
     fprintf(stderr, "passed\n");
 }
 
+/* Waits for the named semaphore `sem`, which nothing posts, until RESTART_TIMEOUT_MS from now,
+ * while `restarter` interrupts the wait every `period_ns` nanoseconds with a signal caught with
+ * SA_RESTART, and checks that the wait fails at its deadline. */
+static void timedwait_restarted(sem_t *sem, long period_ns)
+{
+    struct itimerspec period;
+    memset(&period, 0, sizeof(period));
+    period.it_value.tv_nsec = period_ns;
+    period.it_interval = period.it_value;
+    struct itimerspec disarm;
+    memset(&disarm, 0, sizeof(disarm));
+
+    alarms = 0;
+    struct timespec start = time_after(CLOCK_MONOTONIC, 0);
+    restarter_stop = time_after(CLOCK_MONOTONIC, RESTART_STOP_MS);
+    struct timespec deadline = time_after(CLOCK_REALTIME, RESTART_TIMEOUT_MS);
+    assert(timer_settime(restarter, 0, &period, NULL) == 0);
+    errno = 0;
+    int result = sem_timedwait(sem, &deadline);
+    int error = errno;
+    struct timespec end = time_after(CLOCK_MONOTONIC, 0);
+    struct timespec now = time_after(CLOCK_REALTIME, 0);
+    assert(timer_settime(restarter, 0, &disarm, NULL) == 0);
+    int caught = alarms;
+    long waited = ms_between(start, end);
+    fprintf(stderr, "(%ld ms, %d signals) ", waited, caught);
+
+    // The wait fails once its deadline passed, and not once the signal stops. The signal
+    // interrupted it more than once, so that a restarted wait was restarted again.
+    assert(result == -1 && error == ETIMEDOUT);
+    assert(reached(now, deadline));
+    assert(waited <= RESTART_TIMEOUT_MS + RESTART_SLACK_MS);
+    assert(caught >= 2);
+}
+
+/* Tests that sem_timedwait() on a named semaphore times out at its deadline while a periodic
+ * signal caught with SA_RESTART keeps interrupting it: each restart keeps the deadline, also when a
+ * signal is due whenever the kernel checks the deadline, as one every millisecond is. */
+static void test_timedwait_restart(void)
+{
+    fprintf(stderr, "testing sem_timedwait() restarted by a periodic signal ... ");
+
+    struct sigaction action, previous;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_restart;
+    action.sa_flags = SA_RESTART;
+    assert(sigemptyset(&action.sa_mask) == 0);
+    assert(sigaction(SIGALRM, &action, &previous) == 0);
+    struct sigevent event;
+    memset(&event, 0, sizeof(event));
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = SIGALRM;
+    assert(timer_create(CLOCK_MONOTONIC, &event, &restarter) == 0);
+
+    sem_t *sem = create("/sem-restart", 0);
+    timedwait_restarted(sem, 100 * 1000000L);
+    timedwait_restarted(sem, 1000000L);
+    assert(timer_delete(restarter) == 0);
+    assert(sigaction(SIGALRM, &previous, NULL) == 0);
+    destroy(sem, "/sem-restart");
+
+    fprintf(stderr, "passed\n");
+}
+
 /* Tests that process exit closes the named semaphores of the process and drops its waits. */
 static void test_exit_cleanup(void)
 {
@@ -396,6 +506,7 @@ int main(int argc, const char *argv[])
     test_fork();
     test_eintr();
     test_timedwait();
+    test_timedwait_restart();
     test_exit_cleanup();
 
     return (0);

@@ -10,7 +10,9 @@ use super::{
     build_frame,
     frame_layout,
     next_blocked,
+    recorded_restart,
     save_area_offset_from_sigreturn_sp,
+    set_restart,
     set_timer_origin,
     validate_and_restore,
     SigFrame,
@@ -19,12 +21,21 @@ use super::{
     RETADDR_SIZE,
     SIGFRAME_MAGIC,
 };
-use crate::hal::arch::x86::mem::gdt::SegmentSelector;
+use crate::{
+    hal::arch::x86::mem::gdt::SegmentSelector,
+    pm::KcallRestart,
+};
 use ::core::mem::{
     size_of,
     size_of_val,
 };
-use ::sys::pm::SI_TIMER;
+use ::sys::{
+    pm::SI_TIMER,
+    time::{
+        SystemTime,
+        NANOSECONDS_PER_SECOND,
+    },
+};
 
 //==================================================================================================
 // Structures
@@ -334,6 +345,48 @@ fn test_timer_origin_fills_siginfo() -> bool {
     true
 }
 
+///
+/// # Description
+///
+/// A frame records the restart that its context performs, with the deadline that the restart
+/// keeps, and reports it back. It records nothing for a restart without a deadline, and a record
+/// whose deadline is invalid counts as none.
+///
+fn test_restart_round_trip() -> bool {
+    let Some(deadline) = SystemTime::new(1_234, 567_890) else {
+        error!("failed to create the deadline of the restart");
+        return false;
+    };
+    let restart: KcallRestart = KcallRestart::new(23, [0x0040_2000, 1, 2, 3], Some(deadline));
+    let mut frame: SigFrame = build_frame(sample_cpu(), 0, sample_fpu(), 14, false);
+    if recorded_restart(&frame).is_some() {
+        error!("a new frame records a restart");
+        return false;
+    }
+    set_restart(&mut frame, restart);
+    let recorded: Option<KcallRestart> = recorded_restart(&frame);
+    if recorded != Some(restart) {
+        error!(
+            "the frame does not report its restart (recorded={recorded:?}, restart={restart:?})"
+        );
+        return false;
+    }
+
+    let mut untimed: SigFrame = build_frame(sample_cpu(), 0, sample_fpu(), 14, false);
+    set_restart(&mut untimed, KcallRestart::new(23, [0x0040_2000, 1, 2, 3], None));
+    if recorded_restart(&untimed).is_some() {
+        error!("the frame records a restart without a deadline");
+        return false;
+    }
+
+    frame.restart.deadline_nanos = NANOSECONDS_PER_SECOND;
+    if recorded_restart(&frame).is_some() {
+        error!("the frame reports a restart whose deadline is invalid");
+        return false;
+    }
+    true
+}
+
 //==================================================================================================
 // Test Runner
 //==================================================================================================
@@ -358,5 +411,6 @@ pub fn test() -> bool {
     passed &= test_validate_rejects_bad_magic();
     passed &= test_validate_sanitizes_privileged_state();
     passed &= test_timer_origin_fills_siginfo();
+    passed &= test_restart_round_trip();
     passed
 }
