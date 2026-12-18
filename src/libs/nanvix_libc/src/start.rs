@@ -291,6 +291,12 @@ pub unsafe extern "C" fn __nanvix_libc_start_main(argp: *mut c_char, envp: *mut 
         ::libc_stdio::fflush::flush_at_exit();
     }
 
+    // The shared mappings of files are unmapped as the process exits, so their changes, including
+    // those of the handlers and destructors above, are written back before the heap is torn down,
+    // once the streams are flushed, as `exit()` does in `_exit()`. Signals stay blocked from then
+    // on.
+    ::syscall::sys::mman::sync_shared_mappings_at_exit();
+
     // Tear down the runtime.  `argv` / `env` are leaked above (see the
     // comment at their declaration) so no Vec destructors run here
     // that would touch the heap after `runtime_cleanup` releases it.

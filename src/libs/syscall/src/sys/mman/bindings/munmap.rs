@@ -48,6 +48,8 @@ use ::syslog::trace_syscall;
 ///
 /// - Only pages that `mmap()` mapped are unmapped, and the range must lie in the region where
 ///   `mmap()` places mappings.
+/// - The bytes of shared mappings of files that the process changed are written back to their files
+///   first, and a failure to write them back is not reported.
 ///
 #[unsafe(no_mangle)]
 #[trace_syscall]

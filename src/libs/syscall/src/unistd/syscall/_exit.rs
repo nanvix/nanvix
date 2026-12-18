@@ -26,5 +26,8 @@ use ::sys::error::Error;
 /// instead.
 ///
 pub fn _exit(status: i32) -> Result<!, Error> {
+    // The shared mappings of files are unmapped as the process exits, so their changes are written
+    // back first.
+    crate::sys::mman::sync_shared_mappings_at_exit();
     ::sys::kcall::pm::__kcall_exit(status)?;
 }
