@@ -18,6 +18,7 @@ use crate::{
         Address,
         MmioRegionInfo,
         VirtualAddress,
+        MEMORY_MAP_SHARED,
     },
     number::KcallNumber,
     pm::ProcessIdentifier,
@@ -33,6 +34,30 @@ fn split_tag(tag: u64) -> (u32, u32) {
     (lower, upper)
 }
 
+/// Issues the `MemoryMap` kernel call with an encoded access argument.
+fn mmap(
+    pid: ProcessIdentifier,
+    vaddr: VirtualAddress,
+    npages: usize,
+    access: u32,
+) -> Result<(), Error> {
+    let npages_u32: u32 = u32::try_from(npages)
+        .map_err(|_| Error::new(ErrorCode::InvalidArgument, "npages exceeds u32 range"))?;
+    let result: i64 = kcall4!(
+        KcallNumber::MemoryMap.into(),
+        pid.try_into()?,
+        vaddr.into_raw_value() as u32,
+        npages_u32,
+        access
+    );
+
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(Error::new(ErrorCode::try_from(result)?, "failed to mmap()"))
+    }
+}
+
 //==================================================================================================
 // Map Memory Pages
 //==================================================================================================
@@ -44,21 +69,42 @@ pub fn __kcall_mmap(
     npages: usize,
     access: AccessPermission,
 ) -> Result<(), Error> {
-    let npages_u32: u32 = u32::try_from(npages)
-        .map_err(|_| Error::new(ErrorCode::InvalidArgument, "npages exceeds u32 range"))?;
-    let result: i64 = kcall4!(
-        KcallNumber::MemoryMap.into(),
-        pid.try_into()?,
-        vaddr.into_raw_value() as u32,
-        npages_u32,
-        access.into()
-    );
+    mmap(pid, vaddr, npages, access.into())
+}
 
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(Error::new(ErrorCode::try_from(result)?, "failed to mmap()"))
-    }
+//==================================================================================================
+// Map Shared Memory Pages
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Maps zeroed pages, as [`__kcall_mmap`] does, but shared ones: the pages stay shared with the
+/// children of `fork()` of the target process, instead of becoming copy-on-write, also when their
+/// protection changes, so that a write to one of them is visible at once to every process that maps
+/// it. Each process that maps a shared page releases it when it unmaps it, exits, or replaces its
+/// image, and the frame of the page is freed once no process maps it.
+///
+/// # Parameters
+///
+/// - `pid`: Identifier of the target process.
+/// - `vaddr`: Page-aligned virtual address of the first page.
+/// - `npages`: Number of pages to map.
+/// - `access`: Access permissions of the pages.
+///
+/// # Returns
+///
+/// Upon success, empty is returned. Upon failure, an error is returned instead, and no page is
+/// mapped.
+///
+#[unsafe(no_mangle)]
+pub fn __kcall_mmap_shared(
+    pid: ProcessIdentifier,
+    vaddr: VirtualAddress,
+    npages: usize,
+    access: AccessPermission,
+) -> Result<(), Error> {
+    mmap(pid, vaddr, npages, u32::from(access) | MEMORY_MAP_SHARED)
 }
 
 //==================================================================================================

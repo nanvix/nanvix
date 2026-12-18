@@ -4480,6 +4480,7 @@ impl ProcessManager {
     /// - `vaddr`: Page-aligned base virtual address to map.
     /// - `npages`: Number of pages to map.
     /// - `access`: Access permissions for the mapped pages.
+    /// - `shared`: Whether the pages are shared (see [`Vmem::map_shared`]) rather than private.
     ///
     /// # Returns
     ///
@@ -4492,10 +4493,15 @@ impl ProcessManager {
         vaddr: PageAligned<VirtualAddress>,
         npages: usize,
         access: AccessPermission,
+        shared: bool,
     ) -> Result<(), Error> {
         let mut process: ProcessRefMut = self.find_process_mut(pid)?;
         let vmem: &mut Vmem = process.state_mut().vmem_mut();
-        mm.alloc_upages_contiguous(vmem, vaddr, access, true, npages)
+        if shared {
+            mm.alloc_shared_upages(vmem, vaddr, access, npages)
+        } else {
+            mm.alloc_upages_contiguous(vmem, vaddr, access, true, npages)
+        }
     }
 
     pub fn munmap(
@@ -4949,7 +4955,7 @@ impl ProcessManager {
         let vaddr: PageAligned<VirtualAddress> = PageAligned::from_raw_value(page_addr)?;
         let pid: ProcessIdentifier = self.get_pid();
         debug!("demand-paging stack page (pid={pid:?}, vaddr={vaddr:?})");
-        self.mmap(mm, pid, vaddr, 1, AccessPermission::RDWR)?;
+        self.mmap(mm, pid, vaddr, 1, AccessPermission::RDWR, false)?;
 
         Ok(true)
     }

@@ -22,6 +22,7 @@ use ::sys::{
         Error,
         ErrorCode,
     },
+    mm::MEMORY_MAP_SHARED,
     pm::{
         Capability,
         ProcessIdentifier,
@@ -39,8 +40,9 @@ fn do_mmap(
     vaddr: PageAligned<VirtualAddress>,
     npages: usize,
     access: AccessPermission,
+    shared: bool,
 ) -> Result<(), Error> {
-    pm.mmap(mm, pid, vaddr, npages, access)
+    pm.mmap(mm, pid, vaddr, npages, access, shared)
 }
 
 ///
@@ -54,7 +56,7 @@ fn do_mmap(
 /// - `arg0`: Target process identifier.
 /// - `arg1`: Virtual address to map.
 /// - `arg2`: Number of pages to map.
-/// - `arg3`: Access permission.
+/// - `arg3`: Access permission, with [`MEMORY_MAP_SHARED`] set to map shared pages.
 ///
 /// # Returns
 ///
@@ -85,7 +87,9 @@ pub fn mmap(
         Err(e) => return KcallResult::Error(e.code.into()),
     };
     let npages: usize = arg2 as usize;
-    let access: AccessPermission = match AccessPermission::try_from(arg3) {
+    // The shared flag lies above the access permissions, which reject any other bit.
+    let shared: bool = (arg3 & MEMORY_MAP_SHARED) != 0;
+    let access: AccessPermission = match AccessPermission::try_from(arg3 & !MEMORY_MAP_SHARED) {
         Ok(access) => access,
         Err(e) => return KcallResult::Error(e.code.into()),
     };
@@ -136,7 +140,7 @@ pub fn mmap(
         }
     }
 
-    match do_mmap(pm, mm, pid, vaddr, npages, access) {
+    match do_mmap(pm, mm, pid, vaddr, npages, access, shared) {
         Ok(_) => KcallResult::ok(),
         Err(e) => KcallResult::Error(e.code.into()),
     }

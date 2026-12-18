@@ -545,6 +545,12 @@ pub fn hold_frames_below_run(count: usize) -> Result<Vec<UserFrameRange>, Error>
     Ok(held)
 }
 
+/// Returns the number of free frames, so that tests of other subsystems can check that they leak
+/// none.
+pub fn free_frames() -> usize {
+    frame::free_count()
+}
+
 /// Runs all user-frame physical memory tests.
 pub fn test() -> bool {
     let mut passed: bool = true;

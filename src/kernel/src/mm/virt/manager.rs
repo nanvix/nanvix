@@ -84,8 +84,9 @@ const ORDER: Ordering = Ordering::Relaxed;
 const LINK_CHUNK: usize = 32;
 
 /// Snapshot entry for one parent user mapping consumed by
-/// [`VirtMemoryManager::link_user_pages`].
-type LinkUserMapping = (PageAligned<VirtualAddress>, FrameAddress, bool, bool);
+/// [`VirtMemoryManager::link_user_pages`]: its address and frame, and whether it is logically
+/// writable, copy-on-write in the parent, and shared.
+type LinkUserMapping = (PageAligned<VirtualAddress>, FrameAddress, bool, bool, bool);
 
 /// Uninitialized slot in a link snapshot chunk.
 type LinkUserMappingSlot = MaybeUninit<LinkUserMapping>;
@@ -271,6 +272,10 @@ impl VirtMemoryManager {
     /// copy-on-write bit set: a write to them must continue to fault as a regular
     /// protection fault.
     ///
+    /// Shared mappings (see [`Vmem::map_shared`]) stay shared: the child maps the same frame
+    /// with the same access permissions and the shared mark, and neither `parent` nor `child`
+    /// is marked copy-on-write, so that each one sees the writes of the other.
+    ///
     /// # Parameters
     ///
     /// - `parent`: Virtual memory space whose user mappings should be shared.
@@ -330,7 +335,7 @@ impl VirtMemoryManager {
                     // already-CoW parent (mark_cow requires a writable PTE).
                     let parent_cow: bool = pte.is_cow();
                     let writable: bool = pte.flags().is_writable() || parent_cow;
-                    buf[count].write((vaddr, frame, writable, parent_cow));
+                    buf[count].write((vaddr, frame, writable, parent_cow, pte.is_shared()));
                     count += 1;
                 }
                 Ok(())
@@ -342,10 +347,11 @@ impl VirtMemoryManager {
 
             for slot in buf.iter().take(count) {
                 // SAFETY: `slot` was written above for indices < count.
-                let (vaddr, frame, writable, parent_cow) = unsafe { slot.assume_init_read() };
-                if let Err(e) =
-                    Self::link_one_user_page(parent, child, vaddr, frame, writable, parent_cow)
-                {
+                let (vaddr, frame, writable, parent_cow, shared) =
+                    unsafe { slot.assume_init_read() };
+                if let Err(e) = Self::link_one_user_page(
+                    parent, child, vaddr, frame, writable, parent_cow, shared,
+                ) {
                     Self::rollback_linked_pages(parent, child);
                     return Err(e);
                 }
@@ -359,7 +365,8 @@ impl VirtMemoryManager {
         Ok(())
     }
 
-    /// Links a single user page from `parent` into `child` with copy-on-write semantics.
+    /// Links a single user page from `parent` into `child` with copy-on-write semantics, or
+    /// as a shared page if it is `shared`.
     ///
     /// On failure the caller is expected to invoke [`Self::rollback_linked_pages`] to
     /// undo any prior fully-linked iterations; this helper itself leaves no partial
@@ -371,6 +378,7 @@ impl VirtMemoryManager {
         frame: FrameAddress,
         writable: bool,
         parent_cow: bool,
+        shared: bool,
     ) -> Result<(), Error> {
         // Wrap the parent's already-owned frame in a [`ManuallyDrop`] handle so that
         // we can call [`UserFrame::share`] on it without risking a spurious decrement
@@ -390,6 +398,12 @@ impl VirtMemoryManager {
         } else {
             AccessPermission::RDONLY
         };
+        // A shared page is never copy-on-write, so `writable` is the access permission of the
+        // parent, which the child keeps, and neither side is marked. If `map_shared` fails it
+        // releases the refcount just acquired by `share`.
+        if shared {
+            return child.map_shared(child_handle, vaddr, access);
+        }
         child.map(child_handle, vaddr, access)?;
 
         if writable {
@@ -810,6 +824,41 @@ impl VirtMemoryManager {
             frames.clear()?;
         }
         vmem.map_range(frames, vaddr, access)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Allocates, clears, and maps shared user pages into a virtual address space, as
+    /// [`Self::alloc_upages_contiguous`] does private ones. The pages stay shared with the address
+    /// spaces into which [`Self::link_user_pages`] links them (see [`Vmem::map_shared`]).
+    ///
+    /// # Parameters
+    ///
+    /// - `vmem`: Virtual memory space where pages are mapped.
+    /// - `vaddr`: Starting virtual address for the mapping.
+    /// - `access`: Access permissions for the mapped pages.
+    /// - `nframes`: Number of pages to allocate.
+    ///
+    /// # Return Values
+    ///
+    /// Upon success, `Ok(())` is returned. Upon failure, all successfully mapped pages are rolled
+    /// back and an error is returned instead.
+    ///
+    pub fn alloc_shared_upages(
+        &mut self,
+        vmem: &mut Vmem,
+        vaddr: PageAligned<VirtualAddress>,
+        access: AccessPermission,
+        nframes: usize,
+    ) -> Result<(), Error> {
+        self.alloc_upages_contiguous(vmem, vaddr, access, true, nframes)?;
+        // The frames were just allocated, so no other page maps them.
+        if let Err(error) = vmem.mark_user_pages_shared(vaddr, nframes) {
+            vmem.unmap_range(vaddr, nframes);
+            return Err(error);
+        }
+        Ok(())
     }
 
     ///
