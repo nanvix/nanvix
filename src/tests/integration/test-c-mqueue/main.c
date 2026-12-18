@@ -6,7 +6,9 @@
 /*
  * Tests POSIX message queues, which the VFS daemon keeps: mq_open(), mq_close(), mq_unlink(),
  * mq_send(), mq_receive(), mq_timedsend(), mq_timedreceive(), mq_getattr(), and mq_setattr(),
- * within a process and across fork().
+ * within a process and across fork(). An mq_timedsend() on a full queue and an mq_timedreceive() on
+ * an empty one must also time out at their deadlines while a periodic signal caught with SA_RESTART
+ * keeps restarting them. The calls must accept arguments that a caller leaves partly uninitialized.
  */
 
 //==================================================================================================
@@ -45,6 +47,17 @@
 /* Time that a process sleeps to let another one block, in milliseconds. */
 #define SETTLE_MS 100
 
+/* Timeout of the calls that a periodic signal keeps restarting, in milliseconds. */
+#define RESTART_TIMEOUT_MS 500
+
+/* Time after which the periodic signal stops, so that a call that each restart extends ends too,
+ * long past its deadline, in milliseconds. */
+#define RESTART_STOP_MS 4000
+
+/* Time by which a call that a periodic signal keeps restarting may end past its deadline, in
+ * milliseconds. */
+#define RESTART_SLACK_MS 1000
+
 //==================================================================================================
 // Helpers
 //==================================================================================================
@@ -55,11 +68,39 @@ static char buffer[DEFAULT_MESSAGE_SIZE];
 /* Number of SIGALRM signals caught. */
 static volatile sig_atomic_t alarms = 0;
 
+/* Timer that keeps restarting a call. */
+static timer_t restarter;
+
+/* Time of CLOCK_MONOTONIC at which `restarter` stops. */
+static struct timespec restarter_stop;
+
 /* Counts a SIGALRM signal. */
 static void on_alarm(int signum)
 {
     (void)signum;
     alarms++;
+}
+
+/* Returns whether the time `now` reached the time `when` of the same clock. */
+static int reached(struct timespec now, struct timespec when)
+{
+    return ((now.tv_sec > when.tv_sec) ||
+            ((now.tv_sec == when.tv_sec) && (now.tv_nsec >= when.tv_nsec)));
+}
+
+/* Counts a SIGALRM signal of `restarter`, and stops `restarter` once `restarter_stop` passed. */
+static void on_restart(int signum)
+{
+    (void)signum;
+    int saved_errno = errno;
+    alarms++;
+    struct timespec now;
+    if ((clock_gettime(CLOCK_MONOTONIC, &now) == 0) && reached(now, restarter_stop)) {
+        struct itimerspec disarm;
+        memset(&disarm, 0, sizeof(disarm));
+        (void)timer_settime(restarter, 0, &disarm, NULL);
+    }
+    errno = saved_errno;
 }
 
 /* Returns the time of `clock` `ms` milliseconds from now. */
@@ -349,6 +390,50 @@ static void test_nonblock(void)
     fprintf(stderr, "passed\n");
 }
 
+/* Tests that the calls read only the members of their arguments that they use, and never read their
+ * output storage, which C callers may leave uninitialized. */
+static void test_uninitialized(void)
+{
+    fprintf(stderr, "testing message queues with uninitialized storage ... ");
+
+    // mq_open() reads only the maximum number of messages and their maximum size.
+    struct mq_attr attr;
+    attr.mq_maxmsg = MAX_MESSAGES;
+    attr.mq_msgsize = MESSAGE_SIZE;
+    mqd_t mq = mq_open("/mq-uninit", O_CREAT | O_EXCL | O_RDWR, 0600, &attr);
+    assert(mq != (mqd_t)-1);
+    assert_attributes(mq, 0, 0);
+
+    // A structure travels with its padding, into a buffer and a priority left uninitialized.
+    struct padded {
+        char tag;
+        int value;
+        short count;
+    } sent, received;
+    sent.tag = 't';
+    sent.value = 0x12345678;
+    sent.count = -42;
+    assert(mq_send(mq, (const char *)&sent, sizeof(sent), 7) == 0);
+    char storage[MESSAGE_SIZE];
+    unsigned priority;
+    assert(mq_receive(mq, storage, sizeof(storage), &priority) == (ssize_t)sizeof(sent));
+    memcpy(&received, storage, sizeof(received));
+    assert((priority == 7) && (received.tag == sent.tag));
+    assert((received.value == sent.value) && (received.count == sent.count));
+
+    // mq_setattr() reads only the flags, and stores all the attributes before the call.
+    struct mq_attr nonblock;
+    nonblock.mq_flags = O_NONBLOCK;
+    struct mq_attr old;
+    assert(mq_setattr(mq, &nonblock, &old) == 0);
+    assert((old.mq_flags == 0) && (old.mq_curmsgs == 0));
+    assert((old.mq_maxmsg == MAX_MESSAGES) && (old.mq_msgsize == MESSAGE_SIZE));
+    assert_attributes(mq, O_NONBLOCK, 0);
+    destroy(mq, "/mq-uninit");
+
+    fprintf(stderr, "passed\n");
+}
+
 /* Tests that a child inherits the descriptors of its parent, which refer to the same descriptions,
  * and that each process ends a blocking call of the other. */
 static void test_fork(void)
@@ -495,6 +580,82 @@ static void test_timed(void)
     fprintf(stderr, "passed\n");
 }
 
+/* Calls mq_timedsend() on `mq` if `send`, or mq_timedreceive() otherwise, which must wait, until
+ * RESTART_TIMEOUT_MS from now, while `restarter` interrupts the call every `period_ns` nanoseconds
+ * with a signal caught with SA_RESTART, and checks that the call fails at its deadline. */
+static void timed_restarted(mqd_t mq, int send, long period_ns)
+{
+    struct itimerspec period;
+    memset(&period, 0, sizeof(period));
+    period.it_value.tv_nsec = period_ns;
+    period.it_interval = period.it_value;
+    struct itimerspec disarm;
+    memset(&disarm, 0, sizeof(disarm));
+
+    alarms = 0;
+    struct timespec start = time_after(CLOCK_MONOTONIC, 0);
+    restarter_stop = time_after(CLOCK_MONOTONIC, RESTART_STOP_MS);
+    struct timespec deadline = time_after(CLOCK_REALTIME, RESTART_TIMEOUT_MS);
+    assert(timer_settime(restarter, 0, &period, NULL) == 0);
+    errno = 0;
+    ssize_t result = send ? mq_timedsend(mq, "late", 4, 1, &deadline)
+                          : mq_timedreceive(mq, buffer, sizeof(buffer), NULL, &deadline);
+    int error = errno;
+    long waited = elapsed_ms(&start);
+    struct timespec now = time_after(CLOCK_REALTIME, 0);
+    assert(timer_settime(restarter, 0, &disarm, NULL) == 0);
+    int caught = alarms;
+    fprintf(stderr, "(%ld ms, %d signals) ", waited, caught);
+
+    // The call fails once its deadline passed, and not once the signal stops. The signal
+    // interrupted it more than once, so that a restarted call was restarted again.
+    assert(result == -1 && error == ETIMEDOUT);
+    assert(reached(now, deadline));
+    assert(waited <= RESTART_TIMEOUT_MS + RESTART_SLACK_MS);
+    assert(caught >= 2);
+}
+
+/* Tests that mq_timedreceive() on an empty queue and mq_timedsend() on a full one time out at their
+ * deadlines while a periodic signal caught with SA_RESTART keeps interrupting them: each restart
+ * keeps the deadline, also when a signal is due whenever the kernel checks the deadline, as one
+ * every millisecond is. */
+static void test_timed_restart(void)
+{
+    fprintf(stderr, "testing mq_timedsend()/mq_timedreceive() restarted by a periodic signal ... ");
+
+    struct sigaction action, previous;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_restart;
+    action.sa_flags = SA_RESTART;
+    assert(sigemptyset(&action.sa_mask) == 0);
+    assert(sigaction(SIGALRM, &action, &previous) == 0);
+    struct sigevent event;
+    memset(&event, 0, sizeof(event));
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = SIGALRM;
+    assert(timer_create(CLOCK_MONOTONIC, &event, &restarter) == 0);
+
+    mqd_t mq = create("/mq-restart", O_RDWR);
+    timed_restarted(mq, 0, 100 * 1000000L);
+    timed_restarted(mq, 0, 1000000L);
+    for (int i = 0; i < MAX_MESSAGES; i++) {
+        send_text(mq, "full", 0);
+    }
+    timed_restarted(mq, 1, 100 * 1000000L);
+    timed_restarted(mq, 1, 1000000L);
+    assert(timer_delete(restarter) == 0);
+    assert(sigaction(SIGALRM, &previous, NULL) == 0);
+
+    // The sends that timed out added no message, also once the queue had room again.
+    for (int i = 0; i < MAX_MESSAGES; i++) {
+        expect_text(mq, "full", 0);
+    }
+    assert_attributes(mq, 0, 0);
+    destroy(mq, "/mq-restart");
+
+    fprintf(stderr, "passed\n");
+}
+
 /* Tests that process exit closes the descriptors of the process and drops its waits. */
 static void test_exit_cleanup(void)
 {
@@ -574,9 +735,11 @@ int main(int argc, const char *argv[])
     test_invalid_arguments();
     test_priorities();
     test_nonblock();
+    test_uninitialized();
     test_fork();
     test_eintr();
     test_timed();
+    test_timed_restart();
     test_exit_cleanup();
 
     return (0);
