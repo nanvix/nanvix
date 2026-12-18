@@ -2470,7 +2470,6 @@ name = "proc"
 version = "0.24.353"
 dependencies = [
  "config",
- "log",
  "static_assert",
  "sys",
  "syslog",

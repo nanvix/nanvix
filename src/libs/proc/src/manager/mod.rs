@@ -11,7 +11,10 @@ mod runtime;
 // Exports
 //==================================================================================================
 
-pub(crate) use self::runtime::Runtime;
+pub(crate) use self::runtime::{
+    LogLevel,
+    Runtime,
+};
 
 //==================================================================================================
 // Imports
@@ -78,6 +81,38 @@ use ::sys::{
         SIGTTOU,
     },
 };
+
+//==================================================================================================
+// Macros
+//==================================================================================================
+
+/// Reports a debug diagnostic through a runtime.
+macro_rules! log_debug {
+    ($runtime:expr, $($arg:tt)+) => {
+        $runtime.log(LogLevel::Debug, ::core::format_args!($($arg)+))
+    };
+}
+
+/// Reports an informational diagnostic through a runtime.
+macro_rules! log_info {
+    ($runtime:expr, $($arg:tt)+) => {
+        $runtime.log(LogLevel::Info, ::core::format_args!($($arg)+))
+    };
+}
+
+/// Reports a warning through a runtime.
+macro_rules! log_warn {
+    ($runtime:expr, $($arg:tt)+) => {
+        $runtime.log(LogLevel::Warn, ::core::format_args!($($arg)+))
+    };
+}
+
+/// Reports an error through a runtime.
+macro_rules! log_error {
+    ($runtime:expr, $($arg:tt)+) => {
+        $runtime.log(LogLevel::Error, ::core::format_args!($($arg)+))
+    };
+}
 
 //==================================================================================================
 // Structures
@@ -307,11 +342,14 @@ struct BlockedWaiter {
 
 /// Parses and authenticates a process or thread lifecycle message published by the kernel. Returns
 /// `None` when the message carries no lifecycle event, so that callers fall through to their own
-/// handling.
-fn parse_lifecycle_message(message: &Message) -> Result<Option<LifecycleMessage>, Error> {
+/// handling. A forged message is reported through `runtime`.
+fn parse_lifecycle_message(
+    runtime: &impl Runtime,
+    message: &Message,
+) -> Result<Option<LifecycleMessage>, Error> {
     match message.message_type {
         MessageType::ProcessCreationEvent => {
-            authenticate_lifecycle_message(message)?;
+            authenticate_lifecycle_message(runtime, message)?;
             let raw_info: [u8; ::core::mem::size_of::<ProcessCreationInfo>()] =
                 lifecycle_payload(message, "invalid process creation event payload")?;
             Ok(Some(LifecycleMessage::ProcessCreation(ProcessCreationInfo::from_ne_bytes(
@@ -319,7 +357,7 @@ fn parse_lifecycle_message(message: &Message) -> Result<Option<LifecycleMessage>
             ))))
         },
         MessageType::ProcessTerminationEvent => {
-            authenticate_lifecycle_message(message)?;
+            authenticate_lifecycle_message(runtime, message)?;
             let raw_info: [u8; ::core::mem::size_of::<ProcessTerminationInfo>()] =
                 lifecycle_payload(message, "invalid process termination event payload")?;
             Ok(Some(LifecycleMessage::ProcessTermination(ProcessTerminationInfo::from_ne_bytes(
@@ -327,7 +365,7 @@ fn parse_lifecycle_message(message: &Message) -> Result<Option<LifecycleMessage>
             ))))
         },
         MessageType::ThreadTerminationEvent => {
-            authenticate_lifecycle_message(message)?;
+            authenticate_lifecycle_message(runtime, message)?;
             let raw_info: [u8; ::core::mem::size_of::<ThreadTerminationInfo>()] =
                 lifecycle_payload(message, "invalid thread termination event payload")?;
             Ok(Some(LifecycleMessage::ThreadTermination(ThreadTerminationInfo::from_ne_bytes(
@@ -340,11 +378,11 @@ fn parse_lifecycle_message(message: &Message) -> Result<Option<LifecycleMessage>
 
 /// Rejects a lifecycle message that the kernel did not stamp as its own. Local IPC stamps the real
 /// sender, so a user process that selects a lifecycle message type cannot impersonate the kernel.
-fn authenticate_lifecycle_message(message: &Message) -> Result<(), Error> {
+fn authenticate_lifecycle_message(runtime: &impl Runtime, message: &Message) -> Result<(), Error> {
     let source: MessageSender = message.source;
     if source != MessageSender::KERNEL {
         let reason: &str = "lifecycle message did not originate from kernel";
-        ::syslog::warn!("authenticate_lifecycle_message(): {reason} (source={source:?})");
+        log_warn!(runtime, "authenticate_lifecycle_message(): {reason} (source={source:?})");
         return Err(Error::new(ErrorCode::PermissionDenied, reason));
     }
 
@@ -371,7 +409,8 @@ fn lifecycle_payload<const N: usize>(
 ///
 /// Process-management core of the process manager daemon. It owns the process records, the pending
 /// requests and their identifiers, and the wait queues, and decides every state transition. It
-/// requests every message send, signal post, and CPU time addition from its runtime.
+/// requests every message send, signal post, and CPU time addition from its runtime, and reports
+/// its diagnostics through it, so it makes no kernel call and logs nothing itself.
 ///
 pub(crate) struct ProcessManager<R> {
     /// Runtime that carries out the side effects of state transitions.
@@ -457,21 +496,25 @@ impl<R: Runtime> ProcessManager<R> {
     /// Handles a message received in normal operation. Returns the exit status that shuts the
     /// system down, or `None` to keep serving requests.
     pub(crate) fn handle_message(&mut self, message: Message) -> Option<i32> {
-        ::syslog::info!("received message from={:?}", { message.source });
+        log_info!(self.runtime, "received message from={:?}", { message.source });
 
-        match parse_lifecycle_message(&message) {
+        match parse_lifecycle_message(&self.runtime, &message) {
             Ok(Some(lifecycle)) => {
                 return match self.handle_lifecycle_message(lifecycle) {
                     Ok(status) => status,
                     Err(e) => {
-                        ::syslog::error!("failed to handle lifecycle message (error={:?})", e);
+                        log_error!(
+                            self.runtime,
+                            "failed to handle lifecycle message (error={:?})",
+                            e
+                        );
                         None
                     },
                 };
             },
             Ok(None) => {},
             Err(e) => {
-                ::syslog::error!("failed to parse lifecycle message (error={:?})", e);
+                log_error!(self.runtime, "failed to parse lifecycle message (error={:?})", e);
                 return None;
             },
         }
@@ -479,28 +522,32 @@ impl<R: Runtime> ProcessManager<R> {
         match message.message_type {
             MessageType::Ipc => {
                 if let Err(e) = self.handle_ipc_message(message) {
-                    ::syslog::error!("failed to handle IPC message (error={:?})", e);
+                    log_error!(self.runtime, "failed to handle IPC message (error={:?})", e);
                 }
             },
             // These types are not addressed to the process manager, but the kernel posts any
             // non-IKC type that a sender selects. Ignored rather than asserted, so that a forged
             // message cannot take the process manager down.
             MessageType::Exception | MessageType::Interrupt | MessageType::Ikc => {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "received unexpected {:?} message, ignoring (source={:?})",
                     { message.message_type },
                     { message.source }
                 );
             },
             MessageType::PullResponse => {
-                ::syslog::error!("received unexpected pull response, ignoring");
+                log_error!(self.runtime, "received unexpected pull response, ignoring");
             },
             // Consumed by the lifecycle parser above. Ignored rather than asserted, so that a
             // regression in the parser cannot take the process manager down.
             MessageType::ProcessTerminationEvent
             | MessageType::ProcessCreationEvent
             | MessageType::ThreadTerminationEvent => {
-                ::syslog::error!("lifecycle message escaped the lifecycle parser, ignoring");
+                log_error!(
+                    self.runtime,
+                    "lifecycle message escaped the lifecycle parser, ignoring"
+                );
             },
         }
 
@@ -534,7 +581,8 @@ impl<R: Runtime> ProcessManager<R> {
         let child: ProcessIdentifier = info.pid;
         let parent: ProcessIdentifier = info.parent;
 
-        ::syslog::info!(
+        log_info!(
+            self.runtime,
             "process created (child={:?}, parent={:?}, role={:?})",
             child,
             parent,
@@ -548,7 +596,7 @@ impl<R: Runtime> ProcessManager<R> {
         // when the boot workload never signs up. Only the first init process is recorded; it is
         // cleared when that process terminates (which also triggers system shutdown).
         if info.role == ProcessRole::Init && self.init_proc.is_none() {
-            ::syslog::info!("recording init process (pid={:?})", child);
+            log_info!(self.runtime, "recording init process (pid={:?})", child);
             self.init_proc = Some(child);
             self.controlling_terminal = ControllingTerminal::Assigned {
                 session: child,
@@ -610,7 +658,8 @@ impl<R: Runtime> ProcessManager<R> {
             if pending.parent != parent {
                 // Forged waiter: drop it without acknowledging.
                 self.pending_fork_syncs.swap_remove(pos);
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "dropping forged fork-sync (waiter={:?}, child={:?}, real_parent={:?})",
                     pending.parent,
                     child,
@@ -636,7 +685,8 @@ impl<R: Runtime> ProcessManager<R> {
                 // aborts in both parent and child instead of deadlocking forever on a snapshot that
                 // was never taken.
                 self.pending_fork_syncs.swap_remove(pos);
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "fork-clone not dispatched, failing fork-sync waiter (parent={:?}, child={:?})",
                     pending.parent,
                     child
@@ -665,7 +715,8 @@ impl<R: Runtime> ProcessManager<R> {
         let pid: ProcessIdentifier = info.pid;
         let status: i32 = info.status.as_u32() as i32;
 
-        ::syslog::info!(
+        log_info!(
+            self.runtime,
             "process terminated (pid={:?}, parent={:?}, role={:?}, status={:?})",
             pid,
             info.parent,
@@ -676,7 +727,12 @@ impl<R: Runtime> ProcessManager<R> {
         match info.role {
             // The init process terminated — initiate shutdown and propagate its exit status.
             ProcessRole::Init => {
-                ::syslog::info!("init process terminated (pid={:?}, status={:?})", pid, status);
+                log_info!(
+                    self.runtime,
+                    "init process terminated (pid={:?}, status={:?})",
+                    pid,
+                    status
+                );
                 self.cleanup_terminated(pid);
                 self.processes.remove(&pid);
                 self.clear_foreground_pgrp_if_empty();
@@ -687,12 +743,18 @@ impl<R: Runtime> ProcessManager<R> {
             // A daemon terminated — deregister it. A non-zero status means the daemon crashed,
             // which triggers a system-wide shutdown.
             ProcessRole::Daemon => {
-                ::syslog::info!("deregistering daemon (pid={:?}, status={:?})", pid, status);
+                log_info!(
+                    self.runtime,
+                    "deregistering daemon (pid={:?}, status={:?})",
+                    pid,
+                    status
+                );
                 self.cleanup_terminated(pid);
                 self.processes.remove(&pid);
                 self.clear_foreground_pgrp_if_empty();
                 if status != 0 {
-                    ::syslog::error!(
+                    log_error!(
+                        self.runtime,
                         "critical daemon (pid={:?}) terminated with non-zero status {} — \
                          triggering shutdown",
                         pid,
@@ -739,7 +801,8 @@ impl<R: Runtime> ProcessManager<R> {
 
         let removed: usize = blocked_before - self.blocked.len();
         if removed > 0 {
-            ::syslog::debug!(
+            log_debug!(
+                self.runtime,
                 "cleaned terminated thread waiters (pid={:?}, tid={:?}, removed={})",
                 pid,
                 tid,
@@ -1059,7 +1122,8 @@ impl<R: Runtime> ProcessManager<R> {
                 Ok(()) => {},
                 Err(error) if error.code == ErrorCode::NoSuchEntry => {
                     self.blocked.swap_remove(index);
-                    ::syslog::warn!(
+                    log_warn!(
+                        self.runtime,
                         "dropping unreachable wait request (waiter={:?}, tid={:?}, request_id={})",
                         waiter_pid,
                         response_context.receiver.tid,
@@ -1108,7 +1172,8 @@ impl<R: Runtime> ProcessManager<R> {
             // The waiter has already been dequeued, so an unreachable requesting thread must not
             // abort the resolution of the remaining waiters.
             if let Err(error) = waiter.response_context.send(&self.runtime, reply) {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "failed to answer ineligible wait request (waiter={:?}, tid={:?}, \
                      request_id={}, error={:?})",
                     waiter.waiter,
@@ -1129,7 +1194,8 @@ impl<R: Runtime> ProcessManager<R> {
     /// cannot be delivered.
     fn notify_parent_sigchld(&self, parent: ProcessIdentifier) {
         if let Err(e) = self.runtime.kill(parent, SIGCHLD as i32) {
-            ::syslog::warn!(
+            log_warn!(
+                self.runtime,
                 "notify_parent_sigchld(): failed to post SIGCHLD (parent={:?}, error={:?})",
                 parent,
                 e
@@ -1162,7 +1228,8 @@ impl<R: Runtime> ProcessManager<R> {
             return;
         }
         if let Err(error) = self.runtime.add_children_cpu_time(parent, cpu_time_ns) {
-            ::syslog::warn!(
+            log_warn!(
+                self.runtime,
                 "add_child_cpu_time(): failed to add CPU time (parent={:?}, child={:?}, \
                  cpu_time_ns={}, error={:?})",
                 parent,
@@ -1207,7 +1274,8 @@ impl<R: Runtime> ProcessManager<R> {
         let target: ProcessIdentifier = message.target;
         let signum: i32 = message.signum;
 
-        ::syslog::info!(
+        log_info!(
+            self.runtime,
             "handle_kill(): caller={:?}, target={:?}, signum={}",
             caller,
             target,
@@ -1329,7 +1397,8 @@ impl<R: Runtime> ProcessManager<R> {
     fn post_group_signal(&self, pgid: ProcessIdentifier, signum: i32) {
         for pid in self.group_members(pgid) {
             if let Err(e) = self.runtime.kill(pid, signum) {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "post_group_signal(): failed (pid={:?}, signum={}, error={:?})",
                     pid,
                     signum,
@@ -1377,7 +1446,8 @@ impl<R: Runtime> ProcessManager<R> {
             },
         };
 
-        ::syslog::info!(
+        log_info!(
+            self.runtime,
             "handle_job_control(): caller={:?}, op={:?}, pid={:?}, pgid={:?}",
             caller,
             op,
@@ -1462,7 +1532,8 @@ impl<R: Runtime> ProcessManager<R> {
             .iter()
             .position(|pending| pending.process == process && pending.request_id == request_id)
         else {
-            ::syslog::warn!(
+            log_warn!(
+                self.runtime,
                 "ignoring stale terminal-detach ack (process={:?}, request_id={})",
                 process,
                 request_id.raw()
@@ -1496,7 +1567,8 @@ impl<R: Runtime> ProcessManager<R> {
         match message::job_control_response(process, error, result) {
             Ok(reply) => Some((pending.response_context, reply)),
             Err(e) => {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "failed to build setsid response (process={:?}, error={:?})",
                     process,
                     e
@@ -1695,7 +1767,8 @@ impl<R: Runtime> ProcessManager<R> {
         };
         match foreground_pgrp {
             Some(pgrp) => {
-                ::syslog::info!(
+                log_info!(
+                    self.runtime,
                     "handle_terminal_signal(): delivering signum={} to foreground group {:?}",
                     signum,
                     pgrp
@@ -1703,7 +1776,8 @@ impl<R: Runtime> ProcessManager<R> {
                 self.post_group_signal(pgrp, signum);
             },
             None => {
-                ::syslog::info!(
+                log_info!(
+                    self.runtime,
                     "handle_terminal_signal(): no foreground group; dropping signum={}",
                     signum
                 );
@@ -1746,7 +1820,8 @@ impl<R: Runtime> ProcessManager<R> {
         } else {
             SIGTTIN as i32
         };
-        ::syslog::info!(
+        log_info!(
+            self.runtime,
             "handle_terminal_access(): background {} by {:?} (group {:?}); raising signum={}",
             if write { "write" } else { "read" },
             pid,
@@ -1798,7 +1873,8 @@ impl<R: Runtime> ProcessManager<R> {
             Some(identity) => identity,
             None => {
                 let reason: &str = "caller identity not found";
-                ::syslog::error!(
+                log_error!(
+                    self.runtime,
                     "authorize_kill(): {reason} (caller={:?}, target={:?})",
                     caller,
                     target
@@ -1814,7 +1890,8 @@ impl<R: Runtime> ProcessManager<R> {
             Some(identity) => identity,
             None => {
                 let reason: &str = "target identity not found";
-                ::syslog::error!(
+                log_error!(
+                    self.runtime,
                     "authorize_kill(): {reason} (caller={:?}, target={:?})",
                     caller,
                     target
@@ -1827,7 +1904,8 @@ impl<R: Runtime> ProcessManager<R> {
             Ok(())
         } else {
             let reason: &str = "signal permission denied";
-            ::syslog::error!(
+            log_error!(
+                self.runtime,
                 "authorize_kill(): {reason} (caller={:?}, target={:?})",
                 caller,
                 target
@@ -1845,7 +1923,7 @@ impl<R: Runtime> ProcessManager<R> {
         let response_context: ResponseContext = ResponseContext::new(sender, request_id);
         let message: SystemMessage = SystemMessage::from_bytes(message.payload)?;
 
-        ::syslog::info!("received system message (header={:?})", message.header);
+        log_info!(self.runtime, "received system message (header={:?})", message.header);
 
         // Parse message.
         if let SystemMessageHeader::ProcessManagement = message.header {
@@ -1885,7 +1963,7 @@ impl<R: Runtime> ProcessManager<R> {
                         let ack: ExecAckMessage = ExecAckMessage::from_bytes(message.payload);
                         self.handle_exec_ack(ack.pid, ack.status, request_id);
                     } else {
-                        ::syslog::warn!("dropping forged exec-ack (source={:?})", caller);
+                        log_warn!(self.runtime, "dropping forged exec-ack (source={:?})", caller);
                     }
                 },
                 ProcessManagementMessageHeader::ForkCloneAck => {
@@ -1899,7 +1977,11 @@ impl<R: Runtime> ProcessManager<R> {
                             ForkCloneAckMessage::from_bytes(message.payload);
                         self.handle_fork_clone_ack(ack.child, ack.status, request_id);
                     } else {
-                        ::syslog::warn!("dropping forged fork-clone-ack (source={:?})", caller);
+                        log_warn!(
+                            self.runtime,
+                            "dropping forged fork-clone-ack (source={:?})",
+                            caller
+                        );
                     }
                 },
                 ProcessManagementMessageHeader::TerminalDetachAck => {
@@ -1912,7 +1994,8 @@ impl<R: Runtime> ProcessManager<R> {
                             response_context.send(&self.runtime, reply)?;
                         }
                     } else {
-                        ::syslog::warn!(
+                        log_warn!(
+                            self.runtime,
                             "dropping forged terminal-detach ack (source={:?})",
                             caller
                         );
@@ -1956,7 +2039,11 @@ impl<R: Runtime> ProcessManager<R> {
                             TerminalSignalMessage::from_bytes(message.payload);
                         self.handle_terminal_signal(notification.signum);
                     } else {
-                        ::syslog::warn!("dropping forged terminal-signal (source={:?})", caller);
+                        log_warn!(
+                            self.runtime,
+                            "dropping forged terminal-signal (source={:?})",
+                            caller
+                        );
                     }
                 },
                 ProcessManagementMessageHeader::TerminalAccess => {
@@ -1968,7 +2055,8 @@ impl<R: Runtime> ProcessManager<R> {
                     match Self::terminal_access_subject(caller, &notification) {
                         Some(pid) => self.handle_terminal_access(pid, notification.is_write()),
                         None => {
-                            ::syslog::warn!(
+                            log_warn!(
+                                self.runtime,
                                 "dropping forged terminal-access (source={:?})",
                                 caller
                             );
@@ -1996,12 +2084,17 @@ impl<R: Runtime> ProcessManager<R> {
                     let s: String = name.to_string();
 
                     if s == ::config::daemons::MEMD_NAME {
-                        ::syslog::info!("signup memory daemon");
+                        log_info!(self.runtime, "signup memory daemon");
                     } else {
-                        ::syslog::info!("signup other process = {:?}", name);
+                        log_info!(self.runtime, "signup other process = {:?}", name);
                     }
 
-                    ::syslog::info!("signing up process (pid={:?}, name={:?})", pid, s.as_bytes());
+                    log_info!(
+                        self.runtime,
+                        "signing up process (pid={:?}, name={:?})",
+                        pid,
+                        s.as_bytes()
+                    );
                     // Preserve any existing lineage (parent/children) that may have been recorded
                     // by a process-creation event before this signup. Only update the process name:
                     // the init process and daemons are identified authoritatively by the role the
@@ -2027,7 +2120,7 @@ impl<R: Runtime> ProcessManager<R> {
     /// Records the parent/child relationship for a newly created `child` of `parent`, updating the
     /// process registry.
     fn record_child_lineage(&mut self, parent: ProcessIdentifier, child: ProcessIdentifier) {
-        ::syslog::info!("registering child (child={:?}, parent={:?})", child, parent);
+        log_info!(self.runtime, "registering child (child={:?}, parent={:?})", child, parent);
         // Ensure that a record exists for the parent. When the parent is the kernel, this inserts a
         // placeholder record (empty name) for it: it is intentionally benign — it never matches a
         // name lookup, and `shutdown()` drops all non-daemon records, so the kernel placeholder is
@@ -2100,7 +2193,8 @@ impl<R: Runtime> ProcessManager<R> {
                 match self.runtime.send(&request) {
                     Ok(()) => Some(request_id),
                     Err(e) => {
-                        ::syslog::warn!(
+                        log_warn!(
+                            self.runtime,
                             "notify_fork_clone: failed to notify vfsd to clone resources \
                              (parent={:?}, child={:?}, error={:?})",
                             parent,
@@ -2112,7 +2206,8 @@ impl<R: Runtime> ProcessManager<R> {
                 }
             },
             Err(e) => {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "notify_fork_clone: failed to build fork-clone request (parent={:?}, \
                      child={:?}, error={:?})",
                     parent,
@@ -2143,14 +2238,15 @@ impl<R: Runtime> ProcessManager<R> {
         child: ProcessIdentifier,
         response_context: ResponseContext,
     ) {
-        ::syslog::info!("fork-sync request (parent={:?}, child={:?})", parent, child);
+        log_info!(self.runtime, "fork-sync request (parent={:?}, child={:?})", parent, child);
 
         let parent_is_live: bool = self
             .processes
             .get(&parent)
             .is_some_and(|record| record.zombie.is_none());
         if !parent_is_live {
-            ::syslog::warn!(
+            log_warn!(
+                self.runtime,
                 "rejecting fork-sync from terminated parent (parent={:?}, child={:?})",
                 parent,
                 child
@@ -2168,7 +2264,8 @@ impl<R: Runtime> ProcessManager<R> {
         // not yet known) are validated later, when that event is processed.
         let child_is_verified: bool = if let Some(record) = self.processes.get(&child) {
             if record.parent != Some(parent) {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "rejecting forged fork-sync (requester={:?}, child={:?}, real_parent={:?})",
                     parent,
                     child,
@@ -2195,7 +2292,8 @@ impl<R: Runtime> ProcessManager<R> {
             self.release_fork_sync(parent, child, response_context);
         } else if failed {
             // The fork-clone could not be dispatched: abort the fork rather than block forever.
-            ::syslog::warn!(
+            log_warn!(
+                self.runtime,
                 "fork-clone not dispatched, failing fork-sync request (parent={:?}, child={:?})",
                 parent,
                 child
@@ -2207,7 +2305,8 @@ impl<R: Runtime> ProcessManager<R> {
                 .iter()
                 .find(|pending| pending.child == child)
             {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "rejecting duplicate fork-sync (requester={:?}, child={:?}, waiter={:?})",
                     parent,
                     child,
@@ -2223,7 +2322,8 @@ impl<R: Runtime> ProcessManager<R> {
                 return;
             }
             if self.pending_fork_syncs.len() >= MAX_PENDING_FORK_SYNCS {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "fork-sync queue is full, failing requester (parent={:?}, child={:?})",
                     parent,
                     child
@@ -2301,7 +2401,8 @@ impl<R: Runtime> ProcessManager<R> {
             match message::fork_sync_ack(pid, status) {
                 Ok(ack) => {
                     if let Err(e) = response_context.send(&self.runtime, ack) {
-                        ::syslog::warn!(
+                        log_warn!(
+                            self.runtime,
                             "send_fork_sync_ack: failed to acknowledge (pid={:?}, status={:?}, \
                              error={:?})",
                             pid,
@@ -2311,7 +2412,8 @@ impl<R: Runtime> ProcessManager<R> {
                     }
                 },
                 Err(e) => {
-                    ::syslog::warn!(
+                    log_warn!(
+                        self.runtime,
                         "send_fork_sync_ack: failed to build acknowledgement (pid={:?}, \
                          status={:?}, error={:?})",
                         pid,
@@ -2334,14 +2436,16 @@ impl<R: Runtime> ProcessManager<R> {
         match message::fork_sync_ack(child, status) {
             Ok(ack) => {
                 if let Err(error) = child_context.send(&self.runtime, ack) {
-                    ::syslog::warn!(
+                    log_warn!(
+                        self.runtime,
                         "failed to acknowledge orphaned fork child (child={:?}, error={:?})",
                         child,
                         error
                     );
                 }
             },
-            Err(error) => ::syslog::warn!(
+            Err(error) => log_warn!(
+                self.runtime,
                 "failed to build orphaned child acknowledgement (child={:?}, error={:?})",
                 child,
                 error
@@ -2359,7 +2463,8 @@ impl<R: Runtime> ProcessManager<R> {
         match message::fork_sync_ack(parent, status) {
             Ok(ack) => {
                 if let Err(error) = response_context.send(&self.runtime, ack) {
-                    ::syslog::warn!(
+                    log_warn!(
+                        self.runtime,
                         "failed to acknowledge parent of terminated fork child (parent={:?}, \
                          error={:?})",
                         parent,
@@ -2367,7 +2472,8 @@ impl<R: Runtime> ProcessManager<R> {
                     );
                 }
             },
-            Err(error) => ::syslog::warn!(
+            Err(error) => log_warn!(
+                self.runtime,
                 "failed to build parent acknowledgement for terminated fork child (parent={:?}, \
                  error={:?})",
                 parent,
@@ -2409,7 +2515,8 @@ impl<R: Runtime> ProcessManager<R> {
             .get(&child)
             .and_then(|record| record.fork_clone_request_id);
         if expected_request_id != Some(request_id) {
-            ::syslog::warn!(
+            log_warn!(
+                self.runtime,
                 "dropping stale fork-clone-ack (child={:?}, expected_request_id={:?}, \
                  request_id={})",
                 child,
@@ -2443,7 +2550,8 @@ impl<R: Runtime> ProcessManager<R> {
                 self.processes.get(&child).and_then(|record| record.parent);
             self.pending_fork_syncs.swap_remove(pos);
             if real_parent != Some(pending.parent) {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "dropping forged fork-sync on clone ack (waiter={:?}, child={:?}, \
                      real_parent={:?})",
                     pending.parent,
@@ -2453,7 +2561,8 @@ impl<R: Runtime> ProcessManager<R> {
             } else if success {
                 self.release_fork_sync(pending.parent, child, pending.response_context);
             } else {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "fork-clone failed, failing fork-sync waiter (parent={:?}, child={:?})",
                     pending.parent,
                     child
@@ -2470,7 +2579,8 @@ impl<R: Runtime> ProcessManager<R> {
         match message::process_exit_request(pid) {
             Ok(request) => {
                 if let Err(e) = self.runtime.send(&request) {
-                    ::syslog::warn!(
+                    log_warn!(
+                        self.runtime,
                         "notify_process_exit: failed to notify vfsd (pid={:?}, error={:?})",
                         pid,
                         e
@@ -2478,7 +2588,8 @@ impl<R: Runtime> ProcessManager<R> {
                 }
             },
             Err(e) => {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "notify_process_exit: failed to build process-exit request (pid={:?}, \
                      error={:?})",
                     pid,
@@ -2497,13 +2608,13 @@ impl<R: Runtime> ProcessManager<R> {
     /// its image has already been replaced and the `exec` cannot be undone, so it proceeds on a
     /// best-effort basis rather than blocking forever on an acknowledgement that will never come.
     fn handle_exec_sync(&mut self, process: ProcessIdentifier, response_context: ResponseContext) {
-        ::syslog::info!("exec-sync request (process={:?})", process);
+        log_info!(self.runtime, "exec-sync request (process={:?})", process);
         if self
             .pending_execs
             .iter()
             .any(|pending| pending.process == process)
         {
-            ::syslog::warn!("rejecting duplicate exec-sync (process={:?})", process);
+            log_warn!(self.runtime, "rejecting duplicate exec-sync (process={:?})", process);
             self.release_exec_sync(process, ErrorCode::ResourceBusy.get(), response_context);
             return;
         }
@@ -2518,7 +2629,8 @@ impl<R: Runtime> ProcessManager<R> {
                 response_context,
             });
         } else {
-            ::syslog::warn!(
+            log_warn!(
+                self.runtime,
                 "exec close-on-exec not dispatched, failing exec-sync (process={:?})",
                 process
             );
@@ -2541,7 +2653,8 @@ impl<R: Runtime> ProcessManager<R> {
                 match self.runtime.send(&request) {
                     Ok(()) => Some(request_id),
                     Err(e) => {
-                        ::syslog::warn!(
+                        log_warn!(
+                            self.runtime,
                             "notify_exec: failed to notify vfsd to apply close-on-exec \
                              (process={:?}, error={:?})",
                             process,
@@ -2552,7 +2665,8 @@ impl<R: Runtime> ProcessManager<R> {
                 }
             },
             Err(e) => {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "notify_exec: failed to build exec request (process={:?}, error={:?})",
                     process,
                     e
@@ -2584,7 +2698,8 @@ impl<R: Runtime> ProcessManager<R> {
             let pending: PendingExec = self.pending_execs.swap_remove(pos);
             self.release_exec_sync(process, status, pending.response_context);
         } else {
-            ::syslog::warn!(
+            log_warn!(
+                self.runtime,
                 "ignoring stale exec-ack (process={:?}, request_id={})",
                 process,
                 request_id.raw()
@@ -2604,7 +2719,8 @@ impl<R: Runtime> ProcessManager<R> {
         match message::exec_ack(ProcessIdentifier::PROCD, process, process, status) {
             Ok(ack) => {
                 if let Err(e) = response_context.send(&self.runtime, ack) {
-                    ::syslog::warn!(
+                    log_warn!(
+                        self.runtime,
                         "release_exec_sync: failed to acknowledge (process={:?}, status={:?}, \
                          error={:?})",
                         process,
@@ -2614,7 +2730,8 @@ impl<R: Runtime> ProcessManager<R> {
                 }
             },
             Err(e) => {
-                ::syslog::warn!(
+                log_warn!(
+                    self.runtime,
                     "release_exec_sync: failed to build acknowledgement (process={:?}, \
                      status={:?}, error={:?})",
                     process,
@@ -2661,7 +2778,12 @@ impl<R: Runtime> ProcessManager<R> {
                 continue;
             }
 
-            ::syslog::info!("looking up process (name={:?}, pname={:?})", name, record.name);
+            log_info!(
+                self.runtime,
+                "looking up process (name={:?}, pname={:?})",
+                name,
+                record.name
+            );
 
             if record.name == name {
                 let message: Message = message::lookup_response(destination, *pid, 0)?;
@@ -2691,7 +2813,12 @@ impl<R: Runtime> ProcessManager<R> {
             .retain(|_pid, record| Self::is_daemon(&record.name));
 
         for (pid, record) in self.processes.iter() {
-            ::syslog::info!("shutting down process (pid={:?}, name={:?})", pid, record.name);
+            log_info!(
+                self.runtime,
+                "shutting down process (pid={:?}, name={:?})",
+                pid,
+                record.name
+            );
             let message: Message = message::shutdown_request(*pid, 0)?;
             self.runtime.send(&message)?;
         }
@@ -2707,10 +2834,11 @@ impl<R: Runtime> ProcessManager<R> {
     /// Handles a message received while shutting down. Anything that is not an authenticated
     /// lifecycle message is ignored, so that the drain neither ends early nor mutates the registry.
     pub(crate) fn handle_shutdown_message(&mut self, message: &Message) {
-        match parse_lifecycle_message(message) {
+        match parse_lifecycle_message(&self.runtime, message) {
             Ok(Some(lifecycle)) => self.handle_shutdown_lifecycle_message(lifecycle),
             Ok(None) => {},
-            Err(e) => ::syslog::error!(
+            Err(e) => log_error!(
+                self.runtime,
                 "failed to parse lifecycle message during shutdown (error={:?})",
                 e
             ),
@@ -2725,14 +2853,16 @@ impl<R: Runtime> ProcessManager<R> {
                 let status: i32 = info.status.as_u32() as i32;
 
                 if let Some(record) = self.processes.remove(&pid) {
-                    ::syslog::info!(
+                    log_info!(
+                        self.runtime,
                         "process terminated (name={:?}, pid={:?}, status={:?})",
                         record.name,
                         pid,
                         status
                     );
                 } else {
-                    ::syslog::info!(
+                    log_info!(
+                        self.runtime,
                         "unknown process terminated (pid={:?}, status={:?})",
                         pid,
                         status

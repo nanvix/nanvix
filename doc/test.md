@@ -368,6 +368,13 @@ fn monotonic_now() -> SystemTime {
 }
 ```
 
+Logic that makes many kernel calls can request them from an injected runtime instead, as the
+process-management core of `proc` does (`src/libs/proc/src/manager/`): the core decides every state
+transition and requests its message sends, signal posts, CPU time additions, and diagnostics from a
+`Runtime`, which the process manager daemon implements with kernel calls and the guest logger, and
+the unit tests with a double that records the effects. The tests then build without the `kcall`
+feature of `sys`.
+
 Tests of a crate that are not unit tests go in the crate's `tests/` directory (Cargo integration
 tests) or under `src/tests/` (guest integration and stress tests). Python tests go under `tests/`,
 and end-to-end manifests under `test/`.

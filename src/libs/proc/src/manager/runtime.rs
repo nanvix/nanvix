@@ -5,11 +5,29 @@
 // Imports
 //==================================================================================================
 
+use ::core::fmt;
 use ::sys::{
     error::Error,
     ipc::Message,
     pm::ProcessIdentifier,
 };
+
+//==================================================================================================
+// Enumerations
+//==================================================================================================
+
+/// Severity of a diagnostic that the process-management core reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LogLevel {
+    /// Detailed bookkeeping.
+    Debug,
+    /// Lifecycle and request handling.
+    Info,
+    /// Requests that the core rejects and effects that fail, which the core recovers from.
+    Warn,
+    /// Messages that the core fails to handle.
+    Error,
+}
 
 //==================================================================================================
 // Traits
@@ -21,11 +39,11 @@ use ::sys::{
 /// Side effects that the process-management core requests from the runtime that hosts it.
 ///
 /// The core decides every state transition, and the runtime carries out the side effects: the
-/// process manager daemon makes kernel calls, and unit tests record the effects on the host. Each
-/// effect reports its outcome synchronously, because some transitions depend on it: a reply that
-/// cannot reach its requester leaves the child to the next waiter, a request that cannot be relayed
-/// to the filesystem daemon fails the operation that awaits it, and the outcome of posting a signal
-/// is the outcome of `kill()`.
+/// process manager daemon makes kernel calls and logs to the guest logger, and unit tests record
+/// the effects on the host. Each effect reports its outcome synchronously, because some transitions
+/// depend on it: a reply that cannot reach its requester leaves the child to the next waiter, a
+/// request that cannot be relayed to the filesystem daemon fails the operation that awaits it, and
+/// the outcome of posting a signal is the outcome of `kill()`.
 ///
 pub(crate) trait Runtime {
     ///
@@ -75,4 +93,16 @@ pub(crate) trait Runtime {
     /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
     ///
     fn add_children_cpu_time(&self, pid: ProcessIdentifier, cpu_time_ns: u64) -> Result<(), Error>;
+
+    ///
+    /// # Description
+    ///
+    /// Reports a diagnostic of the core.
+    ///
+    /// # Parameters
+    ///
+    /// - `level`: Severity of the diagnostic.
+    /// - `args`: Text of the diagnostic.
+    ///
+    fn log(&self, level: LogLevel, args: fmt::Arguments<'_>);
 }
