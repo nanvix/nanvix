@@ -1092,10 +1092,18 @@ NANVIX_TEST_CONFIG := test/test-standalone.toml
 
 NANVIX_TEST_BIN := $(BINARIES_DIR)/nanvix-test.$(HOST_BIN_EXT)
 
+# Log level of nanvix-test: that of the build, but at least info for nanvix-test itself, so that it
+# names each test as it starts and reports how long it took. nanvixd inherits this variable, but
+# the filter of nanvix-test does not apply to it, so it still logs at the level of the build.
+NANVIX_TEST_RUST_LOG := $(LOG_LEVEL)
+ifeq ($(filter trace debug info,$(LOG_LEVEL)),)
+NANVIX_TEST_RUST_LOG := $(LOG_LEVEL),nanvix_test=info
+endif
+
 .PHONY: run-nanvix-tests
 run-nanvix-tests: all-nanvix
 	@echo "Running integration tests with configuration: $(NANVIX_TEST_CONFIG)"
-	RUST_LOG=$(LOG_LEVEL) $(NANVIX_TEST_BIN) $(NANVIX_TEST_CONFIG)
+	RUST_LOG=$(NANVIX_TEST_RUST_LOG) $(NANVIX_TEST_BIN) $(NANVIX_TEST_CONFIG)
 
 # Expected VM exit code for the smoke test image.
 # testd deliberately triggers a page fault as its final test; the kernel kills it

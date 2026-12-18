@@ -55,8 +55,9 @@ runs:
       shell: bash
       # No RUST_LOG here (unlike the direct-invocation step above): this step
       # drives the harness through `./z build -- run-posix-tests`, whose recipe
-      # sets RUST_LOG=$(LOG_LEVEL) on the harness command line, so a step-level
-      # RUST_LOG would be overridden and have no effect.
+      # sets RUST_LOG from LOG_LEVEL on the harness command line (raised to info
+      # for the harness itself), so a step-level RUST_LOG would be overridden and
+      # have no effect.
       run: |
         set -Eeuo pipefail
 
