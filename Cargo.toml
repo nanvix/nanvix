@@ -174,7 +174,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.24.355"
+version = "0.24.356"
 license-file = "LICENSE.txt"
 authors = ["The Maintainers of Nanvix"]
 edition = "2021"
