@@ -26,6 +26,7 @@ cfg_if::cfg_if! {
         mod close;
         mod dup;
         mod dup2;
+        mod dup3;
         mod faccessat;
         mod fchdir;
         mod fchown;
@@ -78,6 +79,7 @@ cfg_if::cfg_if! {
             close::close,
             dup::dup,
             dup2::dup2,
+            dup3::dup3,
             faccessat::faccessat,
             fchdir::fchdir,
             fchown::fchown,
@@ -97,7 +99,10 @@ cfg_if::cfg_if! {
             link::link,
             linkat::linkat,
             lseek::lseek,
-            pipe::pipe,
+            pipe::{
+                pipe,
+                pipe2,
+            },
             pread::pread,
             pwrite::pwrite,
             read::read,
@@ -110,4 +115,33 @@ cfg_if::cfg_if! {
             write::write,
         };
     }
+}
+
+//==================================================================================================
+// Private Functions
+//==================================================================================================
+
+/// Returns the per-descriptor flags (`FD_CLOEXEC`, `FD_CLOFORK`) that the `O_CLOEXEC` and
+/// `O_CLOFORK` bits of `flags` request for a new descriptor.
+#[cfg(feature = "syscall")]
+fn descriptor_flags(flags: ::sysapi::ffi::c_int) -> ::sysapi::ffi::c_int {
+    use ::sysapi::fcntl::{
+        file_creation_flags::{
+            O_CLOEXEC,
+            O_CLOFORK,
+        },
+        file_descriptor_flags::{
+            FD_CLOEXEC,
+            FD_CLOFORK,
+        },
+    };
+
+    let mut fd_flags: ::sysapi::ffi::c_int = 0;
+    if flags & O_CLOEXEC != 0 {
+        fd_flags |= FD_CLOEXEC;
+    }
+    if flags & O_CLOFORK != 0 {
+        fd_flags |= FD_CLOFORK;
+    }
+    fd_flags
 }

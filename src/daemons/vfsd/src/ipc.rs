@@ -568,7 +568,7 @@ pub(crate) fn handle_ipc_message(
         // Pipe creation: single message request, single message response.
         //==========================================================================================
         SystemCallMessageKind::PipeRequest => {
-            let response: Message = handler::pipe::handle_pipe_create(source_tid);
+            let response: Message = handler::pipe::handle_pipe_create(source_tid, syscall_msg);
             response_context.send(&response);
         },
 

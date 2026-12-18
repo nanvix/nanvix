@@ -116,6 +116,7 @@ extern int socketpair(int domain, int typ, int protocol, int *socket_fds);
 extern int bind(int sockfd, const struct sockaddr *sockaddr, socklen_t len);
 extern int listen(int sockfd, int backlog);
 extern int accept(int sockfd, struct sockaddr *sockaddr, socklen_t *len);
+extern int accept4(int sockfd, struct sockaddr *sockaddr, socklen_t *len, int flags);
 extern int connect(int sockfd, const struct sockaddr *sockaddr, socklen_t len);
 extern int getsockname(int sockfd, struct sockaddr *sockaddr, socklen_t *len);
 extern int getpeername(int sockfd, struct sockaddr *sockaddr, socklen_t *len);

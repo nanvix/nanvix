@@ -36,6 +36,12 @@ extern void test_open_sync_flags(void);
 // Tests the descriptor flags that O_CLOEXEC and O_CLOFORK set, and their effect on fork().
 extern void test_open_descriptor_flags(void);
 
+// Tests the descriptor and status flags that pipe2() sets, and their effect on fork().
+extern void test_pipe2(void);
+
+// Tests the descriptor flags that dup3() sets, their effect on fork(), and the errors of dup3().
+extern void test_dup3(void);
+
 // Tests whether we can create and unlink a file.
 extern void test_create_unlink(void);
 

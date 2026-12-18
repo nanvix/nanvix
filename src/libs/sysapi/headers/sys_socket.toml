@@ -285,6 +285,7 @@ functions = [
     "bind",
     "listen",
     "accept",
+    "accept4",
     "connect",
     "getsockname",
     "getpeername",

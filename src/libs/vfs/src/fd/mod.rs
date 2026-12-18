@@ -232,10 +232,10 @@ pub use crate::{
 /// Returns a shared reference to the open file description for `fd` in the current process.
 ///
 /// Indexing is flat: the descriptor number is the slot key directly, so the low console slots
-/// (`0`/`1`/`2`) and the descriptors handed out by [`alloc_fd`] are looked up the same way. A
-/// descriptor with no slot in the current process is rejected. vfsd serves no I/O on console or
-/// socket tokens; the I/O methods on [`VfsFileHandle`] reject those handles, so this accessor does
-/// not need to special-case them.
+/// (`0`/`1`/`2`) and the descriptors handed out by [`alloc_fd_with_flags`] are looked up the same
+/// way. A descriptor with no slot in the current process is rejected. vfsd serves no I/O on console
+/// or socket tokens; the I/O methods on [`VfsFileHandle`] reject those handles, so this accessor
+/// does not need to special-case them.
 pub(crate) fn entry_arc(fd: c_int) -> Result<OpenFile, Fat32Error> {
     let procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> = PROCESSES.lock();
     let state: &ProcessState = procs.get(&current_pid()).ok_or(Fat32Error::InvalidFd)?;
@@ -246,7 +246,8 @@ pub(crate) fn entry_arc(fd: c_int) -> Result<OpenFile, Fat32Error> {
         .ok_or(Fat32Error::InvalidFd)
 }
 
-/// Allocates a new file descriptor for the given handle in the current process.
+/// Allocates a new file descriptor for the given handle in the current process, with initial
+/// per-descriptor flags and open-file status flags.
 ///
 /// Allocation is flat and lowest-free: the descriptor is the smallest non-negative number not
 /// already present in the process's slot table. Console descriptors `0`/`1`/`2` occupy low keys in
@@ -258,11 +259,6 @@ pub(crate) fn entry_arc(fd: c_int) -> Result<OpenFile, Fat32Error> {
 /// application-visible number is therefore the lowest free flat descriptor like any other object,
 /// while the `networkd` descriptor that backs it lives in `networkd`'s own space and is invisible
 /// here.
-fn alloc_fd(handle: VfsFileHandle) -> Result<c_int, Fat32Error> {
-    alloc_fd_with_flags(handle, FdFlags::default(), 0)
-}
-
-/// Allocates a descriptor with initial per-descriptor flags and open-file status flags.
 ///
 /// The per-descriptor flags are set on the slot as it is inserted, under the same lock that
 /// allocates it, so no `fork` or `exec` can observe the new descriptor without them.
@@ -420,8 +416,8 @@ pub fn vfs_apply_umask(mode: mode_t) -> mode_t {
 ///
 /// The console slots are inert routing tokens: vfsd serves no I/O on them, but it is the authority
 /// that tells libposix to route console `read`/`write` to the kernel. They occupy descriptors
-/// `0`/`1`/`2` in the flat table, so the lowest-free [`alloc_fd`] hands the first `open` descriptor
-/// `3`.
+/// `0`/`1`/`2` in the flat table, so the lowest-free [`alloc_fd_with_flags`] hands the first `open`
+/// descriptor `3`.
 ///
 /// The call is idempotent and root-only. vfsd may invoke it both on regular syscall dispatch and
 /// when a fork-clone notification names a parent; non-root pids are ignored without consuming the
@@ -838,15 +834,40 @@ pub use crate::pipe::{
 /// If only the read end could be allocated, it is released before returning so that no half-open
 /// pipe is left behind.
 pub fn vfs_pipe() -> Result<(c_int, c_int), Fat32Error> {
+    vfs_pipe_with_flags(FdFlags::default(), 0)
+}
+
+/// Creates a pipe whose descriptors and open file descriptions have initial flags.
+///
+/// This is [`vfs_pipe`] for a pipe whose creation requested flags (`pipe2()`): both descriptors are
+/// born with the per-descriptor flags `fd_flags` (`FD_CLOEXEC`, `FD_CLOFORK`), and both open file
+/// descriptions with the status flags `status_flags` (`O_NONBLOCK`). Each descriptor has its flags
+/// when its slot is allocated, under the lock that allocates it, so no `fork` or `exec` can observe
+/// either descriptor without them.
+///
+/// # Errors
+///
+/// Returns [`Fat32Error::InvalidArgument`] if `status_flags` has a bit other than `O_NONBLOCK` set,
+/// and [`Fat32Error::TooManyOpenFiles`] when the descriptor table cannot accommodate both ends. If
+/// only the read end could be allocated, it is released before returning so that no half-open pipe
+/// is left behind.
+pub fn vfs_pipe_with_flags(
+    fd_flags: FdFlags,
+    status_flags: c_int,
+) -> Result<(c_int, c_int), Fat32Error> {
+    if status_flags & !file_status_flags::O_NONBLOCK != 0 {
+        return Err(Fat32Error::InvalidArgument);
+    }
     let (read_end, write_end): (crate::pipe::PipeEnd, crate::pipe::PipeEnd) =
         crate::pipe::PipeEnd::new_pair();
-    let read_fd: c_int = alloc_fd(VfsFileHandle::Pipe(read_end))?;
-    match alloc_fd(VfsFileHandle::Pipe(write_end)) {
+    let read_fd: c_int =
+        alloc_fd_with_flags(VfsFileHandle::Pipe(read_end), fd_flags, status_flags)?;
+    match alloc_fd_with_flags(VfsFileHandle::Pipe(write_end), fd_flags, status_flags) {
         Ok(write_fd) => Ok((read_fd, write_fd)),
         Err(e) => {
             // Releasing the read end drops its `PipeEnd`, decrementing the reader count; the write
-            // end was already dropped when `alloc_fd` consumed and failed on it. No half-open pipe
-            // survives.
+            // end was already dropped when `alloc_fd_with_flags` consumed and failed on it. No
+            // half-open pipe survives.
             let _ = vfs_close(read_fd);
             Err(e)
         },
@@ -1967,6 +1988,27 @@ pub fn vfs_dup(oldfd: c_int) -> Result<c_int, Fat32Error> {
 /// - [`Fat32Error::InvalidFd`] if `oldfd` refers to no open descriptor, or if `newfd` is negative
 ///   or outside the flat namespace.
 pub fn vfs_dup2(oldfd: c_int, newfd: c_int) -> Result<c_int, Fat32Error> {
+    vfs_dup2_with_flags(oldfd, newfd, FdFlags::default())
+}
+
+/// Re-points `newfd` at `oldfd`'s open file description, with initial per-descriptor flags (POSIX
+/// `dup3`).
+///
+/// This is [`vfs_dup2`] for a duplicate whose creation requested flags: `newfd` gets the
+/// per-descriptor flags `fd_flags` (`FD_CLOEXEC`, `FD_CLOFORK`) instead of cleared ones. They are
+/// set on the slot as it is re-pointed, under the same lock, so no `fork` or `exec` can observe
+/// `newfd` without them. When `oldfd` equals `newfd`, nothing changes, as for `dup2`: `dup3` fails
+/// on equal descriptors before it reaches here.
+///
+/// # Errors
+///
+/// - [`Fat32Error::InvalidFd`] if `oldfd` refers to no open descriptor, or if `newfd` is negative
+///   or outside the flat namespace.
+pub fn vfs_dup2_with_flags(
+    oldfd: c_int,
+    newfd: c_int,
+    fd_flags: FdFlags,
+) -> Result<c_int, Fat32Error> {
     // `newfd` must be a legal descriptor number within the flat namespace.
     if !(0..MAX_OPEN_FDS).contains(&newfd) {
         return Err(Fat32Error::InvalidFd);
@@ -1990,9 +2032,11 @@ pub fn vfs_dup2(oldfd: c_int, newfd: c_int) -> Result<c_int, Fat32Error> {
         if oldfd == newfd {
             return Ok(newfd);
         }
-        // Re-point `newfd` at `oldfd`'s description with fresh per-descriptor flags (`FD_CLOEXEC`
-        // cleared); the previous occupant, if any, is returned for deferred drop.
-        let displaced: Option<Slot> = state.slots.insert(newfd, Slot::new(file));
+        // Re-point `newfd` at `oldfd`'s description with the requested per-descriptor flags; the
+        // previous occupant, if any, is returned for deferred drop.
+        let displaced: Option<Slot> = state
+            .slots
+            .insert(newfd, Slot::with_fd_flags(file, fd_flags));
         state.initialized = true;
         state.bump_generation();
         displaced

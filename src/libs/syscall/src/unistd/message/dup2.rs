@@ -33,9 +33,10 @@ use ::sys::{
 ///
 /// # Description
 ///
-/// Request message of the `dup2()` system call. It carries the source and target descriptor numbers
-/// as the flat slot numbers vfsd owns, so vfsd re-points `newfd` at `oldfd`'s open file description
-/// directly on its authoritative table.
+/// Request message of the `dup2()` and `dup3()` system calls. It carries the source and target
+/// descriptor numbers as the flat slot numbers vfsd owns, so vfsd re-points `newfd` at `oldfd`'s open
+/// file description directly on its authoritative table, and the per-descriptor flags that `newfd`
+/// gets as vfsd re-points it, so the flags of `dup3()` take effect atomically.
 ///
 #[repr(C, packed)]
 pub struct Dup2Request {
@@ -43,18 +44,23 @@ pub struct Dup2Request {
     pub oldfd: i32,
     /// Descriptor that is made to alias `oldfd`, closing whatever it previously referred to.
     pub newfd: i32,
+    /// Per-descriptor flags (`FD_CLOEXEC`, `FD_CLOFORK`) of `newfd`; none for `dup2()`.
+    pub fd_flags: i32,
     _padding: [u8; Self::PADDING_SIZE],
 }
 ::static_assert::assert_eq_size!(Dup2Request, SystemCallMessage::PAYLOAD_SIZE);
 
 impl Dup2Request {
-    pub const PADDING_SIZE: usize =
-        SystemCallMessage::PAYLOAD_SIZE - mem::size_of::<i32>() - mem::size_of::<i32>();
+    pub const PADDING_SIZE: usize = SystemCallMessage::PAYLOAD_SIZE
+        - mem::size_of::<i32>()
+        - mem::size_of::<i32>()
+        - mem::size_of::<i32>();
 
-    fn new(oldfd: i32, newfd: i32) -> Self {
+    fn new(oldfd: i32, newfd: i32, fd_flags: i32) -> Self {
         Self {
             oldfd,
             newfd,
+            fd_flags,
             _padding: [0; Self::PADDING_SIZE],
         }
     }
@@ -71,10 +77,11 @@ impl Dup2Request {
         tid: ThreadIdentifier,
         oldfd: i32,
         newfd: i32,
+        fd_flags: i32,
         destination: ProcessIdentifier,
         message_type: MessageType,
     ) -> Message {
-        let message: Dup2Request = Dup2Request::new(oldfd, newfd);
+        let message: Dup2Request = Dup2Request::new(oldfd, newfd, fd_flags);
         let message: SystemCallMessage =
             SystemCallMessage::new(SystemCallMessageKind::Dup2Request, message.into_bytes());
         Message::new(
@@ -91,7 +98,8 @@ impl fmt::Debug for Dup2Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let oldfd: i32 = self.oldfd;
         let newfd: i32 = self.newfd;
-        write!(f, "{{ oldfd: {oldfd}, newfd: {newfd} }}")
+        let fd_flags: i32 = self.fd_flags;
+        write!(f, "{{ oldfd: {oldfd}, newfd: {newfd}, fd_flags: {fd_flags} }}")
     }
 }
 
