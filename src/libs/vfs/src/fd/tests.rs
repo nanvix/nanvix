@@ -3939,6 +3939,29 @@ fn open_descriptor_flags_apply_at_fork_and_exec() {
     forget_processes(&[parent, child]);
 }
 
+/// Tests that `O_CREAT | O_EXCL` creates a file with `O_TRUNC` too, as POSIX allows, and that it
+/// still fails on a file that exists.
+#[test]
+fn open_exclusive_create_with_truncate() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7436);
+    set_current_process(pid);
+    let mount: &str = "/open-excl-trunc";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    let flags: c_int = file_access_mode::O_WRONLY
+        | file_creation_flags::O_CREAT
+        | file_creation_flags::O_EXCL
+        | file_creation_flags::O_TRUNC;
+
+    let fd: c_int = vfs_open("/open-excl-trunc/file", flags).expect("create the file");
+    vfs_close(fd).expect("close the file");
+    assert_eq!(vfs_open("/open-excl-trunc/file", flags), Err(Fat32Error::AlreadyExists));
+
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
 /// Tests that at process exit a lone socket token surfaces its `networkd` descriptor in
 /// [`ProcessExitReclaim::orphaned_socket_fds`] (so the daemon closes the endpoint), while a lone
 /// console token contributes nothing. Crucially, neither is mistaken for a hostfs or pipe

@@ -1478,7 +1478,9 @@ fn open_local_file(
     let write: bool =
         access_mode == file_access_mode::O_WRONLY || access_mode == file_access_mode::O_RDWR;
     let create: bool = create_requested && !create_new;
-    let truncate: bool = flags & file_creation_flags::O_TRUNC != 0;
+    // A file that `O_CREAT | O_EXCL` opens is one that it creates, which is empty, so `O_TRUNC` has
+    // nothing to truncate: POSIX allows the combination, which the file system takes without it.
+    let truncate: bool = flags & file_creation_flags::O_TRUNC != 0 && !create_new;
     let file: filesystem::File =
         filesystem::open_locked(state, &path, read, write, create, create_new, truncate)?;
     Ok(VfsFileHandle::Fat32(file))
