@@ -203,7 +203,12 @@ impl Lookup<'_> {
     /// it if it is a link, so the open cannot leave the directory that the lookup reached.
     #[cfg(target_os = "linux")]
     pub(crate) fn open(&mut self, options: &OpenOptions) -> io::Result<File> {
-        sys::open_at(self.dir(), self.name(), options.flags()?, options.mode)
+        let dir: &File = if options.create_new {
+            self.creating_dir()?
+        } else {
+            self.existing_dir()?
+        };
+        sys::open_at(dir, self.name(), options.flags()?, options.mode)
     }
 
     /// Opens or creates the final entry with `options`.
@@ -222,13 +227,14 @@ impl Lookup<'_> {
         };
         let keep: u32 = kind | FILE_OPEN_REPARSE_POINT;
         if options.create_new {
-            return sys::create(self.dir(), self.name(), access, FILE_CREATE, keep);
+            return sys::create(self.creating_dir()?, self.name(), access, FILE_CREATE, keep);
         }
         let filter: bool = options.custom_flags & FILE_FLAG_OPEN_REPARSE_POINT == 0;
         let file: File = if filter && self.is_filtered()? {
             Self::open_filtered(self.handle()?.ok_or(ErrorKind::NotFound)?, access, kind)?
         } else {
-            let file: File = sys::create(self.dir(), self.name(), access, FILE_OPEN, keep)?;
+            let file: File =
+                sys::create(self.existing_dir()?, self.name(), access, FILE_OPEN, keep)?;
             // A host process may have put such a reparse point there since the lookup.
             if filter && filtered(&file.metadata()?) {
                 Self::open_filtered(&file, access, kind)?

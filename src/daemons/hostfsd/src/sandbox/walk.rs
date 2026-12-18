@@ -8,11 +8,19 @@ use super::{
     Sandbox,
     sys,
 };
+use crate::namespace::{
+    Mount,
+    MountId,
+    Namespace,
+    NodeId,
+};
 use ::fs_core::path::{
     Adapter,
     Component as WalkComponent,
     EntryKind,
 };
+#[cfg(windows)]
+use ::std::path::PathBuf;
 use ::std::{
     collections::VecDeque,
     ffi::OsString,
@@ -27,7 +35,6 @@ use ::std::{
     path::{
         Component,
         Path,
-        PathBuf,
     },
 };
 
@@ -42,23 +49,128 @@ pub(super) struct Entry {
     /// Whether the walk found no entry with the name, which no later inspection replaces with an
     /// entry, such as a link, that was created since.
     pub(super) missing: bool,
+    /// The node of the mount tree that the name leads to, which is always a directory.
+    pub(super) node: Option<NodeId>,
 }
 
-/// Walks a path from the pinned root while holding a handle to every directory that it enters.
+/// A directory that a walk entered.
+pub(super) struct Frame<'a> {
+    /// The name of the directory in its parent; empty for the directory that the walk started from.
+    pub(super) name: OsString,
+    /// The node of the mount tree at the directory, if it lies on the tree.
+    pub(super) node: Option<NodeId>,
+    /// The host directory, or `None` for a synthetic directory of the namespace.
+    pub(super) host: Option<HostDir<'a>>,
+}
+
+/// A host directory that a walk entered.
+pub(super) struct HostDir<'a> {
+    /// The sandbox that the directory belongs to.
+    pub(super) sandbox: &'a Sandbox,
+    /// The directory, or `None` for the pinned root of the sandbox.
+    pub(super) file: Option<File>,
+}
+
+impl HostDir<'_> {
+    /// Returns a handle to the directory.
+    pub(super) fn handle(&self) -> &File {
+        self.file.as_ref().unwrap_or(&self.sandbox.dir)
+    }
+
+    /// Returns whether the directory is the pinned root of its sandbox.
+    pub(super) fn is_root(&self) -> bool {
+        self.file.is_none()
+    }
+}
+
+impl<'a> Frame<'a> {
+    /// Returns a frame for the pinned root of `sandbox`, which a walk of that sandbox starts from.
+    fn root(sandbox: &'a Sandbox) -> Self {
+        Self {
+            name: OsString::new(),
+            node: None,
+            host: Some(HostDir {
+                sandbox,
+                file: None,
+            }),
+        }
+    }
+
+    /// Returns a frame for the pinned root of `mount` of `namespace`, at `node`.
+    fn mount_root(name: OsString, namespace: &'a Namespace, mount: MountId, node: NodeId) -> Self {
+        let served: &'a Mount = namespace.mount(mount);
+        Self {
+            name,
+            node: Some(node),
+            host: Some(HostDir {
+                sandbox: served.sandbox(),
+                file: None,
+            }),
+        }
+    }
+
+    /// Returns a frame for `file`, a directory named `name` in the sandbox of `parent`.
+    fn below(name: OsString, parent: &HostDir<'a>, file: File, node: Option<NodeId>) -> Self {
+        Self {
+            name,
+            node,
+            host: Some(HostDir {
+                sandbox: parent.sandbox,
+                file: Some(file),
+            }),
+        }
+    }
+
+    /// Returns a frame for a synthetic directory of the namespace.
+    fn synthetic(name: OsString, node: NodeId) -> Self {
+        Self {
+            name,
+            node: Some(node),
+            host: None,
+        }
+    }
+
+    /// Returns a copy of the frame, with a handle of its own to the directory.
+    #[cfg(windows)]
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            name: self.name.clone(),
+            node: self.node,
+            host: match &self.host {
+                Some(host) => Some(HostDir {
+                    sandbox: host.sandbox,
+                    file: host.file.as_ref().map(File::try_clone).transpose()?,
+                }),
+                None => None,
+            },
+        })
+    }
+}
+
+/// Walks a path while holding a handle to every directory that it enters.
 ///
 /// Each name is opened relative to the handle of its directory, and the host does not follow it:
-/// links are read and expanded here. `..` drops the last directory handle instead of asking the
-/// host for a parent, and fails at the root. A directory that the walk has entered therefore stays
-/// the same directory even if it is renamed, or replaced with a link, while the walk runs.
+/// links are read and expanded here. `..` drops the last directory instead of asking the host for a
+/// parent, and fails in the directory that the walk started from. A directory that the walk has
+/// entered therefore stays the same directory even if it is renamed, or replaced with a link, while
+/// the walk runs.
+///
+/// A walk of a namespace starts from its root and follows its mount tree: a name that leads to a
+/// node enters the root of the mount of the node, the directory of the enclosing mount, or a
+/// synthetic directory, whatever the entry of the enclosing mount with that name is. `..` in the
+/// root of a mount therefore returns to the directory that holds its guest directory, unless it
+/// comes from an absolute link target, a host path below that root. A walk of a sandbox starts from
+/// its root and stays in it.
 pub(super) struct Walker<'a> {
-    /// The sandbox whose root the walk starts from.
-    sandbox: &'a Sandbox,
-    /// Directories entered below the root, innermost last.
-    dirs: Vec<File>,
-    /// The path of the innermost directory, relative to the root.
-    path: PathBuf,
-    /// Components still to walk, including expanded link targets.
-    pending: VecDeque<WalkComponent<OsString>>,
+    /// The namespace whose mount tree the walk follows, or `None` for a walk of one sandbox.
+    namespace: Option<&'a Namespace>,
+    /// Directories that the walk entered, innermost last; the first is where the walk started.
+    frames: Vec<Frame<'a>>,
+    /// Components still to walk, including expanded link targets, each with the number of
+    /// directories that a `..` among them leaves the walk at least.
+    pending: VecDeque<(WalkComponent<OsString>, usize)>,
+    /// That number for the component being walked.
+    floor: usize,
     /// The last name pushed in the innermost directory.
     entry: Option<Entry>,
     /// Whether the walk follows links as Windows does, rather than as a guest path does: Windows
@@ -71,6 +183,25 @@ impl<'a> Walker<'a> {
     /// Prepares a walk of `relative` from the root of `sandbox`, which fails with a permission error
     /// if `relative` has a root or a Windows prefix.
     pub(super) fn new(sandbox: &'a Sandbox, relative: &Path) -> io::Result<Self> {
+        Self::start(None, Frame::root(sandbox), relative)
+    }
+
+    /// Prepares a walk of `relative` from the root of `namespace`, which fails with a permission
+    /// error if `relative` has a root or a Windows prefix.
+    pub(super) fn in_namespace(namespace: &'a Namespace, relative: &Path) -> io::Result<Self> {
+        let root: Frame<'a> = match namespace.mount_at(NodeId::ROOT) {
+            Some(mount) => Frame::mount_root(OsString::new(), namespace, mount, NodeId::ROOT),
+            None => Frame::synthetic(OsString::new(), NodeId::ROOT),
+        };
+        Self::start(Some(namespace), root, relative)
+    }
+
+    /// Prepares a walk of `relative` from `root`.
+    fn start(
+        namespace: Option<&'a Namespace>,
+        root: Frame<'a>,
+        relative: &Path,
+    ) -> io::Result<Self> {
         if relative
             .components()
             .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
@@ -78,10 +209,13 @@ impl<'a> Walker<'a> {
             return Err(ErrorKind::PermissionDenied.into());
         }
         Ok(Self {
-            sandbox,
-            dirs: Vec::new(),
-            path: PathBuf::new(),
-            pending: components(relative).chain(final_dot(relative)).collect(),
+            namespace,
+            frames: vec![root],
+            pending: components(relative)
+                .chain(final_dot(relative))
+                .map(|component| (component, 1))
+                .collect(),
+            floor: 1,
             entry: None,
             #[cfg(windows)]
             lexical: false,
@@ -89,33 +223,61 @@ impl<'a> Walker<'a> {
     }
 
     /// Ends the walk, keeping the directories that it holds for operations on its final entry.
-    pub(super) fn finish(self) -> Lookup<'a> {
-        Lookup {
-            sandbox: self.sandbox,
-            dirs: self.dirs,
-            path: self.path,
-            entry: self.entry,
+    ///
+    /// A final name that leads to the root of a mount, or to a synthetic directory, names that
+    /// directory itself.
+    pub(super) fn finish(mut self) -> io::Result<Lookup<'a>> {
+        if self
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.node.is_some())
+        {
+            self.inspect()?;
+            // Only a directory of the enclosing mount at a node stays a final entry.
+            if self
+                .entry
+                .as_ref()
+                .is_some_and(|entry| entry.file.is_none())
+            {
+                self.enter()?;
+            }
         }
+        Ok(Lookup {
+            frames: self.frames,
+            entry: self.entry,
+        })
     }
 
     /// Prepares a walk of `target`, as the target of a link in the innermost directory of
     /// `lookup`, which follows links as Windows does.
+    ///
+    /// Windows follows the link on the host, so the walk stays in the sandbox of the link.
     #[cfg(windows)]
     pub(super) fn at(lookup: &Lookup<'a>, target: &Path) -> io::Result<Self> {
+        let root: usize = lookup
+            .frames
+            .iter()
+            .rposition(|frame| frame.host.as_ref().is_some_and(HostDir::is_root))
+            .ok_or(ErrorKind::InvalidInput)?;
         let mut walker: Self = Self {
-            sandbox: lookup.sandbox,
-            dirs: lookup
-                .dirs
+            namespace: None,
+            frames: lookup.frames[root..]
                 .iter()
-                .map(File::try_clone)
+                .map(Frame::try_clone)
                 .collect::<io::Result<_>>()?,
-            path: lookup.path.clone(),
             pending: VecDeque::new(),
+            floor: 1,
             entry: None,
             lexical: true,
         };
         walker.expand(target)?;
         Ok(walker)
+    }
+
+    /// Returns the innermost directory.
+    fn top(&self) -> &Frame<'a> {
+        // The directory that the walk started from is never dropped.
+        &self.frames[self.frames.len() - 1]
     }
 
     /// Continues the walk with the target of a link, from the directory of the link.
@@ -132,12 +294,27 @@ impl<'a> Walker<'a> {
                 target
             };
         let directory: bool = sys::names_directory(target);
-        let mut expanded: Vec<WalkComponent<OsString>> = match self.sandbox.below_root(target)? {
+        // A link lies in a host directory, whose sandbox anchors an absolute target.
+        let sandbox: &'a Sandbox = self
+            .top()
+            .host
+            .as_ref()
+            .ok_or(ErrorKind::InvalidInput)?
+            .sandbox;
+        // A relative target walks on from the link's directory, with the bounds of the link: as a
+        // guest path does, so its `..` may leave the mount, unless the link lies in an absolute
+        // target.
+        let mut floor: usize = self.floor;
+        let mut expanded: Vec<WalkComponent<OsString>> = match sandbox.below_root(target)? {
             None => components(target).collect(),
             Some(suffix) => {
-                // An absolute target restarts from the pinned root, not from the host's root.
-                self.dirs.clear();
-                self.path.clear();
+                // An absolute target restarts from the pinned root, not from the host's root. The
+                // directories of the sandbox are the innermost ones of the walk, down to its root,
+                // which the `..` of the target, a host path below that root, never leaves.
+                while self.top().host.as_ref().is_some_and(|host| !host.is_root()) {
+                    self.frames.pop();
+                }
+                floor = self.frames.len();
                 components(&suffix).collect()
             },
         };
@@ -147,24 +324,43 @@ impl<'a> Walker<'a> {
             expanded.push(WalkComponent::Current);
         }
         for component in expanded.into_iter().rev() {
-            self.pending.push_front(component);
+            self.pending.push_front((component, floor));
         }
         Ok(())
     }
 
     /// Makes the last inspected entry, which the walk requires to be a directory, current.
     fn enter(&mut self) -> io::Result<()> {
+        if self
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.node.is_some() && entry.kind.is_none())
+        {
+            self.inspect()?;
+        }
         let Some(entry) = self.entry.take() else {
             return Ok(());
         };
-        match (entry.kind, entry.file) {
-            (Some(EntryKind::Directory), Some(file)) => {
-                self.path.push(entry.name);
-                self.dirs.push(file);
-                Ok(())
+        let mounted: Option<(&'a Namespace, MountId)> = entry
+            .node
+            .zip(self.namespace)
+            .and_then(|(node, namespace)| namespace.mount_at(node).map(|mount| (namespace, mount)));
+        let frame: Frame<'a> = match (mounted, entry.node, entry.file, &self.top().host) {
+            (Some((namespace, mount)), Some(node), ..) => {
+                Frame::mount_root(entry.name, namespace, mount, node)
             },
-            _ => Err(ErrorKind::NotADirectory.into()),
-        }
+            // The enclosing mount has the directory of the node.
+            (None, Some(node), Some(file), Some(host)) => {
+                Frame::below(entry.name, host, file, Some(node))
+            },
+            (None, Some(node), ..) => Frame::synthetic(entry.name, node),
+            (None, None, Some(file), Some(host)) if entry.kind == Some(EntryKind::Directory) => {
+                Frame::below(entry.name, host, file, None)
+            },
+            _ => return Err(ErrorKind::NotADirectory.into()),
+        };
+        self.frames.push(frame);
+        Ok(())
     }
 }
 
@@ -175,7 +371,9 @@ impl Adapter for Walker<'_> {
     type Error = io::Error;
 
     fn next_component(&mut self) -> Option<WalkComponent<OsString>> {
-        self.pending.pop_front()
+        let (component, floor): (WalkComponent<OsString>, usize) = self.pending.pop_front()?;
+        self.floor = floor;
+        Some(component)
     }
 
     fn requires_directory(&self) -> bool {
@@ -187,7 +385,9 @@ impl Adapter for Walker<'_> {
             // A final `.` is looked up as `..` is, and leaves the walk in the directory it reached.
             self.enter()?;
             #[cfg(target_os = "linux")]
-            sys::search(self.dirs.last().unwrap_or(&self.sandbox.dir))?;
+            if let Some(host) = &self.top().host {
+                sys::search(host.handle())?;
+            }
             return Ok(());
         }
         // A name that parses as more than itself, such as the drive-relative `C:x` on Windows,
@@ -196,11 +396,17 @@ impl Adapter for Walker<'_> {
             return Err(ErrorKind::PermissionDenied.into());
         }
         self.enter()?;
+        let node: Option<NodeId> = self
+            .namespace
+            .zip(self.top().node)
+            .and_then(|(namespace, node)| namespace.child(node, &name));
         self.entry = Some(Entry {
             name,
             file: None,
             kind: None,
-            missing: false,
+            // A synthetic directory holds nothing but the nodes below it.
+            missing: node.is_none() && self.top().host.is_none(),
+            node,
         });
         Ok(())
     }
@@ -210,21 +416,55 @@ impl Adapter for Walker<'_> {
         // As on the host, `..` is looked up in the directory, which must be searchable; that
         // check never asks for its parent.
         #[cfg(target_os = "linux")]
-        sys::search(self.dirs.last().unwrap_or(&self.sandbox.dir))?;
-        // Return to a directory that this walk already holds; the root has none above it.
-        if self.dirs.pop().is_none() {
+        if let Some(host) = &self.top().host {
+            sys::search(host.handle())?;
+        }
+        // Return to a directory that this walk already holds; the first one has none above it, and
+        // an absolute link target keeps the root of its mount.
+        if self.frames.len() <= self.floor {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        self.path.pop();
+        self.frames.pop();
         Ok(())
     }
 
     fn inspect(&mut self) -> io::Result<EntryKind> {
-        let directory: &File = self.dirs.last().unwrap_or(&self.sandbox.dir);
         let Some(entry) = self.entry.as_mut() else {
             return Ok(EntryKind::Directory);
         };
-        let file: File = sys::open_entry(directory, &entry.name).inspect_err(|error| {
+        let host: Option<&HostDir<'_>> = self.frames[self.frames.len() - 1].host.as_ref();
+        if let Some(node) = entry.node {
+            // A node is a directory: the root of its mount, or else the directory of the enclosing
+            // mount if it has one, never followed, or else a synthetic one.
+            let mounted: bool = self
+                .namespace
+                .is_some_and(|namespace| namespace.mount_at(node).is_some());
+            if !mounted
+                && entry.kind.is_none()
+                && let Some(host) = host
+            {
+                match sys::open_entry(host.handle(), &entry.name) {
+                    Ok(file) if kind(&file.metadata()?) == EntryKind::Directory => {
+                        entry.file = Some(file);
+                    },
+                    Ok(_) => {},
+                    Err(error) if error.kind() == ErrorKind::NotFound => {},
+                    Err(error) => return Err(error),
+                }
+            }
+            // As on the host, a mount point is looked up in the directory that holds it, which
+            // must be searchable, although the walk does not open the entry there.
+            #[cfg(target_os = "linux")]
+            if mounted && let Some(host) = host {
+                sys::search(host.handle())?;
+            }
+            entry.kind = Some(EntryKind::Directory);
+            return Ok(EntryKind::Directory);
+        }
+        let Some(host) = host else {
+            return Err(ErrorKind::NotFound.into());
+        };
+        let file: File = sys::open_entry(host.handle(), &entry.name).inspect_err(|error| {
             entry.missing = error.kind() == ErrorKind::NotFound;
         })?;
         let kind: EntryKind = kind(&file.metadata()?);

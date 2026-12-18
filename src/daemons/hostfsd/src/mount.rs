@@ -158,6 +158,13 @@ impl HostMount {
     pub fn guest_directory(&self) -> &str {
         &self.guest_directory
     }
+
+    /// Returns the components of the guest directory below the hostfs mount point, outermost first.
+    pub(crate) fn target(&self) -> impl Iterator<Item = &str> {
+        self.guest_directory[HOSTFS_MOUNT_PATH.len()..]
+            .split('/')
+            .filter(|component| !component.is_empty())
+    }
 }
 
 //==================================================================================================
