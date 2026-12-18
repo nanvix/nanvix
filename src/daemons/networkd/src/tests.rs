@@ -70,6 +70,7 @@ use ::syscall::{
                 ReceiveSocketResponse,
                 SendToSocketRequest,
                 ShutdownSocketRequest,
+                SocketCancel,
             },
         },
         un::SocketAddrUnix,
@@ -352,6 +353,136 @@ fn close_cancels_blocked_calls() {
         .read(&mut buffer)
         .expect("the peer should see the end of the stream");
     assert_eq!(count, 0, "the peer should see the end of the stream");
+}
+
+//==================================================================================================
+// Cancellation
+//==================================================================================================
+
+/// Number of connections that fill the backlog of a TCP listener whose backlog is 1: Linux queues
+/// one more connection than the backlog, and Windows none.
+#[cfg(target_os = "linux")]
+const QUEUED_CONNECTIONS: usize = 2;
+#[cfg(windows)]
+const QUEUED_CONNECTIONS: usize = 1;
+
+/// Gives `request` the request identifier `request_id`.
+fn with_id(mut request: Message, request_id: u32) -> Message {
+    RequestIdentifier::from_raw(request_id).write_to(&mut request);
+    request
+}
+
+/// Creates a TCP socket that listens on a loopback port with a backlog of 1 through `daemon`, and
+/// returns its guest descriptor and port.
+fn listening_socket(daemon: &NetworkDaemon) -> (i32, u16) {
+    let listener: i32 = socket(daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create the listening socket");
+    call(daemon, BindSocketRequest::build(tid(), listener, &loopback(0))).expect("bind");
+    call(daemon, ListenSocketRequest::build(tid(), listener, 1)).expect("listen");
+    let response: SystemCallMessage =
+        call(daemon, GetSockNameRequest::build(tid(), listener)).expect("getsockname");
+    let addr: SocketAddress = GetSockNameResponse::from_bytes(response.payload)
+        .address()
+        .expect("the response should carry a valid address");
+    (listener, as_ipv4(&addr).port())
+}
+
+/// Cancels the call `request_id` on `sockfd` through `daemon`, as the thread of the tests does when
+/// a signal interrupts it, and returns whether the cancellation came before the call completed.
+fn cancel(daemon: &NetworkDaemon, sockfd: i32, request_id: u32) -> bool {
+    let request: Message =
+        SocketCancel::build_request(tid(), sockfd, RequestIdentifier::from_raw(request_id));
+    let response: SystemCallMessage =
+        call(daemon, with_id(request, u32::MAX)).expect("networkd should answer a cancellation");
+    SocketCancel::cancelled(&response.payload)
+}
+
+/// Tests that cancelling an `accept()` that waits ends it promptly, without an answer, and that
+/// another `accept()` on the same listener goes on and gets the next connection, after which it
+/// can no longer be cancelled.
+#[test]
+fn cancel_ends_only_the_cancelled_accept() {
+    let daemon: Arc<NetworkDaemon> =
+        Arc::new(NetworkDaemon::new(HostFilter::allow_all()).expect("networkd"));
+    let (listener, port): (i32, u16) = listening_socket(&daemon);
+    let cancelled: mpsc::Receiver<Option<Message>> = spawn_call(&daemon, move |daemon| {
+        let request: Message = with_id(AcceptSocketRequest::build(tid(), listener), 1);
+        daemon.admit(&request);
+        daemon.handle_message(request)
+    });
+    let other: mpsc::Receiver<Result<i32, ErrorCode>> = spawn_call(&daemon, move |daemon| {
+        let request: Message = with_id(AcceptSocketRequest::build(tid(), listener), 2);
+        call(daemon, request)
+            .map(|response| AcceptSocketResponse::from_bytes(response.payload).sockfd)
+    });
+
+    thread::sleep(BLOCK_DELAY);
+    assert!(cancel(&daemon, listener, 1), "the accept() should be cancelled before it completed");
+    let answer: Option<Message> = cancelled
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("the cancelled accept() should return promptly");
+    assert!(answer.is_none(), "a cancelled accept() should not be answered");
+    assert!(other.try_recv().is_err(), "the other accept() should go on waiting");
+
+    let _client: TcpStream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let accepted: i32 = other
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("the other accept() should return")
+        .expect("the other accept() should get the connection");
+    assert!(!cancel(&daemon, listener, 2), "a completed accept() should not be cancelled");
+    close(&daemon, accepted).expect("close the accepted socket");
+    close(&daemon, listener).expect("close the listening socket");
+}
+
+/// Tests that cancelling a `connect()` that waits for a listener that does not answer ends it
+/// promptly, without an answer.
+#[test]
+fn cancel_ends_a_waiting_connect() {
+    let daemon: Arc<NetworkDaemon> =
+        Arc::new(NetworkDaemon::new(HostFilter::allow_all()).expect("networkd"));
+    let (listener, port): (i32, u16) = listening_socket(&daemon);
+    // The listener does not answer a connection once its backlog is full: Linux drops it until the
+    // backlog has room, and Windows refuses it after about two seconds.
+    let _queued: Vec<TcpStream> = (0..QUEUED_CONNECTIONS)
+        .map(|_| TcpStream::connect(("127.0.0.1", port)).expect("connect"))
+        .collect();
+    let client: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create the client socket");
+    let connected: mpsc::Receiver<Option<Message>> = spawn_call(&daemon, move |daemon| {
+        let request: Message = ConnectSocketRequest::build(tid(), client, &loopback(port));
+        daemon.handle_message(with_id(request, 1))
+    });
+
+    thread::sleep(BLOCK_DELAY);
+    assert!(cancel(&daemon, client, 1), "the connect() should be cancelled before it completed");
+    let answer: Option<Message> = connected
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("the cancelled connect() should return promptly");
+    assert!(answer.is_none(), "a cancelled connect() should not be answered");
+    close(&daemon, client).expect("close the client socket");
+    close(&daemon, listener).expect("close the listening socket");
+}
+
+/// Tests that a `connect()` that a cancellation reaches before it starts does not reach its socket,
+/// which could be another socket by then, if the guest closed the first one and the host reused its
+/// descriptor: the socket stays unconnected.
+#[test]
+fn cancel_before_start_leaves_the_socket_alone() {
+    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all()).expect("networkd");
+    let (listener, port): (i32, u16) = listening_socket(&daemon);
+    let client: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create the client socket");
+    let request: Message = with_id(ConnectSocketRequest::build(tid(), client, &loopback(port)), 1);
+    daemon.admit(&request);
+    assert!(cancel(&daemon, client, 1), "the connect() should be cancelled before it starts");
+    assert!(
+        daemon.handle_message(request).is_none(),
+        "a cancelled connect() should not be answered"
+    );
+    // A connection in progress would make this one fail with `EALREADY` or `EISCONN`.
+    connect(&daemon, client, &loopback(port)).expect("the socket should still be unconnected");
+    close(&daemon, client).expect("close the client socket");
+    close(&daemon, listener).expect("close the listening socket");
 }
 
 //==================================================================================================

@@ -5,14 +5,22 @@
 // Imports
 //==================================================================================================
 
-use crate::endpoint::{
-    EndpointInfo,
-    EndpointTable,
-    PinnedEndpoint,
+use crate::{
+    calls::{
+        Call,
+        CallKey,
+        CallTable,
+    },
+    endpoint::{
+        EndpointInfo,
+        EndpointTable,
+        PinnedEndpoint,
+    },
 };
 use ::log::{
     error,
     trace,
+    warn,
 };
 use ::net_backend::{
     HostFilter,
@@ -20,6 +28,7 @@ use ::net_backend::{
     cancel::Cancellation,
     error::NetError,
 };
+use ::std::sync::Arc;
 use ::sys::{
     error::{
         Error,
@@ -30,6 +39,7 @@ use ::sys::{
         MessageReceiver,
         MessageSender,
         MessageType,
+        RequestIdentifier,
     },
     pm::{
         ProcessIdentifier,
@@ -79,6 +89,7 @@ use ::syscall::{
             SendToSocketResponse,
             ShutdownSocketRequest,
             ShutdownSocketResponse,
+            SocketCancel,
         },
     },
     unistd::message::{
@@ -114,6 +125,20 @@ pub fn is_networking_kind(kind: &SystemCallMessageKind) -> bool {
             | SystemCallMessageKind::SendToSocketRequest
             | SystemCallMessageKind::ShutdownSocketRequest
             | SystemCallMessageKind::PollSocketRequest
+            | SystemCallMessageKind::SocketCancelRequest
+    )
+}
+
+///
+/// # Description
+///
+/// Determines whether a given message kind corresponds to a networking system call that can wait,
+/// and that the calling guest thread can therefore cancel (see the `calls` module).
+///
+pub fn is_cancellable_kind(kind: &SystemCallMessageKind) -> bool {
+    matches!(
+        kind,
+        SystemCallMessageKind::AcceptSocketRequest | SystemCallMessageKind::ConnectSocketRequest
     )
 }
 
@@ -127,18 +152,20 @@ pub fn is_networking_kind(kind: &SystemCallMessageKind) -> bool {
 /// - `backend`: Reference to the networking backend.
 /// - `filter`: Host egress filter applied to guest `connect()` destinations.
 /// - `endpoints`: Host endpoints that the daemon created for the guest.
+/// - `calls`: Calls in flight that their guest thread can cancel.
 /// - `source`: The message source (identifies the calling thread).
 /// - `syscall_msg`: The parsed system call message.
 ///
 /// # Returns
 ///
 /// The response message on success. Returns `None` if the message source has no thread
-/// identifier or if the message is not a networking message.
+/// identifier, if the message is not a networking message, or if the guest cancelled the call.
 ///
 pub fn dispatch_message(
     backend: &NetBackend,
     filter: &HostFilter,
     endpoints: &EndpointTable,
+    calls: &Arc<CallTable>,
     source: MessageSender,
     syscall_msg: SystemCallMessage,
 ) -> Option<Message> {
@@ -151,7 +178,8 @@ pub fn dispatch_message(
     match syscall_msg.kind() {
         SystemCallMessageKind::AcceptSocketRequest => {
             let request: AcceptSocketRequest = AcceptSocketRequest::from_bytes(syscall_msg.payload);
-            Some(do_accept(backend, endpoints, tid, request))
+            let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()));
+            do_accept(backend, endpoints, &call, tid, request)
         },
         SystemCallMessageKind::BindSocketRequest => {
             let request: BindSocketRequest = BindSocketRequest::from_bytes(syscall_msg.payload);
@@ -164,7 +192,8 @@ pub fn dispatch_message(
         SystemCallMessageKind::ConnectSocketRequest => {
             let request: ConnectSocketRequest =
                 ConnectSocketRequest::from_bytes(syscall_msg.payload);
-            Some(do_connect(backend, filter, endpoints, tid, request))
+            let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()));
+            do_connect(backend, filter, endpoints, &call, tid, request)
         },
         SystemCallMessageKind::CreateSocketPairRequest => {
             let request: CreateSocketPairRequest =
@@ -196,7 +225,20 @@ pub fn dispatch_message(
             let request: PollSocketRequest = PollSocketRequest::from_bytes(syscall_msg.payload);
             Some(do_poll(backend, endpoints, tid, request))
         },
-        _ => None,
+        SystemCallMessageKind::SocketCancelRequest => {
+            let target: RequestIdentifier = SocketCancel::target(&syscall_msg.payload);
+            let cancelled: bool = calls.cancel(CallKey::new(source, target));
+            trace!(
+                "networkd::cancel(): tid={tid:?}, sockfd={}, request_id={}, cancelled={cancelled}",
+                SocketCancel::sockfd(&syscall_msg.payload),
+                target.raw()
+            );
+            Some(SocketCancel::build_response(tid, cancelled))
+        },
+        kind => {
+            warn!("networkd::dispatch(): unexpected request (kind={kind:?}, tid={tid:?})");
+            None
+        },
     }
 }
 
@@ -540,9 +582,10 @@ fn do_connect(
     backend: &NetBackend,
     filter: &HostFilter,
     endpoints: &EndpointTable,
+    call: &Call,
     tid: ThreadIdentifier,
     request: ConnectSocketRequest,
-) -> Message {
+) -> Option<Message> {
     trace!("networkd::connect(): tid={tid:?}, request={request:?}");
     // Enforce host egress policy before performing the real connect. The guest
     // never makes the syscall itself, so refusing here is an unbypassable
@@ -563,25 +606,29 @@ fn do_connect(
     // which decoding validates against its family.
     let address: SocketAddress = match decode_address("connect", tid, request.address()) {
         Ok(address) => address,
-        Err(response) => return response,
+        Err(response) => return answer(call, response),
     };
     // Pin the endpoint, so that the check and the connect apply to the same socket even if the
     // guest closes its descriptor concurrently.
-    let endpoint: PinnedEndpoint<'_> = match endpoints.pin(backend, to_host_fd(request.sockfd)) {
-        Ok(endpoint) => endpoint,
-        Err(code) => return build_error(tid, code),
-    };
+    let endpoint: PinnedEndpoint<'_> =
+        match endpoints.pin_with(backend, to_host_fd(request.sockfd), call.cancellation()) {
+            Ok(endpoint) => endpoint,
+            Err(code) => return answer(call, build_error(tid, code)),
+        };
     if !permits(filter, endpoint.info(), &address) {
         trace!("networkd::connect(): destination denied by host egress filter");
-        return build_error(tid, ErrorCode::PermissionDenied);
+        return answer(call, build_error(tid, ErrorCode::PermissionDenied));
     }
     let connected: Result<(), NetError> =
         backend.connect(endpoint.fd(), &address, Some(endpoint.cancellation()));
-    match endpoint.complete(connected) {
+    let response: Message = match endpoint.complete(connected) {
         Ok(()) => ConnectSocketResponse::build(tid),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
-    }
+    };
+    // A connection that started before the cancellation goes on in the background, as POSIX
+    // requires.
+    answer(call, response)
 }
 
 fn do_listen(
@@ -631,15 +678,29 @@ fn do_getsockname(
 fn do_accept(
     backend: &NetBackend,
     endpoints: &EndpointTable,
+    call: &Call,
     tid: ThreadIdentifier,
     request: AcceptSocketRequest,
-) -> Message {
+) -> Option<Message> {
     trace!("networkd::accept(): tid={tid:?}, request={request:?}");
-    let endpoint: PinnedEndpoint<'_> = match endpoints.pin(backend, to_host_fd(request.sockfd)) {
-        Ok(endpoint) => endpoint,
-        Err(code) => return build_error(tid, code),
-    };
-    match endpoint.complete_accept(backend.accept(endpoint.fd(), Some(endpoint.cancellation()))) {
+    let endpoint: PinnedEndpoint<'_> =
+        match endpoints.pin_with(backend, to_host_fd(request.sockfd), call.cancellation()) {
+            Ok(endpoint) => endpoint,
+            Err(code) => return answer(call, build_error(tid, code)),
+        };
+    let accepted: Result<(i32, SocketAddress), NetError> =
+        endpoint.complete_accept(backend.accept(endpoint.fd(), Some(endpoint.cancellation())));
+    if !call.finish() {
+        // A cancelled call accepts no connection, so this only guards against a leak.
+        if let Ok((new_sockfd, _)) = accepted
+            && let Err(error) = backend.close(new_sockfd)
+        {
+            error!("networkd::accept(): failed to close socket (fd={new_sockfd}, {error:?})");
+        }
+        trace!("networkd::accept(): cancelled (tid={tid:?})");
+        return None;
+    }
+    Some(match accepted {
         Ok((new_sockfd, addr)) => {
             // An accepted socket has the domain, type, and protocol of its listening socket.
             endpoints.insert(new_sockfd, endpoint.info());
@@ -647,7 +708,17 @@ fn do_accept(
         },
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
+    })
+}
+
+/// Returns `response`, the answer to `call`, unless the guest cancelled the call, which is then not
+/// answered (see the `calls` module).
+fn answer(call: &Call, response: Message) -> Option<Message> {
+    if call.finish() {
+        return Some(response);
     }
+    trace!("networkd: call cancelled, not answered");
+    None
 }
 
 fn do_recv(

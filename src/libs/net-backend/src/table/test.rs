@@ -6,6 +6,7 @@ use crate::test::{
     connected_socket,
     full_listener,
     listening_socket,
+    port,
     spawn_call,
     BLOCK_DELAY,
     RETURN_TIMEOUT,
@@ -227,6 +228,49 @@ fn close_cancels_blocked_calls() {
     let call: mpsc::Receiver<CallResult> =
         spawn_pinned_call(&pinned, |backend, fd, wait| backend.accept(fd, Some(wait)).map(|_| ()));
     assert_close_cancels(&backend, &table, (pinned, call), &addr);
+}
+
+/// Tests that cancelling the call of one pin ends that call alone: another call that waits on the
+/// same socket goes on, and accepts the next connection.
+#[test]
+fn cancelling_a_call_leaves_the_others_waiting() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let table: SocketTable<u8> = SocketTable::default();
+    let (listener, addr): (i32, SocketAddress) = listening_socket(&backend, 1);
+    table.insert(listener, 7);
+    let cancellation: Arc<Cancellation> = Arc::new(Cancellation::new());
+    let cancelled: PinnedSocket<'_, u8> = table
+        .pin_with(&backend, listener, Arc::clone(&cancellation))
+        .expect("pin the socket");
+    let other: PinnedSocket<'_, u8> = table.pin(&backend, listener).expect("pin the socket");
+    let cancelled_call: mpsc::Receiver<CallResult> =
+        spawn_pinned_call(&cancelled, |backend, fd, wait| {
+            backend.accept(fd, Some(wait)).map(|_| ())
+        });
+    let other_call: mpsc::Receiver<CallResult> = spawn_pinned_call(&other, |backend, fd, wait| {
+        let (accepted, _): (i32, SocketAddress) = backend.accept(fd, Some(wait))?;
+        backend.close(accepted)
+    });
+
+    thread::sleep(BLOCK_DELAY);
+    assert!(cancellation.cancel_before_commit(), "the call should not have accepted anything");
+    let result: CallResult = cancelled_call
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("the cancelled call should return promptly");
+    assert!(
+        matches!(result, Err(NetError::Errno(ErrorCode::OperationCanceled))),
+        "the cancelled call should fail with ECANCELED, got {result:?}"
+    );
+    assert!(other_call.try_recv().is_err(), "the other call should go on waiting");
+
+    let _client: TcpStream = TcpStream::connect(("127.0.0.1", port(&addr))).expect("connect");
+    let result: CallResult = other_call
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("the other call should accept the connection");
+    assert!(result.is_ok(), "the other call should accept the connection, got {result:?}");
+    drop(cancelled);
+    drop(other);
+    table.close(&backend, listener).expect("close the socket");
 }
 
 /// Tests that the calls pinned before the close of their socket, but that reach the host only

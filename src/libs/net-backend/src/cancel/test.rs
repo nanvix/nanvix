@@ -162,6 +162,43 @@ fn cancelled_poll_fails_on_a_ready_socket() {
     backend.close(fd).expect("close the socket");
 }
 
+/// Tests that a cancellation that comes before a call committed to its result reports it, and that
+/// no attempt of the call runs afterwards, so that the call consumes nothing.
+#[test]
+fn cancel_before_commit_stops_the_call() {
+    let cancellation: Cancellation = Cancellation::new();
+    let pending: Result<(), NetError> =
+        cancellation.attempt(|| Err(NetError::Errno(ErrorCode::TryAgain)));
+    assert!(pending.is_err_and(|error| error.is_would_block()), "the attempt should run");
+    assert!(
+        cancellation.cancel_before_commit(),
+        "a would-block attempt should not commit the call"
+    );
+    let result: Result<(), NetError> =
+        cancellation.attempt(|| panic!("the attempt should not run"));
+    assert!(
+        matches!(result, Err(NetError::Errno(ErrorCode::OperationCanceled))),
+        "the call should be cancelled, got {result:?}"
+    );
+}
+
+/// Tests that a cancellation that comes after a call committed to its result reports it, so that
+/// the call is answered with that result, and still ends the waits of the call.
+#[test]
+fn cancel_after_commit_keeps_the_result() {
+    let cancellation: Cancellation = Cancellation::new();
+    let accepted: Result<i32, NetError> = cancellation.attempt(|| Ok(42));
+    assert_eq!(accepted.expect("the attempt should run"), 42);
+    assert!(
+        !cancellation.cancel_before_commit(),
+        "a cancellation after a successful attempt should report the commit"
+    );
+    assert!(
+        matches!(cancellation.check(), Err(NetError::Errno(ErrorCode::OperationCanceled))),
+        "the waits of the call should end"
+    );
+}
+
 /// Tests that a wait ends once its cancellation is cancelled even if the latch of the cancellation
 /// could not be set, since the wait checks the cancellation again.
 #[test]
