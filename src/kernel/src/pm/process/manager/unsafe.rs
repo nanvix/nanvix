@@ -108,7 +108,8 @@ static REMAINING_QUANTUM: AtomicUsize = AtomicUsize::new(SCHEDULER_FREQ);
 /// ID of thread that owns the FPU.
 pub(super) static FPU_OWNER_TID: AtomicI32 = AtomicI32::new(ThreadIdentifier::KERNEL_RAW);
 
-/// Nesting depth of exception handlers currently being served.
+/// Nesting depth of the exception handlers that the running thread is serving. A context switch
+/// keeps the depth of the outgoing thread on that thread's kernel stack (see `switch()`).
 static SERVING_EXCEPTION: AtomicUsize = AtomicUsize::new(0);
 
 //==================================================================================================
@@ -1460,7 +1461,13 @@ impl ProcessManager {
             CURRENT_PID.store(next_pid.into(), ORDER);
             CURRENT_TID.store(next_tid.into(), ORDER);
 
+            // The exception depth belongs to the outgoing thread: keep it on this stack while other
+            // threads run. The next thread restores its own depth when its call to this function
+            // returns, or starts with none if it is new. A thread that never comes back, such as
+            // one killed from an exception handler, thus leaves no depth behind.
+            let exception_depth: usize = SERVING_EXCEPTION.swap(0, ORDER);
             ContextInformation::switch(from, to, user_tda);
+            SERVING_EXCEPTION.store(exception_depth, ORDER);
         } else {
             // We do not need to perform a context switch, the same thread will continue running.
             PERF_SCHED_SOFT_CONTEXT_SWITCHES.fetch_add(1, ORDER);
@@ -1488,9 +1495,16 @@ impl ProcessManager {
     ///
     /// # Description
     ///
-    /// Marks the CPU as serving an exception and returns an RAII guard that decrements the nesting
-    /// depth on drop. Supports nesting: each call increments a depth counter and the corresponding
-    /// guard decrements it, so the flag remains set until all guards have been dropped.
+    /// Marks the running thread as serving an exception and returns an RAII guard that decrements
+    /// the nesting depth on drop. Supports nesting: each call increments a depth counter and the
+    /// corresponding guard decrements it, so the flag remains set until all guards have been
+    /// dropped.
+    ///
+    /// The depth belongs to the running thread: a context switch takes it away with the outgoing
+    /// thread and gives it back when that thread resumes. So a thread parked in an exception
+    /// handler does not suspend the kernel stack guard checks of other threads, and a thread that
+    /// never resumes, such as one that [`Self::exit`] terminates from an exception handler, leaves
+    /// no depth behind, even though its guard is never dropped.
     ///
     /// # Returns
     ///
@@ -1504,11 +1518,11 @@ impl ProcessManager {
     ///
     /// # Description
     ///
-    /// Returns whether the CPU is currently serving an exception.
+    /// Returns whether the running thread is serving an exception.
     ///
     /// # Returns
     ///
-    /// `true` if the exception handler flag is set, `false` otherwise.
+    /// `true` if the running thread is serving an exception, `false` otherwise.
     ///
     pub(super) fn is_serving_exception() -> bool {
         SERVING_EXCEPTION.load(ORDER) > 0

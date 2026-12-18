@@ -3374,11 +3374,16 @@ impl ProcessManager {
     /// Checks the running thread's kernel stack guard watermark for corruption.
     /// If corrupted, logs an error and halts the VM immediately.
     ///
-    fn check_running_stack_guard(&self) {
-        // Skip when serving an exception: the stack may already be overflowed and
-        // the halt path would aggravate the situation by consuming more stack.
+    /// # Returns
+    ///
+    /// `true` if the watermark was checked, or `false` if the check was skipped because the running
+    /// thread serves an exception.
+    ///
+    fn check_running_stack_guard(&self) -> bool {
+        // Skip when the running thread serves an exception: its stack may already be overflowed
+        // and the halt path would aggravate the situation by consuming more stack.
         if Self::is_serving_exception() {
-            return;
+            return false;
         }
 
         if let Some(ref running) = self.running {
@@ -3399,6 +3404,8 @@ impl ProcessManager {
                 platform::shutdown(ExitStatus::STACK_OVERFLOW_WATERMARK.into());
             }
         }
+
+        true
     }
 
     ///

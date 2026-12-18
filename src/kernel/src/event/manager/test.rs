@@ -17,7 +17,10 @@ use super::{
     MANAGER,
 };
 use crate::{
-    hal::arch::ExceptionInformation,
+    hal::arch::{
+        ContextInformation,
+        ExceptionInformation,
+    },
     ipc::{
         recv_with,
         Mailbox,
@@ -26,10 +29,12 @@ use crate::{
         drain_lifecycle_wakeup,
         KcallResult,
     },
+    mm::VirtMemoryManager,
     pm::{
         new_test_delivery_sequence,
         new_test_message,
         sync::condvar::Condvar,
+        ExceptionGuard,
         ProcessManager,
         SleepError,
         UncommittedMessage,
@@ -40,7 +45,13 @@ use ::alloc::collections::{
     LinkedList,
     VecDeque,
 };
-use ::core::cell::RefCell;
+use ::core::{
+    cell::RefCell,
+    sync::atomic::{
+        AtomicBool,
+        Ordering,
+    },
+};
 use ::sys::{
     error::{
         Error,
@@ -2199,9 +2210,233 @@ fn test_thread_lifecycle_sequence_production_path() -> bool {
     passed && cleanup_passed
 }
 
-/// Runs production-path ordered-delivery tests after process-manager initialization.
+//==================================================================================================
+// Exception Kill Integration Test
+//==================================================================================================
+
+/// Whether the probe thread of the exception-kill test skipped its stack guard check while it
+/// served an exception.
+static PROBE_SKIPPED_WHILE_SERVING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the probe thread of the exception-kill test skipped its stack guard check once it
+/// resumed in its exception handler.
+static PROBE_SKIPPED_AFTER_RESUME: AtomicBool = AtomicBool::new(false);
+
+///
+/// # Description
+///
+/// Returns the identifier of the probe process of the exception-kill test. It is not allocated from
+/// the identifier sequence, so the processes that the kernel creates afterwards keep their
+/// identifiers.
+///
+fn probe_pid() -> ProcessIdentifier {
+    ProcessIdentifier::from(1001)
+}
+
+///
+/// # Description
+///
+/// Runs the kernel stack guard check of the running thread, as the scheduler does before it
+/// switches away from that thread.
+///
+/// # Returns
+///
+/// `true` if the stack guard watermark was checked, or `false` if the check was skipped.
+///
+fn run_stack_guard_check() -> bool {
+    // SAFETY: process-manager access is synchronized during single-threaded kernel startup.
+    unsafe { ProcessManager::get() }.run_stack_guard_check()
+}
+
+///
+/// # Description
+///
+/// Body of the probe thread of [`test_exception_kill_production_path`]. The thread serves an
+/// exception and yields while it does, as a handler that waits for the owner of the exception does.
+/// Once resumed, it returns from that handler. It then takes an exception that no handler serves,
+/// for which the exception handler kills its process.
+///
+extern "C" fn exception_kill_probe() -> ! {
+    let guard: ExceptionGuard = ProcessManager::enter_exception_handler();
+    PROBE_SKIPPED_WHILE_SERVING.store(!run_stack_guard_check(), Ordering::Relaxed);
+    // SAFETY: the probe thread holds no resource.
+    if let Err(error) = unsafe { ProcessManager::giveup() } {
+        error!("probe thread failed to yield (error={error:?})");
+    }
+    PROBE_SKIPPED_AFTER_RESUME.store(!run_stack_guard_check(), Ordering::Relaxed);
+    drop(guard);
+
+    // SAFETY: `ExceptionInformation` is plain-old-data for which the all-zero bit pattern is a valid
+    // value: a division error.
+    let info: ExceptionInformation = unsafe { ::core::mem::zeroed() };
+    // The exception is taken in kernel mode, so no signal is delivered for it: the handler forwards
+    // it to the owner of its vector, and the test event manager has none.
+    let mut ctx: ContextInformation = ContextInformation::default();
+    super::exception_handler(&info, &mut ctx);
+
+    panic!("the exception handler did not kill the process of an unhandled exception");
+}
+
+///
+/// # Description
+///
+/// Verifies, through the production exception, exit, and scheduling paths, that the kernel stack
+/// guard check is suspended only for the thread that serves an exception, and that it runs again
+/// after an exception that no handler serves kills a process.
+///
+/// The kernel thread switches to a probe process that runs [`exception_kill_probe`], runs the stack
+/// guard check while the probe serves an exception, and switches back to the probe. The probe then
+/// takes an exception that has no owner, so [`exception_handler`](super::exception_handler) kills
+/// it with [`ProcessManager::exit`], which switches to the kernel thread for good, without dropping
+/// the exception guard of the handler. The kernel thread then runs the stack guard check again.
+///
+/// # Returns
+///
+/// `true` if the stack guard check runs for every thread but the one that serves an exception,
+/// otherwise `false`.
+///
+fn test_exception_kill_production_path() -> bool {
+    // The test receives the lifecycle records of the probe process, so it must start with none.
+    // SAFETY: process-manager access is synchronized during single-threaded kernel startup.
+    if unsafe { ProcessManager::get() }.has_pending_lifecycle() {
+        error!("lifecycle records are pending before the test");
+        return false;
+    }
+
+    // Install a global event manager without registering hardware handlers, as the ordered-delivery
+    // test does, so that the exception handler finds no owner for the exception. The manager is
+    // removed once the probe process is gone.
+    unsafe {
+        MANAGER = Some(EventManager(RefCell::new(make_inner())));
+    }
+    // The context switches replace the exception-entry guard of the boot stack.
+    #[cfg(feature = "exception-stack-guard")]
+    let boot_stack_guard: u32 = crate::mm::kstack::EXCP_STACK_GUARD.load(Ordering::Acquire);
+    PROBE_SKIPPED_WHILE_SERVING.store(false, Ordering::Relaxed);
+    PROBE_SKIPPED_AFTER_RESUME.store(false, Ordering::Relaxed);
+
+    // SAFETY: process-manager and memory-manager access is synchronized during single-threaded
+    // kernel startup.
+    let spawned: Result<ThreadIdentifier, Error> = unsafe {
+        ProcessManager::get_mut().spawn_kernel_test_process(
+            VirtMemoryManager::get_mut(),
+            probe_pid(),
+            exception_kill_probe,
+        )
+    };
+    let passed: bool = match spawned {
+        Ok(_tid) => run_exception_kill(),
+        Err(error) => {
+            error!("failed to create the probe process (error={error:?})");
+            false
+        },
+    };
+
+    #[cfg(feature = "exception-stack-guard")]
+    crate::mm::kstack::set_active_guard(boot_stack_guard);
+    unsafe {
+        MANAGER = None;
+    }
+
+    passed
+}
+
+///
+/// # Description
+///
+/// Runs the probe process of [`test_exception_kill_production_path`] until the exception handler
+/// kills it, running the stack guard check of the kernel thread on the way, and then reclaims the
+/// probe process.
+///
+/// # Returns
+///
+/// `true` if the stack guard checks behaved as expected and the probe process was reclaimed,
+/// otherwise `false`.
+///
+fn run_exception_kill() -> bool {
+    let mut passed: bool = true;
+
+    // Switch to the probe thread, which serves an exception and yields back.
+    // SAFETY: the kernel thread holds no resource.
+    if let Err(error) = unsafe { ProcessManager::giveup() } {
+        error!("failed to switch to the probe thread (error={error:?})");
+        return false;
+    }
+    if !run_stack_guard_check() {
+        error!("a thread serving an exception suspended the stack guard check of another thread");
+        passed = false;
+    }
+
+    // Switch back to the probe thread, which takes an exception that no handler serves.
+    // SAFETY: the kernel thread holds no resource.
+    if let Err(error) = unsafe { ProcessManager::giveup() } {
+        error!("failed to switch back to the probe thread (error={error:?})");
+        return false;
+    }
+    if !run_stack_guard_check() {
+        error!("killing a process from an exception handler suspended later stack guard checks");
+        passed = false;
+    }
+
+    if !PROBE_SKIPPED_WHILE_SERVING.load(Ordering::Relaxed) {
+        error!("a thread serving an exception ran its stack guard check");
+        passed = false;
+    }
+    if !PROBE_SKIPPED_AFTER_RESUME.load(Ordering::Relaxed) {
+        error!("a thread that resumed in an exception handler ran its stack guard check");
+        passed = false;
+    }
+
+    let reclaimed: bool = reclaim_killed_probe();
+    passed && reclaimed
+}
+
+///
+/// # Description
+///
+/// Harvests the killed probe process and receives its lifecycle records, so that the test leaves no
+/// process or lifecycle record behind.
+///
+/// # Returns
+///
+/// `true` if the probe process was killed and reclaimed, otherwise `false`.
+///
+fn reclaim_killed_probe() -> bool {
+    // SAFETY: process-manager and memory-manager access is synchronized during single-threaded
+    // kernel startup.
+    let (pm, mm): (&mut ProcessManager, &mut VirtMemoryManager) =
+        unsafe { (ProcessManager::get_mut(), VirtMemoryManager::get_mut()) };
+
+    let mut passed: bool = match pm.harvest_zombies(mm) {
+        Ok(Some(harvested)) if harvested.info().pid == probe_pid() => true,
+        _ => {
+            error!("the probe process was not killed");
+            false
+        },
+    };
+
+    // The creation of the probe process, the termination of its thread, and its termination.
+    for expected in [
+        MessageType::ProcessCreationEvent,
+        MessageType::ThreadTerminationEvent,
+        MessageType::ProcessTerminationEvent,
+    ] {
+        match pm.receive_test_lifecycle() {
+            Some(message) if message.message_type == expected => {},
+            _ => {
+                error!("missing lifecycle record of the probe process (type={expected:?})");
+                passed = false;
+            },
+        }
+    }
+
+    passed
+}
+
+/// Runs production-path integration tests after process-manager initialization.
 pub fn test_delivery_integration() -> bool {
     let mut passed: bool = run_test!(test_ordered_delivery_production_path);
     passed &= run_test!(test_thread_lifecycle_sequence_production_path);
+    passed &= run_test!(test_exception_kill_production_path);
     passed
 }
