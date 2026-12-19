@@ -310,6 +310,7 @@ pub const MAX_DIR_ENTRY_NAME_LEN: usize =
 
 pub use self::error::{
     HOSTFS_ERR_BAD_FD,
+    HOSTFS_ERR_BUSY,
     HOSTFS_ERR_CROSS_DEVICE,
     HOSTFS_ERR_EXISTS,
     HOSTFS_ERR_INVALID,
@@ -323,6 +324,7 @@ pub use self::error::{
     HOSTFS_ERR_NOT_SUPPORTED,
     HOSTFS_ERR_OVERFLOW,
     HOSTFS_ERR_PERMISSION,
+    HOSTFS_ERR_READ_ONLY,
 };
 
 //==================================================================================================

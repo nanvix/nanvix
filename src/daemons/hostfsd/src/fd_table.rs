@@ -5,6 +5,11 @@
 //!
 //! Maps remote file descriptors (returned to the guest) to host-side file handles.
 
+use crate::{
+    mount::MountAccess,
+    namespace::MountId,
+    sandbox::same_name,
+};
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -25,14 +30,23 @@ pub struct FdTable {
 
 /// An entry in the FD table.
 pub struct FdEntry {
-    /// The host-side file handle.
-    pub file: File,
+    /// The host-side file handle, or `None` for a synthetic directory of the namespace.
+    pub file: Option<File>,
     /// Whether this entry is a directory (for readdir operations).
     pub is_dir: bool,
     /// Whether the descriptor is for execution/search rather than data I/O.
     pub execute_only: bool,
     /// Virtual seek position for execute/search descriptors.
     pub execute_position: u64,
+    /// The mount that the descriptor was opened in, or `None` for a synthetic directory.
+    ///
+    /// The mount and its access are recorded when the descriptor is opened and never change, so
+    /// descriptors that the guest duplicates or inherits keep them.
+    pub mount: Option<MountId>,
+    /// The access of the mount of the descriptor; a synthetic directory is read-only.
+    pub access: MountAccess,
+    /// Names of the nodes of the mount tree below the directory, which its listings show.
+    nodes: Vec<OsString>,
     /// Cached directory entries (rebuilt whenever a listing starts at its first entry).
     dir_cache: Option<Vec<DirCacheEntry>>,
 }
@@ -48,6 +62,71 @@ pub struct DirCacheEntry {
 }
 
 impl FdEntry {
+    ///
+    /// # Description
+    ///
+    /// Creates an entry for a descriptor opened in `mount`.
+    ///
+    /// # Parameters
+    ///
+    /// - `file`: The host-side file handle, or `None` for a synthetic directory.
+    /// - `is_dir`: Whether the descriptor is for a directory.
+    /// - `execute_only`: Whether the descriptor is for execution/search rather than data I/O.
+    /// - `mount`: The mount that the descriptor was opened in, or `None` for a synthetic directory.
+    /// - `access`: The access of that mount.
+    ///
+    /// # Returns
+    ///
+    /// The entry, whose listings show no node of the mount tree.
+    ///
+    pub fn new(
+        file: Option<File>,
+        is_dir: bool,
+        execute_only: bool,
+        mount: Option<MountId>,
+        access: MountAccess,
+    ) -> Self {
+        Self {
+            file,
+            is_dir,
+            execute_only,
+            execute_position: 0,
+            mount,
+            access,
+            nodes: Vec::new(),
+            dir_cache: None,
+        }
+    }
+
+    /// Makes listings of the directory show `nodes`, the names of the nodes of the mount tree below
+    /// it, in place of the host entries that have their names.
+    pub fn with_nodes(mut self, nodes: Vec<OsString>) -> Self {
+        self.nodes = nodes;
+        self
+    }
+
+    /// Returns the host-side file handle.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a read-only file system error for a synthetic directory, which has no handle.
+    pub fn host(&self) -> io::Result<&File> {
+        self.file
+            .as_ref()
+            .ok_or_else(|| io::ErrorKind::ReadOnlyFilesystem.into())
+    }
+
+    /// Returns the host-side file handle, for I/O.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a read-only file system error for a synthetic directory, which has no handle.
+    pub fn host_mut(&mut self) -> io::Result<&mut File> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| io::ErrorKind::ReadOnlyFilesystem.into())
+    }
+
     /// Returns the directory entry at the given offset, populating the cache on first access.
     ///
     /// Returns `None` if the offset is past the end of the directory.
@@ -60,21 +139,34 @@ impl FdEntry {
     /// rename of the open directory.
     pub fn readdir_at(&mut self, offset: usize) -> Option<&DirCacheEntry> {
         if offset == 0 || self.dir_cache.is_none() {
-            self.dir_cache = Some(Self::build_dir_cache(&self.file));
+            let entries: Vec<DirCacheEntry> = self.build_dir_cache();
+            self.dir_cache = Some(entries);
         }
         self.dir_cache
             .as_ref()
             .and_then(|entries| entries.get(offset))
     }
 
-    fn build_dir_cache(dir: &File) -> Vec<DirCacheEntry> {
-        match crate::sandbox::read_dir(dir) {
-            Ok(entries) => entries
-                .into_iter()
-                .map(|(name, is_dir, size)| DirCacheEntry { name, is_dir, size })
-                .collect(),
-            Err(_) => Vec::new(),
-        }
+    /// Lists the nodes below the directory, then its host entries, without those that the nodes
+    /// hide: those whose names the host takes for the names of nodes.
+    fn build_dir_cache(&self) -> Vec<DirCacheEntry> {
+        let nodes = self.nodes.iter().map(|name| DirCacheEntry {
+            name: name.clone(),
+            is_dir: true,
+            size: 0,
+        });
+        let host: Vec<(OsString, bool, u64)> = match &self.file {
+            Some(dir) => crate::sandbox::read_dir(dir).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let hidden = |name: &OsString| self.nodes.iter().any(|node| same_name(node, name));
+        nodes
+            .chain(
+                host.into_iter()
+                    .filter(|(name, ..)| !hidden(name))
+                    .map(|(name, is_dir, size)| DirCacheEntry { name, is_dir, size }),
+            )
+            .collect()
     }
 }
 
@@ -87,10 +179,10 @@ impl FdTable {
         }
     }
 
-    /// Allocates a new remote FD for the given file.
+    /// Allocates a new remote FD for the given entry.
     ///
     /// Returns the remote FD, or an error if the table is full.
-    pub fn alloc(&mut self, file: File, is_dir: bool, execute_only: bool) -> io::Result<i32> {
+    pub fn alloc(&mut self, entry: FdEntry) -> io::Result<i32> {
         if self.entries.len() >= MAX_OPEN_FDS {
             return Err(io::Error::other("too many open file descriptors"));
         }
@@ -111,16 +203,7 @@ impl FdTable {
         if self.next_fd <= 0 {
             self.next_fd = 1;
         }
-        self.entries.insert(
-            fd,
-            FdEntry {
-                file,
-                is_dir,
-                execute_only,
-                execute_position: 0,
-                dir_cache: None,
-            },
-        );
+        self.entries.insert(fd, entry);
         Ok(fd)
     }
 

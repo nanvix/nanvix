@@ -17,6 +17,10 @@ use super::{
         kind,
     },
 };
+use crate::namespace::{
+    MountId,
+    NodeId,
+};
 use ::fs_core::path::EntryKind;
 #[cfg(windows)]
 use ::fs_core::path::{
@@ -87,6 +91,29 @@ impl Lookup<'_> {
         self.host()
             .map(HostDir::handle)
             .ok_or_else(|| ErrorKind::ReadOnlyFilesystem.into())
+    }
+
+    /// Returns the mount that serves the final entry, or `None` for a synthetic directory or a
+    /// lookup of a sandbox.
+    pub(crate) fn mount(&self) -> Option<MountId> {
+        self.host().and_then(|host| host.mount)
+    }
+
+    /// Returns the node of the mount tree that the path leads to, if any: the root of a mount, the
+    /// mount point included, or a directory of the namespace, whose name the guest cannot change.
+    pub(crate) fn node(&self) -> Option<NodeId> {
+        match &self.entry {
+            Some(entry) => entry.node,
+            None => self.top().node,
+        }
+    }
+
+    /// Returns the node of the synthetic directory that the path names, if it names one.
+    pub(crate) fn synthetic(&self) -> Option<NodeId> {
+        match (&self.entry, &self.top().host) {
+            (None, None) => self.top().node,
+            _ => None,
+        }
     }
 
     /// Returns the name of the final entry, or `None` when the path names the directory itself.

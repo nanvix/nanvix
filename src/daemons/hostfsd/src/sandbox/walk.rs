@@ -67,6 +67,8 @@ pub(super) struct Frame<'a> {
 pub(super) struct HostDir<'a> {
     /// The sandbox that the directory belongs to.
     pub(super) sandbox: &'a Sandbox,
+    /// The mount that the sandbox serves, if the walk follows a namespace.
+    pub(super) mount: Option<MountId>,
     /// The directory, or `None` for the pinned root of the sandbox.
     pub(super) file: Option<File>,
 }
@@ -91,6 +93,7 @@ impl<'a> Frame<'a> {
             node: None,
             host: Some(HostDir {
                 sandbox,
+                mount: None,
                 file: None,
             }),
         }
@@ -104,6 +107,7 @@ impl<'a> Frame<'a> {
             node: Some(node),
             host: Some(HostDir {
                 sandbox: served.sandbox(),
+                mount: Some(mount),
                 file: None,
             }),
         }
@@ -116,6 +120,7 @@ impl<'a> Frame<'a> {
             node,
             host: Some(HostDir {
                 sandbox: parent.sandbox,
+                mount: parent.mount,
                 file: Some(file),
             }),
         }
@@ -139,6 +144,7 @@ impl<'a> Frame<'a> {
             host: match &self.host {
                 Some(host) => Some(HostDir {
                     sandbox: host.sandbox,
+                    mount: host.mount,
                     file: host.file.as_ref().map(File::try_clone).transpose()?,
                 }),
                 None => None,
