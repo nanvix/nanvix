@@ -30,6 +30,7 @@ use ::alloc::{
     collections::VecDeque,
     vec::Vec,
 };
+use ::core::mem::MaybeUninit;
 
 //==================================================================================================
 // Standalone Functions
@@ -73,6 +74,17 @@ fn request_identifier_generation_skips_active_id_after_wraparound() {
             .expect("another identifier should be available"),
         RequestIdentifier::from_raw(1)
     );
+}
+
+#[test]
+fn request_identifier_write_to_uninit_matches_write_to() {
+    let identifier: RequestIdentifier = RequestIdentifier::from_raw(0x1234_5678);
+    let mut uninit: MaybeUninit<Message> = MaybeUninit::new(message(RequestIdentifier::NONE));
+    identifier.write_to_uninit(&mut uninit);
+    // SAFETY: the message was initialized, and only initialized bytes were written to it.
+    let written: Message = unsafe { uninit.assume_init() };
+
+    assert_eq!(written.to_bytes(), message(identifier).to_bytes());
 }
 
 #[test]
