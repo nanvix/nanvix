@@ -52,7 +52,9 @@ pub fn dlsym(handle: &DlHandle, symbol: &str) -> Result<VirtualAddress, Error> {
             // dlopen(NULL) handle, which is serviced by the DlHandle::GLOBAL
             // branch above.
             match dlfile.lookup_load_group(symbol)? {
-                Some((base, offset)) => Ok(VirtualAddress::from_raw_value(base + offset)),
+                Some((base, offset)) => Ok(VirtualAddress::from_raw_value(
+                    DynamicLibrary::symbol_address(base, offset)?,
+                )),
                 None => {
                     let reason: &str = "symbol not found";
                     ::syslog::warn!("dlsym(): {}", reason);

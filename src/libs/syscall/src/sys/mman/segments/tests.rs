@@ -354,20 +354,22 @@ fn merge_adjacent_merges_runs_of_ranges() {
     }
 }
 
-/// Runs cover a range only if each byte of the range lies in one of them, and the range does not
-/// wrap around the address space.
+/// One run covers a range only if each byte of the range lies in it, and the range does not wrap
+/// around the address space: adjacent runs do not cover a range that spans them.
 #[test]
-fn covers_requires_every_byte_of_range() {
+fn covers_requires_one_run_to_hold_range() {
     // Runs of pages 1 to 3, made of two adjacent runs, and of page 5.
     let runs: Layout = &[(1, 2), (3, 1), (5, 1)];
     // Start address and size of the range, and whether the runs cover it.
-    let cases: [(usize, usize, bool); 8] = [
+    let cases: [(usize, usize, bool); 9] = [
         // In a run.
         (PAGE_SIZE + 4, 8, true),
-        // Across adjacent runs, up to the end of the second one.
-        (2 * PAGE_SIZE - 4, 2 * PAGE_SIZE + 4, true),
+        // A whole run.
+        (PAGE_SIZE, 2 * PAGE_SIZE, true),
         // Up to the end of the last run.
         (6 * PAGE_SIZE - 8, 8, true),
+        // Across adjacent runs.
+        (3 * PAGE_SIZE - 4, 8, false),
         // Below the runs.
         (0, 8, false),
         // Across the start of the first run.

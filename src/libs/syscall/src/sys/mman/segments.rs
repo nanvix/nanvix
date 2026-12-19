@@ -298,17 +298,20 @@ pub(crate) fn push_pieces(
 ///
 /// # Description
 ///
-/// Checks whether runs of mapped pages cover a range of addresses.
+/// Checks whether one run of mapped pages covers a whole range of addresses. Each run is a mapping
+/// of its own, so a range that spans two runs is not covered, even if they are adjacent: a slice or
+/// an unaligned access must stay within one allocation.
 ///
 /// # Parameters
 ///
-/// - `runs`: Base address and size of the runs, in ascending address order, which do not overlap.
+/// - `runs`: Base address and size of the runs.
 /// - `start`: Start address of the range.
 /// - `len`: Size of the range in bytes.
 ///
 /// # Returns
 ///
-/// Whether the range does not wrap around the address space, and each of its bytes lies in a run.
+/// Whether the range does not wrap around the address space, and each of its bytes lies in the same
+/// run.
 ///
 #[cfg(any(feature = "dlfcn", test))]
 pub(crate) fn covers(
@@ -316,22 +319,14 @@ pub(crate) fn covers(
     start: VirtualAddress,
     len: usize,
 ) -> bool {
-    let Some(end) = start.into_raw_value().checked_add(len) else {
+    let start: usize = start.into_raw_value();
+    let Some(end) = start.checked_add(len) else {
         return false;
     };
-    // Lowest address of the range that the runs seen so far do not cover.
-    let mut next: usize = start.into_raw_value();
-    for (run_base, run_size) in runs {
-        if next >= end {
-            break;
-        }
-        // The runs that follow start even higher, so none of them covers `next` either.
-        if run_base.into_raw_value() > next {
-            return false;
-        }
-        next = next.max(run_base.into_raw_value().saturating_add(run_size));
-    }
-    next >= end
+    runs.into_iter().any(|(run_base, run_size)| {
+        let run_base: usize = run_base.into_raw_value();
+        run_base <= start && end <= run_base.saturating_add(run_size)
+    })
 }
 
 ///

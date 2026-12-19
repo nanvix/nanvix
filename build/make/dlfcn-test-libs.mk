@@ -17,6 +17,7 @@ DLFCN_TEST_LIB_PROBE_OBJECT := $(DLFCN_TEST_LIB_OBJDIR)/probe.o
 DLFCN_TEST_LIB_SO := $(DLFCN_TEST_LIB_OBJDIR)/libmul.so
 DLFCN_TEST_LIB_PIE_SO := $(DLFCN_TEST_LIB_OBJDIR)/libmul-pie.so
 DLFCN_TEST_LIB_HIGH_SO := $(DLFCN_TEST_LIB_OBJDIR)/libmul-high.so
+DLFCN_TEST_LIB_HIGH_GNU_SO := $(DLFCN_TEST_LIB_OBJDIR)/libmul-high-gnu.so
 DLFCN_TEST_LIB_TOO_HIGH_SO := $(DLFCN_TEST_LIB_OBJDIR)/libmul-too-high.so
 
 ifeq ($(TARGET),x86_64)
@@ -88,20 +89,30 @@ $(DLFCN_TEST_LIB_TOO_HIGH_SO): $(DLFCN_TEST_LIB_OBJECT) $(DLFCN_TEST_LIBS_MAKEFI
 	@echo "[dlfcn-test] linking libmul-too-high.so for $(TARGET)"
 	$(NANVIX_LIBC_LD) $(DLFCN_TEST_LIB_LDFLAGS) $(DLFCN_TEST_LIB_BASE_OPTION)=0xf0000000 $< -o $@
 
+# A copy of libmul linked at 0x10000000 with a GNU hash table only (.gnu.hash),
+# which the loader prefers to the SysV one, so that test-c-dlfcn can also check
+# the bounds of that table in a malformed copy.
+$(DLFCN_TEST_LIB_HIGH_GNU_SO): $(DLFCN_TEST_LIB_OBJECT) $(DLFCN_TEST_LIBS_MAKEFILE)
+	@echo "[dlfcn-test] linking libmul-high-gnu.so for $(TARGET)"
+	$(NANVIX_LIBC_LD) $(filter-out --hash-style=sysv,$(DLFCN_TEST_LIB_LDFLAGS)) --hash-style=gnu \
+		$(DLFCN_TEST_LIB_BASE_OPTION)=0x10000000 $< -o $@
+
 .PHONY: all-dlfcn-test-libs clean-dlfcn-test-libs
 
 all-dlfcn-test-libs: $(DLFCN_TEST_LIB_SO) $(DLFCN_TEST_LIB_PIE_SO) $(DLFCN_TEST_LIB_HIGH_SO) \
-		$(DLFCN_TEST_LIB_TOO_HIGH_SO)
+		$(DLFCN_TEST_LIB_HIGH_GNU_SO) $(DLFCN_TEST_LIB_TOO_HIGH_SO)
 	@$(MKDIR_CMD) $(LIBRARIES_DIR)
 	$(CP_CMD) $(DLFCN_TEST_LIB_SO) $(LIBRARIES_DIR)/libmul.so
 	$(CP_CMD) $(DLFCN_TEST_LIB_PIE_SO) $(LIBRARIES_DIR)/libmul-pie.so
 	$(CP_CMD) $(DLFCN_TEST_LIB_HIGH_SO) $(LIBRARIES_DIR)/libmul-high.so
+	$(CP_CMD) $(DLFCN_TEST_LIB_HIGH_GNU_SO) $(LIBRARIES_DIR)/libmul-high-gnu.so
 	$(CP_CMD) $(DLFCN_TEST_LIB_TOO_HIGH_SO) $(LIBRARIES_DIR)/libmul-too-high.so
 
 clean-dlfcn-test-libs:
 	$(FORCE_RM_CMD) $(OBJECTS_DIR)/dlfcn-test-libs
 	$(RM_CMD) $(LIBRARIES_DIR)/libmul.so $(LIBRARIES_DIR)/libmul-pie.so \
-		$(LIBRARIES_DIR)/libmul-high.so $(LIBRARIES_DIR)/libmul-too-high.so
+		$(LIBRARIES_DIR)/libmul-high.so $(LIBRARIES_DIR)/libmul-high-gnu.so \
+		$(LIBRARIES_DIR)/libmul-too-high.so
 
 # Direct Rust dlfcn builds and the test RAMFS images consume the staged fixtures.
 # Keep this dependency off all-guest-binaries: production and benchmark builds do
