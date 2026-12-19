@@ -19,8 +19,6 @@ use ::fs_core::path::{
     Component as WalkComponent,
     EntryKind,
 };
-#[cfg(windows)]
-use ::std::path::PathBuf;
 use ::std::{
     collections::VecDeque,
     ffi::OsString,
@@ -37,6 +35,18 @@ use ::std::{
         Path,
     },
 };
+#[cfg(windows)]
+use ::std::{
+    ffi::OsStr,
+    os::windows::ffi::{
+        OsStrExt,
+        OsStringExt,
+    },
+    path::PathBuf,
+};
+
+/// An entry that a walk opened, with its kind.
+type Opened = (File, EntryKind);
 
 /// The last name that a walk reached.
 pub(super) struct Entry {
@@ -69,6 +79,8 @@ pub(super) struct HostDir<'a> {
     pub(super) sandbox: &'a Sandbox,
     /// The mount that the sandbox serves, if the walk follows a namespace.
     pub(super) mount: Option<MountId>,
+    /// Whether that mount is read-only.
+    pub(super) read_only: bool,
     /// The directory, or `None` for the pinned root of the sandbox.
     pub(super) file: Option<File>,
 }
@@ -94,6 +106,7 @@ impl<'a> Frame<'a> {
             host: Some(HostDir {
                 sandbox,
                 mount: None,
+                read_only: false,
                 file: None,
             }),
         }
@@ -108,6 +121,7 @@ impl<'a> Frame<'a> {
             host: Some(HostDir {
                 sandbox: served.sandbox(),
                 mount: Some(mount),
+                read_only: served.access().is_read_only(),
                 file: None,
             }),
         }
@@ -121,6 +135,7 @@ impl<'a> Frame<'a> {
             host: Some(HostDir {
                 sandbox: parent.sandbox,
                 mount: parent.mount,
+                read_only: parent.read_only,
                 file: Some(file),
             }),
         }
@@ -145,6 +160,7 @@ impl<'a> Frame<'a> {
                 Some(host) => Some(HostDir {
                     sandbox: host.sandbox,
                     mount: host.mount,
+                    read_only: host.read_only,
                     file: host.file.as_ref().map(File::try_clone).transpose()?,
                 }),
                 None => None,
@@ -368,6 +384,53 @@ impl<'a> Walker<'a> {
         self.frames.push(frame);
         Ok(())
     }
+
+    /// Returns, for `name` in the innermost directory, a host directory that holds nodes, the node
+    /// whose hidden entry `name` reaches although it is not the name of the node, or else the entry
+    /// that `name` reaches there, with its kind, in which the walk then goes on.
+    ///
+    /// Windows reaches an entry through several names: its short name, and the names of its streams
+    /// (`name:stream`, `name::$INDEX_ALLOCATION`), whether the stream exists or not. A node hides
+    /// the entry that its own name reaches from the same directory, however either name is spelled,
+    /// so the names under which the directory lists these entries decide, as they do for listings.
+    /// Another hard link to a file that a node hides is listed under a name of its own, which no
+    /// node hides.
+    #[cfg(windows)]
+    fn alias(&self, name: &OsStr) -> io::Result<(Option<NodeId>, Option<Opened>)> {
+        let frame: &Frame<'a> = self.top();
+        let (Some(namespace), Some(node), Some(host)) = (self.namespace, frame.node, &frame.host)
+        else {
+            return Ok((None, None));
+        };
+        if namespace.children(node).next().is_none() {
+            return Ok((None, None));
+        }
+        // No name of an entry holds a colon, which separates it from the name of a stream.
+        let wide: Vec<u16> = name.encode_wide().collect();
+        let stream: Option<usize> = wide.iter().position(|&unit| unit == u16::from(b':'));
+        let base: OsString = OsString::from_wide(&wide[..stream.unwrap_or(wide.len())]);
+        if stream.is_some()
+            && let Some(child) = namespace.child(node, &base)
+        {
+            return Ok((Some(child), None));
+        }
+        let Some((entry, listed)) = sys::open_listed(host.handle(), &base)? else {
+            return Ok((None, None));
+        };
+        for hidden in namespace.children(node) {
+            if sys::listed_name(host.handle(), hidden)
+                .is_some_and(|hidden| sys::same_name(&hidden, &listed))
+            {
+                return Ok((namespace.child(node, hidden), None));
+            }
+        }
+        if stream.is_some() {
+            // The entry of a stream is not the stream.
+            return Ok((None, None));
+        }
+        let kind: EntryKind = kind(&entry.metadata()?);
+        Ok((None, Some((entry, kind))))
+    }
 }
 
 impl Adapter for Walker<'_> {
@@ -406,10 +469,24 @@ impl Adapter for Walker<'_> {
             .namespace
             .zip(self.top().node)
             .and_then(|(namespace, node)| namespace.child(node, &name));
+        #[cfg(windows)]
+        let (node, checked): (Option<NodeId>, Option<Opened>) = match node {
+            Some(node) => (Some(node), None),
+            None => self.alias(&name)?,
+        };
+        #[cfg(not(windows))]
+        let checked: Option<Opened> = None;
+        // A name that leads to a node names the entry that the node hides as the node does, so that
+        // the walk reaches that entry, and not, say, a stream of it.
+        let name: OsString = match self.namespace.zip(node) {
+            Some((namespace, node)) => namespace.name(node).to_os_string(),
+            None => name,
+        };
+        let (file, kind): (Option<File>, Option<EntryKind>) = checked.unzip();
         self.entry = Some(Entry {
             name,
-            file: None,
-            kind: None,
+            file,
+            kind,
             // A synthetic directory holds nothing but the nodes below it.
             missing: node.is_none() && self.top().host.is_none(),
             node,
@@ -470,6 +547,10 @@ impl Adapter for Walker<'_> {
         let Some(host) = host else {
             return Err(ErrorKind::NotFound.into());
         };
+        // An entry that the walk checked for an alias stays the entry that it checked.
+        if let (Some(_), Some(kind)) = (&entry.file, entry.kind) {
+            return Ok(kind);
+        }
         let file: File = sys::open_entry(host.handle(), &entry.name).inspect_err(|error| {
             entry.missing = error.kind() == ErrorKind::NotFound;
         })?;

@@ -190,6 +190,11 @@ impl Namespace {
         self.nodes[node.0].mount
     }
 
+    /// Returns the name of `node` in its parent, as the guest directories of the mounts spell it.
+    pub(crate) fn name(&self, node: NodeId) -> &OsStr {
+        &self.nodes[node.0].name
+    }
+
     /// Returns the node named `name` below `node`, if any. Names compare as the host compares the
     /// names of entries, so that no spelling of a name reaches the entry that the node hides.
     pub(crate) fn child(&self, node: NodeId, name: &OsStr) -> Option<NodeId> {

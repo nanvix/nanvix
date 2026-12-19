@@ -86,6 +86,30 @@ fn follow_open_rejects_link_installed_after_lookup() {
     assert_eq!(fs::read(&victim).expect("read victim"), b"outside");
 }
 
+/// An open with `O_CREAT` of a file of a read-only mount creates nothing, even if a host process
+/// moves the file away after the lookup found it: the open then fails as a creation there would.
+#[test]
+fn read_only_open_never_creates() {
+    let tmp: ::tempfile::TempDir = ::tempfile::TempDir::new().expect("create mount");
+    let mount: HostMount =
+        HostMount::parse("ro", &tmp.path().to_string_lossy(), "/mnt").expect("valid mount");
+    let handler: HostFsHandler = HostFsHandler::with_mounts(vec![mount]).expect("create handler");
+    let path: HostResolvedPath =
+        HostResolvedPath::from_wire(String::from("file")).expect("decode path");
+    let file: PathBuf = tmp.path().join("file");
+    for flags in [O_RDONLY | O_CREAT, O_EXEC | O_CREAT] {
+        fs::write(&file, b"ro").expect("create file");
+        let Ok(mut lookup) = handler.resolve_open_path(&path, flags) else {
+            panic!("look up file");
+        };
+        fs::rename(&file, tmp.path().join("moved")).expect("move file");
+        let error: io::Error =
+            open_regular_file(&mut lookup, 0o644, flags).expect_err("the open must create nothing");
+        assert_eq!(io_error_to_code(&error), HOSTFS_ERR_READ_ONLY, "{flags:#x}");
+        assert!(!file.exists(), "{flags:#x}");
+    }
+}
+
 /// An open acts in the directory that its lookup reached, even if a host process moves that
 /// directory and puts a link to a directory outside the root in its place.
 #[test]
