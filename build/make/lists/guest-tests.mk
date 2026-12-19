@@ -29,6 +29,7 @@ ALL_GUEST_TESTS := \
 	test-rust-c-bindings \
 	test-rust-mount-test \
 	test-rust-mount-multipart-test \
+	test-rust-host-mounts \
 	test-rust-cmdline-len \
 	test-rust-env-nostd \
 	test-rust-cmdline-env-nostd \

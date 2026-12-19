@@ -16,12 +16,21 @@ is via a pre-built RAMFS image passed with the `-ramfs` CLI flag. There is no me
 
 ### User Interface
 
-The feature is exposed through a `-mount <host-dir>` CLI flag for `nanvixd`.  The host directory
-contents appear under `/mnt` inside the guest:
+The feature is exposed through two CLI options of `nanvixd`, which combine:
+
+- `-mount <host-dir>` makes the contents of a host directory appear under `/mnt` inside the guest,
+  read-write.
+- `-host-mount <rw|ro> <host-dir> <guest-dir>`, which may be repeated, makes the contents of a host
+  directory appear under `<guest-dir>`, which is `/mnt` or a directory beneath it, read-only (`ro`)
+  or read-write (`rw`). `-mount <host-dir>` is a shorthand for `-host-mount rw <host-dir> /mnt`.
 
 ```shell
 nanvixd -kernel K -initrd I -mount /path/to/host/dir -- guest.elf
+nanvixd -host-mount ro /path/to/datasets /mnt/datasets -host-mount rw /path/to/out /mnt/out -- guest.elf
 ```
+
+The `host_mounts` key of a configuration file sets host mounts as well (see
+[run-linux.md](run-linux.md#configuration-file)).
 
 Guest applications access host files through the standard VFS path (`/mnt/...`) using ordinary file
 operations.
@@ -38,7 +47,7 @@ operations.
 
 ### Non-Goals
 
-- General host integration. The mount feature covers only filesystem access to a specific host directory,
+- General host integration. The mount feature covers only filesystem access to specific host directories,
   not the full POSIX syscall surface.
 - Supporting network-remote filesystems (NFS, SMB). The host directory is always local to the
   `nanvixd` host.
@@ -129,10 +138,10 @@ vfsd routes file operations to hostfsd based on path prefix:
 
 #### Security — Path Sandbox
 
-hostfsd constrains all guest-requested paths to a configured root directory (the host directory
-passed via `-mount`). It treats both the guest, which controls every path, and other host processes
-with write access below the root, which may replace any entry at any time (for example with a link),
-as untrusted. The sandbox:
+hostfsd constrains all guest-requested paths to configured root directories (the host directories of
+its mounts, see [Host Mounts](#host-mounts)). It treats both the guest, which controls every path,
+and other host processes with write access below a root, which may replace any entry at any time
+(for example with a link), as untrusted. The sandbox of each root:
 
 - Opens the root once, when hostfsd starts, and keeps the handle: every lookup starts from that
   directory, even if the root is moved or replaced afterwards.
@@ -157,6 +166,47 @@ as untrusted. The sandbox:
 Hard links below the root are the files that they link to, and the sandbox cannot tell them apart.
 On Linux, hostfsd needs `/proc` (`/proc/self/fd`) to list directories and to change metadata
 through descriptors.
+
+#### Host Mounts
+
+hostfsd serves all the host mounts of a VM through one namespace that mirrors their guest
+directories below `/mnt`, so vfsd still routes `/mnt` and the paths below it to a single hostfs, and
+the wire protocol carries no mount identifier:
+
+- Each mount has the pinned root of its host directory, its access, and its normalized guest
+  directory. Two mounts cannot share a guest directory.
+- A path belongs to the mount with the longest guest directory that holds it, compared component by
+  component: `/mnt/data/x` belongs to a mount at `/mnt/data`, not to one at `/mnt/dat`, and a mount
+  at `/mnt/data/sub` hides the `sub` entry of a mount at `/mnt/data`. Names compare as the host
+  compares them: on Windows, which ignores case, `/mnt/DATA/x` belongs to the mount at `/mnt/data`
+  too, and so do the short name and the stream names of the `data` entry that it hides, and two
+  guest directories that differ only in case are the same one. `..` at the root of a mount returns
+  to the directory that holds its mount point, and so do the relative targets of links. An absolute
+  link target must still spell the host directory of the link's own mount, and its `..` components
+  never leave that directory, nor do those of the relative links within it.
+- The directories between `/mnt` and the guest directory of a mount that no other mount provides
+  are synthetic. They list only the mounts and the synthetic directories beneath them, and report
+  mode `0700`, size zero, and the FAT epoch as their timestamps, as the guest's own `/dev` does.
+  Creating an entry in one fails with `EROFS`, and `statvfs()` reports a read-only file system.
+- Mount points and synthetic directories keep their names: removing or renaming one fails with
+  `EBUSY` (`unlink()` with `EISDIR`), and creating one with `EEXIST`. In the listing of the
+  directory that holds it, a mount point replaces any host entry of the same name.
+- A read-only mount may be read, listed, searched, and synced, but hostfsd rejects every change to
+  it with `EROFS`, whatever the permissions of the host directory: an open for writing, truncation,
+  or creation, `mkdir()`, `symlink()`, `link()`, `unlink()`, `rmdir()`, `rename()`, `chmod()`,
+  `chown()`, and `utimensat()`, and `access()` with `W_OK`. As on Linux, an entry to create that
+  exists fails with `EEXIST` and a missing entry to update with `ENOENT` first. `statvfs()` reports
+  the mount as read-only.
+- `rename()` and `link()` succeed only within one mount: between two mounts, or between a mount and
+  a synthetic directory, they fail with `EXDEV`.
+- Each remote descriptor records its mount and access when hostfsd opens it, and keeps them, so
+  descriptors that the guest duplicates, inherits through `fork()`, uses as the directory of an
+  `*at()` call, or reuses after a close keep them too. Writes, truncation, `fchmod()`, `fchown()`,
+  and `futimens()` through a descriptor of a read-only mount or of a synthetic directory fail with
+  `EROFS`.
+- Reads and writes go directly to the host directories, without staging copies: a change that a
+  mount or a host process makes is visible at once through every mount of the same directory,
+  subject only to the directory listing cache of each descriptor.
 
 #### File Descriptor Management
 
@@ -213,15 +263,16 @@ The following file operations are supported on hostfs-mounted paths (`/mnt/...`)
 | Mkdir          | `mkdirat()`              | Creates directory on host                                                                  |
 | Rmdir          | `unlinkat(AT_REMOVEDIR)` | Removes empty directory on host                                                            |
 | Unlink         | `unlinkat()`             | Removes file on host                                                                       |
-| Rename         | `renameat()`             | Both paths must resolve within the sandbox                                                 |
+| Rename         | `renameat()`             | Both paths must resolve within one host mount (`EXDEV` otherwise)                          |
 
 `statvfs()` and `fstatvfs()` report the statistics of the host volume that holds a file: on Unix
 hosts, those of the host's `statvfs()`; on Windows hosts, the cluster size as the block size, the
 clusters that `GetDiskSpaceInformationW()` reports (the total and free clusters of the volume,
 whatever the quota of the daemon, and the clusters that it may still use as the available ones), the
 maximum name length of the volume, and zero file-node counts, as Windows does not count file nodes.
-They set `ST_NOSUID`, and `ST_RDONLY` for a read-only host volume, and `f_fsid` is the `st_dev` of
-hostfs files. A missing path fails with `ENOENT`.
+They set `ST_NOSUID`, and `ST_RDONLY` for a read-only host volume or host mount, and `f_fsid` is the
+`st_dev` of hostfs files. A synthetic directory reports no blocks or file nodes. A missing path
+fails with `ENOENT`.
 
 `O_NOFOLLOW` rejects a final symbolic link with `ELOOP`, including dangling links.
 Intermediate links are still followed, and a trailing slash requires directory traversal.
@@ -288,9 +339,11 @@ set errno on error, return -1 on failure / 0 on success).
 
 ### 3.8 Edge Cases
 
-1. **No `-mount` flag** — No hostfsd worker is spawned. Guest `mount("hostfs")` still succeeds
-   (vfsd enables path routing unconditionally), but subsequent file operations on `/mnt` paths will
-   fail because the host-side handler is absent and the IKC channel has no receiver.
+1. **No host mount** — When no host mount is configured (no `-mount` or `-host-mount` option, and
+   no `mount` or `host_mounts` key in the configuration file), no hostfsd worker is spawned. Guest
+   `mount("hostfs")` still succeeds (vfsd enables path routing unconditionally), but subsequent
+   file operations on `/mnt` paths will fail because the host-side handler is absent and the IKC
+   channel has no receiver.
 2. **Mount before calling `mount()`** — File operations on `/mnt` fail with an error since
    hostfs routing is not enabled.
 3. **Double mount** — Rejected with `ResourceBusy` error.
@@ -345,3 +398,16 @@ expected_output = "ok"
 expected_exit_code = 0
 runs_on = ["microvm"]
 ```
+
+### Integration Test: `test-rust-host-mounts`
+
+The `test-rust-host-mounts` binary (`src/tests/integration/test-rust-host-mounts/`) runs with four
+host mounts of directories that the build system resets before each test run, as it does
+`mount-test-data/`: the legacy `-mount` at `/mnt`, a read-only mount at `/mnt/ro`, a read-write
+mount at `/mnt/a/b` below the synthetic `/mnt/a`, and a read-only view of that same directory at
+`/mnt/ro/view`. It checks that files with the same name never cross mounts, that nested mounts take
+precedence, that synthetic directories list the mounts beneath them and reject changes, that every
+change to a read-only mount fails with `EROFS`, that moves and links between mounts fail with
+`EXDEV`, that a change through one mount is visible at once through another, and that descriptors
+keep their access across `dup()`, `fork()`, `*at()` calls, and descriptor reuse. The `mounts_test`
+tests of hostfsd check the same rules through the wire protocol.

@@ -3563,6 +3563,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-rust-host-mounts"
+version = "0.24.378"
+dependencies = [
+ "libc_string",
+ "nvx",
+ "nvx-crt0",
+ "sys",
+ "sysalloc",
+ "sysapi",
+ "syscall",
+ "syslog",
+]
+
+[[package]]
 name = "test-rust-job-control"
 version = "0.24.379"
 dependencies = [
