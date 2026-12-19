@@ -27,6 +27,12 @@ pub type mqd_t = c_int;
 // Constants
 //==================================================================================================
 
+/// Maximum number of messages of a queue that `mq_open()` creates without attributes.
+pub const MQ_MAXMSG_DEFAULT: usize = 10;
+
+/// Maximum size of the messages of a queue that `mq_open()` creates without attributes, in bytes.
+pub const MQ_MSGSIZE_DEFAULT: usize = 8192;
+
 /// Largest maximum number of messages of a queue.
 pub const MQ_MAXMSG_MAX: usize = 256;
 

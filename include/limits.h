@@ -55,6 +55,8 @@ extern "C" {
 #define GETENTROPY_MAX 256
 #define HOST_NAME_MAX 255
 #define IOV_MAX 16
+#define MQ_OPEN_MAX 8
+#define MQ_PRIO_MAX 32
 #define NAME_MAX 255
 #define OPEN_MAX 64
 #define PATH_MAX 1024
@@ -62,6 +64,10 @@ extern "C" {
 #define PTHREAD_KEYS_MAX 128
 #define SEM_VALUE_MAX 0x7fffffff
 #define SSIZE_MAX INT_MAX
+
+/* Minimum values that POSIX requires (sysapi/limits.rs). */
+#define _POSIX_MQ_OPEN_MAX 8
+#define _POSIX_MQ_PRIO_MAX 32
 
 #ifdef __cplusplus
 }
