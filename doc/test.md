@@ -317,7 +317,14 @@ also while they are open, invalid names, attributes, and access modes, `EMFILE`,
 shared across `fork()` with blocking calls that another process ends, a blocked `mq_send()` and a
 blocked `mq_receive()` interrupted by a signal, `mq_timedsend()` and `mq_timedreceive()`, also with
 deadlines that passed, and cleanup at process exit: the waits of killed processes, and four 256 KiB
-queues that fill the space of all queues (`ENOSPC`) and that exit reclaims.
+queues that fill the space of all queues (`ENOSPC`) and that exit reclaims. An `mq_timedreceive()`
+on an empty queue and an `mq_timedsend()` on a full one, which a periodic `SIGALRM`, caught with
+`SA_RESTART`, interrupts every 100 ms, and then every millisecond, must still fail with `ETIMEDOUT`
+once their deadlines passed, and end within a second of them, as the `sem_timedwait()` of the
+`posix/test-c-semaphore` suite must. The calls must also accept what C callers may leave
+uninitialized: attributes with only `mq_maxmsg` and `mq_msgsize` set for `mq_open()`, or only
+`mq_flags` for `mq_setattr()`, a message with the padding of a structure, which is read back member
+by member, and the storage for a received message and its priority.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges
