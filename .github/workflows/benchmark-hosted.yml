@@ -67,6 +67,11 @@ env:
   # As in ci.yml: refresh the versions of workspace members in Cargo.lock before building (see
   # refresh_workspace_lock() in z.py).
   NANVIX_REFRESH_WORKSPACE_LOCK: "1"
+  # As in ci.yml: make a stalled Cargo download, git dependencies included, fail and retry instead
+  # of hanging until the job times out.
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "30"
+  CARGO_HTTP_LOW_SPEED_LIMIT: "10"
   # The regression-gated benchmarks that ab compares, except snapshot-restore, which alone takes 5
   # to 10 times as long as the other three together. Each one runs AB_ROUNDS rounds of AB_ITERATIONS
   # iterations on each build. Comparing takes about a minute; building base and head takes the rest.

@@ -771,12 +771,15 @@ def refresh_workspace_lock(plat: PlatformInfo) -> bool:
         [*cmd, "--offline"], cwd=str(plat.repo_root), capture_output=True, text=True
     )
     if result.returncode != 0:
-        result = subprocess.run(
-            cmd, cwd=str(plat.repo_root), capture_output=True, text=True
+        # Online, Cargo fetches the registry index and the git dependencies, which can take a while
+        # or stall: let it show its progress and its network errors as they happen.
+        print_info(
+            "Refreshing Cargo.lock online (fetching the registry index and git dependencies)."
         )
+        result = subprocess.run(cmd, cwd=str(plat.repo_root))
     if result.returncode != 0:
         lock_file.write_bytes(before)
-        print_error(f"Failed to refresh Cargo.lock:\n{result.stderr.strip()}")
+        print_error("Failed to refresh Cargo.lock: see the errors of Cargo above.")
         return False
 
     after = lock_file.read_bytes()
