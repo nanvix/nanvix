@@ -30,6 +30,7 @@
 
 mod args;
 mod config;
+mod deadline;
 mod environment;
 mod executor;
 mod log_layout;
@@ -55,6 +56,10 @@ use crate::{
     config::{
         NanvixTestConfig,
         TestCaseConfig,
+    },
+    deadline::{
+        TestDeadline,
+        TestOutcome,
     },
     environment::prepare_runner_environment,
     executor::{
@@ -93,7 +98,10 @@ use ::std::{
             Ordering,
         },
     },
-    time::Instant,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 #[cfg(unix)]
 use ::tokio::signal::unix::{
@@ -427,6 +435,10 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "x86".to_string());
 
+    // Tests that ran out of time. They do not stop the run, so that the other tests still run, but
+    // they fail it once every test ran.
+    let mut timed_out_tests: Vec<String> = Vec::new();
+
     for test_config in selected_tests {
         // Skip tests that are not applicable to the current machine.
         if !test_config.should_run_on(machine) {
@@ -481,6 +493,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             break;
         }
 
+        let time_limit: Duration = test_config.time_limit(build_mode.as_str());
         let TestCaseConfig {
             executor,
             name,
@@ -502,6 +515,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             wait_in_flight,
             kill_signal,
             distinct_output,
+            time_limit_ms: _,
         } = test_config;
 
         // When program_args_padding_len is set, generate a synthetic argument string.
@@ -533,7 +547,10 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             None => Vec::new(),
         };
 
-        info!("main(): running test (name={name}, executor={executor})");
+        info!(
+            "main(): running test (name={name}, executor={executor}, time_limit_ms={})",
+            time_limit.as_millis()
+        );
         debug!(
             "main(): test configuration (executor={}, name={}, iterations={}, program={:?}, \
              program_args={:?}, program_env={:?}, expected_output={:?}, expect_empty_output={}, \
@@ -555,6 +572,8 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
         );
 
         let executor_name: ExecutorName = ExecutorName::from_str(executor.as_str())?;
+        // The executors stop the test when its deadline expires, as when the run is cancelled.
+        let deadline: TestDeadline = TestDeadline::start(&cancellation_token, time_limit);
         let start: Instant = Instant::now();
 
         let result: Result<()> = match (executor_name, &program) {
@@ -569,7 +588,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     iterations,
                     &log_layout,
                     &extra_nanvixd_args,
-                    cancellation_token.clone(),
+                    deadline.token(),
                 )
                 .await
             },
@@ -615,7 +634,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     kill_signal,
                     &log_layout,
                     &extra_nanvixd_args,
-                    cancellation_token.clone(),
+                    deadline.token(),
                 )
                 .await
             },
@@ -674,7 +693,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     SignalSpec::new(signal_name, wait_in_flight),
                     &log_layout,
                     &extra_nanvixd_args,
-                    cancellation_token.clone(),
+                    deadline.token(),
                 )
                 .await
             },
@@ -717,7 +736,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     workload,
                     &log_layout,
                     &extra_nanvixd_args,
-                    cancellation_token.clone(),
+                    deadline.token(),
                 )
                 .await
             },
@@ -762,7 +781,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     distinct_output,
                     &log_layout,
                     &extra_nanvixd_args,
-                    cancellation_token.clone(),
+                    deadline.token(),
                 )
                 .await
             },
@@ -806,7 +825,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     workload,
                     &log_layout,
                     &extra_nanvixd_args,
-                    cancellation_token.clone(),
+                    deadline.token(),
                 )
                 .await
             },
@@ -825,11 +844,37 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             warning::fail_if_triggered(context.as_str())
         });
         let duration_ms: u128 = start.elapsed().as_millis();
-        if let Err(error) = result {
-            error!("main(): test failed (name={name}, duration_ms={duration_ms}, error={error})");
-            return Err(error);
+        match deadline.outcome(result) {
+            TestOutcome::Passed => {
+                info!("main(): test passed (name={name}, duration_ms={duration_ms})");
+            },
+            TestOutcome::Failed(error) => {
+                error!(
+                    "main(): test failed (name={name}, duration_ms={duration_ms}, error={error})"
+                );
+                return Err(error);
+            },
+            TestOutcome::TimedOut => {
+                // Warnings emitted while the test was stopped belong to it, not to the next test.
+                let context: String = format!("test timed out (name={name}, executor={executor})");
+                if let Err(error) = warning::fail_if_triggered(context.as_str()) {
+                    debug!("main(): {error}");
+                }
+                error!(
+                    "main(): test timed out (name={name}, executor={executor}, time_limit_ms={}, \
+                     duration_ms={duration_ms})",
+                    time_limit.as_millis()
+                );
+                timed_out_tests.push(name);
+            },
         }
-        info!("main(): test passed (name={name}, duration_ms={duration_ms})");
+    }
+
+    if !timed_out_tests.is_empty() {
+        let reason: String =
+            format!("{} test(s) timed out ({})", timed_out_tests.len(), timed_out_tests.join(", "));
+        error!("main(): {reason}");
+        return Err(::anyhow::anyhow!(reason));
     }
 
     warning::fail_if_triggered("nanvix-test completion")?;

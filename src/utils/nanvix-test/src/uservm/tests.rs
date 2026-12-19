@@ -173,3 +173,34 @@ fn combined_program_args_matches_free_function() {
         combine(Some("a;b"), Some("PATH=a;b"))
     );
 }
+
+#[test]
+fn kill_within_gives_up_on_a_daemon_that_does_not_reply() {
+    let runtime: ::tokio::runtime::Runtime = ::tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime");
+    let result: Result<i32> = runtime.block_on(async {
+        // A Nanvix Daemon that hangs: the system accepts its connections, but it never replies.
+        let listener: ::tokio::net::TcpListener = ::tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("failed to bind the daemon socket");
+        let address: ::std::net::SocketAddr = listener
+            .local_addr()
+            .expect("failed to read the daemon address");
+
+        ::tokio::time::timeout(
+            Duration::from_secs(30),
+            UserVm::kill_within(
+                format!("http://{address}"),
+                UserVmIdentifier::new(1),
+                Duration::ZERO,
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("the KILL request did not give up")
+    });
+
+    assert!(result.is_err(), "a KILL request that got no reply succeeded");
+}

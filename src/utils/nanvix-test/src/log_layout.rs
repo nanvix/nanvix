@@ -72,7 +72,8 @@ static RUN_START_TIMESTAMP: OnceLock<String> = OnceLock::new();
 ///
 /// Captures the filesystem layout used while persisting Nanvix Daemon logs for an individual
 /// test case. Each test stores its artifacts under
-/// `logs/<timestamp>/<runner-name>/<program-name>/`.
+/// `logs/<timestamp>/<runner-name>/<program-name>/`, suffixed with `-<n>` for the n-th test of the
+/// same program.
 ///
 pub(crate) struct TestLogLayout {
     /// Directory where all artifacts for the current test case are stored.
@@ -356,7 +357,9 @@ impl TestLogLayout {
     ///
     /// # Description
     ///
-    /// Creates a new per-test directory and associates it with the layout metadata.
+    /// Creates a new per-test directory and associates it with the layout metadata. Tests that
+    /// share a program or label get a directory each (`<program-name>`, then `<program-name>-2`,
+    /// and so on), so that no test overwrites the logs of an earlier one, which may have timed out.
     ///
     /// # Parameters
     ///
@@ -378,7 +381,12 @@ impl TestLogLayout {
     ) -> Result<Self> {
         let run_dir: PathBuf = run_directory(base_dir);
         let runner_dir: PathBuf = run_dir.join(runner_component);
-        let test_dir: PathBuf = runner_dir.join(program_component);
+        let mut test_dir: PathBuf = runner_dir.join(program_component);
+        let mut instance: usize = 1;
+        while test_dir.exists() {
+            instance += 1;
+            test_dir = runner_dir.join(format!("{program_component}-{instance}"));
+        }
 
         if let Err(error) = create_dir_all(&test_dir) {
             let reason: String = format!(
@@ -866,3 +874,10 @@ fn stream_label_from_legacy_filename(file_name: &str) -> &'static str {
         "stdout"
     }
 }
+
+//==================================================================================================
+// Unit Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

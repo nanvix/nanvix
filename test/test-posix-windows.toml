@@ -296,6 +296,9 @@ name = "posix/test-c-fork-locks"
 program = "./bin/test-c-fork-locks.initrd"
 extra_nanvixd_args = "-ramfs ./bin/posix-tests-ramfs.img"
 expected_exit_code = 0
+# The slowest suite (about 3.5 minutes): leave room for a retry after the stream collection timeout
+# of 10 minutes, which the default time limit does not.
+time_limit_ms = 840000
 
 [[tests]]
 build_modes = ["debug", "release"]

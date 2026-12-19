@@ -84,6 +84,18 @@ at the `info` level. The `run-nanvix-tests` and `run-posix-tests` targets show t
 (`RUST_LOG=error,nanvix_test=info`), so `nanvixd`, which inherits `RUST_LOG`, still logs at the
 level of the build.
 
+Each test has a time limit, which covers all of its iterations: 9 minutes on Linux and 11 on
+Windows, in debug and release builds alike, unless the test sets its own (`time_limit_ms`). When a
+test runs out of time, `nanvix-test` stops it as it does on Ctrl+C: its executor drops it, which
+stops and reaps its `nanvixd`, and with it the User VM, and the terminal executor writes the output
+that it collected to the log files of the test. `nanvix-test` then reports the test
+(`main(): test timed out (name=...)`) and goes on with the other tests, which do not overwrite its
+logs (tests that share a program get a log directory each), and fails once they ran. The slowest
+test takes about 3.5 minutes, and most take seconds. Each default exceeds the stream collection
+timeout of the host, after which the terminal executor retries a run that wedged, by enough for
+most tests to run again, and leaves the other tests of a CI shard the time to run before their
+step times out.
+
 Tests can specify `hosts = ["linux"]` or `hosts = ["windows"]`; omitting `hosts` runs the test
 on both. Host filtering happens before listing and sharding, and skipped entries are logged.
 Empty lists and unknown host names are errors. Only the Unix signal tests and the KVM-specific
