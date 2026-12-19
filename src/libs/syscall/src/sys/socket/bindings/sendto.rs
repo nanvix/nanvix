@@ -78,6 +78,9 @@ use ::syslog::trace_syscall;
 /// - `sockaddr` remains valid for the duration of the function call.
 /// - Access to `errno` is synchronized with other threads that may modify it.
 ///
+/// The bytes of the socket address that its family does not use, such as the padding of a
+/// `sockaddr_in`, may be uninitialized.
+///
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn sendto(
@@ -132,9 +135,7 @@ pub unsafe extern "C" fn sendto(
     let result: Result<usize, ::sys::error::Error> = if sockaddr.is_null() {
         unsafe { socket::syscall::send_raw(sockfd, data, len, flags) }
     } else {
-        // Validate that `addrlen` covers a full `sockaddr` before dereferencing the pointer.
-        // A non-NULL pointer with a too-small `addrlen` would otherwise cause an
-        // out-of-bounds read when the address is dereferenced below.
+        // Check if `addrlen` covers a full `sockaddr`.
         if (addrlen as usize) < ::core::mem::size_of::<sockaddr>() {
             ::syslog::warn!(
                 "sendto(): invalid socket address length (sockfd={sockfd:?}, \
@@ -144,8 +145,9 @@ pub unsafe extern "C" fn sendto(
             return -1;
         }
 
-        // Attempt to convert socket address.
-        let sockaddr: SocketAddr = match TryFrom::<&sockaddr>::try_from(&*sockaddr) {
+        // Attempt to read the socket address. It may hold uninitialized bytes, so it is read
+        // through the raw pointer, up to `addrlen` bytes, rather than through a reference.
+        let sockaddr: SocketAddr = match SocketAddr::try_from_raw(sockaddr, addrlen) {
             Ok(sockaddr) => sockaddr,
             Err(error) => {
                 ::syslog::warn!(

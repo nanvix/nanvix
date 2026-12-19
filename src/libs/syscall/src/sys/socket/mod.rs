@@ -478,6 +478,103 @@ impl TryFrom<&sockaddr> for SocketAddr {
     }
 }
 
+impl SocketAddr {
+    ///
+    /// # Description
+    ///
+    /// Reads the socket address that a C caller passes in the first `len` bytes at `addr`, without
+    /// forming a reference to it.
+    ///
+    /// C callers commonly leave the bytes of an address that its family does not use uninitialized,
+    /// such as the length and the padding of a `sockaddr_in` (`sin_len` and `sin_zero`), or the
+    /// bytes that follow the path of a `sockaddr_un`, and reading them is undefined behavior in
+    /// Rust. So, within the first `len` bytes, this function reads only the family of the address
+    /// and the members that this family requires: the port and the address of an Internet address,
+    /// and the path of a Unix address, up to its terminating null byte.
+    ///
+    /// # Parameters
+    ///
+    /// - `addr`: Socket address of the caller.
+    /// - `len`: Length of the socket address, in bytes.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns the socket address. On failure, it returns an error
+    /// instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::InvalidArgument`]: `len` does not cover the family of the address and the
+    ///   members that this family requires, or the path of a Unix address is not valid UTF-8.
+    /// - [`ErrorCode::AddressFamilyNotSupported`]: the family of the address is not supported.
+    ///
+    /// # Safety
+    ///
+    /// The first `len` bytes at `addr`, up to the size of a `sockaddr`, must be valid for reads,
+    /// and the members of the address that this function reads must be initialized.
+    ///
+    pub unsafe fn try_from_raw(addr: *const sockaddr, len: socklen_t) -> Result<Self, Error> {
+        // No supported address is larger than a `sockaddr`, so no byte past it is read.
+        let len: usize = min(len as usize, mem::size_of::<sockaddr>());
+        let bytes: *const u8 = addr.cast::<u8>();
+
+        // The address must cover its family.
+        if len < mem::offset_of!(sockaddr, sa_family) + mem::size_of::<sa_family_t>() {
+            return Err(Error::new(ErrorCode::InvalidArgument, "invalid socket address length"));
+        }
+        // SAFETY: the family is within the first `len` bytes at `addr`, which the caller ensures
+        // are valid for reads, and it is a member that the caller must initialize.
+        let family: sa_family_t = unsafe { (*addr).sa_family };
+
+        match c_int::from(family) {
+            socket_address_family::AF_INET => {
+                // Read the port and the address, but not the padding that follows them.
+                let port_offset: usize = mem::offset_of!(sockaddr_in, sin_port);
+                let address_offset: usize = mem::offset_of!(sockaddr_in, sin_addr);
+                if len < address_offset + mem::size_of::<in_addr>() {
+                    let reason: &str = "invalid socket address length";
+                    return Err(Error::new(ErrorCode::InvalidArgument, reason));
+                }
+                // SAFETY: the port and the address are within the first `len` bytes at `addr`, and
+                // they are members that the caller must initialize. Byte arrays need no alignment.
+                let (port, octets): ([u8; 2], [u8; 4]) = unsafe {
+                    (
+                        bytes.add(port_offset).cast::<[u8; 2]>().read(),
+                        bytes.add(address_offset).cast::<[u8; 4]>().read(),
+                    )
+                };
+                let port: u16 = u16::from_be_bytes(port);
+                Ok(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(octets), port)))
+            },
+            socket_address_family::AF_UNIX => {
+                // Read the path up to its terminating null byte, or up to the end of the address,
+                // but not the bytes that follow it.
+                let path_offset: usize = mem::offset_of!(sockaddr_un, sun_path);
+                let mut path: [u8; SUNPATHLEN] = [0; SUNPATHLEN];
+                let mut path_len: usize = 0;
+                for (c, offset) in path.iter_mut().zip(path_offset..len) {
+                    // SAFETY: the byte is within the first `len` bytes at `addr`, and it belongs to
+                    // the path, which the caller must initialize.
+                    let byte: u8 = unsafe { bytes.add(offset).read() };
+                    if byte == 0 {
+                        break;
+                    }
+                    *c = byte;
+                    path_len += 1;
+                }
+                let path: &str = ::core::str::from_utf8(&path[..path_len]).map_err(|_| {
+                    Error::new(ErrorCode::InvalidArgument, "failed to convert socket address path")
+                })?;
+                Ok(SocketAddr::Unix(SocketAddrUnix::new(path)))
+            },
+            _unsupported => {
+                let reason: &str = "unsupported socket address family";
+                Err(Error::new(ErrorCode::AddressFamilyNotSupported, reason))
+            },
+        }
+    }
+}
+
 impl From<SocketAddr> for sockaddr {
     fn from(addr: SocketAddr) -> Self {
         (&addr).into()

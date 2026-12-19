@@ -391,6 +391,120 @@ static void test_inet_dgram_sendmsg_control_unsupported(struct in_addr sin_addr)
     assert(ret == 0);
 }
 
+// Fills `addr` with garbage, as uninitialized memory may hold, and then sets only the members that
+// the socket calls read: the family, the port, and the address.
+static void init_garbage_inet_address(struct sockaddr_in *addr, in_port_t port, struct in_addr in)
+{
+    memset(addr, 0xff, sizeof(*addr));
+    addr->sin_family = AF_INET;
+    addr->sin_port = port;
+    addr->sin_addr = in;
+}
+
+// Tests that `bind()`, `sendto()`, and `connect()` ignore the length and the padding of a socket
+// address (`sin_len` and `sin_zero`), which C programs may leave uninitialized.
+static void test_inet_dgram_address_padding(struct in_addr sin_addr)
+{
+    int sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(sockfd >= 0);
+
+    // Bind the socket to an ephemeral port, and learn the address that the system assigned to it.
+    struct sockaddr_in bindaddr;
+    init_garbage_inet_address(&bindaddr, htons(0), sin_addr);
+    int ret = bind(sockfd, (const struct sockaddr *)&bindaddr, sizeof(bindaddr));
+    assert(ret == 0);
+    struct sockaddr_in self;
+    memset(&self, 0, sizeof(self));
+    socklen_t self_len = sizeof(self);
+    ret = getsockname(sockfd, (struct sockaddr *)&self, &self_len);
+    assert(ret == 0);
+    assert(self.sin_family == AF_INET);
+    assert(self.sin_addr.s_addr == sin_addr.s_addr);
+
+    // Send a datagram to the socket itself.
+    struct sockaddr_in destination;
+    init_garbage_inet_address(&destination, self.sin_port, self.sin_addr);
+    const char message[] = "padding";
+    const size_t message_len = sizeof(message) - 1;
+    ssize_t sent = sendto(sockfd,
+                          message,
+                          message_len,
+                          0,
+                          (const struct sockaddr *)&destination,
+                          sizeof(destination));
+    assert(sent == (ssize_t)message_len);
+    char buffer[16];
+    memset(buffer, 0, sizeof(buffer));
+    ssize_t received = recv(sockfd, buffer, sizeof(buffer), 0);
+    assert(received == (ssize_t)message_len);
+    assert(memcmp(buffer, message, message_len) == 0);
+
+    // Connect the socket to itself, and send a datagram through the connection.
+    ret = connect(sockfd, (const struct sockaddr *)&destination, sizeof(destination));
+    assert(ret == 0);
+    sent = send(sockfd, message, message_len, 0);
+    assert(sent == (ssize_t)message_len);
+    memset(buffer, 0, sizeof(buffer));
+    received = recv(sockfd, buffer, sizeof(buffer), 0);
+    assert(received == (ssize_t)message_len);
+    assert(memcmp(buffer, message, message_len) == 0);
+
+    ret = close(sockfd);
+    assert(ret == 0);
+}
+
+// Tests that `sendmsg()` ignores the flags of its message header (`msg_flags`) and the padding of
+// its destination address, and that `recvmsg()` sets the flags of its message header, which C
+// programs may leave uninitialized.
+static void test_inet_dgram_msghdr_flags(struct in_addr sin_addr)
+{
+    struct sockaddr_in self;
+    int sockfd = new_bound_dgram_socket(sin_addr, &self);
+
+    // Send a datagram to the socket itself.
+    struct sockaddr_in destination;
+    init_garbage_inet_address(&destination, self.sin_port, self.sin_addr);
+    const char message[] = "flags";
+    const size_t message_len = sizeof(message) - 1;
+    struct iovec send_iov = {.iov_base = (void *)message, .iov_len = message_len};
+    struct msghdr send_msg;
+    memset(&send_msg, 0xff, sizeof(send_msg));
+    send_msg.msg_name = &destination;
+    send_msg.msg_namelen = sizeof(destination);
+    send_msg.msg_iov = &send_iov;
+    send_msg.msg_iovlen = 1;
+    send_msg.msg_control = NULL;
+    send_msg.msg_controllen = 0;
+    ssize_t sent = sendmsg(sockfd, &send_msg, 0);
+    assert(sent == (ssize_t)message_len);
+
+    // Receive the datagram and its source address.
+    char buffer[16];
+    memset(buffer, 0, sizeof(buffer));
+    struct iovec recv_iov = {.iov_base = buffer, .iov_len = sizeof(buffer)};
+    struct sockaddr_in source;
+    memset(&source, 0xff, sizeof(source));
+    struct msghdr recv_msg;
+    memset(&recv_msg, 0xff, sizeof(recv_msg));
+    recv_msg.msg_name = &source;
+    recv_msg.msg_namelen = sizeof(source);
+    recv_msg.msg_iov = &recv_iov;
+    recv_msg.msg_iovlen = 1;
+    recv_msg.msg_control = NULL;
+    recv_msg.msg_controllen = 0;
+    ssize_t received = recvmsg(sockfd, &recv_msg, 0);
+    assert(received == (ssize_t)message_len);
+    assert(memcmp(buffer, message, message_len) == 0);
+    assert(recv_msg.msg_flags == 0);
+    assert(recv_msg.msg_namelen == sizeof(source));
+    assert(source.sin_family == AF_INET);
+    assert(source.sin_addr.s_addr == self.sin_addr.s_addr);
+    assert(source.sin_port == self.sin_port);
+
+    int ret = close(sockfd);
+    assert(ret == 0);
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
@@ -432,4 +546,8 @@ void test_inet_sockets(in_port_t sin_port, struct in_addr sin_addr)
     test_inet_dgram_sendmsg_recvmsg(sin_addr);
     test_inet_dgram_sendmsg_recvmsg_connected(sin_addr);
     test_inet_dgram_sendmsg_control_unsupported(sin_addr);
+
+    // Exercise arguments with members that C programs may leave uninitialized.
+    test_inet_dgram_address_padding(sin_addr);
+    test_inet_dgram_msghdr_flags(sin_addr);
 }

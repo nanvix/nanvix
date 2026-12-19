@@ -113,6 +113,76 @@ fn test_unix_sockaddr_into_socket_addr() {
     assert_eq!(expected_addr, SocketAddrUnix::try_from(&test_addr).unwrap());
 }
 
+/// Returns a socket address of `family` whose data starts with `data`, and whose other bytes, its
+/// length included, are `0xff`, as uninitialized memory may hold.
+fn garbage_sockaddr(family: c_int, data: &[u8]) -> sockaddr {
+    let mut sa_data: [u8; 14] = [0xff; 14];
+    sa_data[..data.len()].copy_from_slice(data);
+    sockaddr {
+        sa_len: 0xff,
+        sa_family: family as sa_family_t,
+        sa_data,
+    }
+}
+
+/// Tests that an Internet address read through a raw pointer keeps its port and its address, and
+/// ignores its length and its padding.
+#[test]
+fn test_raw_ipv4_sockaddr_ignores_padding() {
+    let addr: sockaddr = garbage_sockaddr(socket_address_family::AF_INET, &[0, 80, 192, 168, 1, 1]);
+    let len: socklen_t = mem::size_of::<sockaddr_in>() as socklen_t;
+    let expected: SocketAddr =
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new([192, 168, 1, 1]), 80));
+    // SAFETY: `addr` is valid for reads of `len` bytes.
+    let result: Result<SocketAddr, Error> = unsafe { SocketAddr::try_from_raw(&addr, len) };
+    assert_eq!(result.ok(), Some(expected), "the port and the address should be read");
+}
+
+/// Tests that the path of a Unix address read through a raw pointer ends at its null byte, so that
+/// the bytes past it are ignored.
+#[test]
+fn test_raw_unix_sockaddr_ends_at_null_byte() {
+    let addr: sockaddr = garbage_sockaddr(socket_address_family::AF_UNIX, b"/tmp/s\0");
+    let len: socklen_t = mem::size_of::<sockaddr_un>() as socklen_t;
+    let expected: SocketAddr = SocketAddr::Unix(SocketAddrUnix::new("/tmp/s"));
+    // SAFETY: `addr` is valid for reads of `len` bytes.
+    let result: Result<SocketAddr, Error> = unsafe { SocketAddr::try_from_raw(&addr, len) };
+    assert_eq!(result.ok(), Some(expected), "the path should end at its null byte");
+}
+
+/// Tests that a socket address read through a raw pointer is read up to its length: an address too
+/// short for its family is rejected with `EINVAL`, a Unix path ends at the end of the address, and
+/// no byte past a `sockaddr` is read.
+#[test]
+fn test_raw_sockaddr_is_read_up_to_its_length() {
+    let inet: sockaddr = garbage_sockaddr(socket_address_family::AF_INET, &[0, 80, 192, 168, 1, 1]);
+    for len in [0, 1, 7] {
+        // SAFETY: `inet` is valid for reads of `len` bytes.
+        let result: Result<SocketAddr, Error> = unsafe { SocketAddr::try_from_raw(&inet, len) };
+        let error: Error = result.expect_err("the address should be too short");
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "length {len}");
+    }
+    let expected: SocketAddr =
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new([192, 168, 1, 1]), 80));
+    // SAFETY: `inet` is valid for reads of 8 bytes.
+    let result: Result<SocketAddr, Error> = unsafe { SocketAddr::try_from_raw(&inet, 8) };
+    assert_eq!(result.ok(), Some(expected), "the port and the address should fit in 8 bytes");
+
+    let unix: sockaddr = garbage_sockaddr(socket_address_family::AF_UNIX, b"abcdefghijklmn");
+    let cases: [(socklen_t, &str); 4] = [
+        (2, ""),
+        (5, "abc"),
+        (16, "abcdefghijklmn"),
+        (socklen_t::MAX, "abcdefghijklmn"),
+    ];
+    for (len, path) in cases {
+        // SAFETY: `unix` is valid for reads of `len` bytes, up to the size of a `sockaddr`.
+        let result: Result<SocketAddr, Error> = unsafe { SocketAddr::try_from_raw(&unix, len) };
+        let expected: SocketAddr = SocketAddr::Unix(SocketAddrUnix::new(path));
+        assert_eq!(result.ok(), Some(expected), "length {len}");
+    }
+}
+
 /// Tests that a socket type with no creation flags converts to that type with no flags.
 #[test]
 fn test_socket_type_without_flags() {

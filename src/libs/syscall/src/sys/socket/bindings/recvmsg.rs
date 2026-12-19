@@ -20,7 +20,10 @@ use ::core::{
 };
 use ::sys::error::ErrorCode;
 use ::sysapi::{
-    ffi::c_int,
+    ffi::{
+        c_int,
+        c_void,
+    },
     sys_socket::{
         sockaddr,
         socklen_t,
@@ -78,6 +81,8 @@ use ::syslog::trace_syscall;
 ///   `msg_controllen` bytes.
 /// - Access to `errno` is synchronized with other threads that may modify it.
 ///
+/// The `msg_flags` member of the `msghdr` structure, which is an output, may be uninitialized.
+///
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) -> c_ssize_t {
@@ -88,7 +93,6 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
             *__errno_location() = ErrorCode::InvalidArgument.get();
             return -1;
         }
-        let msg: &mut msghdr = unsafe { &mut *msg };
 
         // Check if `flags` is valid.
         if flags != 0 {
@@ -97,8 +101,12 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
             return -1;
         }
 
+        // The header may hold uninitialized members, such as `msg_flags`, which is an output, so no
+        // reference to it is formed: the members that this function reads are copied through the
+        // raw pointer, and its outputs are written through it.
+
         // Convert the number of scatter-gather buffers to a count.
-        let msg_iovlen = msg.msg_iovlen;
+        let msg_iovlen: c_int = (*msg).msg_iovlen;
         let iovlen: usize = match usize::try_from(msg_iovlen) {
             Ok(iovlen) => iovlen,
             Err(_error) => {
@@ -121,28 +129,32 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
         }
 
         // The scatter-gather array must be valid when it is non-empty.
-        if iovlen > 0 && msg.msg_iov.is_null() {
+        let msg_iov: *const iovec = (*msg).msg_iov;
+        if iovlen > 0 && msg_iov.is_null() {
             ::syslog::warn!("recvmsg(): invalid iovec array (sockfd={sockfd:?})");
             *__errno_location() = ErrorCode::InvalidArgument.get();
             return -1;
         }
 
         // When a source address is requested, the buffer must fit a full `sockaddr`.
-        let want_source: bool = !msg.msg_name.is_null();
-        let msg_namelen = msg.msg_namelen;
-        if want_source && (msg_namelen as usize) < mem::size_of::<sockaddr>() {
-            ::syslog::warn!(
-                "recvmsg(): invalid socket address length (sockfd={sockfd:?}, \
-                 msg_namelen={msg_namelen:?})"
-            );
-            *__errno_location() = ErrorCode::InvalidArgument.get();
-            return -1;
+        let msg_name: *mut c_void = (*msg).msg_name;
+        let want_source: bool = !msg_name.is_null();
+        if want_source {
+            let msg_namelen: socklen_t = (*msg).msg_namelen;
+            if (msg_namelen as usize) < mem::size_of::<sockaddr>() {
+                ::syslog::warn!(
+                    "recvmsg(): invalid socket address length (sockfd={sockfd:?}, \
+                     msg_namelen={msg_namelen:?})"
+                );
+                *__errno_location() = ErrorCode::InvalidArgument.get();
+                return -1;
+            }
         }
 
         // Compute the total capacity of the scatter-gather buffers.
         let mut total: usize = 0;
         for index in 0..iovlen {
-            let entry: &iovec = unsafe { &*msg.msg_iov.add(index) };
+            let entry: &iovec = unsafe { &*msg_iov.add(index) };
             if entry.iov_len == 0 {
                 continue;
             }
@@ -190,7 +202,7 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
             if offset >= received {
                 break;
             }
-            let entry: &iovec = unsafe { &*msg.msg_iov.add(index) };
+            let entry: &iovec = unsafe { &*msg_iov.add(index) };
             if entry.iov_len == 0 {
                 continue;
             }
@@ -206,13 +218,13 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
         // Store the source address if the caller requested it.
         if let Some(source) = source {
             let (source_addr, source_len): (sockaddr, socklen_t) = source.into();
-            unsafe { *msg.msg_name.cast::<sockaddr>() = source_addr };
-            msg.msg_namelen = source_len;
+            unsafe { *msg_name.cast::<sockaddr>() = source_addr };
+            (*msg).msg_namelen = source_len;
         }
 
         // No ancillary data is delivered by this implementation.
-        msg.msg_controllen = 0;
-        msg.msg_flags = 0;
+        (*msg).msg_controllen = 0;
+        (*msg).msg_flags = 0;
 
         // Report the number of bytes received.
         match received.try_into() {
