@@ -2,11 +2,12 @@
 // Licensed under the MIT License.
 
 use super::*;
+use ::alloc::vec;
 use ::sys::ipc::{
     MessageSender,
     RequestIdentifier,
 };
-use alloc::vec;
+use ::vfs::parking::PARKED_PER_THREAD_MAX;
 
 /// Identifier of the request that each test thread parks.
 const REQUEST: RequestIdentifier = RequestIdentifier::from_raw(1);
@@ -47,9 +48,12 @@ fn cancel_reports_the_pipe_of_the_cancelled_request() {
     let queued_process: ProcessIdentifier = ProcessIdentifier::from(11);
     let queued_writer: ThreadIdentifier = ThreadIdentifier::from(30);
     let mut pipe_wait: PipeWaitTable = PipeWaitTable::new();
-    pipe_wait.park_reader(read_pipe, blocked_reader(process, reader));
-    pipe_wait.park_writer(write_pipe, blocked_writer(process, writer, 2));
-    pipe_wait.park_writer(write_pipe, blocked_writer(queued_process, queued_writer, 0));
+    assert_eq!(pipe_wait.park_reader(read_pipe, blocked_reader(process, reader)), Ok(()));
+    assert_eq!(pipe_wait.park_writer(write_pipe, blocked_writer(process, writer, 2)), Ok(()));
+    assert_eq!(
+        pipe_wait.park_writer(write_pipe, blocked_writer(queued_process, queued_writer, 0)),
+        Ok(())
+    );
 
     assert_eq!(
         pipe_wait.cancel(process, writer, REQUEST),
@@ -67,4 +71,76 @@ fn cancel_reports_the_pipe_of_the_cancelled_request() {
         "a cancelled reader should report its pipe"
     );
     assert_eq!(pipe_wait.cancel(process, writer, REQUEST), None, "a request is cancelled once");
+}
+
+/// Pipes on which the tests park requests.
+const PIPE: u64 = 5;
+const OTHER_PIPE: u64 = 6;
+
+/// Returns the process of the tests.
+fn pid() -> ProcessIdentifier {
+    ProcessIdentifier::from(10)
+}
+
+/// Returns the routing metadata of the request `request_id` of thread `tid`.
+fn context(tid: i32, request_id: u32) -> ResponseContext {
+    let sender: MessageSender = MessageSender::new(pid(), ThreadIdentifier::from(tid));
+    ResponseContext::new(sender, RequestIdentifier::from_raw(request_id))
+}
+
+/// Returns a read of a byte, the request `request_id` of thread `tid`.
+fn reader(tid: i32, request_id: u32) -> BlockedReader {
+    BlockedReader {
+        response_context: context(tid, request_id),
+        source_tid: ThreadIdentifier::from(tid),
+        source_pid: pid(),
+        fd: 3,
+        count: 1,
+        error: None,
+    }
+}
+
+/// Returns a write of a byte, the request `request_id` of thread `tid`.
+fn writer(tid: i32, request_id: u32) -> BlockedWriter {
+    BlockedWriter {
+        response_context: context(tid, request_id),
+        source_tid: ThreadIdentifier::from(tid),
+        source_pid: pid(),
+        fd: 4,
+        data: vec![0xa7],
+        written: 0,
+        total: 1,
+    }
+}
+
+#[test]
+fn requests_of_a_thread_are_bounded_and_distinct() {
+    let mut table: PipeWaitTable = PipeWaitTable::new();
+    let refused: Result<(), ErrorCode> = Err(ErrorCode::ResourceBusy);
+
+    // The reads and the writes of a thread on every pipe count alike.
+    let bound: u32 = PARKED_PER_THREAD_MAX as u32;
+    for request_id in 1..bound {
+        assert_eq!(table.park_reader(PIPE, reader(20, request_id)), Ok(()), "read {request_id}");
+    }
+    assert_eq!(table.park_writer(OTHER_PIPE, writer(20, bound)), Ok(()), "write");
+    assert_eq!(table.park_reader(OTHER_PIPE, reader(20, bound + 1)), refused, "read past bound");
+    assert_eq!(table.park_writer(PIPE, writer(20, bound + 1)), refused, "write past bound");
+    assert_eq!(table.park_reader(PIPE, reader(21, 1)), Ok(()), "another thread");
+
+    // A request that leaves the table makes room for another.
+    let thread: ThreadIdentifier = ThreadIdentifier::from(20);
+    assert_eq!(
+        table.cancel(pid(), thread, RequestIdentifier::from_raw(bound)),
+        Some((OTHER_PIPE, 0))
+    );
+    assert_eq!(table.park_writer(PIPE, writer(20, bound + 1)), Ok(()), "room was made");
+
+    // A request with the identity of a parked one is refused, whatever its direction.
+    assert_eq!(table.park_reader(OTHER_PIPE, reader(21, 1)), refused, "duplicate read");
+    assert_eq!(table.park_writer(OTHER_PIPE, writer(21, 1)), refused, "duplicate write");
+
+    let readers: usize = table.readers.values().map(VecDeque::len).sum();
+    let writers: usize = table.writers.values().map(VecDeque::len).sum();
+    assert_eq!((readers, writers), (bound as usize, 1), "refused requests are not parked");
 }

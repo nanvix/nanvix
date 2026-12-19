@@ -18,6 +18,7 @@
 // Imports
 //==================================================================================================
 
+use crate::parking;
 use ::alloc::{
     collections::{
         BTreeMap,
@@ -244,6 +245,9 @@ impl SemaphoreTable {
     ///
     /// - [`ErrorCode::InvalidArgument`]: The process has no semaphore open at `address`.
     /// - [`ErrorCode::TryAgain`]: The value of the semaphore is zero, and there is no `waiter`.
+    /// - [`ErrorCode::ResourceBusy`]: The value of the semaphore is zero, and the semaphores hold a
+    ///   wait of the thread of `waiter` with its identifier, or as many waits of the thread as they
+    ///   may (see [`parking::admit()`]).
     pub fn wait(
         &mut self,
         pid: ProcessIdentifier,
@@ -255,9 +259,9 @@ impl SemaphoreTable {
             semaphore.value -= 1;
             return Ok(true);
         }
-        semaphore
-            .waiters
-            .push_back(waiter.ok_or(ErrorCode::TryAgain)?);
+        let waiter: SemaphoreWaiter = waiter.ok_or(ErrorCode::TryAgain)?;
+        self.admit(waiter)?;
+        self.lookup(pid, address)?.waiters.push_back(waiter);
         Ok(false)
     }
 
@@ -367,6 +371,20 @@ impl SemaphoreTable {
         self.semaphores
             .get_mut(&id)
             .ok_or(ErrorCode::InvalidArgument)
+    }
+
+    /// Checks whether `waiter` may wait (see [`parking::admit()`]): the waits of its thread for
+    /// every semaphore count alike.
+    fn admit(&self, waiter: SemaphoreWaiter) -> Result<(), ErrorCode> {
+        parking::admit(
+            self.semaphores
+                .values()
+                .flat_map(|semaphore| &semaphore.waiters)
+                .map(|queued| (queued.pid, queued.tid, queued.request_id)),
+            waiter.pid,
+            waiter.tid,
+            waiter.request_id,
+        )
     }
 
     /// Accounts for a process that closed semaphore `id`, which is destroyed if it is unlinked and

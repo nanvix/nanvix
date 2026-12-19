@@ -150,6 +150,18 @@ descriptor slots reference shared open-file descriptions, so duplicated and inhe
 share offsets and backend objects. The caller PID selects the process table; the caller TID selects
 the exact thread mailbox and bulk-transfer endpoint.
 
+The pipe, console, named semaphore, and message queue wait tables each hold at most four requests
+of a thread (`MAX_ACTIVE_REQUESTS`), each under its own request ID, so a process parks at most four
+requests per thread in each of them, whatever it sends. The C library keeps at most that many
+requests of a thread active, one for each blocking call nested through signal handlers, and a
+parked request keeps its ID active until `vfsd` answers or withdraws it, so the bound never refuses
+a request of the C library. A request beyond the bound of its table, or with the PID, TID, and
+request ID of one that the table holds, fails with `ResourceBusy`. As for any failed read, a caller
+that waits in a tagged pull is released with a deferred empty push before the response, while a
+pipe writer, which waits for the response, gets it at once. Refusals are not logged, and neither are
+deferred empty pushes that the kernel refuses because the thread holds as many unpulled ones as it
+allows, so that a client cannot flood the log.
+
 Before dispatching most guest requests, `vfsd` binds the VFS library to the kernel-stamped caller
 PID. Deferred HostFS completions and parked console or pipe revivals restore their saved PID because
 another client's request may have changed the selector. `ResolveFdRequest` is the payload-PID
@@ -805,7 +817,9 @@ The common protocol paths rely on the following invariants:
 Malformed guest messages return `InvalidMessage`. Local VFS errors are translated to the nearest
 `ErrorCode`. A mismatched single-message HostFS response fails that operation with `IoErr`; a
 failed HostFS read also sends an empty bulk transfer to release the client. A full HostFS pending
-queue rejects new work with `ResourceBusy`, and a lost HostFS backend fails it with `IoErr`.
+queue rejects new work with `ResourceBusy`, and a lost HostFS backend fails it with `IoErr`. A wait
+table refuses a request beyond its per-thread bound, or with the identity of a parked one, with
+`ResourceBusy` too (see [State Ownership](#state-ownership)).
 
 Most runtime failures are logged and isolated to one request so the daemon can continue. Startup
 failures in essential identity, signup, or sending the console subscription are fatal.
@@ -837,6 +851,7 @@ failures in essential identity, signup, or sending the console subscription are 
 - [HostFS operation table](../../src/libs/hostfs-api/src/table.rs)
 - [Console wait state](../../src/daemons/vfsd/src/console_wait.rs)
 - [Pipe wait state](../../src/daemons/vfsd/src/pipe_wait.rs)
+- [Bound on parked requests](../../src/libs/vfs/src/parking.rs)
 - [Thread termination](../../src/daemons/vfsd/src/thread_exit.rs)
 - [Read and write handlers](../../src/daemons/vfsd/src/handler/readwrite.rs)
 - [Pipe handlers](../../src/daemons/vfsd/src/handler/pipe.rs)
