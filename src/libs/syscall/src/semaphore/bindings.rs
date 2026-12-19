@@ -146,7 +146,7 @@ pub unsafe extern "C" fn sem_unlink(name: *const c_char) -> c_int {
 /// # Safety
 ///
 /// `name` must be null or point to a valid null-terminated C string.
-unsafe fn name_from<'a>(name: *const c_char) -> Result<&'a str, ErrorCode> {
+pub(crate) unsafe fn name_from<'a>(name: *const c_char) -> Result<&'a str, ErrorCode> {
     if name.is_null() {
         return Err(ErrorCode::InvalidArgument);
     }
@@ -156,7 +156,7 @@ unsafe fn name_from<'a>(name: *const c_char) -> Result<&'a str, ErrorCode> {
 }
 
 /// Converts the result of `function` into its C return value, and sets `errno` on failure.
-fn to_status(function: &str, result: Result<(), ErrorCode>) -> c_int {
+pub(crate) fn to_status(function: &str, result: Result<(), ErrorCode>) -> c_int {
     match result {
         Ok(()) => 0,
         Err(code) => {

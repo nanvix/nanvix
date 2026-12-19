@@ -1,0 +1,36 @@
+# Copyright(c) The Maintainers of Nanvix.
+# Licensed under the MIT License.
+#
+# C header specification for mqueue.h.
+
+file = "mqueue.h"
+brief = "Message queues."
+description = '''
+Declares the POSIX message queue types and operations. The VFS daemon keeps the
+message queues, and a descriptor names an open message queue description of the
+process. The mq_attr layout mirrors the Rust definition in the sysapi crate
+(mqueue.rs).'''
+includes = ["fcntl.h", "sys/types.h", "time.h"]
+guard = "_NANVIX_MQUEUE_H"
+scan_crates = ["syscall"]
+
+[[rust_types]]
+path = "mqueue::mqd_t"
+
+[[rust_types]]
+path = "mqueue::mq_attr"
+style = "tag"
+
+[[sections]]
+title = "Message Queues"
+functions = [
+    "mq_open",
+    "mq_close",
+    "mq_unlink",
+    "mq_send",
+    "mq_receive",
+]
+
+[overrides]
+mq_open = '''
+extern mqd_t mq_open(const char *name, int oflag, ...);'''

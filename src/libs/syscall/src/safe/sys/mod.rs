@@ -31,6 +31,8 @@ use ::sys::error::{
 use ::sysapi::{
     limits::{
         DELAYTIMER_MAX,
+        MQ_OPEN_MAX,
+        MQ_PRIO_MAX,
         TIMER_MAX,
     },
     sys_times::CLK_TCK,
@@ -112,6 +114,8 @@ impl System {
             SysConfigName::Timers => Ok(SysConfigValue::from(200809_i32)),
             SysConfigName::TimerMax => Ok(TIMER_MAX.try_into()?),
             SysConfigName::DelayTimerMax => Ok(SysConfigValue::from(DELAYTIMER_MAX)),
+            SysConfigName::MqOpenMax => Ok(MQ_OPEN_MAX.try_into()?),
+            SysConfigName::MqPrioMax => Ok(MQ_PRIO_MAX.try_into()?),
             _ => {
                 let reason: &str = "unsupported system configuration name";
                 ::syslog::trace!("config(): {reason}");

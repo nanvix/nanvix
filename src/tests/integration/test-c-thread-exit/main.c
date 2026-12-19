@@ -10,7 +10,8 @@
  * request. The main thread then checks that the daemon no longer acts on behalf of the dead thread:
  * procd must not hand a child's exit status to the dead waiter, vfsd must not complete the write of
  * a dead pipe writer, vfsd must serve the reads and writes that wait behind a dead reader or
- * writer, and a post of a named semaphore must reach a live waiter queued behind dead ones.
+ * writer, a post of a named semaphore must reach a live waiter queued behind dead ones, and the
+ * send of a dead thread must not keep the room of a waiting send of a message queue.
  *
  * A further scenario kills a child process whose write heads the writers of a full pipe. The
  * kernel reports the termination of its thread to vfsd before procd reports the exit of the
@@ -19,6 +20,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <mqueue.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -42,6 +44,7 @@
 #define SIBLING_DATA_BYTE 0x5c
 
 #define SEMAPHORE_NAME "/test-c-thread-exit"
+#define MQUEUE_NAME "/test-c-thread-exit-mq"
 
 /* Number of threads that die waiting for the named semaphore before a sibling waits for it. */
 #define DEAD_SEMAPHORE_WAITERS 3
@@ -200,6 +203,25 @@ static void *wait_sibling_semaphore(void *arg)
 
     atomic_store(&helper_ready, 1);
     return (sem_wait(sem) == 0 ? NULL : (void *)1);
+}
+
+static void *send_orphan_message(void *arg)
+{
+    mqd_t mq = *(mqd_t *)arg;
+    const char value = (char)ORPHAN_WRITE_BYTE;
+
+    atomic_store(&helper_ready, 1);
+    (void)mq_send(mq, &value, sizeof(value), 0);
+    return ((void *)1);
+}
+
+static void *send_sibling_message(void *arg)
+{
+    mqd_t mq = *(mqd_t *)arg;
+    const char value = (char)SIBLING_DATA_BYTE;
+
+    atomic_store(&helper_ready, 1);
+    return (mq_send(mq, &value, sizeof(value), 0) == 0 ? NULL : (void *)1);
 }
 
 /* Fills a pipe until a write would block, then makes the descriptor blocking again. */
@@ -466,6 +488,46 @@ static int test_dead_semaphore_waiters(void)
     return (0);
 }
 
+/*
+ * A thread that dies while its send waits for room in a full queue, which keeps as many waiting
+ * sends as it holds messages, must not keep the room of a waiting send, which would fail the send
+ * of a sibling with ENOMEM, nor have its message queued.
+ */
+static int test_dead_mqueue_sender(void)
+{
+    struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 1};
+    mqd_t mq = mq_open(MQUEUE_NAME, O_CREAT | O_EXCL | O_RDWR, 0600, &attr);
+    CHECK(100, mq != (mqd_t)-1);
+    mqd_t probe = mq_open(MQUEUE_NAME, O_RDONLY | O_NONBLOCK);
+    CHECK(101, probe != (mqd_t)-1);
+    CHECK(102, mq_unlink(MQUEUE_NAME) == 0);
+    const char fill = (char)PIPE_FILL_BYTE;
+    CHECK(103, mq_send(mq, &fill, sizeof(fill), 0) == 0);
+
+    pthread_t sender;
+    CHECK(104, start_helper(&sender, send_orphan_message, &mq) == 0);
+    CHECK(105, stop_parked_helper(sender) == 0);
+
+    // The send of the sibling waits for room, which the main thread then makes.
+    pthread_t sibling;
+    CHECK(106, start_helper(&sibling, send_sibling_message, &mq) == 0);
+    CHECK(107, wait_parked() == 0);
+    char value = 0;
+    CHECK(108, mq_receive(mq, &value, sizeof(value), NULL) == sizeof(value));
+    CHECK(109, value == fill);
+    void *retval = (void *)1;
+    CHECK(110, pthread_join(sibling, &retval) == 0);
+    CHECK(111, retval == NULL);
+
+    // The queue holds the message of the sibling, and not that of the dead sender.
+    CHECK(112, mq_receive(mq, &value, sizeof(value), NULL) == sizeof(value));
+    CHECK(113, value == (char)SIBLING_DATA_BYTE);
+    CHECK(114, mq_receive(probe, &value, sizeof(value), NULL) == -1 && errno == EAGAIN);
+    CHECK(115, mq_close(probe) == 0);
+    CHECK(116, mq_close(mq) == 0);
+    return (0);
+}
+
 int main(int argc, char *argv[])
 {
     (void)argc;
@@ -499,6 +561,10 @@ int main(int argc, char *argv[])
         return (status);
     }
     status = test_dead_semaphore_waiters();
+    if (status != 0) {
+        return (status);
+    }
+    status = test_dead_mqueue_sender();
     if (status != 0) {
         return (status);
     }
