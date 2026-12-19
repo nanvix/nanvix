@@ -93,6 +93,7 @@ use ::std::{
             Ordering,
         },
     },
+    time::Instant,
 };
 #[cfg(unix)]
 use ::tokio::signal::unix::{
@@ -532,8 +533,9 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             None => Vec::new(),
         };
 
+        info!("main(): running test (name={name}, executor={executor})");
         debug!(
-            "main(): running test (executor={}, name={}, iterations={}, program={:?}, \
+            "main(): test configuration (executor={}, name={}, iterations={}, program={:?}, \
              program_args={:?}, program_env={:?}, expected_output={:?}, expect_empty_output={}, \
              expected_exit_code={:?}, extra_nanvixd_args={:?}, signal={:?}, wait_in_flight={}, \
              distinct_output={})",
@@ -553,8 +555,9 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
         );
 
         let executor_name: ExecutorName = ExecutorName::from_str(executor.as_str())?;
+        let start: Instant = Instant::now();
 
-        match (executor_name, &program) {
+        let result: Result<()> = match (executor_name, &program) {
             (ExecutorName::Empty, _) => {
                 let log_layout: TestLogLayout = TestLogLayout::for_label(
                     log_root,
@@ -568,9 +571,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     &extra_nanvixd_args,
                     cancellation_token.clone(),
                 )
-                .await?;
-                let context: String = format!("empty executor completed (label={})", executor);
-                warning::fail_if_triggered(context.as_str())?;
+                .await
             },
             (ExecutorName::Http, Some(program_path)) => {
                 if !Path::new(program_path.as_str()).exists() {
@@ -616,12 +617,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     &extra_nanvixd_args,
                     cancellation_token.clone(),
                 )
-                .await?;
-                let context: String = format!(
-                    "http executor completed (program={}, test={})",
-                    program_path, executor
-                );
-                warning::fail_if_triggered(context.as_str())?;
+                .await
             },
             (ExecutorName::Http, None) => {
                 let reason: String =
@@ -680,12 +676,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     &extra_nanvixd_args,
                     cancellation_token.clone(),
                 )
-                .await?;
-                let context: String = format!(
-                    "signal executor completed (program={}, signal={}, wait_in_flight={}, test={})",
-                    program_path, signal_name, wait_in_flight, executor
-                );
-                warning::fail_if_triggered(context.as_str())?;
+                .await
             },
             (ExecutorName::Signal, None) => {
                 let reason: String =
@@ -728,12 +719,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     &extra_nanvixd_args,
                     cancellation_token.clone(),
                 )
-                .await?;
-                let context: String = format!(
-                    "terminal executor completed (program={}, test={})",
-                    program_path, executor
-                );
-                warning::fail_if_triggered(context.as_str())?;
+                .await
             },
             (ExecutorName::Terminal, None) => {
                 let reason: String = "test entries with terminal executor must define the \
@@ -778,12 +764,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     &extra_nanvixd_args,
                     cancellation_token.clone(),
                 )
-                .await?;
-                let context: String = format!(
-                    "snapshot-restore executor completed (program={}, test={})",
-                    program_path, executor
-                );
-                warning::fail_if_triggered(context.as_str())?;
+                .await
             },
             (ExecutorName::SnapshotRestore, None) => {
                 let reason: String = "test entries with snapshot-restore executor must define the \
@@ -827,12 +808,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     &extra_nanvixd_args,
                     cancellation_token.clone(),
                 )
-                .await?;
-                let context: String = format!(
-                    "snapshot-save-exit executor completed (program={}, test={})",
-                    program_path, executor
-                );
-                warning::fail_if_triggered(context.as_str())?;
+                .await
             },
             (ExecutorName::SnapshotSaveExit, None) => {
                 let reason: String = "test entries with snapshot-save-exit executor must define \
@@ -841,7 +817,19 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                 error!("main(): {reason}");
                 return Err(::anyhow::anyhow!(reason));
             },
+        };
+
+        // A warning that is fatal fails the test that emitted it.
+        let result: Result<()> = result.and_then(|()| {
+            let context: String = format!("test completed (name={name}, executor={executor})");
+            warning::fail_if_triggered(context.as_str())
+        });
+        let duration_ms: u128 = start.elapsed().as_millis();
+        if let Err(error) = result {
+            error!("main(): test failed (name={name}, duration_ms={duration_ms}, error={error})");
+            return Err(error);
         }
+        info!("main(): test passed (name={name}, duration_ms={duration_ms})");
     }
 
     warning::fail_if_triggered("nanvix-test completion")?;

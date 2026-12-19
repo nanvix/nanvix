@@ -78,6 +78,12 @@ terminal test coverage. When omitted, the runner selects the native `nanvixd` bi
 `.`), and stream collection timeout (300 or 600 seconds, respectively). Explicit runner values
 still override these defaults.
 
+`nanvix-test` logs the name of each test as it starts, and its outcome and duration once it ends,
+at the `info` level. The `run-nanvix-tests` and `run-posix-tests` targets show these lines at every
+`LOG_LEVEL`: when it is quieter than `info`, they raise the level of `nanvix-test` alone
+(`RUST_LOG=error,nanvix_test=info`), so `nanvixd`, which inherits `RUST_LOG`, still logs at the
+level of the build.
+
 Tests can specify `hosts = ["linux"]` or `hosts = ["windows"]`; omitting `hosts` runs the test
 on both. Host filtering happens before listing and sharding, and skipped entries are logged.
 Empty lists and unknown host names are errors. Only the Unix signal tests and the KVM-specific

@@ -735,6 +735,9 @@ jobs:
     needs: [ ci-build ]
     # NOTE: !cancelled() — see comment on 'checks' job (actions/runner#2205).
     if: ${{ !cancelled() && needs.ci-build.result == 'success' }}
+    # The test steps time out before the job does, so that a hung step fails and the logs are still
+    # uploaded (a job that times out is cancelled, and its upload step may not run). In recent runs,
+    # the steps before the first of them took at most 7.6 minutes.
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -773,6 +776,9 @@ jobs:
           target: "${{ matrix.target-arch }}"
 
       - name: "In-Kernel & Smoke Tests"
+        # Mostly builds the test kernel and the image: at most 11.7 minutes in recent runs. 20
+        # minutes leave room for slower runners, and the upload at least 2 minutes.
+        timeout-minutes: 20
         uses: ./.github/actions/integration-test-extras
         with:
           build-type: "${{ matrix.build-type }}"
@@ -783,6 +789,8 @@ jobs:
         # The containerd shim is host-side and architecture-independent; run it
         # once (under x86) to avoid duplicating a slow, guest-booting test.
         if: matrix.target-arch == 'x86'
+        # At most 1.8 minutes in recent runs, and the steps before it took at most 12.3.
+        timeout-minutes: 8
         shell: bash
         env:
           NANVIX_DIR: ${{ github.workspace }}
@@ -797,6 +805,8 @@ jobs:
         # the KVM backend of the User VM need. These tests do not depend on the guest architecture,
         # so run them once, in a configuration that every event runs (x86, release).
         if: matrix.target-arch == 'x86' && matrix.build-type == 'release'
+        # At most 1.1 minutes in recent runs, and the steps before it took at most 11.8.
+        timeout-minutes: 8
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -809,6 +819,9 @@ jobs:
         # in job containers; containerd runs in the job container, which has KVM.
         if: matrix.target-arch == 'x86' && matrix.build-type == 'release' &&
           (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        # At most 1.7 minutes in recent runs, downloads included, and the steps before it took at
+        # most 10.6.
+        timeout-minutes: 8
         shell: bash
         env:
           NANVIX_DIR: ${{ github.workspace }}
