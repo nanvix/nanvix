@@ -39,7 +39,8 @@ use sysapi::ffi::c_int;
 ///
 /// # Safety
 ///
-/// This function has undefined because it dereferences a raw pointer (ie. `statbuf`).
+/// This function has undefined because it dereferences a raw pointer (ie. `statbuf`). The memory
+/// that `statbuf` points to may be uninitialized.
 ///
 #[unsafe(no_mangle)]
 #[trace_syscall]
@@ -54,10 +55,14 @@ pub unsafe extern "C" fn stat(pathname: *const c_char, statbuf: *mut sys_stat::s
         },
     };
 
-    let statbuf: &mut sys_stat::stat = &mut *statbuf;
-
-    match crate::sys::stat::stat(pathname, statbuf) {
-        Ok(_) => 0,
+    let mut status: sys_stat::stat = sys_stat::stat::default();
+    match crate::sys::stat::stat(pathname, &mut status) {
+        Ok(_) => {
+            // The buffer may be uninitialized, so write the result without forming a reference to
+            // the buffer.
+            ::core::ptr::write(statbuf, status);
+            0
+        },
         Err(error) => {
             ::syslog::trace!(
                 "stat(): failed (pathname={}, statbuf={:p}, error={:?})",

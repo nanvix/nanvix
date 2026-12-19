@@ -59,8 +59,10 @@ use ::syslog::trace_libcall;
 /// It is safe to call this function if the following conditions are met:
 ///
 /// - `attr` points to a valid `pthread_attr_t` structure.
-/// - `stackaddr` points to a valid `*mut c_void`.
-/// - `stacksize` points to a valid `c_size_t`.
+/// - `stackaddr` points to memory that is valid for writes of a `*mut c_void`, which may be
+///   uninitialized.
+/// - `stacksize` points to memory that is valid for writes of a `c_size_t`, which may be
+///   uninitialized.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]
@@ -123,8 +125,11 @@ pub unsafe extern "C" fn pthread_attr_getstack(
     }
 
     // Attempt to get stack attributes and check for errors.
-    match syscall::pthread_attr_getstack(&*attr, &mut *stackaddr, &mut *stacksize) {
-        Ok(()) => {
+    match syscall::pthread_attr_getstack(&*attr) {
+        Ok((address, size)) => {
+            // The outputs may be uninitialized, so write them without forming references to them.
+            ::core::ptr::write(stackaddr, address);
+            ::core::ptr::write(stacksize, size);
             ::syslog::trace!("pthread_attr_getstack(): success");
             0
         },

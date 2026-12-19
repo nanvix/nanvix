@@ -5,7 +5,6 @@
 // Imports
 //==================================================================================================
 
-use crate::pthread::syscall;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::c_int,
@@ -37,8 +36,6 @@ use ::syslog::trace_libcall;
 ///
 /// - [`ErrorCode::InvalidArgument`] if `attr` points to an invalid address.
 /// - [`ErrorCode::InvalidArgument`] if `attr` points to a misaligned address.
-/// - [`ErrorCode::InvalidArgument`] if `attr` points to a thread attribute object that was already
-///   initialized.
 ///
 /// # Notes
 ///
@@ -57,7 +54,8 @@ use ::syslog::trace_libcall;
 ///
 /// It is safe to call this function if the following conditions are met:
 ///
-/// - `attr` points to a valid `pthread_attr_t` structure.
+/// - `attr` points to memory that is valid for writes of a `pthread_attr_t` structure, which may be
+///   uninitialized.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]
@@ -78,15 +76,9 @@ pub unsafe extern "C" fn pthread_attr_init(attr: *mut pthread_attr_t) -> c_int {
         return ErrorCode::InvalidArgument.get();
     }
 
-    // Attempt to initialize thread attributes object and check for errors.
-    match syscall::pthread_attr_init(&mut *attr) {
-        Ok(()) => {
-            ::syslog::trace!("pthread_attr_init(): success (attr={attr:p})");
-            0
-        },
-        Err(error) => {
-            ::syslog::warn!("pthread_attr_init(): {error:?} (attr={attr:p})");
-            error.code.get()
-        },
-    }
+    // The object may be uninitialized, so write the default values without reading the object or
+    // forming a reference to it.
+    ::core::ptr::write(attr, pthread_attr_t::default());
+    ::syslog::trace!("pthread_attr_init(): success (attr={attr:p})");
+    0
 }

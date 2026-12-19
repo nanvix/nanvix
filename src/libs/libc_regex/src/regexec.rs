@@ -80,10 +80,12 @@ pub unsafe extern "C" fn regexec(
                 for i in 0..nmatch {
                     let so: i32 = matched.get(2 * i).copied().unwrap_or(-1);
                     let eo: i32 = matched.get(2 * i + 1).copied().unwrap_or(-1);
-                    let m: &mut regmatch_t = &mut *pmatch.add(i);
-                    // Widen the engine's internal `i32` offsets to the public `regoff_t`.
-                    m.rm_so = regoff_t::try_from(so).unwrap_or(-1);
-                    m.rm_eo = regoff_t::try_from(eo).unwrap_or(-1);
+                    // The entries may be uninitialized, so write them without forming references
+                    // to them. Widen the engine's internal `i32` offsets to the public `regoff_t`.
+                    pmatch.add(i).write(regmatch_t {
+                        rm_so: regoff_t::try_from(so).unwrap_or(-1),
+                        rm_eo: regoff_t::try_from(eo).unwrap_or(-1),
+                    });
                 }
             }
             REG_NOERROR

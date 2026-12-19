@@ -5,7 +5,11 @@
 // Imports
 //==================================================================================================
 
-use crate::errno::__errno_location;
+use crate::{
+    errno::__errno_location,
+    pthread::syscall,
+};
+use ::core::mem::MaybeUninit;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::{
@@ -42,7 +46,8 @@ use ::syslog::trace_libcall;
 ///
 /// It is safe to call this function if the following conditions are met:
 ///
-/// - `sem` points to a valid `sem_t` structure.
+/// - `sem` points to memory that is valid for writes of a `sem_t` structure, which may be
+///   uninitialized.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]
@@ -61,7 +66,8 @@ pub unsafe extern "C" fn sem_init(sem: *mut sem_t, pshared: c_int, value: c_uint
         return -1;
     }
 
-    match crate::pthread::sem_init(&mut *sem, value) {
+    // The semaphore may be uninitialized, so pass it on as such.
+    match syscall::sem_init_uninit(&mut *sem.cast::<MaybeUninit<sem_t>>(), value) {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!("sem_init(): {error:?}");

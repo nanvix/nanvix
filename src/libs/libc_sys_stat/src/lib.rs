@@ -290,7 +290,8 @@ pub unsafe extern "C" fn lchmod(path: *const c_char, mode: mode_t) -> c_int {
 ///
 /// # Safety
 ///
-/// This function has undefined because it dereferences a raw pointer (ie. `statbuf`).
+/// This function has undefined because it dereferences a raw pointer (ie. `statbuf`). The memory
+/// that `statbuf` points to may be uninitialized.
 ///
 #[unsafe(no_mangle)]
 #[trace_syscall]
@@ -305,10 +306,14 @@ pub unsafe extern "C" fn lstat(pathname: *const c_char, statbuf: *mut sys_stat::
         },
     };
 
-    let statbuf: &mut sys_stat::stat = &mut *statbuf;
-
-    match stat::lstat(pathname, statbuf) {
-        Ok(_) => 0,
+    let mut status: sys_stat::stat = sys_stat::stat::default();
+    match stat::lstat(pathname, &mut status) {
+        Ok(_) => {
+            // The buffer may be uninitialized, so write the result without forming a reference to
+            // the buffer.
+            ::core::ptr::write(statbuf, status);
+            0
+        },
         Err(error) => {
             ::syslog::warn!(
                 "lstat(): failed (pathname={}, statbuf={:p}, error={:?})",

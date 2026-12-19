@@ -53,16 +53,35 @@ pub fn pthread_getattr_np(thread: pthread_t, attr: &mut pthread_attr_t) -> Resul
         return Err(Error::new(ErrorCode::ResourceBusy, reason));
     }
 
-    *attr = pthread_attr_t::default();
+    *attr = thread_attributes(thread);
+
+    Ok(())
+}
+
+///
+/// # Description
+///
+/// Returns the actual attributes of a given thread.
+///
+/// # Parameters
+///
+/// * `thread` - Thread whose attributes will be retrieved.
+///
+/// # Returns
+///
+/// An initialized thread attributes object that holds the attributes of `thread`.
+///
+pub fn thread_attributes(thread: pthread_t) -> pthread_attr_t {
+    let mut attr: pthread_attr_t = pthread_attr_t::default();
 
     // Try to retrieve the thread's stack info. If no entry is found, the caller is the main thread
-    // of the current process and the previously-initialized default attributes contain the correct
-    // values for the main thread's stack.
+    // of the current process and the default attributes contain the correct values for the main
+    // thread's stack.
     if let Some((base, size, guard_size)) = threads::stack_of(thread) {
         attr.stackaddr = base.into_raw_value() as *mut _;
         attr.stacksize = size as c_size_t;
         attr.guardsize = guard_size as c_size_t;
     }
 
-    Ok(())
+    attr
 }

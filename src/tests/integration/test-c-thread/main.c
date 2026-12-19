@@ -141,6 +141,7 @@ int main(int argc, const char *argv[])
     test_pthread_testcancel();
     test_pthread_cleanup();
     test_pthread_attr_init_destroy();
+    test_pthread_attr_init_garbage();
     test_pthread_attr_setdetachstate();
     test_pthread_attr_getguardsize();
     test_pthread_attr_setguardsize();
@@ -153,6 +154,7 @@ int main(int argc, const char *argv[])
     test_pthread_create_guardsize();
     test_pthread_guard_fault();
     test_pthread_getattr_np_destroy();
+    test_pthread_getattr_np_garbage();
     test_pthread_getschedparam();
     test_pthread_create_join();
     test_thread_cputime();
