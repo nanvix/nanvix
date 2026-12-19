@@ -484,6 +484,18 @@ expected_output = "ok"
 expected_exit_code = 0
 runs_on = ["microvm"]
 
+# Several host mounts at once: the legacy -mount at /mnt, a read-only mount at /mnt/ro, a
+# read-write mount below the synthetic /mnt/a, and a read-only view of that same directory nested
+# in the read-only mount. The build resets the host directories (see the test's src/main.rs).
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
+program = "./bin/test-rust-host-mounts.initrd"
+extra_nanvixd_args = "-ramfs ./bin/standalone-rootfs.img -mount ./bin/host-mounts-root -host-mount ro ./bin/host-mounts-ro /mnt/ro -host-mount rw ./bin/host-mounts-rw /mnt/a/b -host-mount ro ./bin/host-mounts-rw /mnt/ro/view"
+expected_output = "ok"
+expected_exit_code = 0
+runs_on = ["microvm"]
+
 #===================================================================================================
 # Networking Tests
 #===================================================================================================
