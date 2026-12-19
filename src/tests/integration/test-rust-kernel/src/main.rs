@@ -29,6 +29,7 @@ mod detach;
 mod direction_flag;
 mod duplicate;
 mod getppid;
+mod message_type;
 mod mmio_ramfs;
 mod push_interrupt;
 mod rendezvous;
@@ -82,6 +83,8 @@ pub fn main() -> Result<(), Error> {
     push_interrupt::run()?;
 
     source_spoofing::run()?;
+
+    message_type::run()?;
 
     copy_to_user::run()?;
 
