@@ -70,6 +70,7 @@ int main(int argc, const char *argv[])
     test_munmap_partial();
     test_mprotect_partial();
     test_mremap();
+    test_mmap_shared();
     test_madvise();
     test_mlock_munlock();
     test_mlockall_munlockall();

@@ -152,11 +152,11 @@ registries of the threads library, the locks of the dynamic loader (with `lib/li
 `posix-tests-ramfs.img`), the environment, the registry of the handlers of `atexit()`, and the state
 of `dlerror()`, and their children take the same locks; another has a thread and children call
 `getentropy()`, which the kernel serves without a lock of the library. Other cases fork while a
-thread unmaps memory, maps memory, or unloads a library with the locks released: each child must
-get the same range back, so that it inherits no untracked range or page. Another case forks while
-the main thread is inside `pthread_create()`, which it calls at the end of its time slice, so that
-the fork comes after the stack of the new thread is reserved and before the thread is registered:
-each child must create a thread whose stack gets the same range. Three last cases have a
+thread unmaps memory, maps private or shared memory, or unloads a library with the locks released:
+each child must get the same range back, so that it inherits no untracked range or page. Another
+case forks while the main thread is inside `pthread_create()`, which it calls at the end of its time
+slice, so that the fork comes after the stack of the new thread is reserved and before the thread is
+registered: each child must create a thread whose stack gets the same range. Three last cases have a
 signal handler fork while its thread changes protections and maps pages, calls `getentropy()` and
 locks a mutex, or uses the environment, `atexit()` and `dlerror()`, back to back. Children are
 polled until a deadline and killed if they hang, and `alarm()` bounds the run, so that a child that

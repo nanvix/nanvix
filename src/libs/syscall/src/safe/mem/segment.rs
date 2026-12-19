@@ -22,6 +22,7 @@ use ::sys::{
     kcall,
     kcall::mm::{
         __kcall_mmap,
+        __kcall_mmap_shared,
         __kcall_mprotect,
         __kcall_munmap,
     },
@@ -50,6 +51,8 @@ pub struct MemorySegment {
     capacity: usize,
     /// Access permissions of the pages of the segment.
     access: AccessPermission,
+    /// Whether the pages of the segment are shared rather than private (see [`Self::map`]).
+    shared: bool,
 }
 
 impl MemorySegment {
@@ -74,31 +77,60 @@ impl MemorySegment {
         capacity: usize,
         access: AccessPermission,
     ) -> Result<Self, Error> {
+        Self::map(base, capacity, access, false)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Creates a new memory segment of private or shared pages. A write to a shared page is visible
+    /// at once to every process that maps it: the pages stay shared with the children of `fork()`,
+    /// instead of being copied on write, also when their protection changes.
+    ///
+    /// # Parameters
+    ///
+    /// - `base`: Base address of the segment.
+    /// - `capacity`: Capacity of the segment in bytes.
+    /// - `access`: Access permissions for the segment.
+    /// - `shared`: Whether the pages of the segment are shared rather than private.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns a `MemorySegment` with the specified base address and capacity.
+    /// On failure, it returns an `Error` indicating the reason for the failure.
+    ///
+    pub fn map(
+        base: VirtualAddress,
+        capacity: usize,
+        access: AccessPermission,
+        shared: bool,
+    ) -> Result<Self, Error> {
         ::syslog::trace!(
-            "new(): base={:#x?}, capacity={:?}, access={:?}",
+            "map(): base={:#x?}, capacity={:?}, access={:?}, shared={:?}",
             base.into_raw_value(),
             capacity,
-            access
+            access,
+            shared
         );
 
         // Check if base address is not page-aligned.
         if !base.is_aligned(PAGE_ALIGNMENT) {
             let reason: &str = "unaligned base address";
-            ::syslog::warn!("new(): {}", reason);
+            ::syslog::warn!("map(): {}", reason);
             return Err(Error::new(ErrorCode::BadAddress, reason));
         }
 
         // Check if capacity is zero.
         if capacity == 0 {
             let reason: &str = "zero capacity";
-            ::syslog::warn!("new(): {}", reason);
+            ::syslog::warn!("map(): {}", reason);
             return Err(Error::new(ErrorCode::BadAddress, reason));
         }
 
         // Check if capacity is page-aligned.
         if !capacity.is_multiple_of(PAGE_SIZE) {
             let reason: &str = "unaligned capacity";
-            ::syslog::warn!("new(): {}", reason);
+            ::syslog::warn!("map(): {}", reason);
             return Err(Error::new(ErrorCode::BadAddress, reason));
         }
 
@@ -114,12 +146,14 @@ impl MemorySegment {
             base,
             VirtualAddress::from_raw_value(base.into_raw_value() + capacity),
             access,
+            shared,
         )?;
 
         Ok(MemorySegment {
             base,
             capacity,
             access,
+            shared,
         })
     }
 
@@ -147,6 +181,19 @@ impl MemorySegment {
     ///
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Tells whether the pages of the memory segment are shared (see [`Self::map`]).
+    ///
+    /// # Returns
+    ///
+    /// `true` if the pages of the memory segment are shared, `false` if they are private.
+    ///
+    pub fn is_shared(&self) -> bool {
+        self.shared
     }
 
     ///
@@ -193,6 +240,7 @@ impl MemorySegment {
             base: at,
             capacity: tail,
             access: self.access,
+            shared: self.shared,
         })
     }
 
@@ -281,7 +329,7 @@ impl MemorySegment {
             return Err(Error::new(ErrorCode::InvalidArgument, reason));
         }
 
-        // Make the pages readable while they are copied, keeping their other permissions. See new()
+        // Make the pages readable while they are copied, keeping their other permissions. See map()
         // for why the cached getpid() is correct.
         let pid: ProcessIdentifier = kcall::pm::getpid()?;
         let end: VirtualAddress =
@@ -322,7 +370,7 @@ impl MemorySegment {
     /// # Description
     ///
     /// Grows the memory segment in place, by mapping zeroed pages right past its end, with its
-    /// protection.
+    /// protection, and shared if its pages are.
     ///
     /// # Parameters
     ///
@@ -345,13 +393,14 @@ impl MemorySegment {
             },
         };
 
-        // Resolve the owning pid; see new() for the rationale.
+        // Resolve the owning pid; see map() for the rationale.
         let pid: ProcessIdentifier = kcall::pm::getpid()?;
         map_range(
             pid,
             VirtualAddress::from_raw_value(start),
             VirtualAddress::from_raw_value(end),
             self.access,
+            self.shared,
         )?;
         self.capacity += size;
 
@@ -380,7 +429,7 @@ impl MemorySegment {
             prot
         );
 
-        // Resolve the owning pid; see new() for why the cached getpid() is correct for a
+        // Resolve the owning pid; see map() for why the cached getpid() is correct for a
         // capability-sensitive mapping.
         let pid: ProcessIdentifier = kcall::pm::getpid()?;
 
@@ -415,7 +464,7 @@ impl MemorySegment {
         // The pages are unmapped here, so dropping the segment must not unmap them again.
         let segment: ManuallyDrop<MemorySegment> = ManuallyDrop::new(self);
 
-        // Resolve the owning pid; see new() for the rationale.
+        // Resolve the owning pid; see map() for the rationale.
         let pid: ProcessIdentifier = kcall::pm::getpid()?;
 
         let start: usize = segment.base.into_raw_value();
@@ -435,7 +484,7 @@ impl Drop for MemorySegment {
     fn drop(&mut self) {
         ::syslog::trace!("drop(): base={:X?}, capacity={:X?}", self.base, self.capacity);
 
-        // Resolve the owning pid; see new() for the rationale. Drop cannot propagate errors, so
+        // Resolve the owning pid; see map() for the rationale. Drop cannot propagate errors, so
         // skip unmapping if the pid cannot be determined.
         let pid: ProcessIdentifier = match kcall::pm::getpid() {
             Ok(pid) => pid,
@@ -456,14 +505,17 @@ impl Drop for MemorySegment {
     }
 }
 
-/// Map pages in the range [start, end).
+/// Map pages in the range [start, end), shared ones if `shared` is set.
 fn map_range(
     pid: ProcessIdentifier,
     start: VirtualAddress,
     end: VirtualAddress,
     access: AccessPermission,
+    shared: bool,
 ) -> Result<(), Error> {
-    ::syslog::trace!("map_range(): start={start:X?}, end={end:X?}, access={access:?}");
+    ::syslog::trace!(
+        "map_range(): start={start:X?}, end={end:X?}, access={access:?}, shared={shared:?}"
+    );
 
     debug_assert!(start.is_aligned(PAGE_ALIGNMENT));
     debug_assert!(end.is_aligned(PAGE_ALIGNMENT));
@@ -487,7 +539,12 @@ fn map_range(
 
     // Attempt to map all pages at once.
     // NOTE: pages allocated with __kcall_mmap() are always zeroed.
-    if let Err(error) = __kcall_mmap(pid, VirtualAddress::new(start), npages, access) {
+    let mapped: Result<(), Error> = if shared {
+        __kcall_mmap_shared(pid, VirtualAddress::new(start), npages, access)
+    } else {
+        __kcall_mmap(pid, VirtualAddress::new(start), npages, access)
+    };
+    if let Err(error) = mapped {
         ::syslog::warn!(
             "map_range(): failed to map pages at {:X?}..{:X?} (error={:?})",
             start,

@@ -59,6 +59,41 @@ use ::sysalloc::vaddr;
 /// that it reserved for the segment, so that later mappings can reuse it.
 ///
 pub fn mmap(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddress, Error> {
+    map(length, prot, false)
+}
+
+///
+/// # Description
+///
+/// Maps a new memory segment of shared pages, as [`mmap()`] maps one of private pages. A write to a
+/// shared page is visible at once to every process that maps it: the pages stay shared with the
+/// children of `fork()`, instead of being copied on write, also when their protection changes.
+///
+/// The range of the segment is in flight while its pages are mapped, as in [`mmap()`]. The child of
+/// a `fork()` that duplicates the process meanwhile shares the pages that are mapped by then, if
+/// any, and unmaps them before it releases the range, which drops only its own references to their
+/// frames: the pages stay mapped in the calling process.
+///
+/// # Parameters
+///
+/// - `length`: Length of the memory segment to be mapped.
+/// - `prot`: Protection flags for the memory segment.
+///
+/// # Returns
+///
+/// On success, this function returns the base address of the newly mapped memory segment. On
+/// failure, it returns an `Error` indicating the reason for the failure, as [`mmap()`] does.
+///
+pub fn mmap_shared(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddress, Error> {
+    map(length, prot, true)
+}
+
+/// Maps a new memory segment of private or shared pages, for [`mmap()`] and [`mmap_shared()`].
+fn map(
+    length: usize,
+    prot: MemoryMapProtectionFlags,
+    shared: bool,
+) -> Result<VirtualAddress, Error> {
     ::syslog::trace!("mmap(): length={length}, prot={prot:?}");
 
     // Page-align the requested length upfront so the same value is used for both the virtual
@@ -88,7 +123,7 @@ pub fn mmap(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddr
     } = locked;
     drop(segments);
     let mapped: Result<MemorySegment, Error> =
-        MemorySegment::new(segment_base, aligned_length, prot.into());
+        MemorySegment::map(segment_base, aligned_length, prot.into(), shared);
 
     // Add the new segment to the map, or release its range, and remove the record.
     let mut segments: MutexGuard<'static, Segments> = relock_segments();
@@ -114,7 +149,7 @@ pub fn mmap(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddr
 ///
 /// # Description
 ///
-/// Releases the range that [`mmap()`] reserved for a segment that it did not map.
+/// Releases the range that [`map()`] reserved for a segment that it did not map.
 ///
 /// # Parameters
 ///

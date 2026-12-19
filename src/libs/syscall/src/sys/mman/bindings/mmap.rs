@@ -84,7 +84,8 @@ use ::syslog::trace_syscall;
 ///   wholly past the end of the file, which do not raise `SIGBUS` when touched.
 /// - A shared mapping of a file is supported only if `fd` is not open for writing, so that the
 ///   mapping may never be written: it fails with `EINVAL` otherwise.
-/// - `MAP_SHARED` is not supported for anonymous mappings.
+/// - A shared anonymous mapping is shared only with the children of `fork()`, which inherit it:
+///   other processes cannot map its pages. `mremap()` cannot grow it, and fails with `EINVAL`.
 /// - `MAP_FIXED` is not supported.
 /// - The `addr` argument is always ignored.
 /// - For anonymous mappings, `fd` must be `-1`.
@@ -188,10 +189,12 @@ pub unsafe extern "C" fn mmap(
     };
 
     // Map memory region and check for errors.
-    let mapped: Result<VirtualAddress, Error> = if flags.is_anonymous() {
-        mman::mmap(length, prot)
-    } else {
+    let mapped: Result<VirtualAddress, Error> = if !flags.is_anonymous() {
         mman::mmap_file(length, prot, flags.is_shared(), fd, offset)
+    } else if flags.is_shared() {
+        mman::mmap_shared(length, prot)
+    } else {
+        mman::mmap(length, prot)
     };
     match mapped {
         Ok(virt_addr) => {
@@ -231,8 +234,6 @@ pub unsafe extern "C" fn mmap(
 fn unsupported(flags: MemoryMapFlags, fd: c_int) -> Option<&'static str> {
     if flags.is_fixed() {
         Some("fixed memory mapping is not supported")
-    } else if flags.is_shared() && flags.is_anonymous() {
-        Some("shared anonymous memory mapping is not supported")
     } else if flags.is_anonymous() && fd != -1 {
         Some("anonymous memory mapping with file descriptor is not supported")
     } else {

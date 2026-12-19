@@ -210,6 +210,55 @@ pub(crate) fn memcpy(dst: *mut u8, src: *const u8, size: usize) -> Result<(), Er
 ///
 /// # Description
 ///
+/// Copies bytes between two memory regions that may overlap, as `memmove()` does, after ensuring
+/// that both ranges are identity-mapped in the kernel address space. Regions that do not overlap
+/// are copied as [`memcpy`] copies them.
+///
+/// # Parameters
+///
+/// - `dst`: Destination physical address.
+/// - `src`: Source physical address.
+/// - `size`: Number of bytes to copy.
+///
+/// # Returns
+///
+/// Upon success, empty is returned. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::BadAddress`]: One of the physical ranges is invalid or overflows.
+/// - Any error propagated by the lazy identity mapper while preparing the ranges.
+///
+pub(crate) fn memmove(dst: *mut u8, src: *const u8, size: usize) -> Result<(), Error> {
+    let distance: usize = (dst as usize).abs_diff(src as usize);
+    if distance >= size {
+        return memcpy(dst, src, size);
+    }
+    // A region copied onto itself keeps its bytes.
+    if distance == 0 {
+        return Ok(());
+    }
+
+    with_kernel_address_space(|| {
+        let src_addr: PhysicalAddress = PhysicalAddress::from_raw_value(src as usize)?;
+        let (src_start, src_size) = page_aligned_cover(src_addr, size)?;
+        ensure_identity_mapped_range(src_start, src_size)?;
+        let dst_addr: PhysicalAddress = PhysicalAddress::from_raw_value(dst as usize)?;
+        let (dst_start, dst_size) = page_aligned_cover(dst_addr, size)?;
+        ensure_identity_mapped_range(dst_start, dst_size)?;
+
+        // SAFETY: both `src` and `dst` are identity-mapped (virtual == physical) and valid for
+        // `size` bytes, and `copy()` handles their overlap.
+        unsafe {
+            ::core::ptr::copy(src, dst, size);
+        }
+        Ok(())
+    })
+}
+
+///
+/// # Description
+///
 /// Fills bytes in a memory range with a byte value, after ensuring that the full target range is
 /// identity-mapped in the kernel address space.
 ///
