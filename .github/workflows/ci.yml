@@ -679,6 +679,12 @@ jobs:
           target: "${{ matrix.target-arch }}"
 
       - name: "Integration Test"
+        # Time out before the job does, so that a hung test fails this step and the logs are still
+        # uploaded (a job that times out is cancelled, and its upload step may not run). In recent
+        # runs, the steps before this one took at most 7.9 minutes, and this one at most 11.2: 20
+        # minutes leave room for slow runners and for a retry of a wedged test (after 5 minutes),
+        # and leave the upload at least 2 minutes.
+        timeout-minutes: 20
         uses: ./.github/actions/integration-test
         with:
           build-type: "${{ matrix.build-type }}"
@@ -1165,6 +1171,9 @@ jobs:
     # Debug guests run ~15x slower than release under WHP. Partitioning the
     # integration + POSIX suites into disjoint shards keeps each runner well
     # under the timeout even for debug. Allow headroom over the 30 min default.
+    # The test steps time out before the job does, so that a hung test fails its step and the logs
+    # are still uploaded (a job that times out is cancelled, and its upload step may not run). In
+    # recent runs, the steps before them took at most 13.3 minutes.
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -1294,6 +1303,10 @@ jobs:
       # the first shard to avoid redundant work across the parallel shard runners.
       - name: "In-Kernel Tests (${{ matrix.machine-type }})"
         if: matrix.build-type == 'debug' && matrix.shard == 1
+        # This step also builds the tests: it took at most 5.8 minutes in recent runs, but 22 on a
+        # self-hosted runner. Even after the slowest steps before it, 30 minutes leave time for the
+        # upload.
+        timeout-minutes: 30
         shell: pwsh
         env:
           RUST_LOG: debug
@@ -1302,6 +1315,9 @@ jobs:
           Write-Host "In-kernel tests passed."
 
       - name: "Run Integration Tests (shard ${{ matrix.shard }}/4)"
+        # At most 1.2 minutes in recent runs, and 4.4 on a self-hosted runner: 15 minutes leave room
+        # for slower runners and for a retry of a wedged test (after 10 minutes on Windows).
+        timeout-minutes: 15
         shell: pwsh
         env:
           RUST_LOG: trace
@@ -1317,6 +1333,9 @@ jobs:
       # with the artifact) directly under WHP through the nanvix-test harness,
       # asserting the expected exit code of each guest. No rebuild is needed here.
       - name: "POSIX C Suites (${{ matrix.machine-type }}, shard ${{ matrix.shard }}/4)"
+        # At most 3.8 minutes in recent runs: 15 minutes leave room for slower runners and for a
+        # retry of a wedged suite (after 10 minutes).
+        timeout-minutes: 15
         shell: pwsh
         env:
           RUST_LOG: info

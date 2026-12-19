@@ -88,6 +88,15 @@ In CI, the Windows test jobs do not get the whole `bin/` directory of the build:
 directories that `test-standalone.toml` and `test-posix-windows.toml` name as `./bin/<name>`. Name
 everything that a test reads from `bin/` this way, or the test fails in these jobs.
 
+When an integration test job fails in CI, it uploads its logs as an artifact
+(`nanvix-integration-logs-*` on Linux, `nanvix-windows-integration-logs-*` on Windows), with the
+logs of each test under `logs/<timestamp>/<executor>/`. The test steps of these jobs time out before
+the jobs do, so that a test that hangs fails its step and the logs of the tests that ran, the one
+that hung included, are still uploaded: a job that reaches its own timeout is cancelled, and its
+upload step may not run. `nanvixd` writes its log to the directory of the test as
+`nanvixd_<date>.log`, which is renamed once the test passes, so that name marks the test that
+failed or hung.
+
 The POSIX C suites use `test/test-posix.toml` and `test/test-posix-windows.toml`.
 The `posix/test-c-pthread-kill` suite checks null-signal probes, direct error returns without
 changing `errno`, self-delivery, and delivery only to the named thread. It also checks that
