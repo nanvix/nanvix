@@ -52,7 +52,6 @@ use ::syslog::trace_libcall;
 ///
 /// It is safe to use this function if the following conditions are met:
 /// - `buffer` points to a valid memory location.
-/// - The `count` bytes at `buffer` are initialized, as `pwrite_raw()` requires.
 /// - This function is not called from multiple threads at the same time.
 ///
 #[trace_libcall]
@@ -83,9 +82,9 @@ pub unsafe extern "C" fn pwrite(
         return -1;
     }
 
-    // Attempt to write to the file descriptor and check for errors. The buffer is passed on as a raw
-    // pointer rather than as a slice, but `pwrite_raw()` still requires its bytes to be initialized,
-    // as they travel in the payload of messages.
+    // Attempt to write to the file descriptor and check for errors. The buffer may hold
+    // uninitialized bytes, such as the padding of a structure, so it is passed on as a raw pointer
+    // rather than as a slice.
     match unsafe { unistd::pwrite_raw(fd, buffer.cast::<u8>(), count as usize, offset) } {
         Ok(bytes_written) => bytes_written as c_ssize_t,
         Err(error) => {

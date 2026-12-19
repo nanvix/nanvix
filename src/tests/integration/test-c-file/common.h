@@ -147,6 +147,9 @@ extern void test_preadv(void);
 // Tests whether we can write to a file using pwrite.
 extern void test_pwrite(void);
 
+// Tests whether pwrite() and pwritev() write structures whose padding is uninitialized.
+extern void test_pwrite_padding(void);
+
 // Tests whether we can write to a file using pwritev.
 extern void test_pwritev(void);
 

@@ -10,6 +10,10 @@ use super::super::message::{
     REQUEST_IDENTIFIER_OFFSET,
     REQUEST_IDENTIFIER_SIZE,
 };
+use ::core::{
+    mem::MaybeUninit,
+    ptr,
+};
 
 //==================================================================================================
 // Structures
@@ -20,6 +24,9 @@ use super::super::message::{
 #[repr(transparent)]
 pub struct RequestIdentifier(u32);
 ::static_assert::assert_eq_size!(RequestIdentifier, REQUEST_IDENTIFIER_SIZE);
+::static_assert::assert_eq!(
+    RequestIdentifier::OFFSET + RequestIdentifier::SIZE <= Message::PAYLOAD_SIZE
+);
 
 //==================================================================================================
 // Implementations
@@ -59,5 +66,17 @@ impl RequestIdentifier {
     pub fn write_to(self, message: &mut Message) {
         message.payload[Self::OFFSET..Self::OFFSET + Self::SIZE]
             .copy_from_slice(&self.0.to_ne_bytes());
+    }
+
+    /// Writes this identifier to the payload of a message whose payload may hold uninitialized
+    /// bytes, as [`Self::write_to()`] does, without reading the message.
+    pub fn write_to_uninit(self, message: &mut MaybeUninit<Message>) {
+        let bytes: [u8; Self::SIZE] = self.0.to_ne_bytes();
+        // SAFETY: the identifier lies within the payload of the message, as asserted above, and the
+        // bytes are written through a raw pointer, which reads nothing from the message.
+        unsafe {
+            let payload: *mut u8 = (&raw mut (*message.as_mut_ptr()).payload).cast::<u8>();
+            ptr::copy_nonoverlapping(bytes.as_ptr(), payload.add(Self::OFFSET), Self::SIZE);
+        }
     }
 }

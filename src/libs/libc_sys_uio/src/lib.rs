@@ -93,7 +93,6 @@ const EMPTY_IOVEC: iovec = iovec {
 ///
 /// It is safe to call this function if and only if the following conditions are met:
 /// - The `iov` pointer is valid and points to an array of `iovec` structures.
-/// - The bytes of the buffers are initialized, as `pwrite_raw()` requires.
 /// - This function is called from multiple threads at the same time.
 ///
 #[unsafe(no_mangle)]
@@ -172,8 +171,8 @@ pub unsafe extern "C" fn pwritev(
     }
 
     // Write the buffers in order, at consecutive offsets, until one of them is written short. The
-    // buffers are passed on as raw pointers rather than as slices, but `pwrite_raw()` still requires
-    // their bytes to be initialized, as they travel in the payload of messages.
+    // buffers may hold uninitialized bytes, such as the padding of a structure, so they are passed on
+    // as raw pointers rather than as slices.
     let vector: &[iovec] = slice::from_raw_parts(iov, iovcnt as usize);
     match transfer_vector(vector, |buffer, written| {
         unsafe {

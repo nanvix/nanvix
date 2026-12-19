@@ -27,7 +27,10 @@ use crate::{
         ThreadIdentifier,
     },
 };
-use ::core::time::Duration;
+use ::core::{
+    mem::MaybeUninit,
+    time::Duration,
+};
 
 //==================================================================================================
 // Send Message
@@ -35,7 +38,37 @@ use ::core::time::Duration;
 
 #[unsafe(no_mangle)]
 pub fn __kcall_send(message: &Message) -> Result<(), Error> {
-    let result: i64 = kcall1!(KcallNumber::Send.into(), message as *const Message as usize as u32);
+    send(message)
+}
+
+///
+/// # Description
+///
+/// Sends a message, as [`__kcall_send`] does, without reading it as a [`Message`] value. The kernel
+/// copies the payload of the message without interpreting it, so the payload may hold
+/// uninitialized bytes, such as the padding of a C structure.
+///
+/// # Parameters
+///
+/// - `message`: Message to send.
+///
+/// # Returns
+///
+/// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+///
+/// # Safety
+///
+/// The header of `message` (its type, source, destination and status) must be initialized with
+/// valid values, as in a [`Message`]: the kernel copies the message into a [`Message`] value and
+/// routes it by its header. Only the payload may hold uninitialized bytes.
+///
+pub unsafe fn __kcall_send_uninit(message: &MaybeUninit<Message>) -> Result<(), Error> {
+    send(message.as_ptr())
+}
+
+/// Issues the kernel call that sends the message at `message`, whose bytes the kernel copies.
+fn send(message: *const Message) -> Result<(), Error> {
+    let result: i64 = kcall1!(KcallNumber::Send.into(), message as usize as u32);
 
     if result == 0 {
         Ok(())

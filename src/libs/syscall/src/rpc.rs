@@ -5,6 +5,7 @@
 // Imports
 //==================================================================================================
 
+use ::core::mem::MaybeUninit;
 use ::sys::{
     error::{
         Error,
@@ -12,6 +13,7 @@ use ::sys::{
     },
     ipc::{
         Message,
+        MessageReceiver,
         RequestToken,
     },
     pm::{
@@ -92,6 +94,28 @@ pub(crate) fn send_request(request: &mut Message) -> Result<RequestToken, Error>
     let responder: ProcessIdentifier = request.destination.pid;
     let token: RequestToken = begin_request(responder)?;
     send_request_with_token(&token, request)?;
+    Ok(token)
+}
+
+/// Sends one message as a new correlated request, as [`send_request`] does, without reading it as a
+/// [`Message`] value, so that its payload may hold uninitialized bytes.
+///
+/// # Safety
+///
+/// The header of `request` (its type, source, destination and status) must be initialized with
+/// valid values, as in a [`Message`]: only its payload may hold uninitialized bytes.
+pub(crate) unsafe fn send_request_uninit(
+    request: &mut MaybeUninit<Message>,
+) -> Result<RequestToken, Error> {
+    // SAFETY: the caller guarantees that the header of the message, which holds its destination, is
+    // initialized, and the destination is read through a raw pointer, as it may be unaligned.
+    let destination: MessageReceiver =
+        unsafe { (&raw const (*request.as_ptr()).destination).read_unaligned() };
+    let token: RequestToken = begin_request(destination.pid)?;
+    token.identifier().write_to_uninit(request);
+    // SAFETY: the caller guarantees that the header of the message holds valid values, and writing
+    // the request identifier changed its payload only.
+    unsafe { ::sys::kcall::ipc::__kcall_send_uninit(request) }?;
     Ok(token)
 }
 
