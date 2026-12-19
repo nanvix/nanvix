@@ -8,6 +8,7 @@
 mod hostfs_handlers;
 mod long;
 mod mount_handler;
+pub(crate) mod mqueue;
 pub(crate) mod pipe;
 mod poll;
 mod readwrite;

@@ -62,6 +62,9 @@ pub mod fcntl;
 /// Messages.
 pub mod message;
 
+/// POSIX message queues.
+pub mod mqueue;
+
 /// Internet protocols for network stack.
 pub mod netinet;
 
@@ -439,6 +442,32 @@ pub enum SystemCallMessageKind {
     /// Request to cancel a networkd call that a signal interrupted.
     SocketCancelRequest = 213,
     SocketCancelResponse = 214,
+    /// Values 215 and 216 are reserved for socket options.
+    Reserved215 = 215,
+    Reserved216 = 216,
+    /// Multi-part request of `mq_open()`.
+    MessageQueueOpenRequestPart = 217,
+    MessageQueueOpenResponse = 218,
+    MessageQueueCloseRequest = 219,
+    MessageQueueCloseResponse = 220,
+    /// Multi-part request of `mq_unlink()`.
+    MessageQueueUnlinkRequestPart = 221,
+    MessageQueueUnlinkResponse = 222,
+    /// Request of `mq_send()`, whose message follows in a bulk transfer.
+    MessageQueueSendRequest = 223,
+    MessageQueueSendResponse = 224,
+    /// Request of `mq_receive()`, which vfsd answers with a bulk transfer of the message.
+    MessageQueueReceiveRequest = 225,
+    MessageQueueReceiveResponse = 226,
+    MessageQueueGetAttrRequest = 227,
+    MessageQueueGetAttrResponse = 228,
+    MessageQueueSetAttrRequest = 229,
+    MessageQueueSetAttrResponse = 230,
+    /// Request to cancel a send or a receive that a signal or a timeout interrupted.
+    MessageQueueCancelRequest = 231,
+    MessageQueueCancelResponse = 232,
+    /// Internal VFSD request to retry the delivery of messages to waiting receivers.
+    MessageQueueRetry = 233,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -672,6 +701,25 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == SemaphoreWaitCancelResponse as u16 => Ok(SemaphoreWaitCancelResponse),
             x if x == SocketCancelRequest as u16 => Ok(SocketCancelRequest),
             x if x == SocketCancelResponse as u16 => Ok(SocketCancelResponse),
+            x if x == Reserved215 as u16 => Ok(Reserved215),
+            x if x == Reserved216 as u16 => Ok(Reserved216),
+            x if x == MessageQueueOpenRequestPart as u16 => Ok(MessageQueueOpenRequestPart),
+            x if x == MessageQueueOpenResponse as u16 => Ok(MessageQueueOpenResponse),
+            x if x == MessageQueueCloseRequest as u16 => Ok(MessageQueueCloseRequest),
+            x if x == MessageQueueCloseResponse as u16 => Ok(MessageQueueCloseResponse),
+            x if x == MessageQueueUnlinkRequestPart as u16 => Ok(MessageQueueUnlinkRequestPart),
+            x if x == MessageQueueUnlinkResponse as u16 => Ok(MessageQueueUnlinkResponse),
+            x if x == MessageQueueSendRequest as u16 => Ok(MessageQueueSendRequest),
+            x if x == MessageQueueSendResponse as u16 => Ok(MessageQueueSendResponse),
+            x if x == MessageQueueReceiveRequest as u16 => Ok(MessageQueueReceiveRequest),
+            x if x == MessageQueueReceiveResponse as u16 => Ok(MessageQueueReceiveResponse),
+            x if x == MessageQueueGetAttrRequest as u16 => Ok(MessageQueueGetAttrRequest),
+            x if x == MessageQueueGetAttrResponse as u16 => Ok(MessageQueueGetAttrResponse),
+            x if x == MessageQueueSetAttrRequest as u16 => Ok(MessageQueueSetAttrRequest),
+            x if x == MessageQueueSetAttrResponse as u16 => Ok(MessageQueueSetAttrResponse),
+            x if x == MessageQueueCancelRequest as u16 => Ok(MessageQueueCancelRequest),
+            x if x == MessageQueueCancelResponse as u16 => Ok(MessageQueueCancelResponse),
+            x if x == MessageQueueRetry as u16 => Ok(MessageQueueRetry),
             _ => Err(()),
         }
     }

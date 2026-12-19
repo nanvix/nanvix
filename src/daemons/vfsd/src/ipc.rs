@@ -58,6 +58,7 @@ use ::syscall::{
     SystemCallMessage,
     SystemCallMessageKind,
     message::SystemCallMessagePart,
+    mqueue::message::MessageQueueRequest,
     poll::input_message::{
         ConsoleReadCancel,
         PipeOpCancelRequest,
@@ -140,8 +141,10 @@ fn handle_system_message(
                     // working directory.
                     let status: i32 = match ::vfs::fd::vfs_fork_clone(parent, child) {
                         Ok(()) => {
-                            // The child inherits the named semaphores that the parent has open.
+                            // The child inherits the named semaphores and the message queue
+                            // descriptors of the parent.
                             handler::semaphore::fork(parent, child);
+                            handler::mqueue::fork(parent, child);
                             ::syslog::info!(
                                 "cloned filesystem state (parent={:?}, child={:?})",
                                 parent,
@@ -210,8 +213,10 @@ fn handle_system_message(
                     pending.purge_pid(pid);
                     console_wait.purge_pid(pid);
                     pipe_wait.purge_pid(pid);
-                    // Exit closes the named semaphores of the process, as `sem_close()` would.
+                    // Exit closes the named semaphores and the message queue descriptors of the
+                    // process, as `sem_close()` and `mq_close()` would.
                     handler::semaphore::release_process(pid);
+                    handler::mqueue::release_process(pid);
                     for closure in reclaim.pipe_closures {
                         if closure.was_write {
                             handler::pipe::wake_all_readers_eof(closure.pipe_id, pipe_wait);
@@ -264,8 +269,10 @@ fn handle_system_message(
                     pending.purge_pid(pid);
                     console_wait.purge_pid(pid);
                     pipe_wait.purge_pid(pid);
-                    // Exec closes the named semaphores of the process, as `sem_close()` would.
+                    // Exec closes the named semaphores and the message queue descriptors of the
+                    // process, as `sem_close()` and `mq_close()` would.
                     handler::semaphore::release_process(pid);
+                    handler::mqueue::release_process(pid);
                     // Bind the VFS to the exec'ing process and seed the root console if this is the
                     // root's first VFS-visible event, mirroring the fork-clone and syscall paths so
                     // close-on-exec is applied against a consistent table. The seed helper is
@@ -591,6 +598,23 @@ pub(crate) fn handle_ipc_message(
         },
 
         //==========================================================================================
+        // Message queues: single message request, single message response, except that a send or
+        // a receive is answered once it completes.
+        //==========================================================================================
+        SystemCallMessageKind::MessageQueueCloseRequest
+        | SystemCallMessageKind::MessageQueueSendRequest
+        | SystemCallMessageKind::MessageQueueReceiveRequest
+        | SystemCallMessageKind::MessageQueueCancelRequest
+        | SystemCallMessageKind::MessageQueueRetry => {
+            let request: MessageQueueRequest = MessageQueueRequest::from_bytes(syscall_msg.payload);
+            if let Some(response) =
+                handler::mqueue::handle_request(response_context, syscall_msg.kind(), request)
+            {
+                response_context.send(&response);
+            }
+        },
+
+        //==========================================================================================
         // Read/Write: single message request + bulk data via push/pull.
         //==========================================================================================
         SystemCallMessageKind::ReadRequest => {
@@ -699,7 +723,9 @@ pub(crate) fn handle_ipc_message(
         | SystemCallMessageKind::HostUmountRequestPart
         | SystemCallMessageKind::PollRequestPart
         | SystemCallMessageKind::SemaphoreOpenRequestPart
-        | SystemCallMessageKind::SemaphoreUnlinkRequestPart => {
+        | SystemCallMessageKind::SemaphoreUnlinkRequestPart
+        | SystemCallMessageKind::MessageQueueOpenRequestPart
+        | SystemCallMessageKind::MessageQueueUnlinkRequestPart => {
             let part: SystemCallMessagePart =
                 SystemCallMessagePart::from_bytes(syscall_msg.payload);
             if let Some((response_context, responses)) = assemble_and_dispatch(

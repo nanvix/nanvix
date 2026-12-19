@@ -37,6 +37,10 @@ use ::syscall::{
         SystemCallLongMessage,
         SystemCallMessagePart,
     },
+    mqueue::message::{
+        MessageQueueOpenRequest,
+        MessageQueueUnlinkRequest,
+    },
     poll::message::PollRequest,
     semaphore::message::{
         SemaphoreOpenRequest,
@@ -277,6 +281,12 @@ fn max_capacity_for_header(header: SystemCallMessageKind) -> usize {
         SystemCallMessageKind::SemaphoreUnlinkRequestPart => {
             SemaphoreUnlinkRequest::MAX_SIZE.div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)
         },
+        SystemCallMessageKind::MessageQueueOpenRequestPart => {
+            MessageQueueOpenRequest::MAX_SIZE.div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)
+        },
+        SystemCallMessageKind::MessageQueueUnlinkRequestPart => {
+            MessageQueueUnlinkRequest::MAX_SIZE.div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)
+        },
         // Fallback: generous capacity.
         _ => 64,
     }
@@ -475,6 +485,24 @@ fn dispatch_assembled_request(
                 Ok(request) => vec![handler::semaphore::handle_unlink(response_context, request)],
                 Err(error) => {
                     ::syslog::error!("dispatch: sem_unlink from_parts failed (error={:?})", error);
+                    vec![build_error(source, ErrorCode::InvalidMessage)]
+                },
+            }
+        },
+        SystemCallMessageKind::MessageQueueOpenRequestPart => {
+            match MessageQueueOpenRequest::from_parts(parts) {
+                Ok(request) => vec![handler::mqueue::handle_open(response_context, request)],
+                Err(error) => {
+                    ::syslog::error!("dispatch: mq_open from_parts failed (error={:?})", error);
+                    vec![build_error(source, ErrorCode::InvalidMessage)]
+                },
+            }
+        },
+        SystemCallMessageKind::MessageQueueUnlinkRequestPart => {
+            match MessageQueueUnlinkRequest::from_parts(parts) {
+                Ok(request) => vec![handler::mqueue::handle_unlink(response_context, request)],
+                Err(error) => {
+                    ::syslog::error!("dispatch: mq_unlink from_parts failed (error={:?})", error);
                     vec![build_error(source, ErrorCode::InvalidMessage)]
                 },
             }
