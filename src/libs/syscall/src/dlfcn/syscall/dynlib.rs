@@ -33,6 +33,7 @@ use ::alloc::{
 };
 use ::arch::mem::PAGE_ALIGNMENT;
 use ::core::{
+    ffi::CStr,
     mem,
     ptr::NonNull,
     sync::atomic::{
@@ -1579,6 +1580,8 @@ impl DynamicLibrary {
 
     /// Queries for the nearest symbol lower than the given address in the dynamic library, and
     /// returns the name and load address of the library, and the name and address of the symbol.
+    /// The name of the symbol is a C string that ends within the string table of the library:
+    /// symbols whose names do not end with a NUL within the table are skipped.
     pub fn query(
         &self,
         symbol_addr: VirtualAddress,
@@ -1608,13 +1611,19 @@ impl DynamicLibrary {
             if let Some(symbol_value) = self.load_bias.checked_add(sym.value() as usize) {
                 let sym_addr: VirtualAddress = VirtualAddress::from_raw_value(symbol_value);
                 if sym_addr <= symbol_addr {
-                    if let Some(name) = self.dynstr.get_name_bytes(sym.name_offset()) {
+                    // The caller reads the name as a C string, which must not run past the end of
+                    // the string table.
+                    if let Some(name) = self
+                        .dynstr
+                        .get_name_bytes(sym.name_offset())
+                        .and_then(|bytes| CStr::from_bytes_until_nul(bytes).ok())
+                    {
                         if let Some((_, _, _, nearest_addr)) = &nearest_symbol {
                             if sym_addr > *nearest_addr {
                                 nearest_symbol = Some((
                                     self.filename.as_ptr(),
                                     self.image.base,
-                                    name.as_ptr() as *const i8,
+                                    name.as_ptr(),
                                     sym_addr,
                                 ));
                             }
@@ -1622,7 +1631,7 @@ impl DynamicLibrary {
                             nearest_symbol = Some((
                                 self.filename.as_ptr(),
                                 self.image.base,
-                                name.as_ptr() as *const i8,
+                                name.as_ptr(),
                                 sym_addr,
                             ));
                         }
@@ -1872,20 +1881,9 @@ impl DynamicLibrary {
     unsafe fn resolve_r_386_pc32(mut storage_unit: UnalignedPointer<u32>, symbol_value: u32) {
         let symbol_addend: i32 = storage_unit.read_unaligned() as i32;
         let relocation_offset: u32 = storage_unit.as_ptr() as u32;
-        // ELF arithmetic (System V ABI): `S + A - P` is performed with
-        // wrapping 32-bit semantics.  Use `wrapping_add_signed` instead of
-        // `strict_add_signed` so that the loader does not panic when
-        // resolving a weak undefined symbol (`S == 0`) against a negative
-        // addend, which is legal per spec.
-        let tmp: u32 = symbol_value.wrapping_add_signed(symbol_addend);
-
-        let final_value: i32 = if tmp > relocation_offset {
-            (tmp - relocation_offset) as i32
-        } else {
-            -((relocation_offset - tmp) as i32)
-        };
-
-        storage_unit.write_unaligned(final_value as u32);
+        let final_value: u32 =
+            crate::dlfcn::relocation::r_386_pc32(symbol_value, symbol_addend, relocation_offset);
+        storage_unit.write_unaligned(final_value);
     }
 
     /// Resolves the relocations of an x86-64 (RELA) dynamic object. Mirrors the i386 REL path but
