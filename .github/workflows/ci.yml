@@ -569,23 +569,38 @@ jobs:
       - name: "Start sccache Server"
         uses: ./.github/actions/sccache-start
 
+      # Locate the Cargo home of the job, which the cache below must use: the
+      # CI container sets CARGO_HOME=/opt/rust/cargo, so ~/.cargo stays empty
+      # there. Expressions cannot read the environment of the container image
+      # (the env context holds only the variables of the workflow and of
+      # GITHUB_ENV), so a step resolves the path at run time.
+      - name: "Locate Cargo Home"
+        id: cargo-home
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-${HOME}/.cargo}"
+          echo "Cargo home: ${cargo_home}"
+          echo "path=${cargo_home}" >> "$GITHUB_OUTPUT"
+
       # Cache the Cargo registry index, downloaded crate archives (.crate
       # files), and git dependency database so dependency resolution and crate
       # downloads are not repeated on every run. The extracted sources under
       # registry/src and the git/checkouts working copies are intentionally
       # omitted: Cargo regenerates them locally from the cached archives and
       # git/db, so caching them would only bloat the entry without saving any
-      # network round-trips. Keyed on Cargo.lock; the machine-type is folded
-      # into the key so concurrent matrix legs do not race on the same entry.
+      # network round-trips. Keyed on Cargo.lock, which every merge changes
+      # (the release bump), so the restore keys fall back to the latest entry.
+      # The matrix legs fetch the same crates: when several miss at once, the
+      # first to finish saves the entry, and the others skip saving.
       # sccache (above) handles compilation caching; this complements it by
       # avoiding redundant network fetches and registry rebuilds.
       - name: "Cache Cargo Registry"
         uses: actions/cache@v6
         with:
           path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
+            ${{ steps.cargo-home.outputs.path }}/registry/index
+            ${{ steps.cargo-home.outputs.path }}/registry/cache
+            ${{ steps.cargo-home.outputs.path }}/git/db
           key: cargo-${{ runner.os }}-${{ matrix.machine-type }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             cargo-${{ runner.os }}-${{ matrix.machine-type }}-

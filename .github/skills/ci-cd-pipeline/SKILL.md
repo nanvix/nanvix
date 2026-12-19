@@ -169,6 +169,13 @@ as `rust-toolchain`), and publishes it on pushes to `dev`, weekly, and on manual
 requests and the merge queue therefore run in the published image: until such a change reaches
 `dev`, their jobs download what that image lacks.
 
+The image sets `CARGO_HOME=/opt/rust/cargo`, so the `Cache Cargo Registry` step of the Linux build
+jobs caches the registry and git databases of the Cargo home that a `Locate Cargo Home` step
+resolves at run time (`$CARGO_HOME`, or `~/.cargo` outside the container): workflow expressions
+cannot read the environment of the image. An entry that a pull request run saves is restored only
+by later runs of that pull request; the merge queue and other pull requests restore the entries
+that runs on `dev` save.
+
 > **Note:** `ci.yml` also checks, lints, verifies, builds, and unit tests Nanvix on Windows runners,
 > and its `windows-integration-test` job runs the integration and POSIX C suites in standalone mode
 > under the Windows Hypervisor Platform (WHP). That job first boots a guest to probe WHP, and fails
