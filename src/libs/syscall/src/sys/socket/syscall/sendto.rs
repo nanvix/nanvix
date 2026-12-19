@@ -56,6 +56,40 @@ pub fn sendto(
     flags: c_int,
     sockaddr: &SocketAddr,
 ) -> Result<usize, Error> {
+    // SAFETY: `buffer` is valid for reads of `buffer.len()` bytes.
+    unsafe { sendto_raw(sockfd, buffer.as_ptr(), buffer.len(), flags, sockaddr) }
+}
+
+///
+/// # Description
+///
+/// Sends the `len` bytes at `buffer` as a datagram on a socket to an explicit destination address,
+/// as [`sendto()`] does. The bytes are copied, but never read, so they may be uninitialized, such as
+/// the padding of a C structure that a caller sends.
+///
+/// # Parameters
+///
+/// - `sockfd`: File descriptor of the socket.
+/// - `buffer`: Start of the buffer that holds the message to send.
+/// - `len`: Length of the buffer, in bytes.
+/// - `flags`: Type of message transmission.
+/// - `sockaddr`: Destination address of the message.
+///
+/// # Returns
+///
+/// See [`sendto()`].
+///
+/// # Safety
+///
+/// `buffer` must be valid for reads of `len` bytes until the call returns.
+///
+pub unsafe fn sendto_raw(
+    sockfd: c_int,
+    buffer: *const u8,
+    len: usize,
+    flags: c_int,
+    sockaddr: &SocketAddr,
+) -> Result<usize, Error> {
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
 
     let address: SocketAddress = SocketAddress::try_from(sockaddr)?;
@@ -64,12 +98,12 @@ pub fn sendto(
     let sockfd: c_int = crate::fdtable::resolve_socket(sockfd, "sendto")?;
 
     // Check if count is invalid.
-    if buffer.is_empty() {
+    if len == 0 {
         return Err(Error::new(ErrorCode::InvalidArgument, "buffer length is zero"));
     }
 
     // A datagram cannot be split across transfers, so it must fit in a single scatter/gather push.
-    if buffer.len() > SendToSocketRequest::MAX_DATA_SIZE {
+    if len > SendToSocketRequest::MAX_DATA_SIZE {
         return Err(Error::new(
             ErrorCode::MessageTooLong,
             "datagram is too large for a single message",
@@ -80,7 +114,9 @@ pub fn sendto(
     // data chunk transfer, which carries the length of the datagram, and receive the response,
     // unless a caught signal cancels the call before it sent any byte.
     let mut request: Message = SendToSocketRequest::build(tid, sockfd, flags, &address);
-    let response: Message = super::cancel::call_with_payload(tid, sockfd, &mut request, buffer)?;
+    // SAFETY: the caller guarantees that `buffer` is valid for reads of `len` bytes.
+    let response: Message =
+        unsafe { super::cancel::call_with_raw_payload(tid, sockfd, &mut request, buffer, len) }?;
 
     // Check whether system call succeeded or not.
     if response.status != 0 {

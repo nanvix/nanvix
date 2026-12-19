@@ -15,7 +15,7 @@ use crate::{
     },
     ErrorCode,
 };
-use ::core::slice;
+use ::core::ptr;
 use ::sysapi::ffi::c_int;
 use ::syslog::trace_syscall;
 
@@ -89,9 +89,6 @@ pub unsafe extern "C" fn socketpair(
         return -1;
     }
 
-    // Reconstruct array.
-    let socket_fds: &mut [c_int] = slice::from_raw_parts_mut(socket_fds, 2);
-
     // Attempt to convert socket address family.
     let domain: AddressFamily = match domain.try_into() {
         Ok(domain) => domain,
@@ -131,11 +128,16 @@ pub unsafe extern "C" fn socketpair(
         },
     };
 
-    // Create socket pair and check for errors.
-    match crate::sys::socket::syscall::socketpair_with_flags(
-        domain, typ, protocol, socket_fds, flags,
-    ) {
-        Ok(()) => 0,
+    // Create socket pair and check for errors. The caller's array may be uninitialized, so the
+    // descriptors are stored in a local array, and copied to the caller's array on success.
+    let mut fds: [c_int; 2] = [-1; 2];
+    match crate::sys::socket::syscall::socketpair_with_flags(domain, typ, protocol, &mut fds, flags)
+    {
+        Ok(()) => {
+            // SAFETY: `socket_fds` is non-null, aligned, and points to two `c_int` integers.
+            unsafe { ptr::copy_nonoverlapping(fds.as_ptr(), socket_fds, fds.len()) };
+            0
+        },
         Err(error) => {
             ::syslog::warn!(
                 "socketpair(): {error:?} (domain={domain:?}, typ={typ:?}, flags={flags:?}, \

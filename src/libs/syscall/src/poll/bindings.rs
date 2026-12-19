@@ -15,9 +15,13 @@ use crate::{
     },
 };
 use ::alloc::vec::Vec;
+use ::core::ptr;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
-    ffi::c_int,
+    ffi::{
+        c_int,
+        c_short,
+    },
     limits::OPEN_MAX,
     poll::{
         nfds_t,
@@ -52,7 +56,8 @@ use ::syslog::trace_syscall;
 /// This function is unsafe because it may dereference raw pointers.
 ///
 /// It is safe to call this function if the following conditions are met:
-/// - `fds` points to a valid array of pollfd structures of length `nfds`.
+/// - `fds` points to a valid array of pollfd structures of length `nfds`, whose `fd` members are
+///   initialized, as are the `events` members of the entries whose `fd` is not negative.
 ///
 #[unsafe(no_mangle)]
 #[trace_syscall]
@@ -64,29 +69,39 @@ pub unsafe extern "C" fn poll(fds: *mut pollfd, nfds: nfds_t, timeout: c_int) ->
         return -1;
     }
 
-    let fds: &mut [pollfd] = if nfds == 0 {
-        &mut []
-    } else {
-        core::slice::from_raw_parts_mut(fds, nfds as usize)
-    };
-    for fd in fds.iter_mut() {
-        fd.revents = 0;
+    // Read the array through raw pointers, without forming references or a slice over it:
+    // `revents` is an output that the caller may leave uninitialized, and so is `events` in an
+    // entry whose descriptor is negative, as such an entry is ignored. Clear `revents` first, so
+    // that it reads zero in the entries that the call does not report.
+    let mut poll_fds: Vec<PollFd> = Vec::with_capacity(nfds as usize);
+    for index in 0..nfds as usize {
+        // SAFETY: `fds` points to an array of `nfds` structures, and the members are accessed
+        // through raw pointers, which read nothing but `fd`, and `events` only when `fd` is not
+        // negative, as the caller then initializes it.
+        let (fd, events): (c_int, c_short) = unsafe {
+            let entry: *mut pollfd = fds.add(index);
+            ptr::addr_of_mut!((*entry).revents).write(0);
+            let fd: c_int = ptr::addr_of!((*entry).fd).read();
+            let events: c_short = if fd < 0 {
+                0
+            } else {
+                ptr::addr_of!((*entry).events).read()
+            };
+            (fd, events)
+        };
+        poll_fds.push(PollFd::new(fd, PollEvents::from(events)));
     }
-    let poll_fds: Vec<PollFd> = fds
-        .iter()
-        .map(|fd| {
-            let events: PollEvents = fd.events.into();
-            PollFd::new(fd.fd, events)
-        })
-        .collect();
     let timeout: PollTimeout = timeout.into();
 
     match syscall::poll(&poll_fds, timeout) {
         Ok(ready) => {
             let mut nready: c_int = 0;
-            for (fd, revent) in fds.iter_mut().zip(&ready) {
-                fd.revents = revent.into();
-                if fd.revents != 0 {
+            for (index, revent) in ready.iter().enumerate().take(nfds as usize) {
+                let revents: c_short = revent.into();
+                // SAFETY: `index` is less than `nfds`, and `fds` points to an array of `nfds`
+                // structures.
+                unsafe { ptr::addr_of_mut!((*fds.add(index)).revents).write(revents) };
+                if revents != 0 {
                     nready += 1;
                 }
             }

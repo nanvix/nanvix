@@ -9,7 +9,6 @@ use crate::{
     errno::__errno_location,
     sys::socket,
 };
-use ::core::slice;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::{
@@ -110,10 +109,9 @@ pub unsafe extern "C" fn recv(
         },
     };
 
-    // Attempt to convert buffer.
-    let buf: &mut [u8] = unsafe { slice::from_raw_parts_mut(buf as *mut u8, len) };
-
-    match socket::syscall::recv(sockfd, buf, flags) {
+    // Attempt to receive data and check for errors. The buffer may be uninitialized, so it is passed
+    // on as a raw pointer rather than as a slice.
+    match unsafe { socket::syscall::recv_raw(sockfd, buf.cast::<u8>(), len, flags) } {
         Ok(bytes_received) => match bytes_received.try_into() {
             Ok(bytes_received) => bytes_received,
             Err(_error) => {

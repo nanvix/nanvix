@@ -12,7 +12,6 @@ use crate::{
         socket::SocketAddr,
     },
 };
-use ::core::slice;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::{
@@ -125,12 +124,13 @@ pub unsafe extern "C" fn sendto(
         },
     };
 
-    // Attempt to convert buffer.
-    let buf: &[u8] = unsafe { slice::from_raw_parts(buf as *const u8, len) };
+    // The buffer may hold uninitialized bytes, such as the padding of a structure, so it is passed
+    // on as a raw pointer rather than as a slice.
+    let data: *const u8 = buf.cast::<u8>();
 
     // When no destination address is supplied, `sendto()` behaves like `send()`.
     let result: Result<usize, ::sys::error::Error> = if sockaddr.is_null() {
-        socket::syscall::send(sockfd, buf, flags)
+        unsafe { socket::syscall::send_raw(sockfd, data, len, flags) }
     } else {
         // Validate that `addrlen` covers a full `sockaddr` before dereferencing the pointer.
         // A non-NULL pointer with a too-small `addrlen` would otherwise cause an
@@ -157,7 +157,7 @@ pub unsafe extern "C" fn sendto(
             },
         };
 
-        socket::syscall::sendto(sockfd, buf, flags, &sockaddr)
+        unsafe { socket::syscall::sendto_raw(sockfd, data, len, flags, &sockaddr) }
     };
 
     // Check for errors.

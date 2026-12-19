@@ -60,22 +60,26 @@ pub(super) fn call(
     sockfd: c_int,
     request: &mut Message,
 ) -> Result<Message, Error> {
-    call_pushing(tid, sockfd, request, None)
+    // SAFETY: the call has no payload.
+    unsafe { call_pushing(tid, sockfd, request, None) }
 }
 
 ///
 /// # Description
 ///
 /// Does what [`call`] does for a call whose payload follows its request, such as a `send()`, and
-/// pushes `payload` after the request, with signals still blocked. The push does not wait, as the
-/// kernel hands it to the host at once, so the payload precedes the cancellation, if any.
+/// pushes the `len` bytes at `buffer` after the request, with signals still blocked. The push does
+/// not wait, as the kernel hands it to the host at once, so the payload precedes the cancellation,
+/// if any. The kernel copies the bytes without interpreting them, so they may be uninitialized,
+/// such as the padding of a C structure.
 ///
 /// # Parameters
 ///
 /// - `tid`: Thread identifier of the calling thread.
 /// - `sockfd`: networkd descriptor of the call, for diagnostics.
 /// - `request`: Request of the call.
-/// - `payload`: Payload of the call.
+/// - `buffer`: Start of the payload of the call.
+/// - `len`: Length of the payload, in bytes.
 ///
 /// # Returns
 ///
@@ -83,33 +87,48 @@ pub(super) fn call(
 /// networkd then does not answer: the call fails with `Interrupted` instead. A send that the
 /// cancellation stopped after its first bytes is answered with their count.
 ///
-pub(super) fn call_with_payload(
+/// # Safety
+///
+/// `buffer` must be valid for reads of `len` bytes until the call returns.
+///
+pub(super) unsafe fn call_with_raw_payload(
     tid: ThreadIdentifier,
     sockfd: c_int,
     request: &mut Message,
-    payload: &[u8],
+    buffer: *const u8,
+    len: usize,
 ) -> Result<Message, Error> {
-    call_pushing(tid, sockfd, request, Some(payload))
+    // SAFETY: the caller guarantees that `buffer` is valid for reads of `len` bytes.
+    unsafe { call_pushing(tid, sockfd, request, Some((buffer, len))) }
 }
 
-/// Sends `request`, followed by `payload`, if any, with signals blocked, and receives the response
-/// of the call, which it cancels if a caught signal interrupts the wait (see [`call`]).
-fn call_pushing(
+/// Sends `request`, followed by `payload`, the start and the length of the bytes to push, if any,
+/// with signals blocked, and receives the response of the call, which it cancels if a caught signal
+/// interrupts the wait (see [`call`]).
+///
+/// # Safety
+///
+/// The bytes of `payload`, if any, must be valid for reads until the call returns.
+unsafe fn call_pushing(
     tid: ThreadIdentifier,
     sockfd: c_int,
     request: &mut Message,
-    payload: Option<&[u8]>,
+    payload: Option<(*const u8, usize)>,
 ) -> Result<Message, Error> {
     let mut initial_epoch: Option<u32> = None;
     let signal_mask: SignalMaskGuard = SignalMaskGuard::block_all_since(&mut initial_epoch)?;
     let token: RequestToken = crate::rpc::send_request(request)?;
-    if let Some(payload) = payload {
-        ::sys::kcall::ipc::__kcall_push_tagged(
-            ProcessIdentifier::KERNEL,
-            ThreadIdentifier::KERNEL,
-            payload,
-            token.identifier(),
-        )?;
+    if let Some((buffer, len)) = payload {
+        // SAFETY: the caller guarantees that `buffer` is valid for reads of `len` bytes.
+        unsafe {
+            ::sys::kcall::ipc::__kcall_push_tagged_raw(
+                ProcessIdentifier::KERNEL,
+                ThreadIdentifier::KERNEL,
+                buffer,
+                len,
+                token.identifier(),
+            )
+        }?;
     }
     match crate::rpc::recv_response_interruptible_after(&token, signal_mask, &mut initial_epoch) {
         Err(error) if error.code == ErrorCode::Interrupted => {

@@ -35,31 +35,67 @@ use ::sysapi::ffi::c_int;
 //==================================================================================================
 
 pub fn recv(sockfd: i32, buffer: &mut [u8], flags: c_int) -> Result<usize, Error> {
+    // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes.
+    unsafe { recv_raw(sockfd, buffer.as_mut_ptr(), buffer.len(), flags) }
+}
+
+///
+/// # Description
+///
+/// Receives data on a connected socket into the `len` bytes at `buffer`, as [`recv()`] does. The
+/// buffer may be uninitialized, as the bytes that a C caller passes to `recv()` may be.
+///
+/// # Parameters
+///
+/// - `sockfd`: File descriptor of the socket.
+/// - `buffer`: Start of the buffer that stores the received data.
+/// - `len`: Length of the buffer, in bytes.
+/// - `flags`: Type of message reception.
+///
+/// # Returns
+///
+/// On success, the number of bytes received is returned. On error, an error is returned.
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `len` bytes until the call returns.
+///
+pub unsafe fn recv_raw(
+    sockfd: i32,
+    buffer: *mut u8,
+    len: usize,
+    flags: c_int,
+) -> Result<usize, Error> {
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
 
     // Address networkd by the descriptor it assigned: the caller passes a flat descriptor.
     let sockfd: c_int = crate::fdtable::resolve_socket(sockfd, "recv")?;
 
     // Check if count is invalid.
-    if buffer.is_empty() {
+    if len == 0 {
         return Err(Error::new(ErrorCode::InvalidArgument, "buffer length is zero"));
     }
 
     // The payload is delivered out-of-band via a single scatter/gather pull, so cap the request at
     // a single round trip.
-    let recv_len: usize = cmp::min(ReceiveSocketResponse::MAX_DATA_SIZE, buffer.len());
+    let recv_len: usize = cmp::min(ReceiveSocketResponse::MAX_DATA_SIZE, len);
 
     // Build metadata-only request and send it via IPC message.
     let mut request: Message = ReceiveSocketRequest::build(tid, sockfd, recv_len as u32, flags);
     let token: RequestToken = crate::rpc::send_request(&mut request)?;
 
     // Pull the payload via data chunk transfer directly into the user buffer.
-    let bytes_pulled: usize = ::sys::kcall::ipc::__kcall_pull_tagged(
-        ProcessIdentifier::KERNEL,
-        ThreadIdentifier::KERNEL,
-        &mut buffer[..recv_len],
-        token.identifier(),
-    )?;
+    // SAFETY: `recv_len` is at most `len`, and the caller guarantees that `buffer` is valid for
+    // writes of `len` bytes.
+    let bytes_pulled: usize = unsafe {
+        ::sys::kcall::ipc::__kcall_pull_tagged_raw(
+            ProcessIdentifier::KERNEL,
+            ThreadIdentifier::KERNEL,
+            buffer,
+            recv_len,
+            token.identifier(),
+        )
+    }?;
 
     // Receive response.
     let response: Message = crate::rpc::recv_response(&token)?;
