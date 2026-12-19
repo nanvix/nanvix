@@ -107,6 +107,31 @@ static void test_shutdown(int domain, int type, int protocol)
 }
 #endif
 
+// Tests that `bind()` reads the path of a UNIX socket address up to its terminating null byte, and
+// ignores the bytes past it and the length of the address, which C programs may leave
+// uninitialized.
+static void test_bind_path_padding(const char sun_path[], const char unlink_path[])
+{
+    // Fill the address with garbage, as uninitialized memory may hold, and then set only the family
+    // and the path, so that garbage follows the terminating null byte of the path.
+    struct sockaddr_un sockaddr;
+    memset(&sockaddr, 0xff, sizeof(sockaddr));
+    sockaddr.sun_family = AF_UNIX;
+    size_t length = strlen(sun_path);
+    assert(length + 1 < sizeof(sockaddr.sun_path));
+    memcpy(sockaddr.sun_path, sun_path, length + 1);
+
+    int sockfd = socket(AF_UNIX, SOCK_STREAM, IPPROTO_IP);
+    assert(sockfd >= 0);
+    int ret = bind(sockfd, (const struct sockaddr *)&sockaddr, sizeof(sockaddr));
+    assert(ret == 0);
+    ret = close(sockfd);
+    assert(ret == 0);
+
+    // The socket was bound to the path, without the garbage that follows it.
+    assert(unlink(unlink_path) == 0);
+}
+
 // Tests operations on pathname UNIX sockets.
 void test_unix_pathname_sockets(const char sun_path[], const char unlink_path[])
 {
@@ -142,6 +167,8 @@ void test_unix_pathname_sockets(const char sun_path[], const char unlink_path[])
     test_getsockname_listening_socket(
         domain, type, protocol, (const struct sockaddr *)&sockaddr, sizeof(sockaddr));
     assert(unlink(unlink_path) == 0);
+
+    test_bind_path_padding(sun_path, unlink_path);
 
     fprintf(stderr, "passed\n");
 }

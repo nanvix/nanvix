@@ -22,8 +22,14 @@ use ::core::{
 };
 use ::sys::error::ErrorCode;
 use ::sysapi::{
-    ffi::c_int,
-    sys_socket::sockaddr,
+    ffi::{
+        c_int,
+        c_void,
+    },
+    sys_socket::{
+        sockaddr,
+        socklen_t,
+    },
     sys_types::{
         c_ssize_t,
         msghdr,
@@ -79,6 +85,10 @@ use ::syslog::trace_syscall;
 ///   `msg_controllen` bytes.
 /// - Access to `errno` is synchronized with other threads that may modify it.
 ///
+/// The `msg_flags` member of the `msghdr` structure, which this function ignores, may be
+/// uninitialized, and so may the bytes of the socket address that its family does not use, such as
+/// the padding of a `sockaddr_in`.
+///
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int) -> c_ssize_t {
@@ -89,7 +99,6 @@ pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int
             *__errno_location() = ErrorCode::InvalidArgument.get();
             return -1;
         }
-        let msg: &msghdr = unsafe { &*msg };
 
         // Check if `flags` is valid.
         if flags != 0 {
@@ -98,8 +107,12 @@ pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int
             return -1;
         }
 
+        // The header may hold uninitialized members, such as `msg_flags`, which this function
+        // ignores, so no reference to it is formed: the members that this function reads are copied
+        // through the raw pointer.
+
         // Convert the number of scatter-gather buffers to a count.
-        let msg_iovlen = msg.msg_iovlen;
+        let msg_iovlen: c_int = (*msg).msg_iovlen;
         let iovlen: usize = match usize::try_from(msg_iovlen) {
             Ok(iovlen) => iovlen,
             Err(_error) => {
@@ -122,15 +135,16 @@ pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int
         }
 
         // The scatter-gather array must be valid when it is non-empty.
-        if iovlen > 0 && msg.msg_iov.is_null() {
+        let msg_iov: *const iovec = (*msg).msg_iov;
+        if iovlen > 0 && msg_iov.is_null() {
             ::syslog::warn!("sendmsg(): invalid iovec array (sockfd={sockfd:?})");
             *__errno_location() = ErrorCode::InvalidArgument.get();
             return -1;
         }
 
         // Ancillary data is not supported by this implementation.
-        let msg_control = msg.msg_control;
-        let msg_controllen = msg.msg_controllen;
+        let msg_control: *mut c_void = (*msg).msg_control;
+        let msg_controllen: socklen_t = (*msg).msg_controllen;
         if !msg_control.is_null() || msg_controllen != 0 {
             ::syslog::warn!(
                 "sendmsg(): ancillary data is not supported (sockfd={sockfd:?}, msg_control={:?}, \
@@ -147,7 +161,7 @@ pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int
         // `MaybeUninit<u8>`, and sent as raw bytes.
         let mut data: Vec<MaybeUninit<u8>> = Vec::new();
         for index in 0..iovlen {
-            let entry: &iovec = unsafe { &*msg.msg_iov.add(index) };
+            let entry: &iovec = unsafe { &*msg_iov.add(index) };
             if entry.iov_len == 0 {
                 continue;
             }
@@ -166,13 +180,14 @@ pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int
         }
 
         // When no destination address is supplied, `sendmsg()` behaves like `send()`.
-        let result: Result<usize, ::sys::error::Error> = if msg.msg_name.is_null() {
+        let msg_name: *mut c_void = (*msg).msg_name;
+        let result: Result<usize, ::sys::error::Error> = if msg_name.is_null() {
             unsafe {
                 socket::syscall::send_raw(sockfd, data.as_ptr().cast::<u8>(), data.len(), flags)
             }
         } else {
-            // Validate that `msg_namelen` covers a full `sockaddr` before dereferencing the pointer.
-            let msg_namelen = msg.msg_namelen;
+            // Check if `msg_namelen` covers a full `sockaddr`.
+            let msg_namelen: socklen_t = (*msg).msg_namelen;
             if (msg_namelen as usize) < mem::size_of::<sockaddr>() {
                 ::syslog::warn!(
                     "sendmsg(): invalid socket address length (sockfd={sockfd:?}, \
@@ -182,9 +197,10 @@ pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int
                 return -1;
             }
 
-            // Attempt to convert socket address.
-            let sockaddr: &sockaddr = unsafe { &*msg.msg_name.cast::<sockaddr>() };
-            let sockaddr: SocketAddr = match TryFrom::<&sockaddr>::try_from(sockaddr) {
+            // Attempt to read the socket address. It may hold uninitialized bytes, so it is read
+            // through the raw pointer, up to `msg_namelen` bytes, rather than through a reference.
+            let sockaddr: *const sockaddr = msg_name.cast::<sockaddr>();
+            let sockaddr: SocketAddr = match SocketAddr::try_from_raw(sockaddr, msg_namelen) {
                 Ok(sockaddr) => sockaddr,
                 Err(error) => {
                     ::syslog::warn!("sendmsg(): {error:?} (sockfd={sockfd:?})");

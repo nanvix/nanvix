@@ -51,6 +51,9 @@ use ::syslog::trace_syscall;
 /// - The memory pointed to by `sockaddr` must be at least `len` bytes in size.
 /// - Access to `errno` is synchronized with other threads that may modify it.
 ///
+/// The bytes of the socket address that its family does not use, such as the padding of a
+/// `sockaddr_in`, may be uninitialized.
+///
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn bind(sockfd: c_int, sockaddr: *const sockaddr, len: socklen_t) -> c_int {
@@ -64,8 +67,9 @@ pub unsafe extern "C" fn bind(sockfd: c_int, sockaddr: *const sockaddr, len: soc
         return -1;
     }
 
-    // Attempt to convert socket address.
-    let sockaddr: SocketAddr = match SocketAddr::try_from(unsafe { &*sockaddr }) {
+    // Attempt to read the socket address. It may hold uninitialized bytes, so it is read through
+    // the raw pointer, up to `len` bytes, rather than through a reference.
+    let sockaddr: SocketAddr = match unsafe { SocketAddr::try_from_raw(sockaddr, len) } {
         Ok(sockaddr) => sockaddr,
         Err(error) => {
             ::syslog::warn!(
