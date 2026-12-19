@@ -22,6 +22,7 @@
 extern void test_scanners(void);
 extern void test_buffering(void);
 extern void test_input(void);
+extern void test_fpos(void);
 extern bool test_return_from_main(void);
 
 // Calls vdprintf() with a freshly built variable argument list.
@@ -142,6 +143,7 @@ int main(int argc, const char *argv[])
     test_scanners();
     test_buffering();
     test_input();
+    test_fpos();
 
     // A child returns from main() with buffered output, which the C runtime must flush.
     if (test_return_from_main()) {

@@ -593,6 +593,7 @@ fn map_ident_to_c(ident: &str) -> Option<&'static str> {
         // Struct types.
         "tm" => "struct tm",
         "FILE" => "FILE",
+        "fpos_t" => "fpos_t",
         "lconv" => "struct lconv",
         "div_t" => "div_t",
         "ldiv_t" => "ldiv_t",
