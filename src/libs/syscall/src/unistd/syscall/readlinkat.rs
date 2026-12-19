@@ -22,6 +22,7 @@ use ::alloc::{
     string::ToString,
     vec::Vec,
 };
+use ::core::ptr;
 use ::sys::{
     error::{
         Error,
@@ -56,12 +57,44 @@ use ::sysapi::sys_types::c_ssize_t;
 /// returns an error.
 ///
 pub fn readlinkat(dirfd: i32, path: &str, buf: &mut [u8]) -> Result<c_ssize_t, Error> {
-    ::syslog::trace!("readlinkat(): dirfd={:?}, path={:?}, buf.len={:?}", dirfd, path, buf.len());
+    // SAFETY: `buf` is valid for writes of `buf.len()` bytes.
+    unsafe { readlinkat_raw(dirfd, path, buf.as_mut_ptr(), buf.len()) }
+}
+
+///
+/// # Description
+///
+/// Reads the value of a symbolic link relative to a directory file descriptor into the `len` bytes
+/// at `buf`, as [`readlinkat()`] does. The buffer may be uninitialized, as the bytes that a C caller
+/// passes to `readlinkat()` may be.
+///
+/// # Parameters
+///
+/// - `dirfd`: Directory file descriptor.
+/// - `path`: Path to the symbolic link.
+/// - `buf`: Start of the buffer to store the value of the symbolic link.
+/// - `len`: Length of the buffer, in bytes.
+///
+/// # Returns
+///
+/// See [`readlinkat()`].
+///
+/// # Safety
+///
+/// `buf` must be valid for writes of `len` bytes until the call returns.
+///
+pub unsafe fn readlinkat_raw(
+    dirfd: i32,
+    path: &str,
+    buf: *mut u8,
+    len: usize,
+) -> Result<c_ssize_t, Error> {
+    ::syslog::trace!("readlinkat(): dirfd={:?}, path={:?}, buf.len={:?}", dirfd, path, len);
 
     let path: alloc::borrow::Cow<'_, str> = crate::path::expand_path(path);
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
 
-    let request: ReadLinkAtRequest = ReadLinkAtRequest::new(dirfd, path.to_string(), buf.len())?;
+    let request: ReadLinkAtRequest = ReadLinkAtRequest::new(dirfd, path.to_string(), len)?;
 
     let mut requests: Vec<Message> =
         request.into_parts(tid, crate::VFS_DESTINATION, crate::VFS_MESSAGE_TYPE)?;
@@ -130,8 +163,16 @@ pub fn readlinkat(dirfd: i32, path: &str, buf: &mut [u8]) -> Result<c_ssize_t, E
 
                     match ReadLinkAtResponse::from_parts(&parts) {
                         Ok(response) => {
-                            assert!(response.buffer.len() <= buf.len());
-                            buf[..response.buffer.len()].copy_from_slice(&response.buffer);
+                            assert!(response.buffer.len() <= len);
+                            // SAFETY: the assertion keeps the copy within the `len` bytes at `buf`,
+                            // which the caller guarantees to be valid for writes.
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    response.buffer.as_ptr(),
+                                    buf,
+                                    response.buffer.len(),
+                                )
+                            };
                             break Ok(response.buffer.len() as i32);
                         },
                         Err(error) => {

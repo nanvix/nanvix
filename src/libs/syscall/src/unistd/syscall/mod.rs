@@ -103,16 +103,31 @@ cfg_if::cfg_if! {
                 pipe,
                 pipe2,
             },
-            pread::pread,
-            pwrite::pwrite,
-            read::read,
+            pread::{
+                pread,
+                pread_raw,
+            },
+            pwrite::{
+                pwrite,
+                pwrite_raw,
+            },
+            read::{
+                read,
+                read_raw,
+            },
             readlink::readlink,
-            readlinkat::readlinkat,
+            readlinkat::{
+                readlinkat,
+                readlinkat_raw,
+            },
             symlink::symlink,
             symlinkat::symlinkat,
             truncate::truncate,
             unlink::unlink,
-            write::write,
+            write::{
+                write,
+                write_raw,
+            },
         };
     }
 }

@@ -63,7 +63,8 @@ use ::sysapi::{
 ///
 /// - `tid`: Thread identifier of the calling thread.
 /// - `fd`: File descriptor.
-/// - `chunk`: Mutable byte slice to read into (within the scatter/gather limits).
+/// - `chunk`: Start of the chunk to read into (within the scatter/gather limits).
+/// - `len`: Length of the chunk, in bytes.
 /// - `backend`: Destination and cancellation policy.
 /// - `initial_epoch`: Signal epoch retained across requests in this operation.
 ///
@@ -72,10 +73,15 @@ use ::sysapi::{
 /// Returns the number of bytes read, whether the backend asked for another request, and whether a
 /// signal interrupted the operation. An interruption with no progress returns an error instead.
 ///
-fn read_chunk(
+/// # Safety
+///
+/// `chunk` must be valid for writes of `len` bytes until the call returns.
+///
+unsafe fn read_chunk(
     tid: ThreadIdentifier,
     fd: RawFileDescriptor,
-    chunk: &mut [u8],
+    chunk: *mut u8,
+    len: usize,
     backend: ReadBackend,
     initial_epoch: &mut Option<u32>,
 ) -> Result<ReadReply, Error> {
@@ -105,21 +111,31 @@ fn read_chunk(
 
     // Send metadata-only ReadRequest via IPC message.
     let mut request: Message =
-        ReadRequest::build(tid, fd, chunk.len() as c_size_t, destination, message_type);
+        ReadRequest::build(tid, fd, len as c_size_t, destination, message_type);
     let token: RequestToken = crate::rpc::send_request(&mut request)?;
 
     // Pull data via data chunk transfer.
     let mut interrupted: Option<Error> = None;
+    // SAFETY: the caller guarantees that `chunk` is valid for writes of `len` bytes.
     let pull_result: Result<usize, Error> = match signal_mask.as_ref() {
-        Some(signal_mask) => ::sys::kcall::ipc::__kcall_pull_tagged_restoring_signals(
-            pull_pid,
-            pull_tid,
-            chunk,
-            token.identifier(),
-            signal_mask.previous(),
-        ),
-        None => {
-            ::sys::kcall::ipc::__kcall_pull_tagged(pull_pid, pull_tid, chunk, token.identifier())
+        Some(signal_mask) => unsafe {
+            ::sys::kcall::ipc::__kcall_pull_tagged_restoring_signals_raw(
+                pull_pid,
+                pull_tid,
+                chunk,
+                len,
+                token.identifier(),
+                signal_mask.previous(),
+            )
+        },
+        None => unsafe {
+            ::sys::kcall::ipc::__kcall_pull_tagged_raw(
+                pull_pid,
+                pull_tid,
+                chunk,
+                len,
+                token.identifier(),
+            )
         },
     };
     drop(signal_mask);
@@ -163,7 +179,7 @@ fn read_chunk(
         ::syslog::warn!(
             "read_chunk(): failed (fd={:?}, chunk.len={:?}, error_code={:?})",
             fd,
-            chunk.len(),
+            len,
             { response.status }
         );
 
@@ -173,7 +189,7 @@ fn read_chunk(
                 ::syslog::warn!(
                     "read_chunk(): failed (fd={:?}, chunk.len={:?}, error_code={:?})",
                     fd,
-                    chunk.len(),
+                    len,
                     error
                 );
                 return Err(Error::new(ErrorCode::TryAgain, "read() failed"));
@@ -246,7 +262,7 @@ fn read_chunk(
             ::syslog::warn!(
                 "read_chunk(): failed to parse response (fd={:?}, chunk.len={:?}, header={:?})",
                 fd,
-                chunk.len(),
+                len,
                 header
             );
             Err(Error::new(ErrorCode::InvalidMessage, "read() failed"))
@@ -311,9 +327,38 @@ fn cancel_console_read(
 /// the error if no bytes were transferred.
 ///
 pub fn read(fd: RawFileDescriptor, buffer: &mut [u8]) -> Result<c_size_t, Error> {
+    // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes.
+    unsafe { read_raw(fd, buffer.as_mut_ptr(), buffer.len()) }
+}
+
+///
+/// # Description
+///
+/// Reads data from a file descriptor into the `len` bytes at `buffer`, as [`read()`] does. The
+/// buffer may be uninitialized, as the bytes that a C caller passes to `read()` may be.
+///
+/// # Parameters
+///
+/// - `fd`: File descriptor.
+/// - `buffer`: Start of the buffer to read into.
+/// - `len`: Length of the buffer, in bytes.
+///
+/// # Returns
+///
+/// See [`read()`].
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `len` bytes until the call returns.
+///
+pub unsafe fn read_raw(
+    fd: RawFileDescriptor,
+    buffer: *mut u8,
+    len: usize,
+) -> Result<c_size_t, Error> {
     // Skip logging for stdin to avoid spamming the output.
     if fd != STDIN_FILENO {
-        ::syslog::trace!("read(): fd={:?}, buffer.len={:?}", fd, buffer.len());
+        ::syslog::trace!("read(): fd={:?}, buffer.len={:?}", fd, len);
     }
 
     // Route by the descriptor's resolved backend so flat descriptors are dispatched through vfsd's
@@ -323,6 +368,8 @@ pub fn read(fd: RawFileDescriptor, buffer: &mut [u8]) -> Result<c_size_t, Error>
         resolve_result,
         ConsoleLookup,
     };
+    // SAFETY: the caller guarantees that `buffer` is valid for writes of `len` bytes, as each call to
+    // `read_ipc()` below requires.
     match resolve_console(fd)? {
         // When vfsd owns the console slot, use the flat descriptor so vfsd can apply the shared
         // terminal line discipline. In direct-ELF runs without vfsd, keep the historical direct
@@ -332,9 +379,9 @@ pub fn read(fd: RawFileDescriptor, buffer: &mut [u8]) -> Result<c_size_t, Error>
             via_vfsd,
         } => {
             if via_vfsd {
-                read_ipc(fd, buffer, ReadBackend::VfsConsole)
+                unsafe { read_ipc(fd, buffer, len, ReadBackend::VfsConsole) }
             } else {
-                read_ipc(STDIN_FILENO, buffer, ReadBackend::KernelConsole)
+                unsafe { read_ipc(STDIN_FILENO, buffer, len, ReadBackend::KernelConsole) }
             }
         },
         ConsoleLookup::Console { .. } | ConsoleLookup::BadFile => {
@@ -343,8 +390,8 @@ pub fn read(fd: RawFileDescriptor, buffer: &mut [u8]) -> Result<c_size_t, Error>
         },
         ConsoleLookup::Other => match resolve_result(fd)? {
             // VFS-backed descriptors go to vfsd.
-            Some(res) if matches!(res.route, Route::Vfs | Route::Terminal) => {
-                read_ipc(res.backend_fd, buffer, ReadBackend::try_from(res.route)?)
+            Some(res) if matches!(res.route, Route::Vfs | Route::Terminal) => unsafe {
+                read_ipc(res.backend_fd, buffer, len, ReadBackend::try_from(res.route)?)
             },
             // stdout/stderr, sockets, and unroutable descriptors are not readable here.
             _ => {
@@ -359,20 +406,26 @@ pub fn read(fd: RawFileDescriptor, buffer: &mut [u8]) -> Result<c_size_t, Error>
 ///
 /// A regular file is read until the buffer is full or the file ends, while a stream returns the
 /// bytes available after a single request (see [`read_chunks`]).
-fn read_ipc(
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `len` bytes until the call returns.
+unsafe fn read_ipc(
     fd: RawFileDescriptor,
-    buffer: &mut [u8],
+    buffer: *mut u8,
+    len: usize,
     backend: ReadBackend,
 ) -> Result<c_size_t, Error> {
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
     let mut initial_epoch: Option<u32> = None;
-    let ptr: usize = buffer.as_ptr() as usize;
-    let len: usize = buffer.len();
+    let ptr: usize = buffer as usize;
 
     let total_read: usize = read_chunks(ptr, len, |offset, size| {
-        let chunk: &mut [u8] = &mut buffer[offset..offset + size];
-        super::util::retry_while_in_progress(|| {
-            read_chunk(tid, fd, chunk, backend, &mut initial_epoch)
+        // SAFETY: `read_chunks()` passes chunks that lie within the `len` bytes at `buffer`, which
+        // the caller guarantees to be valid for writes.
+        let chunk: *mut u8 = unsafe { buffer.add(offset) };
+        super::util::retry_while_in_progress(|| unsafe {
+            read_chunk(tid, fd, chunk, size, backend, &mut initial_epoch)
         })
     })?;
 

@@ -1279,16 +1279,36 @@ fn gettime(buffer: &mut SystemTime, number: KcallNumber) -> Result<(), Error> {
 ///
 #[unsafe(no_mangle)]
 pub fn __kcall_getentropy(buffer: &mut [u8]) -> Result<(), Error> {
+    // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes.
+    unsafe { __kcall_getentropy_raw(buffer.as_mut_ptr(), buffer.len()) }
+}
+
+///
+/// # Description
+///
+/// Fills the `len` bytes at `buffer` with random bytes from the kernel CSPRNG, as
+/// [`__kcall_getentropy`] does. The kernel only writes to the buffer, so it may be uninitialized.
+///
+/// # Parameters
+///
+/// - `buffer`: Buffer to fill.
+/// - `len`: Length of the buffer, at most [`GETENTROPY_MAX`] bytes.
+///
+/// # Returns
+///
+/// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `len` bytes until the call returns.
+///
+pub unsafe fn __kcall_getentropy_raw(buffer: *mut u8, len: usize) -> Result<(), Error> {
     // Reject long buffers before their length is truncated to a kernel call argument.
-    if buffer.len() > GETENTROPY_MAX {
+    if len > GETENTROPY_MAX {
         return Err(Error::new(ErrorCode::InvalidArgument, "buffer exceeds GETENTROPY_MAX"));
     }
 
-    let result: i64 = kcall2!(
-        KcallNumber::GetEntropy.into(),
-        buffer.as_mut_ptr() as usize as u32,
-        buffer.len() as u32
-    );
+    let result: i64 = kcall2!(KcallNumber::GetEntropy.into(), buffer as usize as u32, len as u32);
 
     if unlikely(result != 0) {
         Err(Error::new(ErrorCode::try_from(result)?, "failed to get entropy"))

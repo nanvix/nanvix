@@ -9,7 +9,6 @@ use crate::{
     errno::__errno_location,
     ErrorCode,
 };
-use ::core::slice;
 use ::sysapi::{
     ffi::{
         c_int,
@@ -81,17 +80,13 @@ pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: c_size_t
         return -1;
     }
 
-    // Construct buffer from raw parts.
-    let buffer: &[u8] = slice::from_raw_parts(buffer as *const u8, count as usize);
-
-    // Attempt to write to file descriptor and check for errors.
-    match crate::unistd::syscall::write(fd, buffer) {
+    // Attempt to write to file descriptor and check for errors. The buffer may hold uninitialized
+    // bytes, such as the padding of a structure, so it is passed on as a raw pointer rather than as
+    // a slice.
+    match unsafe { crate::unistd::syscall::write_raw(fd, buffer.cast::<u8>(), count as usize) } {
         Ok(bytes_written) => bytes_written as c_ssize_t,
         Err(error) => {
-            ::syslog::warn!(
-                "write(): {error:?} (fd={fd:?}, buffer={:?}, count={count:?})",
-                buffer.as_ptr()
-            );
+            ::syslog::warn!("write(): {error:?} (fd={fd:?}, buffer={:?}, count={count:?})", buffer);
             *__errno_location() = error.code.get();
             -1
         },

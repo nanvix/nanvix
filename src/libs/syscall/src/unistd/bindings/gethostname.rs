@@ -10,7 +10,7 @@ use ::alloc::{
     ffi::CString,
     string::String,
 };
-use ::core::slice;
+use ::core::ptr;
 use ::sysapi::{
     ffi::{
         c_char,
@@ -66,7 +66,8 @@ use ::syslog::trace_syscall;
 #[trace_syscall]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gethostname(name: *mut c_char, namelen: c_size_t) -> c_int {
-    let buf: &mut [u8] = {
+    // The buffer may be uninitialized, so it is written through raw pointers rather than as a slice.
+    let (buf, buf_len): (*mut u8, usize) = {
         // Check if the buffer is invalid.
         if name.is_null() {
             ::syslog::warn!("gethostname(): invalid buffer (name={name:?}, namelen={namelen:?})");
@@ -80,7 +81,7 @@ pub unsafe extern "C" fn gethostname(name: *mut c_char, namelen: c_size_t) -> c_
             );
             return -1;
         }
-        slice::from_raw_parts_mut(name as *mut u8, namelen as usize)
+        (name.cast::<u8>(), namelen as usize)
     };
 
     // Get the host name.
@@ -102,18 +103,23 @@ pub unsafe extern "C" fn gethostname(name: *mut c_char, namelen: c_size_t) -> c_
     let bytes: &[u8] = c_string.as_bytes_with_nul();
 
     // Copy hostname to buffer.
-    if bytes.len() > buf.len() {
+    if bytes.len() > buf_len {
         // Hostname is too long, truncate it.
-        let bytes_len_truncated: usize = buf.len() - 1;
+        let bytes_len_truncated: usize = buf_len - 1;
 
         ::syslog::warn!(
             "gethostname(): hostname is too long, truncating (name={name:?}, namelen={namelen:?})"
         );
-        buf[..bytes_len_truncated].copy_from_slice(&bytes[..bytes_len_truncated]);
-        buf[bytes_len_truncated] = b'\0';
+        // SAFETY: `buf` is valid for writes of `buf_len` bytes, which hold the truncated hostname
+        // and its null terminator.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes_len_truncated);
+            buf.add(bytes_len_truncated).write(b'\0');
+        }
     } else {
         // Hostname fits in the buffer, copy it as is.
-        buf[..bytes.len()].copy_from_slice(bytes);
+        // SAFETY: `buf` is valid for writes of `buf_len` bytes, which hold `bytes`.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len()) };
     }
 
     0

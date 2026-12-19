@@ -18,7 +18,10 @@ use crate::{
     SystemCallMessage,
     SystemCallMessageKind,
 };
-use ::core::cmp;
+use ::core::{
+    cmp,
+    ptr,
+};
 use ::sys::{
     error::{
         Error,
@@ -56,7 +59,39 @@ use ::sysapi::sys_types::{
 /// bytes were read ends the read with their count, or returns the error if no bytes were read.
 ///
 pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<c_size_t, Error> {
-    ::syslog::trace!("pread(): fd={}, buffer.len={}, offset={}", fd, buffer.len(), offset);
+    // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes.
+    unsafe { pread_raw(fd, buffer.as_mut_ptr(), buffer.len(), offset) }
+}
+
+///
+/// # Description
+///
+/// Reads data from a file descriptor, at an offset, into the `len` bytes at `buffer`, as
+/// [`pread()`] does. The buffer may be uninitialized, as the bytes that a C caller passes to
+/// `pread()` may be.
+///
+/// # Parameters
+///
+/// - `fd`: File descriptor.
+/// - `buffer`: Start of the buffer to read into.
+/// - `len`: Length of the buffer, in bytes.
+/// - `offset`: Offset to read from.
+///
+/// # Returns
+///
+/// See [`pread()`].
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `len` bytes until the call returns.
+///
+pub unsafe fn pread_raw(
+    fd: RawFileDescriptor,
+    buffer: *mut u8,
+    len: usize,
+    offset: off_t,
+) -> Result<c_size_t, Error> {
+    ::syslog::trace!("pread(): fd={}, buffer.len={}, offset={}", fd, len, offset);
 
     // POSIX requires pread on a non-seekable fd (pipe/stdio) to return ESPIPE.
     let backend_fd: RawFileDescriptor = {
@@ -71,7 +106,7 @@ pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<
             Some(res) if matches!(res.route, Route::Console | Route::Terminal) => {
                 ::syslog::warn!(
                     "pread(): illegal seek on stdio (fd={fd}, buffer.len={}, offset={offset})",
-                    buffer.len()
+                    len
                 );
                 return Err(Error::new(ErrorCode::IllegalSeek, "illegal seek on stdio"));
             },
@@ -84,8 +119,7 @@ pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<
     };
 
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
-    let ptr: usize = buffer.as_ptr() as usize;
-    let len: usize = buffer.len();
+    let ptr: usize = buffer as usize;
 
     // Each request carries at most the inline payload of one message. A reply that fills its
     // request may be followed by more data, so `read_chunks()` sends the next request only then.
@@ -111,7 +145,7 @@ pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<
             ::syslog::warn!(
                 "pread(): failed (fd={}, buffer.len={}, offset={}, error_code={})",
                 fd,
-                buffer.len(),
+                len,
                 offset,
                 { response.status }
             );
@@ -151,8 +185,15 @@ pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<
                     // Copy the bytes read to the user buffer. A reply that fills its request may be
                     // followed by more data.
                     let count: usize = count as usize;
-                    buffer[buffer_offset..buffer_offset + count]
-                        .copy_from_slice(&response.buffer[..count]);
+                    // SAFETY: `count` is at most `chunk_size`, which `read_chunks()` keeps within
+                    // the `len` bytes at `buffer`, which the caller guarantees to be writable.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            response.buffer.as_ptr(),
+                            buffer.add(buffer_offset),
+                            count,
+                        )
+                    };
                     Ok(ReadReply {
                         count,
                         more: count == chunk_size,
@@ -164,7 +205,7 @@ pub fn pread(fd: RawFileDescriptor, buffer: &mut [u8], offset: off_t) -> Result<
                         "pread(): failed to parse response (fd={}, buffer.len={}, offset={}, \
                          header={:?})",
                         fd,
-                        buffer.len(),
+                        len,
                         offset,
                         header
                     );

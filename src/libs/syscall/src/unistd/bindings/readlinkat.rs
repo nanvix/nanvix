@@ -9,10 +9,7 @@ use crate::{
     errno::__errno_location,
     unistd,
 };
-use ::core::{
-    ffi,
-    slice,
-};
+use ::core::ffi;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::{
@@ -64,8 +61,9 @@ pub unsafe extern "C" fn readlinkat(
     buf: *mut c_char,
     bufsize: c_size_t,
 ) -> c_ssize_t {
-    // Attempt to convert `buf`.
-    let buf: &mut [u8] = {
+    // Check `buf`. It may be uninitialized, so it is passed on as a raw pointer rather than as a
+    // slice.
+    let buf_len: usize = {
         // Check if `bufsize` is invalid.
         let bufsize: usize = if (bufsize == 0) || (bufsize as usize > PATH_MAX) {
             ::syslog::trace!(
@@ -88,8 +86,7 @@ pub unsafe extern "C" fn readlinkat(
             return -1;
         }
 
-        // Attempt to convert `path`.
-        slice::from_raw_parts_mut(buf as *mut u8, bufsize)
+        bufsize
     };
 
     // Attempt to convert `path`.
@@ -106,7 +103,7 @@ pub unsafe extern "C" fn readlinkat(
     };
 
     // Read symbolic link and parse the result.
-    match unistd::readlinkat(dirfd, path, buf) {
+    match unsafe { unistd::readlinkat_raw(dirfd, path, buf.cast::<u8>(), buf_len) } {
         Ok(bytes_read) => bytes_read,
         Err(error) => {
             ::syslog::warn!(

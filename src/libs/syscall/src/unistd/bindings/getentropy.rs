@@ -6,7 +6,6 @@
 //==================================================================================================
 
 use crate::errno::__errno_location;
-use ::core::slice;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::{
@@ -66,9 +65,9 @@ pub unsafe extern "C" fn getentropy(buffer: *mut c_void, length: size_t) -> c_in
         return -1;
     }
 
-    // Fill the buffer.
-    let buffer: &mut [u8] = slice::from_raw_parts_mut(buffer.cast::<u8>(), length);
-    match ::sys::kcall::pm::__kcall_getentropy(buffer) {
+    // Fill the buffer. It may be uninitialized, so it is passed on as a raw pointer rather than as
+    // a slice.
+    match unsafe { ::sys::kcall::pm::__kcall_getentropy_raw(buffer.cast::<u8>(), length) } {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!("getentropy(): failed (error={error:?})");

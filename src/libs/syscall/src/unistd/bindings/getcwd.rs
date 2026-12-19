@@ -13,7 +13,7 @@ use ::alloc::{
     ffi::CString,
     vec::Vec,
 };
-use ::core::slice;
+use ::core::ptr;
 use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::c_char,
@@ -100,19 +100,21 @@ pub unsafe extern "C" fn getcwd(buf: *mut c_char, size: c_size_t) -> *mut c_char
             };
 
             let cwd: Vec<u8> = cstr.into_bytes_with_nul();
-            let buf: &mut [u8] = slice::from_raw_parts_mut(buf as *mut u8, size as usize);
 
             // Check if the buffer is large enough.
-            if buf.len() < cwd.len() {
+            if (size as usize) < cwd.len() {
                 ::syslog::warn!("getcwd(): buffer is too small (buf={buf:p}, size={size:?})");
                 *__errno_location() = ErrorCode::ValueOutOfRange.get();
                 return core::ptr::null_mut();
             }
 
-            buf[..cwd.len()].copy_from_slice(&cwd);
+            // The buffer may be uninitialized, so copy through raw pointers rather than a slice.
+            // SAFETY: `buf` is non-null, and the caller guarantees that it is valid for writes of
+            // `size` bytes, which hold `cwd`.
+            unsafe { ptr::copy_nonoverlapping(cwd.as_ptr(), buf.cast::<u8>(), cwd.len()) };
 
             // Return the buffer.
-            buf.as_mut_ptr() as *mut c_char
+            buf
         },
         // Failure.
         Err(error) => {

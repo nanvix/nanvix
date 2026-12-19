@@ -18,7 +18,10 @@ use crate::{
     SystemCallMessage,
     SystemCallMessageKind,
 };
-use ::core::cmp;
+use ::core::{
+    cmp,
+    ptr,
+};
 use ::sys::{
     error::{
         Error,
@@ -57,7 +60,41 @@ use ::sysapi::sys_types::{
 /// written.
 ///
 pub fn pwrite(fd: RawFileDescriptor, buffer: &[u8], offset: off_t) -> Result<c_size_t, Error> {
-    ::syslog::trace!("pwrite(): fd={}, buffer={:?}, offset={}", fd, buffer, offset);
+    // SAFETY: the `buffer.len()` bytes of `buffer` are initialized and valid for reads.
+    unsafe { pwrite_raw(fd, buffer.as_ptr(), buffer.len(), offset) }
+}
+
+///
+/// # Description
+///
+/// Writes the `len` bytes at `buffer` to a file descriptor, at an offset, as [`pwrite()`] does,
+/// without forming a slice over them. Unlike those that `write_raw()` takes, the bytes must be
+/// initialized: they travel in the inline payload of request messages, which the message layer
+/// moves as `u8` values.
+///
+/// # Parameters
+///
+/// - `fd`: File descriptor.
+/// - `buffer`: Start of the buffer to write.
+/// - `len`: Length of the buffer, in bytes.
+/// - `offset`: Offset to write to.
+///
+/// # Returns
+///
+/// See [`pwrite()`].
+///
+/// # Safety
+///
+/// `buffer` must be valid for reads of `len` bytes until the call returns, and these bytes must be
+/// initialized.
+///
+pub unsafe fn pwrite_raw(
+    fd: RawFileDescriptor,
+    buffer: *const u8,
+    len: usize,
+    offset: off_t,
+) -> Result<c_size_t, Error> {
+    ::syslog::trace!("pwrite(): fd={}, buffer.len={}, offset={}", fd, len, offset);
 
     // POSIX requires pwrite on a non-seekable fd (pipe/stdio) to return ESPIPE.
     let backend_fd: RawFileDescriptor = {
@@ -71,7 +108,7 @@ pub fn pwrite(fd: RawFileDescriptor, buffer: &[u8], offset: off_t) -> Result<c_s
             // The console (stdin/stdout/stderr) is not seekable.
             Some(res) if matches!(res.route, Route::Console | Route::Terminal) => {
                 ::syslog::warn!(
-                    "pwrite(): illegal seek on stdio (fd={fd:?}, buffer={buffer:?}, \
+                    "pwrite(): illegal seek on stdio (fd={fd:?}, buffer={buffer:?}, len={len}, \
                      offset={offset})",
                 );
                 return Err(Error::new(ErrorCode::IllegalSeek, "illegal seek on stdio"));
@@ -85,8 +122,7 @@ pub fn pwrite(fd: RawFileDescriptor, buffer: &[u8], offset: off_t) -> Result<c_s
     };
 
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
-    let ptr: usize = buffer.as_ptr() as usize;
-    let len: usize = buffer.len();
+    let ptr: usize = buffer as usize;
 
     // Each request carries at most the inline payload of one message. `write_chunks()` sends the
     // next one after every reply that wrote some bytes, until the whole buffer is written.
@@ -94,7 +130,11 @@ pub fn pwrite(fd: RawFileDescriptor, buffer: &[u8], offset: off_t) -> Result<c_s
         let chunk_size: usize = cmp::min(PartialWriteRequest::BUFFER_SIZE, size);
         let mut chunk: [u8; PartialWriteRequest::BUFFER_SIZE] =
             [0; PartialWriteRequest::BUFFER_SIZE];
-        chunk[..chunk_size].copy_from_slice(&buffer[buffer_offset..buffer_offset + chunk_size]);
+        // SAFETY: `write_chunks()` keeps the chunk within the `len` bytes at `buffer`, which the
+        // caller guarantees to be readable, and `chunk_size` is at most the length of `chunk`.
+        unsafe {
+            ptr::copy_nonoverlapping(buffer.add(buffer_offset), chunk.as_mut_ptr(), chunk_size)
+        };
 
         // Build request and send it.
         let mut request: Message = PartialWriteRequest::build(
@@ -113,12 +153,9 @@ pub fn pwrite(fd: RawFileDescriptor, buffer: &[u8], offset: off_t) -> Result<c_s
 
         // Check whether the system call succeeded or not.
         if response.status != 0 {
-            ::syslog::warn!(
-                "pwrite(): failed (fd={}, buffer.len={}, error_code={})",
-                fd,
-                buffer.len(),
-                { response.status }
-            );
+            ::syslog::warn!("pwrite(): failed (fd={}, buffer.len={}, error_code={})", fd, len, {
+                response.status
+            });
 
             match ErrorCode::try_from(response.status) {
                 // Error code was successfully parsed.
@@ -162,7 +199,7 @@ pub fn pwrite(fd: RawFileDescriptor, buffer: &[u8], offset: off_t) -> Result<c_s
                     ::syslog::warn!(
                         "pwrite(): failed to parse response (fd={}, buffer.len={}, header={:?})",
                         fd,
-                        buffer.len(),
+                        len,
                         header
                     );
                     Err(Error::new(ErrorCode::InvalidMessage, "failed to parse response"))

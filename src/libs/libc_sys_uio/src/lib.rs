@@ -93,6 +93,7 @@ const EMPTY_IOVEC: iovec = iovec {
 ///
 /// It is safe to call this function if and only if the following conditions are met:
 /// - The `iov` pointer is valid and points to an array of `iovec` structures.
+/// - The bytes of the buffers are initialized, as `pwrite_raw()` requires.
 /// - This function is called from multiple threads at the same time.
 ///
 #[unsafe(no_mangle)]
@@ -170,12 +171,20 @@ pub unsafe extern "C" fn pwritev(
         return -1;
     }
 
-    // Write the buffers in order, at consecutive offsets, until one of them is written short.
+    // Write the buffers in order, at consecutive offsets, until one of them is written short. The
+    // buffers are passed on as raw pointers rather than as slices, but `pwrite_raw()` still requires
+    // their bytes to be initialized, as they travel in the payload of messages.
     let vector: &[iovec] = slice::from_raw_parts(iov, iovcnt as usize);
     match transfer_vector(vector, |buffer, written| {
-        let data: &[u8] =
-            unsafe { slice::from_raw_parts(buffer.iov_base as *const u8, buffer.iov_len) };
-        unistd::syscall::pwrite(fd, data, offset + written as off_t).map(|count| count as usize)
+        unsafe {
+            unistd::syscall::pwrite_raw(
+                fd,
+                buffer.iov_base.cast_const(),
+                buffer.iov_len,
+                offset + written as off_t,
+            )
+        }
+        .map(|count| count as usize)
     }) {
         Ok(count) => count as c_ssize_t,
         Err(error) => {
@@ -275,12 +284,13 @@ pub unsafe extern "C" fn preadv(
 
     // Read into the buffers in order, from consecutive offsets, until one of them is filled short. A
     // buffer may overlap the caller's vector, so read into the buffers through a copy of the vector:
-    // no reference to memory that a read writes into may live across the read.
+    // no reference to memory that a read writes into may live across the read. The buffers may be
+    // uninitialized, so they are passed on as raw pointers rather than as slices.
     let mut vector: [iovec; IOV_MAX] = [EMPTY_IOVEC; IOV_MAX];
     ptr::copy_nonoverlapping(iov, vector.as_mut_ptr(), iovcnt as usize);
     match transfer_vector(&vector[..iovcnt as usize], |buffer, read| {
-        let data: &mut [u8] = unsafe { slice::from_raw_parts_mut(buffer.iov_base, buffer.iov_len) };
-        unistd::pread(fd, data, offset + read as off_t).map(|count| count as usize)
+        unsafe { unistd::pread_raw(fd, buffer.iov_base, buffer.iov_len, offset + read as off_t) }
+            .map(|count| count as usize)
     }) {
         Ok(count) => count as c_ssize_t,
         Err(error) => {
@@ -374,12 +384,12 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
 
     // Read into the buffers in order, until one of them is filled short. A buffer may overlap the
     // caller's vector, so read into the buffers through a copy of the vector: no reference to memory
-    // that a read writes into may live across the read.
+    // that a read writes into may live across the read. The buffers may be uninitialized, so they
+    // are passed on as raw pointers rather than as slices.
     let mut vector: [iovec; IOV_MAX] = [EMPTY_IOVEC; IOV_MAX];
     ptr::copy_nonoverlapping(iov, vector.as_mut_ptr(), iovcnt as usize);
     match transfer_vector(&vector[..iovcnt as usize], |buffer, _read| {
-        let data: &mut [u8] = unsafe { slice::from_raw_parts_mut(buffer.iov_base, buffer.iov_len) };
-        unistd::read(fd, data).map(|count| count as usize)
+        unsafe { unistd::read_raw(fd, buffer.iov_base, buffer.iov_len) }.map(|count| count as usize)
     }) {
         Ok(count) => count as c_ssize_t,
         Err(error) => {
@@ -496,12 +506,13 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> 
         return -1;
     }
 
-    // Write the buffers in order, until one of them is written short.
+    // Write the buffers in order, until one of them is written short. The buffers may hold
+    // uninitialized bytes, such as the padding of a structure, so they are passed on as raw pointers
+    // rather than as slices.
     let vector: &[iovec] = slice::from_raw_parts(iov, iovcnt as usize);
     match transfer_vector(vector, |buffer, _written| {
-        let data: &[u8] =
-            unsafe { slice::from_raw_parts(buffer.iov_base as *const u8, buffer.iov_len) };
-        unistd::syscall::write(fd, data).map(|count| count as usize)
+        unsafe { unistd::syscall::write_raw(fd, buffer.iov_base.cast_const(), buffer.iov_len) }
+            .map(|count| count as usize)
     }) {
         Ok(count) => count as c_ssize_t,
         Err(error) => {
