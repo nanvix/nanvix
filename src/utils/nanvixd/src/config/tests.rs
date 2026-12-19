@@ -109,6 +109,40 @@ fn config_file_rejects_invalid_options() {
 }
 
 #[test]
+fn config_file_rejects_invalid_host_mounts() {
+    let cases: [(&str, &str); 4] = [
+        (
+            "host_mounts = [{ access = \"ro\", host_dir = \".\", guest = \"/mnt\" }]\n",
+            "unknown field `guest`",
+        ),
+        (
+            "host_mounts = [{ access = \"ro\", host_dir = \".\", guest_dir = \"/srv\" }]\n",
+            "invalid host_mounts entry: invalid guest directory",
+        ),
+        (
+            "host_mounts = [{ access = \"ro\", host_dir = \".\", guest_dir = \"/mnt/C:share\" }]\n",
+            "invalid host_mounts entry: invalid guest directory",
+        ),
+        (
+            "[[host_mounts]]\naccess = \"rw\"\nhost_dir = \"missing\"\nguest_dir = \"/mnt\"\n",
+            "invalid host_mounts entry: mount directory does not exist",
+        ),
+    ];
+    for (contents, expected) in cases {
+        let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+        let config_path: PathBuf = write_config_file(tmp_dir.path(), contents);
+        let error: ::anyhow::Error =
+            ConfigFile::load(&config_path).expect_err("invalid host mount");
+        let message: String = error.to_string();
+        assert!(message.contains(expected), "unexpected error for {contents:?}: {message}");
+        assert!(
+            message.contains(&config_path.display().to_string()),
+            "error does not name the configuration file: {message}"
+        );
+    }
+}
+
+#[test]
 fn config_file_validates_host_rules() {
     let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
     let config_path: PathBuf = write_config_file(

@@ -3,8 +3,10 @@
 
 //! Host directories that the guest sees at directories of the hostfs mount point.
 
+use crate::sandbox::same_name;
 use ::hostfs_api::HOSTFS_MOUNT_PATH;
 use ::std::{
+    ffi::OsStr,
     fmt,
     path::{
         Path,
@@ -67,8 +69,8 @@ impl fmt::Display for MountAccess {
 ///
 /// The guest directory is kept normalized: repeated and trailing separators are dropped, so
 /// `/mnt//data/` becomes `/mnt/data`. It has no `.` or `..` component, and no component holds a
-/// backslash, which Windows hosts would take for a separator. The host directory is kept as given;
-/// hostfsd pins it when it starts.
+/// backslash or a colon, which Windows hosts would take for a separator, or for a drive or a stream.
+/// The host directory is kept as given; hostfsd pins it when it starts.
 ///
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostMount {
@@ -102,7 +104,8 @@ impl HostMount {
     /// # Errors
     ///
     /// Returns [`InvalidHostMount::GuestDirectory`] if `guest_directory` is not the hostfs mount
-    /// point or a directory beneath it, or if it has a `.` or `..` component or a backslash.
+    /// point or a directory beneath it, or if it has a `.` or `..` component, a backslash, or a
+    /// colon.
     ///
     pub fn new(
         access: MountAccess,
@@ -114,6 +117,28 @@ impl HostMount {
             host_directory,
             guest_directory: normalize_guest_directory(guest_directory)?,
         })
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Creates a host mount at the hostfs mount point itself.
+    ///
+    /// # Parameters
+    ///
+    /// - `access`: Access that the mount grants the guest.
+    /// - `host_directory`: Host directory that the guest sees.
+    ///
+    /// # Returns
+    ///
+    /// The host mount.
+    ///
+    pub fn at_mount_point(access: MountAccess, host_directory: PathBuf) -> Self {
+        Self {
+            access,
+            host_directory,
+            guest_directory: HOSTFS_MOUNT_PATH.to_string(),
+        }
     }
 
     ///
@@ -159,6 +184,28 @@ impl HostMount {
         &self.guest_directory
     }
 
+    ///
+    /// # Description
+    ///
+    /// Returns whether two host mounts have the same guest directory, whose names compare as
+    /// hostfsd compares the names of entries: byte for byte on Linux, and without case on Windows.
+    ///
+    /// # Parameters
+    ///
+    /// - `other`: The other host mount.
+    ///
+    /// # Returns
+    ///
+    /// Whether the guest directories of both host mounts are the same directory.
+    ///
+    pub fn shares_guest_directory(&self, other: &Self) -> bool {
+        self.target().count() == other.target().count()
+            && self
+                .target()
+                .zip(other.target())
+                .all(|(name, other)| same_name(OsStr::new(name), OsStr::new(other)))
+    }
+
     /// Returns the components of the guest directory below the hostfs mount point, outermost first.
     pub(crate) fn target(&self) -> impl Iterator<Item = &str> {
         self.guest_directory[HOSTFS_MOUNT_PATH.len()..]
@@ -189,7 +236,7 @@ impl fmt::Display for InvalidHostMount {
             Self::GuestDirectory(directory) => write!(
                 f,
                 "invalid guest directory (expected {HOSTFS_MOUNT_PATH} or an absolute directory \
-                 beneath it, without . or .. components or backslashes): {directory}"
+                 beneath it, without . or .. components, backslashes, or colons): {directory}"
             ),
         }
     }
@@ -212,7 +259,7 @@ fn normalize_guest_directory(directory: &str) -> Result<String, InvalidHostMount
     }
     let mut normalized: String = String::from(HOSTFS_MOUNT_PATH);
     for component in suffix.split('/').filter(|component| !component.is_empty()) {
-        if matches!(component, "." | "..") || component.contains(['\\', '\0']) {
+        if matches!(component, "." | "..") || component.contains(['\\', ':', '\0']) {
             return Err(invalid());
         }
         normalized.push('/');

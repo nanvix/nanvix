@@ -11,6 +11,7 @@ description = "Sandbox configuration structures for Nanvix"
 homepage.workspace = true
 
 [dependencies]
+hostfsd = { workspace = true }
 net-backend = { workspace = true }
 
 [features]

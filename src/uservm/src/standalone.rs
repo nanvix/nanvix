@@ -24,7 +24,10 @@ use crate::{
     },
 };
 use ::anyhow::Result;
-use ::hostfsd::HostFsHandler;
+use ::hostfsd::{
+    HostFsHandler,
+    HostMount,
+};
 use ::log::{
     debug,
     error,
@@ -38,7 +41,6 @@ use ::nanvix_sandbox_config::{
 use ::networkd::NetworkDaemon;
 use ::std::{
     collections::VecDeque,
-    path::PathBuf,
     sync::Arc,
 };
 use ::sys::{
@@ -346,6 +348,8 @@ impl StandaloneVmHandle {
     /// - `stderr`: Optional path to a file used to capture the guest's stderr stream.
     /// - `snapshot_path`: Optional path to a snapshot from which to restore VM state instead of
     ///   cold-booting.
+    /// - `host_mounts`: Host directories that the guest sees at distinct directories of the hostfs
+    ///   mount point. Without any, hostfs requests fail.
     ///
     /// # Returns
     ///
@@ -361,7 +365,7 @@ impl StandaloneVmHandle {
         ramfs_filename: Option<String>,
         stderr: Option<String>,
         snapshot_path: Option<String>,
-        mount_directory: Option<String>,
+        host_mounts: Vec<HostMount>,
         networking_mode: NetworkingMode,
         host_filter: HostFilter,
         #[cfg(feature = "gdb")] gdb_port: Option<u16>,
@@ -417,7 +421,7 @@ impl StandaloneVmHandle {
                 io_counters,
                 networking_mode,
                 host_filter,
-                mount_directory,
+                host_mounts,
             )
             .await;
         });
@@ -671,7 +675,7 @@ async fn standalone_io_handler(
     counters: MessageCounters,
     networking_mode: NetworkingMode,
     host_filter: HostFilter,
-    mount_directory: Option<String>,
+    host_mounts: Vec<HostMount>,
 ) {
     let console_input_tx: mpsc::Sender<ConsoleInputRequest> =
         spawn_console_input_broker(input_rx, vm_stdin_tx.downgrade(), counters.clone());
@@ -699,11 +703,11 @@ async fn standalone_io_handler(
         None
     };
 
-    // Initialize the host filesystem daemon handler when a mount directory is specified.
+    // Initialize the host filesystem daemon handler when host directories are mounted.
     // A dedicated worker thread serializes request processing to avoid concurrent host
     // filesystem mutation and because the handler state (`HostFsHandler`) is not `Send`/`Sync`.
     //
-    // The mount directory is validated eagerly (before spawning the worker) so that
+    // The host directories are validated eagerly (before spawning the worker) so that
     // invalid paths surface an error at VM startup rather than silently queuing
     // requests into a channel that drains into error responses.
     //
@@ -716,18 +720,18 @@ async fn standalone_io_handler(
     let (hostfs_tx, _hostfs_worker_handle): (
         Option<std::sync::mpsc::Sender<HostFsRequest>>,
         Option<std::thread::JoinHandle<()>>,
-    ) = match mount_directory.as_ref() {
-        Some(dir) => {
-            let path: PathBuf = PathBuf::from(dir);
-            // Validate the mount directory before spawning the worker thread.
-            if !path.is_dir() {
+    ) = match (!host_mounts.is_empty()).then_some(host_mounts) {
+        Some(mounts) => {
+            // Validate the host directories before spawning the worker thread.
+            if let Some(mount) = mounts.iter().find(|mount| !mount.host_directory().is_dir()) {
                 error!(
-                    "standalone io_handler: mount directory does not exist or is not a directory: \
-                     {dir:?}"
+                    "standalone io_handler: host directory does not exist or is not a directory: \
+                     {:?}",
+                    mount.host_directory()
                 );
                 (None, None)
             } else {
-                debug!("standalone io_handler: initializing hostfsd (root={dir:?})");
+                debug!("standalone io_handler: initializing hostfsd (mounts={mounts:?})");
                 let (tx, rx) = std::sync::mpsc::channel::<HostFsRequest>();
                 // Use a oneshot channel to confirm handler initialization before accepting
                 // requests. This prevents messages from piling up in the channel if the
@@ -736,7 +740,7 @@ async fn standalone_io_handler(
                 match std::thread::Builder::new()
                     .name("hostfsd-worker".into())
                     .spawn(move || {
-                        let mut handler = match HostFsHandler::new(path) {
+                        let mut handler = match HostFsHandler::with_mounts(mounts) {
                             Ok(h) => {
                                 let _ = init_tx.send(true);
                                 h

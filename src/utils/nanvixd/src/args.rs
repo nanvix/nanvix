@@ -21,11 +21,16 @@ use ::nanvix::{
     log::DEFAULT_LOG_DIRECTORY,
     sandbox_config::{
         HostFilter,
+        HostMount,
         HostRule,
+        MountAccess,
         NetworkingMode,
     },
 };
-use ::std::path::Path;
+use ::std::path::{
+    Path,
+    PathBuf,
+};
 
 //==================================================================================================
 // Structures
@@ -60,8 +65,8 @@ pub struct Args {
     program_args: Vec<String>,
     /// Optional snapshot path: when set, restore from snapshot instead of cold-booting.
     snapshot_path: Option<String>,
-    /// Optional host directory to mount on the guest.
-    mount_directory: Option<String>,
+    /// Host directories that the guest sees at distinct directories of `/mnt`.
+    host_mounts: Vec<HostMount>,
     /// Optional kernel arguments written to guest control registers.
     kernel_args: Option<String>,
     /// Optional GDB server port: when set, the uservm starts a GDB RSP server on this TCP port.
@@ -108,8 +113,11 @@ impl Args {
     pub const OPT_SEPARATOR: &'static str = "--";
     /// Command-line option for snapshot path.
     pub const OPT_SNAPSHOT: &'static str = "-snapshot";
-    /// Command-line option for host directory to mount on the guest.
+    /// Command-line option for host directory to mount on the guest at `/mnt`, read-write.
     pub const OPT_MOUNT_DIRECTORY: &'static str = "-mount";
+    /// Command-line option (repeatable) that mounts a host directory on the guest at `/mnt` or at a
+    /// directory beneath it, read-only or read-write.
+    pub const OPT_HOST_MOUNT: &'static str = "-host-mount";
     /// Command-line option for kernel arguments.
     pub const OPT_KERNEL_ARGS: &'static str = "-kernel-args";
     /// Command-line option for GDB server port.
@@ -147,6 +155,9 @@ impl Args {
     ///   `log_dir` and `log_to_stdout` keys.
     /// - Host rules accumulate: the rules of the configuration file apply along with the ones
     ///   given on the command line.
+    /// - Host mounts accumulate as well, but no two may share a guest directory.
+    ///   [`Self::OPT_MOUNT_DIRECTORY`], a shorthand for a read-write host mount at `/mnt`, is a
+    ///   single option though: it overrides the `mount` key of the configuration file.
     /// - Flags that the configuration file turns on cannot be turned off on the command line.
     ///
     /// # Parameters
@@ -170,6 +181,7 @@ impl Args {
         let mut program_args: Vec<String> = Vec::new();
         let mut snapshot_path: Option<String> = None;
         let mut mount_directory: Option<String> = None;
+        let mut host_mounts: Vec<HostMount> = Vec::new();
         let mut kernel_args: Option<String> = None;
         #[cfg(feature = "gdb")]
         let mut gdb_port: Option<u16> = None;
@@ -265,6 +277,23 @@ impl Args {
                     }
                     config::validate_mount_directory(&args[i])?;
                     mount_directory = Some(args[i].clone());
+                },
+                Self::OPT_HOST_MOUNT => {
+                    if i + 3 >= args.len() {
+                        Self::usage(args[0].as_str());
+                        return Err(anyhow::anyhow!(
+                            "missing values for: {} (expected {})",
+                            Self::OPT_HOST_MOUNT,
+                            HostMount::SYNTAX
+                        ));
+                    }
+                    let mount: HostMount =
+                        config::parse_host_mount(&args[i + 1], &args[i + 2], &args[i + 3])
+                            .map_err(|error| {
+                                anyhow::anyhow!("invalid {} value: {error}", Self::OPT_HOST_MOUNT)
+                            })?;
+                    host_mounts.push(mount);
+                    i += 3;
                 },
                 Self::OPT_KERNEL_ARGS => {
                     i += 1;
@@ -421,6 +450,31 @@ impl Args {
             .chain(block_hosts)
             .collect();
 
+        // Host mounts accumulate as well, after the one of `-mount` or `mount`, which is a single
+        // option. No two may share a guest directory, whose names compare as hostfsd compares
+        // them: without case on Windows.
+        let config_host_mounts: Vec<HostMount> = config_file
+            .host_mounts
+            .iter()
+            .map(config::HostMountEntry::to_host_mount)
+            .collect::<Result<_>>()?;
+        let host_mounts: Vec<HostMount> = mount_directory
+            .map(|directory| {
+                HostMount::at_mount_point(MountAccess::ReadWrite, PathBuf::from(directory))
+            })
+            .into_iter()
+            .chain(config_host_mounts)
+            .chain(host_mounts)
+            .collect();
+        if let Some(mount) = host_mounts.iter().enumerate().find_map(|(index, mount)| {
+            host_mounts[..index]
+                .iter()
+                .any(|earlier| earlier.shares_guest_directory(mount))
+                .then_some(mount)
+        }) {
+            anyhow::bail!("host mounts share the guest directory {}", mount.guest_directory());
+        }
+
         // Build the policy only after every rule has been validated above. Any
         // allow rule (`-allow-host` or `allow_hosts`) selects deny-by-default,
         // otherwise the default is allow; block rules (`-block-host` or
@@ -470,7 +524,7 @@ impl Args {
             program_name,
             program_args,
             snapshot_path,
-            mount_directory,
+            host_mounts,
             kernel_args,
             #[cfg(feature = "gdb")]
             gdb_port,
@@ -514,7 +568,12 @@ Options:
   {log_dir} <log_dir>                       Directory for log files (Default: \
              {DEFAULT_LOG_DIRECTORY}).
   {snapshot} <path>                         Restore VM from snapshot instead of cold-booting .
-  {mount} <host-dir>                        Mount a host directory on the guest at /mnt.
+  {mount} <host-dir>                        Mount a host directory on the guest at /mnt, \
+             read-write (shorthand for {host_mount} rw <host-dir> /mnt).
+  {host_mount} <rw|ro> <host-dir> <guest-dir> (Repeatable) Mount a host directory on the guest at \
+             <guest-dir>, which is /mnt or a directory beneath it, read-only (ro) or read-write \
+             (rw). The directories between /mnt and <guest-dir> that no other host mount provides \
+             are read-only and list only the mounts beneath them.
   {kernel_args} <args>                      Pass kernel arguments to guest control registers .
   {allow_host_networking}                   Enable host networking for the guest (disabled when \
              omitted).
@@ -545,6 +604,7 @@ Options:
             log_dir = Self::OPT_LOG_DIRECTORY,
             snapshot = Self::OPT_SNAPSHOT,
             mount = Self::OPT_MOUNT_DIRECTORY,
+            host_mount = Self::OPT_HOST_MOUNT,
             kernel_args = Self::OPT_KERNEL_ARGS,
             allow_host_networking = Self::OPT_ALLOW_HOST_NETWORKING,
             allow_host = Self::OPT_ALLOW_HOST,
@@ -652,14 +712,16 @@ Options:
     ///
     /// # Description
     ///
-    /// Returns the optional host directory to mount on the guest.
+    /// Returns the host directories that the guest sees at distinct directories of `/mnt`: the one
+    /// of [`Self::OPT_MOUNT_DIRECTORY`] or of the `mount` key, if any, then those of the
+    /// configuration file, and then those of [`Self::OPT_HOST_MOUNT`].
     ///
     /// # Returns
     ///
-    /// The mount directory path, if present.
+    /// The host mounts.
     ///
-    pub fn mount_directory(&self) -> Option<&str> {
-        self.mount_directory.as_deref()
+    pub fn host_mounts(&self) -> &[HostMount] {
+        &self.host_mounts
     }
 
     ///

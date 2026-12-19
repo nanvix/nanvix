@@ -92,7 +92,7 @@ fn test_config(tmp_dir: &Path, gateway_sockaddr: Option<String>) -> StandaloneCo
         None,
         None,
         None,
-        None,
+        Vec::new(),
         None,
         NetworkingMode::Disabled,
         HostFilter::default(),

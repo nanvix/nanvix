@@ -16,7 +16,10 @@ use ::nanvix::{
         self,
         HwLoc,
     },
-    sandbox_config::HostRule,
+    sandbox_config::{
+        HostMount,
+        HostRule,
+    },
 };
 use ::serde::Deserialize;
 use ::std::path::Path;
@@ -45,11 +48,13 @@ pub const FALLBACK_BIN_DIRECTORY: &str = "./bin";
 /// A configuration file is a TOML file whose keys set the options of the Nanvix Daemon. Each key
 /// is named after the command-line option that it sets, without the leading dash and with the
 /// remaining dashes replaced by underscores (e.g., `bin_dir` sets `-bin-dir`). The exceptions are
-/// the repeatable `-allow-host` and `-block-host` options, which the `allow_hosts` and
-/// `block_hosts` arrays set, and the `hwloc` key, which has no command-line counterpart: it names
-/// a hardware locality file (`hwloc.json`), whose `nanvixd_core_str` entry lists the CPUs to
-/// which the Nanvix Daemon pins itself. Every key is optional, and unknown keys are rejected.
-/// Relative paths are resolved against the directory that contains the configuration file.
+/// the repeatable `-allow-host`, `-block-host`, and `-host-mount` options, which the `allow_hosts`,
+/// `block_hosts`, and `host_mounts` arrays set, and the `hwloc` key, which has no command-line
+/// counterpart: it names a hardware locality file (`hwloc.json`), whose `nanvixd_core_str` entry
+/// lists the CPUs to which the Nanvix Daemon pins itself. Each entry of `host_mounts` is a table
+/// with the `access` (`ro` or `rw`), the `host_dir`, and the `guest_dir` of a host mount. Every
+/// key is optional, and unknown keys are rejected. Relative paths are resolved against the
+/// directory that contains the configuration file.
 ///
 /// On Windows, `gateway_sockaddr` must be a named pipe path (`\\.\pipe\<name>`), which is used as
 /// is, because it is not a filesystem path.
@@ -60,6 +65,10 @@ pub const FALLBACK_BIN_DIRECTORY: &str = "./bin";
 /// http_addr = "127.0.0.1:8080"
 /// bin_dir = "/opt/nanvix/bin"
 /// log_dir = "/var/log/nanvix"
+/// host_mounts = [
+///     { access = "ro", host_dir = "datasets", guest_dir = "/mnt/datasets" },
+///     { access = "rw", host_dir = "/srv/output", guest_dir = "/mnt/output" },
+/// ]
 /// allow_host_networking = true
 /// allow_hosts = ["10.0.0.0/8", "tcp:127.0.0.1:8080"]
 /// block_hosts = ["10.0.0.1"]
@@ -87,6 +96,9 @@ pub(crate) struct ConfigFile {
     pub(crate) snapshot: Option<String>,
     /// Host directory mounted on the guest (`-mount`).
     pub(crate) mount: Option<String>,
+    /// Host directories mounted on the guest at directories of `/mnt` (`-host-mount`).
+    #[serde(default)]
+    pub(crate) host_mounts: Vec<HostMountEntry>,
     /// Kernel arguments written to guest control registers (`-kernel-args`).
     pub(crate) kernel_args: Option<String>,
     /// GDB server port (`-gdb-port`).
@@ -112,6 +124,23 @@ pub(crate) struct ConfigFile {
     /// CPU mask loaded from the `nanvixd_core_str` entry of the hardware locality file.
     #[serde(skip)]
     pub(crate) cpu_mask: Option<String>,
+}
+
+///
+/// # Description
+///
+/// A host mount of the `host_mounts` array of a configuration file: a table with the values of a
+/// `-host-mount` option ([`HostMount::SYNTAX`]).
+///
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HostMountEntry {
+    /// Access that the mount grants the guest: `ro` or `rw`.
+    access: String,
+    /// Host directory that the guest sees.
+    host_dir: String,
+    /// Guest directory at which the guest sees it.
+    guest_dir: String,
 }
 
 //==================================================================================================
@@ -191,6 +220,14 @@ impl ConfigFile {
     /// - `base_directory`: Directory against which relative paths are resolved.
     ///
     fn resolve_paths(&mut self, base_directory: &Path) {
+        // Joining an absolute path yields that path unchanged. Both components are UTF-8, so
+        // converting the joined path back to a string is lossless.
+        let resolve = |path: &mut String| {
+            *path = base_directory
+                .join(path.as_str())
+                .to_string_lossy()
+                .into_owned();
+        };
         let paths = [
             &mut self.bin_dir,
             &mut self.console_file,
@@ -205,12 +242,10 @@ impl ConfigFile {
             &mut self.hwloc,
         ];
         for path in paths.into_iter().flatten() {
-            // Joining an absolute path yields that path unchanged. Both components are UTF-8, so
-            // converting the joined path back to a string is lossless.
-            *path = base_directory
-                .join(path.as_str())
-                .to_string_lossy()
-                .into_owned();
+            resolve(path);
+        }
+        for mount in &mut self.host_mounts {
+            resolve(&mut mount.host_dir);
         }
     }
 
@@ -234,6 +269,11 @@ impl ConfigFile {
         if let Some(mount_directory) = &self.mount {
             validate_mount_directory(mount_directory)?;
         }
+        for mount in &self.host_mounts {
+            mount
+                .to_host_mount()
+                .map_err(|error| anyhow::anyhow!("invalid host_mounts entry: {error}"))?;
+        }
         #[cfg(windows)]
         if let Some(gateway_sockaddr) = &self.gateway_sockaddr {
             validate_named_pipe_path(gateway_sockaddr)?;
@@ -247,6 +287,22 @@ impl ConfigFile {
             }
         }
         Ok(())
+    }
+}
+
+impl HostMountEntry {
+    ///
+    /// # Description
+    ///
+    /// Parses the host mount, like [`parse_host_mount()`].
+    ///
+    /// # Returns
+    ///
+    /// On success, returns the host mount. On failure, returns the error of
+    /// [`parse_host_mount()`].
+    ///
+    pub(crate) fn to_host_mount(&self) -> Result<HostMount> {
+        parse_host_mount(&self.access, &self.host_dir, &self.guest_dir)
     }
 }
 
@@ -346,6 +402,32 @@ pub(crate) fn validate_mount_directory(path: &str) -> Result<()> {
         anyhow::bail!("mount path is not a directory: {path}");
     }
     Ok(())
+}
+
+///
+/// # Description
+///
+/// Parses a host mount of the form [`HostMount::SYNTAX`], whose host directory must exist.
+///
+/// # Parameters
+///
+/// - `access`: `ro` or `rw`.
+/// - `host_directory`: Host directory that the guest sees.
+/// - `guest_directory`: Directory at which the guest sees it: `/mnt`, or a directory beneath it.
+///
+/// # Returns
+///
+/// On success, returns the host mount. On failure, returns an error: the access or the guest
+/// directory is invalid, or the host directory does not exist or is not a directory.
+///
+pub(crate) fn parse_host_mount(
+    access: &str,
+    host_directory: &str,
+    guest_directory: &str,
+) -> Result<HostMount> {
+    let mount: HostMount = HostMount::parse(access, host_directory, guest_directory)?;
+    validate_mount_directory(host_directory)?;
+    Ok(mount)
 }
 
 ///

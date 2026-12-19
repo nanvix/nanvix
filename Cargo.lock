@@ -2014,6 +2014,7 @@ dependencies = [
 name = "nanvix-sandbox-config"
 version = "0.24.376"
 dependencies = [
+ "hostfsd",
  "net-backend",
 ]
 

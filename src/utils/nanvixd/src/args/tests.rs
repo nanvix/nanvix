@@ -466,3 +466,160 @@ fn rejects_config_without_value() {
     let msg: String = format!("{:#}", res.expect_err("expected missing-value error"));
     assert!(msg.contains("missing value for: -config"), "unexpected error: {msg}");
 }
+
+/// Returns the access, the host directory, and the guest directory of each host mount of `args`.
+fn host_mounts(args: &Args) -> Vec<(MountAccess, PathBuf, String)> {
+    args.host_mounts()
+        .iter()
+        .map(|mount| {
+            let host_directory: PathBuf = mount.host_directory().to_path_buf();
+            (mount.access(), host_directory, mount.guest_directory().to_string())
+        })
+        .collect()
+}
+
+/// Creates a directory named `name` in `tmp_dir` and returns its path.
+fn create_directory(tmp_dir: &TempDir, name: &str) -> String {
+    let path: PathBuf = tmp_dir.path().join(name);
+    ::std::fs::create_dir(&path).expect("failed to create directory");
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn host_mounts_follow_mount_shorthand() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+    let root: String = create_directory(&tmp_dir, "root");
+    let data: String = create_directory(&tmp_dir, "data");
+    let nested: String = create_directory(&tmp_dir, "nested");
+
+    let args = Args::parse(argv(&[
+        "-host-mount",
+        "ro",
+        &data,
+        "/mnt//data/",
+        "-mount",
+        &root,
+        "-host-mount",
+        "rw",
+        &nested,
+        "/mnt/data/nested",
+        "--",
+        "/bin/foo",
+    ]))
+    .expect("parse");
+    assert_eq!(
+        host_mounts(&args),
+        [
+            (MountAccess::ReadWrite, PathBuf::from(root), "/mnt".to_string()),
+            (MountAccess::ReadOnly, PathBuf::from(data), "/mnt/data".to_string()),
+            (MountAccess::ReadWrite, PathBuf::from(nested), "/mnt/data/nested".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn rejects_invalid_host_mounts() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+    let host: String = create_directory(&tmp_dir, "host");
+    let missing: String = tmp_dir
+        .path()
+        .join("missing")
+        .to_string_lossy()
+        .into_owned();
+    let cases: [(Vec<&str>, &str); 8] = [
+        (vec!["-host-mount", "ro", &host], "missing values for: -host-mount"),
+        (vec!["-host-mount", "RO", &host, "/mnt", "--", "foo"], "invalid host mount access"),
+        (vec!["-host-mount", "ro", &host, "/tmp", "--", "foo"], "invalid guest directory"),
+        (vec!["-host-mount", "ro", &host, "/mnt/..", "--", "foo"], "invalid guest directory"),
+        // Windows hosts would take a colon for a drive or a stream.
+        (vec!["-host-mount", "ro", &host, "/mnt/C:share", "--", "foo"], "invalid guest directory"),
+        (vec!["-host-mount", "ro", &host, "/mnt/a/b:c", "--", "foo"], "invalid guest directory"),
+        (
+            vec!["-host-mount", "ro", &missing, "/mnt", "--", "foo"],
+            "mount directory does not exist",
+        ),
+        (
+            vec![
+                "-mount",
+                &host,
+                "-host-mount",
+                "ro",
+                &host,
+                "/mnt/",
+                "--",
+                "foo",
+            ],
+            "host mounts share the guest directory /mnt",
+        ),
+    ];
+    for (options, expected) in cases {
+        let res = Args::parse(argv(&options));
+        let msg: String = format!("{:#}", res.expect_err("expected invalid host mount"));
+        assert!(msg.contains(expected), "unexpected error for {options:?}: {msg}");
+    }
+}
+
+/// Guest directories compare as hostfsd compares names, so on Windows, which ignores case, two
+/// that differ only in case are the same one.
+#[test]
+fn host_mounts_share_guest_directories_that_hostfsd_cannot_tell_apart() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+    let host: String = create_directory(&tmp_dir, "host");
+    let res = Args::parse(argv(&[
+        "-host-mount",
+        "ro",
+        &host,
+        "/mnt/data",
+        "-host-mount",
+        "rw",
+        &host,
+        "/mnt/DATA",
+        "--",
+        "foo",
+    ]));
+    assert_eq!(res.is_err(), cfg!(windows));
+}
+
+#[test]
+fn config_file_and_command_line_host_mounts_accumulate() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+    let share: String = create_directory(&tmp_dir, "share");
+    let data: String = create_directory(&tmp_dir, "data");
+    let out: String = create_directory(&tmp_dir, "out");
+    let config_path: String = write_config_file(
+        &tmp_dir,
+        "mount = \"share\"\nhost_mounts = [{ access = \"ro\", host_dir = \"data\", guest_dir = \
+         \"/mnt/data\" }]\n",
+    );
+
+    let args = Args::parse(argv(&[
+        "-config",
+        &config_path,
+        "-host-mount",
+        "rw",
+        &out,
+        "/mnt/out",
+        "--",
+        "/bin/foo",
+    ]))
+    .expect("parse");
+    assert_eq!(
+        host_mounts(&args),
+        [
+            (MountAccess::ReadWrite, PathBuf::from(&share), "/mnt".to_string()),
+            (MountAccess::ReadOnly, PathBuf::from(&data), "/mnt/data".to_string()),
+            (MountAccess::ReadWrite, PathBuf::from(&out), "/mnt/out".to_string()),
+        ]
+    );
+
+    // `-mount` is a single option, which overrides the `mount` key.
+    let args = Args::parse(argv(&["-config", &config_path, "-mount", &out, "--", "/bin/foo"]))
+        .expect("parse");
+    assert_eq!(
+        host_mounts(&args),
+        [
+            (MountAccess::ReadWrite, PathBuf::from(&out), "/mnt".to_string()),
+            (MountAccess::ReadOnly, PathBuf::from(&data), "/mnt/data".to_string()),
+        ]
+    );
+}

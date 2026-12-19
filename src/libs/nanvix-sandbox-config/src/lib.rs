@@ -73,6 +73,14 @@ pub use ::net_backend::{
     Transport,
 };
 
+// Likewise, host mount types live in `hostfsd` (the host file system daemon's crate), which
+// enforces them, and are re-exported here.
+pub use ::hostfsd::{
+    HostMount,
+    InvalidHostMount,
+    MountAccess,
+};
+
 //==================================================================================================
 // Exports
 //==================================================================================================
