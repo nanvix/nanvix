@@ -47,7 +47,6 @@ use ::core::{
         AtomicBool,
         Ordering,
     },
-    time::Duration,
 };
 use ::sys::{
     error::{
@@ -230,82 +229,28 @@ pub fn sem_wait(sem: *const sem_t, deadline: Option<SystemTime>) -> Result<(), E
     // Keep the signals that the thread could catch blocked until the kernel registers the pull that
     // waits for the grant, so that a signal that arrives meanwhile still interrupts the wait.
     let mut initial_epoch: Option<u32> = None;
-    let mut signal_mask: Option<SignalMaskGuard> =
-        Some(SignalMaskGuard::block_all_since(&mut initial_epoch)?);
+    let signal_mask: SignalMaskGuard = SignalMaskGuard::block_all_since(&mut initial_epoch)?;
     let kind: SystemCallMessageKind = SystemCallMessageKind::SemaphoreWaitRequest;
     let mut request: Message =
         SemaphoreRequest::build(tid, kind, sem as usize as u64, RequestIdentifier::NONE);
     let token: RequestToken = crate::rpc::send_request(&mut request)?;
-
-    let outcome: Result<usize, Error> = loop {
-        let result: Result<usize, Error> = match signal_mask.take() {
-            Some(mask) => Ok(mask),
-            None => SignalMaskGuard::block_all_since(&mut initial_epoch),
-        }
-        .and_then(|mask| pull_grant(&token, mask, deadline));
-        match result {
-            // The wait times out once the real-time clock reaches the deadline, which the kernel
-            // clock may precede.
-            Err(error)
-                if error.code == ErrorCode::OperationTimedOut
-                    && deadline
-                        .map(time_left)
-                        .transpose()
-                        .is_ok_and(|left| left.is_some_and(|left| !left.is_zero())) =>
-            {
-                continue
-            },
-            result => break result,
-        }
-    };
-
-    if let Err(error) = outcome {
-        if cancel_wait(tid, token.identifier())? {
-            return Err(error);
-        }
-        // The daemon answered the wait before the cancellation, so the transfer is ready.
-        let mut grant: [u8; 1] = [0];
-        loop {
-            match ::sys::kcall::ipc::__kcall_pull_tagged(
-                crate::VFS_PUSH_PULL_PID,
-                crate::VFS_PUSH_PULL_TID,
-                &mut grant,
-                token.identifier(),
-            ) {
-                Err(error) if error.code == ErrorCode::Interrupted => continue,
-                result => break result,
-            }
-        }?;
-    }
+    let mut grant: [u8; 1] = [0];
+    let cancel = || cancel_wait(tid, token.identifier());
+    // SAFETY: `grant` is valid for writes of its length.
+    unsafe {
+        crate::rpc::wait_parked(
+            &token,
+            grant.as_mut_ptr(),
+            grant.len(),
+            Some(signal_mask),
+            &mut initial_epoch,
+            deadline,
+            cancel,
+        )
+    }?;
 
     let response: Message = crate::rpc::recv_response(&token)?;
     parse_response(&response, SystemCallMessageKind::SemaphoreWaitResponse).map(|_| ())
-}
-
-/// Waits in the kernel for the transfer that answers the wait request of `token`, until
-/// `deadline`, restoring the signal mask that `mask` saved.
-fn pull_grant(
-    token: &RequestToken,
-    mask: SignalMaskGuard,
-    deadline: Option<SystemTime>,
-) -> Result<usize, Error> {
-    let timeout: Option<Duration> = deadline.map(time_left).transpose()?;
-    let mut grant: [u8; 1] = [0];
-    ::sys::kcall::ipc::__kcall_pull_tagged_restoring_signals_timed(
-        crate::VFS_PUSH_PULL_PID,
-        crate::VFS_PUSH_PULL_TID,
-        &mut grant,
-        token.identifier(),
-        mask.previous(),
-        timeout,
-    )
-}
-
-/// Returns the time left until the real-time clock reaches `deadline`, or zero if it has.
-fn time_left(deadline: SystemTime) -> Result<Duration, Error> {
-    let mut now: SystemTime = SystemTime::default();
-    ::sys::kcall::pm::__kcall_gettime(&mut now)?;
-    Ok(deadline.checked_sub(&now).unwrap_or(Duration::ZERO))
 }
 
 /// Cancels the wait request `target`, and returns whether the daemon still had it queued.
