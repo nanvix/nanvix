@@ -10,7 +10,11 @@ use ::sys::ipc::{
     MessageSender,
     RequestIdentifier,
 };
-use ::syscall::SystemCallMessageKind;
+use ::syscall::{
+    SystemCallMessage,
+    SystemCallMessageKind,
+    unistd::message::PartialReadResponse,
+};
 use ::vfs::path::vfs_resolve_path;
 
 /// Stands in for the monotonic clock of the guest kernel.
@@ -169,4 +173,65 @@ fn purged_thread_open_is_closed_when_it_completes_late() {
     assert!(queue.get_mut(open_id).is_none(), "the open should be abandoned");
     assert_eq!(queue.table.take_tombstone(open_id), Some(LateReply::CloseOpened));
     assert!(queue.get_mut(sibling_id).is_some(), "the sibling operation should stay pending");
+}
+
+#[test]
+fn positional_read_reply_carries_at_most_the_requested_bytes() {
+    let thread = ThreadIdentifier::from(20);
+    let mut data = [0; ::hostfs_api::MAX_INLINE_READ_DATA];
+    data[..6].copy_from_slice(b"hostfs");
+    let response = ::hostfs_api::ReadResponse {
+        bytes_read: 6,
+        data,
+    };
+
+    let reply = partial_read_reply(thread, 4, &response);
+
+    let status: i32 = reply.status;
+    assert_eq!(status, 0, "a successful positional read must not report an error");
+    let message = SystemCallMessage::try_from_bytes(reply.payload).expect("parse reply");
+    assert_eq!(message.kind(), SystemCallMessageKind::PartialReadResponse);
+    let reply = PartialReadResponse::from_bytes(message.payload);
+    let count: i32 = reply.count;
+    assert_eq!(count, 4, "the reply must not carry more bytes than the request asked for");
+    assert_eq!(&reply.buffer[..4], b"host");
+}
+
+#[test]
+fn failed_positional_io_reports_the_host_error() {
+    let thread = ThreadIdentifier::from(20);
+    let read = ::hostfs_api::ReadResponse {
+        bytes_read: ::hostfs_api::HOSTFS_ERR_BAD_FD,
+        data: [0; ::hostfs_api::MAX_INLINE_READ_DATA],
+    };
+    let write = ::hostfs_api::WriteResponse {
+        bytes_written: ::hostfs_api::HOSTFS_ERR_PERMISSION,
+        offset: -1,
+    };
+
+    let read_status: i32 = partial_read_reply(thread, 4, &read).status;
+    let write_status: i32 = partial_write_reply(thread, &write).status;
+
+    assert_eq!(read_status, ErrorCode::BadFile.get());
+    assert_eq!(write_status, ErrorCode::PermissionDenied.get());
+}
+
+#[test]
+fn positional_io_does_not_hold_back_offset_sensitive_io() {
+    const REMOTE_FD: i32 = 3;
+    let mut queue = PendingQueue::new();
+    let read = pending(PendingOpKind::PartialRead { count: 4 });
+    let process = read.source_pid;
+    queue.insert(OperationId::from_raw(7), read).unwrap();
+    queue
+        .insert(OperationId::from_raw(8), pending(PendingOpKind::PartialWrite))
+        .unwrap();
+    assert!(!queue.has_active_io(REMOTE_FD), "positional I/O must not serialize offset updates");
+
+    // The late replies of abandoned positional I/O do not hold the descriptor either.
+    queue.purge_pid(process);
+
+    assert!(!queue.has_active_io(REMOTE_FD), "late positional replies must not block I/O");
+    assert!(queue.discard_abandoned_operation(OperationId::from_raw(7)));
+    assert!(queue.discard_abandoned_operation(OperationId::from_raw(8)));
 }

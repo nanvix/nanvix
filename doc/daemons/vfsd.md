@@ -197,7 +197,8 @@ no message.
 
 Positioned reads and writes (`pread` and `pwrite`) are also single-message exchanges: their data
 travels inline in the message payload rather than through a bulk transfer, so they are bounded by
-the fixed payload size.
+the fixed payload size. On a HostFS descriptor, `vfsd` forwards them to `hostfsd` at their own
+offset and replies once `hostfsd` answers, so they neither use nor change the file offset.
 
 Operations with a larger response, including `fstat`, `fstatvfs`, `getcwd`, and `getdents`, still
 use a single-message request but return response parts.
@@ -371,7 +372,8 @@ The forwarding flow is:
 
 Most handlers send first and insert the pending record immediately afterward. This is race-free
 only because the event loop is single-threaded and cannot process the response until the handler
-returns. Close reserves its pending entry before sending and removes it if the send fails.
+returns. Close and positioned reads and writes reserve their pending entry before sending and remove
+it if the send fails.
 
 The protocol supports open, close, read, write, seek, flush, truncate, timestamp and ownership
 updates, permission and access checks, hard links, mkdir, rmdir, unlink, rename, stat variants,
@@ -404,7 +406,12 @@ A completed read whose caller has not registered its pull is retained and retrie
 backoff by the helper timer thread. A request that arrives while an earlier one, live or abandoned,
 is still outstanding is rejected with `OperationAlreadyInProgress`. Clients yield and retry it for
 at most five seconds, then fail it with `OperationTimedOut`, so a late response that never arrives
-cannot stall later I/O on the descriptor forever.
+cannot stall later I/O on the descriptor forever. Positioned reads and writes are not serialized:
+they carry their own offset, and their completion leaves the shared offset unchanged. vfsd checks
+their access mode before forwarding them, because `hostfsd` reports the `EBADF` of an I/O through a
+host handle that does not permit it as a generic failure: a `pread()` of a descriptor that is not
+open for reading, or a `pwrite()` of one that is not open for writing, fails with `EBADF` in vfsd.
+For the same reason, a `pread()` of a hostfs directory fails with `EISDIR` in vfsd.
 
 The pending queue holds at most 64 operations and tombstones. Operation ID zero is reserved for
 `FIRE_AND_FORGET`, which is used for cleanup closes that have no waiting client. Responses for that
@@ -751,10 +758,10 @@ failures in essential identity, signup, or sending the console subscription are 
 - Incomplete guest multipart requests have no timeout, although they are bounded and purged on
   exec, process exit, and thread exit.
 - A pending HostFS operation waits as long as `hostfsd` keeps answering other requests; only 30
-  seconds without any HostFS response fail it. Operations other than reads have no signal
+  seconds without any HostFS response fail it. Operations other than `read()` have no signal
   cancellation. Abandoned operations retain queue capacity until their late responses drain or
-  their tombstones expire. While a live or abandoned operation is outstanding, later reads, writes,
-  and seeks on the same open-file description fail with `OperationTimedOut` after five seconds.
+  their tombstones expire. While a live or abandoned read, write, or seek is outstanding, later
+  ones on the same open-file description fail with `OperationTimedOut` after five seconds.
 - A HostFS mount can be enabled without proving that the host-side worker exists.
 - IKC sends can block if the kernel queue is full, even though response waiting is asynchronous.
 - UserVM bounds unmatched bulk metadata and rejects excess requests rather than buffering

@@ -64,7 +64,7 @@ use ::syslog::trace_syscall;
 /// - `EINVAL`: `length` is zero, `prot` or `flags` is invalid or not supported, or `offset` is
 ///   negative or not a multiple of the page size.
 /// - `EBADF`: `flags` does not hold `MAP_ANONYMOUS`, and `fd` is not an open descriptor.
-/// - `ENODEV`: `fd` does not refer to a regular file, or to one of a host-mounted file system.
+/// - `ENODEV`: `fd` does not refer to a regular file, or the file shrank while `mmap()` read it.
 /// - `EACCES`: `fd` is not open for reading, or `flags` holds `MAP_SHARED`, `prot` holds
 ///   `PROT_WRITE`, and `fd` is not open for writing.
 /// - `EOVERFLOW`: the mapping ends past the largest offset of a file.
@@ -82,8 +82,6 @@ use ::syslog::trace_syscall;
 /// - A file is mapped by copying it: the mapping holds the bytes that the file has when `mmap()`
 ///   reads it, and zeros past the end of the file, in the rest of its last page and in its pages
 ///   wholly past the end of the file, which do not raise `SIGBUS` when touched.
-/// - The files of host-mounted file systems cannot be mapped, as positional reads do not reach
-///   them yet: `mmap()` fails with `ENODEV` for them, unless they are empty.
 /// - A shared mapping of a file is supported only if `fd` is not open for writing, so that the
 ///   mapping may never be written: it fails with `EINVAL` otherwise.
 /// - `MAP_SHARED` is not supported for anonymous mappings.

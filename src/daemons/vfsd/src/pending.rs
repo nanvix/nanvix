@@ -157,6 +157,14 @@ pub(crate) enum PendingOpKind {
         /// Virtual offset used for the positional host write.
         offset: i64,
     },
+    /// pread() — response contains inline data, which the reply carries inline. The shared offset
+    /// is not used.
+    PartialRead {
+        /// Number of bytes the caller requested.
+        count: usize,
+    },
+    /// pwrite() — response contains bytes_written count. The shared offset is not used.
+    PartialWrite,
     /// lseek() — response contains the new offset.
     Seek {
         /// Guest descriptor whose virtual offset is updated.
@@ -955,6 +963,16 @@ pub(crate) fn complete_pending_op(
             remote_fd,
             offset,
         } => complete_write(response_context, fd, remote_fd, offset, response_payload),
+        PendingOpKind::PartialRead { count } => {
+            let response: ::hostfs_api::ReadResponse =
+                ::hostfs_api::ReadResponse::decode(response_payload);
+            response_context.send(&partial_read_reply(pending.source_tid, count, &response));
+        },
+        PendingOpKind::PartialWrite => {
+            let response: ::hostfs_api::WriteResponse =
+                ::hostfs_api::WriteResponse::decode(response_payload);
+            response_context.send(&partial_write_reply(pending.source_tid, &response));
+        },
         PendingOpKind::Seek {
             fd,
             remote_fd,
@@ -1422,6 +1440,8 @@ fn validate_response_header(kind: &PendingOpKind, payload: &[u8; Message::PAYLOA
             | (PendingOpKind::Close, SystemCallMessageKind::HostFsCloseResponse)
             | (PendingOpKind::Read { .. }, SystemCallMessageKind::HostFsReadResponse)
             | (PendingOpKind::Write { .. }, SystemCallMessageKind::HostFsWriteResponse)
+            | (PendingOpKind::PartialRead { .. }, SystemCallMessageKind::HostFsReadResponse)
+            | (PendingOpKind::PartialWrite, SystemCallMessageKind::HostFsWriteResponse)
             | (PendingOpKind::Seek { .. }, SystemCallMessageKind::HostFsLseekResponse)
             | (PendingOpKind::Flush, SystemCallMessageKind::HostFsFlushResponse)
             | (PendingOpKind::Truncate, SystemCallMessageKind::HostFsTruncateResponse)
@@ -1817,6 +1837,50 @@ fn complete_write(
         MessageType::Ipc,
     );
     response_context.send(&msg);
+}
+
+/// Builds the reply of a positional read from the response of hostfsd, with at most `count` bytes.
+fn partial_read_reply(
+    source_tid: ThreadIdentifier,
+    count: usize,
+    response: &::hostfs_api::ReadResponse,
+) -> Message {
+    use ::syscall::unistd::message::PartialReadResponse;
+
+    if response.bytes_read < 0 {
+        return build_error(source_tid, hostfs_error_to_code(response.bytes_read));
+    }
+    let n: usize = (response.bytes_read as usize)
+        .min(count)
+        .min(PartialReadResponse::BUFFER_SIZE);
+    let mut buffer: [u8; PartialReadResponse::BUFFER_SIZE] =
+        [0u8; PartialReadResponse::BUFFER_SIZE];
+    buffer[..n].copy_from_slice(&response.data[..n]);
+    PartialReadResponse::build(
+        source_tid,
+        n as i32,
+        buffer,
+        ProcessIdentifier::VFSD,
+        MessageType::Ipc,
+    )
+}
+
+/// Builds the reply of a positional write from the response of hostfsd.
+fn partial_write_reply(
+    source_tid: ThreadIdentifier,
+    response: &::hostfs_api::WriteResponse,
+) -> Message {
+    use ::syscall::unistd::message::PartialWriteResponse;
+
+    if response.bytes_written < 0 {
+        return build_error(source_tid, hostfs_error_to_code(response.bytes_written));
+    }
+    PartialWriteResponse::build(
+        source_tid,
+        response.bytes_written,
+        ProcessIdentifier::VFSD,
+        MessageType::Ipc,
+    )
 }
 
 fn complete_seek(

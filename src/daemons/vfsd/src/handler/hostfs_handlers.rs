@@ -55,9 +55,12 @@ use ::sys::{
     },
 };
 use ::sysapi::{
-    fcntl::atflags::{
-        self,
-        AT_FDCWD,
+    fcntl::{
+        atflags::{
+            self,
+            AT_FDCWD,
+        },
+        file_access_mode,
     },
     sys_stat::UTIME_OMIT,
     unistd::{
@@ -77,6 +80,9 @@ use ::syscall::{
         Dup2Response,
         FileSyncRequest,
         FileTruncateRequest,
+        PartialReadRequest,
+        PartialReadResponse,
+        PartialWriteRequest,
         ReadRequest,
         SeekRequest,
         WriteRequest,
@@ -1018,6 +1024,134 @@ pub(crate) fn handle_write_with_hostfs(
     }
 
     super::readwrite::handle_write(response_context, msg)
+}
+
+//==================================================================================================
+// HostFs-Aware Positional Read/Write Handlers
+//==================================================================================================
+
+// The caller of `pread()` stops at a reply that does not fill its request, as at the end of the
+// file, so one hostfs read must be able to fill the inline buffer of a reply.
+const _: () = assert!(::hostfs_api::MAX_INLINE_READ_DATA >= PartialReadResponse::BUFFER_SIZE);
+
+/// Handles a `pread()` with hostfs awareness.
+///
+/// A positional read of a hostfs descriptor is forwarded to hostfsd at the offset of the request.
+/// It neither uses nor changes the file offset, so, unlike a `read()`, it does not wait for the
+/// reads, writes, and seeks of the descriptor. Other descriptors are read by the local VFS.
+///
+/// Returns `None` once the request is pending: the main event loop sends the reply, which carries
+/// the data inline, when hostfsd answers.
+pub(crate) fn handle_pread_with_hostfs(
+    response_context: ResponseContext,
+    msg: SystemCallMessage,
+    pending: &mut PendingQueue,
+) -> Option<Message> {
+    let source_tid: ThreadIdentifier = response_context.source_tid();
+    let req: PartialReadRequest = PartialReadRequest::from_bytes(msg.payload);
+    let Some(remote_fd) = ::vfs::fd::vfs_hostfs_remote_fd(req.fd) else {
+        return Some(super::readwrite::handle_pread(source_tid, msg));
+    };
+    let (readable, _): (bool, bool) = hostfs_access(req.fd);
+    if !readable {
+        return Some(build_error(source_tid, ErrorCode::BadFile));
+    }
+    // hostfsd fails reads of directories with a generic error, which maps to `EPERM`.
+    if ::vfs::fd::vfs_hostfs_readdir_offset(req.fd).is_some() {
+        return Some(build_error(source_tid, ErrorCode::IsDirectory));
+    }
+    // hostfsd reads a negative offset as the position of its own handle.
+    let offset: i64 = req.offset;
+    if offset < 0 {
+        return Some(build_error(source_tid, ErrorCode::InvalidArgument));
+    }
+    let count: usize = (req.count as usize).min(PartialReadResponse::BUFFER_SIZE);
+    forward_positional_io(
+        response_context,
+        pending,
+        PendingOpKind::PartialRead { count },
+        |op_id| hostfs::send_read_request(remote_fd, count, offset, op_id),
+    )
+}
+
+/// Handles a `pwrite()` with hostfs awareness.
+///
+/// A positional write of a hostfs descriptor is forwarded to hostfsd at the offset of the request,
+/// with as many bytes as one hostfs write carries: the caller writes the rest with further
+/// requests. As for `pread()`, the file offset is neither used nor changed. Other descriptors are
+/// written by the local VFS.
+///
+/// Returns `None` once the request is pending: the main event loop replies when hostfsd answers.
+pub(crate) fn handle_pwrite_with_hostfs(
+    response_context: ResponseContext,
+    msg: SystemCallMessage,
+    pending: &mut PendingQueue,
+) -> Option<Message> {
+    let source_tid: ThreadIdentifier = response_context.source_tid();
+    let req: PartialWriteRequest = PartialWriteRequest::from_bytes(msg.payload);
+    let Some(remote_fd) = ::vfs::fd::vfs_hostfs_remote_fd(req.fd) else {
+        return Some(super::readwrite::handle_pwrite(source_tid, msg));
+    };
+    let (_, writable): (bool, bool) = hostfs_access(req.fd);
+    if !writable {
+        return Some(build_error(source_tid, ErrorCode::BadFile));
+    }
+    // hostfsd reads a negative offset as the position of its own handle.
+    let offset: i64 = req.offset;
+    if offset < 0 {
+        return Some(build_error(source_tid, ErrorCode::InvalidArgument));
+    }
+    let count: usize = (req.count as usize).min(PartialWriteRequest::BUFFER_SIZE);
+    let data: &[u8] = &req.buffer[..count];
+    forward_positional_io(response_context, pending, PendingOpKind::PartialWrite, |op_id| {
+        hostfs::send_write_request(remote_fd, data, offset, op_id)
+    })
+}
+
+/// Returns whether hostfs descriptor `fd` permits reads and writes, respectively.
+///
+/// hostfsd reports the `EBADF` of an I/O through a host handle that does not permit it as a generic
+/// failure, which maps to `EPERM`, so positional I/O checks the access mode of the open file
+/// description before it forwards a request.
+fn hostfs_access(fd: i32) -> (bool, bool) {
+    match ::vfs::fd::vfs_get_status_flags(fd) & file_access_mode::O_ACCMODE {
+        file_access_mode::O_RDONLY => (true, false),
+        file_access_mode::O_WRONLY => (false, true),
+        file_access_mode::O_RDWR => (true, true),
+        // `O_EXEC` and `O_SEARCH` permit neither.
+        _ => (false, false),
+    }
+}
+
+/// Forwards a positional read or write of a hostfs descriptor with `send`, and defers its reply.
+///
+/// The pending entry is reserved before the request is sent, so that the reply always finds it.
+/// Returns `None` once the request is pending, or the error reply to send immediately.
+fn forward_positional_io(
+    response_context: ResponseContext,
+    pending: &mut PendingQueue,
+    kind: PendingOpKind,
+    send: impl FnOnce(::hostfs_api::OperationId) -> Result<(), ErrorCode>,
+) -> Option<Message> {
+    let source_tid: ThreadIdentifier = response_context.source_tid();
+    if let Err(error) = pending.admit() {
+        return Some(build_error(source_tid, error));
+    }
+    let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
+    let op: PendingOp = PendingOp {
+        response_context,
+        source_tid,
+        source_pid: response_context.source_pid(),
+        kind,
+    };
+    if let Err(error) = pending.insert(op_id, op) {
+        return Some(build_error(source_tid, error));
+    }
+    if let Err(error) = send(op_id) {
+        pending.remove(op_id);
+        return Some(build_error(source_tid, error));
+    }
+    None
 }
 
 //==================================================================================================
