@@ -211,6 +211,9 @@ receiver sleeping again after its masked sibling consumes the message.
 A push-interruption case gives a thread a pending caught signal and lets the kernel restore its
 mask while registering a tagged push: the push must fail with `EINTR`, and a pull with the same tag,
 made while the pusher sleeps, must time out without data.
+The `test-rust-kernel` message-type tests issue the `send()` kernel call directly on messages whose
+type byte is zero or out of range: each call must fail with `EINVAL` and deliver nothing, so that a
+valid message that the process then sends to itself is the next one that it receives.
 The `test-rust-network` pull-timeout cases issue the `recvfrom()` exchange by hand, so that they
 control the wait of the bulk pull of the datagram from the host, and send the datagram only after
 the pull ended: after its timeout expired, or after `SIGALRM` interrupted a pull without a timeout.

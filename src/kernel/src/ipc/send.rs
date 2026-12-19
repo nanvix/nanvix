@@ -13,8 +13,12 @@ use crate::{
         ProcessManager,
     },
 };
+use ::core::mem;
 use ::sys::{
-    error::Error,
+    error::{
+        Error,
+        ErrorCode,
+    },
     ipc::{
         Message,
         MessageSender,
@@ -25,6 +29,13 @@ use ::sys::{
         ThreadIdentifier,
     },
 };
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Size of a message, in bytes.
+const MESSAGE_SIZE: usize = mem::size_of::<Message>();
 
 //==================================================================================================
 // Standalone Functions
@@ -52,7 +63,8 @@ fn do_send(pm: &mut ProcessManager, message: Message) -> Result<(), Error> {
 ///
 /// # Returns
 ///
-/// A [`KcallResult`] indicating success or the error code.
+/// A [`KcallResult`] indicating success or the error code. The kernel call fails with
+/// [`ErrorCode::InvalidArgument`] if the type of the message is invalid.
 ///
 pub fn send(pid: ProcessIdentifier, tid: ThreadIdentifier, arg0: u32) -> KcallResult {
     // SAFETY: the process manager is initialized and access is synchronized.
@@ -61,11 +73,22 @@ pub fn send(pid: ProcessIdentifier, tid: ThreadIdentifier, arg0: u32) -> KcallRe
     let src_pid: ProcessIdentifier = pid;
     let src_tid: ThreadIdentifier = tid;
 
-    // Copy message to kernel space.
-    let mut message: Message = Message::default();
-    if let Err(e) = pm::copy_from_user(pm, src_pid, &mut message, arg0 as *const Message) {
+    // Copy the message to kernel space as bytes. The caller may supply any bytes, but only some of
+    // them encode a message type, so they become a message only once they are parsed.
+    let mut bytes: [u8; MESSAGE_SIZE] = [0; MESSAGE_SIZE];
+    if let Err(e) = pm::copy_from_user(pm, src_pid, &mut bytes, arg0 as *const [u8; MESSAGE_SIZE]) {
         return KcallResult::Error(e.code.into());
     }
+
+    // Parse the message, which fails if its type is invalid.
+    let mut message: Message = match Message::try_from_bytes(bytes) {
+        Ok(message) => message,
+        Err(e) => {
+            let reason: &str = "invalid message";
+            error!("{reason} (pid={src_pid:?}, tid={src_tid:?}, error={e:?})");
+            return KcallResult::Error(ErrorCode::InvalidArgument.into());
+        },
+    };
 
     // Stamp the kernel-attested caller identity over whatever the sender supplied. The kernel knows
     // the authoritative (pid, tid) of the calling thread, so a sender cannot forge `source`: a
