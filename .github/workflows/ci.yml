@@ -50,6 +50,17 @@ env:
   # request that adds a crate leaves a stale Cargo.lock entry once dev moves past its base, and
   # every --locked command would fail. Dependencies stay locked.
   NANVIX_REFRESH_WORKSPACE_LOCK: "1"
+  # Make a stalled Cargo download fail and retry instead of hanging until the job times out. Cargo
+  # gives up on a request whose connection takes CARGO_HTTP_TIMEOUT seconds to open, or that
+  # transfers fewer than CARGO_HTTP_LOW_SPEED_LIMIT bytes per second for as long, and retries it up
+  # to CARGO_NET_RETRY times (default: 3), at most 10 seconds apart: a fetch that keeps stalling
+  # fails within 7 minutes. The two limits are Cargo's defaults, which healthy downloads never hit,
+  # but setting them also makes Cargo fetch git dependencies through curl, which applies them,
+  # instead of the HTTP transport of libgit2, which has no read timeout. The git CLI
+  # (CARGO_NET_GIT_FETCH_WITH_CLI) would not do: Cargo does not retry its fetches with git 2.54+.
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "30"
+  CARGO_HTTP_LOW_SPEED_LIMIT: "10"
 
 # Build-type strategy:
 #   pull_request      → debug only   (fast feedback during development)
@@ -581,6 +592,12 @@ jobs:
             cargo-${{ runner.os }}-
 
       - name: "Build & Unit Test"
+        # Time out well before the job does, so that a stalled build, such as a stalled download,
+        # fails this step and the job ends normally, with its log (a job that times out is
+        # cancelled, and its log may be lost). In recent runs, this step took at most 26.7 minutes
+        # (15.1 in 99% of them): 45 minutes leave room for slower runners, cold caches, and network
+        # retries.
+        timeout-minutes: 45
         shell: bash
         env:
           MACHINE_TYPE: ${{ matrix.machine-type }}
@@ -1093,6 +1110,11 @@ jobs:
           Write-Host "Isolated CARGO_HOME to $isolatedCargo"
 
       - name: "Build & Unit Test"
+        # Time out before the job does (see ci-build). In recent runs, this step took at most 29.1
+        # minutes (26.9 in 99% of them), and the steps before it at most 4.4: 45 minutes leave room
+        # for slower runners, cold caches, and network retries, and the job time to end before its
+        # own timeout.
+        timeout-minutes: 45
         shell: pwsh
         env:
           LOG_LEVEL: ${{ matrix.build-type == 'release' && 'error' || 'trace' }}

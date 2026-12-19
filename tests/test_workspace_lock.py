@@ -139,6 +139,32 @@ class RefreshWorkspaceLockTest(unittest.TestCase):
         self.assertFalse(self._refresh("garbage", offline_ok=False, online_ok=False))
         self.assertEqual(self.lock.read_bytes(), _STALE.encode())
 
+    def test_shows_the_output_of_an_online_refresh(self) -> None:
+        # Online, Cargo fetches the registry index and the git dependencies: so that the log shows
+        # a fetch that stalls or fails, the refresh is announced and the output of Cargo is shown.
+        kwargs: list[dict[str, object]] = []
+
+        def run(cmd: list[str], **run_kwargs: object) -> subprocess.CompletedProcess:
+            kwargs.append(run_kwargs)
+            self.lock.write_bytes(_REFRESHED.encode())
+            return subprocess.CompletedProcess(
+                cmd, 101 if "--offline" in cmd else 0, "", ""
+            )
+
+        stderr = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.dict(os.environ, {z.REFRESH_WORKSPACE_LOCK_ENV: "1"})
+            )
+            stack.enter_context(mock.patch.object(z.subprocess, "run", side_effect=run))
+            stack.enter_context(contextlib.redirect_stderr(stderr))
+            self.assertTrue(z.refresh_workspace_lock(self.plat))
+
+        self.assertEqual(len(kwargs), 2)
+        self.assertTrue(kwargs[0].get("capture_output"))
+        self.assertFalse(kwargs[1].get("capture_output"))
+        self.assertIn("Refreshing Cargo.lock online", stderr.getvalue())
+
     def test_make_does_not_run_when_the_refresh_fails(self) -> None:
         with contextlib.ExitStack() as stack:
             stack.enter_context(

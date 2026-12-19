@@ -135,6 +135,19 @@ missing from it), `z.py` restores the file and fails. Local builds do not refres
 after rebasing a new crate across a release bump, run `cargo update --workspace` (or set the same
 variable).
 
+CI bounds the build steps and the downloads of Cargo, so that a stall fails its step and the job
+ends normally, with its log (a job that reaches its own timeout is cancelled, and its log may be
+lost). The `Build & Unit Test` steps of `ci-build` and `windows-ci-build` time out after 45
+minutes, before their jobs do (after 120 and 60 minutes); the comments next to these timeouts give
+the step durations that they were sized from, so update them when the builds get slower. `ci.yml`
+and `benchmark-hosted.yml` set `CARGO_HTTP_TIMEOUT` and `CARGO_HTTP_LOW_SPEED_LIMIT` to the
+defaults of Cargo (30 seconds, 10 bytes per second) and `CARGO_NET_RETRY` to 10: Cargo retries a
+download that stalls, and gives up within about 7 minutes if it keeps stalling. Setting them also
+makes Cargo fetch git dependencies through curl, which applies them, instead of the HTTP transport
+of libgit2, which has no read timeout. Keep `CARGO_NET_GIT_FETCH_WITH_CLI` unset: Cargo does not
+retry the fetches of git 2.54 or later. When the refresh of `Cargo.lock` needs the network, `z.py`
+says so and shows the output of Cargo, so that the log shows a fetch that stalls or fails.
+
 The Linux source check, lint, verify, build, and test jobs of `ci.yml` run in the CI container
 image `ghcr.io/nanvix/ci:ubuntu-24.04`, built from `docker/ci/Dockerfile`. It preinstalls the
 system packages, the Python requirements, and the Rust toolchain that `rust-toolchain` pins, with
