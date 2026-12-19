@@ -396,6 +396,40 @@ pub fn __kcall_push_tagged_timed(
 ///
 /// # Description
 ///
+/// Pushes the `len` bytes at `buffer`, as [`__kcall_push_tagged_timed`] does. The kernel copies the
+/// bytes without interpreting them, so they may be uninitialized, such as the padding of a C
+/// structure.
+///
+/// # Safety
+///
+/// `buffer` must be valid for reads of `len` bytes until the call returns.
+///
+pub unsafe fn __kcall_push_tagged_timed_raw(
+    destination_pid: ProcessIdentifier,
+    destination_tid: ThreadIdentifier,
+    buffer: *const u8,
+    len: usize,
+    tag: RequestIdentifier,
+    timeout: Option<Duration>,
+) -> Result<(), Error> {
+    // SAFETY: the caller guarantees that `buffer` is valid for reads of `len` bytes.
+    unsafe {
+        push_raw_with_timeout(
+            destination_pid,
+            destination_tid,
+            buffer,
+            len,
+            tag,
+            SignalMaskRestore::none(),
+            Timeout::from_duration(timeout),
+            0,
+        )
+    }
+}
+
+///
+/// # Description
+///
 /// Builds the push descriptor and issues the kernel call. Shared by [`__kcall_push`] and
 /// [`__kcall_push_timed`].
 ///
@@ -695,6 +729,39 @@ pub fn __kcall_pull_tagged_restoring_signals_timed(
         SignalMaskRestore::new(restore_mask),
         Timeout::from_duration(timeout),
     )
+}
+
+///
+/// # Description
+///
+/// Pulls data into the `len` bytes at `buffer`, as [`__kcall_pull_tagged_restoring_signals_timed`]
+/// does. The kernel only writes to the buffer, so it may be uninitialized.
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `len` bytes until the call returns.
+///
+pub unsafe fn __kcall_pull_tagged_restoring_signals_timed_raw(
+    sender_pid: ProcessIdentifier,
+    sender_tid: ThreadIdentifier,
+    buffer: *mut u8,
+    len: usize,
+    tag: RequestIdentifier,
+    restore_mask: SigSet,
+    timeout: Option<Duration>,
+) -> Result<usize, Error> {
+    // SAFETY: the caller guarantees that `buffer` is valid for writes of `len` bytes.
+    unsafe {
+        pull_raw_with_timeout(
+            sender_pid,
+            sender_tid,
+            buffer,
+            len,
+            tag,
+            SignalMaskRestore::new(restore_mask),
+            Timeout::from_duration(timeout),
+        )
+    }
 }
 
 ///

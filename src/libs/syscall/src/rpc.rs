@@ -5,7 +5,10 @@
 // Imports
 //==================================================================================================
 
-use ::core::mem::MaybeUninit;
+use ::core::{
+    mem::MaybeUninit,
+    time::Duration,
+};
 use ::sys::{
     error::{
         Error,
@@ -21,6 +24,7 @@ use ::sys::{
         SigSet,
         SIG_SETMASK,
     },
+    time::SystemTime,
 };
 
 //==================================================================================================
@@ -200,6 +204,100 @@ fn recv_response_restoring_signals(
         };
         ::sys::kcall::ipc::__kcall_recv_restoring_signals(signal_mask.previous())
     })
+}
+
+/// Waits in a tagged pull from the VFS daemon for the transfer that completes the request of
+/// `token`, which the daemon may keep waiting, and returns the number of bytes that it transferred
+/// into the `len` bytes at `buffer`, which may be uninitialized.
+///
+/// `signal_mask` keeps the signals that the thread could catch blocked since the request was sent,
+/// if it still does. The pull restores the mask once the kernel registers it, so that a signal that
+/// arrives meanwhile still ends the wait, and the kernel bounds the pull until the real-time clock
+/// reaches `deadline`, if any. If a caught signal or the deadline ends the wait, `cancel` withdraws
+/// the request and reports whether the daemon withdrew it, in which case the wait fails. Otherwise
+/// the daemon completed the request, or completes it once the thread pulls again, and the transfer
+/// is taken.
+///
+/// A signal handler installed with `SA_RESTART` restarts the pull from the kernel, which keeps
+/// `deadline`.
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `len` bytes until the call returns.
+pub(crate) unsafe fn wait_parked(
+    token: &RequestToken,
+    buffer: *mut u8,
+    len: usize,
+    mut signal_mask: Option<SignalMaskGuard>,
+    initial_epoch: &mut Option<u32>,
+    deadline: Option<SystemTime>,
+    cancel: impl FnOnce() -> Result<bool, Error>,
+) -> Result<usize, Error> {
+    let outcome: Result<usize, Error> = loop {
+        let result: Result<usize, Error> = match signal_mask.take() {
+            Some(mask) => Ok(mask),
+            None => SignalMaskGuard::block_all_since(initial_epoch),
+        }
+        .and_then(|mask| {
+            let timeout: Option<Duration> = deadline.map(time_left).transpose()?;
+            // SAFETY: the caller guarantees that `buffer` is valid for writes of `len` bytes.
+            unsafe {
+                ::sys::kcall::ipc::__kcall_pull_tagged_restoring_signals_timed_raw(
+                    crate::VFS_PUSH_PULL_PID,
+                    crate::VFS_PUSH_PULL_TID,
+                    buffer,
+                    len,
+                    token.identifier(),
+                    mask.previous(),
+                    timeout,
+                )
+            }
+        });
+        match result {
+            // The wait times out once the real-time clock reaches the deadline, which the kernel
+            // clock may precede.
+            Err(error)
+                if error.code == ErrorCode::OperationTimedOut
+                    && deadline
+                        .map(time_left)
+                        .transpose()
+                        .is_ok_and(|left| left.is_some_and(|left| !left.is_zero())) =>
+            {
+                continue
+            },
+            result => break result,
+        }
+    };
+    let error: Error = match outcome {
+        Ok(count) => return Ok(count),
+        Err(error) => error,
+    };
+    if cancel()? {
+        return Err(error);
+    }
+    // The daemon completed the request, or completes it once the thread pulls.
+    loop {
+        // SAFETY: the caller guarantees that `buffer` is valid for writes of `len` bytes.
+        match unsafe {
+            ::sys::kcall::ipc::__kcall_pull_tagged_raw(
+                crate::VFS_PUSH_PULL_PID,
+                crate::VFS_PUSH_PULL_TID,
+                buffer,
+                len,
+                token.identifier(),
+            )
+        } {
+            Err(error) if error.code == ErrorCode::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+/// Returns the time left until the real-time clock reaches `deadline`, or zero if it has.
+fn time_left(deadline: SystemTime) -> Result<Duration, Error> {
+    let mut now: SystemTime = SystemTime::default();
+    ::sys::kcall::pm::__kcall_gettime(&mut now)?;
+    Ok(deadline.checked_sub(&now).unwrap_or(Duration::ZERO))
 }
 
 /// Receives correlated responses with the selected waiting policy.
