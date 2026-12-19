@@ -68,6 +68,7 @@ use ::syscall::{
                 ReceiveFromSocketResponse,
                 ReceiveSocketRequest,
                 ReceiveSocketResponse,
+                SendSocketRequest,
                 SendToSocketRequest,
                 ShutdownSocketRequest,
                 SocketCancel,
@@ -485,6 +486,52 @@ fn cancel_before_start_leaves_the_socket_alone() {
     close(&daemon, listener).expect("close the listening socket");
 }
 
+/// Tests that a `send()` or a `sendto()` that a cancellation reaches before it starts sends
+/// nothing, and is not answered, while one that completes is answered, and can no longer be
+/// cancelled.
+#[test]
+fn cancel_before_start_sends_nothing() {
+    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all()).expect("networkd");
+    let host: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a host listener");
+    let port: u16 = host.local_addr().expect("host listener address").port();
+    let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create the stream socket");
+    connect(&daemon, stream, &loopback(port)).expect("connect to the host listener");
+    let (mut peer, _): (TcpStream, _) = host.accept().expect("accept the stream socket");
+
+    // The host ignores the destination of a `sendto()` on a connected TCP socket.
+    let sends: [(u32, Message, bool); 3] = [
+        (1, SendSocketRequest::build(tid(), stream, 1, 0), true),
+        (2, SendToSocketRequest::build(tid(), stream, 0, &loopback(port)), true),
+        (3, SendSocketRequest::build(tid(), stream, 1, 0), false),
+    ];
+    for (request_id, request, cancelled) in sends {
+        let request: Message = with_id(request, request_id);
+        let source: MessageSender = request.source;
+        let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
+            .expect("the request should carry a system call message");
+        daemon.admit_request(source, &syscall_msg);
+        if cancelled {
+            assert!(cancel(&daemon, stream, request_id), "the send should be cancelled");
+        }
+        let data: [u8; 1] = [request_id as u8];
+        let answer: Option<Message> = match syscall_msg.kind() {
+            SystemCallMessageKind::SendToSocketRequest => {
+                daemon.handle_sendto(source, syscall_msg, &data)
+            },
+            _ => daemon.handle_send(source, syscall_msg, &data),
+        };
+        assert_eq!(answer.map(|answer| answer.status), (!cancelled).then_some(0));
+    }
+    assert!(!cancel(&daemon, stream, 3), "a completed send should not be cancelled");
+
+    close(&daemon, stream).expect("close the stream socket");
+    let mut received: Vec<u8> = Vec::new();
+    peer.read_to_end(&mut received)
+        .expect("the peer should see the end of the stream");
+    assert_eq!(received, [3], "the peer should receive only the byte of the completed send");
+}
+
 //==================================================================================================
 // Egress Policy
 //==================================================================================================
@@ -510,7 +557,10 @@ fn sendto(
     let source: MessageSender = request.source;
     let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
         .expect("the request should carry a system call message");
-    match daemon.handle_sendto(source, syscall_msg, data).status {
+    let response: Message = daemon
+        .handle_sendto(source, syscall_msg, data)
+        .expect("networkd should answer the request");
+    match response.status {
         0 => Ok(()),
         status => Err(ErrorCode::try_from(status).expect("the status should be an error code")),
     }
@@ -778,6 +828,7 @@ fn malformed_addresses_are_rejected() {
             .expect("the request should carry a system call message");
         let status: i32 = daemon
             .handle_sendto(sendto.source, syscall_msg, b"ping")
+            .expect("networkd should answer the request")
             .status;
         assert_eq!(ErrorCode::try_from(status).ok(), Some(expected), "sendto() with {index}");
     }

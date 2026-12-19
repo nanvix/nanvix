@@ -117,9 +117,25 @@ impl NetworkDaemon {
         let Ok(syscall_msg) = SystemCallMessage::try_from_bytes(msg.payload) else {
             return;
         };
+        self.admit_request(msg.source, &syscall_msg);
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Records the call that `syscall_msg` of `source` starts, as [`NetworkDaemon::admit`] does,
+    /// for a request that the host runtime already parsed, such as a `send()`, whose payload came
+    /// after its message.
+    ///
+    /// # Parameters
+    ///
+    /// - `source`: Identifies the calling thread.
+    /// - `syscall_msg`: The parsed system call message.
+    ///
+    pub fn admit_request(&self, source: MessageSender, syscall_msg: &SystemCallMessage) {
         if dispatch::is_cancellable_kind(&syscall_msg.kind()) {
             self.calls
-                .admit(CallKey::new(msg.source, syscall_msg.request_id()));
+                .admit(CallKey::new(source, syscall_msg.request_id()));
         }
     }
 
@@ -176,6 +192,9 @@ impl NetworkDaemon {
     /// Processes a `send()` request whose payload was delivered out-of-band via a scatter/gather
     /// push.
     ///
+    /// The host runtime must admit the request (see [`NetworkDaemon::admit_request`]) before it
+    /// hands it to a thread that runs it, so that the guest thread can cancel the call.
+    ///
     /// # Parameters
     ///
     /// - `source`: Identifies the calling thread.
@@ -184,19 +203,28 @@ impl NetworkDaemon {
     ///
     /// # Returns
     ///
-    /// The response message to send back to the guest.
+    /// The response message to send back to the guest, or `None` if the guest cancelled the call
+    /// before it sent any byte, which is then not answered.
     ///
     pub fn handle_send(
         &self,
         source: MessageSender,
         syscall_msg: SystemCallMessage,
         data: &[u8],
-    ) -> Message {
+    ) -> Option<Message> {
         let request_id: RequestIdentifier = syscall_msg.request_id();
-        let mut response: Message =
-            dispatch::dispatch_send(&self.backend, &self.endpoints, source, syscall_msg, data);
-        Self::prepare_response(source, request_id, &mut response);
-        response
+        dispatch::dispatch_send(
+            &self.backend,
+            &self.endpoints,
+            &self.calls,
+            source,
+            syscall_msg,
+            data,
+        )
+        .map(|mut response| {
+            Self::prepare_response(source, request_id, &mut response);
+            response
+        })
     }
 
     ///
@@ -204,6 +232,9 @@ impl NetworkDaemon {
     ///
     /// Processes a `sendto()` request whose datagram payload was delivered out-of-band via a
     /// scatter/gather push.
+    ///
+    /// The host runtime must admit the request (see [`NetworkDaemon::admit_request`]) before it
+    /// hands it to a thread that runs it, so that the guest thread can cancel the call.
     ///
     /// # Parameters
     ///
@@ -213,25 +244,29 @@ impl NetworkDaemon {
     ///
     /// # Returns
     ///
-    /// The response message to send back to the guest.
+    /// The response message to send back to the guest, or `None` if the guest cancelled the call
+    /// before it sent any byte, which is then not answered.
     ///
     pub fn handle_sendto(
         &self,
         source: MessageSender,
         syscall_msg: SystemCallMessage,
         data: &[u8],
-    ) -> Message {
+    ) -> Option<Message> {
         let request_id: RequestIdentifier = syscall_msg.request_id();
-        let mut response: Message = dispatch::dispatch_sendto(
+        dispatch::dispatch_sendto(
             &self.backend,
             &self.filter,
             &self.endpoints,
+            &self.calls,
             source,
             syscall_msg,
             data,
-        );
-        Self::prepare_response(source, request_id, &mut response);
-        response
+        )
+        .map(|mut response| {
+            Self::prepare_response(source, request_id, &mut response);
+            response
+        })
     }
 
     ///

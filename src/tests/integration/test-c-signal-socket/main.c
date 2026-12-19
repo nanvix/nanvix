@@ -7,8 +7,10 @@
  * Regression test for socket calls that a caught signal interrupts while they wait in networkd.
  * Without SA_RESTART, a blocking accept() or connect() must fail with EINTR promptly: the pending
  * connections stay queued for the next accept(), and an interrupted connection goes on in the
- * background. With SA_RESTART, accept() must go on waiting. The final fork() detects a response
- * left in the mailbox of the caller.
+ * background. A blocking send(), sendto() or sendmsg() must return promptly too: with EINTR if it
+ * sent nothing, and with the count that it sent otherwise, so that the peer receives exactly the
+ * bytes that the sends reported. With SA_RESTART, accept() and send() must go on waiting. The final
+ * fork() detects a response left in the mailbox of the caller.
  */
 
 #include <arpa/inet.h>
@@ -20,6 +22,8 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -40,8 +44,25 @@
 // Loopback address.
 #define LOOPBACK 0x7f000001
 
+// Size of the chunks that the main thread sends, which a send() sends in a single networkd call.
+#define CHUNK_SIZE 4096
+
+// Time after which a send that made no progress waits for room in the buffers of its connection.
+#define STALL_MS 500
+
+// Period of the bytes of a stream, a prime, so that the peer detects a lost or a repeated byte.
+#define STREAM_PERIOD 251
+
+// Time between two checks of whether the handler of a signal ran.
+#define POLL_MS 10
+
+// Time within which the handler of a signal must run.
+#define HANDLER_TIMEOUT_MS 5000
+
 static pthread_t main_thread;
-static volatile sig_atomic_t signals;
+// Number of signals whose handler ran. It is a lock-free atomic, which a handler may update, so
+// that the interrupter can wait for the handler.
+static atomic_int signals;
 
 // Thread that signals the main thread while it waits in a call.
 struct interrupter {
@@ -54,10 +75,41 @@ struct interrupter {
     int client;
 };
 
+// Sends `length` bytes of `buffer` on the socket `sockfd`, which is connected to `address`.
+typedef ssize_t (*sender_t)(int sockfd, const void *buffer, size_t length,
+                            const struct sockaddr_in *address);
+
+// Stream of bytes that the main thread sends on a loopback TCP connection, while another thread
+// signals it once a send stalls, and then receives the stream on the peer.
+struct stream {
+    int listener;
+    int client;
+    int peer;
+    // Address of the listener, to which the client is connected.
+    struct sockaddr_in address;
+    // Function with which the main thread sends.
+    sender_t sender;
+    // Bytes that the sends of the main thread reported so far.
+    atomic_long sent;
+    // Number of sends that the main thread started, and of those that returned.
+    atomic_int started;
+    atomic_int finished;
+    // Whether the main thread installed its handler with SA_RESTART, so that the send that stalls
+    // must go on waiting through two signals, instead of returning after one.
+    int restarted;
+    // Whether the thread signaled a send that stalled as the test requires.
+    atomic_int signaled;
+    // Whether the peer may receive the stream.
+    atomic_int receiving;
+    // Bytes that the peer received, or -1 if one of them was not the next byte of the stream.
+    long received;
+    pthread_t thread;
+};
+
 static void handle_signal(int signum)
 {
     (void)signum;
-    signals++;
+    atomic_fetch_add(&signals, 1);
 }
 
 static void handle_watchdog(int signum)
@@ -117,6 +169,22 @@ static int new_listener(int backlog, int *port)
     return (listener);
 }
 
+// Signals the main thread, and waits until its handler ran, so that the next signal does not merge
+// with this one while it is pending, and so that the main thread counted it before the call that it
+// targets can return. Stops waiting once `done`, if given, tells that the call returned already.
+static void signal_main_thread(atomic_int *done)
+{
+    int before = atomic_load(&signals);
+    assert(pthread_kill(main_thread, SIGUSR1) == 0);
+    for (long waited = 0; atomic_load(&signals) == before; waited += POLL_MS) {
+        if ((done != NULL) && atomic_load(done)) {
+            return;
+        }
+        assert(waited < HANDLER_TIMEOUT_MS);
+        sleep_ms(POLL_MS);
+    }
+}
+
 // Signals the main thread once, SIGNAL_INTERVAL_MS after it started its call, unless the call
 // returned, so that a signal that the call misses is not made up for by a later one. If a port is
 // given, signals it twice, SIGNAL_INTERVAL_MS apart, and then connects to the port.
@@ -129,7 +197,7 @@ static void *interrupt_main_thread(void *arg)
         if (atomic_load(&interrupter->done)) {
             return (NULL);
         }
-        assert(pthread_kill(main_thread, SIGUSR1) == 0);
+        signal_main_thread(&interrupter->done);
     }
     if (interrupter->port != 0) {
         sleep_ms(SIGNAL_INTERVAL_MS);
@@ -153,6 +221,186 @@ static void stop_interrupter(struct interrupter *interrupter)
 {
     atomic_store(&interrupter->done, 1);
     assert(pthread_join(interrupter->thread, NULL) == 0);
+}
+
+static ssize_t send_with_send(int sockfd, const void *buffer, size_t length,
+                              const struct sockaddr_in *address)
+{
+    (void)address;
+    return (send(sockfd, buffer, length, 0));
+}
+
+// Takes the path of a sendto() with an address, which the host ignores on a connected TCP socket.
+static ssize_t send_with_sendto(int sockfd, const void *buffer, size_t length,
+                                const struct sockaddr_in *address)
+{
+    return (sendto(sockfd, buffer, length, 0, (const struct sockaddr *)address, sizeof(*address)));
+}
+
+static ssize_t send_with_sendmsg(int sockfd, const void *buffer, size_t length,
+                                 const struct sockaddr_in *address)
+{
+    (void)address;
+    struct iovec iov = {
+        .iov_base = (void *)buffer,
+        .iov_len = length,
+    };
+    struct msghdr message;
+    memset(&message, 0, sizeof(message));
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    return (sendmsg(sockfd, &message, 0));
+}
+
+static unsigned char stream_byte(long offset)
+{
+    return ((unsigned char)(offset % STREAM_PERIOD));
+}
+
+// Returns the number of the send that the main thread is in once that send made no progress for
+// STALL_MS, as it then waits for room in the buffers of its connection.
+static int wait_for_stall(struct stream *stream)
+{
+    int last = 0;
+    for (;;) {
+        sleep_ms(STALL_MS);
+        int call = atomic_load(&stream->started);
+        if ((call == last) && (atomic_load(&stream->finished) < call)) {
+            return (call);
+        }
+        last = call;
+    }
+}
+
+// Signals the send `call` of the main thread, which stalled: once, or, if the main thread installed
+// its handler with SA_RESTART, twice, SIGNAL_INTERVAL_MS apart. Returns whether the send went on
+// waiting as required: with SA_RESTART, it must still wait SIGNAL_INTERVAL_MS after each handler
+// ran.
+static int signal_stalled_send(struct stream *stream, int call)
+{
+    int count = stream->restarted ? 2 : 1;
+    for (int i = 0; i < count; i++) {
+        signal_main_thread(NULL);
+        if (stream->restarted) {
+            sleep_ms(SIGNAL_INTERVAL_MS);
+            if (atomic_load(&stream->finished) >= call) {
+                return (0);
+            }
+        }
+    }
+    return (1);
+}
+
+// Signals the send of the main thread that stalls, and then receives the stream on the peer, once
+// it may, until its end. A host may accept more of the stream after a while, for example once the
+// peer advertises the room that its buffers have left, so a send that stalled may still complete
+// between two signals: the thread then signals the next send that stalls.
+static void *interrupt_stalled_sends(void *arg)
+{
+    struct stream *stream = arg;
+    for (;;) {
+        int call = wait_for_stall(stream);
+        if (signal_stalled_send(stream, call)) {
+            break;
+        }
+    }
+    atomic_store(&stream->signaled, 1);
+    while (!atomic_load(&stream->receiving)) {
+        sleep_ms(SIGNAL_INTERVAL_MS);
+    }
+
+    static unsigned char buffer[CHUNK_SIZE];
+    long received = 0;
+    int exact = 1;
+    for (;;) {
+        ssize_t count = recv(stream->peer, buffer, sizeof(buffer), 0);
+        assert(count >= 0);
+        if (count == 0) {
+            break;
+        }
+        for (ssize_t i = 0; i < count; i++) {
+            exact &= (buffer[i] == stream_byte(received + i));
+        }
+        received += count;
+    }
+    stream->received = exact ? received : -1;
+    return (NULL);
+}
+
+// Opens a stream that `sender` sends on a new loopback TCP connection, and starts the thread that
+// signals the send that stalls, and then receives the stream: at once if the main thread installed
+// its handler with SA_RESTART (`restarted`), and once the main thread sets `receiving` otherwise.
+static void open_stream(struct stream *stream, sender_t sender, int restarted)
+{
+    int port = 0;
+    stream->listener = new_listener(1, &port);
+    stream->client = socket(AF_INET, SOCK_STREAM, 0);
+    assert(stream->client >= 0);
+    assert(connect_to(stream->client, port) == 0);
+    stream->peer = accept(stream->listener, NULL, NULL);
+    assert(stream->peer >= 0);
+    struct sockaddr_in address = {
+        .sin_len = sizeof(address),
+        .sin_family = AF_INET,
+        .sin_port = htons(port),
+        .sin_addr = {.s_addr = htonl(LOOPBACK)},
+    };
+    stream->address = address;
+    stream->sender = sender;
+    atomic_store(&stream->sent, 0);
+    atomic_store(&stream->started, 0);
+    atomic_store(&stream->finished, 0);
+    stream->restarted = restarted;
+    atomic_store(&stream->signaled, 0);
+    atomic_store(&stream->receiving, restarted);
+    stream->received = 0;
+    signals = 0;
+    assert(pthread_create(&stream->thread, NULL, interrupt_stalled_sends, stream) == 0);
+}
+
+// Sends the next chunk of the stream, and returns what the send returned, with its errno in
+// `error`.
+static ssize_t send_chunk(struct stream *stream, int *error)
+{
+    static unsigned char chunk[CHUNK_SIZE];
+    long offset = atomic_load(&stream->sent);
+    for (long i = 0; i < CHUNK_SIZE; i++) {
+        chunk[i] = stream_byte(offset + i);
+    }
+    atomic_fetch_add(&stream->started, 1);
+    errno = 0;
+    ssize_t count = stream->sender(stream->client, chunk, sizeof(chunk), &stream->address);
+    *error = errno;
+    if (count > 0) {
+        atomic_fetch_add(&stream->sent, count);
+    }
+    atomic_fetch_add(&stream->finished, 1);
+    return (count);
+}
+
+// Sends the stream until a send fails, or returns after a signal, and returns what that send
+// returned, with its errno in `error`.
+static ssize_t send_until_signaled(struct stream *stream, int *error)
+{
+    for (;;) {
+        ssize_t count = send_chunk(stream, error);
+        if ((count < 0) || (signals > 0)) {
+            return (count);
+        }
+    }
+}
+
+// Ends the stream, checks that the peer received exactly the bytes that the sends reported, and
+// closes the connection.
+static void close_stream(struct stream *stream)
+{
+    atomic_store(&stream->receiving, 1);
+    assert(shutdown(stream->client, SHUT_WR) == 0);
+    assert(pthread_join(stream->thread, NULL) == 0);
+    assert(stream->received == atomic_load(&stream->sent));
+    assert(close(stream->peer) == 0);
+    assert(close(stream->client) == 0);
+    assert(close(stream->listener) == 0);
 }
 
 // An interrupted accept() fails with EINTR, and the next accept() gets the next connection.
@@ -245,6 +493,41 @@ static void test_connect_interrupted(void)
     assert(close(listener) == 0);
 }
 
+// An interrupted send fails with EINTR if it sent nothing, and returns the count that it sent
+// otherwise, which a later send goes on from: the peer receives exactly the bytes that the sends
+// reported.
+static void test_send_interrupted(sender_t sender)
+{
+    install_handler(0);
+    struct stream stream;
+    open_stream(&stream, sender, 0);
+    int error = 0;
+    ssize_t count = send_until_signaled(&stream, &error);
+    assert(signals == 1);
+    assert((count > 0) || ((count == -1) && (error == EINTR)));
+
+    atomic_store(&stream.receiving, 1);
+    assert(send_chunk(&stream, &error) > 0);
+    close_stream(&stream);
+}
+
+// With SA_RESTART, a send goes on waiting after the handlers of two signals ran, and sends
+// everything once the peer receives. Every send sends its whole chunk, also one that completes
+// between the signals, after which the next send that stalls is signaled.
+static void test_send_restarted(void)
+{
+    install_handler(SA_RESTART);
+    struct stream stream;
+    open_stream(&stream, send_with_send, 1);
+    int error = 0;
+    do {
+        ssize_t count = send_chunk(&stream, &error);
+        assert(count == CHUNK_SIZE);
+    } while (!atomic_load(&stream.signaled));
+    assert(signals >= 2);
+    close_stream(&stream);
+}
+
 int main(void)
 {
     main_thread = pthread_self();
@@ -260,6 +543,14 @@ int main(void)
     test_accept_restarted();
     alarm(WATCHDOG_SECONDS);
     test_connect_interrupted();
+    alarm(WATCHDOG_SECONDS);
+    test_send_interrupted(send_with_send);
+    alarm(WATCHDOG_SECONDS);
+    test_send_interrupted(send_with_sendto);
+    alarm(WATCHDOG_SECONDS);
+    test_send_interrupted(send_with_sendmsg);
+    alarm(WATCHDOG_SECONDS);
+    test_send_restarted();
     alarm(0);
 
     // A response left in the mailbox of the caller makes fork() fail.

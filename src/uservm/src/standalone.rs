@@ -2000,7 +2000,8 @@ async fn send_console_poll_status(
 /// # Description
 ///
 /// Handles a guest `SendSocketRequest` by consuming the subsequent push data frame and forwarding
-/// the payload to networkd on a blocking task, which sends the response back to the guest.
+/// the payload to networkd on a blocking task, which sends the response back to the guest, unless
+/// the guest cancelled the call before it sent any byte.
 ///
 /// The push data frame must always be drained, even when networking is disabled, otherwise the
 /// IKC frame stream desynchronizes and subsequent requests are misinterpreted.
@@ -2029,12 +2030,19 @@ async fn handle_send_request(
         },
     };
 
+    // Admit the call before it runs, in the order of the messages of the guest, so that a
+    // cancellation that the guest sends afterwards finds the call even if it has not started yet.
+    network_daemon.admit_request(source, &syscall_msg);
+
     // Run the (potentially blocking) backend call on its own thread so it does not stall the I/O
     // handler loop, mirroring `spawn_networking_task`.
     let vm_stdin_tx: mpsc::Sender<IkcFrame> = vm_stdin_tx.clone();
     let counters: MessageCounters = counters.clone();
     let handle = tokio::task::spawn_blocking(move || {
-        let response: Message = network_daemon.handle_send(source, syscall_msg, &data);
+        let Some(response) = network_daemon.handle_send(source, syscall_msg, &data) else {
+            debug!("standalone io_handler: send cancelled, not answered (tid={tid:?})");
+            return;
+        };
         counters.increment_io_handler_messages_sent();
         if vm_stdin_tx
             .blocking_send(IkcFrame::Message(response))
@@ -2056,7 +2064,7 @@ async fn handle_send_request(
 ///
 /// Handles a guest `SendToSocketRequest` by consuming the subsequent push data frame and
 /// forwarding the datagram to networkd on a blocking task, which sends the response back to the
-/// guest.
+/// guest, unless the guest cancelled the call before it sent any byte.
 ///
 /// The push data frame must always be drained — even when networking is disabled — otherwise the
 /// IKC frame stream desynchronizes and subsequent requests are misinterpreted.
@@ -2085,12 +2093,19 @@ async fn handle_sendto_request(
         },
     };
 
+    // Admit the call before it runs, in the order of the messages of the guest, so that a
+    // cancellation that the guest sends afterwards finds the call even if it has not started yet.
+    network_daemon.admit_request(source, &syscall_msg);
+
     // Run the (potentially blocking) backend call on its own thread so it does not stall the I/O
     // handler loop, mirroring `spawn_networking_task`.
     let vm_stdin_tx: mpsc::Sender<IkcFrame> = vm_stdin_tx.clone();
     let counters: MessageCounters = counters.clone();
     let handle = tokio::task::spawn_blocking(move || {
-        let response: Message = network_daemon.handle_sendto(source, syscall_msg, &data);
+        let Some(response) = network_daemon.handle_sendto(source, syscall_msg, &data) else {
+            debug!("standalone io_handler: sendto cancelled, not answered (tid={tid:?})");
+            return;
+        };
         counters.increment_io_handler_messages_sent();
         if vm_stdin_tx
             .blocking_send(IkcFrame::Message(response))
