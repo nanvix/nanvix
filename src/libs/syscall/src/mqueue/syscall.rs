@@ -8,7 +8,7 @@
 //! after its request, and `mq_receive()` pulls the message that the daemon pushes once it has one
 //! for it. A send that finds its queue full and a receive that finds no message wait in the daemon,
 //! as blocking pipe operations, while the thread blocks in a tagged pull, which the kernel bounds
-//! with the deadline of the call, if any, and interrupts on signals (see
+//! with the deadline of `mq_timedsend()` or `mq_timedreceive()` and interrupts on signals (see
 //! [`crate::rpc::wait_parked()`]).
 
 //==================================================================================================
@@ -47,12 +47,14 @@ use ::sys::{
     time::SystemTime,
 };
 use ::sysapi::{
+    fcntl::file_status_flags::O_NONBLOCK,
     ffi::{
         c_int,
         c_long,
         c_uint,
     },
     mqueue::{
+        mq_attr,
         mqd_t,
         MQ_MAXMSG_DEFAULT,
         MQ_MSGSIZE_DEFAULT,
@@ -129,6 +131,35 @@ pub fn mq_unlink(name: &str) -> Result<(), Error> {
     parse_response(&response, SystemCallMessageKind::MessageQueueUnlinkResponse).map(|_| ())
 }
 
+/// Returns the attributes of the message queue of `mqd`, and then sets the `O_NONBLOCK` flag of
+/// its description to the one of `flags`, if any.
+pub fn mq_attributes(mqd: mqd_t, flags: Option<c_long>) -> Result<mq_attr, Error> {
+    let (kind, expected): (SystemCallMessageKind, SystemCallMessageKind) = match flags {
+        Some(_) => (
+            SystemCallMessageKind::MessageQueueSetAttrRequest,
+            SystemCallMessageKind::MessageQueueSetAttrResponse,
+        ),
+        None => (
+            SystemCallMessageKind::MessageQueueGetAttrRequest,
+            SystemCallMessageKind::MessageQueueGetAttrResponse,
+        ),
+    };
+    let nonblock: bool = flags.is_some_and(|flags| (flags & c_long::from(O_NONBLOCK)) != 0);
+    let request: MessageQueueRequest =
+        MessageQueueRequest::new(mqd, 0, 0, if nonblock { O_NONBLOCK } else { 0 });
+    let values: [u32; 4] = call(kind, request, expected)?;
+    let [flags, max_messages, message_size, messages]: [c_long; 4] = values.map(|value| {
+        // The attributes of a queue are bounded by `MQ_MAXMSG_MAX` and `MQ_MSGSIZE_MAX`.
+        value as c_long
+    });
+    Ok(mq_attr {
+        mq_flags: flags,
+        mq_maxmsg: max_messages,
+        mq_msgsize: message_size,
+        mq_curmsgs: messages,
+    })
+}
+
 /// Sends `message` with priority `priority` on the message queue of `mqd`, waiting for room until
 /// the real-time clock reaches `deadline`, if any.
 ///
@@ -195,6 +226,9 @@ pub unsafe fn mq_send_raw(
             // submitted again, as a write (see `crate::unistd::write()`).
             Err(error)
                 if error.code == ErrorCode::OperationTimedOut
+                    && deadline
+                        .map(crate::rpc::time_left)
+                        .is_none_or(|left| left.is_ok_and(|left| !left.is_zero()))
                     && retries < MAX_DROPPED_SEND_RETRIES =>
             {
                 retries += 1;
