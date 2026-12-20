@@ -754,7 +754,15 @@ pub(crate) fn prepare_read_error(
 ) -> Option<Message> {
     match register_deferred_empty(response_context) {
         Ok(()) => Some(build_error(response_context.source_tid(), code)),
-        Err(error) if matches!(error.code, ErrorCode::NoSuchEntry | ErrorCode::NoSuchProcess) => {
+        // The caller is gone, or holds as many unpulled deferred pushes as the kernel allows, as a
+        // client that sends requests without pulling their transfers does, which must not be able
+        // to flood the log.
+        Err(error)
+            if matches!(
+                error.code,
+                ErrorCode::NoSuchEntry | ErrorCode::NoSuchProcess | ErrorCode::ResourceBusy
+            ) =>
+        {
             None
         },
         Err(error) => {

@@ -21,6 +21,7 @@
 // Imports
 //==================================================================================================
 
+use crate::parking;
 use ::alloc::{
     collections::{
         BTreeMap,
@@ -356,6 +357,9 @@ impl MessageQueueTable {
     /// - [`ErrorCode::TryAgain`]: The queue is full, and the description has `O_NONBLOCK`.
     /// - [`ErrorCode::OutOfMemory`]: The send would wait, but as many sends wait as the queue holds
     ///   messages, so that their messages take at most the room that the queue reserves.
+    /// - [`ErrorCode::ResourceBusy`]: The send would wait, but the queues hold a request of the
+    ///   thread of `sender` with its identifier, or as many requests of the thread as they may (see
+    ///   [`parking::admit()`]).
     pub fn send(
         &mut self,
         pid: ProcessIdentifier,
@@ -383,6 +387,8 @@ impl MessageQueueTable {
         if queue.senders.len() >= queue.max_messages {
             return Err(ErrorCode::OutOfMemory);
         }
+        self.admit(sender)?;
+        let queue: &mut MessageQueue = self.queues.get_mut(&id).ok_or(ErrorCode::BadFile)?;
         queue.senders.push_back(PendingMessage {
             sender,
             priority,
@@ -400,6 +406,8 @@ impl MessageQueueTable {
     /// - [`ErrorCode::MessageTooLong`]: `length` is less than the maximum size of the messages.
     /// - [`ErrorCode::TryAgain`]: The description has `O_NONBLOCK`, and the receives that already
     ///   wait take every message of the queue.
+    /// - [`ErrorCode::ResourceBusy`]: The queues hold a request of the thread of `receiver` with
+    ///   its identifier, or as many requests of the thread as they may (see [`parking::admit()`]).
     pub fn receive(
         &mut self,
         pid: ProcessIdentifier,
@@ -408,13 +416,15 @@ impl MessageQueueTable {
         receiver: MessageQueueWaiter,
     ) -> Result<u64, ErrorCode> {
         let (id, flags): (u64, c_int) = self.queue_for(pid, descriptor, O_WRONLY)?;
-        let queue: &mut MessageQueue = self.queues.get_mut(&id).ok_or(ErrorCode::BadFile)?;
+        let queue: &MessageQueue = self.queues.get(&id).ok_or(ErrorCode::BadFile)?;
         if length < queue.message_size {
             return Err(ErrorCode::MessageTooLong);
         }
         if (flags & O_NONBLOCK) != 0 && queue.count <= queue.receivers.len() {
             return Err(ErrorCode::TryAgain);
         }
+        self.admit(receiver)?;
+        let queue: &mut MessageQueue = self.queues.get_mut(&id).ok_or(ErrorCode::BadFile)?;
         queue.receivers.push_back(receiver);
         Ok(id)
     }
@@ -531,6 +541,25 @@ impl MessageQueueTable {
             queue.receivers.retain(|receiver| !dropped(receiver));
             queue.senders.retain(|pending| !dropped(&pending.sender));
         }
+    }
+
+    /// Checks whether `waiter` may wait (see [`parking::admit()`]): the sends and the receives of
+    /// its thread that wait for any queue count alike.
+    fn admit(&self, waiter: MessageQueueWaiter) -> Result<(), ErrorCode> {
+        parking::admit(
+            self.queues
+                .values()
+                .flat_map(|queue| {
+                    queue
+                        .receivers
+                        .iter()
+                        .chain(queue.senders.iter().map(|pending| &pending.sender))
+                })
+                .map(|queued| (queued.pid, queued.tid, queued.request_id)),
+            waiter.pid,
+            waiter.tid,
+            waiter.request_id,
+        )
     }
 
     /// Returns the description that `pid` has open at `descriptor`.

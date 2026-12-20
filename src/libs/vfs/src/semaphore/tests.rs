@@ -148,6 +148,38 @@ fn destroying_a_semaphore_returns_its_waiters() {
 }
 
 #[test]
+fn waits_of_a_thread_are_bounded_and_distinct() {
+    let mut table: SemaphoreTable = table_with(0);
+    assert_eq!(table.open(pid(), "other", O_CREAT, 0, 0x2000), Ok(0x2000));
+    let refused: Result<bool, ErrorCode> = Err(ErrorCode::ResourceBusy);
+
+    // The waits of a thread for every semaphore count alike.
+    let bound: u32 = parking::PARKED_PER_THREAD_MAX as u32;
+    for request_id in 1..bound {
+        let parked: SemaphoreWaiter = waiter(pid(), 20, request_id);
+        assert_eq!(table.wait(pid(), 0x1000, Some(parked)), Ok(false), "wait {request_id}");
+    }
+    assert_eq!(table.wait(pid(), 0x2000, Some(waiter(pid(), 20, bound))), Ok(false));
+    let extra: SemaphoreWaiter = waiter(pid(), 20, bound + 1);
+    assert_eq!(table.wait(pid(), 0x1000, Some(extra)), refused, "wait past bound");
+    let other: SemaphoreWaiter = waiter(pid(), 21, 1);
+    assert_eq!(table.wait(pid(), 0x1000, Some(other)), Ok(false), "another thread");
+
+    // A wait that ends makes room for another.
+    assert_eq!(table.post(pid(), 0x2000), Ok(Some(waiter(pid(), 20, bound))));
+    assert_eq!(table.wait(pid(), 0x1000, Some(extra)), Ok(false), "room was made");
+
+    // A wait with the identity of a queued one is refused.
+    assert_eq!(table.wait(pid(), 0x1000, Some(other)), refused, "duplicate wait");
+    let mut queued: Vec<SemaphoreWaiter> = (1..bound).map(|id| waiter(pid(), 20, id)).collect();
+    queued.extend([other, extra]);
+    for expected in queued {
+        assert_eq!(table.post(pid(), 0x1000), Ok(Some(expected)));
+    }
+    assert_eq!(table.post(pid(), 0x1000), Ok(None), "refused waits are not queued");
+}
+
+#[test]
 fn open_fails_once_the_namespace_is_full() {
     let mut table: SemaphoreTable = SemaphoreTable::new();
     for address in 0..SEMAPHORES_MAX as u64 {

@@ -202,7 +202,8 @@ pub(crate) fn handle_read(
 ///
 /// Cooked input already buffered in the line discipline is served without blocking. A blocking read
 /// with no cooked input is parked in `console_wait` and revived by an input-availability
-/// notification; VFSD therefore never blocks its event loop waiting for a host keystroke.
+/// notification; VFSD therefore never blocks its event loop waiting for a host keystroke. A read
+/// that the wait table refuses to park fails at once.
 pub(crate) fn handle_console_read(
     response_context: ResponseContext,
     fd: i32,
@@ -213,14 +214,17 @@ pub(crate) fn handle_console_read(
     let source_pid: ProcessIdentifier = response_context.source_pid();
     let source_tid: ThreadIdentifier = response_context.source_tid();
     if !readable {
-        console_wait.park(BlockedConsoleReader {
+        let reader: BlockedConsoleReader = BlockedConsoleReader {
             response_context,
             source_pid,
             source_tid,
             fd,
             count,
             error: Some(ErrorCode::BadFile),
-        });
+        };
+        if let Err(code) = console_wait.park(reader) {
+            return prepare_read_error(response_context, code);
+        }
         wake_console_readers(console_wait);
         service_pending_console_input(console_wait);
         return None;
@@ -234,14 +238,18 @@ pub(crate) fn handle_console_read(
         notify_terminal_access(source_pid, false);
     }
 
-    console_wait.park(BlockedConsoleReader {
+    let reader: BlockedConsoleReader = BlockedConsoleReader {
         response_context,
         source_pid,
         source_tid,
         fd,
         count,
         error: None,
-    });
+    };
+    // The caller waits in a tagged pull, so a refused read fails through a deferred empty push.
+    if let Err(code) = console_wait.park(reader) {
+        return prepare_read_error(response_context, code);
+    }
     if !service_pending_console_input(console_wait) {
         wake_console_readers(console_wait);
     }
