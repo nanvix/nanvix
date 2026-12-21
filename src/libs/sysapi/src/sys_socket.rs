@@ -18,7 +18,11 @@ use crate::ffi::{
 };
 use ::core::{
     fmt,
-    mem::size_of,
+    mem::{
+        align_of,
+        offset_of,
+        size_of,
+    },
 };
 
 #[cfg(target_pointer_width = "32")]
@@ -145,14 +149,40 @@ pub const SOMAXCONN: c_int = 128;
 /// Options for socket level.
 pub const SOL_SOCKET: c_int = 0xffff;
 
-/// Size of the padding field in a generic socket address.
-pub const _SS_PADSIZE: usize = 14;
+/// Size of a socket address storage (`sockaddr_storage`), which holds any socket address.
+pub const _SS_MAXSIZE: usize = 128;
+
+/// Size of the member that aligns a socket address storage (`sockaddr_storage`).
+pub const _SS_ALIGNSIZE: usize = 8;
+
+/// Size of the padding before the alignment member of a socket address storage.
+pub const _SS_PAD1SIZE: usize = 6;
+
+/// Size of the padding after the alignment member of a socket address storage.
+pub const _SS_PAD2SIZE: usize = 112;
+
+// The sizes above follow from the members of a socket address storage, as on FreeBSD.
+::static_assert::assert_eq!(_SS_ALIGNSIZE == size_of::<i64>());
+::static_assert::assert_eq!(
+    _SS_PAD1SIZE == _SS_ALIGNSIZE - size_of::<c_uchar>() - size_of::<sa_family_t>()
+);
+::static_assert::assert_eq!(
+    _SS_PAD2SIZE
+        == _SS_MAXSIZE
+            - size_of::<c_uchar>()
+            - size_of::<sa_family_t>()
+            - _SS_PAD1SIZE
+            - _SS_ALIGNSIZE
+);
+
+/// Size of the address data of a generic socket address (`sockaddr`).
+const SA_DATA_SIZE: usize = 14;
 
 //==================================================================================================
 // Structures
 //==================================================================================================
 
-/// A structure large enough to hold any socket address.
+/// A structure large enough to hold any socket address, and aligned for any of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[repr(C)]
 pub struct sockaddr_storage {
@@ -160,17 +190,29 @@ pub struct sockaddr_storage {
     pub ss_len: c_uchar,
     /// Address family.
     pub ss_family: sa_family_t,
-    /// Address data.
-    pub ss_data: [u8; _SS_PADSIZE],
+    /// Padding up to the alignment member.
+    pub __ss_pad1: [u8; _SS_PAD1SIZE],
+    /// Member that aligns the structure for any socket address.
+    pub __ss_align: i64,
+    /// Padding up to the size of the structure.
+    pub __ss_pad2: [u8; _SS_PAD2SIZE],
 }
 ::static_assert::assert_eq_size!(sockaddr_storage, sockaddr_storage::_SIZE);
-::static_assert::assert_eq_align!(sockaddr_storage, core::mem::align_of::<c_uchar>());
+::static_assert::assert_eq_size!(sockaddr_storage, _SS_MAXSIZE);
+::static_assert::assert_eq_align!(sockaddr_storage, align_of::<i64>());
+::static_assert::assert_eq!(offset_of!(sockaddr_storage, ss_len) == offset_of!(sockaddr, sa_len));
+::static_assert::assert_eq!(
+    offset_of!(sockaddr_storage, ss_family) == offset_of!(sockaddr, sa_family)
+);
+::static_assert::assert_eq!(offset_of!(sockaddr_storage, __ss_align) == _SS_ALIGNSIZE);
 
 impl sockaddr_storage {
     /// Size of this structure, used in static assertions.
     const _SIZE: usize = size_of::<c_uchar>() + // ss_len
         size_of::<sa_family_t>() + // ss_family
-        size_of::<[u8; _SS_PADSIZE]>(); // ss_data
+        size_of::<[u8; _SS_PAD1SIZE]>() + // __ss_pad1
+        size_of::<i64>() + // __ss_align
+        size_of::<[u8; _SS_PAD2SIZE]>(); // __ss_pad2
 }
 
 /// Describes the address of a socket.
@@ -182,17 +224,18 @@ pub struct sockaddr {
     /// Address family.
     pub sa_family: sa_family_t,
     /// Address data.
-    pub sa_data: [u8; _SS_PADSIZE],
+    pub sa_data: [u8; SA_DATA_SIZE],
 }
 ::static_assert::assert_eq_size!(sockaddr, sockaddr::_SIZE);
-::static_assert::assert_eq_size!(sockaddr, size_of::<sockaddr_storage>());
 ::static_assert::assert_eq_align!(sockaddr, core::mem::align_of::<c_uchar>());
+::static_assert::assert_eq!(size_of::<sockaddr>() <= size_of::<sockaddr_storage>());
+::static_assert::assert_eq!(align_of::<sockaddr>() <= align_of::<sockaddr_storage>());
 
 impl sockaddr {
     /// Size of this structure, used in static assertions.
     const _SIZE: usize = size_of::<c_uchar>() + // sa_len
         size_of::<sa_family_t>() + // sa_family
-        size_of::<[u8; _SS_PADSIZE]>(); // sa_data
+        size_of::<[u8; SA_DATA_SIZE]>(); // sa_data
 }
 
 impl fmt::Debug for sockaddr {

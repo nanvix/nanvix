@@ -15,7 +15,10 @@ use crate::sys_socket::{
     sa_family_t,
     sockaddr_storage,
 };
-use ::core::mem::size_of;
+use ::core::mem::{
+    align_of,
+    size_of,
+};
 
 //==================================================================================================
 // Types
@@ -210,7 +213,8 @@ pub struct sockaddr_in {
     pub sin_zero: [u8; 8],
 }
 ::static_assert::assert_eq_size!(sockaddr_in, sockaddr_in::_SIZE);
-::static_assert::assert_eq_size!(sockaddr_in, size_of::<sockaddr_storage>());
+::static_assert::assert_eq!(size_of::<sockaddr_in>() <= size_of::<sockaddr_storage>());
+::static_assert::assert_eq!(align_of::<sockaddr_in>() <= align_of::<sockaddr_storage>());
 ::static_assert::assert_eq_align!(sockaddr_in, core::mem::align_of::<in_addr_t>());
 
 impl sockaddr_in {
@@ -254,6 +258,8 @@ pub struct sockaddr_in6 {
     pub sin6_scope_id: u32,
 }
 ::static_assert::assert_eq_size!(sockaddr_in6, sockaddr_in6::_SIZE);
+::static_assert::assert_eq!(size_of::<sockaddr_in6>() <= size_of::<sockaddr_storage>());
+::static_assert::assert_eq!(align_of::<sockaddr_in6>() <= align_of::<sockaddr_storage>());
 ::static_assert::assert_eq_align!(sockaddr_in6, core::mem::align_of::<u32>());
 
 impl sockaddr_in6 {

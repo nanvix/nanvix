@@ -12,6 +12,8 @@
 #include <assert.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +55,17 @@
  * @returns Nothing. If the assertion fails, compilation will fail.
  */
 #define STATIC_ASSERT_ALIGNMENT(a, b) STATIC_ASSERT(_Alignof(a), b)
+
+/**
+ * @brief Performs a static assertion that a type fits in another one.
+ *
+ * @param a Type to assert.
+ * @param b Type that must be at least as large and as aligned as `a`.
+ *
+ * @returns Nothing. If the assertion fails, compilation will fail.
+ */
+#define STATIC_ASSERT_FITS(a, b)                                                                   \
+    STATIC_ASSERT(sizeof(a) <= sizeof(b) && _Alignof(a) <= _Alignof(b), 1)
 
 //==================================================================================================
 // Constants
@@ -98,10 +111,17 @@ int main(int argc, const char *argv[])
 
     // Sanity check size of `sockaddr_storage` structure.
     STATIC_ASSERT_SIZE(struct sockaddr_storage,
-                       sizeof(unsigned char) +        // ss_len
-                           sizeof(sa_family_t) +      // ss_family
-                           _SS_PADSIZE * sizeof(char) // __ss_pad1
+                       sizeof(unsigned char) +           // ss_len
+                           sizeof(sa_family_t) +         // ss_family
+                           _SS_PAD1SIZE * sizeof(char) + // __ss_pad1
+                           _SS_ALIGNSIZE +               // __ss_align
+                           _SS_PAD2SIZE * sizeof(char)   // __ss_pad2
     );
+    STATIC_ASSERT_SIZE(struct sockaddr_storage, _SS_MAXSIZE);
+    STATIC_ASSERT_ALIGNMENT(struct sockaddr_storage, _Alignof(int64_t));
+    STATIC_ASSERT(offsetof(struct sockaddr_storage, ss_len), offsetof(struct sockaddr, sa_len));
+    STATIC_ASSERT(offsetof(struct sockaddr_storage, ss_family),
+                  offsetof(struct sockaddr, sa_family));
 
     // Sanity check size of `sockaddr` structure.
     STATIC_ASSERT_SIZE(struct sockaddr,
@@ -109,7 +129,7 @@ int main(int argc, const char *argv[])
                            sizeof(sa_family_t) + // sa_family
                            14 * sizeof(char)     // sa_data
     );
-    STATIC_ASSERT_SIZE(struct sockaddr, sizeof(struct sockaddr_storage));
+    STATIC_ASSERT_FITS(struct sockaddr, struct sockaddr_storage);
 
     // Sanity check size of `in_addr` structure.
     STATIC_ASSERT_SIZE(struct in_addr, sizeof(in_addr_t));
@@ -122,7 +142,18 @@ int main(int argc, const char *argv[])
                            sizeof(struct in_addr) + // sin_addr
                            8 * sizeof(char)         // sin_zero
     );
-    STATIC_ASSERT_SIZE(struct sockaddr_in, sizeof(struct sockaddr_storage));
+    STATIC_ASSERT_FITS(struct sockaddr_in, struct sockaddr_storage);
+
+    // Sanity check size of `sockaddr_in6` structure.
+    STATIC_ASSERT_SIZE(struct sockaddr_in6,
+                       sizeof(uint8_t) +             // sin6_len
+                           sizeof(sa_family_t) +     // sin6_family
+                           sizeof(in_port_t) +       // sin6_port
+                           sizeof(uint32_t) +        // sin6_flowinfo
+                           sizeof(struct in6_addr) + // sin6_addr
+                           sizeof(uint32_t)          // sin6_scope_id
+    );
+    STATIC_ASSERT_FITS(struct sockaddr_in6, struct sockaddr_storage);
 
     // Sanity check size of `sockaddr_un` structure.
     STATIC_ASSERT_SIZE(struct sockaddr_un,
@@ -130,7 +161,7 @@ int main(int argc, const char *argv[])
                            sizeof(sa_family_t) +     // sun_family
                            SUNPATHLEN * sizeof(char) // sun_path
     );
-    STATIC_ASSERT_SIZE(struct sockaddr_un, sizeof(struct sockaddr_storage));
+    STATIC_ASSERT_FITS(struct sockaddr_un, struct sockaddr_storage);
 
     srand(SEED);
 
