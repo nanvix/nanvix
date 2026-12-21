@@ -384,3 +384,30 @@ fn assembler_size_boundary() {
         AssemblyStatus::Error
     );
 }
+
+/// Without `RWF_APPEND`, an append sets `O_APPEND` on the open file description for the write only:
+/// the write lands at the end of the file, whatever the position is, and leaves the position past
+/// it, and a positional write afterwards lands at its offset.
+#[cfg(target_os = "linux")]
+#[test]
+fn status_flag_append_writes_at_end_and_clears_the_flag() {
+    use std::os::fd::AsRawFd;
+
+    let tmp: ::tempfile::TempDir = ::tempfile::TempDir::new().expect("create sandbox");
+    let path: PathBuf = tmp.path().join("append.txt");
+    fs::write(&path, b"abcd").expect("create file");
+    let mut file: File = File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("open file");
+
+    assert_eq!(append_with_status_flag(&mut file, b"e").expect("append"), 1);
+    assert_eq!(file.stream_position().expect("read position"), 5);
+    // SAFETY: The descriptor of `file` is open, and `F_GETFL` takes no argument.
+    let flags: i32 = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    assert_eq!(flags & libc::O_APPEND, 0, "O_APPEND must be cleared after the write");
+    file.seek(SeekFrom::Start(0)).expect("seek to the start");
+    file.write_all(b"Z").expect("positional write");
+    assert_eq!(fs::read(&path).expect("read file"), b"Zbcde");
+}

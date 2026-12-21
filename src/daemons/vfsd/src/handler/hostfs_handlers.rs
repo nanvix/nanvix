@@ -61,6 +61,7 @@ use ::sysapi::{
             AT_FDCWD,
         },
         file_access_mode,
+        file_status_flags::O_APPEND,
     },
     sys_stat::UTIME_OMIT,
     unistd::{
@@ -982,8 +983,17 @@ pub(crate) fn handle_write_with_hostfs(
                         return Some(build_error(source_tid, fat32_to_error_code(&error)));
                     },
                 };
+                // A write through a descriptor opened with `O_APPEND` goes to the end of the file,
+                // which only hostfsd knows, so it is sent without an offset, and hostfsd appends
+                // it. The virtual offset then moves to the end of the file that it reports.
+                let request_offset: i64 = if ::vfs::fd::vfs_get_status_flags(fd) & O_APPEND != 0 {
+                    -1
+                } else {
+                    offset
+                };
                 let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
-                if hostfs::send_write_request(remote_fd, &buf[..write_len], offset, op_id).is_err()
+                if hostfs::send_write_request(remote_fd, &buf[..write_len], request_offset, op_id)
+                    .is_err()
                 {
                     return Some(build_error(source_tid, ErrorCode::IoErr));
                 }

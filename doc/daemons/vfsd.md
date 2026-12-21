@@ -416,6 +416,9 @@ by operation ID only, and their completion path asserts that the pending kind is
 Read, write, and seek requests on one remote open-file description are serialized so asynchronous
 HostFS completion cannot reorder shared-offset updates. Reads and writes use explicit positional
 requests; the local shared offset advances only after successful data delivery or write completion.
+The writes of a descriptor opened with `O_APPEND`, which its open file description records, are the
+exception: `vfsd` sends them without an offset, `hostfsd` appends them to the end of the host file,
+and the shared offset then moves to the end of the file that `hostfsd` reports.
 A completed read whose caller has not registered its pull is retained and retried with bounded
 backoff by the helper timer thread. A request that arrives while an earlier one, live or abandoned,
 is still outstanding is rejected with `OperationAlreadyInProgress`. Clients yield and retry it for

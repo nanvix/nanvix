@@ -678,8 +678,10 @@ pub fn vfs_pipe_is_last_ref(fd: c_int) -> bool {
 /// `open_flags` are the flags the caller passed to `open`. The access mode, `O_NONBLOCK`, and
 /// advisory synchronization flags are recorded in the open file description, as for a local open, so
 /// `F_GETFL` and duplicates of the descriptor observe the access the host file was opened with.
-/// `O_CLOEXEC` and `O_CLOFORK` set `FD_CLOEXEC` and `FD_CLOFORK` on the new descriptor as its slot is
-/// allocated, so no `fork` or `exec` can observe the descriptor without them.
+/// `O_APPEND` is recorded too, as vfsd sends the writes of such a descriptor without an offset, for
+/// hostfsd to append them. `O_CLOEXEC` and `O_CLOFORK` set `FD_CLOEXEC` and `FD_CLOFORK` on the new
+/// descriptor as its slot is allocated, so no `fork` or `exec` can observe the descriptor without
+/// them.
 pub fn vfs_alloc_hostfs(
     remote_fd: i32,
     is_dir: bool,
@@ -687,7 +689,7 @@ pub fn vfs_alloc_hostfs(
     open_flags: c_int,
 ) -> Result<c_int, Fat32Error> {
     let handle: VfsFileHandle = VfsFileHandle::HostFs(HostFsHandle::new(remote_fd, is_dir, path));
-    let status_flags: c_int = open_flags & OPEN_STATUS_FLAGS;
+    let status_flags: c_int = open_flags & (OPEN_STATUS_FLAGS | file_status_flags::O_APPEND);
     alloc_fd_with_flags(handle, open_fd_flags(open_flags), status_flags)
 }
 
