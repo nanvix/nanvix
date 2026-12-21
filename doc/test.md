@@ -53,8 +53,9 @@ the unit tests of the User VM on a host with KVM with the following command, whi
 ```
 
 In CI, the Build jobs run `run-unit-tests`, as they have no KVM device, and the Test Extras job runs
-`test-uservm` once per run (x86, release). On Windows, `run-unit-tests` runs all the unit tests of
-the User VM.
+`test-uservm` once per run that builds release (x86, release): in the merge queue, nightly, and on
+manual runs, but not on pull requests, which build debug only. On Windows, `run-unit-tests` runs all
+the unit tests of the User VM.
 
 ## Running System Integration Tests (MicroVM Only)
 

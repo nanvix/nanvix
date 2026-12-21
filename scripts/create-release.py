@@ -36,7 +36,9 @@ _RESET = "\033[0m"
 _PUSH_ATTEMPTS = 3
 _PUSH_BACKOFF_SECONDS = 5
 
-# Trailer of the release commit of a merge commit, which records the merge commit.
+# Trailer of the release commit of a merge commit, which records the merge commit. ci.yml recognizes
+# the release commits of merge commits by it, their subject, and their committer, and skips their
+# builds and tests (see its 'checks' job): keep them in sync.
 _RELEASE_FOR = "Release-For"
 
 # ======================================================================

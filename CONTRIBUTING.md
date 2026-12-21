@@ -143,15 +143,18 @@ Or run the full CI pipeline locally:
 ```
 
 The CI pipeline runs automatically on every pull request, in the merge queue, and on every push to
-`dev`. Pull requests that only change documentation (Markdown files other than the root
-`README.md`, or files under `doc/`) skip the build, test, and benchmark jobs.
+`dev`. Pull requests are built and tested in debug mode, and the merge queue builds and tests them
+again in release mode: a failure specific to release builds, such as one of a test that runs only
+in release builds, shows up only there. Pull requests that only change documentation (Markdown
+files other than the root `README.md`, or files under `doc/`) skip the build, test, and benchmark
+jobs.
 
 To merge, a pull request needs the `Required status check`, which summarizes the CI jobs, to pass
 both on the pull request and in the merge queue, and an approval from the
-[maintainers](https://github.com/orgs/nanvix/teams/maintainers) team. In the merge queue, the
-`Hosted Benchmarks` jobs also fail a pull request that slows down `boot-time`, `cold-start`, or
-`cold-start-uvm` by more than 10%; add the `benchmark` label to a pull request to run them on it
-(see [doc/benchmark.md](doc/benchmark.md#hosted-benchmarks-in-ci)).
+[maintainers](https://github.com/orgs/nanvix/teams/maintainers) team. The `Hosted Benchmarks` jobs,
+which fail on a change that slows down `boot-time`, `cold-start`, or `cold-start-uvm` by more than
+10%, run neither in the merge queue nor on pull requests by default: add the `benchmark` label to a
+pull request to run them on it (see [doc/benchmark.md](doc/benchmark.md#hosted-benchmarks-in-ci)).
 
 Pull requests that modify, remove or rename an existing test are labeled `review::tests-modified`
 and receive a comment that lists the changes, so that a reviewer can look at them carefully. Adding
