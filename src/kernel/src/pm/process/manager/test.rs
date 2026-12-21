@@ -1352,6 +1352,83 @@ fn test_stalled_consumer_backpressures_thread_creation_without_loss() -> bool {
 ///
 /// # Description
 ///
+/// Verifies that the kernel keeps the lifecycle records for procd once it spawned procd, and that
+/// otherwise it releases the records queued for the boot image and refuses a lifecycle owner, even
+/// if it spawned other daemons.
+///
+/// # Returns
+///
+/// `true` if the lifecycle owner is settled from the daemons that the kernel spawned, otherwise
+/// `false`.
+///
+fn test_lifecycle_owner_is_settled_by_procd_spawn() -> bool {
+    let daemons: [(&'static str, ProcessIdentifier, bool); 2] = [
+        (::config::daemons::PROCD_NAME, ProcessIdentifier::PROCD, false),
+        (::config::daemons::VFSD_NAME, ProcessIdentifier::VFSD, true),
+    ];
+    for (daemon_name, daemon_pid, ownerless) in daemons {
+        let Some(mut pm) = new_user_process_manager() else {
+            return false;
+        };
+        pm.daemon_pids.push((daemon_name, daemon_pid));
+        if let Err(error) = pm.queue_test_process_creation(creation_info()) {
+            error!("failed to queue a boot creation record (error={error:?})");
+            return false;
+        }
+        pm.settle_lifecycle_owner();
+        let queued: usize = if ownerless { 0 } else { 1 };
+        if pm.lifecycle_is_ownerless() != ownerless
+            || pm.has_pending_lifecycle() == ownerless
+            || pm.delivery.capacity_in_use() != Some(queued)
+        {
+            error!("lifecycle owner was settled incorrectly (daemon={daemon_name})");
+            return false;
+        }
+    }
+
+    true
+}
+
+///
+/// # Description
+///
+/// Verifies that thread creation is not backpressured by lifecycle records once the kernel settled
+/// that procd was not spawned: twice as many threads as the system may run at once are created and
+/// reaped, one after another, and no record is retained.
+///
+/// # Returns
+///
+/// `true` if every thread creation succeeds and no lifecycle state is retained, otherwise `false`.
+///
+fn test_thread_creation_without_procd_is_not_backpressured() -> bool {
+    let Some(mut pm) = new_user_process_manager() else {
+        return false;
+    };
+    pm.settle_lifecycle_owner();
+
+    for cycle in 0..2 * ::config::kernel::MAX_THREADS {
+        let tid: ThreadIdentifier = match create_test_thread(&mut pm) {
+            Ok(tid) => tid,
+            Err(error) => {
+                error!("thread creation failed without procd (cycle={cycle}, error={error:?})");
+                return false;
+            },
+        };
+        if !exit_and_reap_thread(&mut pm, tid, ExitStatus::ok()) {
+            return false;
+        }
+    }
+    if pm.delivery.has_lifecycle() || pm.delivery.capacity_in_use() != Some(0) {
+        error!("thread lifecycle state was retained without procd");
+        return false;
+    }
+
+    true
+}
+
+///
+/// # Description
+///
 /// Verifies creation, exact thread termination, and process termination production order.
 ///
 /// # Returns
@@ -3830,6 +3907,8 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_execv_thread_reservation_failure_rolls_back);
     passed &= run_test!(test_reap_releases_execution_capacity_before_delivery);
     passed &= run_test!(test_stalled_consumer_backpressures_thread_creation_without_loss);
+    passed &= run_test!(test_lifecycle_owner_is_settled_by_procd_spawn);
+    passed &= run_test!(test_thread_creation_without_procd_is_not_backpressured);
     passed &= run_test!(test_zombie_transitions_produce_ordered_lifecycle_records);
     passed &= run_test!(test_exec_replacement_produces_thread_termination_only);
     passed &= run_test!(test_exec_replacement_inherits_signal_mask);

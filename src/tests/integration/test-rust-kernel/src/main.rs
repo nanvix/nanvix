@@ -29,6 +29,7 @@ mod detach;
 mod direction_flag;
 mod duplicate;
 mod getppid;
+mod lifecycle;
 mod message_type;
 mod mmio_ramfs;
 mod push_interrupt;
@@ -62,6 +63,8 @@ const EXIT_CODE: i32 = 13;
 ///
 #[no_mangle]
 pub fn main() -> Result<(), Error> {
+    lifecycle::run()?;
+
     detach::run()?;
 
     duplicate::run()?;

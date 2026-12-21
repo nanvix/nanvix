@@ -925,8 +925,9 @@ image: all-nanvix
 image-clean:
 	$(RM_CMD) $(IMAGE)
 
-# Standalone tests that need only procd. The kernel-interface test owns the RAMFS MMIO region
-# directly, so vfsd must remain absent, but its thread-lifecycle stress requires a consumer.
+# Standalone tests whose image bundles only procd. The kernel-interface test owns the RAMFS MMIO
+# region directly, so vfsd must remain absent. It also runs as a bare ELF, without procd, where the
+# kernel releases lifecycle records as they commit instead of retaining them for procd.
 STANDALONE_PROCD_ONLY_TESTS := test-rust-kernel
 
 # Guest binaries that are bundled into a ramfs image rather than launched directly, so they must

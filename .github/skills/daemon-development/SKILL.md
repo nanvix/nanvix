@@ -37,7 +37,9 @@ events/messages.
   implements the runtime with kernel calls and the guest logger. The unit tests drive the core on
   the host with a runtime that records the effects.
 - Owns the kernel's scheduling events, which are process and thread lifecycle events: process
-  creation, thread termination, and process termination, delivered in production order.
+  creation, thread termination, and process termination, delivered in production order. When the
+  kernel boots without procd (for example, a program that runs as a bare ELF), it releases these
+  events as they commit, and `evctrl()` refuses to register any process for them (`ENOTSUP`).
 - Handles IPC-based process management requests, such as `waitpid()`, and drops the waits of a
   thread when its termination event arrives. The VFS daemon (`vfsd`) receives a copy of every
   thread-termination event too, and drops the requests of the terminated thread.

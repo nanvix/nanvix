@@ -4152,6 +4152,46 @@ impl ProcessManager {
     ///
     /// # Description
     ///
+    /// Settles whether a process may ever receive lifecycle records, once the kernel spawned the
+    /// processes of the boot image. Only procd claims the scheduling-event class, so if the kernel
+    /// did not spawn procd, the delivery broker becomes ownerless: it releases the records queued
+    /// for the boot image, and every later record releases its reservation as it commits.
+    /// Otherwise, nothing changes.
+    ///
+    /// # Panics
+    ///
+    /// This function panics if lifecycle delivery was disposed or its reservation accounting is
+    /// inconsistent.
+    ///
+    pub fn settle_lifecycle_owner(&mut self) {
+        let procd_spawned: bool = self
+            .daemon_pids
+            .iter()
+            .any(|(name, _)| *name == ::config::daemons::PROCD_NAME);
+        if procd_spawned {
+            return;
+        }
+        let released: usize = self.delivery.make_ownerless();
+        info!("procd was not spawned, releasing lifecycle records (released={released})");
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Reports whether the kernel ruled out a lifecycle owner, because it did not spawn procd. No
+    /// process may then own the scheduling-event class.
+    ///
+    /// # Returns
+    ///
+    /// `true` if lifecycle records release their reservations as they commit, otherwise `false`.
+    ///
+    pub fn lifecycle_is_ownerless(&self) -> bool {
+        self.delivery.is_ownerless()
+    }
+
+    ///
+    /// # Description
+    ///
     /// Requests a deferred wakeup of the lifecycle owner when records are buffered.
     ///
     pub fn request_lifecycle_wakeup(&mut self) {

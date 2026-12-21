@@ -574,12 +574,21 @@ pub(super) struct LifecycleDisposal {
 /// the creation that will produce it commits: a process reserves its creation and termination
 /// records, and every thread, including the main thread of a new process and the replacement thread
 /// of `execv()`, reserves its termination record. A creation that fails cancels its reservations. A
-/// reservation is released only when the consumer receives the record that holds it, or at terminal
-/// shutdown: joining, reaping, or harvesting a zombie reclaims execution resources but keeps its
-/// record and reservation. A stalled or absent consumer therefore makes creation fail with
-/// [`ErrorCode::OutOfMemory`] once the reservations are exhausted, without losing any record, and
-/// creation resumes as soon as deliveries release reservations. The permanent bootstrap kernel
-/// thread never terminates and reserves nothing.
+/// reservation is released only when the consumer receives the record that holds it, when the
+/// record commits without an owner (see below), or at terminal shutdown: joining, reaping, or
+/// harvesting a zombie reclaims execution resources but keeps its record and reservation. A
+/// stalled consumer therefore makes creation fail with [`ErrorCode::OutOfMemory`] once the
+/// reservations are exhausted, without losing any record, and creation resumes as soon as
+/// deliveries release reservations. The permanent bootstrap kernel thread never terminates and
+/// reserves nothing.
+///
+/// # Absent Owner
+///
+/// Only procd claims the scheduling-event class, so once the kernel spawned the boot image without
+/// procd, no process will ever receive a lifecycle record. The broker then becomes ownerless: it
+/// releases the records queued so far, as if the owner had received them, and every later record
+/// releases its reservation as it commits instead of being queued. Creation is then bounded only by
+/// the number of live processes and threads.
 ///
 /// # Thread-Exit Observer
 ///
@@ -589,8 +598,9 @@ pub(super) struct LifecycleDisposal {
 /// so it receives the termination of a thread after every message that the thread sent to it, and
 /// can reclaim the requests that the thread left pending. A thread-termination reservation is
 /// released only when both the owner and the observer received the record, so a stalled observer
-/// backpressures thread creation as a stalled owner does. The copies of an observer that terminates
-/// are discarded.
+/// backpressures thread creation as a stalled owner does. Without an owner, the observer still
+/// receives its copies, and its receipt releases the reservation. The copies of an observer that
+/// terminates are discarded.
 ///
 pub(super) struct DeliveryBroker {
     /// Sequence number to allocate to the next committed item.
@@ -606,6 +616,9 @@ pub(super) struct DeliveryBroker {
     thread_termination_reservations: LifecycleReservationPool<THREAD_TERMINATION_RESERVATIONS>,
     /// Does the lifecycle owner need a deferred wakeup attempt?
     lifecycle_wakeup_pending: bool,
+    /// Was the lifecycle owner ruled out? If so, lifecycle records release their reservations as
+    /// they commit instead of being queued.
+    ownerless: bool,
     /// Process that receives a copy of every thread-termination record, if any.
     thread_exit_observer: Option<ProcessIdentifier>,
     /// Copies of thread-termination records for the thread-exit observer, in production order.
@@ -642,6 +655,7 @@ impl DeliveryBroker {
             termination_reservations: LifecycleReservationPool::new(),
             thread_termination_reservations: LifecycleReservationPool::new(),
             lifecycle_wakeup_pending: false,
+            ownerless: false,
             thread_exit_observer: None,
             thread_exits: ThreadExitQueue::new(),
             thread_exit_wakeup_pending: false,
@@ -819,7 +833,8 @@ impl DeliveryBroker {
     ///
     /// # Description
     ///
-    /// Commits a process-creation record in the ordered delivery domain.
+    /// Commits a process-creation record in the ordered delivery domain. If the broker is
+    /// ownerless, the record releases its reservation instead of being queued.
     ///
     /// # Parameters
     ///
@@ -838,16 +853,15 @@ impl DeliveryBroker {
         assert!(!self.disposed, "lifecycle delivery used after disposal");
         let (creation_credit, termination_credit) = reservation.into_credits();
         let sequence: DeliverySequence = self.allocate_sequence();
-        self.lifecycle
-            .push_back((sequence, LifecycleNotification::Creation(info, creation_credit)));
-        self.lifecycle_wakeup_pending = true;
+        self.queue_lifecycle(sequence, LifecycleNotification::Creation(info, creation_credit));
         termination_credit
     }
 
     ///
     /// # Description
     ///
-    /// Commits a process-termination record in the ordered delivery domain.
+    /// Commits a process-termination record in the ordered delivery domain. If the broker is
+    /// ownerless, the record releases its reservation instead of being queued.
     ///
     /// # Parameters
     ///
@@ -861,16 +875,16 @@ impl DeliveryBroker {
     ) {
         assert!(!self.disposed, "lifecycle delivery used after disposal");
         let sequence: DeliverySequence = self.allocate_sequence();
-        self.lifecycle
-            .push_back((sequence, LifecycleNotification::Termination(info, credit)));
-        self.lifecycle_wakeup_pending = true;
+        self.queue_lifecycle(sequence, LifecycleNotification::Termination(info, credit));
     }
 
     ///
     /// # Description
     ///
     /// Commits a thread-termination record in the ordered delivery domain, and queues a copy for
-    /// the thread-exit observer, if one is bound.
+    /// the thread-exit observer, if one is bound. If the broker is ownerless, the original record
+    /// is not queued, and the reservation of the thread is released at once or, if the observer
+    /// has a copy, when the observer receives it.
     ///
     /// # Parameters
     ///
@@ -897,8 +911,31 @@ impl DeliveryBroker {
             });
             self.thread_exit_wakeup_pending = true;
         }
-        self.lifecycle
-            .push_back((sequence, LifecycleNotification::ThreadTermination(info, credit)));
+        self.queue_lifecycle(sequence, LifecycleNotification::ThreadTermination(info, credit));
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Queues a committed lifecycle record for the lifecycle owner. If the broker is ownerless, the
+    /// record is released at once instead, as if the owner had received it.
+    ///
+    /// # Parameters
+    ///
+    /// - `sequence`: Delivery sequence of the record.
+    /// - `notification`: Lifecycle record to queue.
+    ///
+    /// # Panics
+    ///
+    /// This function panics if the preallocated lifecycle queue is full, or if the broker is
+    /// ownerless and the reservation pool of the record is empty.
+    ///
+    fn queue_lifecycle(&mut self, sequence: DeliverySequence, notification: LifecycleNotification) {
+        if self.ownerless {
+            self.release_notification(sequence, notification);
+            return;
+        }
+        self.lifecycle.push_back((sequence, notification));
         self.lifecycle_wakeup_pending = true;
     }
 
@@ -1074,12 +1111,8 @@ impl DeliveryBroker {
         // The copies go first, so that the originals that remain queued release the reservations
         // that the copies shared with them.
         self.thread_exit_observer = None;
-        let mut undelivered_records: usize = self.discard_thread_exits();
-        while let Some((sequence, notification)) = self.lifecycle.pop_front() {
-            self.release_notification(sequence, notification);
-            undelivered_records += 1;
-        }
-        self.lifecycle_wakeup_pending = false;
+        let discarded_copies: usize = self.discard_thread_exits();
+        let undelivered_records: usize = discarded_copies + self.release_lifecycle_queue();
 
         let creation_reservations: usize = self.creation_reservations.release_all();
         let termination_reservations: usize = self.termination_reservations.release_all();
@@ -1100,6 +1133,64 @@ impl DeliveryBroker {
             undelivered_records,
             retained_reservations,
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Releases every queued lifecycle record, as if the lifecycle owner had received it.
+    ///
+    /// # Returns
+    ///
+    /// The number of released records.
+    ///
+    /// # Panics
+    ///
+    /// This function panics if lifecycle reservation accounting is inconsistent.
+    ///
+    fn release_lifecycle_queue(&mut self) -> usize {
+        let mut released: usize = 0;
+        while let Some((sequence, notification)) = self.lifecycle.pop_front() {
+            self.release_notification(sequence, notification);
+            released += 1;
+        }
+        self.lifecycle_wakeup_pending = false;
+        released
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Rules out the lifecycle owner for good, making the broker ownerless: the records queued so
+    /// far are released, as if the owner had received them, and every later record releases its
+    /// reservation as it commits. Copies for the thread-exit observer stay queued.
+    ///
+    /// # Returns
+    ///
+    /// The number of queued records that were released.
+    ///
+    /// # Panics
+    ///
+    /// This function panics if lifecycle delivery was already disposed or if lifecycle reservation
+    /// accounting is inconsistent.
+    ///
+    pub(super) fn make_ownerless(&mut self) -> usize {
+        assert!(!self.disposed, "lifecycle delivery used after disposal");
+        self.ownerless = true;
+        self.release_lifecycle_queue()
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Reports whether the lifecycle owner was ruled out.
+    ///
+    /// # Returns
+    ///
+    /// `true` if lifecycle records release their reservations as they commit, otherwise `false`.
+    ///
+    pub(super) fn is_ownerless(&self) -> bool {
+        self.ownerless
     }
 
     ///

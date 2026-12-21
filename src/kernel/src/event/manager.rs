@@ -1456,6 +1456,13 @@ impl EventManager {
                 true
             },
             Event::Scheduling(scheduling_event) => {
+                // Without procd, the kernel releases lifecycle records as they commit, so no
+                // process may own the scheduling events.
+                if matches!(req, EventCtrlRequest::Register) && pm.lifecycle_is_ownerless() {
+                    let reason: &str = "scheduling events are not supported without procd";
+                    error!("{:?} (req={:?})", reason, req);
+                    return Err(Error::new(ErrorCode::OperationNotSupported, reason));
+                }
                 let newly_acquired: bool = em.try_borrow_mut()?.do_evctrl_scheduling(
                     pm,
                     Some(pid),
