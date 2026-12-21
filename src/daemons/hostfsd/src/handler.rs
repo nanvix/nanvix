@@ -53,7 +53,6 @@ use ::sysapi::{
             O_NOFOLLOW,
             O_TRUNC,
         },
-        file_status_flags::O_APPEND,
     },
     unistd::file_seek::{
         SEEK_CUR,
@@ -251,8 +250,9 @@ fn open_regular_file(lookup: &mut Lookup<'_>, mode: u32, flags: i32) -> io::Resu
     let exclusive: bool = (flags & O_EXCL) != 0;
     let truncate: bool = (flags & O_TRUNC) != 0;
 
-    // The host file is never in append mode, so that positional writes honor their offset: the
-    // writes of an `O_APPEND` descriptor append one by one instead (see `append()`).
+    // The host file is never in append mode, so that positional writes honor their offset: vfsd
+    // sends the writes of an `O_APPEND` descriptor without an offset, and they append one by one
+    // instead (see `append()`).
     let mut options: OpenOptions = OpenOptions::new();
     configure_open_flags(&mut options, flags, false);
     options.read(read_only || read_write);
@@ -290,12 +290,6 @@ fn open_regular_file(lookup: &mut Lookup<'_>, mode: u32, flags: i32) -> io::Resu
             Err(error) => return Err(error),
         }
     }
-}
-
-/// Tells whether the writes of a descriptor opened with `flags` append, that is, whether it was
-/// opened for writing with `O_APPEND`.
-fn appends(flags: i32) -> bool {
-    flags & O_APPEND != 0 && matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR)
 }
 
 /// Writes `data` at the end of `file`, as a write through a descriptor opened with `O_APPEND` does,
@@ -909,8 +903,7 @@ impl HostFsHandler {
         }
 
         let entry: FdEntry =
-            FdEntry::new(Some(file), is_dir, execute_only, mount, self.access(mount))
-                .with_append(appends(flags));
+            FdEntry::new(Some(file), is_dir, execute_only, mount, self.access(mount));
         self.answer_open(entry.with_nodes(nodes), response);
     }
 
@@ -2028,8 +2021,7 @@ impl HostFsHandler {
         }
 
         let entry: FdEntry =
-            FdEntry::new(Some(file), is_dir, execute_only, mount, self.access(mount))
-                .with_append(appends(flags));
+            FdEntry::new(Some(file), is_dir, execute_only, mount, self.access(mount));
         self.answer_open(entry.with_nodes(nodes), response);
     }
 
@@ -2162,7 +2154,6 @@ impl HostFsHandler {
         } else {
             None
         };
-        let append_mode: bool = entry.append;
         let file: &mut File = match (rejection, entry.file.as_mut()) {
             (None, Some(file)) => file,
             (rejection, _) => {
@@ -2196,12 +2187,12 @@ impl HostFsHandler {
 
         let write_count: usize = (req.data_len as usize).min(MAX_INLINE_WRITE_DATA);
         let data: &[u8] = &req.data[..write_count];
-        // A write without an offset through an `O_APPEND` descriptor appends, wherever the file
-        // position is, and a positional one writes at its offset, as POSIX requires.
-        let result: io::Result<usize> = if append_mode && saved_pos.is_none() {
-            append(file, data)
-        } else {
-            file.write(data)
+        // A write without an offset appends, wherever the file position is: vfsd sends the writes
+        // of a descriptor with `O_APPEND` that way, and every other write at its offset, which a
+        // positional write keeps, as POSIX requires.
+        let result: io::Result<usize> = match saved_pos {
+            None => append(file, data),
+            Some(_) => file.write(data),
         };
         let resulting_offset: i64 = file
             .stream_position()

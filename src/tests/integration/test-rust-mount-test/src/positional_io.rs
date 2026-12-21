@@ -5,7 +5,8 @@
 //! offset, also across several requests and past the end of the file, leave the file offset
 //! unchanged, fail with `EBADF` on descriptors whose access mode does not permit them, and
 //! `pread()` of a directory fails with `EISDIR`. Through a descriptor opened with `O_APPEND`,
-//! `pwrite()` writes at its offset too, while `write()` appends wherever the file offset is.
+//! `pwrite()` writes at its offset too, while `write()` appends wherever the file offset is, and
+//! `F_SETFL` sets and clears `O_APPEND`.
 
 use ::sys::error::{
     Error,
@@ -21,6 +22,10 @@ use ::sysapi::{
             O_RDONLY,
             O_RDWR,
             O_WRONLY,
+        },
+        file_control_request::{
+            F_GETFL,
+            F_SETFL,
         },
         file_creation_flags::{
             O_CREAT,
@@ -85,6 +90,7 @@ pub fn test() -> Result<(), Error> {
     test_scratch_file()?;
     test_access_modes()?;
     test_append_descriptor()?;
+    test_append_flag_changes()?;
     ::syslog::info!(
         "mount-test: [PASS] pread() and pwrite() use their offset, not the file offset"
     );
@@ -196,6 +202,28 @@ fn test_append_descriptor() -> Result<(), Error> {
     check(unistd::write(fd, b"xy")? == 2, "write() after O_TRUNC | O_APPEND")?;
     let count: usize = unistd::pread(fd, &mut contents, 0)? as usize;
     check(contents[..count] == *b"xy", "contents after O_TRUNC | O_APPEND")?;
+    unistd::close(fd)?;
+    unistd::unlink(PATH)
+}
+
+/// Checks that `F_SETFL` sets `O_APPEND` on a descriptor opened without it, which `F_GETFL` then
+/// reports, and that `write()` appends until `F_SETFL` clears it again.
+fn test_append_flag_changes() -> Result<(), Error> {
+    let fd: c_int = fcntl::open(PATH, O_RDWR | O_CREAT | O_TRUNC, FILE_MODE)?;
+    check(unistd::write(fd, b"ab")? == 2, "write() of the scratch file")?;
+    fcntl::fcntl(fd, F_SETFL, Some(O_APPEND))?;
+    check(fcntl::fcntl(fd, F_GETFL, None)? & O_APPEND != 0, "F_GETFL after F_SETFL(O_APPEND)")?;
+    unistd::lseek(fd, 0, SEEK_SET)?;
+    check(unistd::write(fd, b"c")? == 1, "write() after F_SETFL(O_APPEND)")?;
+    check(unistd::lseek(fd, 0, SEEK_CUR)? == 3, "file offset after an append")?;
+
+    fcntl::fcntl(fd, F_SETFL, Some(0))?;
+    check(fcntl::fcntl(fd, F_GETFL, None)? & O_APPEND == 0, "F_GETFL after F_SETFL(0)")?;
+    unistd::lseek(fd, 0, SEEK_SET)?;
+    check(unistd::write(fd, b"X")? == 1, "write() after F_SETFL(0)")?;
+    let mut contents: [u8; 8] = [0u8; 8];
+    let count: usize = unistd::pread(fd, &mut contents, 0)? as usize;
+    check(contents[..count] == *b"Xbc", "contents after F_SETFL changes")?;
     unistd::close(fd)?;
     unistd::unlink(PATH)
 }

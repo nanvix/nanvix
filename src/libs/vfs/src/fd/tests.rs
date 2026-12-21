@@ -2274,7 +2274,7 @@ fn hostfs_descriptor_records_open_status_flags() {
 
 /// Tests that a host-backed descriptor records `O_APPEND`, which vfsd consults to send its writes
 /// without an offset for hostfsd to append them, that its duplicates share it, and that `F_SETFL`
-/// keeps it.
+/// sets and clears it.
 #[test]
 fn hostfs_descriptor_records_append() {
     let _guard = FORK_TEST_GUARD.lock();
@@ -2286,9 +2286,131 @@ fn hostfs_descriptor_records_append() {
     let duplicate: c_int = vfs_dup(fd).expect("dup hostfs descriptor");
     assert_eq!(vfs_get_status_flags(duplicate), flags);
     vfs_fcntl(fd, file_control_request::F_SETFL, file_status_flags::O_NONBLOCK).expect("F_SETFL");
-    let expected: c_int = flags | file_status_flags::O_NONBLOCK;
+    let expected: c_int = file_access_mode::O_RDWR | file_status_flags::O_NONBLOCK;
     assert_eq!(vfs_fcntl(duplicate, file_control_request::F_GETFL, 0), Ok(expected));
+    vfs_fcntl(fd, file_control_request::F_SETFL, file_status_flags::O_APPEND).expect("F_SETFL");
+    assert_eq!(vfs_fcntl(duplicate, file_control_request::F_GETFL, 0), Ok(flags));
 
+    forget_processes(&[pid]);
+}
+
+/// Tests that each `write()` through a descriptor of a local file whose open file description has
+/// `O_APPEND` appends, whatever its offset, also through a duplicate, starting after the bytes that
+/// the file held when it was opened, and leaves the offset at the end of the file, while `pwrite()`
+/// writes at its offset and leaves the file offset unchanged.
+#[test]
+fn append_writes_at_end_of_file() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7437);
+    set_current_process(pid);
+    let mount: &str = "/append";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+
+    let creation: c_int = file_access_mode::O_WRONLY | file_creation_flags::O_CREAT;
+    let fd: c_int = vfs_open("/append/log", creation).expect("create the file");
+    assert_eq!(vfs_write(fd, b"abcd"), Ok(4));
+    vfs_close(fd).expect("close the file");
+
+    // The first write appends after the bytes of the file, rather than at offset 0.
+    let flags: c_int = file_access_mode::O_RDWR | file_status_flags::O_APPEND;
+    let fd: c_int = vfs_open("/append/log", flags).expect("open the file to append");
+    assert_eq!(vfs_write(fd, b"ef"), Ok(2));
+    assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_CUR), Ok(6), "offset after the first append");
+    assert_eq!(vfs_fcntl(fd, file_control_request::F_GETFL, 0), Ok(flags));
+
+    // A duplicate shares the open file description, and appends wherever the offset is.
+    let duplicate: c_int = vfs_dup(fd).expect("dup the descriptor");
+    assert_eq!(vfs_lseek(duplicate, 0, file_seek::SEEK_SET), Ok(0));
+    assert_eq!(vfs_write(duplicate, b"g"), Ok(1));
+    assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_CUR), Ok(7), "the duplicate appended");
+
+    // A positional write lands at its offset, and the next write still appends.
+    assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_SET), Ok(0));
+    assert_eq!(vfs_pwrite(fd, b"X", 1), Ok(1));
+    assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_CUR), Ok(0), "pwrite() keeps the offset");
+    assert_eq!(vfs_write(duplicate, b"h"), Ok(1));
+    let mut contents: [u8; 16] = [0; 16];
+    assert_eq!(vfs_pread(fd, &mut contents, 0), Ok(8));
+    assert_eq!(&contents[..8], b"aXcdefgh");
+
+    for fd in [duplicate, fd] {
+        vfs_close(fd).expect("close descriptor");
+    }
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
+/// Tests that `F_SETFL` sets and clears `O_APPEND` on the open file description of a local file,
+/// which `F_GETFL` then reports, and that writes append only while it is set.
+#[test]
+fn setfl_sets_and_clears_append() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7438);
+    set_current_process(pid);
+    let mount: &str = "/setfl-append";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+
+    let flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let fd: c_int = vfs_open("/setfl-append/file", flags).expect("create the file");
+    let duplicate: c_int = vfs_dup(fd).expect("dup the descriptor");
+    assert_eq!(vfs_write(fd, b"ab"), Ok(2));
+    vfs_fcntl(fd, file_control_request::F_SETFL, file_status_flags::O_APPEND).expect("set");
+    let appending: c_int = file_access_mode::O_RDWR | file_status_flags::O_APPEND;
+    assert_eq!(vfs_fcntl(duplicate, file_control_request::F_GETFL, 0), Ok(appending));
+    assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_SET), Ok(0));
+    assert_eq!(vfs_write(duplicate, b"c"), Ok(1));
+    assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_CUR), Ok(3), "the write appended");
+
+    vfs_fcntl(duplicate, file_control_request::F_SETFL, 0).expect("clear");
+    assert_eq!(vfs_fcntl(fd, file_control_request::F_GETFL, 0), Ok(file_access_mode::O_RDWR));
+    assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_SET), Ok(0));
+    assert_eq!(vfs_write(fd, b"X"), Ok(1));
+    let mut contents: [u8; 8] = [0; 8];
+    assert_eq!(vfs_pread(fd, &mut contents, 0), Ok(3));
+    assert_eq!(&contents[..3], b"Xbc", "the write after F_SETFL(0) lands at the offset");
+
+    for fd in [duplicate, fd] {
+        vfs_close(fd).expect("close descriptor");
+    }
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
+/// Tests that a write that fails through a descriptor whose open file description has `O_APPEND`,
+/// as one that is not open for writing, leaves the offset of the description where it was, also
+/// through a duplicate, so that both still read the file from there.
+#[test]
+fn failed_append_keeps_offset() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x743c);
+    set_current_process(pid);
+    let mount: &str = "/append-failure";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+
+    let creation: c_int = file_access_mode::O_WRONLY | file_creation_flags::O_CREAT;
+    let fd: c_int = vfs_open("/append-failure/file", creation).expect("create the file");
+    assert_eq!(vfs_write(fd, b"abcd"), Ok(4));
+    vfs_close(fd).expect("close the file");
+
+    let flags: c_int = file_access_mode::O_RDONLY | file_status_flags::O_APPEND;
+    let fd: c_int = vfs_open("/append-failure/file", flags).expect("open the file to read");
+    let duplicate: c_int = vfs_dup(fd).expect("dup the descriptor");
+    assert!(vfs_write(fd, b"x").is_err(), "the descriptor is not open for writing");
+    assert_eq!(vfs_lseek(duplicate, 0, file_seek::SEEK_CUR), Ok(0), "offset after a failed write");
+    let mut contents: [u8; 8] = [0; 8];
+    assert_eq!(vfs_read(duplicate, &mut contents[..2]), Ok(2));
+    assert!(vfs_write(duplicate, b"x").is_err(), "the duplicate is not open for writing");
+    assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_CUR), Ok(2), "offset after another failed write");
+    assert_eq!(vfs_read(fd, &mut contents[2..]), Ok(2));
+    assert_eq!(&contents[..4], b"abcd", "the file should be unchanged");
+
+    for fd in [duplicate, fd] {
+        vfs_close(fd).expect("close descriptor");
+    }
+    crate::state::unmount(mount).expect("unmount filesystem");
     forget_processes(&[pid]);
 }
 

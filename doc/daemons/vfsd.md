@@ -331,6 +331,17 @@ An `openat` with `O_CLOEXEC` sets `FD_CLOEXEC` on the new descriptor, and one wi
 `FD_CLOFORK`, whatever the file, including a HostFS file once `hostfsd` opened it. `vfsd` creates
 the slot with these flags in place, so no fork or exec can observe the descriptor without them.
 
+The open file description of a file records the status flags `O_APPEND`, `O_NONBLOCK`, and `O_SYNC`
+that `openat` was given, which `F_GETFL` reports, and of which `F_SETFL` sets and clears `O_APPEND`
+and `O_NONBLOCK`. Each `write` through a description with `O_APPEND` writes at the end of the file,
+so that it appends, wherever the offset was, and moves the offset to the end of the write only once
+it succeeds: `vfsd` serves one request at a time, so no other write comes in between. A `pwrite`
+writes at its offset either way. On a HostFS file, `hostfsd` performs the append (see
+[HostFS Protocol](#hostfs-protocol)). On a RAMFS file, the end of the file is the one that the
+description knows, which its duplicates, and the descriptors that children inherit, share:
+descriptors opened separately on one file do not see each other's writes yet, so their appends may
+overwrite each other (see [#3757](https://github.com/nanvix/nanvix/issues/3757)).
+
 A `PipeRequest` carries the per-descriptor flags (`FD_CLOEXEC` and `FD_CLOFORK`) of both new
 descriptors and the open file status flags (`O_NONBLOCK`) of both new open file descriptions, which
 libposix derives from the `O_CLOEXEC`, `O_CLOFORK`, and `O_NONBLOCK` flags of `pipe2()`. A
@@ -416,9 +427,9 @@ by operation ID only, and their completion path asserts that the pending kind is
 Read, write, and seek requests on one remote open-file description are serialized so asynchronous
 HostFS completion cannot reorder shared-offset updates. Reads and writes use explicit positional
 requests; the local shared offset advances only after successful data delivery or write completion.
-The writes of a descriptor opened with `O_APPEND`, which its open file description records, are the
-exception: `vfsd` sends them without an offset, `hostfsd` appends them to the end of the host file,
-and the shared offset then moves to the end of the file that `hostfsd` reports.
+The writes of a descriptor whose open file description has `O_APPEND`, which `openat` or `F_SETFL`
+set, are the exception: `vfsd` sends them without an offset, `hostfsd` appends them to the end of
+the host file, and the shared offset then moves to the end of the file that `hostfsd` reports.
 A completed read whose caller has not registered its pull is retained and retried with bounded
 backoff by the helper timer thread. A request that arrives while an earlier one, live or abandoned,
 is still outstanding is rejected with `OperationAlreadyInProgress`. Clients yield and retry it for
