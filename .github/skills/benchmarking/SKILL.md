@@ -111,15 +111,18 @@ Source code for benchmark programs:
 
 ## Analyzing Results
 
-Benchmark results are visualized via the static site at `www/bench/`. To serve it locally:
+Benchmark results are visualized via the static site at `www/bench/`, published at
+<https://nanvix.github.io/nanvix/>. It shows the hosted trends first (see Hosted A/B Benchmarks in
+CI), then the frozen bare-metal archives under `www/bench/data/*-baremetal`. The hosted trends live
+on the `bench-data` branch: to serve them locally, extract them next to the archives first:
 
 ```bash
+git fetch origin bench-data
+git archive FETCH_HEAD | tar -x -C www/bench/data
 python3 -m http.server -d www/bench 8000
 ```
 
-By default the static site browses the data associated with the current platform's persisted benchmarks (at www/bench/data).
-
-To generate a configurable URL:
+To generate a configurable URL for an archive:
 
 ```bash
 python3 scripts/benchmark.py ci-url
@@ -150,16 +153,20 @@ The `Hosted Benchmarks` workflow (`.github/workflows/benchmark-hosted.yml`) runs
 on GitHub-hosted runners, under KVM on Linux and WHP on Windows, for `boot-time`, `cold-start`, and
 `cold-start-uvm` (`ab` does not compare `density`, nor the other benchmarks that report tables),
 and fails if `ab-gate` finds a regression above 10%. `ci.yml` runs it as its `Hosted Benchmarks`
-job on every push to `dev` (once per merge: the release commit that follows each merge commit),
-nightly, and on manual runs, where it compares a build with itself (A/A), which fails only if the
-runners are too noisy for the threshold. It runs neither in the merge queue nor on pull requests,
-and `Required status check` does not need it. Pull requests run it only on demand, with the
-`benchmark` label (A/B against the merge base with `dev`): add the label to check a change that may
-slow down the boot or the cold start before it merges. Each job summary shows, per benchmark, the
-ratio of the medians of head over base with its 95% confidence interval, and the verdict of
-`ab-gate`; in an A/A comparison, the ratios measure the noise of the runner. The
+job on every push to `dev` (once per merge: the release commit that follows each merge commit) and
+on manual runs, where it compares a build with itself (A/A), which fails only if the runners are
+too noisy for the threshold. Nightly, it compares the tip of `dev` with the anchor of the hosted
+trends (`TREND_ANCHOR` in `benchmark-hosted.yml`) without failing on a regression, and its
+`Persist Trends` job appends the comparison to the histories on the `bench-data` branch
+(`scripts/benchmark.py ab-persist`), which the benchmark site shows. It runs neither in the merge
+queue nor on pull requests, and `Required status check` does not need it. Pull requests run it
+only on demand, with the `benchmark` label (A/B against the merge base with `dev`): add the label
+to check a change that may slow down the boot or the cold start before it merges. Each job summary
+shows, per benchmark, the ratio of the medians of head over base with its 95% confidence interval,
+and the verdict of `ab-gate`; in an A/A comparison, the ratios measure the noise of the runner. The
 `benchmark-hosted-linux` and `benchmark-hosted-windows` artifacts hold the CSVs. See the Hosted
-Benchmarks in CI section of `doc/benchmark.md`, which also explains how the threshold was chosen.
+Benchmarks in CI section of `doc/benchmark.md`, which also explains how the threshold was chosen,
+and its Hosted Trends section.
 
 ```bash
 # Compare a branch with its merge base with dev, without a pull request.

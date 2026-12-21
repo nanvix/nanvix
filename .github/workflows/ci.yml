@@ -1303,10 +1303,12 @@ jobs:
 
   # Compare base and head side by side on GitHub-hosted runners, and fail on a performance
   # regression (benchmark-hosted.yml, see the Hosted Benchmarks section of doc/benchmark.md). Pushes
-  # to dev, nightly runs, and manual runs compare a build with itself (A/A), which fails only if the
-  # runners become too noisy for the gate. Pull requests compare only on demand, with the benchmark
-  # label, which triggers benchmark-hosted.yml directly. The merge queue does not compare, to spare
-  # runners, so Required status check does not need this job.
+  # to dev and manual runs compare a build with itself (A/A), which fails only if the runners become
+  # too noisy for the gate. Nightly runs compare the tip of dev with the anchor of the hosted
+  # trends, and append the comparison to them without failing on a regression. Pull requests
+  # compare only on demand, with the benchmark label, which triggers benchmark-hosted.yml directly.
+  # The merge queue does not compare, to spare runners, so Required status check does not need
+  # this job.
   #
   # Pushes to dev compare once per merge: the release commit that follows each merge commit is
   # compared without the source checks, which the pushes of both commits skip, as the merge queue
@@ -1335,9 +1337,11 @@ jobs:
       )
     uses: ./.github/workflows/benchmark-hosted.yml
     permissions:
-      contents: read
+      # Let the nightly run push the hosted trends to the bench-data branch (persist-trends).
+      contents: write
       packages: read
-      # Let the sccache GHA backend persist compilations across runs (see ci-build).
+      # Let the sccache GHA backend persist compilations across runs (see ci-build), and the
+      # nightly run deploy the benchmark site.
       actions: write
 
   # ==========================================================================================

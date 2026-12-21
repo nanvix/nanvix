@@ -8,6 +8,7 @@
 import argparse
 import base64
 import csv
+import datetime
 import io
 import itertools
 import json
@@ -148,6 +149,21 @@ AB_SUMMARY_COLUMNS = [
     "confidence",
     "resamples",
     "seed",
+]
+
+# History of the ratios of a runner's A/B comparisons with the anchor of the hosted trends (see the
+# ab-persist command), per machine type and architecture.
+AB_TREND_FILENAME_PREFIX = "nanvix_bench_ab_trend"
+AB_TREND_COLUMNS = [
+    "date",
+    "commit",
+    "anchor",
+    "benchmark",
+    "anchor_median",
+    "head_median",
+    "ratio",
+    "ci_low",
+    "ci_high",
 ]
 
 # ======================================================================
@@ -1059,6 +1075,107 @@ def ab_gate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _append_history_rows(
+    path: pathlib.Path, columns: list[str], rows: list[list[str]], key: list[int]
+) -> int:
+    """
+    Append rows to a history CSV, creating it with its header if needed.
+
+    A row is not appended if the history already has a row with the same values in the ``key``
+    columns (indices), so that appending the results of a run again (for example, when its job is
+    re-run) changes nothing.
+
+    # Returns
+
+    The number of rows appended.
+    """
+    keys = set()
+    if path.exists():
+        with open(path, "r", newline="") as fh:
+            reader = csv.reader(fh)
+            header = next(reader, None)
+            if header != columns:
+                raise ValueError(f"Unexpected header in {path}: {header}")
+            keys = {tuple(row[i] for i in key) for row in reader if row}
+    new_rows = [row for row in rows if tuple(row[i] for i in key) not in keys]
+    if new_rows:
+        is_new = not path.exists()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", newline="") as fh:
+            writer = csv.writer(fh, lineterminator="\n")
+            if is_new:
+                writer.writerow(columns)
+            writer.writerows(new_rows)
+    return len(new_rows)
+
+
+def ab_persist(args: argparse.Namespace) -> None:
+    """
+    Append an A/B comparison of a commit (head) with the anchor of the hosted trends (base) to the
+    histories of a runner.
+
+    For each benchmark of the summary, it appends to the history of the benchmark the medians over
+    the rounds of the p50, p95, and p99 of the head (a ``commit,p50,p95,p99`` row, the format of
+    the bare-metal histories), and to the trend history of the runner the ratio of the p50 medians
+    (head over anchor), with its confidence interval. A commit already in a history is not appended
+    to it again.
+
+    # Parameters
+
+    - ``args``: Parsed command-line arguments with summary, rounds, commit, anchor, date,
+      target_dir, machine_type, and arch.
+    """
+    with open(args.summary, "r", newline="") as fh:
+        summary = [row for row in csv.DictReader(fh) if row["metric"] == GATED_METRIC]
+    if not summary:
+        print(f"ERROR: no {GATED_METRIC} comparison in {args.summary}")
+        raise ValueError("Empty summary")
+
+    head_values: dict[str, dict[str, list[float]]] = {}
+    with open(args.rounds, "r", newline="") as fh:
+        for row in csv.DictReader(fh):
+            if row["side"] == AB_HEAD:
+                values = head_values.setdefault(
+                    row["benchmark"], {p: [] for p in PERCENTILES}
+                )
+                for p in PERCENTILES:
+                    values[p].append(float(row[p]))
+
+    date = args.date or datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    target_dir = pathlib.Path(args.target_dir)
+    trend_rows = []
+    for row in summary:
+        benchmark = row["benchmark"]
+        if benchmark not in head_values:
+            print(f"ERROR: no round of the head for '{benchmark}' in {args.rounds}")
+            raise ValueError("Missing rounds")
+        medians = [
+            round(statistics.median(head_values[benchmark][p])) for p in PERCENTILES
+        ]
+        history = target_dir / gen_filename_for_benchmark(
+            benchmark, args.machine_type, args.arch
+        )
+        appended = _append_history_rows(
+            history,
+            ["commit"] + PERCENTILES,
+            [[args.commit] + [str(m) for m in medians]],
+            [0],
+        )
+        print(f"[AB] {benchmark}: appended {appended} row(s) to {history}")
+        trend_rows.append(
+            [date, args.commit, args.anchor, benchmark]
+            + [f"{float(row[c]):.1f}" for c in ("base_median", "head_median")]
+            + [f"{float(row[c]):.4f}" for c in ("ratio", "ci_low", "ci_high")]
+        )
+
+    trend = (
+        target_dir / f"{AB_TREND_FILENAME_PREFIX}_{args.machine_type}_{args.arch}.csv"
+    )
+    # A row of the trend is identified by its commit and benchmark, whatever its date.
+    appended = _append_history_rows(trend, AB_TREND_COLUMNS, trend_rows, [1, 3])
+    print(f"[AB] Appended {appended} row(s) to {trend}")
+
+
 def persist_results(args: argparse.Namespace) -> None:
     """
     Append current run results to history CSVs in the target directory.
@@ -1490,6 +1607,50 @@ if __name__ == "__main__":
         ),
     )
     ab_gate_parser.set_defaults(func=ab_gate)
+
+    # Command-line arguments for the ab-persist command.
+    ab_persist_parser = sub_parser.add_parser(
+        "ab-persist",
+        help=(
+            "Append an A/B comparison of a commit with the anchor of the hosted trends to the "
+            "histories of a runner"
+        ),
+    )
+    ab_persist_parser.add_argument(
+        "--summary",
+        required=True,
+        help=f"Summary written by the ab command ({AB_SUMMARY_FILENAME})",
+    )
+    ab_persist_parser.add_argument(
+        "--rounds",
+        required=True,
+        help=f"Results of the rounds written by the ab command ({AB_ROUNDS_FILENAME})",
+    )
+    ab_persist_parser.add_argument(
+        "--commit", required=True, help="Commit of the head of the comparison"
+    )
+    ab_persist_parser.add_argument(
+        "--anchor",
+        required=True,
+        help="Commit of the base of the comparison (the anchor)",
+    )
+    ab_persist_parser.add_argument(
+        "--date",
+        default=None,
+        help="Date of the comparison, as YYYY-MM-DD (default: today, in UTC)",
+    )
+    ab_persist_parser.add_argument(
+        "--target-dir",
+        required=True,
+        help="Directory with the histories of the runner (e.g. linux-hosted)",
+    )
+    ab_persist_parser.add_argument(
+        "--machine-type", default=MICROVM_MACHINE_TYPE, help="Machine type benchmarked"
+    )
+    ab_persist_parser.add_argument(
+        "--arch", default=X86_64_ARCH, help="Architecture of the host benchmarked"
+    )
+    ab_persist_parser.set_defaults(func=ab_persist)
 
     # Command-line arguments for the persist command.
     persist_parser.add_argument(
