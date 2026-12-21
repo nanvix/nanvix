@@ -58,6 +58,12 @@
 #define RELOCATION_PROBE_OFFSET 0x90000000u
 
 /**
+ * @brief Alignment of the loadable segments of libmul-aligned.so, and of the object that it defines,
+ * which is larger than a page. It must match the one in libs/aligned.c.
+ */
+#define LARGE_ALIGNMENT 0x10000u
+
+/**
  * @brief Names of the tables of dynamic and PLT relocations of a library, which hold RELA
  * relocations on x86-64, and REL relocations on i386.
  */
@@ -575,6 +581,68 @@ void test_dlopen_bad_address(const char *path, const char *section, enum section
                           expected);
 }
 
+// Tests if dlopen() fails to load a copy of a library whose lowest loadable segment declares an
+// alignment (p_align) that is not a power of two, or a power of two that does not divide the
+// difference between the address (p_vaddr) and the offset (p_offset) of the segment, as
+// test_dlopen_bad_value() does. The segment must lie at an address other than its offset.
+void test_dlopen_bad_alignment(const char *path)
+{
+    size_t size = 0;
+    unsigned char *bytes = read_file(path, &size);
+    const int is_64bit = (bytes[4] == 2);
+    const size_t width = is_64bit ? 8 : 4;
+    const size_t header = find_program_header(bytes, size, PROGRAM_HEADER_LOAD);
+    const uint64_t offset = read_field(bytes, header + (is_64bit ? 8 : 4), width);
+    const uint64_t address = read_field(bytes, header + (is_64bit ? 16 : 8), width);
+    const size_t alignment = header + (is_64bit ? 48 : 28);
+    free(bytes);
+
+    // Twice the largest power of two that divides the difference.
+    const uint64_t difference = address - offset;
+    assert(difference != 0);
+    const uint64_t misaligned = (difference & (~difference + 1)) << 1;
+    assert(is_64bit || (misaligned <= UINT32_MAX));
+
+    test_dlopen_bad_value(path, alignment, width, 3, "PT_LOAD alignment is not a power of two");
+    test_dlopen_bad_value(path, alignment, width, misaligned,
+                          "PT_LOAD address is not congruent to its offset");
+}
+
+// Tests if dlopen() honors an alignment of the loadable segments of a library that is larger than a
+// page: the library must load at an address congruent to its link base modulo that alignment, so
+// that the object that the library aligns to it at link time stays aligned. Before each load, the
+// test maps from none to all but one of the pages of that alignment, which moves the range that the
+// loader reserves for the library: a loader that aligns the library to a page only places it at an
+// unaligned address in most of these loads.
+void test_dlopen_large_alignment(const char *path)
+{
+    uint64_t link_base = 0;
+    uint64_t low_end = 0;
+    load_span(path, &link_base, &low_end);
+
+    const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    for (size_t pages = 0; pages < LARGE_ALIGNMENT / page_size; pages++) {
+        const size_t length = pages * page_size;
+        void *shift = NULL;
+        if (length != 0) {
+            shift = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            assert(shift != MAP_FAILED);
+        }
+
+        void *handle = open_library(path);
+        void *object = resolve_symbol(handle, "aligned_object");
+        assert((uintptr_t)object % LARGE_ALIGNMENT == 0);
+        Dl_info_t info;
+        assert(dladdr(object, &info) == 0);
+        assert(((uintptr_t)info.dli_fbase - (uintptr_t)link_base) % LARGE_ALIGNMENT == 0);
+        close_library(handle);
+
+        if (shift != NULL) {
+            assert(munmap(shift, length) == 0);
+        }
+    }
+}
+
 // Tests if dlopen() loads a copy of a library whose last symbol is absolute (SHN_ABS) and holds the
 // highest address, and if dlsym() resolves that symbol to its value: no load bias applies to an
 // absolute symbol, so its address does not overflow.
@@ -765,8 +833,9 @@ int main(int argc, const char *argv[])
     // `span` bytes from 0x10000000, below the image, across its end, or across the end of its
     // lowest segment, at `low_end`, where the next segment starts; a misaligned address; the
     // address of the relocation itself, in the first entry of its table, which the lowest segment
-    // maps from the start of the file; a symbol whose address overflows with the bias; or another
-    // byte order (ELFDATA2MSB in e_ident[EI_DATA]) or machine (EM_ARM in e_machine). Last, a copy
+    // maps from the start of the file; a symbol whose address overflows with the bias; another
+    // byte order (ELFDATA2MSB in e_ident[EI_DATA]) or machine (EM_ARM in e_machine); or a bad
+    // alignment of its lowest segment, which lies at 0x10000000 and starts the file. Last, a copy
     // whose last symbol is absolute and holds the highest address, which loads.
     {
         const char *path = "lib/libmul-high.so";
@@ -790,6 +859,7 @@ int main(int argc, const char *argv[])
         test_dlopen_bad_address(path, ".dynsym", ST_VALUE, UINT64_MAX, "symbol address overflows");
         test_dlopen_bad_value(path, 5, 1, 2, "wrong ELF byte order");
         test_dlopen_bad_value(path, 18, 2, 40, "wrong ELF machine");
+        test_dlopen_bad_alignment(path);
         test_dlopen_absolute_symbol(path);
     }
 
@@ -807,6 +877,11 @@ int main(int argc, const char *argv[])
 
     // A copy of libmul-high.so whose string table does not end with a NUL.
     test_dladdr_unterminated_name("lib/libmul-high.so");
+
+    // A copy of libmul whose loadable segments are aligned to more than a page. The loader must
+    // release the addresses that it reserves to align the library too.
+    test_dlopen_large_alignment("lib/libmul-aligned.so");
+    test_dlclose_release("lib/libmul-aligned.so");
 
     // The loader keeps no descriptor of a library, named by a path or by a bare name, which the
     // loader resolves by probing files.

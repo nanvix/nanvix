@@ -31,7 +31,10 @@ use ::alloc::{
     vec,
     vec::Vec,
 };
-use ::arch::mem::PAGE_ALIGNMENT;
+use ::arch::mem::{
+    PAGE_ALIGNMENT,
+    PAGE_SIZE,
+};
 use ::core::{
     ffi::CStr,
     mem,
@@ -59,6 +62,7 @@ use ::goblin::elf::{
     header,
     Elf,
     Header,
+    ProgramHeader,
     SectionHeader,
 };
 use ::spin::{
@@ -321,11 +325,14 @@ impl InitState {
 /// that is still mapped, because the next owner of the page expects to map it.
 ///
 struct LoadImage {
-    /// Base address of the range, which is the load address of the library: the address at which
-    /// its lowest loadable segment starts.
+    /// Base address of the range.
     base: VirtualAddress,
     /// Size of the range in bytes.
     size: usize,
+    /// Load address of the library: the address at which its lowest loadable segment starts. It is
+    /// the base of the range, unless the range keeps space below the library that aligning the
+    /// library left unused (see [`LoadImage::reserve()`]).
+    load_address: VirtualAddress,
     /// Memory segments mapped in the range.
     segments: Vec<MemorySegment>,
     /// Start address and size of the sections that the loader reads as tables (see `table()`).
@@ -351,26 +358,64 @@ impl LoadImage {
     ///
     /// # Description
     ///
-    /// Reserves a range of the unified mmap region for the image of a dynamic library.
+    /// Reserves a range of the unified mmap region for the image of a dynamic library, and chooses
+    /// the load address of the library in it: the lowest address of the range that has the residue
+    /// of the link base of the library modulo its alignment. The load bias of the library is then a
+    /// multiple of that alignment, so that each loadable segment lies at an address congruent to
+    /// its link-time address modulo its own alignment, as glibc loads libraries since 2.35. A
+    /// library aligned to more than a page needs up to its alignment minus a page more space,
+    /// which is released once the load address is chosen. A part of that space that cannot be
+    /// released stays in the range, which the image releases once it is unloaded.
     ///
     /// # Parameters
     ///
-    /// - `size`: Size of the range in bytes.
+    /// - `size`: Size of the image of the library in bytes, a multiple of the page size.
+    /// - `alignment`: Alignment of the library, a power of two that is no smaller than a page.
+    /// - `link_base`: Link base of the library, which is page-aligned.
     ///
     /// # Returns
     ///
     /// On success, this function returns the image, which has no segment yet. On failure, it
     /// returns an `Error` indicating the reason for the failure.
     ///
-    fn reserve(size: usize) -> Result<Self, Error> {
-        let base: VirtualAddress = ::sysalloc::vaddr::reserve(size)?;
-        Ok(Self {
-            base,
-            size,
+    fn reserve(size: usize, alignment: usize, link_base: usize) -> Result<Self, Error> {
+        // The base of the range and the link base are page-aligned, so the load address lies at
+        // most `slack` bytes above the base of the range.
+        let slack: usize = alignment - PAGE_SIZE;
+        let length: usize = size.checked_add(slack).ok_or_else(|| {
+            let reason: &str = "library alignment is too large";
+            ::syslog::warn!("reserve(): {reason} (size={size:#x}, alignment={alignment:#x})");
+            Error::new(ErrorCode::OutOfMemory, reason)
+        })?;
+        let base: usize = ::sysalloc::vaddr::reserve(length)?.into_raw_value();
+        let load_address: usize = base + (link_base.wrapping_sub(base) & (alignment - 1));
+        let mut image: Self = Self {
+            base: VirtualAddress::from_raw_value(base),
+            size: length,
+            load_address: VirtualAddress::from_raw_value(load_address),
             segments: Vec::new(),
             tables: Vec::new(),
             state: ImageState::Loaded,
-        })
+        };
+
+        // Release the space above and below the image of the library. The virtual address allocator
+        // logs a failure to release it.
+        let end: usize = load_address + size;
+        let range_end: usize = base + length;
+        if end < range_end
+            && ::sysalloc::vaddr::release(VirtualAddress::from_raw_value(end), range_end - end)
+                .is_ok()
+        {
+            image.size -= range_end - end;
+        }
+        if base < load_address
+            && ::sysalloc::vaddr::release(image.base, load_address - base).is_ok()
+        {
+            image.base = image.load_address;
+            image.size -= load_address - base;
+        }
+
+        Ok(image)
     }
 
     ///
@@ -732,20 +777,22 @@ impl DynamicLibrary {
                     return Err(Error::new(ErrorCode::BadFile, reason));
                 }
 
-                // First pass: compute the link-time range of the loadable segments.
-                let (link_base, total_size): (usize, usize) = Self::compute_load_range(&elf)?;
+                // First pass: compute the link-time range of the loadable segments, and the
+                // alignment of the library.
+                let (link_base, total_size, alignment): (usize, usize, usize) =
+                    Self::compute_load_range(&elf)?;
 
-                // Reserve virtual address space from the unified mmap region. Dropping the image
-                // unmaps its segments and releases the range, if loading fails below, or once the
-                // library is unloaded.
-                let mut image: LoadImage = LoadImage::reserve(total_size)?;
-                let load_address: VirtualAddress = image.base;
-                let load_end: usize = load_address.into_raw_value() + image.size;
+                // Reserve virtual address space from the unified mmap region, at a load address
+                // that keeps every loadable segment aligned. Dropping the image unmaps its segments
+                // and releases the range, if loading fails below, or once the library is unloaded.
+                let mut image: LoadImage = LoadImage::reserve(total_size, alignment, link_base)?;
+                let load_address: VirtualAddress = image.load_address;
+                let load_end: usize = load_address.into_raw_value() + total_size;
                 let mut end_address: VirtualAddress = load_address;
 
                 // Load the library with a bias, so that its lowest loadable segment starts at the
-                // base of the range, and every other one at the same distance from it as at link
-                // time. The bias applies to every link-time address of the library, and cannot be
+                // load address, and every other one at the same distance from it as at link time.
+                // The bias applies to every link-time address of the library, and cannot be
                 // negative.
                 let load_bias: usize = load_address
                     .into_raw_value()
@@ -1034,10 +1081,11 @@ impl DynamicLibrary {
     /// # Description
     ///
     /// Computes the link-time range of the loadable segments of the ELF, from the lowest page of the
-    /// lowest segment to the end of the highest page of the highest one. The range includes the gaps
-    /// between segments (e.g., between .text and .data), because the loader maps every segment at
-    /// the same distance from the lowest one as at link time. Empty segments are skipped, because
-    /// the loader does not map them.
+    /// lowest segment to the end of the highest page of the highest one, and the alignment of the
+    /// library: the largest alignment of its loadable segments, and at least a page. The range
+    /// includes the gaps between segments (e.g., between .text and .data), because the loader maps
+    /// every segment at the same distance from the lowest one as at link time. Empty segments are
+    /// skipped, because the loader does not map them.
     ///
     /// # Parameters
     ///
@@ -1046,12 +1094,13 @@ impl DynamicLibrary {
     /// # Returns
     ///
     /// On success, returns the base address of the range, which is the page-aligned link-time
-    /// address of the lowest segment, and the size of the range in bytes. On failure, returns an
-    /// [`Error`].
+    /// address of the lowest segment, the size of the range in bytes, and the alignment of the
+    /// library. On failure, returns an [`Error`].
     ///
-    fn compute_load_range(elf: &Elf) -> Result<(usize, usize), Error> {
+    fn compute_load_range(elf: &Elf) -> Result<(usize, usize, usize), Error> {
         let mut min_base: usize = usize::MAX;
         let mut max_end: usize = 0;
+        let mut alignment: usize = PAGE_SIZE;
         for phdr in elf.program_headers.iter() {
             if phdr.p_type == goblin::elf::program_header::PT_LOAD && phdr.p_memsz != 0 {
                 // The ELF file is of the class of the guest ABI (see `open()`), so its addresses
@@ -1075,6 +1124,7 @@ impl DynamicLibrary {
                 if aligned_end > max_end {
                     max_end = aligned_end;
                 }
+                alignment = alignment.max(Self::segment_alignment(phdr)?);
             }
         }
         if max_end == 0 {
@@ -1082,7 +1132,46 @@ impl DynamicLibrary {
             ::syslog::warn!("compute_load_range(): {}", reason);
             return Err(Error::new(ErrorCode::BadFile, reason));
         }
-        Ok((min_base, max_end - min_base))
+        Ok((min_base, max_end - min_base, alignment))
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Checks the alignment of a loadable segment as the System V ABI specifies it: 0 or 1 if the
+    /// segment needs no alignment, and otherwise a power of two that divides the difference between
+    /// the address and the offset of the segment.
+    ///
+    /// # Parameters
+    ///
+    /// - `phdr`: Program header of the segment.
+    ///
+    /// # Returns
+    ///
+    /// On success, returns the alignment of the segment, which is 1 if the segment needs no
+    /// alignment. On failure, returns an [`Error`].
+    ///
+    fn segment_alignment(phdr: &ProgramHeader) -> Result<usize, Error> {
+        // Alignments of 0 and 1 mean that the segment needs no alignment.
+        if phdr.p_align <= 1 {
+            return Ok(1);
+        }
+        let reason: &str = if !phdr.p_align.is_power_of_two() {
+            "PT_LOAD alignment is not a power of two"
+        } else if (phdr.p_vaddr.wrapping_sub(phdr.p_offset) & (phdr.p_align - 1)) != 0 {
+            "PT_LOAD address is not congruent to its offset"
+        } else {
+            // The ELF file is of the class of the guest ABI (see `open()`), so its alignments fit
+            // in `usize`.
+            return Ok(phdr.p_align as usize);
+        };
+        ::syslog::warn!(
+            "segment_alignment(): {reason} (vaddr={:#x}, offset={:#x}, align={:#x})",
+            phdr.p_vaddr,
+            phdr.p_offset,
+            phdr.p_align
+        );
+        Err(Error::new(ErrorCode::BadFile, reason))
     }
 
     /// Returns the name of the dynamic library.
@@ -1634,7 +1723,7 @@ impl DynamicLibrary {
                             if sym_addr > *nearest_addr {
                                 nearest_symbol = Some((
                                     self.filename.as_ptr(),
-                                    self.image.base,
+                                    self.image.load_address,
                                     name.as_ptr(),
                                     sym_addr,
                                 ));
@@ -1642,7 +1731,7 @@ impl DynamicLibrary {
                         } else {
                             nearest_symbol = Some((
                                 self.filename.as_ptr(),
-                                self.image.base,
+                                self.image.load_address,
                                 name.as_ptr(),
                                 sym_addr,
                             ));
