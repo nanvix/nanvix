@@ -593,8 +593,6 @@ pub struct DynamicLibrary {
     /// Stable, loader-generated handle that uniquely identifies this library
     /// for its whole lifetime.
     handle: DlHandle,
-    /// Underlying file descriptor.
-    fd: RegularFile,
     /// Load bias: the difference between the load address of the library and the address at which
     /// it is linked. Adding it to a link-time address of the library, such as the value of a symbol
     /// or the address of a section, yields the address at which the library uses it.
@@ -654,13 +652,23 @@ struct LoadGroupDefinition {
 }
 
 impl DynamicLibrary {
-    /// Opens a dynamic library file.
+    /// Opens a dynamic library file, and loads the library from it. The file is closed once it is
+    /// read, so that the library holds no file descriptor while it is loaded. The caller must hold
+    /// the registry of libraries, whose holders block the signals that they could catch, so that no
+    /// handler forks while the file is open: a child that went on with this call would close
+    /// another descriptor that the child got with the number of the descriptor of the file, which
+    /// the child does not inherit.
     pub fn open(filename: &str) -> Result<Self, Error> {
         ::syslog::trace!("open(): filename={}", filename);
-        // Attempt to open file.
+        // Attempt to open file, close-on-fork and close-on-exec: nothing in a child or in a new
+        // image would close the descriptor. Holding the registry, which `fork()` takes, does not
+        // keep a child from inheriting it, because the filesystem daemon duplicates the
+        // descriptors of the parent once `fork()` released its locks.
         let fd: RegularFile = FileSystem::open_regular_file(
             &FileSystemPath::new(filename)?,
-            &RegularFileOpenFlags::read_only(),
+            &RegularFileOpenFlags::read_only()
+                .set_close_on_fork(true)
+                .set_close_on_exec(true),
             None,
         )?;
 
@@ -701,6 +709,11 @@ impl DynamicLibrary {
         // A file that shrank since its size was queried is parsed as it is now: the checks below
         // reject segments past its end.
         bytes.truncate(loaded);
+
+        // Close the file, which the loader no longer needs, so that the library does not hold a
+        // descriptor, which counts against the descriptor limit of the process, for as long as it
+        // is loaded.
+        drop(fd);
 
         // Check that the file is an ELF file of the guest ABI before parsing the rest of it, which
         // is parsed in the byte order that its header declares. A file whose header cannot be
@@ -965,7 +978,6 @@ impl DynamicLibrary {
                 Ok(DynamicLibrary {
                     filename,
                     handle: DlHandle::allocate()?,
-                    fd,
                     load_bias,
                     dependencies,
                     image,
@@ -2281,6 +2293,6 @@ impl DynamicLibrary {
 
 impl fmt::Debug for DynamicLibrary {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "DlFile {{ name={:?}, fd={:?} }}", self.filename, self.fd)
+        write!(f, "DlFile {{ name={:?} }}", self.filename)
     }
 }

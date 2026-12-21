@@ -10,12 +10,9 @@ use super::dynlib::{
     DynamicLibrary,
     InitState,
 };
-use crate::{
-    dlfcn::syscall::DYNAMIC_LIBRARY_REGISTRY,
-    fork_handlers::{
-        lock_masked,
-        MaskedGuard,
-    },
+use crate::fork_handlers::{
+    lock_masked,
+    MaskedGuard,
 };
 use ::alloc::{
     collections::{
@@ -69,7 +66,7 @@ pub fn dlopen(filename: &str, global: bool) -> Result<DlHandle, Error> {
     let filename: &str = resolved.as_str();
 
     let mut registry: MaskedGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
-        lock_masked(&DYNAMIC_LIBRARY_REGISTRY);
+        super::lock_registry_for_update();
 
     // Check if dynamic library is already opened.
     let mut already_loaded: Option<(DlHandle, Arc<Mutex<DynamicLibrary>>)> = None;
@@ -414,8 +411,7 @@ fn load_all_dependencies(
             // libdiamond with exactly this direct `libbase` edge to exercise
             // this path.) Without this check the loader would open `libbase` a
             // second time — two distinct in-memory copies with two private
-            // `unique_counter`s — or trip the `unreachable!()` below if the VFS
-            // recycles the underlying file descriptor.
+            // `unique_counter`s.
             let already_loaded: Option<Arc<Mutex<DynamicLibrary>>> = find_loaded_dependency(
                 registry,
                 staging,

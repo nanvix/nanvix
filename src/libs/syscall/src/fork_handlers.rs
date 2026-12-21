@@ -27,16 +27,19 @@
 //! takes the locks in the reverse order, which is the lock order of the library: a thread that
 //! holds one of these locks only takes locks that come after it.
 //!
-//! 1. The dynamic loader: the registry of libraries, then the libraries pinned in the global scope,
-//!    then the global symbol table, then the search paths, then the error that `dlerror()` reports.
-//!    The holders of the registry load and unload libraries, which takes the lock of each library,
-//!    the descriptor cache, the environment, the map of memory segments, the virtual address
-//!    allocator, the request state and the heap. `fork()` does not take the lock of each library:
-//!    only the holders of the registry change a library, and other threads only read it, so the
-//!    child unlocks every library. The libraries pinned for their fork handlers come right after
-//!    those pinned in the global scope. A holder of the registry may wait for the lock of a
-//!    library, so the threads that lock a library without the registry block signals too. The
-//!    holders of the error take no other lock.
+//! 1. The dynamic loader: its fork gate, which is not a lock (see `crate::fork_gate`), then the
+//!    registry of libraries, then the libraries pinned in the global scope, then the global symbol
+//!    table, then the search paths, then the error that `dlerror()` reports. `fork()` announces
+//!    itself at the gate right before it takes the registry. `dlopen()` and `dlclose()`, which hold
+//!    the registry across kernel calls, wait at the gate before they take the registry: as it comes
+//!    first, they hold no lock that `fork()` takes then. The holders of the registry load and
+//!    unload libraries, which takes the lock of each library, the descriptor cache, the
+//!    environment, the map of memory segments, the virtual address allocator, the request state and
+//!    the heap. `fork()` does not take the lock of each library: only the holders of the registry
+//!    change a library, and other threads only read it, so the child unlocks every library. The
+//!    libraries pinned for their fork handlers come right after those pinned in the global scope. A
+//!    holder of the registry may wait for the lock of a library, so the threads that lock a library
+//!    without the registry block signals too. The holders of the error take no other lock.
 //! 2. The registries of the threads library: those of the cleanup handlers, of the condition
 //!    variables, of the mutexes, of the read-write locks, and of the thread-specific data. Their
 //!    holders allocate memory. `fork()` does not take the lock of the state of each read-write
@@ -47,9 +50,9 @@
 //! 4. The environment of the C library: its table, then the array of `environ`, then the callback
 //!    of `setenv()`. The holders of the table allocate memory.
 //! 5. The registry of the handlers of `atexit()`. Its holders take no other lock.
-//! 6. The fork gate, which is not a lock (see `crate::fork_gate`). `fork()` announces itself only
-//!    once it holds the locks that come before the gate, so that no thread waits at the gate while
-//!    it holds one of them.
+//! 6. The fork gate of the thread registry and of the `mmap()` family, which is not a lock either.
+//!    `fork()` announces itself only once it holds the locks that come before the gate, so that no
+//!    thread waits at the gate while it holds one of them.
 //! 7. The thread registry. Its holders reserve, map and release the stacks of threads, which takes
 //!    the virtual address allocator, and allocate memory.
 //! 8. The map of memory segments. Its holders reserve address space, which takes the virtual

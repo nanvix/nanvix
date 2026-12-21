@@ -680,6 +680,32 @@ void test_dladdr_unterminated_name(const char *path)
     assert(unlink(copy) == 0);
 }
 
+// Returns the lowest file descriptor that is not open, which is the one that the next open() gets.
+static int lowest_free_descriptor(void)
+{
+    const int fd = dup(STDIN_FILENO);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    return (fd);
+}
+
+// Tests if the loader keeps no descriptor of the file of a library: dlopen() closes the file once
+// it has read it, whether it loads the library or not, so that a loaded library does not count
+// against the descriptor limit of the process.
+void test_dlopen_closes_file(const char *path, const char *unloadable)
+{
+    const int fd = lowest_free_descriptor();
+
+    void *handle = open_library(path);
+    assert(lowest_free_descriptor() == fd);
+    close_library(handle);
+    assert(lowest_free_descriptor() == fd);
+
+    // The loader reads this library before it fails to load it.
+    assert(dlopen(unloadable, RTLD_LAZY) == NULL);
+    assert(lowest_free_descriptor() == fd);
+}
+
 // Tests if dlopen() with RTLD_GLOBAL publishes the symbols of a library at the addresses that its
 // handle resolves: the global scope must add the load bias of the library to the value of each
 // symbol, as lookups through the handle do, and not its load address. RTLD_GLOBAL keeps the library
@@ -781,6 +807,11 @@ int main(int argc, const char *argv[])
 
     // A copy of libmul-high.so whose string table does not end with a NUL.
     test_dladdr_unterminated_name("lib/libmul-high.so");
+
+    // The loader keeps no descriptor of a library, named by a path or by a bare name, which the
+    // loader resolves by probing files.
+    test_dlopen_closes_file("lib/libmul.so", "lib/libmul-too-high.so");
+    test_dlopen_closes_file("libmul.so", "libmul-too-high.so");
 
     // Last, because RTLD_GLOBAL keeps the library loaded.
     test_global_symbol_address("lib/libmul-high.so", "relocation_probe");
