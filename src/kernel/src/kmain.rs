@@ -227,7 +227,8 @@ pub(crate) fn try_consume_snapshot() -> bool {
 ///
 /// # Description
 ///
-/// Spawn bootstrap servers.
+/// Spawn bootstrap servers, and then settle whether a process may receive lifecycle records, which
+/// only procd does.
 ///
 /// # Parameters
 ///
@@ -281,6 +282,10 @@ fn spawn_servers(mm: &mut VirtMemoryManager, kmods: &mut LinkedList<KernelModule
 
         info!("server spawned, pid={:?}", pid);
     }
+
+    // Every process of the boot image is spawned and none ran yet, so whether procd will receive
+    // the lifecycle records is settled before any process may register for them.
+    pm.settle_lifecycle_owner();
 
     count
 }

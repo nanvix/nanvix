@@ -76,8 +76,9 @@ use ::sys::{
 fn test_spoofed_source_is_overwritten() -> Result<(), Error> {
     let my_pid: ProcessIdentifier = pm::getpid_uncached()?;
 
-    // Impersonate a privileged daemon other than ourselves. The test image includes procd as the
-    // lifecycle consumer, so the test process normally forges VFSD.
+    // Impersonate a privileged daemon other than ourselves. The test process takes the identifier
+    // of procd as a bare ELF, or the next one when the image includes procd, so it normally forges
+    // VFSD.
     let forged_pid: ProcessIdentifier = if my_pid == ProcessIdentifier::VFSD {
         ProcessIdentifier::PROCD
     } else {

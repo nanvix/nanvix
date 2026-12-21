@@ -27,6 +27,10 @@ use ::core::fmt::Debug;
 /// each of its threads, every thread termination precedes the termination of the process, and a
 /// thread termination follows every message that the thread sent before it terminated.
 ///
+/// The kernel publishes scheduling events only if it spawned procd, which owns them. Otherwise, as
+/// for a program that runs as a bare ELF, registering for them fails with
+/// [`ErrorCode::OperationNotSupported`].
+///
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum SchedulingEvent {
     /// Termination of a process, published when its last thread terminates.

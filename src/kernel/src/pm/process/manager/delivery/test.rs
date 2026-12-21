@@ -8,6 +8,7 @@ use super::{
     LifecycleReservationPool,
     ThreadExitQueue,
     LIFECYCLE_CAPACITY,
+    PROCESS_CREATION_RESERVATIONS,
     THREAD_EXIT_CAPACITY,
     THREAD_TERMINATION_RESERVATIONS,
 };
@@ -959,6 +960,142 @@ fn test_thread_exit_copies_are_discarded_with_their_observer() -> bool {
 ///
 /// # Description
 ///
+/// Verifies that an ownerless broker releases the records queued before it became ownerless, and
+/// every later record as it commits, so undelivered records no longer bound creation.
+///
+/// # Returns
+///
+/// `true` if every record released its reservation and creation never ran out of lifecycle
+/// capacity, otherwise `false`.
+///
+fn test_ownerless_broker_releases_lifecycle_records() -> bool {
+    let Some(mut broker) = new_broker() else {
+        return false;
+    };
+    let pid: ProcessIdentifier = ProcessIdentifier::from(1);
+    let creation: ProcessCreationInfo =
+        ProcessCreationInfo::new(pid, ProcessIdentifier::KERNEL, ProcessRole::Init);
+    let termination: ProcessTerminationInfo = ProcessTerminationInfo::new(
+        pid,
+        ExitStatus::ok(),
+        ProcessIdentifier::KERNEL,
+        ProcessRole::Init,
+    );
+
+    // The creation of a boot process and the termination of a thread are queued first.
+    let boot_reservation: LifecycleCreationReservation = match broker.try_reserve_creation() {
+        Ok(reservation) => reservation,
+        Err(error) => {
+            error!("failed to reserve boot-process fixture (error={error:?})");
+            return false;
+        },
+    };
+    let boot_credit: LifecycleTerminationCredit =
+        broker.commit_creation(boot_reservation, creation);
+    if !commit_thread_lifecycle(&mut broker, 1) || broker.is_ownerless() {
+        return false;
+    }
+    if broker.make_ownerless() != 2 || !broker.is_ownerless() {
+        error!("ownerless broker did not release the queued records");
+        return false;
+    }
+    if broker.has_lifecycle()
+        || broker.take_lifecycle_wakeup_request()
+        || broker.capacity_in_use() != Some(1)
+    {
+        error!("ownerless broker retained queued records or the reservation of a live process");
+        return false;
+    }
+
+    // Later records release their reservations as they commit, far beyond the reservations.
+    broker.commit_termination(boot_credit, termination);
+    for tid in 0..2 * THREAD_TERMINATION_RESERVATIONS {
+        let Ok(tid) = i32::try_from(tid) else {
+            return false;
+        };
+        if !commit_thread_lifecycle(&mut broker, tid) {
+            return false;
+        }
+    }
+    for _ in 0..2 * PROCESS_CREATION_RESERVATIONS {
+        let reservation: LifecycleCreationReservation = match broker.try_reserve_creation() {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                error!("ownerless broker ran out of process capacity (error={error:?})");
+                return false;
+            },
+        };
+        let credit: LifecycleTerminationCredit = broker.commit_creation(reservation, creation);
+        broker.commit_termination(credit, termination);
+    }
+    if broker.has_lifecycle()
+        || broker.take_lifecycle_wakeup_request()
+        || broker.capacity_in_use() != Some(0)
+    {
+        error!("ownerless broker queued a record or retained a reservation after commit");
+        return false;
+    }
+
+    true
+}
+
+///
+/// # Description
+///
+/// Verifies that an ownerless broker still queues copies for the thread-exit observer, and that
+/// the receipt of each copy releases the reservation of its thread, whether the original record
+/// was queued before the broker became ownerless or committed afterwards.
+///
+/// # Returns
+///
+/// `true` if the observer receives every copy and its receipts release every reservation,
+/// otherwise `false`.
+///
+fn test_ownerless_broker_keeps_thread_exit_copies() -> bool {
+    let Some(mut broker) = new_broker() else {
+        return false;
+    };
+    let observer: ProcessIdentifier = observer_pid();
+    broker.bind_thread_exit_observer(observer);
+
+    if !commit_thread_lifecycle(&mut broker, 9)
+        || broker.make_ownerless() != 1
+        || !commit_thread_lifecycle(&mut broker, 10)
+    {
+        return false;
+    }
+    if broker.has_lifecycle()
+        || broker.thread_exits.len() != 2
+        || broker.capacity_in_use() != Some(2)
+        || broker.take_thread_exit_wakeup_request() != Some(observer)
+    {
+        error!("ownerless broker did not keep the copies of the observer and their reservations");
+        return false;
+    }
+
+    for tid in [9, 10] {
+        let Some((_sequence, message)) = receive_thread_exit(&mut broker) else {
+            error!("thread-exit copy was lost (tid={tid})");
+            return false;
+        };
+        let info_bytes = ThreadTerminationInfo::new(
+            ProcessIdentifier::from(7),
+            ThreadIdentifier::from(tid),
+            ExitStatus::ok(),
+        )
+        .to_ne_bytes();
+        if message.payload[..info_bytes.len()] != info_bytes {
+            error!("thread-exit copy did not match its original record (tid={tid})");
+            return false;
+        }
+    }
+
+    broker.capacity_in_use() == Some(0)
+}
+
+///
+/// # Description
+///
 /// Runs all delivery broker in-kernel tests.
 ///
 /// # Returns
@@ -977,5 +1114,7 @@ pub(in crate::pm::process::manager) fn test() -> bool {
     passed &= run_test!(test_thread_exit_reservation_is_released_by_last_receiver);
     passed &= run_test!(test_stalled_thread_exit_observer_backpressures_and_recovers);
     passed &= run_test!(test_thread_exit_copies_are_discarded_with_their_observer);
+    passed &= run_test!(test_ownerless_broker_releases_lifecycle_records);
+    passed &= run_test!(test_ownerless_broker_keeps_thread_exit_copies);
     passed
 }
