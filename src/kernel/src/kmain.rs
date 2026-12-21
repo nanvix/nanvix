@@ -188,7 +188,8 @@ static PERF_SCHED_WAKEUP: AtomicUsize = AtomicUsize::new(0);
 /// Number of times that `vmbus_read` was called.
 static PERF_VMBUS_READ: AtomicUsize = AtomicUsize::new(0);
 
-/// Number of times that `vmbus_write` was called.
+/// Number of times that `vmbus_write` was called, that is, of messages written to the host. The
+/// kernel-call dispatcher also reads it to tell whether a kernel call wrote a message.
 static PERF_VMBUS_WRITE: AtomicUsize = AtomicUsize::new(0);
 
 /// Number of IKC messages sent.

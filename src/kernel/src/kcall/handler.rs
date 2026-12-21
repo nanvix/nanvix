@@ -332,6 +332,29 @@ fn complete_signal_delivery(outcome: SignalDeliveryOutcome) -> bool {
 ///
 /// # Description
 ///
+/// Returns the number of messages that the kernel has written to the host: inter-kernel
+/// communication messages, and the envelopes of bulk transfers and of their cancellations.
+/// Comparing two readings tells whether the kernel wrote any message in between.
+///
+/// # Returns
+///
+/// The number of messages written so far.
+///
+pub fn ikc_messages_written() -> usize {
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "stdio")] {
+            // Every message goes through `vmbus_write()`, which counts it.
+            crate::PERF_VMBUS_WRITE.load(::core::sync::atomic::Ordering::Relaxed)
+        } else {
+            // No message can be written without standard input/output.
+            0
+        }
+    }
+}
+
+///
+/// # Description
+///
 /// Polls inter-kernel communication messages from the kernel's standard input and dispatches them
 /// to the appropriate destination process. A message addressed to the kernel itself carries a
 /// request of the host to deliver a signal, which the kernel serves (see [`serve_host_signal`]).

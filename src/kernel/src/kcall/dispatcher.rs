@@ -13,6 +13,7 @@ use crate::{
     kcall::{
         handler::{
             deliver_pending_signals,
+            ikc_messages_written,
             poll_ikc_messages,
         },
         KcallResult,
@@ -72,7 +73,11 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
     let restart_deadline: Option<SystemTime> =
         unsafe { ProcessManager::get_mut() }.take_running_thread_restart_deadline(number, args);
 
-    let result: KcallResult = match KcallNumber::from(number) {
+    let kcall: KcallNumber = KcallNumber::from(number);
+    // Number of messages that the kernel wrote to the host before this kernel call.
+    let messages_written: usize = ikc_messages_written();
+
+    let result: KcallResult = match kcall {
         // Handle `getpid()` locally.
         KcallNumber::GetPid => KcallResult::Success(<i64>::from(pid).into()),
         // Handle `getppid()` locally.
@@ -292,8 +297,13 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
     // Poll for inter-kernel communication messages after handling the kernel call. Polling after
     // (rather than before) ensures that any outbound messages produced by the current kernel call
     // are already enqueued, so the poll can immediately dispatch replies and follow-up messages
-    // without waiting for the next scheduling opportunity.
-    poll_ikc_messages();
+    // without waiting for the next scheduling opportunity. The cheap kernel calls that cannot write
+    // a message to the host skip the poll (see `polls_ikc_messages()`): the messages that arrive
+    // meanwhile wait for the next poll, by a later kernel call or by the kernel loop. A kernel call
+    // that wrote a message polls in any case, even if its classification is wrong.
+    if polls_ikc_messages(kcall) || ikc_messages_written() != messages_written {
+        poll_ikc_messages();
+    }
 
     // Asynchronous signal-delivery checkpoint. At this return-to-user boundary, redirect the
     // calling thread through a pending caught signal's handler. `sigreturn()` restores the saved
@@ -303,6 +313,102 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
     deliver_pending_signals(result);
 
     result
+}
+
+///
+/// # Description
+///
+/// Tells whether the kernel-call dispatcher polls for inter-kernel communication messages after a
+/// kernel call.
+///
+/// Only the kernel calls that read the identity, the clocks, the thread data area, or the signals
+/// of the caller, or that change the thread data area or the signal mask of the calling thread,
+/// skip the poll. They neither block nor act on any other thread or process, so they cannot write a
+/// message to the host, and they are cheap enough for the poll to weigh on them.
+///
+/// All other kernel calls poll. Those that may write a message to the host, directly or indirectly,
+/// must, so that the reply of the host is dispatched at once: `send()` writes inter-kernel
+/// communication messages, `push()` and `pull()` write bulk transfers, and the termination of a
+/// thread or of a process, which `exit()`, `exit_thread()`, `terminate()`, `kill()` and
+/// `kill_thread()` may cause, cancels its pending bulk pulls. For the others, the poll costs little
+/// next to their own work, and after a receive it may queue the next message before the caller asks
+/// for it.
+///
+/// # Parameters
+///
+/// - `kcall`: Kernel call.
+///
+/// # Returns
+///
+/// `true` if the dispatcher polls after the kernel call, `false` otherwise.
+///
+const fn polls_ikc_messages(kcall: KcallNumber) -> bool {
+    // Every kernel call is listed, so that a new one must be classified.
+    match kcall {
+        KcallNumber::GetPid
+        | KcallNumber::GetPpid
+        | KcallNumber::GetTid
+        | KcallNumber::GetTime
+        | KcallNumber::GetMonotonicTime
+        | KcallNumber::GetProcessCpuTime
+        | KcallNumber::GetThreadCpuTime
+        | KcallNumber::GetChildrenCpuTime
+        | KcallNumber::GetThreadDataArea
+        | KcallNumber::SetThreadDataArea
+        | KcallNumber::Sigprocmask
+        | KcallNumber::Sigpending
+        | KcallNumber::Sigcheckpoint => false,
+        KcallNumber::Debug
+        | KcallNumber::Exit
+        | KcallNumber::CapCtl
+        | KcallNumber::Resume
+        | KcallNumber::Terminate
+        | KcallNumber::EventCtrl
+        | KcallNumber::Send
+        | KcallNumber::Recv
+        | KcallNumber::MemoryMap
+        | KcallNumber::MemoryUnmap
+        | KcallNumber::MemoryCtrl
+        | KcallNumber::MemoryCopy
+        | KcallNumber::AllocMmio
+        | KcallNumber::FreeMmio
+        | KcallNumber::MmioInfo
+        | KcallNumber::AllocPmio
+        | KcallNumber::FreePmio
+        | KcallNumber::ReadPmio
+        | KcallNumber::WritePmio
+        | KcallNumber::SchedulerYield
+        | KcallNumber::CreateThread
+        | KcallNumber::ExitThread
+        | KcallNumber::JoinThread
+        | KcallNumber::MutexLock
+        | KcallNumber::MutexUnlock
+        | KcallNumber::CondSignal
+        | KcallNumber::CondWait
+        | KcallNumber::Sleep
+        | KcallNumber::Push
+        | KcallNumber::Pull
+        | KcallNumber::Snapshot
+        | KcallNumber::DetachThread
+        | KcallNumber::Duplicate
+        | KcallNumber::Execv
+        | KcallNumber::Sigaction
+        | KcallNumber::Kill
+        | KcallNumber::Sigreturn
+        | KcallNumber::Sigsuspend
+        | KcallNumber::SigRestorer
+        | KcallNumber::Alarm
+        | KcallNumber::RecvRestoringSignals
+        | KcallNumber::KillThread
+        | KcallNumber::AddChildrenCpuTime
+        | KcallNumber::TimerCreate
+        | KcallNumber::TimerSettime
+        | KcallNumber::TimerGettime
+        | KcallNumber::TimerDelete
+        | KcallNumber::TimerGetoverrun
+        | KcallNumber::GetEntropy
+        | KcallNumber::Invalid => true,
+    }
 }
 
 fn handle_sleep_error(sleep_error: SleepError, restart: KcallRestart) -> KcallResult {
