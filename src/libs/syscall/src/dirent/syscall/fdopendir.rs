@@ -22,7 +22,12 @@ use ::sysapi::{
             O_RDONLY,
             O_RDWR,
         },
-        file_control_request::F_GETFL,
+        file_control_request::{
+            F_GETFD,
+            F_GETFL,
+            F_SETFD,
+        },
+        file_descriptor_flags::FD_CLOEXEC,
     },
     ffi::c_int,
     sys_stat::{
@@ -42,7 +47,8 @@ use ::sysapi::{
 /// # Description
 ///
 /// Opens a directory stream for the directory that the open file descriptor `fd` refers to. On
-/// success, the stream owns `fd`, which `closedir()` closes.
+/// success, the stream owns `fd`, which `closedir()` closes, and `fd` is close-on-exec, like the
+/// descriptor that `opendir()` opens: `FD_CLOEXEC` is set on it, and its other flags are kept.
 ///
 /// The stream reads from the directory position of the open file description of `fd`, which the
 /// descriptors duplicated from `fd` share: it lists the whole directory unless that position was
@@ -55,7 +61,7 @@ use ::sysapi::{
 /// # Returns
 ///
 /// On success, the directory stream is returned. On failure, an error is returned instead, and `fd`
-/// stays open.
+/// stays open with its flags unchanged.
 ///
 /// # Errors
 ///
@@ -81,6 +87,12 @@ pub fn fdopendir(fd: c_int) -> Result<Box<DirectoryStream>, Error> {
         let reason: &str = "not open for reading";
         ::syslog::warn!("fdopendir(): {reason} (fd={fd}, flags={flags:#x})");
         return Err(Error::new(ErrorCode::BadFile, reason));
+    }
+
+    // POSIX leaves unspecified whether the stream sets FD_CLOEXEC, but forbids it to clear the flag.
+    let fd_flags: c_int = fcntl::fcntl(fd, F_GETFD, None)?;
+    if fd_flags & FD_CLOEXEC == 0 {
+        fcntl::fcntl(fd, F_SETFD, Some(fd_flags | FD_CLOEXEC))?;
     }
 
     Ok(Box::new(DirectoryStream::new(fd)))

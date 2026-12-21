@@ -141,6 +141,39 @@ static void test_fdopendir(void)
     fprintf(stderr, "passed\n");
 }
 
+// Tests if the descriptor of a directory stream is close-on-exec, whether opendir() opened it or
+// fdopendir() took it over, and if fdopendir() keeps its other flags, or all of them if it fails.
+static void test_dirent_cloexec(void)
+{
+    fprintf(stderr, "testing directory stream descriptor flags ... ");
+
+    DIR *dirp = opendir(STREAM_DIRNAME);
+    assert(dirp != NULL);
+    assert(fcntl(dirfd(dirp), F_GETFD) == FD_CLOEXEC);
+    assert(closedir(dirp) == 0);
+
+    const int flags[] = {0, O_CLOFORK};
+    const int fd_flags[] = {FD_CLOEXEC, FD_CLOEXEC | FD_CLOFORK};
+    for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+        const int fd = open(STREAM_DIRNAME, O_RDONLY | O_DIRECTORY | flags[i]);
+        assert(fd >= 0);
+        dirp = fdopendir(fd);
+        assert(dirp != NULL);
+        assert(fcntl(fd, F_GETFD) == fd_flags[i]);
+        assert(closedir(dirp) == 0);
+    }
+
+    const int file = open(STREAM_DIRNAME "/a", O_RDONLY);
+    assert(file >= 0);
+    errno = 0;
+    assert(fdopendir(file) == NULL);
+    assert(errno == ENOTDIR);
+    assert(fcntl(file, F_GETFD) == 0);
+    assert(close(file) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
 // Tests if fdopendir() rejects descriptors that are not directories open for reading.
 static void test_fdopendir_errors(void)
 {
@@ -302,6 +335,7 @@ void test_dirent_streams(void)
     }
 
     test_fdopendir();
+    test_dirent_cloexec();
     test_fdopendir_errors();
     test_fdopendir_position();
     test_rewinddir();

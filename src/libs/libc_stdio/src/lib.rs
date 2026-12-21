@@ -47,6 +47,7 @@ mod buffer;
 mod float_fmt;
 mod format_engine;
 mod fpos;
+mod mode;
 mod streams;
 
 pub mod asprintf;
