@@ -198,7 +198,7 @@ pub unsafe extern "C" fn stderr() -> *mut FILE {
     &raw mut STDERR_FILE
 }
 
-/// Tells whether `stream` is one of the standard streams, which are never closed or freed.
+/// Tells whether `stream` is one of the standard streams, whose static storage is never freed.
 pub(crate) fn is_standard(stream: *mut FILE) -> bool {
     // Identify the standard streams by pointer identity rather than by descriptor value, because a
     // regular stream may legitimately own descriptor 0, 1, or 2 if a standard descriptor was closed.

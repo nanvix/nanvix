@@ -25,6 +25,7 @@ extern void test_input(void);
 extern void test_fpos(void);
 extern bool test_return_from_main(void);
 extern void test_open_modes(void);
+extern void test_standard_streams(void);
 
 // Calls vdprintf() with a freshly built variable argument list.
 static int call_vdprintf(int fd, const char *format, ...)
@@ -146,6 +147,7 @@ int main(int argc, const char *argv[])
     test_buffering();
     test_input();
     test_fpos();
+    test_standard_streams();
 
     // A child returns from main() with buffered output, which the C runtime must flush.
     if (test_return_from_main()) {

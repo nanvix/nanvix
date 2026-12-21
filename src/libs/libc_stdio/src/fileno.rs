@@ -6,7 +6,13 @@
 //==================================================================================================
 
 use crate::streams::FILE;
-use ::sysapi::ffi::c_int;
+use ::sysapi::{
+    errno::{
+        __errno_location,
+        EBADF,
+    },
+    ffi::c_int,
+};
 
 //==================================================================================================
 // Standalone Functions
@@ -26,12 +32,13 @@ use ::sysapi::ffi::c_int;
 ///
 /// # Returns
 ///
-/// The file descriptor on success, or `-1` if `stream` is null.
+/// The file descriptor on success, or `-1` if `stream` is null, or if it is a standard stream that
+/// is closed, which has no descriptor: `errno` is then set to `EBADF`.
 ///
 /// # Safety
 ///
 /// This function is unsafe because it dereferences raw pointers. The caller must ensure that
-/// `stream` points to a valid, open [`FILE`] structure.
+/// `stream` points to a valid [`FILE`] structure, which is open unless it is a standard stream.
 ///
 /// # References
 ///
@@ -43,7 +50,12 @@ pub unsafe extern "C" fn fileno(stream: *mut FILE) -> c_int {
         return -1;
     }
 
-    (*stream).fd
+    let fd: c_int = (*stream).fd;
+    if fd < 0 {
+        // SAFETY: __errno_location() returns a valid pointer to the errno of the calling thread.
+        unsafe { *__errno_location() = EBADF };
+    }
+    fd
 }
 
 ///
