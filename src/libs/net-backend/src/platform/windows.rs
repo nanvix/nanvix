@@ -561,6 +561,66 @@ pub(crate) fn shutdown_to_platform(how: Shutdown) -> libc::c_int {
 }
 
 //==================================================================================================
+// Interface Addresses
+//==================================================================================================
+
+use ::windows_sys::Win32::{
+    Foundation::{
+        ERROR_NOT_FOUND,
+        NO_ERROR,
+    },
+    NetworkManagement::IpHelper::{
+        FreeMibTable,
+        GetUnicastIpAddressTable,
+        MIB_UNICASTIPADDRESS_ROW,
+        MIB_UNICASTIPADDRESS_TABLE,
+    },
+    Networking::WinSock::{
+        IpDadStateDeprecated,
+        IpDadStatePreferred,
+        AF_INET as WINSOCK_AF_INET,
+    },
+};
+
+/// Returns the unicast IPv4 addresses (network-order octets) of the interfaces of the host, or the
+/// error of `GetUnicastIpAddressTable()`; their anycast addresses are in another table.
+pub(crate) fn interface_ipv4_addresses() -> Result<Vec<[u8; 4]>, i32> {
+    let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = ::core::ptr::null_mut();
+    // SAFETY: `table` receives the table that the function allocates.
+    match unsafe { GetUnicastIpAddressTable(WINSOCK_AF_INET, &mut table) } {
+        NO_ERROR => {},
+        // No interface has an IPv4 address.
+        ERROR_NOT_FOUND => return Ok(Vec::new()),
+        error => return Err(error as i32),
+    }
+    // SAFETY: the table holds `NumEntries` rows, and it is freed only below.
+    let rows: &[MIB_UNICASTIPADDRESS_ROW] = unsafe {
+        ::core::slice::from_raw_parts(
+            (&raw const (*table).Table).cast(),
+            (*table).NumEntries as usize,
+        )
+    };
+    let addresses: Vec<[u8; 4]> = owned_ipv4_addresses(rows);
+    // SAFETY: `table` is the table that `GetUnicastIpAddressTable()` allocated, freed once.
+    unsafe { FreeMibTable(table.cast()) };
+    Ok(addresses)
+}
+
+/// Returns the IPv4 addresses (network-order octets) of `rows` that lead to the host: those that
+/// the host found no other owner of, and uses (preferred or deprecated ones). A tentative address
+/// is not in use yet, and a duplicate one belongs to another host.
+fn owned_ipv4_addresses(rows: &[MIB_UNICASTIPADDRESS_ROW]) -> Vec<[u8; 4]> {
+    rows.iter()
+        .filter(|row| [IpDadStatePreferred, IpDadStateDeprecated].contains(&row.DadState))
+        // SAFETY: every member of the address starts with its family.
+        .filter(|row| unsafe { row.Address.si_family } == WINSOCK_AF_INET)
+        // SAFETY: the address is an IPv4 one, in network byte order, so the bytes of `S_addr` in
+        // memory are its octets.
+        .map(|row| unsafe { row.Address.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes())
+        .collect()
+}
+
+//==================================================================================================
 // Winsock FFI Bindings
 //==================================================================================================
 

@@ -440,6 +440,48 @@ pub(crate) fn shutdown_to_platform(how: Shutdown) -> libc::c_int {
 }
 
 //==================================================================================================
+// Interface Addresses
+//==================================================================================================
+
+/// Returns the unicast IPv4 addresses (network-order octets) of the interfaces of the host, or the
+/// error of `getifaddrs()`.
+pub(crate) fn interface_ipv4_addresses() -> Result<Vec<[u8; 4]>, i32> {
+    let mut list: *mut libc::ifaddrs = ::core::ptr::null_mut();
+    // SAFETY: `list` is a valid location for the pointer to the list that `getifaddrs()` allocates.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return Err(last_socket_error());
+    }
+    let mut addresses: Vec<[u8; 4]> = Vec::new();
+    let mut entry: *const libc::ifaddrs = list;
+    while !entry.is_null() {
+        // SAFETY: `entry` is an entry of the list that `getifaddrs()` returned, which is not freed
+        // until the loop ends.
+        let interface: &libc::ifaddrs = unsafe { &*entry };
+        let address: *const libc::sockaddr = interface.ifa_addr;
+        // SAFETY: an address of an entry, if any, starts with its family, and it is a full
+        // `sockaddr_in` if that is `AF_INET`. It is read unaligned to need no alignment.
+        if !address.is_null() && libc::c_int::from(unsafe { (*address).sa_family }) == libc::AF_INET
+        {
+            let address: libc::sockaddr_in =
+                unsafe { address.cast::<libc::sockaddr_in>().read_unaligned() };
+            // The address is in network byte order, so its bytes in memory are its octets.
+            let octets: [u8; 4] = address.sin_addr.s_addr.to_ne_bytes();
+            addresses.extend(is_unicast(octets).then_some(octets));
+        }
+        entry = interface.ifa_next;
+    }
+    // SAFETY: `list` is the list that `getifaddrs()` returned, and it is freed once.
+    unsafe { libc::freeifaddrs(list) };
+    Ok(addresses)
+}
+
+/// Returns whether the address `octets` of an interface is unicast: neither the broadcast address
+/// (`255.255.255.255`) nor a multicast group (`224.0.0.0/4`), which Linux can assign (`autojoin`).
+fn is_unicast(octets: [u8; 4]) -> bool {
+    octets != [255; 4] && !::std::net::Ipv4Addr::from(octets).is_multicast()
+}
+
+//==================================================================================================
 // Tests
 //==================================================================================================
 

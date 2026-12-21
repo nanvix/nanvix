@@ -783,6 +783,94 @@ fn ipv6_destinations_are_denied_under_restrictions() {
     }
 }
 
+/// Returns addresses of the local host: aliases in the loopback block, the address from which the
+/// host sends to a remote destination, if any, which routing finds, and those of its interfaces.
+fn local_host_addresses() -> Vec<[u8; 4]> {
+    let mut addresses: Vec<[u8; 4]> = vec![[127, 0, 0, 1], [127, 0, 0, 2], [127, 1, 2, 3]];
+    // Connecting a UDP socket sends nothing: it only picks the route and the source address.
+    let socket: UdpSocket = UdpSocket::bind("0.0.0.0:0").expect("bind a socket");
+    if let (Ok(()), Ok(::std::net::SocketAddr::V4(source))) =
+        (socket.connect("192.0.2.1:9"), socket.local_addr())
+    {
+        addresses.push(source.ip().octets());
+    }
+    let interfaces: Vec<[u8; 4]> = ::net_backend::filter::interface_addresses()
+        .expect("the host should list the addresses of its interfaces");
+    addresses.extend(interfaces.into_iter().filter(|addr| addr[0] != 127));
+    addresses
+}
+
+/// Tests that a block rule for the local host denies a service of the host through every address
+/// of the local host with `EACCES`, but no other service.
+#[test]
+fn local_host_block_rule_covers_every_local_address() {
+    // A socket bound to a port of every address, without listening, keeps other services off it.
+    let reserver: NetworkDaemon = unrestricted();
+    let reserved: i32 = tcp_socket(&reserver);
+    bind(&reserver, reserved, &ipv4([0; 4], 0)).expect("reserve a port");
+    let port: u16 = local_port(&reserver, reserved);
+    let other: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind another listener");
+    let other_port: u16 = other.local_addr().expect("listener address").port();
+    let daemon: NetworkDaemon = daemon_blocking(&format!("tcp:host:{port}"));
+
+    for octets in local_host_addresses() {
+        let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+            .expect("create a stream socket");
+        let connected: Result<(), ErrorCode> = connect(&daemon, stream, &ipv4(octets, port));
+        assert_eq!(connected, Err(ErrorCode::PermissionDenied), "connect() to {octets:?}");
+        close(&daemon, stream).expect("close the stream socket");
+    }
+    let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create a stream socket");
+    connect(&daemon, stream, &loopback(other_port)).expect("connect to another service");
+    close(&daemon, stream).expect("close the stream socket");
+    close(&reserver, reserved).expect("close the reserved socket");
+}
+
+/// Tests that an allow rule for the local host permits a service of the host through every address
+/// of the local host, but no other service.
+#[test]
+fn local_host_allow_rule_covers_every_local_address() {
+    let receiver: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind a receiver");
+    let port: u16 = receiver.local_addr().expect("receiver address").port();
+    let daemon: NetworkDaemon = daemon_allowing(&format!("udp:host:{port}"));
+
+    let datagram: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Datagram, Protocol::Udp)
+        .expect("create a datagram socket");
+    // A datagram to the loopback address reaches the receiver.
+    sendto(&daemon, datagram, b"ping", &loopback(port)).expect("sendto() to the receiver");
+    receiver
+        .set_read_timeout(Some(RETURN_TIMEOUT))
+        .expect("set the read timeout");
+    let mut buffer: [u8; 8] = [0; 8];
+    let (count, _): (usize, ::std::net::SocketAddr) = receiver
+        .recv_from(&mut buffer)
+        .expect("receive the datagram");
+    assert_eq!(&buffer[..count], b"ping", "the receiver should get the datagram");
+    let other: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind another receiver");
+    let other_port: u16 = other.local_addr().expect("receiver address").port();
+    let sent: Result<(), ErrorCode> = sendto(&daemon, datagram, b"ping", &loopback(other_port));
+    assert_eq!(sent, Err(ErrorCode::PermissionDenied), "sendto() to another port");
+    connect(&daemon, datagram, &loopback(port)).expect("connect() to the receiver");
+    // The policy permits the other addresses too. Another process may own the port at them, so the
+    // socket connects to them, which sends nothing; the host may still fail such a connection.
+    for octets in local_host_addresses() {
+        let connected: Result<(), ErrorCode> = connect(&daemon, datagram, &ipv4(octets, port));
+        assert_ne!(connected, Err(ErrorCode::PermissionDenied), "connect() to {octets:?}");
+    }
+    close(&daemon, datagram).expect("close the datagram socket");
+}
+
+/// Tests the startup warning of a block rule for one loopback address, with its rule for `host`.
+#[test]
+fn startup_warns_of_block_rules_for_one_local_address() {
+    let block: [String; 2] = ["tcp:127.0.0.1:8080".to_string(), "127.0.0.0/8".to_string()];
+    let filter: HostFilter = HostFilter::from_lists(&[], &block, false).expect("valid rules");
+    let warnings: Vec<String> = NetworkDaemon::startup_warnings(&filter);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("block rule tcp:127.0.0.1:8080 "), "{warnings:?}");
+    assert!(warnings[0].contains("block tcp:host:8080, which covers "), "{warnings:?}");
+}
 //==================================================================================================
 // Socket Addresses
 //==================================================================================================

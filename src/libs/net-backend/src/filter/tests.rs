@@ -290,7 +290,7 @@ fn rule_parses_transport_and_port() {
         assert_eq!(rule.is_address_only(), transport.is_none() && port.is_none(), "{entry}");
     }
     let any: HostRule = HostRule::parse("udp:0.0.0.0/0:53").expect("valid rule");
-    assert!(any.cidr().contains([8, 8, 8, 8]));
+    assert!(matches!(any.target(), HostTarget::Cidr(cidr) if cidr.contains([8, 8, 8, 8])));
     let block: Ipv4Cidr = Ipv4Cidr::parse("10.0.0.0/8").expect("valid block");
     assert_eq!(HostRule::parse("10.0.0.0/8"), Some(HostRule::from(block)));
 }
@@ -375,4 +375,226 @@ fn dns_exception_covers_tcp_and_udp_only() {
     let f = policy(HostAction::Deny, &[], &["udp:0.0.0.0/0:53"], true);
     assert!(!f.permits_endpoint(Some(Transport::Udp), [8, 8, 8, 8], 53));
     assert!(f.permits_endpoint(Some(Transport::Tcp), [8, 8, 8, 8], 53));
+}
+
+//==================================================================================================
+// Rules for the local host
+//==================================================================================================
+
+/// Address of an interface of the local host, in the tests that do not use the real interfaces.
+const INTERFACE: [u8; 4] = [192, 168, 1, 10];
+
+/// Address outside of the local host, next to [`INTERFACE`].
+const NEIGHBOR: [u8; 4] = [192, 168, 1, 11];
+
+/// Lists the loopback address and [`INTERFACE`] as the interface addresses of the local host.
+fn one_interface() -> Option<Vec<[u8; 4]>> {
+    Some(vec![LOOPBACK, INTERFACE])
+}
+
+/// Fails to list the addresses of the interfaces of the local host.
+fn no_interfaces() -> Option<Vec<[u8; 4]>> {
+    None
+}
+
+/// Returns whether `f` permits traffic to `addr`:`port` over `transport`, with the interfaces of
+/// the local host that `interfaces` lists.
+fn permits_with(
+    f: &HostFilter,
+    interfaces: InterfaceLookup<'_>,
+    transport: Option<Transport>,
+    addr: [u8; 4],
+    port: u16,
+) -> bool {
+    f.evaluate(transport, addr, port, interfaces) == HostAction::Allow
+}
+
+/// Returns the address from which this host sends to a remote destination, an address of one of its
+/// interfaces that routing finds without listing them, or `None` if the host has no route to one.
+fn source_address() -> Option<[u8; 4]> {
+    // Connecting a UDP socket sends nothing: it only picks the route and the source address.
+    let socket: ::std::net::UdpSocket = ::std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    match socket.local_addr().ok()? {
+        ::std::net::SocketAddr::V4(source) => Some(source.ip().octets()),
+        ::std::net::SocketAddr::V6(_) => None,
+    }
+}
+
+#[test]
+fn local_host_rule_parses_and_formats() {
+    let cases: [(&str, Option<Transport>, Option<u16>); 5] = [
+        ("host", None, None),
+        ("tcp:host", Some(Transport::Tcp), None),
+        ("tcp:host:8080", Some(Transport::Tcp), Some(8080)),
+        ("udp:host:53", Some(Transport::Udp), Some(53)),
+        ("host:22", None, Some(22)),
+    ];
+    for (entry, transport, port) in cases {
+        let rule: HostRule = HostRule::parse(entry).expect(entry);
+        assert_eq!(rule.target(), HostTarget::LocalHost, "target of {entry}");
+        assert_eq!(rule.transport(), transport, "transport of {entry}");
+        assert_eq!(rule.port().map(NonZeroU16::get), port, "port of {entry}");
+        assert_eq!(rule.to_string(), entry, "{entry} should format as it parses");
+    }
+    // Every rule formats as it parses, so that it parses back to itself.
+    for entry in "10.0.0.0/8 tcp:127.0.0.1:8080 udp:0.0.0.0/0:53 10.0.0.1:22 host".split(' ') {
+        let rule: HostRule = HostRule::parse(entry).expect(entry);
+        assert_eq!(rule.to_string(), entry, "{entry} should format as it parses");
+    }
+    // A block formats with its network address.
+    let block: HostRule = HostRule::parse("10.1.2.3/8").expect("valid rule");
+    assert_eq!(block.to_string(), "10.0.0.0/8");
+    for entry in "host/8 tcp:host/32:80 HOST localhost tcp:host:0 hosts host:".split(' ') {
+        assert_eq!(HostRule::parse(entry), None, "{entry} should be rejected");
+    }
+}
+
+#[test]
+fn local_host_deny_rule_covers_every_local_address() {
+    let f = policy(HostAction::Allow, &[], &["tcp:host:8080"], false);
+    let tcp: Option<Transport> = Some(Transport::Tcp);
+    // Every address of the loopback block and of the interfaces of the host is denied.
+    for addr in [LOOPBACK, [127, 0, 0, 2], [127, 255, 255, 254], INTERFACE] {
+        assert!(!permits_with(&f, &one_interface, tcp, addr, 8080), "{addr:?}:8080");
+        // A socket without ports could reach the denied port.
+        assert!(!permits_with(&f, &one_interface, None, addr, 0), "{addr:?} without ports");
+    }
+    // Other destinations, ports and transports are not.
+    assert!(permits_with(&f, &one_interface, tcp, NEIGHBOR, 8080));
+    assert!(permits_with(&f, &one_interface, tcp, [10, 0, 0, 1], 8080));
+    assert!(permits_with(&f, &one_interface, tcp, LOOPBACK, 8081));
+    assert!(permits_with(&f, &one_interface, Some(Transport::Udp), INTERFACE, 8080));
+    assert!(permits_with(&f, &one_interface, None, NEIGHBOR, 0));
+    // A deny rule for the local host wins over an allow rule for a block that covers the address.
+    let f = policy(HostAction::Deny, &["192.168.1.0/24"], &["tcp:host:8080"], false);
+    assert!(!permits_with(&f, &one_interface, tcp, INTERFACE, 8080));
+    assert!(permits_with(&f, &one_interface, tcp, NEIGHBOR, 8080));
+}
+
+#[test]
+fn local_host_allow_rule_permits_every_local_address() {
+    let f = policy(HostAction::Deny, &["tcp:host:8080"], &[], false);
+    let tcp: Option<Transport> = Some(Transport::Tcp);
+    for addr in [LOOPBACK, [127, 0, 0, 2], INTERFACE] {
+        assert!(permits_with(&f, &one_interface, tcp, addr, 8080), "{addr:?}:8080");
+        // A rule with a transport and a port does not permit a socket without ports.
+        assert!(!permits_with(&f, &one_interface, None, addr, 0), "{addr:?} without ports");
+    }
+    assert!(!permits_with(&f, &one_interface, tcp, NEIGHBOR, 8080));
+    assert!(!permits_with(&f, &one_interface, tcp, INTERFACE, 8081));
+    // A rule for every port over every transport permits a socket without ports.
+    let f = policy(HostAction::Deny, &["host"], &[], false);
+    assert!(permits_with(&f, &one_interface, None, INTERFACE, 0));
+    assert!(!permits_with(&f, &one_interface, None, NEIGHBOR, 0));
+}
+
+#[test]
+fn local_host_rule_fails_closed_without_interface_addresses() {
+    let tcp: Option<Transport> = Some(Transport::Tcp);
+    // A deny rule denies the destinations that it may cover, and an allow rule permits none.
+    let blocklist = policy(HostAction::Allow, &[], &["tcp:host:8080"], false);
+    assert!(!permits_with(&blocklist, &no_interfaces, tcp, NEIGHBOR, 8080));
+    assert!(permits_with(&blocklist, &no_interfaces, tcp, NEIGHBOR, 8081));
+    let allowlist = policy(HostAction::Deny, &["tcp:host:8080", "host"], &[], false);
+    assert!(!permits_with(&allowlist, &no_interfaces, tcp, INTERFACE, 8080));
+    // A failed listing is not retried for the next rule of the check, which a retry would match.
+    let lookups: ::std::cell::Cell<usize> = ::std::cell::Cell::new(0);
+    let flaky = || one_interface().filter(|_| lookups.replace(lookups.get() + 1) > 0);
+    assert!(!permits_with(&allowlist, &flaky, tcp, INTERFACE, 8080));
+    assert_eq!(lookups.get(), 1, "the check should list the interfaces once");
+    // The loopback block needs no list.
+    assert!(!permits_with(&blocklist, &no_interfaces, tcp, [127, 0, 0, 2], 8080));
+    assert!(permits_with(&allowlist, &no_interfaces, tcp, [127, 0, 0, 2], 8080));
+}
+
+#[test]
+fn local_host_rule_follows_interface_changes() {
+    let interfaces: ::std::cell::RefCell<Vec<[u8; 4]>> = ::std::cell::RefCell::new(vec![LOOPBACK]);
+    let listing = || Some(interfaces.borrow().clone());
+    let tcp: Option<Transport> = Some(Transport::Tcp);
+    let f = policy(HostAction::Allow, &[], &["tcp:host:8080"], false);
+    // The same policy denies an address only while an interface of the host has it.
+    assert!(permits_with(&f, &listing, tcp, NEIGHBOR, 8080));
+    interfaces.borrow_mut().push(NEIGHBOR);
+    assert!(!permits_with(&f, &listing, tcp, NEIGHBOR, 8080));
+    interfaces.borrow_mut().retain(|addr| *addr != NEIGHBOR);
+    assert!(permits_with(&f, &listing, tcp, NEIGHBOR, 8080));
+}
+
+#[test]
+fn local_host_deny_rule_overrides_the_dns_exception() {
+    let udp: Option<Transport> = Some(Transport::Udp);
+    let f = policy(HostAction::Deny, &["10.0.0.0/8"], &["udp:host:53"], true);
+    // DNS to the local host is denied, even when the interfaces cannot be listed.
+    assert!(!permits_with(&f, &one_interface, udp, INTERFACE, 53));
+    assert!(!permits_with(&f, &no_interfaces, udp, NEIGHBOR, 53));
+    // The DNS exception permits DNS to other destinations.
+    assert!(permits_with(&f, &one_interface, udp, NEIGHBOR, 53));
+}
+
+#[test]
+fn interfaces_are_listed_only_when_a_local_host_rule_needs_them() {
+    let lookups: ::std::cell::Cell<usize> = ::std::cell::Cell::new(0);
+    let counting = || {
+        lookups.set(lookups.get() + 1);
+        one_interface()
+    };
+    let tcp: Option<Transport> = Some(Transport::Tcp);
+    let f = policy(HostAction::Deny, &["tcp:host:8080"], &["tcp:host:8080", "10.0.0.0/8"], false);
+    // Rules for other ports or transports, rules for addresses, even when listed after a rule for
+    // the local host, and loopback destinations do not need the list.
+    assert!(!permits_with(&f, &counting, tcp, NEIGHBOR, 8081));
+    assert!(!permits_with(&f, &counting, Some(Transport::Udp), NEIGHBOR, 8080));
+    assert!(!permits_with(&f, &counting, tcp, [127, 0, 0, 2], 8080));
+    assert!(!permits_with(&f, &counting, tcp, [10, 0, 0, 1], 8080));
+    let allowlist = policy(HostAction::Deny, &["tcp:host:8080", "10.0.0.0/8"], &[], false);
+    assert!(permits_with(&allowlist, &counting, tcp, [10, 0, 0, 1], 8080));
+    assert_eq!(lookups.get(), 0);
+    // Two rules for the local host that need the list list the interfaces once, and deny wins.
+    assert!(!permits_with(&f, &counting, tcp, INTERFACE, 8080));
+    assert_eq!(lookups.get(), 1);
+    // Neither does a destination that the DNS exception permits, or one that nothing would permit.
+    let f = policy(HostAction::Deny, &["host"], &[], true);
+    assert!(permits_with(&f, &counting, Some(Transport::Udp), NEIGHBOR, 53));
+    let f = policy(HostAction::Deny, &["10.0.0.0/8"], &["host"], false);
+    assert!(!permits_with(&f, &counting, Some(Transport::Udp), NEIGHBOR, 9));
+    assert_eq!(lookups.get(), 1);
+}
+
+#[test]
+fn local_address_deny_rules_name_one_local_address() {
+    let deny: Vec<&str> = "tcp:127.0.0.1:8080 127.0.0.2 udp:192.168.1.10:53 tcp:host:8080 \
+                           127.0.0.0/8 192.168.1.0/24 192.168.1.11"
+        .split_whitespace()
+        .collect();
+    let f = policy(HostAction::Allow, &["127.0.0.1"], &deny, false);
+    let rules = |interfaces: InterfaceLookup<'_>| -> Vec<String> {
+        let rules: Vec<HostRule> = f.local_address_deny_rules_with(interfaces);
+        rules.iter().map(HostRule::to_string).collect()
+    };
+    assert_eq!(rules(&one_interface), ["tcp:127.0.0.1:8080", "127.0.0.2", "udp:192.168.1.10:53"]);
+    // Without the list of interfaces, only the loopback addresses are known to be local.
+    assert_eq!(rules(&no_interfaces), ["tcp:127.0.0.1:8080", "127.0.0.2"]);
+}
+
+/// Tests that this host lists its addresses, and that a rule for the local host covers every one.
+#[test]
+fn local_host_rule_covers_the_interfaces_of_this_host() {
+    // Addresses may change (DHCP, VPN): they are listed up to three times, until the list has the
+    // loopback address and the one from which the host sends to a remote destination, if any.
+    let addresses: Vec<[u8; 4]> = (0..3)
+        .map(|_| interface_addresses().expect("the host should list its addresses"))
+        .find(|list| list.contains(&LOOPBACK) && source_address().is_none_or(|s| list.contains(&s)))
+        .expect("the loopback address and the one from which the host sends should be listed");
+    let listing = || Some(addresses.clone());
+    let f = policy(HostAction::Allow, &[], &["udp:host:5353"], false);
+    for addr in &addresses {
+        assert!(!permits_with(&f, &listing, Some(Transport::Udp), *addr, 5353), "{addr:?}");
+    }
+    // Documentation addresses (RFC 5737) belong to no host, unless this one has one of them.
+    let documentation: [[u8; 4]; 3] = [[192, 0, 2, 1], [198, 51, 100, 1], [203, 0, 113, 1]];
+    if let Some(remote) = documentation.into_iter().find(|a| !addresses.contains(a)) {
+        assert!(permits_with(&f, &listing, Some(Transport::Udp), remote, 5353), "{remote:?}");
+    }
 }

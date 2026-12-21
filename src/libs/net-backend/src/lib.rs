@@ -21,6 +21,7 @@ pub use filter::{
     HostAction,
     HostFilter,
     HostRule,
+    HostTarget,
     InvalidHostRule,
     Ipv4Cidr,
     Transport,
