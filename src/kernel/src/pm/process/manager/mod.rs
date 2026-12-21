@@ -4593,6 +4593,82 @@ impl ProcessManager {
         }
     }
 
+    ///
+    /// # Description
+    ///
+    /// Unmaps a range of pages from the address space of a process, from the lowest page up. A page
+    /// that is not mapped is skipped. A page that is mapped but cannot be unmapped stops the
+    /// unmapping: that page and the pages above it are left as they are, so that the pages of the
+    /// range that are still mapped are always its highest ones.
+    ///
+    /// # Parameters
+    ///
+    /// - `mm`: Virtual memory manager.
+    /// - `pid`: Process identifier.
+    /// - `vaddr`: Page-aligned virtual address of the first page of the range.
+    /// - `npages`: Number of pages of the range.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, empty is returned: every page of the range was mapped, and is
+    /// now unmapped. Otherwise, an error is returned instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::InvalidArgument`]: The size of the range overflows. No page is unmapped.
+    /// - [`ErrorCode::BadAddress`]: The range is empty, or it does not lie entirely in user space.
+    ///   No page is unmapped.
+    /// - [`ErrorCode::NoSuchEntry`]: Some pages of the range were not mapped. The other pages of
+    ///   the range are unmapped.
+    /// - Any error of [`VirtMemoryManager::try_unmap_upage`]: A page could not be unmapped.
+    ///
+    pub fn munmap_range(
+        &mut self,
+        mm: &mut VirtMemoryManager,
+        pid: ProcessIdentifier,
+        vaddr: PageAligned<VirtualAddress>,
+        npages: usize,
+    ) -> Result<(), Error> {
+        // Check that the range lies in user space, which also keeps the address of each of its
+        // pages from overflowing.
+        let size: usize = match npages.checked_mul(PAGE_SIZE) {
+            Some(size) => size,
+            None => {
+                let reason: &str = "size of range overflows";
+                error!("{reason} (pid={pid:?}, vaddr={vaddr:?}, npages={npages})");
+                return Err(Error::new(ErrorCode::InvalidArgument, reason));
+            },
+        };
+        if let Err(error) = UserAddress::from_region(vaddr.into_inner(), size) {
+            error!("range is not in user space (pid={pid:?}, vaddr={vaddr:?}, npages={npages})");
+            return Err(error);
+        }
+
+        let mut process: ProcessRefMut = self.find_process_mut(pid)?;
+        let vmem: &mut Vmem = process.state_mut().vmem_mut();
+        let mut unmapped: usize = 0;
+        for index in 0..npages {
+            let page: PageAligned<VirtualAddress> =
+                PageAligned::from_raw_value(vaddr.into_raw_value() + index * PAGE_SIZE)?;
+            match mm.try_unmap_upage(vmem, page) {
+                Ok(true) => unmapped += 1,
+                Ok(false) => {},
+                Err(error) => {
+                    error!("failed to unmap page (pid={pid:?}, page={page:?}, error={error:?})");
+                    return Err(error);
+                },
+            }
+        }
+
+        if unmapped != npages {
+            let reason: &str = "pages are not mapped";
+            error!("{reason} (pid={pid:?}, vaddr={vaddr:?}, npages={npages}, unmapped={unmapped})");
+            return Err(Error::new(ErrorCode::NoSuchEntry, reason));
+        }
+
+        Ok(())
+    }
+
     pub fn mctrl(
         &mut self,
         mm: &mut VirtMemoryManager,

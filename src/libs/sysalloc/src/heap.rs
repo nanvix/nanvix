@@ -140,12 +140,13 @@ impl Heap {
         Ok(())
     }
 
-    /// Shrinks the heap by unmapping tail pages from the end backwards.
+    /// Shrinks the heap by unmapping its tail pages, with one kernel call.
     ///
-    /// Pages are unmapped in reverse order (highest address first). If a `munmap` call fails,
-    /// unmapping stops immediately and `self.size` is updated to reflect the lowest still-mapped
-    /// boundary. This guarantees that `self.size` always represents the actual contiguous mapped
-    /// extent, preventing inconsistencies between metadata and the page table.
+    /// The heap drops the tail pages even if the kernel call fails, so that `self.size` never covers
+    /// a page that is not mapped: the kernel unmaps the tail pages from the lowest one up, and if it
+    /// fails to unmap one, it leaves that one and the pages above it mapped, but not the pages below
+    /// it (see [`unmap_range()`]). The tail pages that are still mapped are then leaked, and the
+    /// heap cannot grow over them.
     ///
     /// # Parameters
     ///
@@ -172,28 +173,13 @@ impl Heap {
         // capability-sensitive unmapping.
         let pid: ProcessIdentifier = kcall::pm::getpid()?;
 
-        // Unmap tail pages from the end backwards, stopping at the first failure so that
-        // self.size always reflects the actual contiguous mapped extent.
+        // Unmap the tail pages, and drop them from the heap whether or not this succeeds.
         let base_raw: usize = self.base.into_raw_value();
-        let new_end: usize = base_raw + new_size;
-        let old_end: usize = base_raw + self.size;
-
-        for page in (new_end..old_end).step_by(mem::PAGE_SIZE).rev() {
-            let page_addr: VirtualAddress = VirtualAddress::from_raw_value(page);
-            if let Err(error) = kcall::mm::__kcall_munmap(pid, page_addr) {
-                ::syslog::warn!(
-                    "shrink(): failed to unmap page at {:X?}, stopping (error={:?})",
-                    page_addr,
-                    error
-                );
-                self.size = (page + mem::PAGE_SIZE) - base_raw;
-                return Err(error);
-            }
-        }
-
-        // All tail pages unmapped successfully.
+        let new_end: VirtualAddress = VirtualAddress::from_raw_value(base_raw + new_size);
+        let old_end: VirtualAddress = VirtualAddress::from_raw_value(base_raw + self.size);
+        let result: Result<(), Error> = unmap_range(pid, new_end, old_end);
         self.size = new_size;
-        Ok(())
+        result
     }
 }
 
@@ -245,7 +231,11 @@ pub fn map_range(
     Ok(())
 }
 
-/// Unmap pages in the range [start, end).
+/// Unmap pages in the range [start, end), with one kernel call.
+///
+/// The kernel unmaps the pages from the lowest one up, and skips those that are not mapped, but
+/// stops at a page that it fails to unmap, which it leaves mapped with the pages above it (see
+/// `__kcall_munmap_range()`).
 pub fn unmap_range(
     pid: ProcessIdentifier,
     start: VirtualAddress,
@@ -257,27 +247,24 @@ pub fn unmap_range(
     debug_assert!(end.is_aligned(PAGE_ALIGNMENT));
     debug_assert!(start < end);
 
-    let mut ret: Result<(), Error> = Ok(());
-    let start: usize = start.into_raw_value();
-    let end: usize = end.into_raw_value();
-    for vaddr in (start..end).step_by(mem::PAGE_SIZE) {
-        debug_assert!(vaddr != end);
-
-        let vaddr: VirtualAddress = VirtualAddress::from_raw_value(vaddr);
-
-        if let Err(error) = kcall::mm::__kcall_munmap(pid, vaddr) {
-            ::syslog::warn!(
-                "unmap_range(): failed to unmap page at {:X?}, skipping (error={:?})",
-                vaddr,
-                error
-            );
-
-            // Save error.
-            ret = Err(error);
-        }
+    // If the range is empty, there's nothing to do.
+    let npages: usize =
+        end.into_raw_value().saturating_sub(start.into_raw_value()) / mem::PAGE_SIZE;
+    if npages == 0 {
+        return Ok(());
     }
 
-    ret
+    if let Err(error) = kcall::mm::__kcall_munmap_range(pid, start, npages) {
+        ::syslog::warn!(
+            "unmap_range(): failed to unmap pages at {:X?}..{:X?} (error={:?})",
+            start,
+            end,
+            error
+        );
+        return Err(error);
+    }
+
+    Ok(())
 }
 impl Drop for Heap {
     fn drop(&mut self) {

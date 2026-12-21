@@ -122,6 +122,65 @@ pub fn __kcall_munmap(pid: ProcessIdentifier, vaddr: VirtualAddress) -> Result<(
 }
 
 //==================================================================================================
+// Unmap Memory Pages
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Unmaps a range of pages with one kernel call, instead of one kernel call per page as
+/// [`__kcall_munmap`] does. The pages are unmapped from the lowest one up. A page that is not
+/// mapped is skipped. A page that is mapped but cannot be unmapped stops the kernel call: that page
+/// and the pages above it are left as they are, so that the pages of the range that are still
+/// mapped are always its highest ones.
+///
+/// # Parameters
+///
+/// - `pid`: Identifier of the target process.
+/// - `vaddr`: Page-aligned virtual address of the first page.
+/// - `npages`: Number of pages to unmap.
+///
+/// # Returns
+///
+/// Upon success, empty is returned: every page of the range was mapped, and is now unmapped. Upon
+/// failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: `npages` is zero or exceeds the number of pages of the mmap
+///   region. No page is unmapped.
+/// - [`ErrorCode::BadAddress`]: `vaddr` is not page-aligned, or the range does not lie entirely in
+///   user space, which includes a `vaddr` that does not fit in 32 bits. No page is unmapped.
+/// - [`ErrorCode::PermissionDenied`]: `pid` is not the calling process, which does not have the
+///   memory management capability. No page is unmapped.
+/// - [`ErrorCode::NoSuchEntry`]: Some pages of the range were not mapped. The other pages of the
+///   range are unmapped.
+/// - Any other error: A page could not be unmapped.
+///
+#[unsafe(no_mangle)]
+pub fn __kcall_munmap_range(
+    pid: ProcessIdentifier,
+    vaddr: VirtualAddress,
+    npages: usize,
+) -> Result<(), Error> {
+    // The kernel call carries the address in a 32-bit register, so reject an address that does not
+    // fit rather than truncating it, which would unmap another range: such an address does not lie
+    // in user space.
+    let vaddr_u32: u32 = u32::try_from(vaddr.into_raw_value())
+        .map_err(|_| Error::new(ErrorCode::BadAddress, "vaddr exceeds u32 range"))?;
+    let npages_u32: u32 = u32::try_from(npages)
+        .map_err(|_| Error::new(ErrorCode::InvalidArgument, "npages exceeds u32 range"))?;
+    let result: i64 =
+        kcall3!(KcallNumber::MemoryUnmapRange.into(), pid.try_into()?, vaddr_u32, npages_u32);
+
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(Error::new(ErrorCode::try_from(result)?, "failed to munmap_range()"))
+    }
+}
+
+//==================================================================================================
 // Change Memory Protection
 //==================================================================================================
 

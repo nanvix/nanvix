@@ -24,7 +24,7 @@ use ::sys::{
         __kcall_mmap,
         __kcall_mmap_shared,
         __kcall_mprotect,
-        __kcall_munmap,
+        __kcall_munmap_range,
     },
     mm::{
         AccessPermission,
@@ -515,18 +515,20 @@ impl MemorySegment {
     ///
     /// # Description
     ///
-    /// Unmaps the pages of the memory segment, from the lowest one up. Unlike dropping the segment,
-    /// this stops at the first page that cannot be unmapped, so that the pages that are still mapped
-    /// are always the highest ones of the segment, and it reports whether every page was unmapped,
-    /// so that the caller can release the range of the segment only when none of its pages is still
-    /// mapped. The child of a `fork()` relies on the former to finish unmapping a segment that
-    /// another thread of its parent was unmapping.
+    /// Unmaps the pages of the memory segment with one kernel call, which unmaps them from the
+    /// lowest one up, skipping the pages that are not mapped, and stops at a page that it fails to
+    /// unmap, so that the pages that are still mapped are always the highest ones of the segment.
+    /// The child of a `fork()` relies on this to finish unmapping a segment that another thread of
+    /// its parent was unmapping. Unlike dropping the segment, this reports whether every page was
+    /// unmapped, so that the caller can release the range of the segment only when none of its
+    /// pages is still mapped.
     ///
     /// # Returns
     ///
     /// On success, this function returns empty. On failure, it returns an `Error` indicating the
-    /// reason for the failure, and the pages from the one that could not be unmapped up are still
-    /// mapped.
+    /// reason for the failure: [`ErrorCode::NoSuchEntry`] if some pages were not mapped, the other
+    /// pages being unmapped, and otherwise the pages from the one that could not be unmapped up are
+    /// still mapped.
     ///
     pub fn unmap(self) -> Result<(), Error> {
         // The pages are unmapped here, so dropping the segment must not unmap them again.
@@ -535,16 +537,11 @@ impl MemorySegment {
         // Resolve the owning pid; see map() for the rationale.
         let pid: ProcessIdentifier = kcall::pm::getpid()?;
 
-        let start: usize = segment.base.into_raw_value();
-        for vaddr in (start..start + segment.capacity).step_by(PAGE_SIZE) {
-            let vaddr: VirtualAddress = VirtualAddress::from_raw_value(vaddr);
-            if let Err(error) = __kcall_munmap(pid, vaddr) {
-                ::syslog::warn!("unmap(): failed to unmap page at {vaddr:X?} (error={error:?})");
-                return Err(error);
-            }
-        }
-
-        Ok(())
+        unmap_range(
+            pid,
+            segment.base,
+            VirtualAddress::from_raw_value(segment.base.into_raw_value() + segment.capacity),
+        )
     }
 }
 
@@ -626,7 +623,7 @@ fn map_range(
     Ok(())
 }
 
-/// Unmap pages in the range [start, end).
+/// Unmap pages in the range [start, end), with one kernel call (see [`__kcall_munmap_range`]).
 fn unmap_range(
     pid: ProcessIdentifier,
     start: VirtualAddress,
@@ -638,27 +635,23 @@ fn unmap_range(
     debug_assert!(end.is_aligned(PAGE_ALIGNMENT));
     debug_assert!(start < end);
 
-    let mut ret: Result<(), Error> = Ok(());
-    let start: usize = start.into_raw_value();
-    let end: usize = end.into_raw_value();
-    for vaddr in (start..end).step_by(PAGE_SIZE) {
-        debug_assert!(vaddr != end);
-
-        let vaddr: VirtualAddress = VirtualAddress::from_raw_value(vaddr);
-
-        if let Err(error) = __kcall_munmap(pid, vaddr) {
-            ::syslog::warn!(
-                "unmap_range(): failed to unmap page at {:X?}, skipping (error={:?})",
-                vaddr,
-                error
-            );
-
-            // Save error.
-            ret = Err(error);
-        }
+    // If the range is empty, there's nothing to do.
+    let npages: usize = end.into_raw_value().saturating_sub(start.into_raw_value()) / PAGE_SIZE;
+    if npages == 0 {
+        return Ok(());
     }
 
-    ret
+    if let Err(error) = __kcall_munmap_range(pid, start, npages) {
+        ::syslog::warn!(
+            "unmap_range(): failed to unmap pages at {:X?}..{:X?} (error={:?})",
+            start,
+            end,
+            error
+        );
+        return Err(error);
+    }
+
+    Ok(())
 }
 
 /// Changes protection of pages in the range [start, end).

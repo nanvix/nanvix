@@ -59,6 +59,8 @@ pub enum KcallNumber {
     MemoryMap = KcallNumber::NR_MEMORY_MAP_SYSCALL,
     /// Unmap memory page.
     MemoryUnmap = KcallNumber::NR_MEMORY_UNMAP_SYSCALL,
+    /// Unmaps a range of memory pages.
+    MemoryUnmapRange = KcallNumber::NR_MEMORY_UNMAP_RANGE_SYSCALL,
     /// Controls a memory page.
     MemoryCtrl = KcallNumber::NR_MEMORY_CTRL_SYSCALL,
     /// Copies a memory page.
@@ -225,6 +227,7 @@ impl KcallNumber {
     const NR_TIMER_DELETE_SYSCALL: u32 = 59;
     const NR_TIMER_GETOVERRUN_SYSCALL: u32 = 60;
     const NR_GET_ENTROPY_SYSCALL: u32 = 61;
+    const NR_MEMORY_UNMAP_RANGE_SYSCALL: u32 = 62;
     const NR_INVALID_SYSCALL: u32 = u32::MAX;
 }
 
@@ -245,6 +248,7 @@ impl From<u32> for KcallNumber {
             Self::NR_RECV_SYSCALL => KcallNumber::Recv,
             Self::NR_MEMORY_MAP_SYSCALL => KcallNumber::MemoryMap,
             Self::NR_MEMORY_UNMAP_SYSCALL => KcallNumber::MemoryUnmap,
+            Self::NR_MEMORY_UNMAP_RANGE_SYSCALL => KcallNumber::MemoryUnmapRange,
             Self::NR_MEMORY_CTRL_SYSCALL => KcallNumber::MemoryCtrl,
             Self::NR_MEMORY_COPY_SYSCALL => KcallNumber::MemoryCopy,
             Self::NR_ALLOC_MMIO_SYSCALL => KcallNumber::AllocMmio,
@@ -316,6 +320,7 @@ impl From<KcallNumber> for u32 {
             KcallNumber::Recv => KcallNumber::NR_RECV_SYSCALL,
             KcallNumber::MemoryMap => KcallNumber::NR_MEMORY_MAP_SYSCALL,
             KcallNumber::MemoryUnmap => KcallNumber::NR_MEMORY_UNMAP_SYSCALL,
+            KcallNumber::MemoryUnmapRange => KcallNumber::NR_MEMORY_UNMAP_RANGE_SYSCALL,
             KcallNumber::MemoryCtrl => KcallNumber::NR_MEMORY_CTRL_SYSCALL,
             KcallNumber::MemoryCopy => KcallNumber::NR_MEMORY_COPY_SYSCALL,
             KcallNumber::AllocMmio => KcallNumber::NR_ALLOC_MMIO_SYSCALL,
