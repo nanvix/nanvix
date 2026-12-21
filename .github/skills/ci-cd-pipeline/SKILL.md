@@ -74,13 +74,16 @@ pipeline, but matrix coverage is split across multiple jobs and run on pull requ
 Matrix coverage in GitHub Actions:
 
 - `checks`: format + spellcheck + test layout (single run).
-- `lint`, `verify`, `ci-build`: `microvm` in debug and release configurations.
+- `lint`, `verify`, `ci-build`: `microvm`. `ci-build` builds debug on pull requests, release in the
+  merge queue, on pushes to `dev`, and nightly, and both on manual runs (`workflow_dispatch`), so a
+  failure specific to release builds, such as one of the integration tests restricted to them
+  (`build_modes = ["release"]`), surfaces in the merge queue.
 - `ci-test`: same matrix.
 - `ci-test-extras`: same matrix. Its test steps time out before the job does, so that a hung step
   still uploads the logs. It also runs the unit tests of the User VM (`test-uservm`) once
-  (x86, release), as the tests of its KVM backend need `/dev/kvm`, which only the privileged test
-  jobs have; the Build jobs run the other unit tests (`run-unit-tests`). On `schedule` and
-  `workflow_dispatch` events only, it also runs the Docker smoke test
+  (x86, release, so not on pull requests), as the tests of its KVM backend need `/dev/kvm`, which
+  only the privileged test jobs have; the Build jobs run the other unit tests (`run-unit-tests`). On
+  `schedule` and `workflow_dispatch` events only, it also runs the Docker smoke test
   (`scripts/docker-smoke-test.sh`) once (x86, release).
 
 The test steps of `ci-test` and `windows-integration-test` have their own `timeout-minutes`, below
@@ -96,9 +99,16 @@ step that uses the action bounds them all.
 Pull requests land on `dev` through a merge queue, which runs `ci.yml` again on `merge_group`
 events. The `dev` ruleset requires one check, `Required status check` (the `required-status-check`
 job), on pull requests and in the merge queue. It fails if any job that it needs fails or is
-cancelled, and in the merge queue the source check, lint, verify, build, test, and hosted benchmark
-jobs must also succeed. Add every new validation job to its `needs`, or the merge queue will not
-wait for it.
+cancelled, and in the merge queue the source check, lint, verify, build, and test jobs must also
+succeed. Add every new validation job to its `needs`, or the merge queue will not wait for it.
+
+Pushes to `dev` of the merge commits that the merge queue pushes, and of the release commits that
+`Create Release` pushes right after them (see Release Process), skip the source check, lint,
+verify, build, and test jobs: the merge queue validated their code, and a release commit only bumps
+the version. `ci.yml` recognizes a release commit by its subject (`Nanvix <version>`), its
+`Release-For:` trailer, and its committer (`github-actions[bot]`); other pushes to `dev` run the
+whole pipeline. The push of a release commit runs the hosted benchmarks, and the nightly run builds
+and tests the tip of `dev` in release mode before it publishes the release.
 
 The separate `Test Change Review` workflow (`test-change-review.yml`) runs on `pull_request` for
 pull requests to `dev` (GitHub blocks `pull_request_target` on public repositories by default). It
@@ -111,21 +121,21 @@ guard when editing it, and pass event values through `env`, not `${{ }}` in scri
 take effect on the pull request that makes them.
 
 The `Hosted Benchmarks` workflow (`benchmark-hosted.yml`) runs A/B benchmarks on GitHub-hosted
-runners, and gates performance regressions in the merge queue: `benchmark-hosted` on
-`ubuntu-24.04`, in the CI container with KVM, and `windows-benchmark-hosted` on a pinned
-`windows-2025` image, after the WHP probe of the Windows integration tests. Each job builds a base
-and a head in release mode, at the same path so that sccache reuses compilations, compares them
-with `scripts/benchmark.py ab`, and fails if `ab-gate` finds a regression above 10%. `ci.yml` calls
-it as a reusable workflow (`workflow_call`) in its `benchmark-hosted` job (`Hosted Benchmarks`),
-once the source checks, lint, and verify pass, on every event except pull requests: in the merge
-queue, it compares the merge group with the commit that the group is built on
-(`merge_group.base_sha`); on pushes to `dev` (except merge commits), nightly, and manual runs of
-`ci.yml`, it compares a build with itself (A/A), which fails only if the runners become too noisy
-for the threshold (`Notify Release Failure` then opens an issue). `Required status check` needs that
-job. Pull requests to `dev` run the workflow directly, only with the `benchmark` label (A/B against
-the merge base with `dev`; drafts included, documentation-only changes skipped), and so does a
-manual dispatch (A/B against the merge base with an optional `base` input): the label must trigger
-it, which in `ci.yml` would restart the whole pipeline, and its verdict does not affect
+runners: `benchmark-hosted` on `ubuntu-24.04`, in the CI container with KVM, and
+`windows-benchmark-hosted` on a pinned `windows-2025` image, after the WHP probe of the Windows
+integration tests. Each job builds a base and a head in release mode, at the same path so that
+sccache reuses compilations, compares them with `scripts/benchmark.py ab`, and fails if `ab-gate`
+finds a regression above 10%. `ci.yml` calls it as a reusable workflow (`workflow_call`) in its
+`benchmark-hosted` job (`Hosted Benchmarks`) on pushes to `dev`, nightly, and on manual runs of
+`ci.yml`, but neither on pull requests nor in the merge queue. Of the pushes to `dev`, it compares
+the release commit that follows each merge commit, so once per merge, as soon as it is pushed (its
+push skips the source checks); other events wait for the source checks, lint, and verify to pass.
+It compares a build with itself (A/A), which fails only if the runners become too noisy for the
+threshold (`Notify Release Failure` then opens an issue). `Required status check` does not need
+that job. Pull requests to `dev` run the workflow directly, only with the `benchmark` label (A/B
+against the merge base with `dev`; drafts included, documentation-only changes skipped), and so
+does a manual dispatch (A/B against the merge base with an optional `base` input): the label must
+trigger it, which in `ci.yml` would restart the whole pipeline, and its verdict does not affect
 `Required status check`. A called workflow sees the `github` context of its caller, so its
 concurrency group must differ from that of `ci.yml`. The job summaries show the ratios with their
 confidence intervals and the verdict, and the `benchmark-hosted-linux` and
@@ -174,7 +184,8 @@ jobs caches the registry and git databases of the Cargo home that a `Locate Carg
 resolves at run time (`$CARGO_HOME`, or `~/.cargo` outside the container): workflow expressions
 cannot read the environment of the image. An entry that a pull request run saves is restored only
 by later runs of that pull request; the merge queue and other pull requests restore the entries
-that runs on `dev` save.
+that runs on `dev` save (nightly and manual runs, and pushes other than those of merge and release
+commits, which build nothing).
 
 > **Note:** `ci.yml` also checks, lints, verifies, builds, and unit tests Nanvix on Windows runners,
 > and its `windows-integration-test` job runs the integration and POSIX C suites in standalone mode

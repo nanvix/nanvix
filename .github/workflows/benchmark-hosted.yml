@@ -6,13 +6,11 @@ name: "Hosted Benchmarks"
 # A/B benchmarks on GitHub-hosted runners (see the Hosted Benchmarks section of doc/benchmark.md).
 # Each job builds two commits, base and head, in release mode, and runs the benchmarks on both side
 # by side with `scripts/benchmark.py ab`, which cancels out most of the noise of a shared runner.
-# Then `ab-gate` fails the job if the head regresses. ci.yml calls this workflow on every event but
-# pull requests (merge queue, pushes to dev, nightly, manual runs), and `Required status check`
-# needs it there.
+# Then `ab-gate` fails the job if the head regresses. ci.yml calls this workflow on pushes to dev,
+# nightly, and on manual runs, but not on pull requests nor in the merge queue, and
+# `Required status check` does not need it.
 #
 #   Event                           Base                                Head
-#   merge_group (ci.yml)            the commit that the merge group     the merge group
-#                                   is built on
 #   push to dev, schedule (ci.yml)  the head (A/A)                      the commit
 #   workflow_dispatch               the merge base with the base        the selected commit
 #                                   input, or the head (A/A) if empty
@@ -22,7 +20,7 @@ name: "Hosted Benchmarks"
 # ci.yml, every label change would restart (and cancel) the whole pipeline.
 
 on:
-  # From ci.yml, with the event of its run: merge_group, push, schedule, or workflow_dispatch.
+  # From ci.yml, with the event of its run: push, schedule, or workflow_dispatch.
   workflow_call:
 
   workflow_dispatch:
@@ -116,7 +114,6 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
-          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           BASE_INPUT: ${{ inputs.base }}
@@ -127,11 +124,6 @@ jobs:
           head="${GITHUB_SHA}"
           base="${head}"
           case "${EVENT_NAME}" in
-            merge_group)
-              # The merge group is built on the tip of dev, or on the merge group ahead of it in the
-              # queue: compare it with that commit.
-              base="${MERGE_GROUP_BASE_SHA}"
-              ;;
             push)
               # As in ci.yml, skip the merge commits that the merge queue pushes to dev: the release
               # commit that follows each of them is compared instead.

@@ -69,6 +69,16 @@ env:
 #   schedule          → release only (nightly release archives & publish pipeline)
 #   workflow_dispatch → both          (full coverage for manual runs)
 #
+# A pull request is thus built and tested in debug mode before it enters the merge queue, and in
+# release mode in the merge queue: failures specific to release builds, such as those of the tests
+# restricted to them, surface only there.
+#
+# Pushes to dev build nothing for the merge commits that the merge queue pushes, whose code it
+# validated, nor for the release commits that 'create-release' pushes right after them, which only
+# bump the version: they skip the source checks, builds, and tests (see 'checks'). The push of a
+# release commit runs the hosted benchmarks instead, which the merge queue does not run (see
+# 'benchmark-hosted').
+#
 # Documentation-only pull requests skip builds, tests, and benchmarks (see the
 # 'changes' job).
 
@@ -345,7 +355,12 @@ jobs:
     # Only run the CI for:
     # - Merge queue validation runs.
     # - Nightly scheduled runs.
-    # - Non-merge pushes to 'dev'.
+    # - Pushes to 'dev', except those of merge commits, which the merge queue
+    #   pushes, and of release commits, which 'create-release' pushes right
+    #   after them: the merge queue validated their code, and a release commit
+    #   only bumps the version. A release commit has the subject "Nanvix
+    #   <version>" and a "Release-For:" trailer, and github-actions[bot]
+    #   commits it (see scripts/create-release.py).
     # - Non-draft PRs.
     # NOTE: !cancelled() overrides the implicit success() status check so that
     # the job is not transitively skipped when precheck is skipped
@@ -356,8 +371,13 @@ jobs:
         github.event_name == 'merge_group' || github.event_name == 'schedule' || (
           needs.precheck.outputs.up_to_date == 'true' && (
             github.event_name != 'push' ||
-            github.event.head_commit == null ||
-            !startsWith(github.event.head_commit.message, 'Merge ')
+            github.event.head_commit == null || (
+              !startsWith(github.event.head_commit.message, 'Merge ') && !(
+                startsWith(github.event.head_commit.message, 'Nanvix ') &&
+                contains(github.event.head_commit.message, 'Release-For: ') &&
+                github.event.head_commit.committer.name == 'github-actions[bot]'
+              )
+            )
           ) && (
             github.event_name != 'pull_request' ||
             !github.event.pull_request.draft
@@ -421,8 +441,13 @@ jobs:
         github.event_name == 'merge_group' || github.event_name == 'schedule' || (
           needs.precheck.outputs.up_to_date == 'true' && (
             github.event_name != 'push' ||
-            github.event.head_commit == null ||
-            !startsWith(github.event.head_commit.message, 'Merge ')
+            github.event.head_commit == null || (
+              !startsWith(github.event.head_commit.message, 'Merge ') && !(
+                startsWith(github.event.head_commit.message, 'Nanvix ') &&
+                contains(github.event.head_commit.message, 'Release-For: ') &&
+                github.event.head_commit.committer.name == 'github-actions[bot]'
+              )
+            )
           ) && (
             github.event_name != 'pull_request' ||
             !github.event.pull_request.draft
@@ -471,8 +496,13 @@ jobs:
         github.event_name == 'merge_group' || github.event_name == 'schedule' || (
           needs.precheck.outputs.up_to_date == 'true' && (
             github.event_name != 'push' ||
-            github.event.head_commit == null ||
-            !startsWith(github.event.head_commit.message, 'Merge ')
+            github.event.head_commit == null || (
+              !startsWith(github.event.head_commit.message, 'Merge ') && !(
+                startsWith(github.event.head_commit.message, 'Nanvix ') &&
+                contains(github.event.head_commit.message, 'Release-For: ') &&
+                github.event.head_commit.committer.name == 'github-actions[bot]'
+              )
+            )
           ) && (
             github.event_name != 'pull_request' ||
             !github.event.pull_request.draft
@@ -506,10 +536,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # PRs run debug AND release (so release-gated integration tests run on
-        # PRs too); merge queue and dev pushes run release only (final validation
-        # + release archives); manual dispatch runs both.
-        build-type: ${{ fromJSON(github.event_name == 'pull_request' && '["debug","release"]' ||
+        # PRs run debug only (fast feedback); the merge queue, dev pushes, and
+        # nightly runs run release only (final validation + release archives),
+        # so the tests and steps restricted to release builds run only there;
+        # manual dispatch runs both (see the build-type strategy at the top).
+        # The test jobs select the same build types.
+        build-type: ${{ fromJSON(github.event_name == 'pull_request' && '["debug"]' ||
           github.event_name == 'workflow_dispatch' && '["debug","release"]' ||
           '["release"]') }}
         target-arch: [ x86, x86_64 ]
@@ -544,8 +576,13 @@ jobs:
         github.event_name == 'merge_group' || github.event_name == 'schedule' || (
           needs.precheck.outputs.up_to_date == 'true' && (
             github.event_name != 'push' ||
-            github.event.head_commit == null ||
-            !startsWith(github.event.head_commit.message, 'Merge ')
+            github.event.head_commit == null || (
+              !startsWith(github.event.head_commit.message, 'Merge ') && !(
+                startsWith(github.event.head_commit.message, 'Nanvix ') &&
+                contains(github.event.head_commit.message, 'Release-For: ') &&
+                github.event.head_commit.committer.name == 'github-actions[bot]'
+              )
+            )
           ) && (
             github.event_name != 'pull_request' ||
             !github.event.pull_request.draft
@@ -670,7 +707,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build-type: ${{ fromJSON(github.event_name == 'pull_request' && '["debug","release"]' ||
+        build-type: ${{ fromJSON(github.event_name == 'pull_request' && '["debug"]' ||
           github.event_name == 'workflow_dispatch' && '["debug","release"]' ||
           '["release"]') }}
         target-arch: [ x86, x86_64 ]
@@ -757,7 +794,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build-type: ${{ fromJSON(github.event_name == 'pull_request' && '["debug","release"]' ||
+        build-type: ${{ fromJSON(github.event_name == 'pull_request' && '["debug"]' ||
           github.event_name == 'workflow_dispatch' && '["debug","release"]' ||
           '["release"]') }}
         target-arch: [ x86, x86_64 ]
@@ -818,7 +855,8 @@ jobs:
       - name: "UserVM Unit Tests"
         # The Build jobs run the other unit tests, but they have no KVM device, which the tests of
         # the KVM backend of the User VM need. These tests do not depend on the guest architecture,
-        # so run them once, in a configuration that every event runs (x86, release).
+        # so run them once, in the x86 release job: in the merge queue, nightly, and on manual runs,
+        # but not on pull requests, which build debug only.
         if: matrix.target-arch == 'x86' && matrix.build-type == 'release'
         # At most 1.1 minutes in recent runs, and the steps before it took at most 11.8.
         timeout-minutes: 8
@@ -877,8 +915,13 @@ jobs:
         github.event_name == 'merge_group' || github.event_name == 'schedule' || (
           needs.precheck.outputs.up_to_date == 'true' && (
             github.event_name != 'push' ||
-            github.event.head_commit == null ||
-            !startsWith(github.event.head_commit.message, 'Merge ')
+            github.event.head_commit == null || (
+              !startsWith(github.event.head_commit.message, 'Merge ') && !(
+                startsWith(github.event.head_commit.message, 'Nanvix ') &&
+                contains(github.event.head_commit.message, 'Release-For: ') &&
+                github.event.head_commit.committer.name == 'github-actions[bot]'
+              )
+            )
           ) && (
             github.event_name != 'pull_request' ||
             !github.event.pull_request.draft
@@ -928,8 +971,13 @@ jobs:
         github.event_name == 'merge_group' || github.event_name == 'schedule' || (
           needs.precheck.outputs.up_to_date == 'true' && (
             github.event_name != 'push' ||
-            github.event.head_commit == null ||
-            !startsWith(github.event.head_commit.message, 'Merge ')
+            github.event.head_commit == null || (
+              !startsWith(github.event.head_commit.message, 'Merge ') && !(
+                startsWith(github.event.head_commit.message, 'Nanvix ') &&
+                contains(github.event.head_commit.message, 'Release-For: ') &&
+                github.event.head_commit.committer.name == 'github-actions[bot]'
+              )
+            )
           ) && (
             github.event_name != 'pull_request' ||
             !github.event.pull_request.draft
@@ -1024,8 +1072,13 @@ jobs:
         github.event_name == 'merge_group' || github.event_name == 'schedule' || (
           needs.precheck.outputs.up_to_date == 'true' && (
             github.event_name != 'push' ||
-            github.event.head_commit == null ||
-            !startsWith(github.event.head_commit.message, 'Merge ')
+            github.event.head_commit == null || (
+              !startsWith(github.event.head_commit.message, 'Merge ') && !(
+                startsWith(github.event.head_commit.message, 'Nanvix ') &&
+                contains(github.event.head_commit.message, 'Release-For: ') &&
+                github.event.head_commit.committer.name == 'github-actions[bot]'
+              )
+            )
           ) && (
             github.event_name != 'pull_request' ||
             !github.event.pull_request.draft
@@ -1069,7 +1122,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build-type: ${{ fromJSON(github.event_name == 'pull_request' && '["debug","release"]' ||
+        build-type: ${{ fromJSON(github.event_name == 'pull_request' && '["debug"]' ||
           github.event_name == 'workflow_dispatch' && '["debug","release"]' ||
           '["release"]') }}
         target-arch: [ x86, x86_64 ]
@@ -1228,7 +1281,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        build-type: ${{ fromJSON(github.event_name == 'pull_request' && '["debug","release"]' ||
+        build-type: ${{ fromJSON(github.event_name == 'pull_request' && '["debug"]' ||
           github.event_name == 'workflow_dispatch' && '["debug","release"]' ||
           '["release"]') }}
         target-arch: [ x86, x86_64 ]
@@ -1414,22 +1467,37 @@ jobs:
   # ==========================================================================================
 
   # Compare base and head side by side on GitHub-hosted runners, and fail on a performance
-  # regression (benchmark-hosted.yml, see the Hosted Benchmarks section of doc/benchmark.md). The
-  # merge queue compares the merge group with the commit that it is built on. Pushes to dev and
-  # nightly runs compare a build with itself (A/A), which fails only if the runners become too noisy
-  # for the gate. Pull requests compare only on demand, with the benchmark label, which triggers
-  # benchmark-hosted.yml directly. The comparison starts once the source checks pass, so that a
-  # merge group that fails them fails without waiting for the benchmarks.
+  # regression (benchmark-hosted.yml, see the Hosted Benchmarks section of doc/benchmark.md). Pushes
+  # to dev, nightly runs, and manual runs compare a build with itself (A/A), which fails only if the
+  # runners become too noisy for the gate. Pull requests compare only on demand, with the benchmark
+  # label, which triggers benchmark-hosted.yml directly. The merge queue does not compare, to spare
+  # runners, so Required status check does not need this job.
+  #
+  # Pushes to dev compare once per merge: the release commit that follows each merge commit is
+  # compared without the source checks, which the pushes of both commits skip, as the merge queue
+  # validated their code (see 'checks'). Any other commit, merge commits included, is compared only
+  # once the source checks pass, and not if one of them fails or is skipped.
   benchmark-hosted:
     name: "Hosted Benchmarks"
     needs: [ checks, lint, verify ]
     # NOTE: !cancelled() — see comment on 'checks' job (actions/runner#2205).
+    # The release commit is recognized as in 'checks'.
     if: |
       !cancelled() &&
-      github.event_name != 'pull_request' &&
-      needs.checks.result == 'success' &&
-      needs.lint.result == 'success' &&
-      needs.verify.result == 'success'
+      github.repository == 'nanvix/nanvix' && (
+        (
+          github.event_name == 'push' &&
+          startsWith(github.event.head_commit.message, 'Nanvix ') &&
+          contains(github.event.head_commit.message, 'Release-For: ') &&
+          github.event.head_commit.committer.name == 'github-actions[bot]'
+        ) || (
+          github.event_name != 'pull_request' &&
+          github.event_name != 'merge_group' &&
+          needs.checks.result == 'success' &&
+          needs.lint.result == 'success' &&
+          needs.verify.result == 'success'
+        )
+      )
     uses: ./.github/workflows/benchmark-hosted.yml
     permissions:
       contents: read
@@ -2079,6 +2147,8 @@ jobs:
   # merge queue, rather than the checks of individual jobs. Add every new
   # validation job to its needs. It must run even when the jobs that it needs
   # fail or are skipped: a skipped job reports success to a required check.
+  # It does not need the hosted benchmarks: this workflow runs them neither on
+  # pull requests nor in the merge queue.
   required-status-check:
     name: "Required status check"
     needs:
@@ -2098,7 +2168,6 @@ jobs:
       - windows-verify
       - windows-ci-build
       - windows-integration-test
-      - benchmark-hosted
       - benchmark
       - windows-benchmark
       - benchmark-finalize
@@ -2124,8 +2193,8 @@ jobs:
           fi
 
           # Jobs may be skipped by design (documentation-only changes, drafts,
-          # branches behind dev, offline benchmark runners, hosted benchmarks on
-          # pull requests), but none may fail or be cancelled.
+          # branches behind dev, pushes of merge and release commits to dev,
+          # offline benchmark runners), but none may fail or be cancelled.
           status=0
           while read -r job result; do
             echo "${job}: ${result}"
@@ -2136,11 +2205,11 @@ jobs:
           done <<< "${results}"
 
           # The merge queue is the last gate before dev, so source checks,
-          # builds, tests, and hosted benchmarks must have actually run there.
+          # builds, and tests must have actually run there.
           if [[ "${EVENT_NAME}" == "merge_group" ]]; then
             for job in checks lint verify ci-build ci-test ci-test-extras \
               windows-format-check windows-lint-check windows-verify \
-              windows-ci-build windows-integration-test benchmark-hosted; do
+              windows-ci-build windows-integration-test; do
               result="$(jq -r --arg job "${job}" '.[$job].result' <<< "${NEEDS}")"
               if [[ "${result}" != "success" ]]; then
                 echo "::error::Job '${job}' must succeed in the merge queue (${result})."

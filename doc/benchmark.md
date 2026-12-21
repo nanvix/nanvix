@@ -176,28 +176,28 @@ The `Hosted Benchmarks` workflow (`.github/workflows/benchmark-hosted.yml`) comp
 `windows-benchmark-hosted` runs on a pinned `windows-2025` image under WHP, after the WHP probe of
 the Windows integration tests.
 
-`ci.yml` runs this workflow, as its `Hosted Benchmarks` job, on every event but pull requests (in
-the merge queue, on pushes to `dev`, nightly, and on manual runs of `ci.yml`), once its source
-checks, lint, and verify jobs pass. `Required status check` needs that job, and in the merge queue
-the job must succeed: a pull request that regresses does not reach `dev`. Pull requests compare
-only on demand, with the `benchmark` label, which runs the workflow directly; its verdict does not
-affect `Required status check`.
+`ci.yml` runs this workflow, as its `Hosted Benchmarks` job, on pushes to `dev`, nightly, and on
+manual runs of `ci.yml`, but neither on pull requests nor in the merge queue, so
+`Required status check` does not need that job: a regression does not keep a pull request from
+merging. On the push of a release commit, the job starts at once: the pushes of the merge commits
+of the merge queue and of the release commits that follow them skip the source checks, builds, and
+tests, which the merge queue ran. Otherwise, it starts once the source checks, lint, and verify
+jobs pass. Pull requests compare only on demand, with the `benchmark` label, which runs the
+workflow directly; its verdict does not affect `Required status check` either.
 
 | Event                               | Base                         | Head                     |
 | ----------------------------------- | ---------------------------- | ------------------------ |
-| Merge queue (`ci.yml`)              | Commit the group is built on | Merge group              |
 | Push to `dev` (`ci.yml`)            | The head (A/A)               | Pushed commit            |
 | Nightly, at midnight UTC (`ci.yml`) | The head (A/A)               | Tip of `dev`             |
 | Manual run of `ci.yml`              | The head (A/A)               | Selected commit          |
 | Manual run of this workflow         | Merge base with `base` input | Selected commit          |
 | Pull request labeled `benchmark`    | Merge base with `dev`        | Head of the pull request |
 
-A merge group is built on the tip of `dev`, or on the merge group ahead of it in the queue, so its
-comparison measures the pull requests that it adds. As in the rest of `ci.yml`, pushes of merge
-commits to `dev` are not compared: the release commit that follows each of them is. A build cannot
-regress against itself: on `dev`, the A/A comparisons watch the noise of the runners. One that
-fails means that the runners became too noisy for the threshold, so that the merge queue would fail
-changes that do not regress: it fails the run, and `Notify Release Failure` opens an issue.
+Pushes of merge commits to `dev` are not compared: the release commit that follows each of them is,
+so `dev` is compared once per merge. A build cannot regress against itself: on `dev`, the A/A
+comparisons watch the noise of the runners. One that fails means that the runners became too noisy
+for the threshold, so that the comparisons of pull requests would fail changes that do not regress:
+it fails the run, and `Notify Release Failure` opens an issue.
 
 A manual run of this workflow with an empty `base` input compares the selected commit with itself
 (A/A). Pull requests are compared on demand: when the `benchmark` label is added, and on every push
@@ -233,8 +233,8 @@ run:
   In an A/A comparison, the ratios measure the noise of the runner: they should be close to 1, and
   their intervals should contain 1.
 - A job fails if `ab-gate` fails, that is, if the lower bound of the interval of a ratio exceeds
-  1.1. To find out whether a pull request regresses before it enters the merge queue, add the
-  `benchmark` label to it.
+  1.1. The merge queue does not compare: to find out whether a pull request regresses before it
+  merges, add the `benchmark` label to it.
 - The `benchmark-hosted-linux` and `benchmark-hosted-windows` artifacts hold the rounds and summary
   CSVs of `ab`, the output of `ab-gate`, and the job summary. From the `ci_low` column of a
   summary, `ab-gate` would have failed at any threshold below `(ci_low - 1) * 100` percent.
@@ -251,16 +251,16 @@ benchmarks on 2 runners per run):
   Swapping base and head within rounds in every possible way (1024 relabelings of each comparison)
   gives lower bounds of at most 1.044.
 - Fitting a normal distribution to the lower bounds of each benchmark, on each kind of host, a
-  change that does not affect performance would fail a 10% threshold in about 2 of a million
-  merge-group runs on the noisiest hosts, and in fewer than 1 of 1000 if their noise doubled. A 5%
-  threshold would fail about 1 run in 1500, and 1 in 130 if the noise doubled.
+  change that does not affect performance would fail a 10% threshold in about 2 of a million runs
+  on the noisiest hosts, and in fewer than 1 of 1000 if their noise doubled. A 5% threshold would
+  fail about 1 run in 1500, and 1 in 130 if the noise doubled.
 - With a 10% threshold, a regression fails half of the comparisons from 11% to 15%, and 95% of
   them from 13% to 22%, depending on the benchmark (`boot-time` on Linux needs the most).
 
 Changing the rounds, the iterations, or the runner images changes the noise: measure it again with
 A/A comparisons (manual runs with an empty `base` input) before changing the threshold. Another
 benchmark joins the gate the same way: once `ab` compares it, A/A comparisons must show that its
-noise stays far below the threshold before the merge queue depends on it.
+noise stays far below the threshold before the gate checks it.
 
 ## Density
 
