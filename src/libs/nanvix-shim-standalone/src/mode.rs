@@ -317,9 +317,7 @@ impl WorkloadRuntime for StandaloneRuntime {
         // 0. Mount rootfs if containerd provided mount instructions.
         if !config.rootfs_mounts.is_empty() {
             if cfg!(windows) {
-                anyhow::bail!(
-                    "rootfs mounting not supported on Windows — containerd must pre-unpack layers"
-                );
+                return Err(unsupported_rootfs_mounts(&config.rootfs_mounts));
             }
             std::fs::create_dir_all(&config.rootfs_path)?;
             for (mount_type, source, options) in &config.rootfs_mounts {
@@ -813,6 +811,26 @@ fn binary_directory(kernel_path: &Path) -> Option<&Path> {
     kernel_path
         .parent()
         .filter(|directory: &&Path| !directory.as_os_str().is_empty())
+}
+
+/// Return the error with which `prepare()` rejects the rootfs `mounts` that containerd passes on
+/// Windows, where the shim cannot read them: the default snapshotter passes a `windows-layer` mount,
+/// which only Windows-format layers back, and the `windows-lcow` one an `lcow-layer` mount, whose
+/// ext4 layers nothing on the host mounts. The error names the type of each mount and the supported
+/// way to run a task, which takes no mounts: an OCI spec whose `root.path` names an unpacked Nanvix
+/// image (`ctr run --config`).
+fn unsupported_rootfs_mounts(mounts: &[(String, String, Vec<String>)]) -> anyhow::Error {
+    let types: Vec<String> = mounts
+        .iter()
+        .map(|(mount_type, _, _)| format!("{mount_type:?}"))
+        .collect();
+    let label: &str = if types.len() == 1 { "type" } else { "types" };
+    anyhow::anyhow!(
+        "rootfs mounts are not supported on Windows ({label}: {}): run the task from an OCI spec \
+         whose root.path names an unpacked Nanvix image, which needs no mounts (ctr run --config \
+         <spec>; see doc/run-windows.md)",
+        types.join(", ")
+    )
 }
 
 /// Build the body of the NEW request, which asks nanvixd to spawn `program` with `program_args` in a

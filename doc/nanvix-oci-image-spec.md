@@ -108,6 +108,11 @@ When the containerd shim (`containerd-shim-nanvix-v1`) receives an OCI bundle:
 5. Shim launches nanvixd in HTTP mode and spawns the application via the NEW API.
 ```
 
+On Windows, containerd cannot unpack a Nanvix image into a directory that the shim can read, and
+the shim rejects the rootfs mounts that it passes instead. There, you unpack the image yourself and
+run the task from an OCI runtime spec whose `root.path` names it, with `ctr run --config` (see
+[Running Containers](run-windows.md#running-containers)).
+
 ## Layer Deduplication
 
 Because ramfs contents are stored as standard filesystem layers, Docker's layer caching and
