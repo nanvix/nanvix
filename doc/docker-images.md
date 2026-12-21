@@ -136,10 +136,12 @@ sudo ctr run --rm --runtime io.containerd.nanvix.v1 \
 `ctr run` exits with the exit status of the guest. If the VM fails, the shim reports exit status
 255, which containerd also reports for a process whose exit status it cannot determine.
 
-`ctr task kill` stops the VM at once, whatever the signal, and the task then exits with status
-128 + the signal (`143` for `SIGTERM`, the default of `ctr task kill`, and `137` for `SIGKILL`). The
-guest cannot handle the signal: delivering it to the guest is tracked in
-[#3550](https://github.com/nanvix/nanvix/issues/3550).
+`ctr task kill` with `SIGKILL` stops the VM at once, and the task then exits with status `137`
+(128 + the signal). Any other signal, such as `SIGTERM`, the default of `ctr task kill`, is
+delivered to the program of the guest, which may handle it: the task then exits with the status
+that the program chooses, or with 128 + the signal if the signal terminates it (`143` for
+`SIGTERM`). As with `runc`, nothing escalates to `SIGKILL` for you: `docker stop` and the stop of a
+Kubernetes pod send `SIGKILL` once their grace period expires, but `ctr task kill` does not.
 
 The shim exits once containerd deletes the task of the container. If the shim gets `SIGINT` or
 `SIGTERM` before that, it first stops the task as a deletion does: it stops `nanvixd`, and with it

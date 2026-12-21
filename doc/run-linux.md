@@ -353,9 +353,11 @@ waits.
 
 ### Killing an Application (KILL)
 
-Send a `POST` request with `X-NVX-Message-Type: KILL` to terminate an application. `nanvixd` stops
-the application at once, and replies with exit status 128 + the signal that the request names
-(`143` for `SIGTERM` below), or `137` (`SIGKILL`) if it names none:
+Send a `POST` request with `X-NVX-Message-Type: KILL` to signal an application. For `SIGKILL`, or
+if the request names no signal, `nanvixd` stops the application at once, and replies with exit
+status `137` (128 + the signal). It delivers any other signal to the application, which may handle
+it, and replies once the application got it, as `kill(2)` returns: send a `WAIT` request to learn
+its exit status, and a `SIGKILL` if it does not exit in time. For example, to deliver `SIGTERM`:
 
 ```bash
 KILL_JSON=$(jq -n \
@@ -451,22 +453,30 @@ place, so that a consumer can still read the output of the application.
 
 **Success response (200):**
 
-| Field       | Type    | Description                                 |
-| ----------- | ------- | ------------------------------------------- |
-| `exit_code` | integer | Exit status of the application (see below). |
+| Field       | Type    | Description                                                         |
+| ----------- | ------- | ------------------------------------------------------------------- |
+| `exit_code` | integer | Exit status of the application (see below), absent for a delivery.  |
 
-`KILL` is always a hard stop: `nanvixd` stops the User VM at once, whatever the signal, and waits
+For `SIGKILL`, or no signal, `KILL` is a hard stop: `nanvixd` stops the User VM at once and waits
 for it to exit. If the User VM does not stop within 10 seconds, `nanvixd` aborts it, even if the
 client closed the connection meanwhile, and every `KILL` request for it fails, as the abort does not
-confirm that the User VM stopped (`WAIT` requests reply with `-1`). `nanvixd` does not deliver the
-signal to the application (see [#3550](https://github.com/nanvix/nanvix/issues/3550)), so the
-application cannot handle it.
+confirm that the User VM stopped (`WAIT` requests reply with `-1`). `nanvixd` removes the gateway
+socket of the application before it replies.
+
+`nanvixd` delivers any other signal to the application, the program that `NEW` started, as `kill(2)`
+does: the application may catch it, ignore it, or take its default action. `SIGSTOP` and `SIGCONT`
+stop and resume it. `nanvixd` replies once the guest got the signal, without an exit status, and
+leaves the gateway socket in place, as the application may still run. The request fails
+(`KILL_REQUEST_FAILED`) if the guest cannot deliver the signal, or does not acknowledge it within 10
+seconds. `nanvixd` does not escalate to `SIGKILL` by itself: a client that wants a bounded stop
+sends a `SIGKILL` once its own grace period expires, as containerd does.
 
 The exit status of an application is 128 + the signal of the `KILL` request that stopped it (`137`
 for `SIGKILL`), the exit status that the application chose if it exited on its own, 128 + the signal
-if the default action of a signal terminated it in the guest (`139` if a fault raised `SIGSEGV`), or
-`-1` if its User VM failed. A `KILL` request for an application that already exited replies with its
-exit status. `nanvixd` removes the gateway socket of the application before it replies.
+if the default action of a signal terminated it in the guest (`143` for a `SIGTERM` that it did not
+handle, `139` if a fault raised `SIGSEGV`), or `-1` if its User VM failed. A `KILL` request for an
+application that already exited replies with its exit status, whatever its signal, and removes the
+gateway socket of the application.
 
 ### HTTP Error Codes
 

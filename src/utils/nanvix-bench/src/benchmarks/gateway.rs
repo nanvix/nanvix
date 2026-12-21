@@ -346,7 +346,10 @@ impl NanvixdSession {
         }
         let response: KillResponse = response.json().await?;
 
-        Ok(response.exit_code)
+        // A KILL request that names no signal stops the User VM, so its reply carries an exit code.
+        response
+            .exit_code
+            .ok_or_else(|| anyhow::anyhow!("nanvixd replied to KILL request without an exit code"))
     }
 
     /// Terminates the persistent daemon process.

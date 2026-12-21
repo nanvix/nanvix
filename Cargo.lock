@@ -3793,6 +3793,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-rust-sigterm"
+version = "0.24.395"
+dependencies = [
+ "libc_string",
+ "nvx",
+ "nvx-crt0",
+ "sys",
+ "sysalloc",
+ "sysapi",
+ "syscall",
+]
+
+[[package]]
 name = "test-rust-snapshot-test"
 version = "0.24.402"
 dependencies = [
