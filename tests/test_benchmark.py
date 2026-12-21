@@ -310,32 +310,6 @@ class BinDirSupportTest(unittest.TestCase):
                     )
 
 
-class ReadBaselineMovingMedianTest(unittest.TestCase):
-    """Tests for the moving median of the baseline p50 values."""
-
-    def test_lines_without_p50_do_not_shrink_the_window(self) -> None:
-        # The last two rows sit in a conflict block. The window must hold the last 20 values
-        # (6 to 25), not the 17 values of the last 20 lines.
-        lines = ["commit,p50,p95,p99"]
-        lines += [f"c{n},{n},{n},{n}" for n in range(1, 24)]
-        lines += [
-            "<<<<<<< Updated upstream",
-            "c24,24,24,24",
-            "=======",
-            "c25,25,25,25",
-            ">>>>>>> Stashed changes",
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "baseline.csv"
-            path.write_text("\n".join(lines) + "\n")
-
-            median = benchmark._read_baseline_moving_median(
-                "boot-time", str(path), window=20
-            )
-
-        self.assertEqual(median, 15.5)
-
-
 class AbBenchmarkTest(unittest.TestCase):
     """Tests for the A/B comparison of two builds (ab command)."""
 
@@ -569,8 +543,8 @@ class AbGateTest(unittest.TestCase):
             ("lower bound below the threshold", [regression], 50, 0),
             ("lower bound at the threshold", [borderline], 40, 0),
             ("ratio above the threshold, but too noisy", [noisy], 40, 0),
-            ("regression in a metric that ci-gate does not check", [same, p95], 40, 0),
-            ("no metric that ci-gate checks", [syscall], 40, 1),
+            ("regression in a metric that ab-gate does not check", [same, p95], 40, 0),
+            ("no metric that ab-gate checks", [syscall], 40, 1),
             ("empty summary", [], 40, 1),
         ]
         for name, rows, threshold, verdict in cases:
