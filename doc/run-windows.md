@@ -31,6 +31,11 @@ directory. Pass `-bin-dir <dir>` to load it from a different directory.
   - [Passing Kernel Arguments](#passing-kernel-arguments)
 - [HTTP Mode](#http-mode)
   - [Limitations vs. Linux HTTP Mode](#limitations-vs-linux-http-mode)
+- [Running Containers](#running-containers)
+  - [Configuring the Shim](#configuring-the-shim)
+  - [Unpacking a Nanvix Image](#unpacking-a-nanvix-image)
+  - [Running a Task with `ctr`](#running-a-task-with-ctr)
+  - [Image-Based Runs](#image-based-runs)
 - [Configuration File](#configuration-file)
   - [Pinning nanvixd to CPUs](#pinning-nanvixd-to-cpus)
 - [Logging](#logging)
@@ -271,6 +276,120 @@ Linux implementation in the following ways:
   bytes always reach the guest first, so stdin-driven workloads (e.g. `echo`) behave the same as on
   Linux. The framing is internal to the gateway transport; the guest stdout direction remains a raw
   byte stream.
+
+## Running Containers
+
+The containerd shim (`containerd-shim-nanvix-v1.exe`) runs Nanvix OCI images (see
+[Building Nanvix OCI Images](docker-images.md)) with containerd 2.0 or later on Windows too, with one
+restriction: containerd must give the task no rootfs mounts. containerd on Windows cannot unpack a
+Nanvix image into a directory that the shim can read (see [Image-Based Runs](#image-based-runs)), so
+you unpack the image yourself, and run the task with `ctr run --config`, from an OCI runtime spec
+whose `root.path` names the unpacked image.
+
+Build the shim along with the rest of Nanvix, which places `containerd-shim-nanvix-v1.exe` in
+`bin\`:
+
+```powershell
+.\z.ps1 build -- all all-nanvix-shim
+```
+
+containerd for Windows (`containerd.exe` and `ctr.exe`) comes in the
+`containerd-<version>-windows-amd64.tar.gz` archives of the
+[containerd releases](https://github.com/containerd/containerd/releases). The shim itself needs no
+administrator rights.
+
+### Configuring the Shim
+
+The shim reads the keys of the [shim configuration](run-linux.md#shim-configuration) from
+`/etc/nanvix/shim-config.toml`, which Windows resolves on the drive of the current directory. The
+shim runs in the bundle of its task, which containerd creates in its state directory, so put the file
+at `\etc\nanvix\shim-config.toml` on the drive of the state directory of containerd: for example,
+`C:\etc\nanvix\shim-config.toml` for the default state directory,
+`C:\ProgramData\containerd\state`. Set `kernel_path` and `mkramfs_path`, whose defaults name the
+Linux executables, to absolute paths, written as TOML literal strings, in single quotes:
+
+```toml
+kernel_path = 'C:\nanvix\bin\nanvixd.exe'
+mkramfs_path = 'C:\nanvix\bin\mkramfs.exe'
+```
+
+### Unpacking a Nanvix Image
+
+An unpacked image is a directory that holds the files of the image: its layers, extracted in order.
+To unpack an image, save it to an archive, for example with `docker save` on a host that builds it
+(Docker Desktop builds Linux images on Windows too) or with
+`ctr images export --platform linux/amd64` from containerd. Then extract the archive, and each of
+its layers, bottom-most first as its `manifest.json` lists them, with the `tar` of Windows:
+
+```powershell
+docker save myapp:latest -o myapp.tar
+New-Item -ItemType Directory myapp\image, myapp\rootfs | Out-Null
+tar -xf myapp.tar -C myapp\image
+$manifest = (Get-Content -Raw -Encoding UTF8 myapp\image\manifest.json | ConvertFrom-Json)[0]
+foreach ($layer in $manifest.Layers) {
+    if (tar -tf "myapp\image\$layer" | Select-String -Quiet '(^|/)\.wh\.') {
+        throw "$layer deletes files of lower layers"
+    }
+    tar -xf "myapp\image\$layer" -C myapp\rootfs
+}
+```
+
+This extraction cannot apply whiteouts, the entries (`.wh.<name>`) with which a layer deletes files
+of lower layers, so it stops at a layer that holds any. The images of
+[Building Nanvix OCI Images](docker-images.md) only add files.
+
+### Running a Task with `ctr`
+
+Write an OCI runtime spec whose `root.path` names the unpacked image, by its absolute path, and
+whose `annotations` hold the `com.nanvix.*` labels of the image (see the
+[annotation reference](nanvix-oci-image-spec.md#annotation-reference)). `ctr run --config` does not
+read the image, so take the labels from the configuration of the image, which the archive holds.
+Read and write these files as UTF-8, without a byte order mark: otherwise, Windows PowerShell 5.1
+reads and writes them in the ANSI code page, which corrupts the non-ASCII characters of a label or of
+`root.path`.
+
+```powershell
+$config = Get-Content -Raw -Encoding UTF8 "myapp\image\$($manifest.Config)" | ConvertFrom-Json
+$labels = $config.config.Labels
+$spec = @{
+    ociVersion  = '1.1.0'
+    process     = @{ args = @($labels.'com.nanvix.initrd.path'); cwd = '/' }
+    root        = @{ path = (Resolve-Path myapp\rootfs).Path }
+    annotations = $labels
+}
+$json = $spec | ConvertTo-Json -Depth 4
+[IO.File]::WriteAllText((Join-Path (Resolve-Path myapp).Path spec.json), $json)
+```
+
+Then run the task with the shim, which `--runtime` names by its absolute path. It may also name the
+`io.containerd.nanvix.v1` runtime, for which containerd looks for `containerd-shim-nanvix-v1.exe` in
+its `PATH`:
+
+```powershell
+ctr run --rm --null-io --config myapp\spec.json `
+    --runtime C:\nanvix\bin\containerd-shim-nanvix-v1.exe myapp
+```
+
+`--null-io` discards the standard streams of the task. To keep the console output of the guest, make
+`nanvixd` write it to a file with the `extra_args` of the shim configuration, for example
+`extra_args = ['-console-file', 'C:\nanvix\console.log']`. Apart from that, the task runs as on
+Linux (see [Building and Running](docker-images.md#building-and-running)): `ctr run` exits with the
+exit status of the guest, and `ctr task kill` and `ctr task delete` stop a task that runs in the
+background (`ctr run -d --null-io`), with its `nanvixd`.
+
+### Image-Based Runs
+
+On Windows, the shim cannot run a task that containerd creates from an image, such as with
+`ctr run <image> <id>` or through the CRI plugin (Kubernetes), as containerd gives such a task a
+rootfs mount that the shim cannot read:
+
+- The default snapshotter, `windows`, cannot unpack a Nanvix image: it expects Windows layers.
+- The `windows-lcow` snapshotter (`ctr run --snapshotter windows-lcow --platform linux/amd64`)
+  unpacks it into ext4 layers for a Linux utility VM, and gives the task an `lcow-layer` mount,
+  which nothing on the host mounts.
+
+The shim then fails to create the task, with an error that names the type of the mount. Reading
+`lcow-layer` mounts is tracked in [#3744](https://github.com/nanvix/nanvix/issues/3744).
 
 ## Configuration File
 

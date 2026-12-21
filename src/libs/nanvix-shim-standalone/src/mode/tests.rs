@@ -644,8 +644,9 @@ async fn cancelled_prepare_leaves_nothing_after_cleanup() {
     }
 }
 
-/// On Windows, where the shim cannot mount the rootfs, `prepare()` fails when containerd gives it
-/// mounts, before it starts nanvixd.
+/// On Windows, where the shim cannot read the rootfs mounts of containerd, `prepare()` fails when
+/// containerd gives it mounts, before it starts nanvixd. The error names the type of the mount and
+/// the way to run a task without mounts.
 #[cfg(windows)]
 #[tokio::test]
 async fn prepare_rejects_rootfs_mounts() {
@@ -666,7 +667,16 @@ async fn prepare_rejects_rootfs_mounts() {
         stdin: PathBuf::new(),
         stdout: PathBuf::new(),
         stderr: PathBuf::new(),
-        rootfs_mounts: vec![("overlay".to_string(), "overlay".to_string(), Vec::new())],
+        // The mount of the windows-lcow snapshotter: the scratch snapshot of the container, on its
+        // image layers.
+        rootfs_mounts: vec![(
+            "lcow-layer".to_string(),
+            r"C:\containerd\snapshots\2".to_string(),
+            vec![
+                "rw".to_string(),
+                r#"parentLayerPaths=["C:\\containerd\\snapshots\\1"]"#.to_string(),
+            ],
+        )],
     };
     let runtime: StandaloneRuntime = StandaloneRuntime::new("test".to_string(), config);
 
@@ -674,6 +684,10 @@ async fn prepare_rejects_rootfs_mounts() {
         .prepare(&sandbox, &CancellationToken::new())
         .await
         .expect_err("prepare() succeeded");
-    assert!(error.to_string().contains("not supported on Windows"), "unexpected error: {error:#}");
+    let message: String = error.to_string();
+    assert!(message.contains("not supported on Windows"), "unexpected error: {error:#}");
+    assert!(message.contains("(type: \"lcow-layer\")"), "no mount type: {error:#}");
+    assert!(message.contains("root.path"), "no supported way: {error:#}");
+    assert!(message.contains("ctr run --config"), "no supported way: {error:#}");
     assert!(runtime.daemon.lock().await.is_none(), "prepare() started nanvixd");
 }

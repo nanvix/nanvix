@@ -11,7 +11,8 @@ This guide shows how to build and run OCI container images for Nanvix workloads.
 - containerd 2.0 or later, whose task API the shim serves (`scripts/install-containerd.sh` installs
   it along with Docker)
 - Nanvix built — application binaries (`.elf`) available (see [build](build-linux.md))
-- The shim installed and configured (see [run-linux.md](run-linux.md))
+- The shim installed and configured (see [run-linux.md](run-linux.md); on Windows, where the shim
+  runs unpacked images only, see [run-windows.md](run-windows.md#running-containers))
 
 ## Obtaining Application Binaries
 
