@@ -60,7 +60,7 @@ executor = "http"
 program = "./bin/test-rust-mmio-fault.elf"
 extra_nanvixd_args = "-ramfs ./bin/test-kernel-ramfs.img"
 expect_empty_output = true
-expected_exit_code = 4
+expected_exit_code = 139
 
 [[tests]]
 build_modes = ["debug", "release"]
@@ -68,7 +68,7 @@ executor = "http"
 program = "./bin/test-rust-mmio-revoke.elf"
 extra_nanvixd_args = "-ramfs ./bin/test-kernel-ramfs.img"
 expected_output = "ok"
-expected_exit_code = 4
+expected_exit_code = 139
 
 [[tests]]
 build_modes = ["debug", "release"]
@@ -305,7 +305,7 @@ executor = "terminal"
 program = "./bin/test-rust-mmio-fault.elf"
 extra_nanvixd_args = "-ramfs ./bin/test-kernel-ramfs.img"
 expect_empty_output = true
-expected_exit_code = 4
+expected_exit_code = 139
 
 [[tests]]
 build_modes = ["debug", "release"]
@@ -313,7 +313,7 @@ executor = "terminal"
 program = "./bin/test-rust-mmio-revoke.elf"
 extra_nanvixd_args = "-ramfs ./bin/test-kernel-ramfs.img"
 expected_output = "ok"
-expected_exit_code = 4
+expected_exit_code = 139
 
 [[tests]]
 build_modes = ["debug", "release"]

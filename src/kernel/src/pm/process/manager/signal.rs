@@ -95,6 +95,7 @@ use crate::{
                 TimerNow,
                 UNBLOCKABLE,
             },
+            ProcessRef,
             ProcessRefMut,
         },
         KcallRestart,
@@ -103,7 +104,11 @@ use crate::{
 };
 use ::arch::mem::PAGE_SIZE;
 use ::sys::{
-    error::Error,
+    error::{
+        Error,
+        ErrorCode,
+    },
+    event::ProcessRole,
     mm::VirtualAddress,
     pm::{
         ProcessIdentifier,
@@ -115,7 +120,17 @@ use ::sys::{
         SIG_MAX,
     },
     time::SystemTime,
+    ExitStatus,
 };
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Base of the exit status of a process that the kernel spawned, other than a system daemon, that
+/// the default action of a signal terminates: the signal number is added to it, as shells report a
+/// process that a signal terminated (see [`ProcessManager::note_signal_termination`]).
+const SIGNAL_EXIT_STATUS_BASE: u32 = 128;
 
 //==================================================================================================
 // Structures
@@ -318,6 +333,83 @@ impl ProcessManager {
     ///
     /// # Description
     ///
+    /// Delivers a signal that the host asks for to the initial process, as `kill()` does when the
+    /// kernel posts it: the disposition and masks of the process decide whether the signal is
+    /// caught, ignored, left pending, or takes its default action (see [`Self::kill`]). If the
+    /// initial process runs, as when the kernel serves the host within one of its kernel calls, a
+    /// default action that terminates it takes effect at the return-to-user checkpoint of the call.
+    ///
+    /// # Parameters
+    ///
+    /// - `signum`: Number of the signal to deliver.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Otherwise, an error is returned instead.
+    ///
+    /// # Errors
+    ///
+    /// This function returns an [`ErrorCode::NoSuchProcess`] error if the kernel spawned no initial
+    /// process, or if it terminated, and an [`ErrorCode::InvalidArgument`] error if `signum` is not
+    /// a signal number.
+    ///
+    pub fn signal_initial_process(&mut self, signum: usize) -> Result<(), Error> {
+        // A zombie initial process, which awaits its harvest, takes no more signals.
+        let Some(pid) = self
+            .initial_process
+            .filter(|pid| !matches!(self.find_process(*pid), Ok(ProcessRef::Zombie(_))))
+        else {
+            let reason: &str = "no initial process";
+            error!("{reason} (signum={signum})");
+            return Err(Error::new(ErrorCode::NoSuchProcess, reason));
+        };
+        // The kernel, which posts the signal, is never the initial process, so the outcome never
+        // asks the caller to terminate itself.
+        self.post_signal(ProcessIdentifier::KERNEL, pid, None, signum)
+            .map(|_| ())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Records that the default action of a signal terminates a process. A process that the kernel
+    /// spawned, other than a system daemon, then exits with 128 + the signal number, as shells
+    /// report a process that a signal terminated: no process waits for it, and its exit status
+    /// becomes the exit status of the system. Any other process keeps the exit status of its
+    /// termination path, as `waitpid()` reports no signal terminations.
+    ///
+    /// The status is recorded as the pending exit status of the process, so it does not replace
+    /// one that a thread of the process already chose by exiting.
+    ///
+    /// # Parameters
+    ///
+    /// - `pid`: Identifier of the process that the signal terminates.
+    /// - `signum`: Number of the signal.
+    ///
+    pub(crate) fn note_signal_termination(&mut self, pid: ProcessIdentifier, signum: usize) {
+        if !(1..=SIG_MAX).contains(&signum) {
+            return;
+        }
+        let Ok(signal) = u32::try_from(signum) else {
+            return;
+        };
+        let parent: ProcessIdentifier = match self.find_process(pid) {
+            Ok(process) => process.state().ppid(),
+            Err(_) => return,
+        };
+        if self.classify_role(pid, parent) != ProcessRole::Init {
+            return;
+        }
+        if let Ok(mut process) = self.find_process_mut(pid) {
+            process
+                .state_mut()
+                .set_pending_exit_status(ExitStatus::from(SIGNAL_EXIT_STATUS_BASE + signal));
+        }
+    }
+
+    ///
+    /// # Description
+    ///
     /// Discards ignored pending signals and consumes deliverable default actions for the
     /// running process. Process-directed signals may act when any live thread unblocks them;
     /// thread-directed signals must be unblocked by the running target thread.
@@ -336,6 +428,7 @@ impl ProcessManager {
         };
         let mut process: ProcessRefMut = ProcessRefMut::Running(self.get_running_mut());
         let mut stopped: bool = false;
+        let mut fatal: Option<(usize, DefaultAction)> = None;
         while let Some((signum, action)) = process.next_pending_default(blocked, thread_pending) {
             thread_pending &= !(1u64 << (signum - 1));
             process.state_mut().signals_mut().clear_pending(signum);
@@ -355,10 +448,17 @@ impl ProcessManager {
                              signum={signum})"
                         );
                     }
-                    return Some(action);
+                    // As in `terminate()`, the threads of a stopped process must run to exit.
+                    process.state_mut().set_stopped(false);
+                    fatal = Some((signum, action));
+                    break;
                 },
                 DefaultAction::Ignore | DefaultAction::Continue => {},
             }
+        }
+        if let Some((signum, action)) = fatal {
+            self.note_signal_termination(pid, signum);
+            return Some(action);
         }
         stopped.then_some(DefaultAction::Stop)
     }
@@ -588,8 +688,9 @@ impl ProcessManager {
         // deliverable set unions the process-directed pending set with the faulting thread's
         // thread-directed pending set (synchronous faults target the thread). Fatal default actions
         // are evaluated only after applying the thread's mask. Other non-handler dispositions are
-        // skipped so they cannot mask a higher-numbered caught signal in the same set.
-        let (signum, entry, sa_mask, sa_flags): (usize, usize, u64, i32) = {
+        // skipped so they cannot mask a higher-numbered caught signal in the same set. A signal
+        // whose default action is fatal is returned as an error.
+        let selected: Result<(usize, usize, u64, i32), usize> = {
             let signals = self.get_running_mut().state_mut().signals_mut();
             let mut deliverable: u64 = (signals.pending() | thread_pending) & !blocked;
             loop {
@@ -598,7 +699,12 @@ impl ProcessManager {
                 }
                 let signum: usize = (deliverable.trailing_zeros() as usize) + 1;
                 if let Some(SignalDisposition::Handler(handler)) = signals.disposition(signum) {
-                    break (signum, handler.entry.into_raw_value(), handler.mask, handler.flags);
+                    break Ok((
+                        signum,
+                        handler.entry.into_raw_value(),
+                        handler.mask,
+                        handler.flags,
+                    ));
                 }
                 if matches!(signals.disposition(signum), Some(SignalDisposition::Default))
                     && matches!(
@@ -606,11 +712,18 @@ impl ProcessManager {
                         DefaultAction::Terminate | DefaultAction::Core
                     )
                 {
-                    return SignalDeliveryOutcome::Escalate;
+                    break Err(signum);
                 }
                 // Not a caught signal: leave it pending for its own phase and consider the next.
                 deliverable &= deliverable - 1;
             }
+        };
+        let (signum, entry, sa_mask, sa_flags): (usize, usize, u64, i32) = match selected {
+            Ok(selected) => selected,
+            Err(signum) => {
+                self.note_signal_termination(pid, signum);
+                return SignalDeliveryOutcome::Escalate;
+            },
         };
 
         // The handler return address must be a registered restorer trampoline.
@@ -666,7 +779,10 @@ impl ProcessManager {
             restart,
         ) {
             Some(frame) => frame,
-            None => return SignalDeliveryOutcome::Escalate,
+            None => {
+                self.note_signal_termination(pid, signum);
+                return SignalDeliveryOutcome::Escalate;
+            },
         };
 
         // Commit the signal-state changes now that the frame is in place.

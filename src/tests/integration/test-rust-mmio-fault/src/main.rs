@@ -55,8 +55,8 @@ const RAMFS_MMIO_TAG: u64 = u64::from_be_bytes(*b"RAMFS   ");
 ///
 /// The write triggers a page fault that no mapping resolves and that no exception owner has claimed.
 /// The kernel maps the fault to `SIGSEGV` on the faulting thread; with no handler installed, the
-/// signal's default action terminates the process. The process exits with error code 4 (`EINTR`),
-/// the status the kernel assigns to a process terminated by a signal's default action.
+/// signal's default action terminates the process. The kernel spawned the process, so it exits with
+/// 128 + the signal number (139), as a shell reports a process that `SIGSEGV` terminated.
 ///
 #[no_mangle]
 pub fn main() -> Result<(), Error> {

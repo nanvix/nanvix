@@ -269,6 +269,10 @@ pub struct ProcessManager {
     /// recycled: since the role also authorizes capability acquisition, a recycled daemon identifier
     /// would otherwise let an unrelated process inherit the daemon's authority.
     daemon_pids: Vec<(&'static str, ProcessIdentifier)>,
+    /// Initial process: the first process that the kernel spawned that is not a system daemon, that
+    /// is, the program of the boot image. It receives the signals of the host (see
+    /// [`Self::signal_initial_process`]).
+    initial_process: Option<ProcessIdentifier>,
 }
 
 /// A process built during the fallible phase of creation, held in a queue node that was allocated
@@ -411,6 +415,7 @@ impl ProcessManager {
             deferred_reap: Vec::new(),
             deferred_exec_vmem: Vec::new(),
             daemon_pids: Vec::new(),
+            initial_process: None,
         })
     }
 
@@ -1339,7 +1344,7 @@ impl ProcessManager {
         // SIGKILL is uncatchable and unconditional: terminate immediately, bypassing disposition
         // and mask checks.
         if signum == SIGKILL {
-            return self.kill_terminate(caller, target);
+            return self.kill_terminate(caller, target, signum);
         }
 
         // Job-control cancellation happens at generation, independently of masks and dispositions.
@@ -1407,7 +1412,7 @@ impl ProcessManager {
         }
 
         match action {
-            PostAction::Terminate => return self.kill_terminate(caller, target),
+            PostAction::Terminate => return self.kill_terminate(caller, target, signum),
             PostAction::Interrupt => match target_tid {
                 Some(tid) if (blocked & (1u64 << (signum - 1))) == 0 => {
                     self.resume_sleeping_thread(tid, Some(InterruptReason::Signaled));
@@ -1429,13 +1434,16 @@ impl ProcessManager {
     /// # Description
     ///
     /// Routes a fatal signal to the appropriate termination path: the cross-process `terminate()`
-    /// for a non-running target, or [`KillOutcome::TerminateSelf`] when the caller is signalling
-    /// itself (so the kernel-call handler can invoke `exit()` on the calling process).
+    /// for a non-running target, [`KillOutcome::TerminateSelf`] when the caller is signalling
+    /// itself (so the kernel-call handler can invoke `exit()` on the calling process), or the
+    /// return-to-user checkpoint of the running target when the kernel signals it on behalf of the
+    /// host.
     ///
     /// # Parameters
     ///
     /// - `caller`: Identifier of the calling process.
     /// - `target`: Identifier of the process to terminate.
+    /// - `signum`: Signal whose default action terminates the target.
     ///
     /// # Returns
     ///
@@ -1445,13 +1453,25 @@ impl ProcessManager {
         &mut self,
         caller: ProcessIdentifier,
         target: ProcessIdentifier,
+        signum: usize,
     ) -> Result<KillOutcome, Error> {
         if target == caller {
-            Ok(KillOutcome::TerminateSelf)
-        } else {
-            self.terminate(target)?;
-            Ok(KillOutcome::Done)
+            self.note_signal_termination(target, signum);
+            return Ok(KillOutcome::TerminateSelf);
         }
+        // The kernel serves a signal of the host within a kernel call of the target, which then
+        // runs and cannot be terminated from outside: leave the signal pending, so that the
+        // return-to-user checkpoint of the call applies its default action.
+        if self.running.is_some() && self.get_running().state().pid() == target {
+            self.find_process_mut(target)?
+                .state_mut()
+                .signals_mut()
+                .post(signum);
+            return Ok(KillOutcome::Done);
+        }
+        self.note_signal_termination(target, signum);
+        self.terminate(target)?;
+        Ok(KillOutcome::Done)
     }
 
     ///
@@ -1465,10 +1485,12 @@ impl ProcessManager {
     /// threads keep their underlying state, so a later `SIGCONT` resumes them from where they were.
     /// The posting path has already discarded pending `SIGCONT` instances at generation.
     ///
-    /// The target is never the running process here: cross-process posting is relayed through the
-    /// process-manager daemon (which is the running process during the kernel call). A process that
-    /// stops *itself* marks its own running state and is descheduled and skipped at the next
-    /// scheduling opportunity (its next blocking call or preemption).
+    /// The target is never the running process here, unless the kernel signals it on behalf of the
+    /// host within one of its kernel calls: cross-process posting is otherwise relayed through the
+    /// process-manager daemon (which is the running process during the kernel call). A process
+    /// that is stopped while it runs, as a process that stops *itself*, marks its own running state
+    /// and is descheduled and skipped at the next scheduling opportunity (the return-to-user
+    /// checkpoint of its kernel call, its next blocking call, or preemption).
     ///
     /// # Parameters
     ///
@@ -1733,6 +1755,9 @@ impl ProcessManager {
             // Commit the creation to the ordered delivery broker. Waking the lifecycle owner is
             // deferred because the process manager is mutably borrowed here.
             let role: ProcessRole = self.classify_role(pid, parent_pid);
+            if role == ProcessRole::Init && self.initial_process.is_none() {
+                self.initial_process = Some(pid);
+            }
             let termination_credit = self
                 .delivery
                 .commit_creation(reservation, ProcessCreationInfo::new(pid, parent_pid, role));

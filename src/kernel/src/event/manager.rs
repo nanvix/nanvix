@@ -1716,6 +1716,7 @@ fn do_exception_handler(
                 SyncSignalOutcome::Terminate => {
                     let reason: &str = "terminated by synchronous signal default action";
                     error!("{reason} (signum={signum}, pid={pid:?})");
+                    pm.note_signal_termination(pid, signum);
                     return Err(SleepError::Generic(Error::new(ErrorCode::Interrupted, reason)));
                 },
             }

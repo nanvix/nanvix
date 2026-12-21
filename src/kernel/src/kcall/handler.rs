@@ -28,6 +28,11 @@ use ::sys::{
 
 #[cfg(feature = "stdio")]
 use ::config::kernel::IKC_POLL_BATCH_SIZE;
+#[cfg(feature = "stdio")]
+use ::sys::pm::{
+    HostSignalRequest,
+    HostSignalResponse,
+};
 
 //==================================================================================================
 //  Standalone Functions
@@ -328,7 +333,10 @@ fn complete_signal_delivery(outcome: SignalDeliveryOutcome) -> bool {
 /// # Description
 ///
 /// Polls inter-kernel communication messages from the kernel's standard input and dispatches them
-/// to the appropriate destination process.
+/// to the appropriate destination process. A message addressed to the kernel itself carries a
+/// request of the host to deliver a signal, which the kernel serves (see [`serve_host_signal`]).
+/// Such a request waits, as any other message, while the buffered messages reach their limit: the
+/// host bounds that wait, and stops the guest without it for `SIGKILL`.
 ///
 /// # Returns
 ///
@@ -354,8 +362,15 @@ pub fn poll_ikc_messages() -> bool {
                     Ok(None) => break,
                     // A message is available.
                     Ok(Some(message)) => {
-                        if let Err(e) = EventManager::post_message(pm!(), message.destination, message) {
-                            warn!("failed to post message (error={:?})", e);
+                        match HostSignalRequest::from_message(&message) {
+                            Some(request) => serve_host_signal(request),
+                            None => {
+                                if let Err(e) =
+                                    EventManager::post_message(pm!(), message.destination, message)
+                                {
+                                    warn!("failed to post message (error={:?})", e);
+                                }
+                            },
                         }
                         message_received = true;
                     }
@@ -370,5 +385,43 @@ pub fn poll_ikc_messages() -> bool {
             // No inter-kernel communication messages are available.
             false
         }
+    }
+}
+
+///
+/// # Description
+///
+/// Serves a request of the host to deliver a signal to the initial process, and acknowledges it
+/// once the signal is delivered, or failed to be.
+///
+/// # Parameters
+///
+/// - `request`: Request to serve.
+///
+#[cfg(feature = "stdio")]
+fn serve_host_signal(request: HostSignalRequest) {
+    let result: Result<(), Error> = match usize::try_from(request.signal) {
+        Ok(signum) => pm!().signal_initial_process(signum),
+        Err(_) => Err(Error::new(ErrorCode::InvalidArgument, "invalid signal number")),
+    };
+    let error: Option<ErrorCode> = match result {
+        Ok(()) => {
+            info!("delivered signal of the host (id={}, signal={})", request.id, request.signal);
+            None
+        },
+        Err(error) => {
+            warn!(
+                "failed to deliver signal of the host (id={}, signal={}, error={error:?})",
+                request.id, request.signal
+            );
+            Some(error.code)
+        },
+    };
+    let response: HostSignalResponse = HostSignalResponse {
+        id: request.id,
+        error,
+    };
+    if let Err(error) = crate::stdio::write(response.into_message()) {
+        error!("failed to acknowledge signal of the host (id={}, error={error:?})", request.id);
     }
 }
