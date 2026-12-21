@@ -23,6 +23,7 @@ use crate::{
         ExecvArgs,
         MutexAddress,
         ProcessIdentifier,
+        RawThreadCreateArgs,
         SigAction,
         SigSet,
         ThreadCreateArgs,
@@ -765,8 +766,12 @@ pub fn __kcall_create_thread(args: &mut ThreadCreateArgs) -> Result<ThreadIdenti
 
     args.user_fn = VirtualAddress::from_raw_value(_do_start_thread as *const () as usize);
 
-    let result: i64 =
-        kcall1!(KcallNumber::CreateThread.into(), args as *const ThreadCreateArgs as usize as u32);
+    // The kernel takes the arguments in a form that is valid for every bit pattern.
+    let raw_args: RawThreadCreateArgs = RawThreadCreateArgs::from(&*args);
+    let result: i64 = kcall1!(
+        KcallNumber::CreateThread.into(),
+        &raw_args as *const RawThreadCreateArgs as usize as u32
+    );
 
     // NOTE: errors may happen on resource exhaustion, but are still unlikely in general.
     if unlikely(result < 0) {
@@ -900,8 +905,12 @@ pub fn __kcall_detach_thread(tid: ThreadIdentifier) -> Result<(), Error> {
 ///
 #[unsafe(no_mangle)]
 pub fn __kcall_duplicate(args: &ThreadCreateArgs) -> Result<ProcessIdentifier, Error> {
-    let result: i64 =
-        kcall1!(KcallNumber::Duplicate.into(), args as *const ThreadCreateArgs as usize as u32);
+    // The kernel takes the arguments in a form that is valid for every bit pattern.
+    let raw_args: RawThreadCreateArgs = RawThreadCreateArgs::from(args);
+    let result: i64 = kcall1!(
+        KcallNumber::Duplicate.into(),
+        &raw_args as *const RawThreadCreateArgs as usize as u32
+    );
 
     if unlikely(result < 0) {
         Err(Error::new(ErrorCode::try_from(result)?, "failed to duplicate process"))

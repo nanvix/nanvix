@@ -23,6 +23,7 @@ use ::sys::{
     },
     pm::{
         ProcessIdentifier,
+        RawThreadCreateArgs,
         ThreadCreateArgs,
     },
 };
@@ -43,7 +44,7 @@ use ::sys::{
 /// # Parameters
 ///
 /// - `pid`: Identifier of the calling process.
-/// - `arg0`: Pointer to the [`ThreadCreateArgs`] structure describing the child main thread's
+/// - `arg0`: Pointer to the [`RawThreadCreateArgs`] structure describing the child main thread's
 ///   entry point and stack, in user space.
 ///
 /// # Returns
@@ -61,24 +62,34 @@ pub fn duplicate(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
     let unsafe_args: VirtualAddress = VirtualAddress::from_raw_value(arg0 as usize);
 
     // Check that the argument lies entirely in user space.
-    if UserAddress::from_region(unsafe_args, size_of::<ThreadCreateArgs>()).is_err() {
+    if UserAddress::from_region(unsafe_args, size_of::<RawThreadCreateArgs>()).is_err() {
         let reason: &str = "duplicate args do not lie in user space";
         error!("{reason} (args={unsafe_args:?})");
         return KcallResult::Error(ErrorCode::InvalidArgument.into());
     }
 
     // Copy the arguments from user space.
-    let mut args: ThreadCreateArgs = ThreadCreateArgs::default();
+    let mut raw_args: RawThreadCreateArgs = RawThreadCreateArgs::default();
     if let Err(error) = pm::copy_from_user(
         pm,
         pid,
-        &mut args,
-        unsafe_args.into_raw_value() as *const ThreadCreateArgs,
+        &mut raw_args,
+        unsafe_args.into_raw_value() as *const RawThreadCreateArgs,
     ) {
         let reason: &str = "failed to copy duplicate args from user space";
         error!("{reason} (error={:?})", error);
         return KcallResult::Error(error.code.into());
     }
+
+    // Decode the arguments, which fails if their flag of the thread data area is invalid.
+    let args: ThreadCreateArgs = match ThreadCreateArgs::try_from(raw_args) {
+        Ok(args) => args,
+        Err(error) => {
+            let reason: &str = "invalid duplicate args";
+            error!("{reason} (args={raw_args:?}, error={error:?})");
+            return KcallResult::Error(error.code.into());
+        },
+    };
 
     // Handle the request.
     match pm.duplicate_process(mm, pid, &args) {

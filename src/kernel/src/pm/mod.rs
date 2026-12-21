@@ -5,6 +5,7 @@
 // Modules
 //==================================================================================================
 
+mod any_bit_pattern;
 pub(crate) mod clock;
 mod kcall;
 mod process;
@@ -51,6 +52,7 @@ const ORDER: Ordering = Ordering::Relaxed;
 // Exports
 //==================================================================================================
 
+pub use any_bit_pattern::AnyBitPattern;
 pub use clock::ticks;
 pub use kcall::*;
 #[cfg(feature = "test")]
@@ -109,7 +111,31 @@ unsafe fn ikc_interrupt_handler(_intnum: InterruptNumber) {
 // Standalone Functions
 //==================================================================================================
 
-pub fn copy_from_user<T>(
+///
+/// # Description
+///
+/// Copies a value from the user space of a process to kernel space.
+///
+/// The process chooses the bytes of the value freely, so the value must be of a type for which
+/// every bit pattern is valid (see [`AnyBitPattern`]). A kernel-call argument that has invalid bit
+/// patterns is copied in an encoding that has none, and validated afterwards.
+///
+/// # Parameters
+///
+/// - `pm`: Process manager.
+/// - `pid`: Identifier of the source process.
+/// - `dst`: Value to overwrite.
+/// - `src`: Source address in the user space of the source process.
+///
+/// # Returns
+///
+/// Upon successful completion, empty is returned. Otherwise, an error is returned instead.
+///
+/// # Errors
+///
+/// Any error of [`ProcessManager::vmcopy_from_user`].
+///
+pub fn copy_from_user<T: AnyBitPattern>(
     pm: &mut ProcessManager,
     pid: ProcessIdentifier,
     dst: &mut T,
