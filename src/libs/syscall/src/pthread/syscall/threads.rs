@@ -87,6 +87,10 @@ struct ThreadRecord {
 /// every stack that it inherits. For the same reason, the registry owns the stack of a thread from
 /// the moment that `pthread_create()` reserves it: the stack is pending until the thread is
 /// registered.
+///
+/// The registry also counts the threads of the process that did not start to exit, the initial
+/// thread included, which it does not register, so that the last thread to exit exits the process
+/// (see [`leave()`]).
 struct Threads {
     /// Process that registered the threads, which tells a forked child that they are its parent's.
     owner: Option<ProcessIdentifier>,
@@ -94,6 +98,14 @@ struct Threads {
     records: BTreeMap<pthread_t, ThreadRecord>,
     /// Stacks of the threads that `pthread_create()` creates, which are not registered yet.
     pending: Vec<Stack>,
+    /// Number of threads of the process that did not start to exit.
+    live: usize,
+    /// Whether the last thread to exit exits the process, so that no thread that a handler of
+    /// `atexit()` creates meanwhile exits it again.
+    exiting: bool,
+    /// Thread that exits the process, if it is known, which exits it again from a handler of one of
+    /// its signals that ends it meanwhile.
+    exit_owner: Option<ThreadIdentifier>,
 }
 
 /// Stack that [`reserve_stack()`] reserved for a thread that the calling thread creates, which the
@@ -129,12 +141,15 @@ static THREADS: Mutex<Threads> = Mutex::new(Threads::new());
 //==================================================================================================
 
 impl Threads {
-    /// Creates an empty registry.
+    /// Creates an empty registry, for a process whose only thread is its initial one.
     const fn new() -> Self {
         Self {
             owner: None,
             records: BTreeMap::new(),
             pending: Vec::new(),
+            live: 1,
+            exiting: false,
+            exit_owner: None,
         }
     }
 
@@ -150,6 +165,7 @@ impl Threads {
     /// child. The kernel never recycles thread identifiers, so no thread that the child creates
     /// gets this identifier. The surviving thread has no pending stack: it keeps the signals that
     /// it could catch blocked while it creates a thread, so none of its handlers called `fork()`.
+    /// It is the only thread of the child, and no other thread exits the child.
     ///
     /// # Parameters
     ///
@@ -161,6 +177,9 @@ impl Threads {
             return;
         }
 
+        self.live = 1;
+        self.exiting = false;
+        self.exit_owner = None;
         drop(::core::mem::take(&mut self.pending));
 
         let marker: u8 = 0;
@@ -392,6 +411,8 @@ pub(super) fn reserve_stack(size: usize, guard_size: usize) -> Result<PendingSta
 ///
 pub(super) fn register(thread: pthread_t, tid: ThreadIdentifier, stack: PendingStack) {
     let mut threads: LockedThreads = lock();
+    // The thread runs once it is registered, and only then may it exit.
+    threads.live = threads.live.saturating_add(1);
     // Only a child of `fork()` releases pending stacks, and the calling thread does not exist in a
     // child that has the stack.
     let Some(stack) = threads.take_pending(&stack) else {
@@ -541,6 +562,43 @@ pub(super) fn finish(thread: pthread_t) {
             state => state,
         };
     }
+}
+
+///
+/// # Description
+///
+/// Records that the calling thread starts to exit, the initial thread included, and tells whether
+/// it is the last thread of the process to do so, which must then exit the process. A thread calls
+/// this function once, with the signals that it could catch blocked, so that no handler of the
+/// thread exits it twice. Only the last thread unblocks them, while it exits the process, and it
+/// stays the last thread: if a handler of one of its signals ends it meanwhile, as soon as the
+/// signals are unblocked or while the handlers of `atexit()` run, this function tells it again
+/// that it is the last thread, so that it still exits the process from there. A thread that a
+/// handler of `atexit()` creates meanwhile is not the last thread when it exits, so that the
+/// process does not exit twice.
+///
+/// # Return Value
+///
+/// `true` if the calling thread was the last thread of the process that ran, or is the thread that
+/// exits the process, and `false` otherwise.
+///
+pub(super) fn leave() -> bool {
+    let caller: Option<ThreadIdentifier> = __kcall_gettid().ok();
+    let mut threads: LockedThreads = lock();
+    if threads.exiting {
+        if caller.is_some() && caller == threads.exit_owner {
+            return true;
+        }
+        threads.live = threads.live.saturating_sub(1);
+        return false;
+    }
+    let last: bool = threads.live == 1;
+    threads.live = threads.live.saturating_sub(1);
+    if last {
+        threads.exiting = true;
+        threads.exit_owner = caller;
+    }
+    last
 }
 
 ///

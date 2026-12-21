@@ -86,11 +86,11 @@ use ::syslog::trace_syscall;
 ///   reads and writes of the file, do not see its changes until they are written back, and it does
 ///   not see later changes of the file, nor those of another mapping of it. The bytes that the
 ///   process changed are written back to the file by `msync()`, by `munmap()` and `mremap()` for
-///   the pages that they unmap, when a thread or the process exits, and when the process replaces
-///   its image, but not when a signal terminates it, nor those that other threads change while it
-///   exits, nor when a signal handler that interrupted an allocation or a request of its thread
-///   calls `_exit()` or ends the thread. Only the bytes that the file had when it was mapped are
-///   written back.
+///   the pages that they unmap, when the process exits, also with its last thread, and when it
+///   replaces its image, but not when a signal terminates it, nor those that other threads change
+///   while it exits, nor when a signal handler that interrupted an allocation or a request of its
+///   thread calls `_exit()` or ends the last thread. Only the bytes that the file had when it was
+///   mapped are written back.
 /// - After `fork()`, the parent and the child each have a copy of a shared mapping of a file, and
 ///   each one writes back the bytes that it changes, the child only those that it changes after
 ///   `fork()`. A byte that both change holds in the file the value that was written back last.

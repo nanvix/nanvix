@@ -134,6 +134,13 @@ It also checks that the destructors of thread-specific data keys run when a thre
 `pthread_exit()` or returns from its start routine, after its cleanup handlers: once for each value
 of the thread that is not NULL, again for the values that they store, for at most
 `PTHREAD_DESTRUCTOR_ITERATIONS` passes, and never for a key that `pthread_key_delete()` deleted.
+It also checks that a child whose last thread exits, with `pthread_exit()` from its initial thread,
+or by returning from the start routine of a thread that outlives the initial one, exits with status
+zero once its `atexit()` handler ran, without the signals of the thread blocked, and its fully
+buffered stream was flushed, as if it called `exit(0)`. A thread that such a handler creates and
+joins must not exit the child again before the handler returns, while a signal handler that ends
+the exiting thread during an `atexit()` handler must not keep it from exiting the child: the
+`atexit()` handlers that remain must still run, and the stream must still be flushed.
 The `posix/test-c-thread-exit` suite parks a request of a helper thread in a daemon, then ends the
 thread with `pthread_exit()` from a signal handler, which runs before the C library can cancel the
 request, while its siblings keep running. A sibling must still reap the child that the dead thread

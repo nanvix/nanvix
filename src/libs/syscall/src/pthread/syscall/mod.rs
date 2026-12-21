@@ -173,18 +173,29 @@ extern "C" fn pthread_start(arg: usize) -> usize {
 ///
 /// # Description
 ///
-/// Records that the calling thread finished, so that its stack is released once it terminated.
+/// Records that the calling thread finished, so that its stack is released once it terminated. If
+/// the calling thread is the last thread of the process, the process exits instead, as if the
+/// thread called `exit(0)`: the handlers of `atexit()` run, the standard I/O streams are flushed,
+/// and the shared mappings of files are written back, before the process exits with status zero.
 ///
 fn finish_thread() {
     // From here on, the thread only tears itself down, and other threads may wait for it to
     // terminate. Block the signals that it could catch, so that no handler runs on it and waits for
-    // one of these threads. The mask is not restored, because the thread terminates.
-    let _mask: Result<SigSet, Error> = block_signals();
+    // one of these threads. The mask is not restored, because the thread terminates, unless it is
+    // the last thread, which exits the process instead.
+    let mask: Result<SigSet, Error> = block_signals();
 
-    // The process exits with its last thread, which unmaps the shared mappings of files, so their
-    // changes are written back first, unless a handler that interrupted a holder of the heap or the
-    // request state exits the thread (see `sync_shared_mappings_at_exit()`).
-    crate::sys::mman::sync_shared_mappings_at_exit();
+    if threads::leave() {
+        // No other thread runs, so none waits for this one, and the handlers of `atexit()` must not
+        // run with the signals blocked. A handler of a signal that ends the thread from here on
+        // makes it leave again, as the thread that exits the process, which it then exits from
+        // there.
+        if let Ok(mask) = mask {
+            restore_signals(mask);
+        }
+        // SAFETY: the calling thread is the last thread of the process, which exits.
+        unsafe { ::libc_stdlib::exit(0) }
+    }
 
     // Release the stacks of detached threads that finished before, so that they do not pile up.
     threads::reap();
@@ -479,7 +490,8 @@ pub fn pthread_detach(thread: pthread_t) -> Result<(), Error> {
 ///
 /// # Description
 ///
-/// Exits the calling thread.
+/// Exits the calling thread. If it is the last thread of the process, the process exits instead,
+/// as if the thread called `exit(0)` (see `finish_thread()`).
 ///
 /// # Parameters
 ///

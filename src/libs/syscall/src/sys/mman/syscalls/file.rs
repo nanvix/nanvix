@@ -11,8 +11,8 @@
 //! A shared mapping is coherent within the process only. The map of memory segments holds runs of
 //! it (see [`FileMapping`]) next to its pages, with a snapshot of the bytes of the file, so that
 //! [`write_back()`] writes back the bytes that the process changed: `msync()` does, `munmap()` and
-//! `mremap()` do for the pages that they unmap, and so do the exit of a thread or of the process
-//! (see [`sync_shared_mappings_at_exit()`]), and the image replacement of the process (see
+//! `mremap()` do for the pages that they unmap, and so do the exit of the process, also with its
+//! last thread (see [`sync_shared_mappings_at_exit()`]), and its image replacement (see
 //! [`sync_shared_mappings()`]). The child of `fork()` resets the snapshots of its copies of the
 //! mappings (see [`reset_in_child()`]), so that each process writes back the changes that it makes.
 
@@ -283,11 +283,10 @@ pub fn sync_shared_mappings() {
 ///
 /// # Description
 ///
-/// Writes back the changes of every shared mapping of a file, before the process, or the calling
-/// thread, exits, as the process exits with its last thread, which unmaps them. The signals that
-/// the calling thread could catch are blocked first, and stay blocked, so that no handler changes a
-/// mapping once it is written back: the caller must exit. A failure is only logged, as exiting
-/// cannot report it.
+/// Writes back the changes of every shared mapping of a file, before the process exits, also with
+/// its last thread, which unmaps them. The signals that the calling thread could catch are blocked
+/// first, and stay blocked until the process exits, so that no handler changes a mapping once it is
+/// written back: the caller must exit. A failure is only logged, as exiting cannot report it.
 ///
 /// Nothing is written back in a signal handler that interrupted its thread while it held the heap
 /// or the request state, which only that thread can release, as `fork()` checks too: the write-back
