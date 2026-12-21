@@ -162,7 +162,64 @@ where
             fatfs::Write::flush(&mut fat_file).map_err(|e| {
                 std::io::Error::other(format!("failed to flush {}: {e:?}", rel.display()))
             })?;
+            check_one_extent(&mut fat_file, &rel)?;
         }
     }
     Ok(())
 }
+
+/// Checks that the data of `file`, which `rel` names, is one extent: that its clusters follow each
+/// other in the image. The VFS reads a file in place, straight from the image, only if it is (see
+/// `Fat::file_raw_region()` in the `fat32` library), so every non-empty file of an image must be.
+///
+/// # Errors
+///
+/// Returns an error if the data of the file is split into several extents, or if its clusters
+/// cannot be read.
+pub fn check_one_extent<IO, TP, OCC>(
+    file: &mut fatfs::File<'_, IO, TP, OCC>,
+    rel: &Path,
+) -> std::io::Result<()>
+where
+    IO: fatfs::ReadWriteSeek,
+{
+    let extents: usize = extent_count(file).map_err(|e| {
+        std::io::Error::other(format!("failed to read the clusters of {}: {e:?}", rel.display()))
+    })?;
+    if extents > 1 {
+        return Err(std::io::Error::other(format!(
+            "{} is split into {extents} extents, but the VFS reads a file in place only if it is \
+             one extent",
+            rel.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Returns the number of extents of `file`: the runs of adjacent clusters that hold its data, none
+/// for an empty file. Like the VFS, it treats a cluster as adjacent to the previous one if it
+/// starts where the data of the previous one ends.
+fn extent_count<IO, TP, OCC>(
+    file: &mut fatfs::File<'_, IO, TP, OCC>,
+) -> Result<usize, fatfs::Error<IO::Error>>
+where
+    IO: fatfs::ReadWriteSeek,
+{
+    let mut count: usize = 0;
+    let mut end: Option<u64> = None;
+    for extent in file.extents() {
+        let extent: fatfs::Extent = extent?;
+        if end != Some(extent.offset) {
+            count += 1;
+        }
+        end = Some(extent.offset + u64::from(extent.size));
+    }
+    Ok(count)
+}
+
+//==================================================================================================
+// Unit Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

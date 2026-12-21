@@ -31,6 +31,9 @@ rust-lint-host-binaries-$(1):
 
 rust-lint-check-host-binaries-$(1):
 	$(HOST_CARGO_CLIPPY_CMD) --tests $(call host_cargo_features,$(call host_binary_features,$(1))) -p $(1) -- -D warnings
+
+test-host-binaries-$(1):
+	$(HOST_CARGO_TEST_CMD) $(call host_cargo_features,$(call host_binary_features,$(1))) -p $(1)
 endef
 
 $(foreach target,$(ALL_HOST_BINARIES),$(eval $(call HOST_BINARY_RULES,$(target))))

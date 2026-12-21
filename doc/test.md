@@ -43,6 +43,10 @@ The unit tests of guest code run on the host: those of the guest libraries in
 (`build/make/lists/guest-daemons.mk`), built without their guest runtime (`test-guest-daemons`).
 `lint-check` lints this test code on the host too.
 
+Of the host tools in `ALL_HOST_UTILS` (`Makefile`), `run-unit-tests` runs the unit tests of
+`mkramfs`. `test-host-binaries-<tool>` runs the unit tests of any of them, for example
+`./z build -- test-host-binaries-mkramfs`.
+
 On Linux, of the unit tests of the User VM, `run-unit-tests` runs only those of its GDB server
 (`test-uservm-gdb`), because the tests of its KVM backend need a KVM device (`/dev/kvm`). Run all
 the unit tests of the User VM on a host with KVM with the following command, which

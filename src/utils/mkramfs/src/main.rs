@@ -147,7 +147,8 @@ fn generate_image(output: &Path, source_dir: &Path, size: u64) {
 ///
 /// Files are sorted by size in descending order before writing to maximize
 /// contiguous cluster allocation in FAT.  This improves the hit rate of
-/// the VFS `DirectReadHandle` zero-copy path.
+/// the VFS `DirectReadHandle` zero-copy path, which reads only files that are
+/// one extent: mkramfs fails if a file is not (see [`mkramfs::check_one_extent()`]).
 fn copy_dir_recursive<IO, TP, OCC>(fat_dir: &fatfs::Dir<IO, TP, OCC>, current: &Path, base: &Path)
 where
     IO: fatfs::ReadWriteSeek,
@@ -213,6 +214,10 @@ where
         });
         fatfs::Write::flush(&mut fat_file).unwrap_or_else(|e| {
             eprintln!("mkramfs: failed to flush {}: {e:?}", file.rel.display());
+            process::exit(EXIT_FAT);
+        });
+        mkramfs::check_one_extent(&mut fat_file, &file.rel).unwrap_or_else(|e| {
+            eprintln!("mkramfs: {e}");
             process::exit(EXIT_FAT);
         });
     }
