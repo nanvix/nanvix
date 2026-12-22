@@ -226,11 +226,16 @@ pub(super) fn file_id(file: &File) -> io::Result<(u64, u128)> {
     Ok((metadata.dev(), u128::from(metadata.ino())))
 }
 
-/// Lists an open directory through its `/proc/self/fd` entry, which reopens that directory.
-pub(super) fn read_dir(dir: &File) -> io::Result<Vec<(OsString, bool, u64)>> {
+/// Lists an open directory through its `/proc/self/fd` entry, which reopens that directory, without
+/// the entries that `hidden` names.
+pub(super) fn read_dir(
+    dir: &File,
+    hidden: impl Fn(&OsStr) -> bool,
+) -> io::Result<Vec<(OsString, bool, u64)>> {
     let entries: fs::ReadDir = fs::read_dir(proc_path(dir))?;
     Ok(entries
         .filter_map(Result::ok)
+        .filter(|entry| !hidden(&entry.file_name()))
         .map(|entry| {
             // The metadata describes the entry itself, not the target of a link.
             let metadata: Option<Metadata> = entry.metadata().ok();
@@ -255,12 +260,6 @@ pub(super) fn same_component(expected: Component<'_>, actual: Component<'_>) -> 
 /// Whether two names of entries of a directory name the same entry: their bytes are the same.
 pub(crate) fn same_name(name: &OsStr, other: &OsStr) -> bool {
     name == other
-}
-
-/// Returns the name under which `dir` lists the entry that `name` reaches, where it differs from
-/// `name`: never on Linux, which has no other spelling of a name.
-pub(super) fn listed_name(_dir: &File, _name: &OsStr) -> Option<OsString> {
-    None
 }
 
 /// Converts a single path component to a C string for a lookup relative to a directory.

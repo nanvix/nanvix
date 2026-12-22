@@ -8,7 +8,6 @@
 use crate::{
     mount::MountAccess,
     namespace::MountId,
-    sandbox::same_name,
 };
 use std::{
     collections::HashMap,
@@ -155,20 +154,16 @@ impl FdEntry {
             is_dir: true,
             size: 0,
         });
-        let (host, hidden): (Vec<(OsString, bool, u64)>, Vec<OsString>) = match &self.file {
-            Some(dir) => (
-                crate::sandbox::read_dir(dir).unwrap_or_default(),
-                crate::sandbox::hidden_names(dir, &self.nodes),
-            ),
-            None => (Vec::new(), Vec::new()),
+        let host: Vec<(OsString, bool, u64)> = match &self.file {
+            Some(dir) => crate::sandbox::read_dir(dir, &self.nodes).unwrap_or_default(),
+            None => Vec::new(),
         };
-        let hidden = |name: &OsString| hidden.iter().any(|node| same_name(node, name));
         nodes
-            .chain(
-                host.into_iter()
-                    .filter(|(name, ..)| !hidden(name))
-                    .map(|(name, is_dir, size)| DirCacheEntry { name, is_dir, size }),
-            )
+            .chain(host.into_iter().map(|(name, is_dir, size)| DirCacheEntry {
+                name,
+                is_dir,
+                size,
+            }))
             .collect()
     }
 }

@@ -180,8 +180,11 @@ the wire protocol carries no mount identifier:
   at `/mnt/data/sub` hides the `sub` entry of a mount at `/mnt/data`. Names compare as the host
   compares them: on Windows, which ignores case, `/mnt/DATA/x` belongs to the mount at `/mnt/data`
   too, and so do the short name and the stream names of the `data` entry that it hides, and two
-  guest directories that differ only in case are the same one. `..` at the root of a mount returns
-  to the directory that holds its mount point, and so do the relative targets of links. An absolute
+  guest directories that differ only in case are the same one. On Windows, hostfsd tells the other
+  names of a mount point apart from the records of the host directory that holds it, so the host
+  must let hostfsd list that directory: otherwise, a lookup there of a name that spells no mount
+  point fails with `EACCES`. `..` at the root of a mount returns to the directory that holds its
+  mount point, and so do the relative targets of links. An absolute
   link target must still spell the host directory of the link's own mount, and its `..` components
   never leave that directory, nor do those of the relative links within it.
 - The directories between `/mnt` and the guest directory of a mount that no other mount provides
@@ -190,7 +193,8 @@ the wire protocol carries no mount identifier:
   Creating an entry in one fails with `EROFS`, and `statvfs()` reports a read-only file system.
 - Mount points and synthetic directories keep their names: removing or renaming one fails with
   `EBUSY` (`unlink()` with `EISDIR`), and creating one with `EEXIST`. In the listing of the
-  directory that holds it, a mount point replaces any host entry of the same name.
+  directory that holds it, a mount point replaces any host entry of the same name, or, on Windows,
+  of the same short name, which the records of the listing hold.
 - A read-only mount may be read, listed, searched, and synced, but hostfsd rejects every change to
   it with `EROFS`, whatever the permissions of the host directory: an open for writing, truncation,
   or creation, `mkdir()`, `symlink()`, `link()`, `unlink()`, `rmdir()`, `rename()`, `chmod()`,

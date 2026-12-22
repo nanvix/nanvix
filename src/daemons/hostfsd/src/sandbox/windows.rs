@@ -63,10 +63,12 @@ use ::windows_sys::{
             FILE_SYNCHRONOUS_IO_NONALERT,
             FileDispositionInformation,
             FileDispositionInformationEx,
+            FileIdBothDirectoryInformation,
             FileLinkInformation,
             FileRenameInformation,
             FileRenameInformationEx,
             NtCreateFile,
+            NtQueryDirectoryFile,
             NtSetInformationFile,
             SYMLINK_FLAG_RELATIVE,
         },
@@ -108,18 +110,19 @@ use ::windows_sys::{
             FILE_ATTRIBUTE_NORMAL,
             FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FULL_DIR_INFO,
             FILE_ID_128,
+            FILE_ID_BOTH_DIR_INFO,
             FILE_ID_INFO,
             FILE_INFO_BY_HANDLE_CLASS,
+            FILE_LIST_DIRECTORY,
             FILE_READ_ATTRIBUTES,
             FILE_SHARE_DELETE,
             FILE_SHARE_READ,
             FILE_SHARE_WRITE,
             FILE_WRITE_ATTRIBUTES,
             FILE_WRITE_DATA,
-            FileFullDirectoryInfo,
-            FileFullDirectoryRestartInfo,
+            FileIdBothDirectoryInfo,
+            FileIdBothDirectoryRestartInfo,
             FileIdInfo,
             GetFileInformationByHandleEx,
             GetFinalPathNameByHandleW,
@@ -164,6 +167,18 @@ const NAME_SURROGATE: u64 = 0x2000_0000;
 
 /// Buffer size for one batch of directory entries.
 const DIRECTORY_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Buffer size for the record of one directory entry, whose name has at most 255 characters.
+const RECORD_BUFFER_SIZE: usize = 1024;
+
+/// The characters that make a name a pattern of names in a directory query, which no name holds.
+const WILDCARDS: [u16; 5] = [
+    b'*' as u16,
+    b'?' as u16,
+    b'<' as u16,
+    b'>' as u16,
+    b'"' as u16,
+];
 
 /// The legacy path limit, terminating NUL included, above which `std::fs::read_link()` keeps the
 /// verbatim prefix of a target.
@@ -211,29 +226,56 @@ pub(super) fn open_entry(dir: &File, name: &OsStr) -> io::Result<File> {
     create(dir, Some(name), 0, FILE_OPEN, FILE_OPEN_REPARSE_POINT)
 }
 
-/// Opens the entry `name` of `dir` as [`open_entry`] does, and returns it with the name under which
-/// `dir` lists it, or `None` if it does not exist. That name drops what other spellings of the name
-/// add, such as the short name of the entry, or `::$INDEX_ALLOCATION`, except the name of a named
-/// stream, which it keeps after a colon.
-pub(super) fn open_listed(dir: &File, name: &OsStr) -> io::Result<Option<(File, OsString)>> {
-    let entry: File = match open_entry(dir, name) {
-        Ok(entry) => entry,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+/// Returns the names under which `dir` lists the entry that `name` reaches, its long name and its
+/// short name, which is empty if it has none, or `None` if `dir` lists no such entry. The records
+/// of the directory tell, so the entry itself is not opened.
+pub(super) fn listed_names(dir: &File, name: &OsStr) -> io::Result<Option<(OsString, OsString)>> {
+    let mut pattern: Vec<u16> = entry_name(name)?;
+    if pattern.iter().any(|unit| WILDCARDS.contains(unit)) {
+        return Ok(None);
+    }
+    let length: u16 = u16::try_from(pattern.len() * mem::size_of::<u16>())
+        .map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+    let pattern: UNICODE_STRING = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: pattern.as_mut_ptr(),
     };
-    let listed: OsString = current_path(&entry)?
-        .file_name()
-        .unwrap_or_default()
-        .to_os_string();
-    Ok(Some((entry, listed)))
-}
-
-/// Returns the name under which `dir` lists the entry that `name` reaches, if it exists.
-pub(super) fn listed_name(dir: &File, name: &OsStr) -> Option<OsString> {
-    open_listed(dir, name)
-        .ok()
-        .flatten()
-        .map(|(_, listed)| listed)
+    // A handle keeps the pattern of its first query, so each lookup lists through one of its own.
+    let listing: File = create(dir, None, FILE_LIST_DIRECTORY, FILE_OPEN, FILE_DIRECTORY_FILE)?;
+    // `u64` elements align the record that the system writes.
+    let mut buffer: Vec<u64> = vec![0; RECORD_BUFFER_SIZE / mem::size_of::<u64>()];
+    let mut status_block: IO_STATUS_BLOCK = IO_STATUS_BLOCK::default();
+    // SAFETY: every pointer refers to a live local, and `listing` is an open directory handle.
+    let status: i32 = unsafe {
+        NtQueryDirectoryFile(
+            listing.as_raw_handle(),
+            ptr::null_mut(),
+            None,
+            ptr::null(),
+            &mut status_block,
+            buffer.as_mut_ptr().cast(),
+            RECORD_BUFFER_SIZE as u32,
+            FileIdBothDirectoryInformation,
+            1,
+            &pattern,
+            1,
+        )
+    };
+    if status < 0 {
+        let error: io::Error = nt_error(status);
+        if error.kind() == ErrorKind::NotFound
+            || error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32)
+        {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    // SAFETY: the buffer is initialized, and any byte pattern is a valid `u8`.
+    let bytes: &[u8] =
+        unsafe { ::std::slice::from_raw_parts(buffer.as_ptr().cast(), RECORD_BUFFER_SIZE) };
+    let record: Record = read_record(bytes, 0)?;
+    Ok(Some((record.name, record.short)))
 }
 
 /// Opens or creates the entry `name` of `dir` with `NtCreateFile()`, or, without a name, opens the
@@ -661,12 +703,16 @@ pub(super) fn file_id(file: &File) -> io::Result<(u64, u128)> {
     Ok((info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier)))
 }
 
-/// Lists an open directory through its handle.
-pub(super) fn read_dir(dir: &File) -> io::Result<Vec<(OsString, bool, u64)>> {
+/// Lists an open directory through its handle, without the entries that `hidden` names, by their
+/// names or their short names, which the directory records with them.
+pub(super) fn read_dir(
+    dir: &File,
+    hidden: impl Fn(&OsStr) -> bool,
+) -> io::Result<Vec<(OsString, bool, u64)>> {
     let mut entries: Vec<(OsString, bool, u64)> = Vec::new();
     // `u64` elements align the records that the system writes.
     let mut buffer: Vec<u64> = vec![0; DIRECTORY_BUFFER_SIZE / mem::size_of::<u64>()];
-    let mut class: FILE_INFO_BY_HANDLE_CLASS = FileFullDirectoryRestartInfo;
+    let mut class: FILE_INFO_BY_HANDLE_CLASS = FileIdBothDirectoryRestartInfo;
     loop {
         // SAFETY: the buffer is valid for its size, and `dir` is an open directory handle.
         let succeeded: i32 = unsafe {
@@ -684,51 +730,78 @@ pub(super) fn read_dir(dir: &File) -> io::Result<Vec<(OsString, bool, u64)>> {
             }
             return Err(error);
         }
-        class = FileFullDirectoryInfo;
+        class = FileIdBothDirectoryInfo;
         // SAFETY: the buffer is initialized, and any byte pattern is a valid `u8`.
         let bytes: &[u8] =
             unsafe { ::std::slice::from_raw_parts(buffer.as_ptr().cast(), DIRECTORY_BUFFER_SIZE) };
-        let mut record: usize = 0;
+        let mut offset: usize = 0;
         loop {
-            let field = |offset: usize, size: usize| -> io::Result<u64> {
-                bytes
-                    .get(record + offset..record + offset + size)
-                    .map(|bytes| {
-                        bytes
-                            .iter()
-                            .rev()
-                            .fold(0, |value, byte| value << 8 | u64::from(*byte))
-                    })
-                    .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))
-            };
-            let name_start: usize = record + mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
-            let name_length: usize =
-                field(mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength), 4)? as usize;
-            let name: Vec<u16> = bytes
-                .get(name_start..name_start + name_length)
-                .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| u16::from_le_bytes(*pair))
-                .collect();
-            if name != [u16::from(b'.')] && name != [u16::from(b'.'); 2] {
-                let attributes: u64 =
-                    field(mem::offset_of!(FILE_FULL_DIR_INFO, FileAttributes), 4)?;
-                // For a reparse point, `EaSize` holds the tag; a name surrogate is a link.
-                let tag: u64 = field(mem::offset_of!(FILE_FULL_DIR_INFO, EaSize), 4)?;
-                let link: bool = attributes & u64::from(FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                    && tag & NAME_SURROGATE != 0;
-                let is_dir: bool = attributes & u64::from(FILE_ATTRIBUTE_DIRECTORY) != 0 && !link;
-                let size: u64 = field(mem::offset_of!(FILE_FULL_DIR_INFO, EndOfFile), 8)?;
-                entries.push((OsString::from_wide(&name), is_dir, size));
+            let record: Record = read_record(bytes, offset)?;
+            let listed: bool = record.name != "." && record.name != "..";
+            if listed && !hidden(&record.name) && !hidden(&record.short) {
+                entries.push((record.name, record.is_dir, record.size));
             }
-            match field(mem::offset_of!(FILE_FULL_DIR_INFO, NextEntryOffset), 4)? {
+            match record.next {
                 0 => break,
-                next => record += next as usize,
+                next => offset += next,
             }
         }
     }
+}
+
+/// An entry of a directory, as a `FILE_ID_BOTH_DIR_INFO` record describes it.
+struct Record {
+    /// The offset of the next record from this one, or zero if this one is the last.
+    next: usize,
+    /// The name of the entry.
+    name: OsString,
+    /// The short name of the entry, or an empty name if it has none.
+    short: OsString,
+    /// Whether the entry is a directory, and not a link to one.
+    is_dir: bool,
+    /// The size of the entry.
+    size: u64,
+}
+
+/// Reads the record at `offset` of `bytes`, a buffer of `FILE_ID_BOTH_DIR_INFO` records.
+fn read_record(bytes: &[u8], offset: usize) -> io::Result<Record> {
+    let field = |at: usize, size: usize| -> io::Result<u64> {
+        bytes
+            .get(offset + at..offset + at + size)
+            .map(|bytes| {
+                bytes
+                    .iter()
+                    .rev()
+                    .fold(0, |value, byte| value << 8 | u64::from(*byte))
+            })
+            .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))
+    };
+    let wide = |at: usize, length: usize| -> io::Result<OsString> {
+        let start: usize = offset + at;
+        let units: Vec<u16> = bytes
+            .get(start..start + length)
+            .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        Ok(OsString::from_wide(&units))
+    };
+    let attributes: u64 = field(mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileAttributes), 4)?;
+    // For a reparse point, `EaSize` holds the tag; a name surrogate is a link.
+    let tag: u64 = field(mem::offset_of!(FILE_ID_BOTH_DIR_INFO, EaSize), 4)?;
+    let link: bool =
+        attributes & u64::from(FILE_ATTRIBUTE_REPARSE_POINT) != 0 && tag & NAME_SURROGATE != 0;
+    let name_length: u64 = field(mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength), 4)?;
+    let short_length: u64 = field(mem::offset_of!(FILE_ID_BOTH_DIR_INFO, ShortNameLength), 1)?;
+    Ok(Record {
+        next: field(mem::offset_of!(FILE_ID_BOTH_DIR_INFO, NextEntryOffset), 4)? as usize,
+        name: wide(mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName), name_length as usize)?,
+        short: wide(mem::offset_of!(FILE_ID_BOTH_DIR_INFO, ShortName), short_length as usize)?,
+        is_dir: attributes & u64::from(FILE_ATTRIBUTE_DIRECTORY) != 0 && !link,
+        size: field(mem::offset_of!(FILE_ID_BOTH_DIR_INFO, EndOfFile), 8)?,
+    })
 }
 
 /// Reads the target of a symbolic link or junction that [`open_entry`] opened.
