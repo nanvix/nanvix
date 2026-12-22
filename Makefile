@@ -1078,7 +1078,8 @@ run-unit-tests: test-nanvix-bench test-nanvixd test-host-binaries-mkramfs
 
 # On Windows, test selected host components (other host rlibs have Unix-only test dependencies).
 ifeq ($(IS_WINDOWS),yes)
-run-unit-tests: test-uservm test-nanvix-test test-host-rlib-build-utils test-host-rlib-net-backend test-host-rlib-networkd test-nanvix-shim
+run-unit-tests: test-uservm test-nanvix-test test-host-rlib-build-utils test-host-rlib-hostfsd \
+	test-host-rlib-net-backend test-host-rlib-networkd test-nanvix-shim
 else
 run-unit-tests: test-host-rlibs test-nanvix-shim test-nanvix-test
 # The tests of the KVM backend of uservm need a KVM device, which the CI Build jobs lack, so the

@@ -75,9 +75,10 @@ pub use ::net_backend::{
     Transport,
 };
 
-// Likewise, host mount types live in `hostfsd` (the host file system daemon's crate), which
-// enforces them, and are re-exported here.
+// Likewise, host mount and denied path types live in `hostfsd` (the host file system daemon's
+// crate), which enforces them, and are re-exported here.
 pub use ::hostfsd::{
+    DeniedPath,
     HostMount,
     InvalidHostMount,
     MountAccess,

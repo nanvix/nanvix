@@ -13,6 +13,7 @@ use crate::namespace::{
     MountId,
     Namespace,
     NodeId,
+    RuleId,
 };
 use ::fs_core::path::{
     Adapter,
@@ -21,7 +22,10 @@ use ::fs_core::path::{
 };
 use ::std::{
     collections::VecDeque,
-    ffi::OsString,
+    ffi::{
+        OsStr,
+        OsString,
+    },
     fs::{
         File,
         Metadata,
@@ -37,7 +41,6 @@ use ::std::{
 };
 #[cfg(windows)]
 use ::std::{
-    ffi::OsStr,
     os::windows::ffi::{
         OsStrExt,
         OsStringExt,
@@ -58,6 +61,11 @@ pub(super) struct Entry {
     pub(super) missing: bool,
     /// The node of the mount tree that the name leads to, which is always a directory.
     pub(super) node: Option<NodeId>,
+    /// The nodes of the tree of denied paths that the name leads to: on Windows, several spellings
+    /// of a name, such as its short name, lead to the same entry.
+    pub(super) rules: Vec<RuleId>,
+    /// Whether the path of the name is denied, so that the walk never inspects the entry.
+    pub(super) denied: bool,
 }
 
 /// A directory that a walk entered.
@@ -66,8 +74,14 @@ pub(super) struct Frame<'a> {
     pub(super) name: OsString,
     /// The node of the mount tree at the directory, if it lies on the tree.
     pub(super) node: Option<NodeId>,
-    /// The host directory, or `None` for a synthetic directory of the namespace.
+    /// The host directory, or `None` for a synthetic directory of the namespace, or for a denied
+    /// one, which the walk did not open.
     pub(super) host: Option<HostDir<'a>>,
+    /// The nodes of the tree of denied paths at the directory, if it lies on the tree.
+    pub(super) rules: Vec<RuleId>,
+    /// Whether the path of the directory is denied, so that the walk passes through it only to the
+    /// mounts beneath it.
+    pub(super) denied: bool,
 }
 
 /// A host directory that a walk entered.
@@ -106,6 +120,8 @@ impl<'a> Frame<'a> {
                 read_only: false,
                 file: None,
             }),
+            rules: Vec::new(),
+            denied: false,
         }
     }
 
@@ -121,6 +137,8 @@ impl<'a> Frame<'a> {
                 read_only: served.access().is_read_only(),
                 file: None,
             }),
+            rules: Vec::new(),
+            denied: false,
         }
     }
 
@@ -135,24 +153,38 @@ impl<'a> Frame<'a> {
                 read_only: parent.read_only,
                 file: Some(file),
             }),
+            rules: Vec::new(),
+            denied: false,
         }
     }
 
-    /// Returns a frame for a synthetic directory of the namespace.
+    /// Returns a frame for a synthetic directory of the namespace, or for a denied one.
     fn synthetic(name: OsString, node: NodeId) -> Self {
         Self {
             name,
             node: Some(node),
             host: None,
+            rules: Vec::new(),
+            denied: false,
         }
     }
 
-    /// Returns a copy of the frame, with a handle of its own to the directory.
+    /// Returns the frame at `rules` of the tree of denied paths, denied if `denied` is set.
+    fn at_rules(self, rules: Vec<RuleId>, denied: bool) -> Self {
+        Self {
+            rules,
+            denied,
+            ..self
+        }
+    }
+
+    /// Returns a copy of the frame, with a handle of its own to the directory, for a walk of its
+    /// sandbox, which follows no node of the mount tree.
     #[cfg(windows)]
     fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             name: self.name.clone(),
-            node: self.node,
+            node: None,
             host: match &self.host {
                 Some(host) => Some(HostDir {
                     sandbox: host.sandbox,
@@ -162,6 +194,8 @@ impl<'a> Frame<'a> {
                 }),
                 None => None,
             },
+            rules: self.rules.clone(),
+            denied: self.denied,
         })
     }
 }
@@ -180,8 +214,14 @@ impl<'a> Frame<'a> {
 /// root of a mount therefore returns to the directory that holds its guest directory, unless it
 /// comes from an absolute link target, a host path below that root. A walk of a sandbox starts from
 /// its root and stays in it.
+///
+/// A walk of a namespace follows its tree of denied paths too. It enters a denied node of the mount
+/// tree as a synthetic directory, so as to reach the mounts beneath it, and fails with a permission
+/// error as soon as it would inspect or enter any other denied entry.
 pub(super) struct Walker<'a> {
-    /// The namespace whose mount tree the walk follows, or `None` for a walk of one sandbox.
+    /// The namespace whose mount tree the walk follows, or `None` for a walk of one sandbox. A walk
+    /// of the sandbox of a link may follow the tree of denied paths of its namespace, but not its
+    /// mount tree.
     namespace: Option<&'a Namespace>,
     /// Directories that the walk entered, innermost last; the first is where the walk started.
     frames: Vec<Frame<'a>>,
@@ -208,11 +248,14 @@ impl<'a> Walker<'a> {
     /// Prepares a walk of `relative` from the root of `namespace`, which fails with a permission
     /// error if `relative` has a root or a Windows prefix.
     pub(super) fn in_namespace(namespace: &'a Namespace, relative: &Path) -> io::Result<Self> {
+        let denied: bool = namespace.denies(RuleId::ROOT);
         let root: Frame<'a> = match namespace.mount_at(NodeId::ROOT) {
-            Some(mount) => Frame::mount_root(OsString::new(), namespace, mount, NodeId::ROOT),
-            None => Frame::synthetic(OsString::new(), NodeId::ROOT),
+            Some(mount) if !denied => {
+                Frame::mount_root(OsString::new(), namespace, mount, NodeId::ROOT)
+            },
+            _ => Frame::synthetic(OsString::new(), NodeId::ROOT),
         };
-        Self::start(Some(namespace), root, relative)
+        Self::start(Some(namespace), root.at_rules(vec![RuleId::ROOT], denied), relative)
     }
 
     /// Prepares a walk of `relative` from `root`.
@@ -264,13 +307,16 @@ impl<'a> Walker<'a> {
         Ok(Lookup {
             frames: self.frames,
             entry: self.entry,
+            #[cfg(windows)]
+            namespace: self.namespace,
         })
     }
 
     /// Prepares a walk of `target`, as the target of a link in the innermost directory of
     /// `lookup`, which follows links as Windows does.
     ///
-    /// Windows follows the link on the host, so the walk stays in the sandbox of the link.
+    /// Windows follows the link on the host, so the walk stays in the sandbox of the link, where it
+    /// still inspects no denied entry.
     #[cfg(windows)]
     pub(super) fn at(lookup: &Lookup<'a>, target: &Path) -> io::Result<Self> {
         let root: usize = lookup
@@ -279,7 +325,7 @@ impl<'a> Walker<'a> {
             .rposition(|frame| frame.host.as_ref().is_some_and(HostDir::is_root))
             .ok_or(ErrorKind::InvalidInput)?;
         let mut walker: Self = Self {
-            namespace: None,
+            namespace: lookup.namespace,
             frames: lookup.frames[root..]
                 .iter()
                 .map(Frame::try_clone)
@@ -349,6 +395,9 @@ impl<'a> Walker<'a> {
     }
 
     /// Makes the last inspected entry, which the walk requires to be a directory, current.
+    ///
+    /// A denied entry may be entered only if it is a node of the mount tree, as a synthetic
+    /// directory that holds the nodes beneath it and nothing else.
     fn enter(&mut self) -> io::Result<()> {
         if self
             .entry
@@ -360,11 +409,14 @@ impl<'a> Walker<'a> {
         let Some(entry) = self.entry.take() else {
             return Ok(());
         };
+        let (rules, denied): (Vec<RuleId>, bool) = (entry.rules, entry.denied);
         let mounted: Option<(&'a Namespace, MountId)> = entry
             .node
             .zip(self.namespace)
             .and_then(|(node, namespace)| namespace.mount_at(node).map(|mount| (namespace, mount)));
         let frame: Frame<'a> = match (mounted, entry.node, entry.file, &self.top().host) {
+            (_, Some(node), ..) if denied => Frame::synthetic(entry.name, node),
+            _ if denied => return Err(ErrorKind::PermissionDenied.into()),
             (Some((namespace, mount)), Some(node), ..) => {
                 Frame::mount_root(entry.name, namespace, mount, node)
             },
@@ -378,7 +430,7 @@ impl<'a> Walker<'a> {
             },
             _ => return Err(ErrorKind::NotADirectory.into()),
         };
-        self.frames.push(frame);
+        self.frames.push(frame.at_rules(rules, denied));
         Ok(())
     }
 
@@ -401,13 +453,15 @@ impl<'a> Walker<'a> {
     }
 
     /// Returns the long and short names under which the host directory of the innermost directory
-    /// lists the entry that `name` reaches, if that directory holds nodes, one of which may spell
-    /// either name, unless `node`, the node that the name of the entry spells, settles it.
+    /// lists the entry that `name` reaches, if that directory holds nodes or denied paths that may
+    /// spell either name: nodes, unless `node`, the node that the name of the entry spells, settles
+    /// it, and denied paths other than `rules`, those that the name of the entry spells.
     #[cfg(windows)]
     fn listed(
         &self,
         name: &OsStr,
         node: Option<NodeId>,
+        rules: &[RuleId],
     ) -> io::Result<Option<(OsString, OsString)>> {
         let frame: &Frame<'a> = self.top();
         let (Some(namespace), Some(host)) = (self.namespace, &frame.host) else {
@@ -417,10 +471,34 @@ impl<'a> Walker<'a> {
             && frame
                 .node
                 .is_some_and(|node| namespace.children(node).next().is_some());
-        if !nodes {
+        let others: bool = frame
+            .rules
+            .iter()
+            .flat_map(|&rule| namespace.rule_children(rule))
+            .any(|rule| !rules.contains(&rule));
+        if !nodes && !others {
             return Ok(None);
         }
         sys::listed_names(host.handle(), name)
+    }
+
+    /// Returns the nodes of the tree of denied paths below those of the innermost directory that
+    /// one of `names` spells, the names of the entry that a name reaches in that directory, as for
+    /// the nodes of the mount tree, so that all the denied paths that spell one apply to the entry.
+    fn rules(&self, names: &[&OsStr]) -> Vec<RuleId> {
+        let Some(namespace) = self.namespace else {
+            return Vec::new();
+        };
+        self.top()
+            .rules
+            .iter()
+            .flat_map(|&rule| namespace.rule_children(rule))
+            .filter(|&child| {
+                names
+                    .iter()
+                    .any(|name| sys::same_name(namespace.rule_name(child), name))
+            })
+            .collect()
     }
 }
 
@@ -456,27 +534,43 @@ impl Adapter for Walker<'_> {
             return Err(ErrorKind::PermissionDenied.into());
         }
         self.enter()?;
-        let node: Option<NodeId> = self
-            .namespace
+        let namespace: Option<&Namespace> = self.namespace;
+        let node: Option<NodeId> = namespace
             .zip(self.top().node)
             .and_then(|(namespace, node)| namespace.child(node, &name));
-        // On Windows, nodes may spell the entry that a name, or the name of one of its streams,
-        // reaches under any name that the directory records for it, which the records tell without
-        // opening the entry. A node that the name of the entry spells needs no records.
+        let denies = |rules: &[RuleId]| {
+            namespace.is_some_and(|namespace| rules.iter().any(|&rule| namespace.denies(rule)))
+        };
+        #[cfg(not(windows))]
+        let rules: Vec<RuleId> = self.rules(&[name.as_os_str()]);
+        // On Windows, nodes and denied paths may spell the entry that a name, or the name of one of
+        // its streams, reaches under any name that the directory records for it, which the records
+        // tell without opening the entry. The nodes and denied paths that the name of the entry
+        // spells need no records, unless others may spell another name of the entry.
         #[cfg(windows)]
-        let node: Option<NodeId> = {
+        let (node, rules): (Option<NodeId>, Vec<RuleId>) = {
             let base: OsString = stream_base(&name);
             let node: Option<NodeId> = node.or_else(|| self.alias(&[base.as_os_str()]));
-            match self.listed(&base, node)? {
-                Some((long, short)) => node.or_else(|| {
-                    self.alias(&[base.as_os_str(), long.as_os_str(), short.as_os_str()])
-                }),
-                None => node,
+            let rules: Vec<RuleId> = self.rules(&[base.as_os_str()]);
+            match self.listed(&base, node, &rules) {
+                Ok(Some((long, short))) => {
+                    let names: [&OsStr; 3] = [&base, &long, &short];
+                    (node.or_else(|| self.alias(&names)), self.rules(&names))
+                },
+                Ok(None) => (node, rules),
+                // A path that the name denies as it spells it stays denied, whatever the host says.
+                Err(_) if denies(&rules) => return Err(ErrorKind::PermissionDenied.into()),
+                Err(error) => return Err(error),
             }
         };
+        // A mount beneath a denied directory carves an allowed subtree out of it.
+        let mounted: bool = namespace
+            .zip(node)
+            .is_some_and(|(namespace, node)| namespace.mount_at(node).is_some());
+        let denied: bool = denies(&rules) || (self.top().denied && !mounted);
         // A name that leads to a node names the entry that the node hides as the node does, so that
         // the walk reaches that entry, and not, say, a stream of it.
-        let name: OsString = match self.namespace.zip(node) {
+        let name: OsString = match namespace.zip(node) {
             Some((namespace, node)) => namespace.name(node).to_os_string(),
             None => name,
         };
@@ -487,6 +581,8 @@ impl Adapter for Walker<'_> {
             // A synthetic directory holds nothing but the nodes below it.
             missing: node.is_none() && self.top().host.is_none(),
             node,
+            rules,
+            denied,
         });
         Ok(())
     }
@@ -515,11 +611,12 @@ impl Adapter for Walker<'_> {
         let host: Option<&HostDir<'_>> = self.frames[self.frames.len() - 1].host.as_ref();
         if let Some(node) = entry.node {
             // A node is a directory: the root of its mount, or else the directory of the enclosing
-            // mount if it has one, never followed, or else a synthetic one.
+            // mount if it has one, never followed, or else a synthetic one, as a denied node is.
             let mounted: bool = self
                 .namespace
                 .is_some_and(|namespace| namespace.mount_at(node).is_some());
             if !mounted
+                && !entry.denied
                 && entry.kind.is_none()
                 && let Some(host) = host
             {
@@ -540,6 +637,9 @@ impl Adapter for Walker<'_> {
             }
             entry.kind = Some(EntryKind::Directory);
             return Ok(EntryKind::Directory);
+        }
+        if entry.denied {
+            return Err(ErrorKind::PermissionDenied.into());
         }
         let Some(host) = host else {
             return Err(ErrorKind::NotFound.into());

@@ -12,6 +12,7 @@
 //==================================================================================================
 
 use crate::{
+    DeniedPath,
     HostFilter,
     HostIngress,
     HostMount,
@@ -42,6 +43,8 @@ pub struct StandaloneConfig {
     snapshot_path: Option<String>,
     /// Host directories that the guest sees at directories of the hostfs mount point.
     host_mounts: Vec<HostMount>,
+    /// Guest paths in or above the host mounts that the guest may not access.
+    denied_paths: Vec<DeniedPath>,
     /// Optional kernel arguments written to guest control registers.
     kernel_args: Option<String>,
     /// Networking mode (disabled or enabled).
@@ -86,6 +89,7 @@ impl StandaloneConfig {
     /// - `snapshot_path`: Optional snapshot path for restoring VM state instead of cold-booting.
     /// - `host_mounts`: Host directories that the guest sees at distinct directories of the hostfs
     ///   mount point.
+    /// - `denied_paths`: Guest paths in or above the host mounts that the guest may not access.
     /// - `kernel_args`: Optional kernel arguments written to guest control registers.
     /// - `networking_mode`: Networking mode for host networking.
     /// - `host_filter`: Host egress filter applied to guest connections.
@@ -99,6 +103,7 @@ impl StandaloneConfig {
         console_file: Option<String>,
         snapshot_path: Option<String>,
         host_mounts: Vec<HostMount>,
+        denied_paths: Vec<DeniedPath>,
         kernel_args: Option<String>,
         networking_mode: NetworkingMode,
         host_filter: HostFilter,
@@ -112,6 +117,7 @@ impl StandaloneConfig {
             console_file,
             snapshot_path,
             host_mounts,
+            denied_paths,
             kernel_args,
             networking_mode,
             host_filter,
@@ -145,6 +151,11 @@ impl StandaloneConfig {
     /// Returns the host directories that the guest sees at directories of the hostfs mount point.
     pub fn host_mounts(&self) -> &[HostMount] {
         &self.host_mounts
+    }
+
+    /// Returns the guest paths in or above the host mounts that the guest may not access.
+    pub fn denied_paths(&self) -> &[DeniedPath] {
+        &self.denied_paths
     }
 
     /// Returns the optional kernel arguments string.

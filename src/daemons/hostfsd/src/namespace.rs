@@ -14,9 +14,18 @@
 //! mount at that place if there is one, and otherwise a synthetic directory, which holds the nodes
 //! below it and nothing else, and which the guest cannot change. A node hides the entry of the
 //! enclosing mount that has its name, and listings of the directory that holds it show it instead.
+//!
+//! The denied paths form a tree of their own, whose nodes are the denied paths and their ancestors,
+//! and which a walk follows too, with names compared alike. A path is denied if the most specific
+//! of the denied paths and of the guest directories of the mounts that it reaches is a denied path:
+//! a mount beneath a denied path carves an allowed subtree out of it, and a denied path prevails
+//! over a mount at the same place, whatever their order. A walk passes through a denied directory
+//! only to reach the mounts beneath it, without inspecting it on the host, and fails with a
+//! permission error on any other denied entry, which it neither inspects nor follows.
 
 use crate::{
     mount::{
+        DeniedPath,
         HostMount,
         MountAccess,
     },
@@ -62,6 +71,15 @@ impl From<NodeId> for u64 {
     }
 }
 
+/// Identifier of a node of the tree of denied paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RuleId(usize);
+
+impl RuleId {
+    /// The root of the tree of denied paths: the hostfs mount point.
+    pub(crate) const ROOT: Self = Self(0);
+}
+
 //==================================================================================================
 // Structures
 //==================================================================================================
@@ -84,12 +102,24 @@ struct Node {
     mount: Option<MountId>,
 }
 
+/// A node of the tree of denied paths: a denied path, or an ancestor of one.
+struct Rule {
+    /// Name of the node in its parent; empty for the root.
+    name: OsString,
+    /// Nodes below this one.
+    children: Vec<RuleId>,
+    /// Whether the path of the node is denied.
+    denied: bool,
+}
+
 /// The namespace of the host mounts.
 pub(crate) struct Namespace {
     /// Nodes of the mount tree; the first one is the root.
     nodes: Vec<Node>,
     /// Mounts, in the order in which they were configured.
     mounts: Vec<Mount>,
+    /// Nodes of the tree of denied paths; the first one is the root.
+    rules: Vec<Rule>,
 }
 
 //==================================================================================================
@@ -109,14 +139,19 @@ impl Mount {
 }
 
 impl Namespace {
-    /// Creates the namespace of `mounts`, whose positions become their identifiers, and pins the
-    /// host directory of each one.
+    /// Creates the namespace of `mounts`, whose positions become their identifiers, and of the
+    /// `denied` paths, and pins the host directory of each mount.
     ///
     /// # Errors
     ///
-    /// Fails with an invalid-input error if two mounts have the same guest directory, or with the
-    /// error that pinning the host directory of a mount reports, such as a missing directory.
-    pub(crate) fn new(mounts: Vec<HostMount>) -> io::Result<Self> {
+    /// Fails with an invalid-input error if two mounts have the same guest directory, or if a
+    /// denied path is neither in nor above a mount (see [`DeniedPath::check`]), or with the error
+    /// that pinning the host directory of a mount reports, such as a missing directory.
+    pub(crate) fn new(mounts: Vec<HostMount>, denied: Vec<DeniedPath>) -> io::Result<Self> {
+        for path in &denied {
+            path.check(&mounts)
+                .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
+        }
         let mut namespace: Self = Self {
             nodes: vec![Node {
                 name: OsString::new(),
@@ -124,6 +159,11 @@ impl Namespace {
                 mount: None,
             }],
             mounts: Vec::with_capacity(mounts.len()),
+            rules: vec![Rule {
+                name: OsString::new(),
+                children: Vec::new(),
+                denied: false,
+            }],
         };
         for mount in mounts {
             let mut node: NodeId = NodeId::ROOT;
@@ -155,6 +195,25 @@ impl Namespace {
                 access: mount.access(),
                 sandbox,
             });
+        }
+        for path in denied {
+            let mut rule: RuleId = RuleId::ROOT;
+            for name in path.target() {
+                rule = match namespace.rule_child(rule, OsStr::new(name)) {
+                    Some(child) => child,
+                    None => {
+                        let child: RuleId = RuleId(namespace.rules.len());
+                        namespace.rules.push(Rule {
+                            name: OsString::from(name),
+                            children: Vec::new(),
+                            denied: false,
+                        });
+                        namespace.rules[rule.0].children.push(child);
+                        child
+                    },
+                };
+            }
+            namespace.rules[rule.0].denied = true;
         }
         Ok(namespace)
     }
@@ -217,6 +276,28 @@ impl Namespace {
             .children
             .iter()
             .map(|child| self.nodes[child.0].name.as_os_str())
+    }
+
+    /// Returns the node of the tree of denied paths named `name` below `rule`, if any. Names compare
+    /// as for [`Self::child`].
+    pub(crate) fn rule_child(&self, rule: RuleId, name: &OsStr) -> Option<RuleId> {
+        self.rule_children(rule)
+            .find(|child| sandbox::same_name(&self.rules[child.0].name, name))
+    }
+
+    /// Returns the nodes of the tree of denied paths below `rule`.
+    pub(crate) fn rule_children(&self, rule: RuleId) -> impl Iterator<Item = RuleId> {
+        self.rules[rule.0].children.iter().copied()
+    }
+
+    /// Returns the name of `rule` in its parent, as the denied paths spell it.
+    pub(crate) fn rule_name(&self, rule: RuleId) -> &OsStr {
+        &self.rules[rule.0].name
+    }
+
+    /// Returns whether the path of `rule` is denied, rather than only an ancestor of a denied path.
+    pub(crate) fn denies(&self, rule: RuleId) -> bool {
+        self.rules[rule.0].denied
     }
 }
 

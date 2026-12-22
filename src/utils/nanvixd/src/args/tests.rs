@@ -699,3 +699,41 @@ fn command_line_ingress_policy_overrides_config_file() {
     .expect("parse");
     assert_eq!(args.host_ingress(), HostIngress::Deny);
 }
+
+/// Denied paths are normalized and accumulate, and each must lie in or above a host mount.
+#[test]
+fn denied_paths_lie_in_or_above_host_mounts() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+    let data: String = create_directory(&tmp_dir, "data");
+    let mount: [&str; 4] = ["-host-mount", "ro", &data, "/mnt/data"];
+    let denied: [&str; 6] = [
+        "-host-deny",
+        "/mnt/data/a",
+        "-host-deny",
+        "/mnt//",
+        "--",
+        "foo",
+    ];
+    let args = Args::parse(argv(&[&mount[..], &denied].concat())).expect("parse");
+    let paths: Vec<&str> = args
+        .denied_paths()
+        .iter()
+        .map(DeniedPath::guest_path)
+        .collect();
+    assert_eq!(paths, ["/mnt/data/a", "/mnt"]);
+
+    let cases: [(Vec<&str>, &str); 4] = [
+        (vec!["-host-deny"], "missing value for: -host-deny"),
+        (vec!["-host-deny", "/srv", "--", "foo"], "invalid denied path"),
+        (vec!["-host-deny", "/mnt/a:b", "--", "foo"], "invalid denied path"),
+        (
+            [&mount[..], &["-host-deny", "/mnt/dat", "--", "foo"]].concat(),
+            "denied path neither in nor above a host mount: /mnt/dat",
+        ),
+    ];
+    for (options, expected) in cases {
+        let res = Args::parse(argv(&options));
+        let msg: String = format!("{:#}", res.expect_err("expected invalid denied path"));
+        assert!(msg.contains(expected), "unexpected error for {options:?}: {msg}");
+    }
+}
