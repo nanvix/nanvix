@@ -1089,6 +1089,218 @@ fn loopback_ingress_serializes_listen_and_address_changes() {
     close(&daemon, stream).expect("close the stream socket");
 }
 
+/// Receives a datagram from the socket `sockfd` through `daemon` into a buffer of `count` bytes,
+/// with `flags`, and returns the bytes that arrived, with their source, or the error of the call.
+fn recvfrom_with(
+    daemon: &NetworkDaemon,
+    sockfd: i32,
+    count: u32,
+    flags: i32,
+) -> Result<(Vec<u8>, SocketAddress), ErrorCode> {
+    let request: Message = ReceiveFromSocketRequest::build(tid(), sockfd, count, flags, false);
+    let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
+        .expect("the request should carry a system call message");
+    let (response, data): (Message, Vec<u8>) = daemon.handle_recvfrom(request.source, syscall_msg);
+    if response.status != 0 {
+        return Err(ErrorCode::try_from(response.status).expect("an error code"));
+    }
+    let response: SystemCallMessage = SystemCallMessage::try_from_bytes(response.payload)
+        .expect("the response should carry a system call message");
+    let source: SocketAddress = ReceiveFromSocketResponse::from_bytes(response.payload)
+        .address()
+        .expect("the response should carry a valid address");
+    Ok((data, source))
+}
+
+/// Tests that, under the default policy and under `loopback`, a UDP socket bound to an ephemeral
+/// port of the wildcard address, by its first send or explicitly, receives only the replies of its
+/// destinations: a datagram from another source, which arrives first, is discarded, whether the
+/// guest receives with or without its source, or peeks at it. Under `any`, it arrives.
+#[test]
+fn unsolicited_datagrams_reach_exposed_sockets_only() {
+    let unsolicited: &[u8] = b"unsolicited";
+    for (ingress, explicit) in [
+        (HostIngress::Deny, false),
+        (HostIngress::Deny, true),
+        (HostIngress::Loopback, false),
+        (HostIngress::Loopback, true),
+        (HostIngress::Any, false),
+    ] {
+        let daemon: NetworkDaemon = daemon_exposing(ingress);
+        let peer: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind the peer");
+        peer.set_read_timeout(Some(RETURN_TIMEOUT))
+            .expect("set the read timeout");
+        let stranger: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind a stranger");
+        let peer_port: u16 = peer.local_addr().expect("peer address").port();
+        let datagram: i32 = udp_socket(&daemon);
+        if explicit {
+            bind(&daemon, datagram, &ipv4([0; 4], 0)).expect("bind to an ephemeral port");
+        }
+        sendto(&daemon, datagram, b"ping", &loopback(peer_port)).expect("send to the peer");
+        let mut buffer: [u8; 8] = [0; 8];
+        let (_, guest): (usize, ::std::net::SocketAddr) = peer
+            .recv_from(&mut buffer)
+            .expect("receive the datagram of the guest");
+        for _ in 0..3 {
+            stranger
+                .send_to(unsolicited, guest)
+                .expect("send an unsolicited datagram");
+            peer.send_to(b"pong", guest).expect("reply to the guest");
+        }
+
+        let case: String = format!("{ingress:?}, explicit bind: {explicit}");
+        let expected: &[u8] = if ingress == HostIngress::Any {
+            unsolicited
+        } else {
+            b"pong"
+        };
+        assert_eq!(recv(&daemon, datagram), Ok(expected.len() as u32), "recv() ({case})");
+        let (peeked, source): (Vec<u8>, SocketAddress) =
+            recvfrom_with(&daemon, datagram, 16, message_flags::MSG_PEEK).expect("peek");
+        assert_eq!(peeked, b"pong", "peek ({case})");
+        assert_eq!(as_ipv4(&source).port(), peer_port, "source of the peek ({case})");
+        let (received, _): (Vec<u8>, SocketAddress) =
+            recvfrom_with(&daemon, datagram, 16, 0).expect("recvfrom()");
+        assert_eq!(received, b"pong", "the peeked datagram should stay queued ({case})");
+        let (received, _): (Vec<u8>, SocketAddress) =
+            recvfrom_with(&daemon, datagram, 16, 0).expect("recvfrom()");
+        assert_eq!(received, expected, "recvfrom() ({case})");
+        close(&daemon, datagram).expect("close the datagram socket");
+    }
+}
+
+/// Tests that a connected UDP socket receives the datagrams of its peer under the default policy,
+/// truncated to the buffer of the guest if they do not fit, as POSIX requires, on every host.
+#[test]
+fn connected_datagram_socket_receives_its_peer() {
+    let daemon: NetworkDaemon = daemon_exposing(HostIngress::default());
+    let peer: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind the peer");
+    let peer_port: u16 = peer.local_addr().expect("peer address").port();
+    let datagram: i32 = udp_socket(&daemon);
+    connect(&daemon, datagram, &loopback(peer_port)).expect("connect to the peer");
+    let guest_port: u16 = local_port(&daemon, datagram);
+    for _ in 0..2 {
+        peer.send_to(b"pong", ("127.0.0.1", guest_port))
+            .expect("send to the guest");
+    }
+    assert_eq!(recv(&daemon, datagram), Ok(4), "the guest should receive the datagram");
+    let (received, _): (Vec<u8>, SocketAddress) =
+        recvfrom_with(&daemon, datagram, 2, 0).expect("recvfrom()");
+    assert_eq!(received, b"po", "the datagram should be truncated to the buffer");
+    close(&daemon, datagram).expect("close the datagram socket");
+}
+
+/// Tests that a receive that does not wait, as the guest sends them, discards the datagrams of other
+/// sources than the destinations of a UDP socket, and fails with `EAGAIN` once no datagram is
+/// queued, or once it discarded `MAX_DISCARDS` of them, so that it answers at once however many
+/// arrive, under the default policy.
+#[test]
+fn receives_that_do_not_wait_discard_unsolicited_datagrams() {
+    let daemon: NetworkDaemon = daemon_exposing(HostIngress::default());
+    let peer: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind the peer");
+    let stranger: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind a stranger");
+    let peer_port: u16 = peer.local_addr().expect("peer address").port();
+    let datagram: i32 = udp_socket(&daemon);
+    sendto(&daemon, datagram, b"ping", &loopback(peer_port)).expect("send to the peer");
+    let guest: (&str, u16) = ("127.0.0.1", local_port(&daemon, datagram));
+    for _ in 0..=dispatch::MAX_DISCARDS {
+        stranger
+            .send_to(b"unsolicited", guest)
+            .expect("send an unsolicited datagram");
+    }
+    peer.send_to(b"pong", guest).expect("reply to the guest");
+    thread::sleep(BLOCK_DELAY);
+    let receive = || recvfrom_with(&daemon, datagram, 16, message_flags::MSG_DONTWAIT);
+    assert_eq!(receive().map(|(data, _)| data), Err(ErrorCode::TryAgain), "first receive");
+    assert_eq!(receive().map(|(data, _)| data), Ok(b"pong".to_vec()), "second receive");
+    assert_eq!(receive().map(|(data, _)| data), Err(ErrorCode::TryAgain), "third receive");
+    close(&daemon, datagram).expect("close the datagram socket");
+}
+
+/// Tests that, under `loopback`, a UDP socket that a send bound to the wildcard address discards
+/// the datagrams that another source sent it before it connected to a loopback peer, although the
+/// connection gives it a loopback address on Linux: only a bind to a loopback address exposes it.
+#[test]
+fn connecting_to_loopback_exposes_no_datagram_socket() {
+    let daemon: NetworkDaemon = daemon_exposing(HostIngress::Loopback);
+    let peer: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind the peer");
+    peer.set_read_timeout(Some(RETURN_TIMEOUT))
+        .expect("set the read timeout");
+    let stranger: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind a stranger");
+    let peer_port: u16 = peer.local_addr().expect("peer address").port();
+    let datagram: i32 = udp_socket(&daemon);
+    sendto(&daemon, datagram, b"ping", &loopback(peer_port)).expect("send to the peer");
+    let mut buffer: [u8; 8] = [0; 8];
+    let (_, guest): (usize, ::std::net::SocketAddr) = peer
+        .recv_from(&mut buffer)
+        .expect("receive the datagram of the guest");
+    stranger
+        .send_to(b"unsolicited", guest)
+        .expect("send an unsolicited datagram");
+    // The datagram of the stranger is queued before the connection.
+    thread::sleep(BLOCK_DELAY);
+    connect(&daemon, datagram, &loopback(peer_port)).expect("connect to the peer");
+    peer.send_to(b"pong", guest).expect("reply to the guest");
+    let (received, _): (Vec<u8>, SocketAddress) =
+        recvfrom_with(&daemon, datagram, 16, 0).expect("recvfrom()");
+    assert_eq!(received, b"pong", "the guest should receive only the reply");
+    close(&daemon, datagram).expect("close the datagram socket");
+}
+
+/// Tests that, under `loopback`, a UDP socket that the guest bound to a loopback address stays
+/// exposed after another bind of it fails, which leaves it bound there.
+#[test]
+fn failed_bind_keeps_the_exposure_of_a_datagram_socket() {
+    let daemon: NetworkDaemon = daemon_exposing(HostIngress::Loopback);
+    let peer: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind the peer");
+    peer.set_read_timeout(Some(RETURN_TIMEOUT))
+        .expect("set the read timeout");
+    let stranger: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind a stranger");
+    let peer_port: u16 = peer.local_addr().expect("peer address").port();
+    let datagram: i32 = udp_socket(&daemon);
+    bind(&daemon, datagram, &loopback(0)).expect("bind to the loopback address");
+    let rebound: Result<(), ErrorCode> = bind(&daemon, datagram, &ipv4([0; 4], 0));
+    assert!(rebound.is_err(), "a bound socket should not bind again");
+    sendto(&daemon, datagram, b"ping", &loopback(peer_port)).expect("send to the peer");
+    let mut buffer: [u8; 8] = [0; 8];
+    let (_, guest): (usize, ::std::net::SocketAddr) = peer
+        .recv_from(&mut buffer)
+        .expect("receive the datagram of the guest");
+    stranger
+        .send_to(b"unsolicited", guest)
+        .expect("send an unsolicited datagram");
+    peer.send_to(b"pong", guest).expect("reply to the guest");
+    let (received, _): (Vec<u8>, SocketAddress) =
+        recvfrom_with(&daemon, datagram, 16, 0).expect("recvfrom()");
+    assert_eq!(received, b"unsolicited", "the socket should still be exposed");
+    close(&daemon, datagram).expect("close the datagram socket");
+}
+
+/// Tests that a UDP socket whose connection to another peer fails keeps receiving its peer, under
+/// the default policy.
+#[test]
+fn failed_connect_keeps_the_peer_of_a_datagram_socket() {
+    let daemon: Arc<NetworkDaemon> = Arc::new(daemon_exposing(HostIngress::default()));
+    let peer: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind the peer");
+    let peer_port: u16 = peer.local_addr().expect("peer address").port();
+    let datagram: i32 = udp_socket(&daemon);
+    connect(&daemon, datagram, &loopback(peer_port)).expect("connect to the peer");
+    let mut other: [u8; 16] = [0; 16];
+    other[15] = 1;
+    let refused: Result<(), ErrorCode> = connect(&daemon, datagram, &ipv6(other, 9));
+    assert!(refused.is_err(), "an IPv4 socket should not connect to an IPv6 peer");
+    let guest_port: u16 = local_port(&daemon, datagram);
+    peer.send_to(b"pong", ("127.0.0.1", guest_port))
+        .expect("send to the guest");
+    let received: mpsc::Receiver<Result<u32, ErrorCode>> =
+        spawn_call(&daemon, move |daemon| recv(daemon, datagram));
+    let received: Result<u32, ErrorCode> = received
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("the guest should still receive its peer");
+    assert_eq!(received, Ok(4));
+    close(&daemon, datagram).expect("close the datagram socket");
+}
+
 //==================================================================================================
 // Receives That Do Not Wait
 //==================================================================================================

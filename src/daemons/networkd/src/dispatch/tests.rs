@@ -43,6 +43,7 @@ fn dispatch(backend: &NetBackend, request: SystemCallMessage) -> Message {
         &HostFilter::allow_all(),
         HostIngress::Any,
         &endpoints,
+        &DestinationTable::default(),
         &calls,
         source(),
         request,
