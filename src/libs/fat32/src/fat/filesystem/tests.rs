@@ -829,6 +829,95 @@ fn rename_empty_new_path_fails() {
     assert_eq!(result.unwrap_err(), Fat32Error::NotFound);
 }
 
+// -- non-ASCII name tests ----------------------------------------------------
+
+/// Names that start with a character that is not ASCII, which UTF-8 encodes in two and three
+/// bytes.
+const NON_ASCII_NAMES: [&str; 2] = ["été.txt", "日本語.txt"];
+
+/// Helper: returns the sorted names of the entries of the directory at `path`.
+fn sorted_names(fat: &Fat, path: &str) -> Vec<alloc::string::String> {
+    let entries: Vec<FatDirEntry> = fat
+        .read_dir(&test_path(path))
+        .expect("read_dir should succeed");
+    let mut names: Vec<alloc::string::String> = entries.into_iter().map(|e| e.name).collect();
+    names.sort_unstable();
+    names
+}
+
+/// Tests that files whose names start with a character that is not ASCII can be created, listed,
+/// read, and removed.
+#[test]
+fn non_ascii_names_create_list_unlink() {
+    let fat: FatHandle = FatHandle::new();
+    for name in NON_ASCII_NAMES {
+        let mut file: FatFile<'_> = fat
+            .create_new(&test_path(name), false, true)
+            .expect("create should succeed");
+        write_all(&mut file, name.as_bytes());
+    }
+
+    let mut expected: [&str; 2] = NON_ASCII_NAMES;
+    expected.sort_unstable();
+    assert_eq!(sorted_names(&fat, ""), expected, "the files should be listed by their names");
+
+    for name in NON_ASCII_NAMES {
+        {
+            let mut reader: FatFile<'_> = fat
+                .open(&test_path(name), true, false, false, false)
+                .expect("open for read should succeed");
+            assert_eq!(read_to_end(&mut reader), name.as_bytes(), "{name} should keep its data");
+        }
+        fat.unlink(&test_path(name)).expect("unlink should succeed");
+    }
+    assert!(sorted_names(&fat, "").is_empty(), "the files should be removed");
+}
+
+/// Tests that files and directories can be created and renamed with names that start with a
+/// character that is not ASCII, within a directory and across directories.
+#[test]
+fn non_ascii_names_mkdir_rename_rmdir() {
+    let fat: FatHandle = FatHandle::new();
+    {
+        let mut file: FatFile<'_> = fat
+            .create_new(&test_path("plain.txt"), false, true)
+            .expect("create should succeed");
+        write_all(&mut file, b"data");
+    }
+
+    fat.rename(&test_path("plain.txt"), &test_path("été.txt"))
+        .expect("rename within a directory should succeed");
+    fat.mkdir(&test_path("ñandú"))
+        .expect("mkdir should succeed");
+    fat.rename(&test_path("été.txt"), &test_path("ñandú/日本語.txt"))
+        .expect("rename across directories should succeed");
+    fat.rename(&test_path("ñandú"), &test_path("ödir"))
+        .expect("rename of a directory should succeed");
+    assert_eq!(sorted_names(&fat, ""), ["ödir"], "the directory should be renamed");
+    assert_eq!(sorted_names(&fat, "ödir"), ["日本語.txt"], "the file should be moved");
+    {
+        let mut reader: FatFile<'_> = fat
+            .open(&test_path("ödir/日本語.txt"), true, false, false, false)
+            .expect("open for read should succeed");
+        assert_eq!(read_to_end(&mut reader), b"data", "the renamed file should keep its data");
+    }
+
+    fat.unlink(&test_path("ödir/日本語.txt"))
+        .expect("unlink should succeed");
+    fat.rmdir(&test_path("ödir")).expect("rmdir should succeed");
+    assert!(sorted_names(&fat, "").is_empty(), "the directory should be removed");
+}
+
+/// Tests that creating a file whose name starts with a character outside the Basic Multilingual
+/// Plane, which fatfs does not support in long names, fails.
+#[test]
+fn non_ascii_name_outside_bmp_fails() {
+    let fat: FatHandle = FatHandle::new();
+    let result: Option<Fat32Error> = fat.create_new(&test_path("😀.txt"), false, true).err();
+    assert_eq!(result, Some(Fat32Error::InvalidPath), "create should fail");
+    assert!(sorted_names(&fat, "").is_empty(), "no file should be created");
+}
+
 // -- file_raw_region tests ---------------------------------------------------
 
 /// Tests that file_raw_region returns None for non-existent files.

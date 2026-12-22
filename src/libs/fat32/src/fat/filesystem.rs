@@ -426,15 +426,11 @@ impl Fat {
                 Err(e) => return Err(map_fatfs_error(e)),
             };
             self.epoch.advance();
-            // The setters are deprecated upstream but are the only write path.
-            #[allow(deprecated)]
-            {
-                if let Some(secs) = mtime {
-                    file.set_modified(unix_to_datetime(secs));
-                }
-                if let Some(secs) = atime {
-                    file.set_accessed(unix_to_datetime(secs).date);
-                }
+            if let Some(secs) = mtime {
+                file.set_modified(unix_to_datetime(secs));
+            }
+            if let Some(secs) = atime {
+                file.set_accessed(unix_to_datetime(secs).date);
             }
             // Flush the dir entry now so I/O errors surface here, not on drop.
             Write::flush(&mut file).map_err(map_fatfs_error)?;
