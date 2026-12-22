@@ -137,17 +137,20 @@ pub fn is_networking_kind(kind: &SystemCallMessageKind) -> bool {
 ///
 /// # Description
 ///
-/// Determines whether a given message kind corresponds to a networking system call that can wait,
-/// and that the calling guest thread can therefore cancel (see the `calls` module).
+/// Determines whether a networking system call message starts a call that can wait, which the guest
+/// thread can therefore cancel (see the `calls` module), such as a poll that waits for its socket.
 ///
-pub fn is_cancellable_kind(kind: &SystemCallMessageKind) -> bool {
-    matches!(
-        kind,
+pub fn is_cancellable(syscall_msg: &SystemCallMessage) -> bool {
+    match syscall_msg.kind() {
         SystemCallMessageKind::AcceptSocketRequest
-            | SystemCallMessageKind::ConnectSocketRequest
-            | SystemCallMessageKind::SendSocketRequest
-            | SystemCallMessageKind::SendToSocketRequest
-    )
+        | SystemCallMessageKind::ConnectSocketRequest
+        | SystemCallMessageKind::SendSocketRequest
+        | SystemCallMessageKind::SendToSocketRequest => true,
+        SystemCallMessageKind::PollSocketRequest => {
+            PollSocketRequest::from_bytes(syscall_msg.payload).waits()
+        },
+        _ => false,
+    }
 }
 
 ///
@@ -233,7 +236,10 @@ pub fn dispatch_message(
         },
         SystemCallMessageKind::PollSocketRequest => {
             let request: PollSocketRequest = PollSocketRequest::from_bytes(syscall_msg.payload);
-            Some(do_poll(backend, endpoints, tid, request))
+            let call: Option<Call> = request
+                .waits()
+                .then(|| calls.claim(CallKey::new(source, syscall_msg.request_id())));
+            do_poll(backend, endpoints, call.as_ref(), tid, request)
         },
         SystemCallMessageKind::SocketCancelRequest => {
             let target: RequestIdentifier = SocketCancel::target(&syscall_msg.payload);
@@ -516,23 +522,38 @@ fn do_socket(
     }
 }
 
+/// Answers a poll of the socket named in `request`: at once, or else as `call`, once one of the
+/// events can complete, unless the guest cancels the call first, which is then not answered.
 fn do_poll(
     backend: &NetBackend,
     endpoints: &EndpointTable,
+    call: Option<&Call>,
     tid: ThreadIdentifier,
     request: PollSocketRequest,
-) -> Message {
-    // A descriptor that names no endpoint is invalid, as `poll()` reports it on the host.
-    let endpoint: PinnedEndpoint<'_> = match endpoints.pin(backend, to_host_fd(request.sockfd())) {
-        Ok(endpoint) => endpoint,
-        Err(_) => return PollSocketResponse::build(tid, POLLNVAL),
+) -> Option<Message> {
+    let pinned: Result<PinnedEndpoint<'_>, ErrorCode> = match call {
+        Some(call) => {
+            endpoints.pin_with(backend, to_host_fd(request.sockfd()), call.cancellation())
+        },
+        None => endpoints.pin(backend, to_host_fd(request.sockfd())),
     };
-    match backend.poll_socket(endpoint.fd(), request.events(), None) {
-        // So is a descriptor that the guest closed meanwhile.
-        _ if endpoint.is_closed() => PollSocketResponse::build(tid, POLLNVAL),
-        Ok(revents) => PollSocketResponse::build(tid, revents),
-        Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
-        Err(NetError::Errno(code)) => build_error(tid, code),
+    let response: Message = match pinned {
+        // A descriptor that names no endpoint is invalid, as `poll()` reports it on the host.
+        Err(_) => PollSocketResponse::build(tid, POLLNVAL),
+        Ok(endpoint) => {
+            let wait: Option<&Cancellation> = call.map(|_| endpoint.cancellation());
+            match backend.poll_socket(endpoint.fd(), request.events(), wait) {
+                // So is a descriptor that the guest closed meanwhile.
+                _ if endpoint.is_closed() => PollSocketResponse::build(tid, POLLNVAL),
+                Ok(revents) => PollSocketResponse::build(tid, revents),
+                Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
+                Err(NetError::Errno(code)) => build_error(tid, code),
+            }
+        },
+    };
+    match call {
+        Some(call) => answer(call, response),
+        None => Some(response),
     }
 }
 
@@ -789,13 +810,13 @@ fn do_recv(
         core::cmp::min(ReceiveSocketResponse::MAX_DATA_SIZE, request.count as usize);
     let mut buffer: Vec<u8> = vec![0u8; recv_len];
     match with_endpoint(backend, endpoints, request.sockfd, |fd, wait| {
-        backend.recv(fd, &mut buffer, recv_len, request.flags, Some(wait))
+        backend.recv_part(fd, &mut buffer, recv_len, request.flags, request.continues(), Some(wait))
     }) {
-        Ok(count) => {
+        Ok((count, more)) => {
             // Trim the buffer to the bytes actually received so the bulk transfer carries only
             // the received payload.
             buffer.truncate(count as usize);
-            (ReceiveSocketResponse::build(tid, count as u32), buffer)
+            (ReceiveSocketResponse::build(tid, count as u32, more), buffer)
         },
         Err(NetError::Interrupted) => (build_error(tid, ErrorCode::Interrupted), Vec::new()),
         Err(NetError::Errno(code)) => (build_error(tid, code), Vec::new()),
@@ -915,13 +936,14 @@ fn do_recvfrom(
         core::cmp::min(ReceiveFromSocketResponse::MAX_DATA_SIZE, request.count as usize);
     let mut buffer: Vec<u8> = vec![0u8; recv_len];
     match with_endpoint(backend, endpoints, request.sockfd, |fd, wait| {
-        backend.recvfrom(fd, &mut buffer, recv_len, request.flags, Some(wait))
+        let continues: bool = request.continues();
+        backend.recvfrom_part(fd, &mut buffer, recv_len, request.flags, continues, Some(wait))
     }) {
-        Ok((count, addr)) => {
+        Ok((count, addr, more)) => {
             // Trim the buffer to the bytes actually received so the bulk transfer carries only
             // the datagram payload.
             buffer.truncate(count as usize);
-            (ReceiveFromSocketResponse::build(tid, count as u32, &addr), buffer)
+            (ReceiveFromSocketResponse::build(tid, count as u32, &addr, more), buffer)
         },
         Err(NetError::Interrupted) => (build_error(tid, ErrorCode::Interrupted), Vec::new()),
         Err(NetError::Errno(code)) => (build_error(tid, code), Vec::new()),

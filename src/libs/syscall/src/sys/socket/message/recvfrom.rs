@@ -40,6 +40,8 @@ pub struct ReceiveFromSocketRequest {
     pub sockfd: i32,
     pub count: u32,
     pub flags: i32,
+    /// Whether the receive continues one with `MSG_WAITALL` that already got some bytes.
+    continues: u8,
     _padding: [u8; Self::PADDING_SIZE],
 }
 ::static_assert::assert_eq_size!(ReceiveFromSocketRequest, SystemCallMessage::PAYLOAD_SIZE);
@@ -48,15 +50,22 @@ impl ReceiveFromSocketRequest {
     pub const PADDING_SIZE: usize = SystemCallMessage::PAYLOAD_SIZE
         - mem::size_of::<i32>()
         - mem::size_of::<u32>()
-        - mem::size_of::<i32>();
+        - mem::size_of::<i32>()
+        - mem::size_of::<u8>();
 
-    pub fn new(sockfd: i32, count: u32, flags: i32) -> Self {
+    pub fn new(sockfd: i32, count: u32, flags: i32, continues: bool) -> Self {
         Self {
             sockfd,
             count,
             flags,
+            continues: u8::from(continues),
             _padding: [0; Self::PADDING_SIZE],
         }
+    }
+
+    /// Returns whether the receive continues one with `MSG_WAITALL`: it stops at the urgent mark.
+    pub fn continues(&self) -> bool {
+        self.continues != 0
     }
 
     pub fn from_bytes(bytes: [u8; SystemCallMessage::PAYLOAD_SIZE]) -> Self {
@@ -67,8 +76,15 @@ impl ReceiveFromSocketRequest {
         unsafe { mem::transmute(self) }
     }
 
-    pub fn build(tid: ThreadIdentifier, sockfd: i32, count: u32, flags: i32) -> Message {
-        let message: ReceiveFromSocketRequest = ReceiveFromSocketRequest::new(sockfd, count, flags);
+    pub fn build(
+        tid: ThreadIdentifier,
+        sockfd: i32,
+        count: u32,
+        flags: i32,
+        continues: bool,
+    ) -> Message {
+        let message: ReceiveFromSocketRequest =
+            ReceiveFromSocketRequest::new(sockfd, count, flags, continues);
         let message: SystemCallMessage = SystemCallMessage::new(
             SystemCallMessageKind::ReceiveFromSocketRequest,
             message.into_bytes(),
@@ -102,6 +118,8 @@ pub struct ReceiveFromSocketResponse {
     pub count: c_size_t,
     /// Source address of the datagram (an encoded [`SocketAddress`]).
     address: [u8; SocketAddress::SIZE],
+    /// Whether the caller may wait for more bytes and receive them (see [`Self::more`]).
+    more: u8,
     _padding: [u8; Self::PADDING_SIZE],
 }
 ::static_assert::assert_eq_size!(ReceiveFromSocketResponse, SystemCallMessage::PAYLOAD_SIZE);
@@ -112,15 +130,24 @@ impl ReceiveFromSocketResponse {
     /// transfer size rather than by a single page or by the IPC message payload.
     pub const MAX_DATA_SIZE: usize = SG_BULK_MAX_BYTES;
 
-    pub const PADDING_SIZE: usize =
-        SystemCallMessage::PAYLOAD_SIZE - mem::size_of::<c_size_t>() - SocketAddress::SIZE;
+    pub const PADDING_SIZE: usize = SystemCallMessage::PAYLOAD_SIZE
+        - mem::size_of::<c_size_t>()
+        - SocketAddress::SIZE
+        - mem::size_of::<u8>();
 
-    pub fn new(count: c_size_t, address: &SocketAddress) -> Self {
+    pub fn new(count: c_size_t, address: &SocketAddress, more: bool) -> Self {
         Self {
             count,
             address: address.to_bytes(),
+            more: u8::from(more),
             _padding: [0; Self::PADDING_SIZE],
         }
+    }
+
+    /// Returns whether a receive that continues this one may receive more, as for
+    /// [`ReceiveSocketResponse::more`](super::ReceiveSocketResponse::more).
+    pub fn more(&self) -> bool {
+        self.more != 0
     }
 
     ///
@@ -150,8 +177,14 @@ impl ReceiveFromSocketResponse {
         unsafe { mem::transmute(self) }
     }
 
-    pub fn build(tid: ThreadIdentifier, count: c_size_t, address: &SocketAddress) -> Message {
-        let message: ReceiveFromSocketResponse = ReceiveFromSocketResponse::new(count, address);
+    pub fn build(
+        tid: ThreadIdentifier,
+        count: c_size_t,
+        address: &SocketAddress,
+        more: bool,
+    ) -> Message {
+        let message: ReceiveFromSocketResponse =
+            ReceiveFromSocketResponse::new(count, address, more);
         let message: SystemCallMessage = SystemCallMessage::new(
             SystemCallMessageKind::ReceiveFromSocketResponse,
             message.into_bytes(),

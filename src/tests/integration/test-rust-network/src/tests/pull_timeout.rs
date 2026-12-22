@@ -222,7 +222,7 @@ fn close_networkd_socket(tid: ThreadIdentifier, sockfd: i32) -> Result<(), Error
 fn send_recvfrom_request(tid: ThreadIdentifier, sockfd: i32) -> Result<RequestToken, Error> {
     let len: u32 = u32::try_from(LATE_DATAGRAM.len())
         .map_err(|_| Error::new(ErrorCode::InvalidArgument, "datagram length exceeds u32"))?;
-    let mut request: Message = ReceiveFromSocketRequest::build(tid, sockfd, len, 0);
+    let mut request: Message = ReceiveFromSocketRequest::build(tid, sockfd, len, 0, false);
     send_networkd_request(tid, &mut request)
 }
 

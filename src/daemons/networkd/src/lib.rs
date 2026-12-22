@@ -140,7 +140,7 @@ impl NetworkDaemon {
     /// - `syscall_msg`: The parsed system call message.
     ///
     pub fn admit_request(&self, source: MessageSender, syscall_msg: &SystemCallMessage) {
-        if dispatch::is_cancellable_kind(&syscall_msg.kind()) {
+        if dispatch::is_cancellable(syscall_msg) {
             self.calls
                 .admit(CallKey::new(source, syscall_msg.request_id()));
         }

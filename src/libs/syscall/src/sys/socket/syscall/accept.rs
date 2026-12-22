@@ -63,7 +63,7 @@ pub fn accept_with_flags(sockfd: c_int, flags: SocketFlags) -> Result<(c_int, So
     // Build request and send it, and receive the response, unless a caught signal cancels the call
     // first.
     let mut request: Message = AcceptSocketRequest::build(tid, backend_fd);
-    let response: Message = super::cancel::call(tid, backend_fd, &mut request)?;
+    let response: Message = super::cancel::call(tid, backend_fd, &mut request, None)?;
 
     // Check whether system call succeeded or not.
     if response.status != 0 {

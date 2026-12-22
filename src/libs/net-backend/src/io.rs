@@ -42,6 +42,7 @@ use ::sys::error::{
     ErrorCode,
 };
 use ::sysapi::netinet_in::message_flags::{
+    MSG_DONTWAIT,
     MSG_OOB,
     MSG_PEEK,
     MSG_WAITALL,
@@ -103,8 +104,8 @@ impl NetBackend {
     ///
     /// Returns the number of bytes received. As a blocking receive does, waits until data arrives,
     /// unless `wait` is `None`, which fails the call with a would-block error, or until `wait` is
-    /// cancelled, which fails it with `ECANCELED` (see [`crate::cancel`]). `MSG_OOB` and
-    /// `MSG_WAITALL` behave as on Linux, but `MSG_PEEK` with `MSG_WAITALL` fails, as on Windows.
+    /// cancelled, which fails it with `ECANCELED` (see [`crate::cancel`]). The message flags behave
+    /// as on Linux, but `MSG_PEEK` with `MSG_WAITALL` fails, as on Windows.
     pub fn recv(
         &self,
         sockfd: i32,
@@ -113,6 +114,22 @@ impl NetBackend {
         flags: i32,
         wait: Option<&Cancellation>,
     ) -> Result<isize, NetError> {
+        self.recv_part(sockfd, buf, count, flags, false, wait)
+            .map(|(received, _)| received)
+    }
+
+    /// Receives as [`NetBackend::recv`] does, and also tells whether the guest, which waits for the
+    /// rest of a receive with `MSG_WAITALL` itself, may receive more with a call that continues
+    /// this one (`continues`). See [`NetBackend::receive`].
+    pub fn recv_part(
+        &self,
+        sockfd: i32,
+        buf: &mut [u8],
+        count: usize,
+        flags: i32,
+        continues: bool,
+        wait: Option<&Cancellation>,
+    ) -> Result<(isize, bool), NetError> {
         // Validate that count does not exceed buffer length to prevent out-of-bounds writes.
         if count > buf.len() {
             error!("recv(): count ({count}) exceeds buffer length ({})", buf.len());
@@ -131,8 +148,8 @@ impl NetBackend {
         debug!("libc::recv(): sockfd={sockfd:?}, len={count:?}, flags={flags:?}");
 
         let raw = i32_to_raw(sockfd);
-        let result: Result<isize, NetError> = self
-            .receive(sockfd, count, flags, wait, |received, flags| {
+        let result: Result<(isize, bool), NetError> = self
+            .receive(sockfd, count, flags, continues.then_some(()), wait, |received, flags| {
                 let data: &mut [u8] = &mut buf[received..count];
                 let mut ancillary: bool = false;
                 match unsafe {
@@ -142,7 +159,7 @@ impl NetBackend {
                     _ => Err(last_error("libc::recv()")),
                 }
             })
-            .map(|(received, ())| received as isize);
+            .map(|(received, more, ())| (received as isize, more));
         debug!("libc::recv(): result={result:?}");
         result
     }
@@ -218,6 +235,22 @@ impl NetBackend {
         flags: i32,
         wait: Option<&Cancellation>,
     ) -> Result<(isize, SocketAddress), NetError> {
+        self.recvfrom_part(sockfd, buf, count, flags, false, wait)
+            .map(|(received, addr, _)| (received, addr))
+    }
+
+    /// Receives as [`NetBackend::recvfrom`] does, and tells whether the guest may receive more, as
+    /// [`NetBackend::recv_part`] does; a call that continues another one reports no source address
+    /// if it receives nothing.
+    pub fn recvfrom_part(
+        &self,
+        sockfd: i32,
+        buf: &mut [u8],
+        count: usize,
+        flags: i32,
+        continues: bool,
+        wait: Option<&Cancellation>,
+    ) -> Result<(isize, SocketAddress, bool), NetError> {
         // Validate that count does not exceed buffer length to prevent out-of-bounds writes.
         if count > buf.len() {
             error!("recvfrom(): count ({count}) exceeds buffer length ({})", buf.len());
@@ -236,8 +269,9 @@ impl NetBackend {
         debug!("libc::recvfrom(): sockfd={sockfd:?}, len={count:?}, flags={flags:?}");
 
         let raw = i32_to_raw(sockfd);
-        let result: Result<(isize, SocketAddress), NetError> = self
-            .receive(sockfd, count, flags, wait, |received, flags| {
+        let nowhere: Option<SocketAddress> = continues.then_some(SocketAddress::UNSPECIFIED);
+        let result: Result<(isize, SocketAddress, bool), NetError> = self
+            .receive(sockfd, count, flags, nowhere, wait, |received, flags| {
                 let data: &mut [u8] = &mut buf[received..count];
                 let mut address: LibcSocketAddress = LibcSocketAddress::empty();
                 let mut ancillary: bool = false;
@@ -260,7 +294,7 @@ impl NetBackend {
                     _ => Err(last_error("libc::recvfrom()")),
                 }
             })
-            .map(|(received, addr)| (received as isize, addr));
+            .map(|(received, more, addr)| (received as isize, addr, more));
         debug!("libc::recvfrom(): result={result:?}");
         result
     }
@@ -270,8 +304,9 @@ impl NetBackend {
     ///
     /// Receives into the first `count` bytes of a buffer from the socket `sockfd` with `receive`,
     /// which receives at the given offset with the given host flags, and also tells whether
-    /// ancillary data came with the data, and returns how many bytes arrived and where from, for a
-    /// call with the guest `flags` and `wait` (see [`crate::cancel`]).
+    /// ancillary data came with the data, and returns how many bytes arrived, whether the guest
+    /// may receive more (see below), and where they came from, for a call with the guest `flags`
+    /// and `wait` (see [`crate::cancel`]).
     ///
     /// As on Linux, a call with `MSG_OOB` does not wait, though it still fails at once, without
     /// receiving, if `wait` is cancelled, and one with `MSG_WAITALL` on a stream socket receives
@@ -282,37 +317,54 @@ impl NetBackend {
     /// `MSG_WAITALL` fails with `EOPNOTSUPP`, since a peek leaves its data queued. An error after
     /// some bytes arrived returns the count received so far, with the source of the first bytes.
     ///
+    /// A call with `MSG_DONTWAIT` does not wait either, and one with `MSG_WAITALL` that does not
+    /// wait leaves the rest to the guest, whose buffer may span several calls: it tells that the
+    /// guest may receive more if a call that waits with a larger buffer would go on. The guest then
+    /// waits until the socket is readable, and receives more with a call that continues this one,
+    /// which stops at the urgent mark before receiving, as a call that waits does once some data
+    /// arrived: `continues` then holds the source to report.
+    ///
     fn receive<A>(
         &self,
         sockfd: i32,
         count: usize,
         flags: i32,
+        continues: Option<A>,
         wait: Option<&Cancellation>,
         mut receive: impl FnMut(usize, &LibcMessageFlags) -> Result<(usize, bool, A), NetError>,
-    ) -> Result<(usize, A), NetError> {
+    ) -> Result<(usize, bool, A), NetError> {
         if flags & (MSG_PEEK | MSG_WAITALL) == MSG_PEEK | MSG_WAITALL {
             error!("receive(): MSG_PEEK with MSG_WAITALL is not supported");
             return Err(NetError::Errno(ErrorCode::OperationNotSupportedOnSocket));
         }
-        let host: LibcMessageFlags = LibcMessageFlags::try_from_nanvix(flags & !MSG_WAITALL)
-            .map_err(|e| NetError::Errno(e.code))?;
+        // Windows has no `MSG_DONTWAIT`, nor needs it: every host socket is non-blocking, so a
+        // call that does not wait receives once, which fails at once if nothing is queued.
+        let host: LibcMessageFlags =
+            LibcMessageFlags::try_from_nanvix(flags & !(MSG_WAITALL | MSG_DONTWAIT))
+                .map_err(|e| NetError::Errno(e.code))?;
         let wait: Option<&Cancellation> = match wait {
-            Some(cancellation) if flags & MSG_OOB != 0 => {
+            Some(cancellation) if flags & (MSG_OOB | MSG_DONTWAIT) != 0 => {
                 cancellation.check()?;
                 None
             },
             wait => wait,
         };
+        if let Some(nowhere) = continues {
+            if raw_at_mark(i32_to_raw(sockfd)) {
+                return Ok((0, false, nowhere));
+            }
+        }
         let (mut received, ancillary, source): (usize, bool, A) =
             block(sockfd, PLATFORM_POLLIN, wait, || receive(0, &host))?;
-        if flags & MSG_WAITALL == 0
-            || wait.is_none()
+        if flags & (MSG_WAITALL | MSG_OOB) != MSG_WAITALL
             || received == 0
-            || received >= count
             || ancillary
             || self.socket_option(sockfd, SO_TYPE).ok() != Some(SOCK_STREAM)
         {
-            return Ok((received, source));
+            return Ok((received, false, source));
+        }
+        if wait.is_none() {
+            return Ok((received, !raw_at_mark(i32_to_raw(sockfd)), source));
         }
         // Urgent data also ends the waits, since it may bring the urgent mark.
         while received < count {
@@ -336,7 +388,7 @@ impl NetBackend {
                 },
             }
         }
-        Ok((received, source))
+        Ok((received, false, source))
     }
 }
 

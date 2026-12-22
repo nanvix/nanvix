@@ -9,8 +9,11 @@
  * connections stay queued for the next accept(), and an interrupted connection goes on in the
  * background. A blocking send(), sendto() or sendmsg() must return promptly too: with EINTR if it
  * sent nothing, and with the count that it sent otherwise, so that the peer receives exactly the
- * bytes that the sends reported. With SA_RESTART, accept() and send() must go on waiting. The final
- * fork() detects a response left in the mailbox of the caller.
+ * bytes that the sends reported. A blocking recv(), recvfrom() or recvmsg() must fail with EINTR
+ * promptly, without losing the data that arrives afterwards, nor writing into the buffer of the
+ * interrupted call. A recv() with MSG_WAITALL that got some bytes must return them, and one whose
+ * buffer takes several transfers must fill it. With SA_RESTART, accept(), send() and recv() must
+ * go on waiting. The final fork() detects a response left in the mailbox of the caller.
  */
 
 #include <arpa/inet.h>
@@ -73,7 +76,14 @@ struct interrupter {
     int port;
     // Socket that connected to `port`.
     int client;
+    // Socket on which to send a datagram after two signals, if any.
+    int peer;
+    // Socket on which to send "abcd" before the first signal, if any.
+    int before;
 };
+
+// Receives on the socket `sockfd` into the `length` bytes of `buffer`, with `flags`.
+typedef ssize_t (*receiver_t)(int sockfd, void *buffer, size_t length, int flags);
 
 // Sends `length` bytes of `buffer` on the socket `sockfd`, which is connected to `address`.
 typedef ssize_t (*sender_t)(int sockfd, const void *buffer, size_t length,
@@ -106,10 +116,16 @@ struct stream {
     pthread_t thread;
 };
 
+// Socket on which the handler sends "x", if any, so that the interrupted wait completes too.
+static volatile sig_atomic_t racing_peer = -1;
+
 static void handle_signal(int signum)
 {
     (void)signum;
     atomic_fetch_add(&signals, 1);
+    if (racing_peer >= 0) {
+        assert(send(racing_peer, "x", 1, 0) == 1);
+    }
 }
 
 static void handle_watchdog(int signum)
@@ -186,12 +202,16 @@ static void signal_main_thread(atomic_int *done)
 }
 
 // Signals the main thread once, SIGNAL_INTERVAL_MS after it started its call, unless the call
-// returned, so that a signal that the call misses is not made up for by a later one. If a port is
-// given, signals it twice, SIGNAL_INTERVAL_MS apart, and then connects to the port.
+// returned, so that a signal that the call misses is not made up for by a later one. If a port or a
+// peer is given, signals it twice, SIGNAL_INTERVAL_MS apart, and then connects to the port, or
+// sends "pong" on the peer. Sends "abcd" first on the socket `before`, if given.
 static void *interrupt_main_thread(void *arg)
 {
     struct interrupter *interrupter = arg;
-    int count = (interrupter->port != 0) ? 2 : 1;
+    if (interrupter->before >= 0) {
+        assert(send(interrupter->before, "abcd", 4, 0) == 4);
+    }
+    int count = ((interrupter->port != 0) || (interrupter->peer >= 0)) ? 2 : 1;
     for (int i = 0; i < count; i++) {
         sleep_ms(SIGNAL_INTERVAL_MS);
         if (atomic_load(&interrupter->done)) {
@@ -205,16 +225,27 @@ static void *interrupt_main_thread(void *arg)
         assert(interrupter->client >= 0);
         assert(connect_to(interrupter->client, interrupter->port) == 0);
     }
+    if (interrupter->peer >= 0) {
+        sleep_ms(SIGNAL_INTERVAL_MS);
+        assert(send(interrupter->peer, "pong", 4, 0) == 4);
+    }
     return (NULL);
 }
 
-static void start_interrupter(struct interrupter *interrupter, int port)
+static void start_interrupter_with(struct interrupter *interrupter, int port, int peer, int before)
 {
     signals = 0;
     atomic_store(&interrupter->done, 0);
     interrupter->port = port;
     interrupter->client = -1;
+    interrupter->peer = peer;
+    interrupter->before = before;
     assert(pthread_create(&interrupter->thread, NULL, interrupt_main_thread, interrupter) == 0);
+}
+
+static void start_interrupter(struct interrupter *interrupter, int port)
+{
+    start_interrupter_with(interrupter, port, -1, -1);
 }
 
 static void stop_interrupter(struct interrupter *interrupter)
@@ -528,6 +559,159 @@ static void test_send_restarted(void)
     close_stream(&stream);
 }
 
+static ssize_t recv_with_recv(int sockfd, void *buffer, size_t length, int flags)
+{
+    return (recv(sockfd, buffer, length, flags));
+}
+
+static ssize_t recv_with_recvfrom(int sockfd, void *buffer, size_t length, int flags)
+{
+    struct sockaddr_in address;
+    socklen_t address_length = sizeof(address);
+    return (recvfrom(sockfd, buffer, length, flags, (struct sockaddr *)&address, &address_length));
+}
+
+static ssize_t recv_with_recvmsg(int sockfd, void *buffer, size_t length, int flags)
+{
+    struct iovec iov = {.iov_base = buffer, .iov_len = length};
+    struct msghdr message;
+    memset(&message, 0, sizeof(message));
+    message.msg_iov = &iov;
+    message.msg_iovlen = 1;
+    return (recvmsg(sockfd, &message, flags));
+}
+
+// Creates two loopback UDP sockets that are connected to each other.
+static void new_datagram_pair(int sockets[2])
+{
+    struct sockaddr_in addresses[2];
+    for (int i = 0; i < 2; i++) {
+        sockets[i] = socket(AF_INET, SOCK_DGRAM, 0);
+        assert(sockets[i] >= 0);
+        struct sockaddr_in address = {
+            .sin_len = sizeof(address),
+            .sin_family = AF_INET,
+            .sin_port = htons(0),
+            .sin_addr = {.s_addr = htonl(LOOPBACK)},
+        };
+        assert(bind(sockets[i], (const struct sockaddr *)&address, sizeof(address)) == 0);
+        socklen_t length = sizeof(addresses[i]);
+        assert(getsockname(sockets[i], (struct sockaddr *)&addresses[i], &length) == 0);
+    }
+    for (int i = 0; i < 2; i++) {
+        const struct sockaddr *peer = (const struct sockaddr *)&addresses[1 - i];
+        assert(connect(sockets[i], peer, sizeof(addresses[1 - i])) == 0);
+    }
+}
+
+// A receive that a signal interrupts fails with EINTR, without writing into its buffer, and the
+// next receive gets the datagram that arrives afterwards. With SA_RESTART, the receive goes on
+// waiting after the handlers of two signals ran, and gets that datagram.
+static void test_recv(receiver_t receiver, int restarted)
+{
+    install_handler(restarted ? SA_RESTART : 0);
+    int sockets[2];
+    new_datagram_pair(sockets);
+
+    struct interrupter interrupter;
+    start_interrupter_with(&interrupter, 0, restarted ? sockets[1] : -1, -1);
+    char buffer[8] = {0};
+    errno = 0;
+    ssize_t count = receiver(sockets[0], buffer, sizeof(buffer), 0);
+    int error = errno;
+    stop_interrupter(&interrupter);
+    assert(signals >= (restarted ? 2 : 1));
+    if (!restarted) {
+        assert(count == -1);
+        assert(error == EINTR);
+        assert(buffer[0] == 0);
+        assert(send(sockets[1], "pong", 4, 0) == 4);
+        count = receiver(sockets[0], buffer, sizeof(buffer), 0);
+    }
+    assert(count == 4);
+    assert(memcmp(buffer, "pong", 4) == 0);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+}
+
+// Creates two loopback TCP sockets that are connected to each other.
+static void new_stream_pair(int sockets[2])
+{
+    int port = 0;
+    int listener = new_listener(1, &port);
+    sockets[0] = socket(AF_INET, SOCK_STREAM, 0);
+    assert(sockets[0] >= 0);
+    assert(connect_to(sockets[0], port) == 0);
+    sockets[1] = accept(listener, NULL, NULL);
+    assert(sockets[1] >= 0);
+    assert(close(listener) == 0);
+}
+
+// A receive with MSG_WAITALL that a signal interrupts once some bytes arrived returns them, even if
+// the handler sends more, which completes the interrupted wait, and the next receive gets the bytes
+// that follow. With SA_RESTART, it waits on after two handlers ran, until its buffer is full.
+static void test_recv_waitall(int restarted)
+{
+    install_handler(restarted ? SA_RESTART : 0);
+    int sockets[2];
+    new_stream_pair(sockets);
+
+    struct interrupter interrupter;
+    start_interrupter_with(&interrupter, 0, restarted ? sockets[1] : -1, sockets[1]);
+    racing_peer = restarted ? -1 : sockets[1];
+    char buffer[8] = {0};
+    ssize_t count = recv(sockets[0], buffer, sizeof(buffer), MSG_WAITALL);
+    racing_peer = -1;
+    stop_interrupter(&interrupter);
+    assert(signals >= (restarted ? 2 : 1));
+    if (restarted) {
+        assert(count == 8);
+        assert(memcmp(buffer, "abcdpong", 8) == 0);
+    } else {
+        assert(count == 4);
+        assert(memcmp(buffer, "abcd", 4) == 0);
+        assert(send(sockets[1], "efgh", 4, 0) == 4);
+        char next[5] = {0};
+        assert(recv(sockets[0], next, sizeof(next), MSG_WAITALL) == 5);
+        assert(memcmp(next, "xefgh", 5) == 0);
+    }
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+}
+
+// Bytes that a receive gets in several transfers of networkd, which carry less on every machine.
+static char bulk[1024 * 1024];
+
+// Sends the bytes of `bulk` on the socket at `arg`.
+static void *send_bulk(void *arg)
+{
+    for (size_t sent = 0; sent < sizeof(bulk);) {
+        ssize_t count = send(*(int *)arg, bulk + sent, sizeof(bulk) - sent, 0);
+        assert(count > 0);
+        sent += (size_t)count;
+    }
+    return (NULL);
+}
+
+// A recvmsg() with MSG_WAITALL whose buffer takes several transfers of networkd fills it.
+static void test_recv_waitall_bulk(void)
+{
+    for (size_t i = 0; i < sizeof(bulk); i++) {
+        bulk[i] = (char)(i % 251);
+    }
+    int sockets[2];
+    new_stream_pair(sockets);
+    pthread_t sender;
+    assert(pthread_create(&sender, NULL, send_bulk, &sockets[1]) == 0);
+    static char buffer[sizeof(bulk)];
+    ssize_t count = recv_with_recvmsg(sockets[0], buffer, sizeof(buffer), MSG_WAITALL);
+    assert(count == (ssize_t)sizeof(buffer));
+    assert(pthread_join(sender, NULL) == 0);
+    assert(memcmp(buffer, bulk, sizeof(bulk)) == 0);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+}
+
 int main(void)
 {
     main_thread = pthread_self();
@@ -551,6 +735,20 @@ int main(void)
     test_send_interrupted(send_with_sendmsg);
     alarm(WATCHDOG_SECONDS);
     test_send_restarted();
+    alarm(WATCHDOG_SECONDS);
+    test_recv(recv_with_recv, 0);
+    alarm(WATCHDOG_SECONDS);
+    test_recv(recv_with_recvfrom, 0);
+    alarm(WATCHDOG_SECONDS);
+    test_recv(recv_with_recvmsg, 0);
+    alarm(WATCHDOG_SECONDS);
+    test_recv(recv_with_recv, 1);
+    alarm(WATCHDOG_SECONDS);
+    test_recv_waitall(0);
+    alarm(WATCHDOG_SECONDS);
+    test_recv_waitall(1);
+    alarm(WATCHDOG_SECONDS);
+    test_recv_waitall_bulk();
     alarm(0);
 
     // A response left in the mailbox of the caller makes fork() fail.

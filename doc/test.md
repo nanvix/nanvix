@@ -294,8 +294,15 @@ order. With `SA_RESTART`, the send must go on waiting through two signals, and s
 bytes once the peer reads. The other thread waits until the handler of each signal ran before it
 goes on. With `SA_RESTART`, the send must still wait 200 ms after each handler ran; since a host may
 accept the data of a stalled send after a while, the other thread otherwise signals the next send
-that stalls. A watchdog alarm bounds each case, and a final `fork()` checks that no response is left
-in the mailbox of the process.
+that stalls. It also signals a `recv()`, `recvfrom()`, or `recvmsg()` that waits on a connected
+loopback UDP socket: the receive must fail with `EINTR` and write nothing into its buffer, and the
+next receive must get the datagram that arrives afterwards. With `SA_RESTART`, a `recv()` must go
+on waiting through two signals and get the datagram that follows them. A `recv()` with
+`MSG_WAITALL` that a signal interrupts once four of its eight bytes arrived on a loopback TCP
+connection must return them, even if the handler sends a byte, and the next receive must get the
+bytes that follow; with `SA_RESTART`, it must go on waiting through two signals until its buffer is
+full. A `recvmsg()` with `MSG_WAITALL` must fill a 1 MiB buffer, over several transfers. A watchdog
+alarm bounds each case, and a final `fork()` checks that no response is left in the mailbox.
 The `posix/test-c-signal-exec` suite calls `execv()` from a `SIGCHLD` handler without `SA_RESTART`
 while a pipe `read()`, a pipe `write()`, or a `waitpid()` of the process is parked in a daemon. The
 replacement image must read the byte that a helper writes after the image replacement, must not

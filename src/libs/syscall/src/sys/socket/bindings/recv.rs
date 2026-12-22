@@ -15,6 +15,7 @@ use ::sysapi::{
         c_int,
         c_void,
     },
+    netinet_in::message_flags::MSG_WAITALL,
     sys_types::{
         c_size_t,
         c_ssize_t,
@@ -86,8 +87,8 @@ pub unsafe extern "C" fn recv(
         return -1;
     }
 
-    // Check if `flags` is valid.
-    if flags != 0 {
+    // Check if `flags` is valid: of the message flags, only `MSG_WAITALL` is supported.
+    if flags & !MSG_WAITALL != 0 {
         ::syslog::warn!(
             "recv(): unsupported flags (sockfd={sockfd:?}, buf={buf:?}, len={len:?}, \
              flags={flags:?})"

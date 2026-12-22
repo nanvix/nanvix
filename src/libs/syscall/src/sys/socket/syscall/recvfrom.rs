@@ -5,6 +5,7 @@
 // Imports
 //==================================================================================================
 
+use super::receive::Part;
 use crate::{
     sys::socket::{
         message::{
@@ -12,6 +13,7 @@ use crate::{
             ReceiveFromSocketResponse,
         },
         SocketAddr,
+        SocketAddress,
     },
     SystemCallMessage,
     SystemCallMessageKind,
@@ -105,13 +107,41 @@ pub unsafe fn recvfrom_raw(
     // scatter/gather pull.
     let recv_len: usize = cmp::min(ReceiveFromSocketResponse::MAX_DATA_SIZE, len);
 
+    // SAFETY: the caller guarantees that `buffer` is valid for writes of `len` bytes.
+    let (count, source): (usize, SocketAddress) = unsafe {
+        super::receive::receive(tid, sockfd, buffer, len, flags, |part, rest, flags, continues| {
+            // `receive()` passes a part of the buffer, which is valid for writes of `rest` bytes.
+            recvfrom_once(tid, sockfd, part, cmp::min(rest, recv_len), flags, continues)
+        })
+    }?;
+    // Convert source address.
+    let sockaddr: SocketAddr = SocketAddr::try_from(&source)?;
+    Ok((count, sockaddr))
+}
+
+/// Receives once on the networkd socket `sockfd` into the `recv_len` bytes at `buffer`, with
+/// `flags`, which do not let networkd wait, while the caller blocks signals, so that no signal
+/// interrupts the transfer: `continues` tells whether the receive continues an earlier one with
+/// `MSG_WAITALL` (see [`super::receive`]).
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `recv_len` bytes until the call returns.
+unsafe fn recvfrom_once(
+    tid: ThreadIdentifier,
+    sockfd: c_int,
+    buffer: *mut u8,
+    recv_len: usize,
+    flags: c_int,
+    continues: bool,
+) -> Result<Part<SocketAddress>, Error> {
     // Build metadata-only request and send it via IPC message.
-    let mut request: Message = ReceiveFromSocketRequest::build(tid, sockfd, recv_len as u32, flags);
+    let mut request: Message =
+        ReceiveFromSocketRequest::build(tid, sockfd, recv_len as u32, flags, continues);
     let token: RequestToken = crate::rpc::send_request(&mut request)?;
 
     // Pull the datagram payload via data chunk transfer.
-    // SAFETY: `recv_len` is at most `len`, and the caller guarantees that `buffer` is valid for
-    // writes of `len` bytes.
+    // SAFETY: the caller guarantees that `buffer` is valid for writes of `recv_len` bytes.
     let bytes_pulled: usize = unsafe {
         ::sys::kcall::ipc::__kcall_pull_tagged_raw(
             ProcessIdentifier::KERNEL,
@@ -158,10 +188,11 @@ pub unsafe fn recvfrom_raw(
                         ));
                     }
 
-                    // Convert source address.
-                    let sockaddr: SocketAddr = SocketAddr::try_from(&response.address()?)?;
-
-                    Ok((count, sockaddr))
+                    Ok(Part {
+                        count,
+                        more: response.more(),
+                        source: response.address()?,
+                    })
                 },
                 _ => Err(Error::new(ErrorCode::InvalidMessage, "unexpected message header")),
             },

@@ -28,25 +28,30 @@ use ::sysapi::ffi::c_short;
 // Structures
 //==================================================================================================
 
-/// Request for a non-blocking socket readiness snapshot.
+/// Request for a socket readiness snapshot, or for a wait until the socket is ready.
 #[derive(Debug)]
 #[repr(C, packed)]
 pub struct PollSocketRequest {
     sockfd: i32,
     events: c_short,
+    /// Whether networkd answers only once one of the events can complete.
+    wait: u8,
     _padding: [u8; Self::PADDING_SIZE],
 }
 ::static_assert::assert_eq_size!(PollSocketRequest, SystemCallMessage::PAYLOAD_SIZE);
 
 impl PollSocketRequest {
-    const PADDING_SIZE: usize =
-        SystemCallMessage::PAYLOAD_SIZE - mem::size_of::<i32>() - mem::size_of::<c_short>();
+    const PADDING_SIZE: usize = SystemCallMessage::PAYLOAD_SIZE
+        - mem::size_of::<i32>()
+        - mem::size_of::<c_short>()
+        - mem::size_of::<u8>();
 
     /// Creates a socket poll request.
     pub fn new(sockfd: i32, events: c_short) -> Self {
         Self {
             sockfd,
             events,
+            wait: 0,
             _padding: [0; Self::PADDING_SIZE],
         }
     }
@@ -66,15 +71,34 @@ impl PollSocketRequest {
         self.events
     }
 
+    /// Returns whether networkd answers only once one of the requested events can complete.
+    pub fn waits(&self) -> bool {
+        self.wait != 0
+    }
+
     fn into_bytes(self) -> [u8; SystemCallMessage::PAYLOAD_SIZE] {
         unsafe { mem::transmute(self) }
     }
 
     /// Builds a socket poll request message.
     pub fn build(tid: ThreadIdentifier, sockfd: i32, events: c_short) -> Message {
-        let request: Self = Self::new(sockfd, events);
+        Self::new(sockfd, events).into_message(tid)
+    }
+
+    /// Builds a socket poll request message that networkd answers only once one of `events` can
+    /// complete, or on an error or a hang-up, unless the caller cancels it (`SocketCancelRequest`).
+    pub fn build_waiting(tid: ThreadIdentifier, sockfd: i32, events: c_short) -> Message {
+        Self {
+            wait: 1,
+            ..Self::new(sockfd, events)
+        }
+        .into_message(tid)
+    }
+
+    /// Builds the message of the request, from the calling thread `tid`.
+    fn into_message(self, tid: ThreadIdentifier) -> Message {
         let message: SystemCallMessage =
-            SystemCallMessage::new(SystemCallMessageKind::PollSocketRequest, request.into_bytes());
+            SystemCallMessage::new(SystemCallMessageKind::PollSocketRequest, self.into_bytes());
         Message::new(
             MessageSender::new(ProcessIdentifier::from(i32::from(tid)), tid),
             MessageReceiver::new(crate::NETWORK_DESTINATION, ThreadIdentifier::NONE),
