@@ -7,9 +7,13 @@
 // Imports
 //==================================================================================================
 
-use crate::descriptor::{
-    FdFlags,
-    VfsFileHandle,
+use crate::{
+    descriptor::{
+        FdFlags,
+        VfsFileHandle,
+    },
+    flock::LockTarget,
+    identity::FileIdentity,
 };
 use ::alloc::{
     collections::BTreeMap,
@@ -52,15 +56,43 @@ pub(crate) struct VfsEntry {
     pub(crate) virtual_pos: off_t,
     /// File access mode and open file status flags.
     pub(crate) status_flags: c_int,
+    /// Identity of the named file that the description refers to, if it refers to one.
+    pub(crate) file: Option<FileIdentity>,
+    /// File and identifier by which the `flock()` locks know the description, once it is locked.
+    pub(crate) lock_target: Option<LockTarget>,
 }
 
 impl VfsEntry {
+    /// Creates an open file description at the start of its file.
+    pub(crate) fn new(
+        handle: VfsFileHandle,
+        file: Option<FileIdentity>,
+        status_flags: c_int,
+    ) -> Self {
+        Self {
+            handle,
+            virtual_pos: 0,
+            status_flags,
+            file,
+            lock_target: None,
+        }
+    }
+
     /// Rejects data operations on execute/search-only descriptions, including empty I/O.
     pub(crate) fn require_data_access(&self) -> Result<(), Fat32Error> {
         if self.status_flags & O_EXEC != 0 {
             return Err(Fat32Error::InvalidFd);
         }
         Ok(())
+    }
+}
+
+impl Drop for VfsEntry {
+    fn drop(&mut self) {
+        // The last descriptor of the description is gone, and so are its `flock()` locks.
+        if let Some(target) = self.lock_target {
+            crate::flock::release(target);
+        }
     }
 }
 

@@ -26,6 +26,8 @@
 //!
 //! - Opening a file counts it as open, see [`crate::filesystem::File`], and closing it stops
 //!   counting it, see [`close_file()`].
+//! - Opening a file gives it its identity, and renaming or removing a file carries its identity
+//!   over or detaches it, see [`crate::identity`].
 //! - [`create_mount()`] adds a mount and records its memory.
 //! - [`unmount()`] checks that a mount has no open files, removes it, and takes back its memory.
 //!
@@ -57,9 +59,12 @@
 // Imports
 //==================================================================================================
 
-use crate::mount::{
-    Mount,
-    Vfs,
+use crate::{
+    identity::FileIdentities,
+    mount::{
+        Mount,
+        Vfs,
+    },
 };
 use ::alloc::{
     boxed::Box,
@@ -108,6 +113,9 @@ pub(crate) struct VfsState {
     guest_mounts: Vec<GuestMountInfo>,
     /// Number of open files of each mount that can be unmounted.
     open_file_counts: Vec<OpenFileCount>,
+    /// Identities of the named files that are open, which follow the renames and removals that the
+    /// VFS makes in the critical sections that make them.
+    identities: FileIdentities,
 }
 
 /// Information about a guest-created mount.
@@ -182,6 +190,7 @@ impl VfsState {
             vfs: Vfs::new(),
             guest_mounts: Vec::new(),
             open_file_counts: Vec::new(),
+            identities: FileIdentities::new(),
         }
     }
 
@@ -193,6 +202,11 @@ impl VfsState {
     /// Returns the mount table, for an operation that may change it or the caches that it keeps.
     pub(crate) fn vfs_mut(&mut self) -> &mut Vfs {
         &mut self.vfs
+    }
+
+    /// Returns the identities of the named files that are open.
+    pub(crate) fn identities_mut(&mut self) -> &mut FileIdentities {
+        &mut self.identities
     }
 
     /// Counts a file as open on a mount that can be unmounted.

@@ -511,6 +511,50 @@ impl Fat {
         })
     }
 
+    /// Returns the canonical spelling of `path`, in which each component that names an entry is
+    /// spelled as the long name of the entry, or as its short name if it has none.
+    ///
+    /// FAT compares names regardless of the case of ASCII letters, and an entry that has a long name
+    /// is also known by its short (8.3) name, which may differ from the long name other than in
+    /// case: `LONGFI~1.TXT` for `Long File Name.txt`, or `FOO` for `foo.`. The paths that name an
+    /// entry in these ways have one canonical spelling, up to the case of ASCII letters. The
+    /// component that names no entry, if any, and those that follow it keep their spelling.
+    ///
+    /// # Parameters
+    ///
+    /// - `path`: Checked path relative to the FAT root.
+    ///
+    /// # Returns
+    ///
+    /// The canonical path, relative to the FAT root.
+    pub fn canonical_path(&self, path: &FatResolvedPath) -> alloc::string::String {
+        let path: &str = path.as_str();
+        dispatch_fs!(self, |fs| {
+            let mut canonical: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+            let mut components = path.split('/').filter(|component| !component.is_empty());
+            let mut dir = Some(fs.root_dir());
+            for component in components.by_ref() {
+                // Look the entry up as fatfs does: the first one that the name names.
+                let entry = dir.take().and_then(|dir| {
+                    dir.iter().filter_map(Result::ok).find(|entry| {
+                        let long: Option<&[u16]> = entry.long_file_name_as_ucs2_units();
+                        names_entry(long, entry.short_file_name_as_bytes(), component)
+                    })
+                });
+                let Some(entry) = entry else {
+                    canonical.push(alloc::string::String::from(component));
+                    break;
+                };
+                canonical.push(entry.file_name());
+                if entry.is_dir() {
+                    dir = Some(entry.to_dir());
+                }
+            }
+            canonical.extend(components.map(alloc::string::String::from));
+            canonical.join("/")
+        })
+    }
+
     /// Returns a pointer and size for zero-copy access to a file's data.
     ///
     /// If the file's clusters are stored contiguously in the FAT image,
@@ -835,6 +879,32 @@ pub struct FatStats {
     pub total_clusters: u32,
     /// Number of free clusters.
     pub free_clusters: u32,
+}
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+/// Returns whether `name` names the entry whose long name, if any, is `long`, in UCS-2, and whose
+/// short name is `short`, in the OEM code page, as fatfs compares names: regardless of the case of
+/// ASCII letters, and with the OEM converter of the file system, which decodes each byte of a short
+/// name that is not ASCII as the replacement character (U+FFFD).
+fn names_entry(long: Option<&[u16]>, short: &[u8], name: &str) -> bool {
+    let converter: ::fatfs::LossyOemCpConverter = ::fatfs::LossyOemCpConverter::new();
+    let short = short
+        .iter()
+        .map(|&byte| Ok::<char, ()>(::fatfs::OemCpConverter::decode(&converter, byte)));
+    long.is_some_and(|long| spells(char::decode_utf16(long.iter().copied()), name))
+        || spells(short, name)
+}
+
+/// Returns whether `chars` spell `name`, regardless of the case of ASCII letters. A character that
+/// could not be decoded spells nothing.
+fn spells<E>(mut chars: impl Iterator<Item = Result<char, E>>, name: &str) -> bool {
+    let mut name: ::core::str::Chars<'_> = name.chars();
+    chars
+        .all(|c| matches!((c, name.next()), (Ok(c), Some(other)) if c.eq_ignore_ascii_case(&other)))
+        && name.next().is_none()
 }
 
 //==================================================================================================

@@ -14,7 +14,7 @@
 /// the mount table, which changes as mounts are added and removed, an identifier therefore never
 /// names another mount: a path resolution that names its mount by identifier either still reaches
 /// that mount, or finds it gone.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct MountId(u64);
 
 //==================================================================================================
