@@ -148,9 +148,9 @@ python3 scripts/benchmark.py ab-gate \
   interval.
 - `ab-gate` fails if the lower bound of the interval of a ratio exceeds 1 + threshold / 100
   (`--regression-threshold`, 40 by default), that is, if the whole interval lies above the
-  threshold. It checks the same metrics as `ci-gate`, the p50 of `boot-time`, `cold-start`,
-  `cold-start-uvm`, and `snapshot-restore`, which are the benchmarks that `ab` accepts, and fails
-  if the summary has none.
+  threshold. It checks the p50 of `boot-time`, `cold-start`, `cold-start-uvm`, and
+  `snapshot-restore`, which are the benchmarks that `ab` accepts, and fails if the summary has
+  none.
 
 `ab` passes each binary directory to `-bin-dir` (see [Nanvix Binaries](#nanvix-binaries)), so each
 build runs its own kernel, guest programs, and `nanvixd`, wherever it was built. To compare two

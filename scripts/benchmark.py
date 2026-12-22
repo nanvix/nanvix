@@ -7,7 +7,6 @@
 
 import argparse
 import base64
-import collections
 import csv
 import io
 import itertools
@@ -31,7 +30,6 @@ from typing import Optional
 MICROVM_MACHINE_TYPE = "microvm"
 IS_WINDOWS = platform.system() == "Windows"
 DEFAULT_RUNNER_LABEL = "windows-baremetal" if IS_WINDOWS else "linux-baremetal"
-NA = "NA"
 NANVIX_BENCH_BINARY = "nanvix-bench.exe" if IS_WINDOWS else "nanvix-bench.elf"
 PERCENTILES = ["p50", "p95", "p99"]
 PERF_TIMINGS_MARKER = "PERF_TIMINGS:"
@@ -109,7 +107,7 @@ ALL_BENCHMARKS: list[str] = (
     PERCENTILE_BENCHMARKS + OPERATION_BENCHMARKS + list(SIZE_SWEEP_BENCHMARKS)
 )
 
-# Metric that ci-gate and ab-gate check for each benchmark of PERCENTILE_BENCHMARKS.
+# Metric that ab-gate checks for each benchmark of PERCENTILE_BENCHMARKS.
 GATED_METRIC = "p50"
 
 # ======================================================================
@@ -370,271 +368,9 @@ def filter_benchmark_stdout(
     return filtered_stdout
 
 
-def read_benchmark_values_from_file(
-    benchmark: str, file_path: str, percentile: Optional[str] = None
-) -> dict[str, str]:
-    """
-    Read the latest commit's benchmark values from a CSV file.
-
-    Works for both single-run files (one data row) and history files
-    (multiple data rows). Always returns the values from the last commit
-    present in the file.
-
-    # Parameters
-
-    - ``benchmark``: Name of the benchmark.
-    - ``file_path``: Path to the CSV file.
-    - ``percentile``: For size-aware benchmarks, which percentile column to read.
-
-    # Returns
-
-    A dict mapping metric keys to their string values.
-    """
-    if benchmark in PERCENTILE_BENCHMARKS:
-        try:
-            with open(file_path, "r") as fh:
-                lines = [line.strip() for line in fh.readlines() if line.strip()]
-
-            if len(lines) < 2:
-                raise ValueError("No data rows")
-
-            # Last data row format: commit,p50,p95,p99
-            last_row = lines[-1].split(",")
-            result_dict = {}
-            for p_name, val in zip(PERCENTILES, last_row[1:]):
-                result_dict[p_name] = val
-        except (FileNotFoundError, ValueError, IndexError) as exc:
-            print(f"WARNING: could not read {file_path}: {exc}")
-            result_dict = {p: NA for p in PERCENTILES}
-
-    elif benchmark in SIZE_AWARE_BENCHMARKS:
-        try:
-            with open(file_path, "r") as f:
-                lines = [line.strip() for line in f.readlines() if line.strip()]
-
-            if len(lines) < 2:
-                raise ValueError("No data rows")
-
-            if percentile is None:
-                percentile = PERCENTILES[0]
-
-            expected_sizes: list[str] = SIZE_AWARE_BENCHMARKS[benchmark]
-            # Find the last commit present in the file.
-            last_commit = lines[-1].split(",")[0]
-
-            # Column layout: commit=0, size=1, p50=2, p95=3, p99=4
-            col_idx = PERCENTILES.index(percentile) + 2
-
-            result_dict = {}
-            for line in lines[1:]:
-                parts = line.split(",")
-                if parts[0] == last_commit:
-                    size = parts[1]
-                    result_dict[size] = parts[col_idx]
-
-            # Fill in any missing sizes with NA.
-            for size in expected_sizes:
-                if size not in result_dict:
-                    result_dict[size] = NA
-        except (FileNotFoundError, ValueError, IndexError) as exc:
-            print(f"WARNING: could not read {file_path}: {exc}")
-            result_dict = {s: NA for s in SIZE_AWARE_BENCHMARKS[benchmark]}
-
-    elif benchmark in TABLE_BENCHMARKS:
-        # Operation benchmark CSV: commit,section,operation,samples,p50,p95,p99
-        # Return the latest commit's rows keyed by "section/operation".
-        try:
-            with open(file_path, "r") as fh:
-                lines = [line.strip() for line in fh.readlines() if line.strip()]
-            if len(lines) < 2:
-                raise ValueError("No data rows")
-            last_commit = lines[-1].split(",")[0]
-            result_dict = {}
-            for line in lines[1:]:
-                parts = line.split(",")
-                if parts[0] == last_commit:
-                    key = f"{parts[1]}/{parts[2]}"
-                    result_dict[key] = f"{parts[4]}/{parts[5]}/{parts[6]}"
-        except (FileNotFoundError, ValueError, IndexError) as exc:
-            print(f"WARNING: could not read {file_path}: {exc}")
-            result_dict = {}
-
-    else:
-        print(f"ERROR: unrecognized benchmark '{benchmark}'")
-        raise ValueError("Unrecognized benchmark")
-
-    return result_dict
-
-
 # ======================================================================
 # Entrypoint Functions
 # ======================================================================
-
-
-def _read_baseline_moving_median(
-    benchmark: str, file_path: str, window: int = 20
-) -> Optional[float]:
-    """
-    Read the last ``window`` valid p50 values from a baseline CSV and return their median.
-
-    Works for scalar percentile benchmarks using the ``commit,p50,p95,p99`` schema.
-    Returns ``None`` when the file is missing or contains no valid p50 values. Lines without a
-    valid p50 value are skipped, so that they cannot shrink the window.
-
-    # Parameters
-
-    - ``benchmark``: Name of the benchmark.
-    - ``file_path``: Path to the baseline CSV file.
-    - ``window``: Number of most-recent valid p50 values used to compute the moving median.
-    """
-    if benchmark not in PERCENTILE_BENCHMARKS:
-        return None
-
-    try:
-        with open(file_path, "r") as fh:
-            reader = iter(fh)
-            # Skip header.
-            header = next(reader, None)
-            if header is None:
-                print(f"WARNING: no data rows in baseline: {file_path}")
-                return None
-            p50_idx = 1
-            has_rows = False
-            p50_values: collections.deque[float] = collections.deque(maxlen=window)
-            for line in reader:
-                stripped = line.strip()
-                if not stripped:
-                    continue
-                has_rows = True
-                parts = stripped.split(",")
-                if len(parts) <= p50_idx:
-                    continue
-                try:
-                    p50_values.append(float(parts[p50_idx]))
-                except (ValueError, TypeError):
-                    continue
-    except FileNotFoundError:
-        print(f"WARNING: baseline file not found: {file_path}")
-        return None
-
-    if not has_rows:
-        print(f"WARNING: no data rows in baseline: {file_path}")
-        return None
-
-    if not p50_values:
-        print(f"WARNING: no valid p50 values in baseline: {file_path}")
-        return None
-
-    return _solve_median(list(p50_values))
-
-
-def _solve_median(values: list[float]) -> float:
-    values.sort()
-    n = len(values)
-    mid = n // 2
-    if n % 2 != 0:
-        return values[mid]
-    return (values[mid - 1] + values[mid]) / 2
-
-
-def ci_gate(args) -> int:
-    """
-    Check benchmark results for performance regressions against baseline.
-
-    Compares the p50 value of each benchmark CSV in target-dir against the
-    moving median of the last N baseline p50 values in dev-dir. Exits
-    non-zero if any benchmark regresses beyond the configured threshold.
-
-    Scalar percentile benchmarks are checked. Size-sweep benchmarks and benchmarks with missing
-    baseline or missing results are skipped with a warning.
-    """
-    threshold = args.regression_threshold
-    window = args.baseline_window
-    benchmarks = _split_csv_arg(args.benchmarks)
-    machines = _split_csv_arg(args.machine_types)
-    archs = _split_csv_arg(args.archs)
-
-    regressions = []
-    checked = 0
-
-    for benchmark in benchmarks:
-        if benchmark not in PERCENTILE_BENCHMARKS:
-            print(f"SKIP: '{benchmark}' is not a regression-gated benchmark")
-            continue
-
-        for machine, arch in itertools.product(machines, archs):
-            csv_name = gen_filename_for_benchmark(benchmark, machine, arch)
-            dev_path = os.path.join(args.dev_dir, csv_name)
-            tgt_path = os.path.join(args.target_dir, csv_name)
-
-            # Read baseline moving median of p50 values.
-            baseline_median = _read_baseline_moving_median(benchmark, dev_path, window)
-            if baseline_median is None:
-                print(f"SKIP: no baseline for {benchmark} ({machine}/{arch})")
-                continue
-            if baseline_median == 0:
-                print(
-                    f"WARNING: zero baseline median for {benchmark} "
-                    f"({machine}/{arch}), skipping"
-                )
-                continue
-
-            # Read current p50.
-            tgt_vals = read_benchmark_values_from_file(benchmark, tgt_path)
-            if tgt_vals.get("p50", NA) == NA:
-                print(f"SKIP: no results for {benchmark} ({machine}/{arch})")
-                continue
-
-            try:
-                tgt_p50 = float(tgt_vals["p50"])
-            except (ValueError, TypeError) as e:
-                print(
-                    f"SKIP: invalid p50 value for {benchmark} ({machine}/{arch}): {e}"
-                )
-                continue
-
-            checked += 1
-
-            delta_pct = (tgt_p50 - baseline_median) / baseline_median * 100
-
-            if delta_pct > threshold:
-                regressions.append(
-                    {
-                        "benchmark": benchmark,
-                        "machine": machine,
-                        "arch": arch,
-                        "baseline_median": round(baseline_median, 1),
-                        "tgt_p50": tgt_p50,
-                        "delta_pct": round(delta_pct, 1),
-                    }
-                )
-                print(
-                    f"REGRESSION: {benchmark} ({machine}/{arch}): "
-                    f"p50 {tgt_p50} vs baseline median {round(baseline_median, 1)} "
-                    f"(+{round(delta_pct, 1)}%, threshold: {threshold}%)"
-                )
-            else:
-                status = f"+{delta_pct:.1f}%" if delta_pct > 0 else f"{delta_pct:.1f}%"
-                print(
-                    f"OK: {benchmark} ({machine}/{arch}): "
-                    f"p50 {tgt_p50} vs baseline median {round(baseline_median, 1)} ({status})"
-                )
-
-    print(
-        f"\nChecked {checked} benchmark(s), "
-        f"found {len(regressions)} regression(s) "
-        f"(threshold: >{threshold}% vs {window}-point moving median)."
-    )
-
-    if regressions:
-        print(
-            f"\nFAILED: {len(regressions)} benchmark(s) exceeded "
-            f"the {threshold}% regression threshold."
-        )
-        return 1
-
-    print("PASSED: No regressions detected.")
-    return 0
 
 
 def _kill_process_tree(proc: subprocess.Popen) -> None:
@@ -1167,9 +903,9 @@ def ab_benchmark(args: argparse.Namespace) -> None:
     command runs each benchmark on both builds in turn: ``args.rounds`` rounds, each running
     ``args.iterations`` iterations on each build, in ABBA order (see ``_ab_schedule()``). It writes
     the p50, p95 and p99 of each run to the rounds CSV as soon as the run completes. Then, for the
-    metric that ci-gate checks (p50), it writes a summary with the median over the rounds of each
-    build, the ratio of these medians (head over base), and a bootstrap confidence interval of that
-    ratio (see ``_bootstrap_ratio_ci()``). The ab-gate command checks this summary.
+    gated metric (p50), it writes a summary with the median over the rounds of each build, the
+    ratio of these medians (head over base), and a bootstrap confidence interval of that ratio (see
+    ``_bootstrap_ratio_ci()``). The ab-gate command checks this summary.
 
     # Parameters
 
@@ -1263,7 +999,7 @@ def ab_gate(args: argparse.Namespace) -> int:
     """
     Check the summary of an A/B comparison for performance regressions.
 
-    Checks the same metrics as ci-gate: the p50 of the scalar percentile benchmarks. A metric
+    Checks the gated metric, the p50, of the scalar percentile benchmarks. A metric
     regresses if the lower bound of the confidence interval of its ratio (head over base) exceeds
     1 + threshold / 100, i.e. if the whole interval lies above the threshold. A ratio above the
     threshold with an interval that reaches below it does not fail the check: the comparison was
@@ -1654,44 +1390,6 @@ if __name__ == "__main__":
         ),
     )
     run_parser.set_defaults(func=run_benchmark)
-
-    # Command-line arguments for the ci-gate command.
-    ci_gate_parser = sub_parser.add_parser(
-        "ci-gate",
-        help="Check benchmark results for performance regressions against baseline",
-    )
-    ci_gate_parser.add_argument(
-        "--dev-dir", required=True, help="Directory with baseline results from dev"
-    )
-    ci_gate_parser.add_argument(
-        "--target-dir", required=True, help="Directory with current benchmark results"
-    )
-    ci_gate_parser.add_argument(
-        "--benchmarks",
-        required=True,
-        help="Comma-separated list of benchmarks to check",
-    )
-    ci_gate_parser.add_argument(
-        "--machine-types",
-        required=True,
-        help="Comma-separated list of machine types",
-    )
-    ci_gate_parser.add_argument(
-        "--archs", required=True, help="Comma-separated list of architectures"
-    )
-    ci_gate_parser.add_argument(
-        "--regression-threshold",
-        type=_non_negative_float,
-        default=20,
-        help="Fail if any benchmark p50 regresses more than this percentage (default: 20)",
-    )
-    ci_gate_parser.add_argument(
-        "--baseline-window",
-        type=_positive_int,
-        default=20,
-        help="Number of most-recent baseline data points used for the moving median (default: 20)",
-    )
-    ci_gate_parser.set_defaults(func=ci_gate)
 
     # Command-line arguments for the ab command.
     ab_parser = sub_parser.add_parser(
