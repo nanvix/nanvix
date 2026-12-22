@@ -78,6 +78,10 @@ extern void test_fchownat(void);
 // Tests whether we can synchronize file data to disk.
 extern void test_fdatasync(void);
 
+// Tests flock(): conflicts, duplicates, renames, hard links when supported by the filesystem,
+// fork(), and signals.
+extern void test_flock(bool links);
+
 // Tests whether we can truncate a file descriptor.
 extern void test_ftruncate(void);
 
