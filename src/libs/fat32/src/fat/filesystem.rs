@@ -470,6 +470,7 @@ impl Fat {
                     atime: FAT_EPOCH_SECS,
                     mtime: FAT_EPOCH_SECS,
                     ctime: FAT_EPOCH_SECS,
+                    entries: 0,
                 });
             }
 
@@ -495,12 +496,14 @@ impl Fat {
                 if requires_dir && !is_dir {
                     return Err(Fat32Error::NotADirectory);
                 }
+                let long: usize = entry.long_file_name_as_ucs2_units().map_or(0, <[u16]>::len);
                 return Ok(FatStat {
                     size: if is_dir { 0 } else { entry.len() },
                     is_dir,
                     atime: date_to_unix(entry.accessed()),
                     mtime: datetime_to_unix(entry.modified()),
                     ctime: datetime_to_unix(entry.created()),
+                    entries: long.div_ceil(13) + 1,
                 });
             }
 
@@ -898,6 +901,9 @@ pub struct FatStat {
     pub mtime: i64,
     /// Creation time (Unix seconds).
     pub ctime: i64,
+    /// Number of directory entries that the entry spans: one for its short name, and one for each
+    /// 13 characters of its long name, if it has one (0 for the root).
+    pub entries: usize,
 }
 
 /// Directory entry from a FAT filesystem.

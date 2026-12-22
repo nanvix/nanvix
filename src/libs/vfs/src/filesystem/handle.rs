@@ -10,23 +10,18 @@
 // Imports
 //==================================================================================================
 
+use super::OpenFileId;
 use crate::{
     mount::MountId,
-    state::{
-        self,
-        VfsState,
-    },
+    state,
 };
-use ::alloc::{
-    string::String,
-    vec::Vec,
-};
+use ::alloc::vec::Vec;
 use ::core::mem::ManuallyDrop;
 use ::fat32::{
     Fat32Error,
-    FatFile,
     ReadOnlyFatFile,
 };
+use ::fatfs::SeekFrom;
 use ::sysapi::unistd::file_seek;
 
 //==================================================================================================
@@ -37,13 +32,16 @@ use ::sysapi::unistd::file_seek;
 ///
 /// Provides POSIX-like read, write, and seek operations.
 ///
+/// The handles of a file share one FAT file, which the VFS keeps in its table of open files, so
+/// that each sees what the others write; each keeps its own position and access mode.
+///
 /// # Lifetime
 ///
-/// The `'static` lifetime on the inner `FatFile` is safe because the
-/// FAT filesystem outlives the handle: a permanent mount is never
+/// The `'static` lifetime on the shared `FatFile` is safe because the
+/// FAT filesystem outlives the handles: a permanent mount is never
 /// removed, and any other mount is not removed while it counts the
 /// file as open, which it does from the moment that the file is
-/// opened until the handle is dropped.
+/// opened until its last handle is dropped.
 ///
 /// # Description
 ///
@@ -55,12 +53,16 @@ use ::sysapi::unistd::file_seek;
 /// let n = file.read(&mut buf)?;
 /// ```
 pub struct File {
-    /// The underlying FAT file handle.
-    inner: ManuallyDrop<FatFile<'static>>,
+    /// The open file, whose FAT file the handles of the file share.
+    id: OpenFileId,
     /// The mount that the file is opened from.
     mount_id: MountId,
-    /// The path of the mount that counts this file as open, if the mount can be unmounted.
-    tracked_mount: Option<String>,
+    /// Whether this handle can read.
+    can_read: bool,
+    /// Whether this handle can write.
+    can_write: bool,
+    /// The position of this handle in the file.
+    position: u64,
 }
 
 /// An open file handle on a permanent mount of a read-only FAT filesystem.
@@ -91,32 +93,21 @@ pub struct ReadOnlyFile {
 //==================================================================================================
 
 impl File {
-    /// Creates a file handle, and counts the file as open if its mount can be unmounted.
-    ///
-    /// Taking the VFS state requires the caller to hold the VFS lock, so the file is counted in
-    /// the critical section that opens it, before `unmount()` can check whether its mount has open
-    /// files.
+    /// Creates a handle of an open file.
     ///
     /// # Parameters
     ///
-    /// - `state`: The VFS state, whose lock the caller holds.
-    /// - `inner`: The underlying FAT file handle.
+    /// - `id`: The open file, which counts this handle.
     /// - `mount_id`: The mount that the file is opened from.
-    /// - `tracked_mount`: The path of the mount that counts this file as open, if the mount can be
-    ///   unmounted. The handle uncounts the file when it is dropped.
-    pub(super) fn new(
-        state: &mut VfsState,
-        inner: FatFile<'static>,
-        mount_id: MountId,
-        tracked_mount: Option<String>,
-    ) -> Self {
-        if let Some(mount_path) = &tracked_mount {
-            state.increment_open_count(mount_path);
-        }
+    /// - `can_read`: Whether the handle can read.
+    /// - `can_write`: Whether the handle can write.
+    pub(super) fn new(id: OpenFileId, mount_id: MountId, can_read: bool, can_write: bool) -> Self {
         Self {
-            inner: ManuallyDrop::new(inner),
+            id,
             mount_id,
-            tracked_mount,
+            can_read,
+            can_write,
+            position: 0,
         }
     }
 
@@ -128,13 +119,13 @@ impl File {
     /// Returns true if this file supports writing.
     #[must_use]
     pub fn is_writable(&self) -> bool {
-        state::with_storage_lock(|| self.inner.can_write())
+        self.can_write
     }
 
     /// Returns true if this file supports reading.
     #[must_use]
     pub fn is_readable(&self) -> bool {
-        state::with_storage_lock(|| self.inner.can_read())
+        self.can_read
     }
 
     /// Reads data from the file.
@@ -152,7 +143,17 @@ impl File {
     /// - [`Fat32Error::PermissionDenied`] if file is not open for reading.
     /// - [`Fat32Error::IoError`] on read failure.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, Fat32Error> {
-        state::with_storage_lock(|| self.inner.read(buf))
+        if !self.can_read {
+            return Err(Fat32Error::PermissionDenied);
+        }
+        let position: u64 = self.position;
+        // Past the end of the file, where the shared FAT file stops its seeks, nothing is read.
+        let count: usize = state::with_open_file(self.id, |inner| {
+            inner.seek(SeekFrom::Start(position))?;
+            inner.read(buf)
+        })?;
+        self.position += count as u64;
+        Ok(count)
     }
 
     /// Writes data to the file.
@@ -171,7 +172,16 @@ impl File {
     /// - [`Fat32Error::NoSpace`] if filesystem is full.
     /// - [`Fat32Error::IoError`] on write failure.
     pub fn write(&mut self, buf: &[u8]) -> Result<usize, Fat32Error> {
-        state::with_storage_lock(|| self.inner.write(buf))
+        if !self.can_write {
+            return Err(Fat32Error::ReadOnly);
+        }
+        let position: u64 = self.position;
+        let (start, count): (u64, usize) = state::with_open_file(self.id, |inner| {
+            let start: u64 = inner.seek(SeekFrom::Start(position))?;
+            Ok((start, inner.write(buf)?))
+        })?;
+        self.position = start + count as u64;
+        Ok(count)
     }
 
     /// Seeks to a position in the file.
@@ -189,10 +199,18 @@ impl File {
     ///
     /// - [`Fat32Error::InvalidArgument`] if `whence` is invalid or offset is
     ///   negative for `SEEK_SET`.
-    /// - [`Fat32Error::IoError`] if seeking to an invalid position.
+    /// - [`Fat32Error::InvalidPath`] if the target position is negative or too large for a FAT
+    ///   file.
+    /// - [`Fat32Error::IoError`] if seeking fails.
     pub fn seek(&mut self, whence: i32, offset: i64) -> Result<u64, Fat32Error> {
-        let pos: ::fatfs::SeekFrom = seek_from(whence, offset)?;
-        state::with_storage_lock(|| self.inner.seek(pos))
+        let pos: Option<SeekFrom> = match seek_from(whence, offset)? {
+            // From the position of this handle, as the shared FAT file stops its seeks at its end.
+            SeekFrom::Current(by) => self.position.checked_add_signed(by).map(SeekFrom::Start),
+            pos => Some(pos),
+        };
+        let pos: SeekFrom = pos.ok_or(Fat32Error::InvalidPath)?;
+        self.position = state::with_open_file(self.id, |inner| inner.seek(pos))?;
+        Ok(self.position)
     }
 
     /// Flushes any buffered data to the filesystem.
@@ -201,7 +219,7 @@ impl File {
     ///
     /// - [`Fat32Error::IoError`] on flush failure.
     pub fn flush(&mut self) -> Result<(), Fat32Error> {
-        state::with_storage_lock(|| self.inner.flush())
+        state::with_open_file(self.id, |inner| inner.flush())
     }
 
     /// Gets the file size in bytes.
@@ -210,7 +228,7 @@ impl File {
     ///
     /// - [`Fat32Error::IoError`] if seeking fails.
     pub fn size(&mut self) -> Result<u64, Fat32Error> {
-        state::with_storage_lock(|| self.inner.len())
+        state::with_open_file(self.id, |inner| inner.len())
     }
 
     /// Truncates the file at the current position.
@@ -220,7 +238,14 @@ impl File {
     /// - [`Fat32Error::ReadOnly`] if file is not open for writing.
     /// - [`Fat32Error::IoError`] on truncate failure.
     pub fn truncate(&mut self) -> Result<(), Fat32Error> {
-        state::with_storage_lock(|| self.inner.truncate())
+        if !self.can_write {
+            return Err(Fat32Error::ReadOnly);
+        }
+        let position: u64 = self.position;
+        state::with_open_file(self.id, |inner| {
+            inner.seek(SeekFrom::Start(position))?;
+            inner.truncate()
+        })
     }
 
     /// Reads the entire file contents into a newly allocated `Vec`.
@@ -238,13 +263,12 @@ impl File {
     /// - [`Fat32Error::OutOfMemory`] if the file size exceeds addressable memory.
     /// - [`Fat32Error::IoError`] on read failure.
     pub fn read_to_vec(&mut self) -> Result<Vec<u8>, Fat32Error> {
-        state::with_storage_lock(|| {
-            if !self.inner.can_read() {
-                return Err(Fat32Error::PermissionDenied);
-            }
-
-            let file_size: u64 = self.inner.seek(::fatfs::SeekFrom::End(0))?;
-            self.inner.seek(::fatfs::SeekFrom::Start(0))?;
+        if !self.can_read {
+            return Err(Fat32Error::PermissionDenied);
+        }
+        let buf: Vec<u8> = state::with_open_file(self.id, |inner| {
+            let file_size: u64 = inner.seek(SeekFrom::End(0))?;
+            inner.seek(SeekFrom::Start(0))?;
 
             let buf_size: usize =
                 usize::try_from(file_size).map_err(|_| Fat32Error::OutOfMemory)?;
@@ -252,7 +276,7 @@ impl File {
             let mut total_read: usize = 0;
 
             while total_read < buf.len() {
-                let n: usize = self.inner.read(&mut buf[total_read..])?;
+                let n: usize = inner.read(&mut buf[total_read..])?;
                 if n == 0 {
                     break;
                 }
@@ -261,14 +285,16 @@ impl File {
 
             buf.truncate(total_read);
             Ok(buf)
-        })
+        })?;
+        self.position = buf.len() as u64;
+        Ok(buf)
     }
 }
 
 impl core::fmt::Debug for File {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("File")
-            .field("tracked_mount", &self.tracked_mount)
+            .field("id", &self.id)
             .field("writable", &self.is_writable())
             .finish_non_exhaustive()
     }
@@ -276,13 +302,8 @@ impl core::fmt::Debug for File {
 
 impl Drop for File {
     fn drop(&mut self) {
-        let inner: &mut ManuallyDrop<FatFile<'static>> = &mut self.inner;
-        // The file stops being counted as open in the critical section that closes it.
-        state::close_file(self.tracked_mount.as_deref(), || {
-            // SAFETY: `inner` is wrapped in `ManuallyDrop` and is dropped exactly once here while
-            // holding the same lock that serializes every other FAT filesystem operation.
-            unsafe { ManuallyDrop::drop(inner) };
-        });
+        // The file is closed, and stops being counted as open, once its last handle is dropped.
+        state::close_file(self.id);
     }
 }
 

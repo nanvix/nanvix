@@ -336,6 +336,8 @@ that a `write()` through an `O_RDONLY` descriptor with `O_APPEND` or its duplica
 `writev()`, and `pwrite()` through one that is not open for writing, fail with `EBADF`, within, at,
 and past the end of a file that holds bytes and of an empty one, also through a duplicate, and
 change neither the file nor the offset.
+It also checks that descriptors opened separately on one file with `O_APPEND` see each other's bytes,
+past the end of the file that they knew of, and append after them.
 The existing `posix/test-c-signal-rpc` suite additionally checks nested handler RPCs and mailbox
 correlation. It also sends a caught signal to a child whose write heads the writers of a full pipe,
 so that `vfsd` cancels that write: the write of another child queued behind it must then complete
