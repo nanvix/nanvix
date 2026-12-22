@@ -32,7 +32,8 @@ use ::sys::{
 ///
 /// # Description
 ///
-/// Retrieves metadata for a memory-mapped I/O region attached to a process.
+/// Retrieves metadata for a memory-mapped I/O region attached to a process: the address where the
+/// region is mapped in the address space of the process, its size, and its access permissions.
 ///
 /// # Parameters
 ///

@@ -211,6 +211,8 @@ pub fn __kcall_mprotect(
 /// Requests the kernel to attach a memory-mapped I/O region identified by `tag` to the
 /// calling process. The tag must match one registered via the hardware abstraction layer and must
 /// be encoded as up to 16 hexadecimal digits packed into a 64-bit value (four bits per digit).
+/// The kernel maps the region only into the calling process, at an address that it chooses, which
+/// [`__kcall_mmio_info()`] reports.
 ///
 /// # Parameters
 ///
@@ -240,10 +242,8 @@ pub fn __kcall_mmio_alloc(tag: u64) -> Result<(), Error> {
 /// # Description
 ///
 /// Releases a previously allocated memory-mapped I/O region identified by `tag` from the calling
-/// process. User access to the region is revoked before it is released, so accesses to the region
-/// from the calling process fault while the region remains unallocated. MMIO mappings currently
-/// live in page tables shared by all processes, so once any process allocates the region again,
-/// the calling process can reach it as well.
+/// process. The region is unmapped from the calling process before it is released, so accesses to
+/// the address where it was mapped fault afterwards.
 ///
 /// # Parameters
 ///
@@ -273,7 +273,8 @@ pub fn __kcall_mmio_free(tag: u64) -> Result<(), Error> {
 /// # Description
 ///
 /// Queries metadata for the memory-mapped I/O region identified by `tag` and returns information
-/// such as the mapped base address, size, and permissions.
+/// such as the address where the region is mapped in the calling process, its size, and its
+/// permissions.
 ///
 /// # Parameters
 ///

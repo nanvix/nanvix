@@ -2499,8 +2499,6 @@ impl Vmem {
     /// - [`ErrorCode::BadAddress`]: The pages do not lie entirely in the MMIO window.
     /// - [`ErrorCode::ResourceBusy`]: A page is already mapped.
     ///
-    // TODO (#3385): Remove this attribute once the process manager maps MMIO regions in the window.
-    #[cfg_attr(not(feature = "test"), allow(dead_code))]
     pub fn map_mmio(
         &mut self,
         vaddr: PageAligned<VirtualAddress>,
@@ -2643,8 +2641,6 @@ impl Vmem {
     ///
     /// - [`ErrorCode::BadAddress`]: The pages do not lie entirely in the MMIO window.
     ///
-    // TODO (#3385): Remove this attribute once the process manager maps MMIO regions in the window.
-    #[cfg_attr(not(feature = "test"), allow(dead_code))]
     pub fn unmap_mmio(
         &mut self,
         vaddr: PageAligned<VirtualAddress>,
@@ -2789,6 +2785,8 @@ impl Vmem {
     /// - [`ErrorCode::NoSuchEntry`]: The corresponding page table is not present.
     /// - [`ErrorCode::NoSuchEntry`]: The page table entry was not found (dry run only).
     ///
+    // TODO (#3385): Remove this function, which the process manager does not use anymore.
+    #[allow(dead_code)]
     pub fn kctrl(
         &mut self,
         vaddr: PageAligned<VirtualAddress>,
@@ -2872,6 +2870,8 @@ impl Vmem {
     /// - [`ErrorCode::TryAgain`]: Failed to read the page directory entry.
     /// - [`ErrorCode::NoSuchEntry`]: The corresponding page table is not present.
     ///
+    // TODO (#3385): Remove this function, which the process manager does not use anymore.
+    #[allow(dead_code)]
     pub fn krevoke(
         &mut self,
         vaddr: PageAligned<VirtualAddress>,

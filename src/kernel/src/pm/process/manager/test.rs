@@ -31,6 +31,7 @@ use crate::{
         mem::{
             AccessPermission,
             Address,
+            FrameAddress,
             MmioCachePolicy,
             PageAligned,
             PageRange,
@@ -84,15 +85,18 @@ use crate::{
     },
 };
 use ::alloc::boxed::Box;
-use ::config::kernel::{
-    COND_OPEN_MAX,
-    MUTEX_OPEN_MAX,
-    SCHEDULER_FREQ,
+use ::config::{
+    kernel::{
+        COND_OPEN_MAX,
+        MUTEX_OPEN_MAX,
+        SCHEDULER_FREQ,
+    },
+    memory_layout::{
+        USER_MMIO_BASE_RAW,
+        USER_MMIO_SIZE,
+    },
 };
-use ::core::{
-    cell::Cell,
-    iter::Take,
-};
+use ::core::cell::Cell;
 use ::sys::{
     error::{
         Error,
@@ -3767,9 +3771,58 @@ fn kernel_page_user_access(vmem: &Vmem, vaddr: PageAligned<VirtualAddress>) -> O
 ///
 /// # Description
 ///
+/// Reports how user mode can access a page of the MMIO window, checking the page tables of the
+/// window and, on x86_64, the hardware page table that the CPU walks.
+///
+/// # Parameters
+///
+/// - `vmem`: Virtual memory space to check.
+/// - `vaddr`: Virtual address of the target page.
+///
+/// # Returns
+///
+/// Upon success, the frame that the page maps and whether user mode can write the page are
+/// returned, or [`None`] if user mode cannot access the page. Upon failure, an error is returned
+/// instead: the page tables disagree.
+///
+fn mmio_window_page(
+    vmem: &Vmem,
+    vaddr: PageAligned<VirtualAddress>,
+) -> Result<Option<(usize, bool)>, Error> {
+    let page: Option<(usize, bool)> = vmem
+        .find_mmio_pte(vaddr)
+        .filter(|pte| pte.flags().is_user())
+        .map(|pte| (pte.frame_address(), pte.flags().is_writable()));
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let root: usize = vmem.cr3_value()?;
+        // SAFETY: the address space remains alive and mapped, and tests run with interrupts
+        // disabled. The query only reads its identity-mapped hardware page tables.
+        let hardware: Option<(usize, bool)> = unsafe {
+            crate::hal::arch::x86::mem::mmu::hwpt::query_user_page(
+                root as u64,
+                vaddr.into_raw_value(),
+            )
+        };
+        if hardware != page {
+            let reason: &str = "hardware and kernel page tables disagree";
+            error!("{reason} (vaddr={vaddr:?}, page={page:?}, hardware={hardware:?})");
+            return Err(Error::new(ErrorCode::InvalidArgument, reason));
+        }
+    }
+
+    Ok(page)
+}
+
+///
+/// # Description
+///
 /// Attaches an MMIO region to the running process of a process manager, detaches it, and checks
-/// that user mode can access the region while it is attached but not once it is detached. The
-/// kernel must keep its own mapping of the region, and the region must return to the allocator.
+/// that the region is mapped at the base of the MMIO window of the process while it is attached,
+/// but not once it is detached. User mode must never access the region at its kernel address,
+/// where the kernel keeps its own mapping of the region, and the region must return to the
+/// allocator.
 ///
 /// # Parameters
 ///
@@ -3779,9 +3832,9 @@ fn kernel_page_user_access(vmem: &Vmem, vaddr: PageAligned<VirtualAddress>) -> O
 ///
 /// # Returns
 ///
-/// `true` if detaching the region revokes user access to it, otherwise `false`.
+/// `true` if the region is mapped in the MMIO window only while it is attached, otherwise `false`.
 ///
-fn check_mmio_detach_revokes_user_access(pm: &mut ProcessManager, teardown: bool) -> bool {
+fn check_mmio_detach_unmaps_region(pm: &mut ProcessManager, teardown: bool) -> bool {
     let pid: ProcessIdentifier = pm.get_running().state().pid();
     // SAFETY: the HAL is initialized, and tests run on one core with interrupts disabled.
     let region: IoMemoryRegion = match unsafe { Hal::get_mut() }
@@ -3794,13 +3847,29 @@ fn check_mmio_detach_revokes_user_access(pm: &mut ProcessManager, teardown: bool
             return false;
         },
     };
-    let vaddr: PageAligned<VirtualAddress> = region.base();
+    let base: PageAligned<VirtualAddress> = region.base();
+    let expected: (usize, bool) = (base.into_raw_value(), region.perm().is_writable());
     if let Err(error) = pm.mmio_alloc(pid, region) {
         error!("failed to attach test mmio region (error={error:?})");
         return false;
     }
-    if kernel_page_user_access(pm.get_running().state().vmem(), vaddr) != Some(true) {
-        error!("attached mmio region is not accessible from user mode (teardown={teardown})");
+    let vaddr: PageAligned<VirtualAddress> = match pm.mmio_info(pid, TEST_MMIO_TAG) {
+        Ok((vaddr, _, _)) if vaddr.into_raw_value() == USER_MMIO_BASE_RAW => vaddr,
+        info => {
+            error!("attached mmio region is not at the base of the mmio window (info={info:?})");
+            return false;
+        },
+    };
+    let vmem: &Vmem = pm.get_running().state().vmem();
+    match mmio_window_page(vmem, vaddr) {
+        Ok(Some(page)) if page == expected => {},
+        page => {
+            error!("attached mmio region is not mapped as expected (page={page:?})");
+            return false;
+        },
+    }
+    if kernel_page_user_access(vmem, base) != Some(false) {
+        error!("attached mmio region is accessible from user mode at its kernel address");
         return false;
     }
 
@@ -3811,8 +3880,8 @@ fn check_mmio_detach_revokes_user_access(pm: &mut ProcessManager, teardown: bool
         return false;
     }
 
-    if kernel_page_user_access(pm.get_running().state().vmem(), vaddr) != Some(false) {
-        error!("detached mmio region is still accessible from user mode (teardown={teardown})");
+    if !matches!(mmio_window_page(pm.get_running().state().vmem(), vaddr), Ok(None)) {
+        error!("detached mmio region is still mapped (teardown={teardown})");
         return false;
     }
     // SAFETY: the HAL is initialized, and tests run on one core with interrupts disabled.
@@ -3830,54 +3899,45 @@ fn check_mmio_detach_revokes_user_access(pm: &mut ProcessManager, teardown: bool
 ///
 /// # Description
 ///
-/// Verifies that detaching an MMIO region from a process revokes user access to the region, both
-/// when the process frees the region and when the process is torn down. Otherwise, the process
-/// could keep accessing the region after the allocator hands it out again.
+/// Verifies that an MMIO region is mapped only into the MMIO window of the process that attaches
+/// it, and that detaching the region unmaps it, both when the process frees the region and when
+/// the process is torn down. Otherwise, the process could keep accessing the region after the
+/// allocator hands it out again.
 ///
 /// # Returns
 ///
-/// `true` if both ways of detaching the region revoke user access to it, otherwise `false`.
+/// `true` if both ways of detaching the region unmap it, otherwise `false`.
 ///
-fn test_mmio_detach_revokes_user_access() -> bool {
+fn test_mmio_detach_unmaps_region() -> bool {
     let Some(mut pm) = new_user_process_manager() else {
         return false;
     };
-    check_mmio_detach_revokes_user_access(&mut pm, false)
-        && check_mmio_detach_revokes_user_access(&mut pm, true)
+    check_mmio_detach_unmaps_region(&mut pm, false)
+        && check_mmio_detach_unmaps_region(&mut pm, true)
 }
 
-/// Number of pages in the region that `test_mmio_alloc_failure_revokes_user_access()` attaches:
-/// the microvm control-register page, the pvclock page, and a page that fails to be exposed.
+/// Number of pages in the region that `test_mmio_alloc_failure_unmaps_region()` attaches.
 const TEST_MMIO_FAILURE_NPAGES: usize = 3;
 
-/// Index of the page of the region that `test_mmio_alloc_failure_revokes_user_access()` fails to
-/// expose. The pages before it are the microvm control-register page and the pvclock page.
+/// Number of pages of the region that `test_mmio_alloc_failure_unmaps_region()` maps before the
+/// failure that it injects.
 const TEST_MMIO_FAILURE_PAGE: usize = 2;
-
-// The first two pages of the region that `test_mmio_alloc_failure_revokes_user_access()` attaches
-// are the microvm control-register page and the pvclock page, so they must be adjacent.
-::static_assert::assert_eq!(
-    ::config::microvm::DEFAULT_PVCLOCK_PAGE
-        == ::config::microvm::DEFAULT_MICROVM_CTRL_BASE + ::arch::mem::PAGE_SIZE
-);
 
 ///
 /// # Description
 ///
-/// Verifies that a failure to expose a page in the middle of attaching an MMIO region to a process
-/// revokes user access to the pages of the region that were exposed before the failure. The region
-/// must not be attached to the process, and it must return to the allocator.
+/// Verifies that a failure to map an MMIO region midway while attaching it to a process unmaps the
+/// pages of the region that were mapped before the failure. The region must not be attached to the
+/// process, and it must return to the allocator.
 ///
-/// The region starts with the microvm control-register page and the pvclock page, which the kernel
-/// maps read-only at boot, and the failure hits the next page. The failure is injected after the
-/// validation pass of the two-pass mode, so that it hits the pass that changes the page tables in
-/// both modes of `mmio_alloc()`.
+/// The failure is injected once the first pages of the region are mapped, as if mapping the region
+/// failed without rolling these pages back, which [`Vmem::map_mmio`] otherwise does.
 ///
 /// # Returns
 ///
-/// `true` if the failed attach leaves no page of the region user-accessible, otherwise `false`.
+/// `true` if the failed attach leaves no page of the region mapped, otherwise `false`.
 ///
-fn test_mmio_alloc_failure_revokes_user_access() -> bool {
+fn test_mmio_alloc_failure_unmaps_region() -> bool {
     const INJECTED_ERROR: ErrorCode = ErrorCode::OutOfMemory;
 
     let Some(mut pm) = new_user_process_manager() else {
@@ -3885,6 +3945,7 @@ fn test_mmio_alloc_failure_revokes_user_access() -> bool {
     };
 
     // Register the region in a local allocator, so that the platform regions are left untouched.
+    // The pages of the region are never accessed.
     let tag: MmioTag = MmioTag::from_name("mmiofail");
     let mut ioaddresses: IoMemoryAllocator = IoMemoryAllocator::new();
     let registered: Result<(), Error> = PageAligned::from_address(VirtualAddress::new(
@@ -3911,62 +3972,57 @@ fn test_mmio_alloc_failure_revokes_user_access() -> bool {
             return false;
         },
     };
-    let pages: PageRange = match PageRange::new(region.base(), region.size()) {
-        Ok(pages) => pages,
-        Err(error) => {
-            error!("failed to walk test mmio region (error={error:?})");
-            return false;
-        },
-    };
-    let Some(failing): Option<PageAligned<VirtualAddress>> =
-        pages.clone().nth(TEST_MMIO_FAILURE_PAGE)
-    else {
-        error!("test mmio region is too small (pages={pages:?})");
-        return false;
-    };
-    let exposed: Take<PageRange> = pages.clone().take(TEST_MMIO_FAILURE_PAGE);
 
-    // Inject a failure on the failing page, once the pages before it are exposed, and record
-    // whether they are exposed by then, so that the checks below are meaningful. The validation
-    // pass of the two-pass mode accepts the failing page without touching the page tables.
-    let mut injected: bool = false;
-    let mut exposed_before_failure: bool = false;
+    // Map the first pages of the region, and then inject a failure. Record where the region is
+    // mapped, and whether these pages are mapped by then, so that the checks below are meaningful.
+    let mut mapped: Option<PageAligned<VirtualAddress>> = None;
+    let mut mapped_before_failure: bool = false;
     let result: Result<(), Error> = ProcessManager::attach_mmio(
         pm.get_running_mut().state_mut(),
         region,
         |vmem: &mut Vmem,
          vaddr: PageAligned<VirtualAddress>,
+         frame: FrameAddress,
+         _npages: usize,
          perm: AccessPermission,
-         dry_run: bool|
+         cache_policy: MmioCachePolicy|
          -> Result<(), Error> {
-            if vaddr != failing {
-                return vmem.kctrl(vaddr, perm, dry_run);
-            }
-            if dry_run {
-                return Ok(());
-            }
-            injected = true;
-            exposed_before_failure = exposed.clone().all(|page: PageAligned<VirtualAddress>| {
-                kernel_page_user_access(vmem, page) == Some(true)
-            });
-            Err(Error::new(INJECTED_ERROR, "injected mmio page failure"))
+            vmem.map_mmio(vaddr, frame, TEST_MMIO_FAILURE_PAGE, perm, cache_policy)?;
+            mapped = Some(vaddr);
+            mapped_before_failure =
+                PageRange::new(vaddr, TEST_MMIO_FAILURE_PAGE * ::arch::mem::PAGE_SIZE).is_ok_and(
+                    |mut pages: PageRange| {
+                        pages.all(|page: PageAligned<VirtualAddress>| {
+                            matches!(mmio_window_page(vmem, page), Ok(Some(_)))
+                        })
+                    },
+                );
+            Err(Error::new(INJECTED_ERROR, "injected mmio mapping failure"))
         },
     );
 
-    match result {
-        Err(error) if injected && error.code == INJECTED_ERROR => {},
-        result => {
+    let vaddr: PageAligned<VirtualAddress> = match (result, mapped) {
+        (Err(error), Some(vaddr)) if error.code == INJECTED_ERROR => vaddr,
+        (result, _) => {
             error!("attach did not report the injected failure (result={result:?})");
             return false;
         },
-    }
-    if !exposed_before_failure {
-        error!("pages before the failing page were not exposed");
+    };
+    if !mapped_before_failure {
+        error!("pages before the failure were not mapped");
         return false;
     }
-    for vaddr in exposed {
-        if kernel_page_user_access(pm.get_running().state().vmem(), vaddr) != Some(false) {
-            error!("mmio page is still accessible from user mode (vaddr={vaddr:?})");
+    let pages: PageRange =
+        match PageRange::new(vaddr, TEST_MMIO_FAILURE_NPAGES * ::arch::mem::PAGE_SIZE) {
+            Ok(pages) => pages,
+            Err(error) => {
+                error!("failed to walk test mmio region (error={error:?})");
+                return false;
+            },
+        };
+    for page in pages {
+        if !matches!(mmio_window_page(pm.get_running().state().vmem(), page), Ok(None)) {
+            error!("mmio page is still mapped (vaddr={page:?})");
             return false;
         }
     }
@@ -3975,6 +4031,125 @@ fn test_mmio_alloc_failure_revokes_user_access() -> bool {
         return false;
     }
     if let Err(error) = ioaddresses.allocate(tag) {
+        error!("mmio region did not return to the allocator (error={error:?})");
+        return false;
+    }
+
+    true
+}
+
+///
+/// # Description
+///
+/// Attaches an MMIO region that a local allocator holds to the running process of a process
+/// manager.
+///
+/// # Parameters
+///
+/// - `pm`: Process manager whose running process attaches the region.
+/// - `ioaddresses`: Allocator that holds the region.
+/// - `tag`: Tag of the region.
+///
+/// # Returns
+///
+/// Upon success, the address where the region is mapped in the MMIO window of the process is
+/// returned. Upon failure, an error is returned instead.
+///
+fn attach_test_mmio(
+    pm: &mut ProcessManager,
+    ioaddresses: &mut IoMemoryAllocator,
+    tag: MmioTag,
+) -> Result<usize, Error> {
+    let pid: ProcessIdentifier = pm.get_running().state().pid();
+    pm.mmio_alloc(pid, ioaddresses.allocate(tag)?)?;
+    Ok(pm.mmio_info(pid, tag)?.0.into_raw_value())
+}
+
+///
+/// # Description
+///
+/// Verifies that the MMIO regions that a process attaches are mapped at the first range of its MMIO
+/// window that is free and large enough, and that a region that is larger than the window is not
+/// attached.
+///
+/// # Returns
+///
+/// `true` if the regions are placed as expected, otherwise `false`.
+///
+fn test_mmio_window_first_fit() -> bool {
+    const PAGE_SIZE: usize = ::arch::mem::PAGE_SIZE;
+
+    let Some(mut pm) = new_user_process_manager() else {
+        return false;
+    };
+    let pid: ProcessIdentifier = pm.get_running().state().pid();
+
+    // Register the regions in a local allocator, so that the platform regions are left untouched.
+    // The pages of the regions are never accessed.
+    let small: MmioTag = MmioTag::from_name("mmiofit1");
+    let other: MmioTag = MmioTag::from_name("mmiofit2");
+    let double: MmioTag = MmioTag::from_name("mmiofit3");
+    let huge: MmioTag = MmioTag::from_name("mmiohuge");
+    let mut ioaddresses: IoMemoryAllocator = IoMemoryAllocator::new();
+    for (tag, base, size) in [
+        (small, 0, PAGE_SIZE),
+        (other, PAGE_SIZE, PAGE_SIZE),
+        (double, 2 * PAGE_SIZE, 2 * PAGE_SIZE),
+        (huge, 4 * PAGE_SIZE, USER_MMIO_SIZE + PAGE_SIZE),
+    ] {
+        let registered: Result<(), Error> = PageAligned::from_raw_value(base)
+            .and_then(|base: PageAligned<VirtualAddress>| {
+                TruncatedMemoryRegion::new_mmio(
+                    "mmio-first-fit-test",
+                    base,
+                    size,
+                    AccessPermission::RDONLY,
+                    MmioCachePolicy::UNCACHEABLE,
+                )
+            })
+            .and_then(|region: TruncatedMemoryRegion<VirtualAddress>| {
+                ioaddresses.register(tag, region)
+            });
+        if let Err(error) = registered {
+            error!("failed to register test mmio region (tag={tag:?}, error={error:?})");
+            return false;
+        }
+    }
+
+    // Attach `small` and `other`, free `small`, and attach `double`, which does not fit in the page
+    // that `small` left, and `small` again, which does.
+    for (tag, offset) in [(small, 0), (other, PAGE_SIZE)] {
+        match attach_test_mmio(&mut pm, &mut ioaddresses, tag) {
+            Ok(vaddr) if vaddr == USER_MMIO_BASE_RAW + offset => {},
+            result => {
+                error!("unexpected placement of {tag:?} (result={result:?})");
+                return false;
+            },
+        }
+    }
+    if let Err(error) = pm.mmio_free(pid, small) {
+        error!("failed to free test mmio region (error={error:?})");
+        return false;
+    }
+    for (tag, offset) in [(double, 2 * PAGE_SIZE), (small, 0)] {
+        match attach_test_mmio(&mut pm, &mut ioaddresses, tag) {
+            Ok(vaddr) if vaddr == USER_MMIO_BASE_RAW + offset => {},
+            result => {
+                error!("unexpected placement of {tag:?} (result={result:?})");
+                return false;
+            },
+        }
+    }
+
+    // A region that is larger than the window is not attached, and returns to the allocator.
+    match attach_test_mmio(&mut pm, &mut ioaddresses, huge) {
+        Err(error) if error.code == ErrorCode::OutOfMemory => {},
+        result => {
+            error!("a region larger than the mmio window was attached (result={result:?})");
+            return false;
+        },
+    }
+    if let Err(error) = ioaddresses.allocate(huge) {
         error!("mmio region did not return to the allocator (error={error:?})");
         return false;
     }
@@ -4178,8 +4353,9 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_capctl_allows_release_from_user_process);
     passed &= run_test!(test_host_signal_reaches_initial_process);
     passed &= run_test!(test_signal_termination_status_of_spawned_program);
-    passed &= run_test!(test_mmio_detach_revokes_user_access);
-    passed &= run_test!(test_mmio_alloc_failure_revokes_user_access);
+    passed &= run_test!(test_mmio_detach_unmaps_region);
+    passed &= run_test!(test_mmio_alloc_failure_unmaps_region);
+    passed &= run_test!(test_mmio_window_first_fit);
     passed &= run_test!(test_add_children_cpu_time);
     passed &= run_test!(test_termination_record_carries_children_cpu_time);
     passed &= super::delivery::test();
