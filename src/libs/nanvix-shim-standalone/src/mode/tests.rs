@@ -3,6 +3,7 @@
 
 use super::{
     binary_directory,
+    delivered_signal,
     exit_request,
     http_request,
     kill_exit_status,
@@ -15,6 +16,7 @@ use super::{
     NanvixProcess,
     NanvixRuntimeConfig,
     PreparedSandbox,
+    RequestEnd,
     SandboxConfig,
     StandaloneRuntime,
     WorkloadRuntime,
@@ -464,9 +466,44 @@ fn exit_state_completes_once_no_kill_is_in_flight() {
 
     exit_state.send_modify(|state: &mut ExitState| {
         state.kill_started();
-        state.kill_ended(Some(0));
+        state.kill_ended(RequestEnd::ExitStatus(0));
     });
     assert_eq!(exit_rx.borrow().exit_status(), Some(UNKNOWN_EXIT_STATUS));
+}
+
+/// A KILL reply that nanvixd accepts without an exit code reports that the guest acknowledged the
+/// signal of the request. A reply with an exit code, or that is rejected, does not.
+#[test]
+fn delivered_signal_requires_accepted_reply_without_exit_code() {
+    assert!(delivered_signal(&reply(OK, "{}")));
+    for reply in [
+        reply(OK, r#"{"exit_code":143}"#),
+        reply(OK, "exited"),
+        reply(REJECTED, REJECTED_BODY),
+        String::new(),
+    ] {
+        assert!(!delivered_signal(&reply), "{reply:?}");
+    }
+}
+
+/// `kill()` succeeds once nanvixd replies that the guest acknowledged the signal, which neither
+/// completes nor loses the exit status: the WAIT request of `start()` then gets the exit status
+/// that the guest chose.
+#[tokio::test]
+async fn delivered_kill_waits_for_exit_status_of_guest() {
+    let nanvixd: FakeNanvixd = FakeNanvixd::new().await;
+    let (runtime, collector) = start_workload(&nanvixd).await;
+
+    let ((exit_status, _), ()) = tokio::join!(runtime.wait(), async {
+        let (killed, ()) = tokio::join!(runtime.kill(SIGTERM), async {
+            send_reply(nanvixd.accept("KILL").await, OK, "{}").await;
+        });
+        killed.expect("kill() failed");
+        let state: WorkloadState = runtime.state().await.expect("failed to get the state");
+        assert!(matches!(state, WorkloadState::Running { .. }), "{state:?}");
+        reply_exit_status(collector, 42).await;
+    });
+    assert_eq!(exit_status, 42);
 }
 
 /// Starts a process that runs until its standard input is closed, as a stand-in for nanvixd. It

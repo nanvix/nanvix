@@ -20,6 +20,7 @@ ALL_GUEST_TESTS := \
 	test-rust-mmio-fault \
 	test-rust-mmio-revoke \
 	test-rust-sigsegv \
+	test-rust-sigterm \
 	test-rust-linux-app \
 	test-rust-arch \
 	test-rust-vfs-test \

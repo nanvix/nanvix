@@ -254,9 +254,11 @@ wait_in_flight = true
 # KILL Tests
 #===================================================================================================
 
-# Each test stops echo, which keeps waiting for more input once it echoed its input, with a KILL
-# request naming kill_signal, while a WAIT request waits for it, as the containerd shim does: both
-# must report 128 + the signal at once.
+# Each test stops a program that keeps waiting for input once it wrote its output with a KILL
+# request naming kill_signal, while a WAIT request waits for it, as the containerd shim does. nanvixd
+# stops the program at once for SIGKILL, and delivers any other signal to it: the runner then gives
+# the program a grace period to exit, and stops it with SIGKILL afterwards. Both requests must report
+# the same exit status: 128 + the signal that terminated the program, or the status that it chose.
 
 [[tests]]
 build_modes = ["debug", "release"]
@@ -276,6 +278,27 @@ program = "./bin/echo-rust-nostd.initrd"
 input = "hello world!\n"
 expected_output = "hello world!"
 kill_signal = 9
+expected_exit_code = 137
+
+# A program that handles SIGTERM exits with the status that it chooses.
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "http"
+name = "http/kill-SIGTERM-handled"
+program = "./bin/test-rust-sigterm.initrd"
+expected_output = "ready"
+kill_signal = 15
+expected_exit_code = 42
+
+# A program that ignores SIGTERM is stopped with SIGKILL once its grace period expires.
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "http"
+name = "http/kill-SIGTERM-ignored"
+program = "./bin/test-rust-sigterm.initrd"
+program_args = "ignore"
+expected_output = "ready"
+kill_signal = 15
 expected_exit_code = 137
 
 #===================================================================================================

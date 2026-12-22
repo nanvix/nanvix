@@ -83,7 +83,8 @@ const DROP_KILL_TIMEOUT: Duration = Duration::from_secs(10);
 enum ExitCodeRequest {
     /// WAIT request, which waits for the User VM to exit.
     Wait,
-    /// KILL request, which terminates the User VM, naming a signal, if any.
+    /// KILL request, naming a signal, if any, which terminates the User VM for `SIGKILL` or no
+    /// signal, and which the Nanvix Daemon delivers to the workload otherwise.
     Kill(Option<u32>),
 }
 
@@ -352,27 +353,30 @@ impl UserVm {
     /// # Description
     ///
     /// Sends a WAIT or KILL request for the User VM to the Nanvix Daemon, which replies with the
-    /// exit code of the User VM once it exits, and waits for the cleanup delay to elapse.
+    /// exit code of the User VM once it exits, and waits for the cleanup delay to elapse. The Nanvix
+    /// Daemon delivers the signal of a KILL request that names neither `SIGKILL` nor no signal to
+    /// the workload instead, and replies once the workload acknowledges it, without an exit code.
     ///
     /// # Parameters
     ///
     /// - `request_url`: Endpoint used to reach the Nanvix Daemon.
     /// - `user_vm_id`: Identifier of the User VM.
     /// - `request`: Request to send: a WAIT request waits for the User VM to exit, and a KILL
-    ///   request terminates it.
+    ///   request terminates it, or delivers its signal.
     /// - `cleanup_delay`: Time to wait after the User VM exits.
     ///
     /// # Return Value
     ///
-    /// Returns the exit code reported by the User VM on success; returns an error if the request
-    /// or response handling fails.
+    /// Returns the exit code reported by the User VM on success, or `None` for a KILL request whose
+    /// signal the workload acknowledged; returns an error if the request or response handling
+    /// fails.
     ///
     async fn request_exit_code(
         request_url: String,
         user_vm_id: UserVmIdentifier,
         request: ExitCodeRequest,
         cleanup_delay: Duration,
-    ) -> Result<i32> {
+    ) -> Result<Option<i32>> {
         let message_type: MessageType = match request {
             ExitCodeRequest::Wait => MessageType::Wait,
             ExitCodeRequest::Kill(_) => MessageType::Kill,
@@ -414,12 +418,12 @@ impl UserVm {
         };
 
         let status: StatusCode = http_response.status();
-        let exit_code: i32 = if status.is_success() {
-            let parsed: ::reqwest::Result<i32> = match request {
+        let exit_code: Option<i32> = if status.is_success() {
+            let parsed: ::reqwest::Result<Option<i32>> = match request {
                 ExitCodeRequest::Wait => http_response
                     .json::<WaitResponse>()
                     .await
-                    .map(|response| response.exit_code),
+                    .map(|response| Some(response.exit_code)),
                 ExitCodeRequest::Kill(_) => http_response
                     .json::<KillResponse>()
                     .await
@@ -446,14 +450,20 @@ impl UserVm {
             return Err(::anyhow::anyhow!(reason));
         };
 
-        if exit_code != 0 {
-            debug!(
-                "request_exit_code(): nanvixd reported non-zero exit code (user_vm_id={}, \
-                 exit_code={})",
-                user_vm_id, exit_code
-            );
-        } else {
-            debug!("request_exit_code(): uservm {} exited", user_vm_id);
+        match exit_code {
+            Some(0) => debug!("request_exit_code(): uservm {} exited", user_vm_id),
+            Some(exit_code) => {
+                debug!(
+                    "request_exit_code(): nanvixd reported non-zero exit code (user_vm_id={}, \
+                     exit_code={})",
+                    user_vm_id, exit_code
+                );
+            },
+            None => {
+                // The User VM still runs, so it leaves nothing to clean up yet.
+                debug!("request_exit_code(): uservm {} acknowledged the signal", user_vm_id);
+                return Ok(None);
+            },
         }
 
         sleep(cleanup_delay).await;
@@ -464,12 +474,37 @@ impl UserVm {
     ///
     /// # Description
     ///
+    /// Requires the exit code that the reply to a WAIT or KILL request must carry.
+    ///
+    /// # Parameters
+    ///
+    /// - `exit_code`: Exit code of the reply, if any.
+    /// - `user_vm_id`: Identifier of the User VM.
+    ///
+    /// # Return Value
+    ///
+    /// Returns the exit code; returns an error if the reply carries none.
+    ///
+    fn require_exit_code(exit_code: Option<i32>, user_vm_id: UserVmIdentifier) -> Result<i32> {
+        exit_code.ok_or_else(|| {
+            let reason: String =
+                format!("nanvixd replied without an exit code (user_vm_id={user_vm_id})");
+            error!("require_exit_code(): {reason}");
+            ::anyhow::anyhow!(reason)
+        })
+    }
+
+    ///
+    /// # Description
+    ///
     /// Terminates the User VM with a KILL request, and returns the exit code reported by the
     /// workload. The User VM is then not terminated again when dropped.
     ///
     /// # Parameters
     ///
-    /// - `signal`: Signal that the KILL request names, if any.
+    /// - `signal`: Signal that the KILL request names, if any: `SIGKILL`, or none, as the Nanvix
+    ///   Daemon delivers any other signal to the workload without terminating it (see
+    ///   [`Self::signal`]).
     ///
     /// # Return Value
     ///
@@ -480,10 +515,32 @@ impl UserVm {
         let request_url: String = self.request_url.clone();
         let user_vm_id: UserVmIdentifier = self.user_vm_id;
         let request: ExitCodeRequest = ExitCodeRequest::Kill(signal);
-        let exit_code: i32 =
+        let exit_code: Option<i32> =
             Self::request_exit_code(request_url, user_vm_id, request, self.cleanup_delay()).await?;
+        let exit_code: i32 = Self::require_exit_code(exit_code, user_vm_id)?;
         self.terminated = true;
         Ok(exit_code)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Delivers a signal to the workload with a KILL request, which the Nanvix Daemon delivers
+    /// without terminating the User VM, unless the signal is `SIGKILL`.
+    ///
+    /// # Parameters
+    ///
+    /// - `signal`: Signal to deliver.
+    ///
+    /// # Return Value
+    ///
+    /// Returns `None` once the workload acknowledged the signal, or the exit code of the User VM if
+    /// it already exited; returns an error if the request fails.
+    ///
+    pub async fn signal(&mut self, signal: u32) -> Result<Option<i32>> {
+        let request_url: String = self.request_url.clone();
+        let request: ExitCodeRequest = ExitCodeRequest::Kill(Some(signal));
+        Self::request_exit_code(request_url, self.user_vm_id, request, self.cleanup_delay()).await
     }
 
     ///
@@ -503,8 +560,9 @@ impl UserVm {
         let request_url: String = self.request_url.clone();
         let user_vm_id: UserVmIdentifier = self.user_vm_id;
         let request: ExitCodeRequest = ExitCodeRequest::Wait;
-        let exit_code: i32 =
+        let exit_code: Option<i32> =
             Self::request_exit_code(request_url, user_vm_id, request, self.cleanup_delay()).await?;
+        let exit_code: i32 = Self::require_exit_code(exit_code, user_vm_id)?;
         self.terminated = true;
         Ok(exit_code)
     }
@@ -525,12 +583,19 @@ impl UserVm {
     /// VM, or an error if the request fails.
     ///
     pub fn spawn_wait(&self) -> JoinHandle<Result<i32>> {
-        ::tokio::spawn(Self::request_exit_code(
-            self.request_url.clone(),
-            self.user_vm_id,
-            ExitCodeRequest::Wait,
-            self.cleanup_delay(),
-        ))
+        let request_url: String = self.request_url.clone();
+        let user_vm_id: UserVmIdentifier = self.user_vm_id;
+        let cleanup_delay: Duration = self.cleanup_delay();
+        ::tokio::spawn(async move {
+            let exit_code: Option<i32> = Self::request_exit_code(
+                request_url,
+                user_vm_id,
+                ExitCodeRequest::Wait,
+                cleanup_delay,
+            )
+            .await?;
+            Self::require_exit_code(exit_code, user_vm_id)
+        })
     }
 
     ///
@@ -576,7 +641,7 @@ impl UserVm {
         )
         .await
         {
-            Ok(result) => result,
+            Ok(result) => Self::require_exit_code(result?, user_vm_id),
             Err(_elapsed) => {
                 let reason: String = format!(
                     "nanvixd did not reply to the KILL request in time (user_vm_id={user_vm_id}, \

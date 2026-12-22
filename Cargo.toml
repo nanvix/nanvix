@@ -153,6 +153,7 @@ members = [
         "src/tests/integration/test-rust-mmio-fault",
         "src/tests/integration/test-rust-mmio-revoke",
         "src/tests/integration/test-rust-sigsegv",
+        "src/tests/integration/test-rust-sigterm",
         "src/tests/integration/test-rust-testd",
         "src/tests/integration/test-rust-thread",
         "src/tests/integration/test-rust-vfs-test",

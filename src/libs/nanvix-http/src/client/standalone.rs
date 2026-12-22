@@ -6,9 +6,10 @@
 //! In standalone mode, the HTTP client directly drives User VM instances without going through a
 //! sandbox cache, system VM, control-plane, or gateway. Each NEW request spawns a VM with IKC-based
 //! I/O channels, which a task of its own supervises until the VM exits. A WAIT request waits for the
-//! VM to exit and returns its exit code. A KILL request stops the VM at once, waits for it to exit,
-//! releases its gateway endpoint, and returns its exit code. Guest stdout data is exposed via the
-//! I/O channels for gateway stream support.
+//! VM to exit and returns its exit code. A KILL request that names `SIGKILL`, or no signal, stops
+//! the VM at once, waits for it to exit, releases its gateway endpoint, and returns its exit code. A
+//! KILL request that names any other signal delivers it to the guest, and returns once the guest
+//! acknowledges it. Guest stdout data is exposed via the I/O channels for gateway stream support.
 
 //==================================================================================================
 // Imports
@@ -80,6 +81,7 @@ use ::tokio::{
 };
 use ::user_vm_api::UserVmIdentifier;
 use ::uservm::standalone::{
+    SignalAcknowledgment,
     StandaloneVmController,
     StandaloneVmHandle,
     StandaloneVmIo,
@@ -106,6 +108,10 @@ const KILLED_EXIT_CODE_BASE: i32 = 128;
 /// it to: its supervisor then aborts it, and the KILL requests for it fail.
 const KILL_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Time that the guest of a VM has to acknowledge the signal of a KILL request that it delivers:
+/// the KILL request fails afterwards.
+const KILL_SIGNAL_TIMEOUT: Duration = Duration::from_secs(10);
+
 //==================================================================================================
 // Structures
 //==================================================================================================
@@ -122,7 +128,7 @@ const KILL_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 struct StandaloneVm {
     /// Identifier of the VM, as the NEW request that started it returned it.
     id: UserVmIdentifier,
-    /// Aborts the VM.
+    /// Aborts the VM, and delivers signals to its guest.
     controller: StandaloneVmController,
     /// Asks the supervisor to stop the VM, with the exit code to report for it.
     kills: mpsc::Sender<i32>,
@@ -157,8 +163,8 @@ struct VmExit {
 /// The gateway endpoint outlives the guest, so that a consumer that connects once the guest exited
 /// still gets the output of the guest. Releasing it while the guest runs would drop the output
 /// channel of the guest, which fails the guest's write() calls (see
-/// `uservm::standalone::handle_write_request`). It is released once a KILL request completes, once a
-/// NEW request replaces the VM, or once the daemon shuts down.
+/// `uservm::standalone::handle_write_request`). It is released once a KILL request that stops the VM,
+/// or finds it exited, completes, once a NEW request replaces the VM, or once the daemon shuts down.
 ///
 struct Gateway {
     /// Task bridging the cross-platform gateway endpoint with the
@@ -595,7 +601,7 @@ impl super::HttpClient {
         state: Arc<StandaloneState>,
         message: &message::Wait,
     ) -> Result<message::WaitResponse> {
-        let (exit_code, _) = Self::vm_of(&state, message.user_vm_id).await?;
+        let (exit_code, _, _) = Self::vm_of(&state, message.user_vm_id).await?;
         let exit_code: i32 = Self::wait_for_exit(exit_code).await?.code;
         debug!("serve_wait(): VM exited (exit_code={exit_code})");
         Ok(message::WaitResponse { exit_code })
@@ -604,16 +610,19 @@ impl super::HttpClient {
     ///
     /// # Description
     ///
-    /// Handles a KILL request by stopping the VM at once, through the shutdown path of its
-    /// orchestrator, whatever the signal that the request names. The request then waits for the VM
-    /// to exit, and releases its gateway endpoint, which removes its gateway socket before the exit
-    /// code is returned.
+    /// Handles a KILL request. A request that names `SIGKILL`, or no signal, stops the VM at once,
+    /// through the shutdown path of its orchestrator, waits for the VM to exit, and releases its
+    /// gateway endpoint, which removes its gateway socket before the exit code is returned. A
+    /// request that names any other signal delivers it to the initial process of the guest, which
+    /// may handle it, and returns once the guest acknowledges it, without an exit code: the guest
+    /// keeps running, and so does its gateway endpoint.
     ///
     /// A VM that a KILL request stops exits with 128 + the signal of the request, which every
-    /// request that waits for the VM gets. A VM that already exited keeps its own exit code. A VM
-    /// that does not stop in time is aborted (see [`report_exit_code`]), and KILL requests for it
-    /// fail. The exit code of the VM is kept, so that later WAIT and KILL requests get it as well,
-    /// until a NEW request replaces the VM.
+    /// request that waits for the VM gets. A VM that already exited keeps its own exit code, and a
+    /// KILL request for it returns that code and releases its gateway endpoint, whatever its signal.
+    /// A VM that does not stop in time is aborted (see [`report_exit_code`]), and KILL requests for
+    /// it fail. The exit code of the VM is kept, so that later WAIT and KILL requests get it as
+    /// well, until a NEW request replaces the VM.
     ///
     /// # Parameters
     ///
@@ -622,9 +631,11 @@ impl super::HttpClient {
     ///
     /// # Returns
     ///
-    /// On success, returns the VM's exit code. On failure, returns an error if the signal is not
-    /// valid, if no VM was started, if the identifier is not the one of the VM, if the supervisor
-    /// of the VM stopped without reporting its exit code, or if the VM did not stop in time.
+    /// On success, returns the VM's exit code, or no exit code once the guest acknowledged a
+    /// delivered signal. On failure, returns an error if the signal is not valid, if no VM was
+    /// started, if the identifier is not the one of the VM, if the supervisor of the VM stopped
+    /// without reporting its exit code, if the VM did not stop in time, or if the guest failed to
+    /// deliver the signal or did not acknowledge it in time.
     ///
     pub(super) async fn serve_kill(
         state: Arc<StandaloneState>,
@@ -632,9 +643,25 @@ impl super::HttpClient {
     ) -> Result<message::KillResponse> {
         let killed_exit_code: i32 = killed_exit_code(message.signal)
             .ok_or_else(|| anyhow::anyhow!("invalid signal {:?}", message.signal))?;
-        let (exit_code_rx, kills) = Self::vm_of(&state, message.user_vm_id).await?;
-        let exit_code: i32 =
-            Self::kill_vm(exit_code_rx.clone(), kills, killed_exit_code, KILL_STOP_TIMEOUT).await?;
+        let (exit_code_rx, kills, controller) = Self::vm_of(&state, message.user_vm_id).await?;
+        let exit_code: i32 = match message
+            .signal
+            .filter(|signal| *signal != DEFAULT_KILL_SIGNAL)
+        {
+            Some(signal) => {
+                let exited: watch::Receiver<Option<VmExit>> = exit_code_rx.clone();
+                if Self::signal_vm(exited, &controller, signal, KILL_SIGNAL_TIMEOUT).await? {
+                    debug!("serve_kill(): guest acknowledged signal {signal}");
+                    return Ok(message::KillResponse { exit_code: None });
+                }
+                // The VM exited, or exits, as its initial process terminated.
+                Self::exit_within(exit_code_rx.clone(), KILL_STOP_TIMEOUT).await?
+            },
+            None => {
+                Self::kill_vm(exit_code_rx.clone(), kills, killed_exit_code, KILL_STOP_TIMEOUT)
+                    .await?
+            },
+        };
 
         // Release the gateway endpoint of the VM, unless a NEW request replaced the VM meanwhile,
         // which released it.
@@ -647,7 +674,114 @@ impl super::HttpClient {
         drop(guard);
 
         debug!("serve_kill(): VM exited (exit_code={exit_code})");
-        Ok(message::KillResponse { exit_code })
+        Ok(message::KillResponse {
+            exit_code: Some(exit_code),
+        })
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Delivers a signal to the initial process of the guest of a VM that runs, and waits for the
+    /// guest to acknowledge it.
+    ///
+    /// # Parameters
+    ///
+    /// - `exit_code`: Channel through which the supervisor of the VM reports its exit.
+    /// - `controller`: Controller of the VM.
+    /// - `signal`: Signal to deliver.
+    /// - `acknowledgment_timeout`: Maximum time to wait for the acknowledgment of the guest.
+    ///
+    /// # Returns
+    ///
+    /// On success, returns `true` once the guest acknowledged the signal, or `false` if the VM
+    /// exited, or exits, as its initial process terminated, or if the request cannot be sent. On
+    /// failure, returns an error if the guest failed to deliver the signal, or did not acknowledge
+    /// it in time.
+    ///
+    async fn signal_vm(
+        exit_code: watch::Receiver<Option<VmExit>>,
+        controller: &StandaloneVmController,
+        signal: u32,
+        acknowledgment_timeout: Duration,
+    ) -> Result<bool> {
+        if exit_code.borrow().is_some() {
+            return Ok(false);
+        }
+        // The request cannot be sent once the guest stopped. A guest whose input is full does not
+        // read it either: the caller then waits for its exit in vain, and fails.
+        let Some(acknowledged) = controller.deliver_signal(signal) else {
+            return Ok(false);
+        };
+        let acknowledgment: Option<SignalAcknowledgment> =
+            match timeout(acknowledgment_timeout, async {
+                tokio::select! {
+                    // The channel closes without an acknowledgment once the guest stops.
+                    acknowledgment = acknowledged => acknowledgment.ok(),
+                    _ = Self::wait_for_exit(exit_code) => None,
+                }
+            })
+            .await
+            {
+                Ok(acknowledgment) => acknowledgment,
+                Err(_) => {
+                    let reason: String = format!(
+                        "guest did not acknowledge signal {signal} within \
+                         {acknowledgment_timeout:?}"
+                    );
+                    error!("signal_vm(): {reason}");
+                    return Err(anyhow::anyhow!(reason));
+                },
+            };
+        match acknowledgment {
+            Some(SignalAcknowledgment::Delivered) => Ok(true),
+            Some(SignalAcknowledgment::NoInitialProcess) | None => Ok(false),
+            Some(SignalAcknowledgment::Failed(error)) => {
+                let reason: String =
+                    format!("guest failed to deliver signal {signal} (error={error:?})");
+                error!("signal_vm(): {reason}");
+                Err(anyhow::anyhow!(reason))
+            },
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Waits for a VM that exits on its own, without stopping it.
+    ///
+    /// # Parameters
+    ///
+    /// - `exit_code`: Channel through which the supervisor of the VM reports its exit.
+    /// - `exit_timeout`: Maximum time to wait for the VM to exit.
+    ///
+    /// # Returns
+    ///
+    /// On success, returns the exit code of the VM. On failure, returns an error if the supervisor
+    /// of the VM stopped without reporting its exit code, if the VM did not exit in time, or if the
+    /// supervisor aborted it, as for [`Self::kill_vm`].
+    ///
+    async fn exit_within(
+        exit_code: watch::Receiver<Option<VmExit>>,
+        exit_timeout: Duration,
+    ) -> Result<i32> {
+        match timeout(exit_timeout, Self::wait_for_exit(exit_code)).await {
+            Ok(exit) => {
+                let exit: VmExit = exit?;
+                if exit.aborted {
+                    let reason: &str =
+                        "VM did not stop in time after a KILL request, so it was aborted";
+                    error!("exit_within(): {reason}");
+                    return Err(anyhow::anyhow!(reason));
+                }
+                Ok(exit.code)
+            },
+            Err(_) => {
+                let reason: String = format!("VM did not exit within {exit_timeout:?}");
+                error!("exit_within(): {reason}");
+                Err(anyhow::anyhow!(reason))
+            },
+        }
     }
 
     ///
@@ -695,8 +829,8 @@ impl super::HttpClient {
     ///
     /// # Description
     ///
-    /// Returns the channel through which the supervisor of the VM reports its exit code, and the
-    /// queue through which it is asked to stop the VM.
+    /// Returns the channel through which the supervisor of the VM reports its exit code, the queue
+    /// through which it is asked to stop the VM, and the controller of the VM.
     ///
     /// # Parameters
     ///
@@ -705,16 +839,18 @@ impl super::HttpClient {
     ///
     /// # Returns
     ///
-    /// On success, returns the channel and queue of the VM. On failure, returns an error if no VM
-    /// was started, or if `user_vm_id` is not the identifier of the VM, as for a VM that another
-    /// one replaced.
+    /// On success, returns the channel, queue, and controller of the VM. On failure, returns an
+    /// error if no VM was started, or if `user_vm_id` is not the identifier of the VM, as for a VM
+    /// that another one replaced.
     ///
     async fn vm_of(
         state: &StandaloneState,
         user_vm_id: UserVmIdentifier,
-    ) -> Result<(watch::Receiver<Option<VmExit>>, mpsc::Sender<i32>)> {
+    ) -> Result<(watch::Receiver<Option<VmExit>>, mpsc::Sender<i32>, StandaloneVmController)> {
         match state.vm.lock().await.as_ref() {
-            Some(vm) if vm.id == user_vm_id => Ok((vm.exit_code.clone(), vm.kills.clone())),
+            Some(vm) if vm.id == user_vm_id => {
+                Ok((vm.exit_code.clone(), vm.kills.clone(), vm.controller.clone()))
+            },
             _ => {
                 let reason: String = format!("no VM {user_vm_id} in standalone mode");
                 error!("vm_of(): {reason}");

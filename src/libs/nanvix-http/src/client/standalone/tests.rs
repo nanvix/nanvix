@@ -171,7 +171,7 @@ async fn serve_kill_removes_gateway_socket() {
     let kill_response: message::KillResponse = HttpClient::serve_kill(state.clone(), &kill_message)
         .await
         .expect("failed to kill VM");
-    assert_eq!(kill_response.exit_code, -1, "VM without a kernel should fail");
+    assert_eq!(kill_response.exit_code, Some(-1), "VM without a kernel should fail");
     // The reply to the KILL request is built from the returned response, so the socket must
     // be gone by the time the client learns that the VM exited.
     assert!(!gateway_path.exists(), "gateway socket should be removed when KILL completes");
@@ -261,7 +261,7 @@ async fn serve_wait_keeps_vm_until_kill() {
     let kill_response: message::KillResponse = HttpClient::serve_kill(state.clone(), &kill_message)
         .await
         .expect("failed to kill VM");
-    assert_eq!(kill_response.exit_code, -1, "KILL should report the exit code of the VM");
+    assert_eq!(kill_response.exit_code, Some(-1), "KILL should report the exit code of the VM");
     assert!(!gateway_path.exists(), "gateway socket should be removed when KILL completes");
 
     // The exit code is kept once the VM exited.
@@ -269,6 +269,35 @@ async fn serve_wait_keeps_vm_until_kill() {
         .await
         .expect("failed to wait for VM after KILL");
     assert_eq!(wait_response.exit_code, -1, "WAIT after KILL should report the exit code");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_kill_with_signal_reports_exit_code_of_exited_vm() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temporary directory");
+    let gateway_path: PathBuf = tmp_dir.path().join("gateway.sock");
+    let state: Arc<StandaloneState> = failing_vm_state(&tmp_dir, &gateway_path);
+    let new_response: message::NewResponse =
+        HttpClient::serve_new(state.clone(), &missing_program(&tmp_dir))
+            .await
+            .expect("failed to start VM");
+    let wait_message: message::Wait = message::Wait {
+        user_vm_id: new_response.user_vm_id,
+    };
+    HttpClient::serve_wait(state.clone(), &wait_message)
+        .await
+        .expect("failed to wait for VM");
+
+    // A signal no longer reaches the guest of a VM that exited: the KILL request reports the exit
+    // code of the VM, and releases its gateway endpoint, as for SIGKILL.
+    let kill_message: message::Kill = message::Kill {
+        user_vm_id: new_response.user_vm_id,
+        signal: Some(15),
+    };
+    let kill_response: message::KillResponse = HttpClient::serve_kill(state.clone(), &kill_message)
+        .await
+        .expect("failed to kill VM");
+    assert_eq!(kill_response.exit_code, Some(-1), "KILL should report the exit code of the VM");
+    assert!(!gateway_path.exists(), "gateway socket should be removed when KILL completes");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -471,12 +500,15 @@ async fn kill_requests_fail_for_vm_aborted_after_failing_to_stop() {
     assert!(killed.is_err(), "KILL should fail for an aborted VM: {killed:?}");
     // WAIT requests get the exit code of a failed VM.
     let reported: Result<Result<VmExit>, Elapsed> =
-        timeout(10 * FAKE_VM_STOP_TIMEOUT, HttpClient::wait_for_exit(exit_code)).await;
+        timeout(10 * FAKE_VM_STOP_TIMEOUT, HttpClient::wait_for_exit(exit_code.clone())).await;
     let exit: VmExit = reported
         .expect("supervisor should abort the VM")
         .expect("supervisor should report the exit code");
     assert!(exit.aborted, "the supervisor should report that it aborted the VM");
     assert_eq!(exit.code, VM_FAILURE_EXIT_CODE, "an aborted VM should report a failure");
+    // A KILL request whose signal no longer reaches the guest fails as well.
+    let exited: Result<i32> = HttpClient::exit_within(exit_code, FAKE_VM_STOP_TIMEOUT).await;
+    assert!(exited.is_err(), "KILL with a signal should fail for an aborted VM: {exited:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

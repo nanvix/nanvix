@@ -53,6 +53,13 @@ use ::tokio_util::sync::CancellationToken;
 /// after that: far more than nanvixd needs, which stops the workload at once, to absorb slow hosts.
 const KILL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Time that a workload has to exit once it acknowledged the signal of a KILL request, before it is
+/// stopped with `SIGKILL`, as containerd does once the grace period of a stop expires.
+const KILL_GRACE_PERIOD: Duration = Duration::from_secs(5);
+
+/// Number of `SIGKILL`, the only signal of a KILL request that stops a workload at once.
+const SIGKILL: u32 = 9;
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
@@ -226,7 +233,9 @@ pub(crate) async fn test_with_http_executor(
 /// # Description
 ///
 /// Stops a workload with a KILL request, while a WAIT request waits for it, as the containerd shim
-/// does to learn the exit code of the workload.
+/// does to learn the exit code of the workload. The Nanvix Daemon delivers any signal but `SIGKILL`
+/// to the workload, which may handle it, or ignore it: as containerd does, the workload then gets
+/// [`KILL_GRACE_PERIOD`] to exit, after which it is stopped with `SIGKILL`.
 ///
 /// # Parameters
 ///
@@ -235,17 +244,41 @@ pub(crate) async fn test_with_http_executor(
 ///
 /// # Return Value
 ///
-/// Returns the exit code that both requests report; returns an error when a request fails, does
-/// not complete within [`KILL_TIMEOUT`], or when the requests report different exit codes.
+/// Returns the exit code that the workload chose, or that both the last KILL request and the WAIT
+/// request report; returns an error when a request fails, does not complete within
+/// [`KILL_TIMEOUT`], or when the requests report different exit codes.
 ///
 async fn kill_workload(user_vm: &mut UserVm, signal: u32) -> Result<i32> {
     // Dropping the handle would send another KILL request, which may never get a reply either, if
     // a request fails or the run is cancelled: leave the User VM to the Nanvix Daemon, which tears
     // it down when it exits.
     user_vm.disown();
-    let wait_task: JoinHandle<Result<i32>> = user_vm.spawn_wait();
+    let mut wait_task: JoinHandle<Result<i32>> = user_vm.spawn_wait();
+    let mut stop_signal: u32 = signal;
+    if signal != SIGKILL {
+        match timeout(KILL_TIMEOUT, user_vm.signal(signal)).await {
+            Ok(Ok(None)) => {
+                if let Ok(waited) = timeout(KILL_GRACE_PERIOD, &mut wait_task).await {
+                    return waited.map_err(|error| {
+                        ::anyhow::anyhow!("WAIT request failed (signal={signal}, error={error})")
+                    })?;
+                }
+                stop_signal = SIGKILL;
+            },
+            // The workload exited before it got the signal: the next request reports its exit code.
+            Ok(Ok(Some(_))) => {},
+            delivered => {
+                let reason: String = format!(
+                    "KILL request did not deliver the signal within {KILL_TIMEOUT:?} \
+                     (signal={signal}, result={delivered:?})"
+                );
+                error!("kill_workload(): {reason}");
+                return Err(::anyhow::anyhow!(reason));
+            },
+        }
+    }
     let killed: Result<Result<i32>, _> =
-        timeout(KILL_TIMEOUT, user_vm.terminate(Some(signal))).await;
+        timeout(KILL_TIMEOUT, user_vm.terminate(Some(stop_signal))).await;
     let waited: Result<Result<Result<i32>, _>, _> = timeout(KILL_TIMEOUT, wait_task).await;
     match (killed, waited) {
         (Ok(Ok(exit_code)), Ok(Ok(Ok(wait_exit_code)))) if exit_code == wait_exit_code => {
@@ -254,7 +287,7 @@ async fn kill_workload(user_vm: &mut UserVm, signal: u32) -> Result<i32> {
         (killed, waited) => {
             let reason: String = format!(
                 "KILL request did not stop the workload, or the WAIT request did not report the \
-                 same exit code, within {KILL_TIMEOUT:?} (signal={signal}, kill={killed:?}, \
+                 same exit code, within {KILL_TIMEOUT:?} (signal={stop_signal}, kill={killed:?}, \
                  wait={waited:?})"
             );
             error!("kill_workload(): {reason}");

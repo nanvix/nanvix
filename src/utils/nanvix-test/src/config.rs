@@ -581,8 +581,10 @@ pub struct TestCaseConfig {
     pub wait_in_flight: bool,
     /// Number of the signal (e.g., 15 for `SIGTERM`) of a KILL request with which the `http`
     /// executor stops the workload once it produced its expected output, instead of waiting for
-    /// it to exit. The executor then never closes the input of the workload, so that a workload
-    /// that reads its input until the end keeps running. Only supported by the `http` executor.
+    /// it to exit. nanvixd delivers any signal but `SIGKILL` to the workload, which then has a grace
+    /// period to exit before the executor stops it with `SIGKILL`. The executor never closes the
+    /// input of the workload, so that a workload that reads its input until the end keeps running.
+    /// Only supported by the `http` executor.
     pub kill_signal: Option<u32>,
     /// Flag indicating that every guest run must print a different stdout, as runs that draw
     /// entropy do. The `snapshot-restore` executor then restores each snapshot twice, so that both
