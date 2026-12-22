@@ -25,6 +25,7 @@ use ::core::{
     },
 };
 use ::sys::{
+    config::memory_layout::USER_MMAP_END_RAW,
     error::{
         Error,
         ErrorCode,
@@ -48,11 +49,12 @@ use ::sys::{
 // Constants
 //==================================================================================================
 
-/// Wild-pointer target. It sits in the unmapped gap above the user mmap region and below the user
-/// stack, so a write through it always faults with no valid mapping: the kernel cannot resolve it
-/// via demand paging or copy-on-write, and — in this no-daemon image — no exception owner has
-/// claimed the page-fault vector via `evctrl()`, so the fault maps to a synchronous `SIGSEGV`.
-const WILD_PTR: usize = 0xe000_0000;
+/// Wild-pointer target. It sits in the unmapped guard area between the user mmap region and the
+/// MMIO window, where the handler can map a page (the kernel maps no ordinary page in the window).
+/// A write through it thus always faults with no valid mapping: the kernel cannot resolve it via
+/// demand paging or copy-on-write, and — in this no-daemon image — no exception owner has claimed
+/// the page-fault vector via `evctrl()`, so the fault maps to a synchronous `SIGSEGV`.
+const WILD_PTR: usize = USER_MMAP_END_RAW;
 
 /// Byte the wild write stores, read back after the fault is resolved to confirm the interrupted
 /// instruction re-executed correctly after `sigreturn()`.

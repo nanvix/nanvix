@@ -136,6 +136,23 @@ pub use kernel_vas::init;
 ::static_assert::assert_eq!(
     config::memory_layout::USER_MMAP_END_RAW.is_multiple_of(PGTAB_ALIGNMENT as usize)
 );
+// Ensure that the MMIO window base address is aligned to a page table boundary, and thus to a page
+// boundary.
+::static_assert::assert_eq!(
+    config::memory_layout::USER_MMIO_BASE_RAW.is_multiple_of(PGTAB_ALIGNMENT as usize)
+);
+// Ensure that the MMIO window end address is aligned to a page table boundary, and thus to a page
+// boundary.
+::static_assert::assert_eq!(
+    config::memory_layout::USER_MMIO_END_RAW.is_multiple_of(PGTAB_ALIGNMENT as usize)
+);
+// Ensure that the MMIO window lies between the mmap region and the user stack, apart from both.
+::static_assert::assert_eq!(
+    config::memory_layout::USER_MMIO_BASE_RAW > config::memory_layout::USER_MMAP_END_RAW
+);
+::static_assert::assert_eq!(
+    config::memory_layout::USER_MMIO_END_RAW < config::memory_layout::USER_STACK_TOP_RAW
+);
 // Ensure that the user and kernel address spaces do not overlap.
 ::static_assert::assert_eq!(
     config::memory_layout::USER_BASE_RAW < config::memory_layout::USER_END_RAW
