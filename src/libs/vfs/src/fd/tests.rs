@@ -2272,6 +2272,26 @@ fn hostfs_descriptor_records_open_status_flags() {
     forget_processes(&[pid]);
 }
 
+/// Tests that a host-backed descriptor records `O_APPEND`, which vfsd consults to send its writes
+/// without an offset for hostfsd to append them, that its duplicates share it, and that `F_SETFL`
+/// keeps it.
+#[test]
+fn hostfs_descriptor_records_append() {
+    let _guard = FORK_TEST_GUARD.lock();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7436);
+    set_current_process(pid);
+
+    let flags: c_int = file_access_mode::O_RDWR | file_status_flags::O_APPEND;
+    let fd: c_int = vfs_alloc_hostfs(91, false, None, flags).expect("hostfs alloc");
+    let duplicate: c_int = vfs_dup(fd).expect("dup hostfs descriptor");
+    assert_eq!(vfs_get_status_flags(duplicate), flags);
+    vfs_fcntl(fd, file_control_request::F_SETFL, file_status_flags::O_NONBLOCK).expect("F_SETFL");
+    let expected: c_int = flags | file_status_flags::O_NONBLOCK;
+    assert_eq!(vfs_fcntl(duplicate, file_control_request::F_GETFL, 0), Ok(expected));
+
+    forget_processes(&[pid]);
+}
+
 // -- Standard descriptor alias tests ----------------------------------------
 
 /// Tests that opening a standard-descriptor alias duplicates the descriptor it names: the new

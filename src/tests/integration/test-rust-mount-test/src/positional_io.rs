@@ -4,7 +4,8 @@
 //! Positional I/O tests over hostfs: `pread()` and `pwrite()` read and write the bytes at their
 //! offset, also across several requests and past the end of the file, leave the file offset
 //! unchanged, fail with `EBADF` on descriptors whose access mode does not permit them, and
-//! `pread()` of a directory fails with `EISDIR`.
+//! `pread()` of a directory fails with `EISDIR`. Through a descriptor opened with `O_APPEND`,
+//! `pwrite()` writes at its offset too, while `write()` appends wherever the file offset is.
 
 use ::sys::error::{
     Error,
@@ -26,6 +27,7 @@ use ::sysapi::{
             O_DIRECTORY,
             O_TRUNC,
         },
+        file_status_flags::O_APPEND,
     },
     ffi::c_int,
     sys_stat::file_mode::S_IRWXU,
@@ -82,6 +84,7 @@ pub fn test() -> Result<(), Error> {
     test_seeded_file()?;
     test_scratch_file()?;
     test_access_modes()?;
+    test_append_descriptor()?;
     ::syslog::info!(
         "mount-test: [PASS] pread() and pwrite() use their offset, not the file offset"
     );
@@ -168,6 +171,33 @@ fn test_access_modes() -> Result<(), Error> {
         result.is_err_and(|error| error.code == ErrorCode::IsDirectory),
         "pread() of a host directory",
     )
+}
+
+/// Checks that `pwrite()` through a descriptor opened with `O_APPEND` writes at its offset and
+/// leaves the file offset unchanged, that `write()` through it appends wherever the file offset
+/// is, and that `O_APPEND` may come with `O_TRUNC`.
+fn test_append_descriptor() -> Result<(), Error> {
+    let fd: c_int = fcntl::open(PATH, O_WRONLY | O_CREAT | O_TRUNC, FILE_MODE)?;
+    check(unistd::write(fd, b"abcd")? == 4, "write() of the scratch file")?;
+    unistd::close(fd)?;
+
+    let fd: c_int = fcntl::open(PATH, O_RDWR | O_APPEND, 0)?;
+    check(unistd::pwrite(fd, b"Z", 1)? == 1, "pwrite() through an O_APPEND descriptor")?;
+    let offset: off_t = unistd::lseek(fd, 0, SEEK_CUR)?;
+    check(offset == 0, "file offset after pwrite() through an O_APPEND descriptor")?;
+    check(unistd::write(fd, b"e")? == 1, "write() through an O_APPEND descriptor")?;
+    check(unistd::lseek(fd, 0, SEEK_CUR)? == 5, "file offset after an append")?;
+    let mut contents: [u8; 8] = [0u8; 8];
+    let count: usize = unistd::pread(fd, &mut contents, 0)? as usize;
+    check(contents[..count] == *b"aZcde", "contents after writes through O_APPEND")?;
+    unistd::close(fd)?;
+
+    let fd: c_int = fcntl::open(PATH, O_RDWR | O_TRUNC | O_APPEND, 0)?;
+    check(unistd::write(fd, b"xy")? == 2, "write() after O_TRUNC | O_APPEND")?;
+    let count: usize = unistd::pread(fd, &mut contents, 0)? as usize;
+    check(contents[..count] == *b"xy", "contents after O_TRUNC | O_APPEND")?;
+    unistd::close(fd)?;
+    unistd::unlink(PATH)
 }
 
 /// Tells whether a call failed with `EINVAL`.

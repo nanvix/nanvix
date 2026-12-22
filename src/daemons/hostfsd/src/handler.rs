@@ -249,8 +249,9 @@ fn open_regular_file(lookup: &mut Lookup<'_>, mode: u32, flags: i32) -> io::Resu
     let create: bool = (flags & O_CREAT) != 0;
     let exclusive: bool = (flags & O_EXCL) != 0;
     let truncate: bool = (flags & O_TRUNC) != 0;
-    let append: bool = (flags & O_APPEND) != 0;
 
+    // The host file is never in append mode, so that positional writes honor their offset: the
+    // writes of an `O_APPEND` descriptor append one by one instead (see `append()`).
     let mut options: OpenOptions = OpenOptions::new();
     configure_open_flags(&mut options, flags, false);
     options.read(read_only || read_write);
@@ -262,8 +263,6 @@ fn open_regular_file(lookup: &mut Lookup<'_>, mode: u32, flags: i32) -> io::Resu
     }
     options.write(write_only || read_write);
     options.truncate(truncate);
-    // `append(true)` also grants write access.
-    options.append(append && (write_only || read_write));
 
     if !create {
         return open_checked(lookup, &options, flags).map(|file| (file, false));
@@ -290,6 +289,76 @@ fn open_regular_file(lookup: &mut Lookup<'_>, mode: u32, flags: i32) -> io::Resu
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Tells whether the writes of a descriptor opened with `flags` append, that is, whether it was
+/// opened for writing with `O_APPEND`.
+fn appends(flags: i32) -> bool {
+    flags & O_APPEND != 0 && matches!(flags & O_ACCMODE, O_WRONLY | O_RDWR)
+}
+
+/// Writes `data` at the end of `file`, as a write through a descriptor opened with `O_APPEND` does,
+/// atomically, also against host processes that write the file at the same time, and leaves the
+/// position of `file` past it. On kernels older than Linux 4.16, which lack `RWF_APPEND`, it sets
+/// `O_APPEND` on the descriptor for the write instead, see [`append_with_status_flag()`].
+#[cfg(target_os = "linux")]
+fn append(file: &mut File, data: &[u8]) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+
+    let iov: libc::iovec = libc::iovec {
+        iov_base: data.as_ptr().cast_mut().cast(),
+        iov_len: data.len(),
+    };
+    // SAFETY: `iov` describes `data`, which outlives the call and is only read, and `file` is an
+    // open descriptor. The offset -1 writes at, and advances, the position of `file`, which
+    // `RWF_APPEND` first moves to the end of the file.
+    let count: isize = unsafe { libc::pwritev2(file.as_raw_fd(), &iov, 1, -1, libc::RWF_APPEND) };
+    if let Ok(count) = usize::try_from(count) {
+        return Ok(count);
+    }
+    let error: io::Error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::EOPNOTSUPP) {
+        return Err(error);
+    }
+    append_with_status_flag(file, data)
+}
+
+/// Writes `data` at the end of `file` with `O_APPEND` set on its open file description, which makes
+/// the host append it atomically, and clears the flag right away, as positional writes through the
+/// descriptor must not append. Nothing else uses the description meanwhile: hostfsd owns it, and
+/// serves its requests one at a time.
+///
+/// # Errors
+///
+/// Returns the error of the write, or the one of `fcntl()`, which fails only for a descriptor that
+/// is not open.
+#[cfg(target_os = "linux")]
+fn append_with_status_flag(file: &mut File, data: &[u8]) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+
+    let fd: i32 = file.as_raw_fd();
+    // SAFETY: `fd` is an open descriptor, and `F_GETFL` takes no argument.
+    let flags: i32 = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: `fd` is an open descriptor, and `F_SETFL` takes the status flags to set.
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_APPEND) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let result: io::Result<usize> = file.write(data);
+    // SAFETY: As above, with the status flags that the description had.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    result
+}
+
+/// Writes `data` at the end of `file`, as a write through a descriptor opened with `O_APPEND` does,
+/// atomically, also against host processes that write the file at the same time, and leaves the
+/// position of `file` past it: Windows writes at the end of the file at the offset of all ones.
+#[cfg(windows)]
+fn append(file: &mut File, data: &[u8]) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+
+    file.seek_write(data, u64::MAX)
 }
 
 /// The host filesystem request handler.
@@ -838,7 +907,8 @@ impl HostFsHandler {
         }
 
         let entry: FdEntry =
-            FdEntry::new(Some(file), is_dir, execute_only, mount, self.access(mount));
+            FdEntry::new(Some(file), is_dir, execute_only, mount, self.access(mount))
+                .with_append(appends(flags));
         self.answer_open(entry.with_nodes(nodes), response);
     }
 
@@ -1936,7 +2006,8 @@ impl HostFsHandler {
         }
 
         let entry: FdEntry =
-            FdEntry::new(Some(file), is_dir, execute_only, mount, self.access(mount));
+            FdEntry::new(Some(file), is_dir, execute_only, mount, self.access(mount))
+                .with_append(appends(flags));
         self.answer_open(entry.with_nodes(nodes), response);
     }
 
@@ -2069,6 +2140,7 @@ impl HostFsHandler {
         } else {
             None
         };
+        let append_mode: bool = entry.append;
         let file: &mut File = match (rejection, entry.file.as_mut()) {
             (None, Some(file)) => file,
             (rejection, _) => {
@@ -2101,7 +2173,14 @@ impl HostFsHandler {
         };
 
         let write_count: usize = (req.data_len as usize).min(MAX_INLINE_WRITE_DATA);
-        let result = file.write(&req.data[..write_count]);
+        let data: &[u8] = &req.data[..write_count];
+        // A write without an offset through an `O_APPEND` descriptor appends, wherever the file
+        // position is, and a positional one writes at its offset, as POSIX requires.
+        let result: io::Result<usize> = if append_mode && saved_pos.is_none() {
+            append(file, data)
+        } else {
+            file.write(data)
+        };
         let resulting_offset: i64 = file
             .stream_position()
             .ok()

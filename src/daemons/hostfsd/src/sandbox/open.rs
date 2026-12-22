@@ -41,8 +41,6 @@ use ::windows_sys::{
             FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_GENERIC_WRITE,
-            FILE_WRITE_DATA,
         },
     },
 };
@@ -54,7 +52,6 @@ use ::windows_sys::{
 pub(crate) struct OpenOptions {
     read: bool,
     write: bool,
-    append: bool,
     truncate: bool,
     create_new: bool,
     /// Native open flags; `O_NOFOLLOW` and `FILE_FLAG_OPEN_REPARSE_POINT` keep a final link.
@@ -89,12 +86,6 @@ impl OpenOptions {
     /// Requests write access.
     pub(crate) fn write(&mut self, write: bool) -> &mut Self {
         self.write = write;
-        self
-    }
-
-    /// Requests appending writes.
-    pub(crate) fn append(&mut self, append: bool) -> &mut Self {
-        self.append = append;
         self
     }
 
@@ -139,11 +130,11 @@ impl OpenOptions {
     }
 
     /// Rejects the combinations that `std::fs::OpenOptions` rejects, except a read-only creation,
-    /// which keeps a read-only handle and ignores truncation like any creation.
+    /// which keeps a read-only handle and ignores truncation like any creation. There is no append
+    /// mode: the handler appends the writes of `O_APPEND` descriptors one by one.
     fn check(&self) -> io::Result<()> {
-        let invalid: bool = (!self.read && !self.write && !self.append)
-            || (!self.write && !self.append && self.truncate && !self.create_new)
-            || (self.append && self.truncate && !self.create_new);
+        let invalid: bool =
+            (!self.read && !self.write) || (!self.write && self.truncate && !self.create_new);
         if invalid {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -155,14 +146,11 @@ impl OpenOptions {
     fn flags(&self) -> io::Result<libc::c_int> {
         self.check()?;
         // Keep `O_PATH`, which musl's `O_ACCMODE` includes, but not the access bits.
-        let mut flags: libc::c_int = match (self.read, self.write || self.append) {
+        let mut flags: libc::c_int = match (self.read, self.write) {
             (true, false) => libc::O_RDONLY,
             (false, _) => libc::O_WRONLY,
             (true, true) => libc::O_RDWR,
         } | (self.custom_flags & !(libc::O_WRONLY | libc::O_RDWR));
-        if self.append {
-            flags |= libc::O_APPEND;
-        }
         if self.create_new {
             flags |= libc::O_CREAT | libc::O_EXCL;
         } else if self.truncate {
@@ -178,13 +166,10 @@ impl OpenOptions {
             Some(access) => access,
             None => {
                 self.check()?;
-                let append: u32 = FILE_GENERIC_WRITE & !FILE_WRITE_DATA;
-                match (self.read, self.write, self.append) {
-                    (true, false, false) => GENERIC_READ,
-                    (false, _, false) => GENERIC_WRITE,
-                    (true, _, false) => GENERIC_READ | GENERIC_WRITE,
-                    (false, _, true) => append,
-                    (true, _, true) => GENERIC_READ | append,
+                match (self.read, self.write) {
+                    (true, false) => GENERIC_READ,
+                    (false, _) => GENERIC_WRITE,
+                    (true, true) => GENERIC_READ | GENERIC_WRITE,
                 }
             },
         };

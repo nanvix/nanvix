@@ -220,6 +220,12 @@ fn open_file(handler: &mut HostFsHandler, path: &str, flags: i32) -> i32 {
     resp.fd
 }
 
+/// Writes `data` through a remote FD at `offset`, or at its position if `offset` is -1.
+fn write_at(handler: &mut HostFsHandler, fd: i32, data: &[u8], offset: i64) -> WriteResponse {
+    let payload: [u8; Message::PAYLOAD_SIZE] = make_write_request(fd, data, offset);
+    WriteResponse::decode(&handler.handle_request(&payload).unwrap())
+}
+
 /// Lists a directory FD from its first entry, as a guest listing does, and returns the sorted names.
 fn list_directory(handler: &mut HostFsHandler, fd: i32) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
@@ -960,6 +966,54 @@ fn test_fork_shared_offset_across_descriptor() {
     let resp: ReadResponse = ReadResponse::decode(&handler.handle_request(&payload).unwrap());
     assert_eq!(resp.bytes_read, 16);
     assert_eq!(&resp.data[..16], &ramp[48..64]);
+}
+
+/// A descriptor opened with `O_APPEND` appends its writes without an offset, wherever its position
+/// is, and leaves its position past them, while a positional write lands at its offset, as POSIX
+/// requires of `pwrite()`.
+#[test]
+fn test_append_descriptor_writes_at_positional_offsets() {
+    use sysapi::{
+        fcntl::file_status_flags::O_APPEND,
+        unistd::file_seek::SEEK_CUR,
+    };
+
+    let (mut handler, tmp) = setup();
+    let path: PathBuf = tmp.path().join("append.txt");
+    fs::write(&path, b"abcd").unwrap();
+    let fd: i32 = open_file(&mut handler, "append.txt", O_RDWR | O_APPEND);
+    assert!(fd > 0, "open with O_APPEND failed ({fd})");
+
+    let resp: WriteResponse = write_at(&mut handler, fd, b"Z", 1);
+    assert_eq!(resp.bytes_written, 1, "positional write");
+    assert_eq!(fs::read(&path).unwrap(), b"aZcd", "a positional write must not append");
+
+    // The position is still at the start of the file, but a write without an offset appends.
+    let resp: WriteResponse = write_at(&mut handler, fd, b"e", -1);
+    assert_eq!((resp.bytes_written, resp.offset), (1, 5), "append");
+    assert_eq!(fs::read(&path).unwrap(), b"aZcde");
+
+    // The position is past the appended byte, at the end of the file.
+    let payload: [u8; Message::PAYLOAD_SIZE] = make_lseek_request(fd, 0, SEEK_CUR);
+    assert_eq!(LseekResponse::decode(&handler.handle_request(&payload).unwrap()).offset, 5);
+}
+
+/// A descriptor may be opened with both `O_TRUNC` and `O_APPEND`, which the host rejects in append
+/// mode: the file is truncated, and the writes then append.
+#[test]
+fn test_append_descriptor_truncates() {
+    use sysapi::fcntl::file_status_flags::O_APPEND;
+
+    let (mut handler, tmp) = setup();
+    let path: PathBuf = tmp.path().join("append.txt");
+    fs::write(&path, b"stale").unwrap();
+    let fd: i32 = open_file(&mut handler, "append.txt", O_WRONLY | O_TRUNC | O_APPEND);
+    assert!(fd > 0, "open with O_TRUNC | O_APPEND failed ({fd})");
+    assert_eq!(fs::read(&path).unwrap(), b"", "the file is truncated");
+
+    let resp: WriteResponse = write_at(&mut handler, fd, b"abcd", -1);
+    assert_eq!((resp.bytes_written, resp.offset), (4, 4), "append to the truncated file");
+    assert_eq!(fs::read(&path).unwrap(), b"abcd");
 }
 
 //==================================================================================================
