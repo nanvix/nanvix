@@ -68,7 +68,10 @@ stdio = []
 # Enables the dynamic exception stack guard.
 exception-stack-guard = []
 
-# Enables latest performance optimizations.
+# Enables performance optimizations that skip the validation pass that precedes copies to and from
+# user memory, the loading of ELF images, and the exposure of MMIO pages to a process: each of them
+# then runs in a single pass that still applies every check, so a copy that fails may be partial.
+# Enabled automatically for release builds (RELEASE=yes).
 nightly-performance-optimizations = []
 
 # Testing

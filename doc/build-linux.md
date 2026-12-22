@@ -83,6 +83,12 @@ Available build parameters:
 
 In release builds (`RELEASE=yes`), `LOG_LEVEL` defaults to `error`.
 
+Release builds also enable the `nightly-performance-optimizations` feature of the kernel and of the
+UserVM. The kernel then copies to and from user memory, loads ELF images, and exposes MMIO pages to
+a process in a single pass, without the validation pass that debug builds run first: every check
+still applies, but a copy that fails may be partial. The UserVM does not zero the BSS of the guest
+kernel, because the guest memory that it allocates is already zero.
+
 ## Code Quality Checks
 
 ```bash
