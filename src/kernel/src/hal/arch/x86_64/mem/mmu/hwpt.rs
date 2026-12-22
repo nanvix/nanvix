@@ -261,10 +261,11 @@ pub unsafe fn init() {
 ///
 /// The new PML4 shares the kernel's low-memory mapping by pointing `PDPT[0]` at the boot `PD0`
 /// (which identity-maps `0..1 GiB`, covering all of kernel space — code, data, stacks, the IDT/GDT,
-/// and the microvm control/pvclock pages). User space (`1 GiB..`) lives in `PDPT[1..]`, whose page
-/// directories are created on demand by [`map_user`]. The Local APIC MMIO page (above `1 GiB`) is
-/// also mapped, supervisor-only, so the kernel can issue EOIs while running on this address space
-/// after an interrupt taken from user mode.
+/// and the microvm control/pvclock pages), supervisor-only. User space (`1 GiB..`) lives in
+/// `PDPT[1..]`, whose page directories are created on demand by [`map_user`] and
+/// [`map_user_mmio`]. The Local APIC MMIO page (above `1 GiB`) is also mapped, supervisor-only, so
+/// the kernel can issue EOIs while running on this address space after an interrupt taken from user
+/// mode.
 ///
 /// Returns the physical address of the new PML4 (the value to load into `CR3`).
 ///
@@ -277,10 +278,10 @@ pub unsafe fn create_user_pml4() -> u64 {
     let new_pml4: u64 = alloc_pt_page();
     let new_pdpt: u64 = alloc_pt_page();
 
-    // PDPT[0] → boot PD0 (shared kernel mapping). PTE_USER is set on this intermediate so that
-    // user-accessible low pages (e.g. the pvclock page) remain reachable from Ring 3; the actual
-    // U/S permission is still gated by the leaf entries inside the shared PD.
-    write_entry(new_pdpt, 0, BOOT_PD0_PADDR | PTE_PRESENT | PTE_WRITABLE | PTE_USER);
+    // PDPT[0] → boot PD0 (shared kernel mapping). PTE_USER is clear on this intermediate, so user
+    // mode reaches no page of the low 1 GiB: a process accesses the memory-mapped I/O regions that
+    // it attaches in its MMIO window, which `map_user_mmio()` maps.
+    write_entry(new_pdpt, 0, BOOT_PD0_PADDR | PTE_PRESENT | PTE_WRITABLE);
 
     // PML4[0] → new PDPT.
     write_entry(new_pml4, 0, new_pdpt | PTE_PRESENT | PTE_WRITABLE | PTE_USER);
@@ -348,37 +349,6 @@ pub unsafe fn map_user_mmio(
 /// `pml4` must be a valid PML4 physical address from [`create_user_pml4`].
 pub unsafe fn unmap_user(pml4: u64, vaddr: usize) {
     unmap_in(pml4, vaddr);
-}
-
-/// Maps (user-accessible) a single 4 KiB page `vaddr` → `paddr` into the boot PML4's shared kernel
-/// low-memory page directory (`PDPT[0]` → boot `PD0`). Because every per-process PML4 references
-/// that same boot `PD0`, this makes the page visible — with the same permissions — in all address
-/// spaces, mirroring how the kernel's shared identity-mapped page tables behave on 32-bit targets.
-///
-/// This is used by `kctrl()` to expose MMIO windows (e.g. the RAMFS) that live in low physical
-/// memory to user processes. Mapping at 4 KiB granularity transparently splits the covering 2 MiB
-/// identity page in boot `PD0` while preserving the surrounding supervisor-only kernel mappings.
-///
-/// # Safety
-///
-/// Must be called after [`init`]. `vaddr` must lie within the boot `PD0` coverage (the low 1 GiB).
-pub unsafe fn map_kernel_mmio(vaddr: usize, paddr: usize, writable: bool) {
-    assert!(INITIALIZED, "hwpt: not initialized");
-    map_in(PML4_PADDR as u64, vaddr, paddr, true, writable, 0);
-}
-
-/// Revokes user access to a single 4 KiB page that [`map_kernel_mmio`] exposed, restoring the
-/// supervisor-only, writable identity mapping that the boot page tables provide for kernel space.
-/// Because every per-process PML4 references the same boot `PD0`, user access is revoked in all
-/// address spaces, while the kernel keeps its own mapping of the page.
-///
-/// # Safety
-///
-/// Must be called after [`init`]. `vaddr` must be 4 KiB aligned and lie within the boot `PD0`
-/// coverage (the low 1 GiB).
-pub unsafe fn revoke_kernel_mmio(vaddr: usize) {
-    assert!(INITIALIZED, "hwpt: not initialized");
-    map_in(PML4_PADDR as u64, vaddr, vaddr, false, true, 0);
 }
 
 /// Updates the writable permission of an already-mapped 4 KiB user page (used for copy-on-write).

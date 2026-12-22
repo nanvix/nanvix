@@ -31,6 +31,7 @@ mod duplicate;
 mod getppid;
 mod lifecycle;
 mod message_type;
+mod mmio_isolation;
 mod mmio_ramfs;
 mod push_interrupt;
 mod recv_guarded;
@@ -74,6 +75,8 @@ pub fn main() -> Result<(), Error> {
     getppid::run()?;
 
     mmio_ramfs::run()?;
+
+    mmio_isolation::run()?;
 
     tls::run()?;
 

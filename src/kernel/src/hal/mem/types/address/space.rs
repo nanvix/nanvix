@@ -157,6 +157,8 @@ impl KernelAddress {
     ///
     /// - [`ErrorCode::BadAddress`]: `addr` does not lie in kernel space.
     ///
+    // Outside in-kernel tests, the kernel checks whole memory regions, with `from_region()`.
+    #[cfg_attr(not(feature = "test"), allow(dead_code))]
     pub fn new(addr: VirtualAddress) -> Result<Self, Error> {
         if is_user(addr) {
             return Err(Error::new(ErrorCode::BadAddress, "address does not lie in kernel space"));
@@ -197,19 +199,6 @@ impl KernelAddress {
                 "region does not lie entirely in kernel space",
             )),
         }
-    }
-
-    ///
-    /// # Description
-    ///
-    /// Converts the target [`KernelAddress`] into a raw value.
-    ///
-    /// # Returns
-    ///
-    /// The raw value of the target [`KernelAddress`].
-    ///
-    pub fn into_raw_value(self) -> usize {
-        self.0.into_raw_value()
     }
 }
 
