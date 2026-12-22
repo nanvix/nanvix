@@ -337,10 +337,12 @@ and `O_NONBLOCK`. Each `write` through a description with `O_APPEND` writes at t
 so that it appends, wherever the offset was, and moves the offset to the end of the write only once
 it succeeds: `vfsd` serves one request at a time, so no other write comes in between. A `pwrite`
 writes at its offset either way. On a HostFS file, `hostfsd` performs the append (see
-[HostFS Protocol](#hostfs-protocol)). On a RAMFS file, the end of the file is the one that the
-description knows, which its duplicates, and the descriptors that children inherit, share:
-descriptors opened separately on one file do not see each other's writes yet, so their appends may
-overwrite each other (see [#3757](https://github.com/nanvix/nanvix/issues/3757)).
+[HostFS Protocol](#hostfs-protocol)). The open file descriptions of a RAMFS file share one FAT
+handle of it, so that each sees what the others write and appends after it, with its own offset and
+access mode; one that only reads a file of a permanent mount, such as the root file system, may read
+it in place, up to its size at the open. A RAMFS file renamed while open, or whose directory is,
+stays open under its new path; one unlinked while open, or that a rename replaces, keeps its data
+for its descriptions under a hidden name in the root of its mount, unlisted, until they are closed.
 
 A `PipeRequest` carries the per-descriptor flags (`FD_CLOEXEC` and `FD_CLOFORK`) of both new
 descriptors and the open file status flags (`O_NONBLOCK`) of both new open file descriptions, which

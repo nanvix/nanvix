@@ -1614,8 +1614,6 @@ pub fn vfs_write(fd: c_int, buf: &[u8]) -> Result<c_size_t, Fat32Error> {
     }
 
     let size: u64 = entry.handle.size()?;
-    // TODO (#3757): Share the handle of a file among its open file descriptions, so that an append
-    // also follows the writes through the descriptors opened separately on the file.
     let position: off_t = if entry.status_flags & file_status_flags::O_APPEND != 0 {
         off_t::try_from(size).map_err(|_| Fat32Error::FileTooLarge)?
     } else {

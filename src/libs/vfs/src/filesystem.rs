@@ -14,12 +14,17 @@
 
 mod dir_entry;
 mod handle;
+mod open_files;
 mod stat;
 
 //==================================================================================================
 // Re-Exports
 //==================================================================================================
 
+pub(crate) use self::open_files::{
+    OpenFileId,
+    OpenFiles,
+};
 pub use self::{
     dir_entry::DirEntry,
     handle::{
@@ -54,6 +59,7 @@ use ::alloc::{
     vec::Vec,
 };
 use ::fat32::{
+    Fat,
     Fat32Error,
     FatFile,
     FatResolvedPath,
@@ -319,13 +325,17 @@ pub(crate) fn file_raw_region_locked(
     path: &VfsResolvedPath,
 ) -> Option<(*const u8, usize)> {
     let fat_path: &FatPath = path.fat().ok()?;
-    let mount: &mut crate::mount::Mount = state.vfs_mut().get_mount_by_id_mut(fat_path.mount_id)?;
+    let (vfs, open_files) = state.mounts_and_open_files();
+    let mount: &mut crate::mount::Mount = vfs.get_mount_by_id_mut(fat_path.mount_id)?;
     // IMPORTANT: Any change that allows a permanent mount to be removed, or that serves the data of
     // any other mount, must count whoever reads the data as open files of the mount; otherwise
     // reading it is unsound. See also `open_readonly_locked()`.
     if !mount.is_permanent() {
         return None;
     }
+    // Neither is the hidden entry of an unlinked open file, see `OpenFiles::find()`.
+    let canonical: FatResolvedPath = open_file_path(mount.fat(), &fat_path.path);
+    open_files.find(fat_path.mount_id, &canonical).ok()?;
     mount.file_raw_region(&fat_path.path)
 }
 
@@ -467,8 +477,8 @@ pub(crate) fn set_times(
     let fat_path: &FatPath = path.fat()?;
 
     state::with_state(|state| {
-        let mount = state
-            .vfs()
+        let (vfs, open_files) = state.mounts_and_open_files();
+        let mount = vfs
             .get_mount_by_id(fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
 
@@ -478,7 +488,15 @@ pub(crate) fn set_times(
         }
 
         check_writable(mount)?;
-        mount.fat().set_times(&fat_path.path, atime, mtime)
+        let fat: &Fat = mount.fat();
+        let open: Option<OpenFileId> =
+            open_files.find(fat_path.mount_id, &open_file_path(fat, &fat_path.path))?;
+        fat.set_times(&fat_path.path, atime, mtime)?;
+        // The FAT file of an open file reads the entry again, lest its next write put back old times.
+        if let Some(id) = open {
+            open_files.refresh(fat, id);
+        }
+        Ok(())
     })
 }
 
@@ -599,8 +617,8 @@ pub(crate) fn unlink(path: AnchoredPath) -> Result<(), Fat32Error> {
 
     state::with_state(|state| {
         let name: FileName = path.file_name(state);
-        let mount = state
-            .vfs_mut()
+        let (vfs, open_files) = state.mounts_and_open_files();
+        let mount = vfs
             .get_mount_by_id_mut(fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
 
@@ -610,7 +628,12 @@ pub(crate) fn unlink(path: AnchoredPath) -> Result<(), Fat32Error> {
         }
 
         check_writable(mount)?;
-        mount.fat().unlink(&fat_path.path)?;
+        // An open file keeps its data until it is closed, see `OpenFiles::unlink()`.
+        let open_path: FatResolvedPath = open_file_path(mount.fat(), &fat_path.path);
+        match open_files.find(fat_path.mount_id, &open_path)? {
+            Some(id) => open_files.unlink(mount.fat(), id)?,
+            None => mount.fat().unlink(&fat_path.path)?,
+        }
         state.identities_mut().remove(&name);
         Ok(())
     })
@@ -640,13 +663,19 @@ pub(crate) fn read_dir(path: AnchoredPath) -> Result<Vec<DirEntry>, Fat32Error> 
     let normalized: &str = path.normalized()?;
     let mut entries: Vec<DirEntry> = match path.fat() {
         Ok(fat_path) => state::with_state(|state| {
-            let mount = state
-                .vfs()
+            let (vfs, open_files) = state.mounts_and_open_files();
+            let mount = vfs
                 .get_mount_by_id(fat_path.mount_id)
                 .ok_or(Fat32Error::NotFound)?;
             let fat_entries = mount.fat().read_dir(&fat_path.path)?;
+            let root: bool = fat_path.path.as_str().is_empty();
             Ok(fat_entries
                 .into_iter()
+                // Unlinked files that are still open are not listed, see `OpenFiles::unlink()`.
+                .filter(|entry| {
+                    let hidden = |path| open_files.find(fat_path.mount_id, &path).is_err();
+                    !root || !FatResolvedPath::new(entry.name.clone()).is_ok_and(hidden)
+                })
                 .enumerate()
                 .map(|(index, entry)| {
                     DirEntry::new(entry.name, index as u64 + 1, entry.is_dir, entry.size)
@@ -708,12 +737,16 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
     let new_fat_path: &FatPath = new_path.fat()?;
 
     state::with_state(|state| {
-        let mount = state
-            .vfs()
+        // The names of the source and of the destination that the rename may replace, which only
+        // the entries that exist before the rename spell.
+        let (old_name, replaced_name): (FileName, FileName) =
+            (old_path.file_name(state), new_path.file_name(state));
+        let (vfs, open_files) = state.mounts_and_open_files();
+        let mount = vfs
             .get_mount_by_id(old_fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
         // The destination may resolve to another mount, which must not have been removed either.
-        if state.vfs().get_mount_by_id(new_fat_path.mount_id).is_none() {
+        if vfs.get_mount_by_id(new_fat_path.mount_id).is_none() {
             return Err(Fat32Error::NotFound);
         }
 
@@ -729,10 +762,11 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
 
         check_writable(mount)?;
         let fat = mount.fat();
-        // The names of the source and of the destination that the rename may replace, which only
-        // the entries that exist before the rename spell.
-        let (old_name, replaced_name): (FileName, FileName) =
-            (old_path.file_name(state), new_path.file_name(state));
+        // The paths by which the open files know the source and the destination, which only the
+        // entries that exist before the rename spell.
+        let (old_open, replaced_open): (FatResolvedPath, FatResolvedPath) =
+            (open_file_path(fat, &old_fat_path.path), open_file_path(fat, &new_fat_path.path));
+        open_files.find(old_fat_path.mount_id, &old_open)?;
 
         // Ensure source exists before applying identity-rename fast path.
         let src_stat = fat.stat(&old_fat_path.path)?;
@@ -760,15 +794,33 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
                     // POSIX: replacing a dir requires it to be empty.
                     fat.rmdir(&new_fat_path.path)?;
                 } else {
-                    fat.unlink(&new_fat_path.path)?;
+                    // An open file keeps its data until it is closed, see `OpenFiles::unlink()`.
+                    match open_files.find(new_fat_path.mount_id, &replaced_open)? {
+                        Some(id) => open_files.unlink(fat, id)?,
+                        None => fat.unlink(&new_fat_path.path)?,
+                    }
                 }
                 true
             },
             Err(Fat32Error::NotFound) => false,
             Err(e) => return Err(e),
         };
-
-        let renamed: Result<(), Fat32Error> = fat.rename(&old_fat_path.path, &new_fat_path.path);
+        // fatfs removes the entry of the source before it creates the new one, so the new one is
+        // reserved first, unless the source leaves room for it: no room fails before any move.
+        let reserved: Result<(), Fat32Error> =
+            if leaves_room(&old_open, src_stat.entries, &replaced_open) {
+                Ok(())
+            } else {
+                fat.create_new(&new_fat_path.path, false, false)
+                    .map(drop)
+                    .and_then(|()| fat.unlink(&new_fat_path.path))
+            };
+        let renamed: Result<(), Fat32Error> =
+            reserved.and_then(|()| fat.rename(&old_fat_path.path, &new_fat_path.path));
+        if renamed.is_ok() {
+            let new_open: FatResolvedPath = open_file_path(fat, &new_fat_path.path);
+            open_files.renamed(fat, old_fat_path.mount_id, &old_open, &new_open);
+        }
         let new_name: Option<FileName> = renamed.is_ok().then(|| new_path.file_name(state));
         // The replaced destination is gone, even if the rename then failed.
         if replaced {
@@ -950,16 +1002,40 @@ pub(crate) fn open_locked(
         return Err(Fat32Error::NotADirectory);
     }
 
+    // The FAT file of a file that is open already is shared, see `OpenFiles`, so the FAT file can
+    // read, and write if the mount allows it, whatever the handle may do.
+    let writable: bool = !mount.readonly();
+    // Only the files of a mount that can be unmounted are counted.
+    let tracked_mount: Option<String> = (!mount.is_permanent()).then(|| String::from(mount.path()));
+    let canonical: FatResolvedPath = open_file_path(mount.fat(), &fat_path.path);
+    let open_files: &mut OpenFiles = state.open_files_mut();
+    if let Some(id) = open_files.find(fat_path.mount_id, &canonical)? {
+        if create_new {
+            return Err(Fat32Error::AlreadyExists);
+        }
+        if truncate {
+            let fat_file: &mut FatFile<'static> =
+                open_files.get_mut(id).ok_or(Fat32Error::IoError)?;
+            fat_file.seek(::fatfs::SeekFrom::Start(0))?;
+            fat_file.truncate()?;
+        }
+        open_files.share(id);
+        return Ok(File::new(id, fat_path.mount_id, read, write));
+    }
+
+    let mount = state
+        .vfs_mut()
+        .get_mount_by_id_mut(fat_path.mount_id)
+        .ok_or(Fat32Error::NotFound)?;
     let fat_file = if create_new {
-        mount.fat().create_new(&fat_path.path, read, write)?
+        mount.fat().create_new(&fat_path.path, true, writable)?
     } else {
         mount
             .fat()
-            .open(&fat_path.path, read, write, create, truncate)?
+            .open(&fat_path.path, true, writable, create, truncate)?
     };
-
-    // Only the files of a mount that can be unmounted are counted.
-    let tracked_mount: Option<String> = (!mount.is_permanent()).then(|| String::from(mount.path()));
+    // A file that the open created is known by the name of its new entry.
+    let canonical: FatResolvedPath = open_file_path(mount.fat(), &fat_path.path);
 
     // SAFETY: The FatFile borrows from the FAT filesystem stored in the
     // global VFS static. This lifetime extension is safe because:
@@ -968,9 +1044,9 @@ pub(crate) fn open_locked(
     //    the file is open. A permanent mount is never removed, since
     //    `Vfs::remove_mount()` rejects it. Any other mount is only
     //    removed by `state::unmount()`, which returns `FileLocked` if
-    //    the mount has open files. `File::new()` counts the file below,
-    //    before the lock is released, and the `File` stops counting it
-    //    when it is dropped, after it drops the FatFile under the lock.
+    //    the mount has open files. `add_open_file()` counts the file below, before the lock is
+    //    released, and `close_file()` stops counting it once its last handle is closed, after it
+    //    drops the FatFile under the lock.
     // 3. The caller holds the VFS lock, which ensures exclusive access
     //    during file handle creation.
     //
@@ -979,7 +1055,29 @@ pub(crate) fn open_locked(
     // this is unsound.
     let fat_file: FatFile<'static> = unsafe { core::mem::transmute(fat_file) };
 
-    Ok(File::new(state, fat_file, fat_path.mount_id, tracked_mount))
+    let id: OpenFileId =
+        state.add_open_file(fat_file, fat_path.mount_id, canonical, writable, tracked_mount);
+    Ok(File::new(id, fat_path.mount_id, read, write))
+}
+
+/// Tells whether fatfs, which removes the entry of `old` before it creates that of `new`, finds room
+/// for the latter where the former was: both canonical paths share a directory, and `new` takes
+/// fewer entries for its long name, of 13 characters each, than the `span` of the entry of `old`.
+fn leaves_room(old: &FatResolvedPath, span: usize, new: &FatResolvedPath) -> bool {
+    fn split(path: &FatResolvedPath) -> (&str, &str) {
+        path.as_str()
+            .rsplit_once('/')
+            .unwrap_or(("", path.as_str()))
+    }
+    let (new_dir, new_name): (&str, &str) = split(new);
+    split(old).0.eq_ignore_ascii_case(new_dir)
+        && new_name.encode_utf16().count().div_ceil(13) < span
+}
+
+/// Returns the path by which the table of the open files knows the file at `path` of a mount: its
+/// canonical spelling (see [`Fat::canonical_path()`]), which all the names of its entry share.
+fn open_file_path(fat: &Fat, path: &FatResolvedPath) -> FatResolvedPath {
+    FatResolvedPath::new(fat.canonical_path(path)).unwrap_or_else(|_| path.clone())
 }
 
 /// Checks the parts of an open request that need no mount: whether its options go together, and

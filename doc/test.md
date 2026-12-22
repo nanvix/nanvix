@@ -283,6 +283,8 @@ a descriptor that a child inherits, that `pwrite()` still writes at its offset a
 offset unchanged, that `fcntl()` reports `O_APPEND`, and clears and sets it with `F_SETFL`, and
 that a `write()` that fails, through an `O_RDONLY` descriptor with `O_APPEND` or its duplicate,
 leaves the offset unchanged, also past the end of an empty file.
+It also checks that descriptors opened separately on one file with `O_APPEND` see each other's bytes,
+past the end of the file that they knew of, and append after them.
 The existing `posix/test-c-signal-rpc` suite additionally checks nested handler RPCs and mailbox
 correlation. It also sends a caught signal to a child whose write heads the writers of a full pipe,
 so that `vfsd` cancels that write: the write of another child queued behind it must then complete
