@@ -14,7 +14,10 @@ use crate::{
     streams::FILE,
 };
 use ::sysapi::{
-    errno::__errno_location,
+    errno::{
+        __errno_location,
+        EBADF,
+    },
     fcntl::{
         file_control_request::{
             F_GETFD,
@@ -41,9 +44,11 @@ use ::sysapi::{
 /// stream is flushed and its underlying file descriptor is retargeted to the newly opened file so
 /// that existing `FILE *` references (such as `stdout`) remain valid. The retargeted descriptor has
 /// the descriptor flags of one that `open()` creates with the same mode: `FD_CLOEXEC` if the mode
-/// has `e`, and no flag otherwise. If `pathname` is null the stream is left associated with its
-/// current descriptor (changing the access mode of an already open descriptor is not supported),
-/// on which `e` sets `FD_CLOEXEC`.
+/// has `e`, and no flag otherwise. A standard stream that `fclose()` or a failed `freopen()` closed
+/// has no descriptor to retarget, and takes the new one, as on glibc. If `pathname` is null the
+/// stream is left associated with its current descriptor (changing the access mode of an already
+/// open descriptor is not supported), on which `e` sets `FD_CLOEXEC`; a closed standard stream,
+/// which has none, fails with `EBADF`.
 ///
 /// # Parameters
 ///
@@ -55,14 +60,15 @@ use ::sysapi::{
 ///
 /// `stream` on success, or a null pointer on error. If the file named by `pathname` cannot be
 /// opened, or `e` cannot be set on the descriptor of a stream reopened without a pathname, the
-/// original stream is closed as by `fclose()`, which only flushes a standard stream.
+/// original stream is closed as by `fclose()`, which closes the descriptor of a standard stream
+/// too, but keeps its static storage.
 ///
 /// # Safety
 ///
 /// This function is unsafe because it dereferences raw pointers. The caller must ensure that:
 /// - `pathname`, when non-null, points to a valid null-terminated string.
 /// - `mode` points to a valid, null-terminated mode string.
-/// - `stream` points to a valid, open [`FILE`] structure.
+/// - `stream` points to a valid [`FILE`] structure, which is open unless it is a standard stream.
 ///
 /// # References
 ///
@@ -98,10 +104,16 @@ pub unsafe extern "C" fn freopen(
 
     // With no pathname, leave the stream attached to its current descriptor, which `e` makes
     // close-on-exec while keeping its other flags. If that fails, close the stream, as when the new
-    // file cannot be opened.
+    // file cannot be opened. A closed standard stream has no descriptor to keep, and stays closed.
     if pathname.is_null() {
+        let fd: c_int = (*stream).fd;
+        if fd < 0 {
+            // SAFETY: __errno_location() returns a valid pointer to the errno of the calling thread.
+            unsafe { *__errno_location() = EBADF };
+            // SAFETY: stream is a valid FILE pointer.
+            return unsafe { close_on_failure(stream) };
+        }
         if open_mode.close_on_exec() {
-            let fd: c_int = (*stream).fd;
             // SAFETY: F_GETFD takes no argument, and F_SETFD an int.
             let fd_flags: c_int = unsafe { fcntl(fd, F_GETFD) };
             if fd_flags < 0 || unsafe { fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) } < 0 {
@@ -120,16 +132,13 @@ pub unsafe extern "C" fn freopen(
         return unsafe { close_on_failure(stream) };
     }
 
+    // Retarget the stream's descriptor at the freshly opened file. dup3() sets FD_CLOEXEC on it
+    // atomically if the mode has `e`, and clears its descriptor flags otherwise. A closed standard
+    // stream has no descriptor to retarget, and takes the new one, which open() flagged already.
     let oldfd: c_int = (*stream).fd;
     if oldfd < 0 {
-        // SAFETY: newfd is a valid open descriptor, and stream a valid FILE pointer.
-        unsafe { close(newfd) };
-        return unsafe { close_on_failure(stream) };
-    }
-
-    // Retarget the stream's descriptor at the freshly opened file. dup3() sets FD_CLOEXEC on it
-    // atomically if the mode has `e`, and clears its descriptor flags otherwise.
-    if newfd != oldfd {
+        (*stream).fd = newfd;
+    } else if newfd != oldfd {
         // SAFETY: both descriptors are valid and differ; dup3 closes oldfd if necessary.
         if unsafe { dup3(newfd, oldfd, open_mode.flags() & O_CLOEXEC) } < 0 {
             // SAFETY: newfd is a valid open descriptor, and stream a valid FILE pointer.
@@ -154,12 +163,13 @@ pub unsafe extern "C" fn freopen(
 }
 
 /// Closes `stream`, as POSIX requires of a `freopen()` that fails to open the new file, and returns
-/// a null pointer, keeping the `errno` of the failure. As for `fclose()`, a standard stream is only
-/// flushed.
+/// a null pointer, keeping the `errno` of the failure. As `fclose()` does, it keeps the static
+/// storage of a standard stream, which `freopen()` can reopen.
 ///
 /// # Safety
 ///
-/// `stream` must point to a valid, open [`FILE`] structure, which must not be used afterwards.
+/// `stream` must point to a valid [`FILE`] structure, which must be open unless it is a standard
+/// stream. Only a standard stream may be used afterwards.
 unsafe fn close_on_failure(stream: *mut FILE) -> *mut FILE {
     // SAFETY: __errno_location() returns a valid pointer to the errno of the calling thread.
     let error: c_int = unsafe { *__errno_location() };
