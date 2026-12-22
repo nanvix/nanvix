@@ -127,9 +127,9 @@ gh pr checks <pr> --watch --fail-fast
 
 CI skips important jobs on drafts, branches behind their base, or branches with merge commits; a
 passing `Required status check` alone is not enough. Docs-only PRs (Markdown or `doc/`, except the
-root `README.md`) skip build, test, and benchmark jobs by design; source checks, lint, and Verify
-still run. Benchmark jobs also skip for fork PRs or unavailable self-hosted runners (see
-`Benchmark Gate` logs); release jobs always skip on PRs. Other skips mean the PR was not validated.
+root `README.md`) skip build and test jobs by design; source checks, lint, and Verify still run.
+Hosted benchmark and release jobs always skip on PRs (the `benchmark` label runs the benchmarks in
+a workflow of their own). Other skips mean the PR was not validated.
 Fix real failures as in step 5 (`gh run view <run-id> --log-failed`); rerun flakes with
 `gh run rerun <run-id> --failed`.
 

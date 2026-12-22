@@ -85,9 +85,10 @@ echo "Cleanup complete."
 ### Stale Resources Causing Test Failures
 
 If CI tests fail with errors related to resources already existing or ports being in use, stale
-resources from a previous failed run may be the cause. The CI workflow includes a defensive cleanup
-step that runs after every job (see `.github/workflows/self-hosted-ci.yml`), but manual
-intervention may be needed on self-hosted runners.
+resources from a previous failed run may be the cause. GitHub-hosted runners start every job on a
+fresh virtual machine, but a persistent machine, such as a self-hosted runner, keeps them: run
+`scripts/cleanup-nanvixd.sh --all` there, as the `cleanup` action (`.github/actions/cleanup`) does
+before and after a job.
 
 ### TIME_WAIT Socket Connections
 

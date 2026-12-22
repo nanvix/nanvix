@@ -61,11 +61,6 @@ To analyze a dump, open it in WinDbg with the executable and its PDB in the symb
 Cargo names the PDBs after the crates, so `nanvix-bench.exe` goes with `nanvix_bench.pdb`, which
 the build leaves in the Cargo output directory (for example, `target\release-profiling`).
 
-The `Windows Benchmark` CI job sets `NANVIX_CRASH_DUMP_DIR`. If the job fails, it prints the crashes
-that Windows Error Reporting logged in the Application event log during the job, and uploads the
-dumps, together with the executables and their PDBs, as the
-`nanvix-benchmark-windows-baremetal-crash-dumps-<machine>-<attempt>` artifact (kept for 7 days).
-
 ## Cleaning on Windows
 
 ```powershell

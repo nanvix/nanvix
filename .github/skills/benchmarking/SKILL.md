@@ -60,9 +60,9 @@ of `doc/benchmark.md`.
 ## Environment Checks
 
 Before each benchmark, `nanvix-bench` prints an environment report to stderr; `-strict` makes its
-warnings fatal. `scripts/benchmark.py run` prints the report and forwards `--strict`; CI passes it
-only if the repository variable `NANVIX_BENCH_STRICT` is `true`. See the Environment Checks section
-of `doc/benchmark.md`.
+warnings fatal. `scripts/benchmark.py run` prints the report and forwards `--strict`, which CI never
+passes, as its checks cannot pass on GitHub-hosted runners. See the Environment Checks section of
+`doc/benchmark.md`.
 
 ## Nanvix Binaries
 
