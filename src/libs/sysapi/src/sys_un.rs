@@ -21,7 +21,10 @@ use crate::{
         sockaddr_storage,
     },
 };
-use ::core::mem::size_of;
+use ::core::mem::{
+    align_of,
+    size_of,
+};
 
 //==================================================================================================
 // Constants
@@ -46,7 +49,8 @@ pub struct sockaddr_un {
     pub sun_path: [c_char; SUNPATHLEN],
 }
 ::static_assert::assert_eq_size!(sockaddr_un, sockaddr_un::_SIZE);
-::static_assert::assert_eq_size!(sockaddr_un, size_of::<sockaddr_storage>());
+::static_assert::assert_eq!(size_of::<sockaddr_un>() <= size_of::<sockaddr_storage>());
+::static_assert::assert_eq!(align_of::<sockaddr_un>() <= align_of::<sockaddr_storage>());
 ::static_assert::assert_eq_align!(sockaddr_un, core::mem::align_of::<c_uchar>());
 
 impl sockaddr_un {

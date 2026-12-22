@@ -64,7 +64,10 @@ extern "C" {
 #define MSG_NOSIGNAL 0x4000 /**< Do not generate SIGPIPE. */
 #define SHUT_RDWR 2 /**< Disable further sends and receives. */
 #define SOMAXCONN 128 /**< Maximum listen backlog. */
-#define _SS_PADSIZE 14 /**< Size of the sockaddr_storage padding field. */
+#define _SS_MAXSIZE 128 /**< Size of sockaddr_storage. */
+#define _SS_ALIGNSIZE 8 /**< Size of the alignment field of sockaddr_storage. */
+#define _SS_PAD1SIZE 6 /**< Size of the padding before the alignment field of sockaddr_storage. */
+#define _SS_PAD2SIZE 112 /**< Size of the padding after the alignment field of sockaddr_storage. */
 
 /*==================================================================================================
  * Types
@@ -83,11 +86,13 @@ struct sockaddr {
     char sa_data[14];        /**< Address data.   */
 };
 
-/** @brief Socket address storage, large enough for any address family. */
+/** @brief Socket address storage, large enough and aligned for any address family. */
 struct sockaddr_storage {
-    unsigned char ss_len;    /**< Total length.   */
-    sa_family_t ss_family;   /**< Address family. */
-    char __ss_pad1[14];      /**< Padding.        */
+    unsigned char ss_len;         /**< Total length.         */
+    sa_family_t ss_family;        /**< Address family.       */
+    char __ss_pad1[_SS_PAD1SIZE]; /**< Padding.              */
+    int64_t __ss_align;           /**< Forces the alignment. */
+    char __ss_pad2[_SS_PAD2SIZE]; /**< Padding.              */
 };
 
 /** @brief Linger option for SO_LINGER. */

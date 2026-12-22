@@ -505,6 +505,61 @@ static void test_inet_dgram_msghdr_flags(struct in_addr sin_addr)
     assert(ret == 0);
 }
 
+// Tests that `bind()`, `getsockname()`, `sendto()`, and `recvfrom()` take and return an IPv4
+// address in a `sockaddr_storage` that the caller passes with its full size, as portable programs
+// do, and that they report the actual length of the addresses that they return.
+static void test_inet_dgram_sockaddr_storage(struct in_addr sin_addr)
+{
+    int sockfd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(sockfd >= 0);
+
+    // Bind the socket to an ephemeral port.
+    struct sockaddr_storage bindaddr;
+    memset(&bindaddr, 0, sizeof(bindaddr));
+    struct sockaddr_in *bindaddr_in = (struct sockaddr_in *)&bindaddr;
+    bindaddr_in->sin_len = sizeof(*bindaddr_in);
+    bindaddr_in->sin_family = AF_INET;
+    bindaddr_in->sin_port = htons(0);
+    bindaddr_in->sin_addr = sin_addr;
+    int ret = bind(sockfd, (const struct sockaddr *)&bindaddr, sizeof(bindaddr));
+    assert(ret == 0);
+
+    // Learn the address that the system assigned to the socket.
+    struct sockaddr_storage self;
+    memset(&self, 0, sizeof(self));
+    socklen_t self_len = sizeof(self);
+    ret = getsockname(sockfd, (struct sockaddr *)&self, &self_len);
+    assert(ret == 0);
+    assert(self_len == sizeof(struct sockaddr_in));
+    assert(self.ss_family == AF_INET);
+    const struct sockaddr_in *self_in = (const struct sockaddr_in *)&self;
+    assert(self_in->sin_addr.s_addr == sin_addr.s_addr);
+
+    // Send a datagram to the socket itself, and receive it with its source address.
+    const char message[] = "storage";
+    const size_t message_len = sizeof(message) - 1;
+    ssize_t sent =
+        sendto(sockfd, message, message_len, 0, (const struct sockaddr *)&self, sizeof(self));
+    assert(sent == (ssize_t)message_len);
+    char buffer[16];
+    memset(buffer, 0, sizeof(buffer));
+    struct sockaddr_storage source;
+    memset(&source, 0, sizeof(source));
+    socklen_t source_len = sizeof(source);
+    ssize_t received =
+        recvfrom(sockfd, buffer, sizeof(buffer), 0, (struct sockaddr *)&source, &source_len);
+    assert(received == (ssize_t)message_len);
+    assert(memcmp(buffer, message, message_len) == 0);
+    assert(source_len == sizeof(struct sockaddr_in));
+    assert(source.ss_family == AF_INET);
+    const struct sockaddr_in *source_in = (const struct sockaddr_in *)&source;
+    assert(source_in->sin_addr.s_addr == self_in->sin_addr.s_addr);
+    assert(source_in->sin_port == self_in->sin_port);
+
+    ret = close(sockfd);
+    assert(ret == 0);
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
@@ -550,4 +605,7 @@ void test_inet_sockets(in_port_t sin_port, struct in_addr sin_addr)
     // Exercise arguments with members that C programs may leave uninitialized.
     test_inet_dgram_address_padding(sin_addr);
     test_inet_dgram_msghdr_flags(sin_addr);
+
+    // Exercise addresses in a socket address storage.
+    test_inet_dgram_sockaddr_storage(sin_addr);
 }
