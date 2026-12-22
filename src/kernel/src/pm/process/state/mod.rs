@@ -260,13 +260,25 @@ impl ProcessRefMut<'_> {
         }
     }
 
+    /// Returns the current times of the clocks against which the timers of the process are
+    /// measured, given the current wall-clock time. A running process is first charged for the CPU
+    /// time of its running thread, so that its CPU-time clock is exact.
+    pub(crate) fn timer_now(&mut self, realtime: SystemTime) -> TimerNow {
+        let cpu_time_ns: u64 = match self {
+            Self::Running(process) => process.cpu_times_ns().0,
+            process => process.state_mut().cpu_time_ns(),
+        };
+        TimerNow::new(realtime, clock::monotonic(), clock::from_nanoseconds(cpu_time_ns))
+    }
+
     /// Expires the due timers of the process: the alarm, and the POSIX timers (see
     /// [`Self::expire_posix_timers`]).
     pub(crate) fn expire_timers(&mut self, now: SystemTime) {
         let signals: &mut SignalControl = self.state_mut().signals_mut();
         signals.expire_alarm(now);
         if signals.timers().has_posix_timers() {
-            self.expire_posix_timers(&TimerNow::new(now, clock::monotonic()));
+            let now: TimerNow = self.timer_now(now);
+            self.expire_posix_timers(&now);
         }
     }
 

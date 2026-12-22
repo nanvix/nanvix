@@ -53,9 +53,16 @@ fn seconds(seconds: u64) -> SystemTime {
     SystemTime::new(seconds, 0).unwrap_or(SystemTime::EPOCH)
 }
 
-/// Builds the current times of the timer clocks, in whole seconds.
+/// Builds the current times of the timer clocks, in whole seconds, for a process that has consumed
+/// no CPU time.
 fn now(realtime: u64, monotonic: u64) -> TimerNow {
-    TimerNow::new(seconds(realtime), seconds(monotonic))
+    now_with_cpu_time(realtime, monotonic, 0)
+}
+
+/// Builds the current times of the timer clocks, in whole seconds, for a process that has consumed
+/// `cpu_time` seconds of CPU time.
+fn now_with_cpu_time(realtime: u64, monotonic: u64, cpu_time: u64) -> TimerNow {
+    TimerNow::new(seconds(realtime), seconds(monotonic), seconds(cpu_time))
 }
 
 /// Builds a timer setting of whole seconds.
@@ -284,6 +291,56 @@ fn test_absolute_timers_use_their_clock() -> bool {
 ///
 /// # Description
 ///
+/// A timer of the CPU-time clock of the process expires once the process has consumed its value of
+/// CPU time, whether the value is relative to the CPU time consumed so far or an absolute CPU time,
+/// whatever the other clocks do, and a periodic one reloads with its interval of CPU time.
+///
+fn test_cpu_time_timers_measure_cpu_time() -> bool {
+    let mut table: TimerTable = TimerTable::default();
+    let Ok(id) = table.create(TimerClock::ProcessCpuTime, Some(&signal_event(SIGUSR1, 3))) else {
+        error!("failed to create a timer");
+        return false;
+    };
+
+    // Five seconds of CPU time after the two that the process has consumed. The wall clock and the
+    // monotonic clock advance while the process sleeps, but its CPU time does not.
+    let asleep: TimerNow = now_with_cpu_time(9000, 900, 6);
+    if table
+        .set(id, false, &spec(0, 5), &now_with_cpu_time(1000, 100, 2))
+        .is_err()
+        || table.expire(&asleep, 0, none_ignored) != 0
+        || table.get(id, &asleep).ok() != Some(spec(0, 1))
+    {
+        error!("a relative CPU-time timer did not measure the CPU time of the process");
+        return false;
+    }
+    if table.expire(&now_with_cpu_time(9000, 900, 7), 0, none_ignored) != bit(SIGUSR1)
+        || table.take_notification(SIGUSR1) != (Some(3), false)
+    {
+        error!("a relative CPU-time timer did not expire once its CPU time was consumed");
+        return false;
+    }
+
+    // At ten seconds of CPU time, and then every two seconds of CPU time: 10 and 12 elapse by 13.
+    let late: TimerNow = now_with_cpu_time(9500, 950, 13);
+    if table
+        .set(id, true, &spec(2, 10), &now_with_cpu_time(9000, 900, 7))
+        .is_err()
+        || table.get(id, &now_with_cpu_time(9500, 950, 8)).ok() != Some(spec(2, 2))
+        || table.expire(&late, 0, none_ignored) != bit(SIGUSR1)
+        || table.get(id, &late).ok() != Some(spec(2, 1))
+        || table.take_notification(SIGUSR1) != (Some(3), false)
+        || table.overrun(id).ok() != Some(1)
+    {
+        error!("a periodic CPU-time timer set to an absolute time did not measure CPU time");
+        return false;
+    }
+    true
+}
+
+///
+/// # Description
+///
 /// A periodic timer reloads with its interval, and the expirations that elapse while its
 /// notification awaits delivery count as overruns, which the delivery records.
 ///
@@ -421,7 +478,7 @@ fn test_set_rejects_invalid_setting() -> bool {
         error!("an invalid number of nanoseconds was accepted");
         return false;
     }
-    let end: TimerNow = TimerNow::new(SystemTime::EPOCH, seconds(u64::MAX));
+    let end: TimerNow = TimerNow::new(SystemTime::EPOCH, seconds(u64::MAX), SystemTime::EPOCH);
     if !fails_with(table.set(id, false, &spec(0, 1), &end), ErrorCode::InvalidArgument)
         || table.get(id, &end).ok() != Some(spec(0, 0))
     {
@@ -557,6 +614,7 @@ pub(crate) fn test() -> bool {
     passed &= run_test!(test_default_notification_posts_sigalrm);
     passed &= run_test!(test_relative_timer_keeps_remaining_time);
     passed &= run_test!(test_absolute_timers_use_their_clock);
+    passed &= run_test!(test_cpu_time_timers_measure_cpu_time);
     passed &= run_test!(test_periodic_timer_counts_overruns);
     passed &= run_test!(test_timers_share_signal);
     passed &= run_test!(test_disarm_and_ignored_signal);

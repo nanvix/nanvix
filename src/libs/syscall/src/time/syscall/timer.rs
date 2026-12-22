@@ -6,15 +6,21 @@
 //!
 //! POSIX timers are kernel objects of the calling process. A timer ID (`timer_t`) carries the
 //! identifier that the kernel assigns to the timer, between one and `TIMER_MAX`, so it is never
-//! null. Timers measure `CLOCK_REALTIME` or `CLOCK_MONOTONIC`, and they notify their expirations
-//! with a signal (`SIGEV_SIGNAL`) or not at all (`SIGEV_NONE`).
+//! null. Timers measure `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, or the CPU-time clock of the calling
+//! process, and they notify their expirations with a signal (`SIGEV_SIGNAL`) or not at all
+//! (`SIGEV_NONE`). A timer of the CPU-time clock expires once the threads of the process have
+//! consumed its value of CPU time, which the kernel notices up to one scheduling quantum late, and
+//! which includes the time during which the host deschedules the virtual processor.
 //!
 
 //==================================================================================================
 // Imports
 //==================================================================================================
 
-use crate::time::cpu_clock;
+use crate::time::cpu_clock::{
+    self,
+    CpuClock,
+};
 use ::core::ptr;
 use ::sys::{
     error::{
@@ -53,6 +59,7 @@ use ::sysapi::{
     time::{
         clock_ids::{
             CLOCK_MONOTONIC,
+            CLOCK_PROCESS_CPUTIME_ID,
             CLOCK_REALTIME,
         },
         itimerspec,
@@ -85,12 +92,13 @@ use ::sysapi::{
 /// - [`ErrorCode::InvalidArgument`] if `clock_id` names an unknown clock, or if `event` requests
 ///   another notification method than `SIGEV_NONE` and `SIGEV_SIGNAL` (`SIGEV_THREAD` is not
 ///   supported), or an invalid signal.
-/// - [`ErrorCode::OperationNotSupported`] if `clock_id` names a CPU-time clock.
+/// - [`ErrorCode::OperationNotSupported`] if `clock_id` names the CPU-time clock of a thread, or
+///   of another process.
 ///
 pub fn timer_create(clock_id: clockid_t, event: Option<&sigevent>) -> Result<timer_t, Error> {
     ::syslog::trace!("timer_create(): clock_id={clock_id:?}, has_event={}", event.is_some());
 
-    check_clock(clock_id)?;
+    let clock_id: clockid_t = kernel_clock(clock_id)?;
     let event: Option<TimerEvent<sigval>> = event.map(to_timer_event).transpose()?;
     let id: u32 = __kcall_timer_create(clock_id, event.as_ref())?;
     Ok(ptr::without_provenance_mut(id as usize))
@@ -215,19 +223,23 @@ pub fn timer_getoverrun(timer: timer_t) -> Result<c_int, Error> {
         .map_err(|_| Error::new(ErrorCode::ValueOutOfRange, "overrun count out of range"))
 }
 
-/// Checks that timers can measure the clock that `clock_id` names.
-fn check_clock(clock_id: clockid_t) -> Result<(), Error> {
+/// Resolves the clock that `clock_id` names into the clock identifier that the kernel takes:
+/// `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, or `CLOCK_PROCESS_CPUTIME_ID` for the CPU-time clock of the
+/// calling process, whichever identifier names it.
+fn kernel_clock(clock_id: clockid_t) -> Result<clockid_t, Error> {
     if clock_id == CLOCK_REALTIME || clock_id == CLOCK_MONOTONIC {
-        return Ok(());
+        return Ok(clock_id);
     }
 
-    // The CPU-time clocks of the caller, and those of other processes and threads, which
-    // `cpu_clock::resolve()` rejects, are all defined but unsupported.
+    // The CPU-time clocks of threads are defined but unsupported, and so are those of other
+    // processes, which `cpu_clock::resolve()` rejects.
     let (code, reason): (ErrorCode, &str) = match cpu_clock::resolve(clock_id) {
+        Ok(Some(CpuClock::Process)) => return Ok(CLOCK_PROCESS_CPUTIME_ID),
         Ok(None) => (ErrorCode::InvalidArgument, "invalid clock id"),
-        Ok(Some(_)) | Err(_) => {
-            (ErrorCode::OperationNotSupported, "timers cannot measure CPU-time clocks")
-        },
+        Ok(Some(CpuClock::Thread)) | Err(_) => (
+            ErrorCode::OperationNotSupported,
+            "timers cannot measure the CPU-time clocks of threads and of other processes",
+        ),
     };
     ::syslog::warn!("timer_create(): {reason} (clock_id={clock_id:?})");
     Err(Error::new(code, reason))

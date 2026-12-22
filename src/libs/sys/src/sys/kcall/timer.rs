@@ -75,7 +75,8 @@ fn timer_result(result: i64, reason: &'static str) -> Result<u32, Error> {
 ///
 /// # Parameters
 ///
-/// - `clock_id`: Clock that the timer measures: `CLOCK_REALTIME` or `CLOCK_MONOTONIC`.
+/// - `clock_id`: Clock that the timer measures: `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, or
+///   `CLOCK_PROCESS_CPUTIME_ID`, the CPU-time clock of the calling process.
 /// - `event`: Notification of the expirations of the timer, or `None` to post `SIGALRM` with the
 ///   identifier of the timer as its value. Its value is the C `union sigval`, which is copied
 ///   without being read, because the caller may have set only one of its members.

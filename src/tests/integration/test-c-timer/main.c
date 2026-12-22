@@ -136,7 +136,7 @@ static void test_invalid_arguments(void)
     struct itimerspec setting = {0};
     expect_error(timer_create(CLOCK_MONOTONIC, NULL, NULL), EFAULT);
     expect_error(timer_create(-12345, NULL, &timer), EINVAL);
-    expect_error(timer_create(CLOCK_PROCESS_CPUTIME_ID, NULL, &timer), ENOTSUP);
+    expect_error(timer_create(CLOCK_THREAD_CPUTIME_ID, NULL, &timer), ENOTSUP);
     event.sigev_notify = SIGEV_THREAD;
     expect_error(timer_create(CLOCK_MONOTONIC, &event, &timer), EINVAL);
     event.sigev_notify = SIGEV_SIGNAL;
@@ -419,6 +419,97 @@ static void test_fork_does_not_inherit_timers(void)
     assert(timer_delete(timer) == 0);
 }
 
+// Spins until the calling process has consumed `ns` more nanoseconds of CPU time.
+static void spin_cpu_time(long long ns)
+{
+    long long start = now_ns(CLOCK_PROCESS_CPUTIME_ID);
+    while (now_ns(CLOCK_PROCESS_CPUTIME_ID) - start < ns) {
+    }
+}
+
+static void test_cpu_time_clocks(void)
+{
+    // Timers measure the CPU-time clock of the calling process, whichever identifier names it, but
+    // neither the CPU-time clocks of threads nor those of other processes.
+    clockid_t own = 0;
+    clockid_t thread = 0;
+    timer_t timer = NULL;
+    assert(clock_getcpuclockid(getpid(), &own) == 0);
+    assert(pthread_getcpuclockid(pthread_self(), &thread) == 0);
+    expect_error(timer_create(thread, NULL, &timer), ENOTSUP);
+    timer = create_timer(own, SIGEV_NONE, 0, NULL);
+    assert(timer_delete(timer) == 0);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        _exit((timer_create(own, NULL, &timer) == -1 && errno == ENOTSUP) ? 0 : 1);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    // A time of the CPU-time clock that has passed fires at once, before timer_settime() returns.
+    timer = create_timer(CLOCK_PROCESS_CPUTIME_ID, SIGEV_SIGNAL, SIGUSR1, (void *)(intptr_t)7);
+    int count = signal_count;
+    arm_timer(timer, TIMER_ABSTIME, 1, 0);
+    assert(signal_count == count + 1);
+    assert(timer_delete(timer) == 0);
+}
+
+static void test_cpu_time_timer(void)
+{
+    timer_t timer =
+        create_timer(CLOCK_PROCESS_CPUTIME_ID, SIGEV_SIGNAL, SIGUSR1, (void *)(intptr_t)7);
+    int count = signal_count;
+    arm_timer(timer, 0, 100 * NANOSECONDS_PER_MILLISECOND, 0);
+
+    // The process consumes no CPU time while it sleeps, so the timer neither fires nor elapses.
+    delay_ms(300);
+    assert(signal_count == count);
+    long long start = now_ns(CLOCK_PROCESS_CPUTIME_ID);
+    long long remaining = remaining_ns(timer);
+    assert(remaining > 0 && remaining <= 100 * NANOSECONDS_PER_MILLISECOND);
+
+    // The timer fires once the process has consumed the rest of its CPU time.
+    while (signal_count == count) {
+        assert(now_ns(CLOCK_PROCESS_CPUTIME_ID) - start < SIGNAL_TIMEOUT_NS);
+    }
+    assert(now_ns(CLOCK_PROCESS_CPUTIME_ID) - start >= remaining);
+    assert(last_signo == SIGUSR1);
+    assert(last_code == SI_TIMER);
+    assert(last_value == (void *)(intptr_t)7);
+    assert(remaining_ns(timer) == 0);
+    assert(timer_delete(timer) == 0);
+}
+
+static void test_periodic_cpu_time_timer_overruns(void)
+{
+    sigset_t blocked;
+    sigset_t pending;
+    assert(sigemptyset(&blocked) == 0);
+    assert(sigaddset(&blocked, SIGUSR1) == 0);
+    assert(sigprocmask(SIG_BLOCK, &blocked, NULL) == 0);
+
+    timer_t timer = create_timer(CLOCK_PROCESS_CPUTIME_ID, SIGEV_SIGNAL, SIGUSR1, NULL);
+    overrun_timer = timer;
+    max_overrun = -1;
+    int count = signal_count;
+    arm_timer(timer, 0, 10 * NANOSECONDS_PER_MILLISECOND, 10 * NANOSECONDS_PER_MILLISECOND);
+    spin_cpu_time(300 * NANOSECONDS_PER_MILLISECOND);
+    assert(sigpending(&pending) == 0);
+    assert(sigismember(&pending, SIGUSR1) == 1);
+    assert(signal_count == count);
+
+    // While its signal was pending, the timer counted its other expirations as overruns.
+    assert(sigprocmask(SIG_UNBLOCK, &blocked, NULL) == 0);
+    assert(signal_count >= count + 1);
+    assert(max_overrun >= 5);
+    struct itimerspec disarm = {0};
+    assert(timer_settime(timer, 0, &disarm, NULL) == 0);
+    overrun_timer = NULL;
+    assert(timer_delete(timer) == 0);
+}
+
 int main(void)
 {
     struct sigaction action = {0};
@@ -442,5 +533,8 @@ int main(void)
     test_default_job_control_keeps_sleep();
     test_masked_runnable_sibling();
     test_fork_does_not_inherit_timers();
+    test_cpu_time_clocks();
+    test_cpu_time_timer();
+    test_periodic_cpu_time_timer_overruns();
     return (0);
 }

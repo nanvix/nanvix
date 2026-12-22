@@ -33,7 +33,11 @@ use ::syslog::trace_syscall;
 ///
 /// # Parameters
 ///
-/// - `clock_id`: Clock that the timer measures: `CLOCK_REALTIME` or `CLOCK_MONOTONIC`.
+/// - `clock_id`: Clock that the timer measures: `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, or the
+///   CPU-time clock of the calling process, which `CLOCK_PROCESS_CPUTIME_ID` names, and so does
+///   the identifier that `clock_getcpuclockid()` returns for the calling process. A timer of the
+///   CPU-time clock expires up to one scheduling quantum late, and that clock counts the time
+///   during which the host deschedules the virtual processor as CPU time.
 /// - `sevp`: Notification of the expirations of the timer, or null to post `SIGALRM` with the
 ///   timer ID as its value.
 /// - `timerid`: Storage for the ID of the timer.
@@ -50,7 +54,9 @@ use ::syslog::trace_syscall;
 /// - [`ErrorCode::InvalidArgument`] if `clock_id` names an unknown clock, or if `sevp` requests
 ///   another notification method than `SIGEV_NONE` and `SIGEV_SIGNAL` (`SIGEV_THREAD` is not
 ///   supported), or an invalid signal.
-/// - [`ErrorCode::OperationNotSupported`] if `clock_id` names a CPU-time clock.
+/// - [`ErrorCode::OperationNotSupported`] if `clock_id` names the CPU-time clock of a thread
+///   (`CLOCK_THREAD_CPUTIME_ID`, or an identifier that `pthread_getcpuclockid()` returns), or of
+///   another process.
 ///
 /// # Safety
 ///

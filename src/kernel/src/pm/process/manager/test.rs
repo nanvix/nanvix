@@ -2551,7 +2551,8 @@ fn test_blocked_job_control_discards_opposite_pending() -> bool {
 
 /// Creates an expired timer in `control` for each signal of `signals`, with a zero value.
 fn arm_expired_timers(control: &mut SignalControl, signals: &[usize]) -> Option<()> {
-    let now: TimerNow = TimerNow::new(crate::pm::clock::now(), crate::pm::clock::monotonic());
+    let now: TimerNow =
+        TimerNow::new(crate::pm::clock::now(), crate::pm::clock::monotonic(), SystemTime::EPOCH);
     let past: TimerSpec = TimerSpec {
         interval: SystemTime::EPOCH,
         value: SystemTime::new(1, 0)?,
@@ -2793,6 +2794,84 @@ fn test_with_timers_expires_timers() -> bool {
         || running.state().is_stopped()
     {
         error!("operations on timers did not expire them in turn (seen={seen:#x})");
+        return false;
+    }
+    true
+}
+
+/// One hour, in nanoseconds: far more CPU time than a test consumes.
+const HOUR_NS: u64 = 3_600_000_000_000;
+
+/// Creates a local process manager whose running process has a timer of its CPU-time clock, which
+/// posts `SIGUSR1` once the process has consumed one more hour of CPU time, and then charges that
+/// hour to the process if `consumed` is set.
+fn cpu_time_timer_process(consumed: bool) -> Option<ProcessManager> {
+    let mut manager: ProcessManager = new_user_process_manager()?;
+    let pid: ProcessIdentifier = manager.get_pid();
+    let event: TimerEvent = TimerEvent {
+        notify: SIGEV_SIGNAL,
+        signo: i32::try_from(SIGUSR1).ok()?,
+        value: 0,
+    };
+    let hour: TimerSpec = TimerSpec {
+        interval: SystemTime::EPOCH,
+        value: SystemTime::new(3600, 0)?,
+    };
+    let armed: Result<TimerSpec, Error> = manager.with_timers(pid, |signals, now| {
+        let timers: &mut TimerTable = signals.timers_mut();
+        let id: u32 = timers.create(TimerClock::ProcessCpuTime, Some(&event))?;
+        timers.set(id, false, &hour, now)
+    });
+    if let Err(error) = armed {
+        error!("failed to arm a CPU-time timer (error={error:?})");
+        return None;
+    }
+    if consumed {
+        manager
+            .get_running_mut()
+            .state_mut()
+            .add_cpu_time_ns(HOUR_NS);
+    }
+    Some(manager)
+}
+
+/// Verifies that a timer of the CPU-time clock of a process expires once the process has consumed
+/// its value of CPU time, whichever point checks it: a timer call of the running process, the
+/// descheduling of the process, or its sleep, which the timer interrupts.
+fn test_cpu_time_timers_expire_on_cpu_time() -> bool {
+    for consumed in [false, true] {
+        let Some(mut manager) = cpu_time_timer_process(consumed) else {
+            return false;
+        };
+        let pid: ProcessIdentifier = manager.get_pid();
+        let expected: SigSet = if consumed { signal_bit(SIGUSR1) } else { 0 };
+        let pending: Result<SigSet, Error> =
+            manager.with_timers(pid, |signals, _| Ok(signals.pending()));
+        if !matches!(pending, Ok(pending) if pending == expected) {
+            error!("a timer call misjudged whether a CPU-time timer is due (consumed={consumed})");
+            return false;
+        }
+    }
+
+    let Some(mut manager) = cpu_time_timer_process(true) else {
+        return false;
+    };
+    let mut process: RunnableProcess = manager.take_running().schedule().0;
+    process.wakeup_expired_alarms(crate::pm::clock::now());
+    if process.state().signals().pending() != signal_bit(SIGUSR1) {
+        error!("descheduling a process did not expire its CPU-time timer");
+        return false;
+    }
+
+    let Some(mut manager) = cpu_time_timer_process(true) else {
+        return false;
+    };
+    let Err((sleeping, _)) = manager.take_running().sleep(None) else {
+        error!("the process did not fall asleep");
+        return false;
+    };
+    if sleeping.wakeup_alarm(crate::pm::clock::now()).is_err() {
+        error!("a due CPU-time timer did not interrupt the sleep of its process");
         return false;
     }
     true
@@ -4084,6 +4163,7 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_default_job_control_timers_keep_sleepers);
     passed &= run_test!(test_retained_interruption_does_not_hide_timer_recipient);
     passed &= run_test!(test_with_timers_expires_timers);
+    passed &= run_test!(test_cpu_time_timers_expire_on_cpu_time);
     passed &= run_test!(test_rendezvous_mask_reconciles_pending_defaults);
     passed &= super::signal::test();
     passed &= run_test!(test_ipc_precedes_newer_lifecycle);

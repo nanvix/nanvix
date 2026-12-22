@@ -27,6 +27,7 @@ use ::sys::{
         TimerEvent,
         TimerSpec,
         CLOCK_MONOTONIC,
+        CLOCK_PROCESS_CPUTIME_ID,
         CLOCK_REALTIME,
         TIMER_ABSTIME,
     },
@@ -44,7 +45,8 @@ use ::sys::{
 /// # Parameters
 ///
 /// - `pid`: Identifier of the calling process.
-/// - `arg0`: Clock that the timer measures: `CLOCK_REALTIME` or `CLOCK_MONOTONIC`.
+/// - `arg0`: Clock that the timer measures: `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, or
+///   `CLOCK_PROCESS_CPUTIME_ID`, the CPU-time clock of the calling process.
 /// - `arg1`: User-space address of the [`TimerEvent`] that describes the notification of the
 ///   expirations of the timer, or zero to post `SIGALRM` with the identifier of the timer as its
 ///   value.
@@ -172,6 +174,7 @@ fn do_timer_create(
     let clock: TimerClock = match i32::try_from(clock_id) {
         Ok(CLOCK_REALTIME) => TimerClock::Realtime,
         Ok(CLOCK_MONOTONIC) => TimerClock::Monotonic,
+        Ok(CLOCK_PROCESS_CPUTIME_ID) => TimerClock::ProcessCpuTime,
         _ => return Err(Error::new(ErrorCode::InvalidArgument, "unsupported timer clock")),
     };
     let event: Option<TimerEvent> = match event_address {

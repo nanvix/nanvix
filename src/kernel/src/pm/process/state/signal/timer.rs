@@ -13,6 +13,11 @@
 //! time when the wall clock jumps forward. A timer set to a time of the wall clock compares that
 //! time against the wall clock. The `alarm()` timer runs on the wall clock.
 //!
+//! A POSIX timer of the CPU-time clock of the process measures the CPU time that the threads of the
+//! process consume, which advances only while one of them runs. The process manager charges that
+//! time when a thread leaves the processor, and expires the timer then, so the timer too is noticed
+//! up to one scheduling quantum late.
+//!
 //! A POSIX timer queues at most one notification: while it awaits delivery, further expirations of
 //! the timer count as overruns. The notifications of timers that share a signal are delivered in
 //! turn, oldest first, and the signal stays pending until the last of them is delivered. The
@@ -83,6 +88,8 @@ pub enum TimerClock {
     Realtime,
     /// Monotonic time since boot, which a snapshot restore preserves.
     Monotonic,
+    /// CPU time consumed by the threads of the process, including the terminated ones.
+    ProcessCpuTime,
 }
 
 ///
@@ -96,6 +103,8 @@ pub struct TimerNow {
     realtime: SystemTime,
     /// Current monotonic time.
     monotonic: SystemTime,
+    /// CPU time that the process has consumed.
+    process_cpu_time: SystemTime,
 }
 
 ///
@@ -204,11 +213,13 @@ impl TimerNow {
     ///
     /// - `realtime`: Current wall-clock time.
     /// - `monotonic`: Current monotonic time.
+    /// - `process_cpu_time`: CPU time that the process has consumed.
     ///
-    pub fn new(realtime: SystemTime, monotonic: SystemTime) -> Self {
+    pub fn new(realtime: SystemTime, monotonic: SystemTime, process_cpu_time: SystemTime) -> Self {
         Self {
             realtime,
             monotonic,
+            process_cpu_time,
         }
     }
 
@@ -217,6 +228,7 @@ impl TimerNow {
         match clock {
             TimerClock::Realtime => self.realtime,
             TimerClock::Monotonic => self.monotonic,
+            TimerClock::ProcessCpuTime => self.process_cpu_time,
         }
     }
 }
@@ -416,7 +428,8 @@ impl TimerTable {
     /// A zero value disarms the timer. Otherwise, the timer expires once the value elapses or, if
     /// `absolute` is set, once its clock reaches the value, which may have passed already. A timer
     /// with a non-zero interval then reloads with it. The interval becomes the reload value of the
-    /// timer even when the timer is disarmed, as POSIX requires.
+    /// timer even when the timer is disarmed, as POSIX requires. The value of a timer of the
+    /// CPU-time clock of the process elapses as the process consumes CPU time.
     ///
     /// # Parameters
     ///
@@ -451,8 +464,14 @@ impl TimerTable {
         } else if absolute {
             (timer.clock, Some(to_system_time(value)))
         } else {
-            match now.monotonic.checked_add_duration(&value) {
-                Some(deadline) => (TimerClock::Monotonic, Some(deadline)),
+            // An interval of the wall clock elapses on the monotonic clock, which a snapshot
+            // restore preserves, but an interval of CPU time elapses only while the process runs.
+            let base: TimerClock = match timer.clock {
+                TimerClock::Realtime | TimerClock::Monotonic => TimerClock::Monotonic,
+                TimerClock::ProcessCpuTime => TimerClock::ProcessCpuTime,
+            };
+            match now.of(base).checked_add_duration(&value) {
+                Some(deadline) => (base, Some(deadline)),
                 None => return Err(invalid_argument("timer expiration is out of range")),
             }
         };
