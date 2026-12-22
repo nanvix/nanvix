@@ -67,7 +67,10 @@
  *      the library and releases its range with the locks of the dynamic loader released, once it
  *      removed the library from the loaded ones, so a child may be duplicated in between. The main
  *      thread forks children that load a copy of the library under another name, which must get
- *      the range of the library, unless the child has the library loaded.
+ *      the range of the library, unless the child has the library loaded. The loader keeps no
+ *      descriptor of a library, and opens its file close-on-fork, so each child must first get from
+ *      dup() the lowest descriptor that was free before the thread started, whether it has the
+ *      library loaded or not.
  *  16. The main thread creates and joins threads with 16 MiB stacks, and another thread forks
  *      children while the main thread is inside pthread_create(), which reserves and maps the
  *      stack of a thread before it registers the thread. On a single processor, the thread that
@@ -81,6 +84,12 @@
  *  17. As case 14, with shared mappings, whose pages the children share instead of copying them on
  *      write. A child duplicated while mmap() maps the range shares the pages that are mapped by
  *      then, and must unmap them, which leaves them mapped in the parent, and release the range.
+ *  18. A thread opens a shared library by a bare name and closes it back to back, and the main
+ *      thread sends it signals whose handler forks a child. The loader resolves the name by opening
+ *      and closing files, which the child does not inherit, as they are close-on-fork, and blocks
+ *      the signals while one is open. The child duplicates a descriptor, which may get the number
+ *      of one of them, and goes on with what the thread was doing: the descriptor must still be
+ *      open once the library is open.
  *
  * Every wait is bounded, so that a regression fails instead of hanging: children are polled with
  * waitpid(WNOHANG) until a deadline and killed if they hang, and alarm() fires if a case goes too
@@ -92,6 +101,7 @@
 
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
 #include <semaphore.h>
@@ -182,10 +192,15 @@ _Static_assert((ROUND_WATCHDOG_SECONDS * NANOSECONDS_PER_SECOND) >
 #define CHILD_DLERROR_FAILED 11       /* dlerror() did not report a failed dlopen(). */
 #define CHILD_RANGE_TAKEN 12          /* A range that the busy thread maps or unloads was taken. */
 #define CHILD_STACK_MOVED 13          /* A thread did not get the range of the stacks of case 16. */
+#define CHILD_DESCRIPTOR_LEAKED 14    /* A child of case 15 inherited a descriptor of the loader. */
+#define CHILD_DESCRIPTOR_CLOSED 15    /* The loader closed a descriptor of a child of case 18. */
 
 /* Shared library that cases 6 and 15 open, and a symbol that it defines. */
 #define LIBRARY_PATH "lib/libmul.so"
 #define LIBRARY_SYMBOL "add"
+
+/* Bare name of the shared library, which case 18 opens, and which the loader resolves. */
+#define LIBRARY_NAME "libmul.so"
 
 /* Copy of the shared library under another name, which the children of case 15 open. */
 #define LIBRARY_COPY_PATH "lib/libmul-pie.so"
@@ -256,6 +271,15 @@ static atomic_uintptr_t library_base;
 
 /* Address of the symbol of the library that the busy thread of case 15 loads, once it settled. */
 static atomic_uintptr_t library_symbol;
+
+/* Lowest descriptor that was free before the busy thread of case 15 started. */
+static int free_descriptor;
+
+/* Whether the process is a child that the signal handler of case 18 forked. */
+static atomic_int forked_by_handler;
+
+/* Descriptor that the signal handler of case 18 duplicated in a child, or -1. */
+static int handler_descriptor = -1;
 
 /* Attributes of the threads of case 16, whose stacks are STACK_LENGTH bytes long. */
 static pthread_attr_t stack_attributes;
@@ -428,13 +452,28 @@ static int remap_range(void)
     return (0);
 }
 
+/* Returns the lowest free descriptor, which dup() returns, or -1 if dup() or close() fail. */
+static int lowest_free_descriptor(void)
+{
+    int fd = dup(STDOUT_FILENO);
+    return (((fd < 0) || (close(fd) != 0)) ? -1 : fd);
+}
+
 /*
- * Opens a copy of the library that the busy thread of case 15 loads and unloads, which must get the
+ * Checks that the child has the descriptors that the parent had before the busy thread of case 15
+ * started, and opens a copy of the library that the thread loads and unloads, which must get the
  * range of the library, as every page and address of the range must be free, unless the child has
  * the library loaded. Runs in a child.
  */
 static int load_library_copy(void)
 {
+    int fd = lowest_free_descriptor();
+    if (fd < 0) {
+        return (CHILD_DESCRIPTOR_FAILED);
+    }
+    if (fd != free_descriptor) {
+        return (CHILD_DESCRIPTOR_LEAKED);
+    }
     void *handle = dlopen(LIBRARY_COPY_PATH, RTLD_NOW);
     if (handle == NULL) {
         return (CHILD_LIBRARY_FAILED);
@@ -624,6 +663,37 @@ static void *load_and_unload(void *argument)
             report("the library moved (iteration=%u, symbol=%p)\n", iteration, symbol);
         }
         if ((dlclose(handle) != 0) || failed || moved) {
+            atomic_store(&busy_thread_failed, 1);
+            break;
+        }
+        atomic_fetch_add(&busy_iterations, 1);
+    }
+    return (NULL);
+}
+
+/* Checks that the descriptor that the signal handler of case 18 duplicated is open, in a child. */
+static int check_handler_descriptor(void)
+{
+    if (handler_descriptor < 0) {
+        return (CHILD_DESCRIPTOR_FAILED);
+    }
+    return ((fcntl(handler_descriptor, F_GETFD) < 0) ? CHILD_DESCRIPTOR_CLOSED : 0);
+}
+
+/*
+ * Opens the shared library by a bare name and closes it back to back. In a child that the signal
+ * handler of case 18 forked, the thread checks the descriptor that the handler duplicated once the
+ * library is open, and ends the process.
+ */
+static void *open_by_name(void *argument)
+{
+    (void)argument;
+    while (!atomic_load(&stop_busy_thread)) {
+        void *handle = dlopen(LIBRARY_NAME, RTLD_NOW);
+        if (atomic_load(&forked_by_handler)) {
+            _exit(check_handler_descriptor());
+        }
+        if ((handle == NULL) || (dlclose(handle) != 0)) {
             atomic_store(&busy_thread_failed, 1);
             break;
         }
@@ -1108,9 +1178,17 @@ static int test_mapping(void)
     return (fork_once_settled(map_and_unmap, remap_range));
 }
 
-/* Case 15: forks children that load a copy of a library while a thread loads and unloads it. */
+/*
+ * Case 15: forks children that load a copy of a library while a thread loads and unloads it. The
+ * lowest free descriptor is recorded before the thread starts.
+ */
 static int test_unloading(void)
 {
+    free_descriptor = lowest_free_descriptor();
+    if (free_descriptor < 0) {
+        report("dup() or close() failed (errno=%d)\n", errno);
+        return (FAILURE_SETUP);
+    }
     return (fork_once_settled(load_and_unload, load_library_copy));
 }
 
@@ -1448,6 +1526,70 @@ static int test_fork_in_handler_libc(void)
 }
 
 /*
+ * Forks a child that duplicates a descriptor and goes on with what the thread was doing, and waits
+ * for the child. Handles the signals of case 18.
+ */
+static void fork_and_go_on(int signum)
+{
+    (void)signum;
+    int saved_errno = errno;
+    pid_t pid = fork();
+    if (pid == 0) {
+        handler_descriptor = dup(STDOUT_FILENO);
+        atomic_store(&forked_by_handler, 1);
+    } else if (pid < 0) {
+        /* The main thread signals the thread again if the process cannot be duplicated now. */
+        if (errno != EAGAIN) {
+            atomic_store(&handler_failure, FAILURE_FORK);
+        }
+    } else {
+        int status = 0;
+        pid_t reaped;
+        do {
+            reaped = waitpid(pid, &status, 0);
+        } while ((reaped < 0) && (errno == EINTR));
+        if ((reaped != pid) || !WIFEXITED(status) || (WEXITSTATUS(status) != 0)) {
+            atomic_store(&handler_failure, FAILURE_CHILD);
+        }
+        atomic_fetch_add(&forks_done, 1);
+    }
+    atomic_fetch_add(&signals_handled, 1);
+    errno = saved_errno;
+}
+
+/*
+ * Case 18: a signal handler forks while its thread opens a library by a bare name, and the child
+ * goes on with what the thread was doing. If the handler hangs, its thread keeps the locks of
+ * fork(), so the run is aborted.
+ */
+static int test_probing_in_handler(void)
+{
+    struct sigaction action = {0};
+    action.sa_handler = fork_and_go_on;
+    if ((sigemptyset(&action.sa_mask) != 0) || (sigaction(SIGUSR1, &action, NULL) != 0)) {
+        report("sigaction() failed (errno=%d)\n", errno);
+        return (FAILURE_SETUP);
+    }
+
+    pthread_t thread;
+    int failure = start_busy_thread(&thread, open_by_name, NULL);
+    if (failure != 0) {
+        return (failure);
+    }
+    atomic_store(&signals_handled, 0);
+    atomic_store(&handler_failure, 0);
+    for (unsigned int round = 0; (round < ROUNDS) && (failure == 0); round++) {
+        failure = signal_until_forked(thread, round);
+    }
+    if (failure != 0) {
+        report("handler failed\n");
+    }
+
+    int stopped = stop_busy_thread_and_join(thread);
+    return ((failure != 0) ? failure : stopped);
+}
+
+/*
  * Runs a case under its watchdog, reports its outcome, and returns the exit status of the run so
  * far.
  */
@@ -1499,6 +1641,7 @@ int main(void)
     status = run_case(8, "fork in signal handler, registries", test_fork_in_handler_registries,
                       status);
     status = run_case(13, "fork in signal handler, C library", test_fork_in_handler_libc, status);
+    status = run_case(18, "probing in signal handler", test_probing_in_handler, status);
 
     if (status != 0) {
         report("FAILED (status=%d)\n", status);

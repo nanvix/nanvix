@@ -7,10 +7,7 @@
 
 use super::dynlib::DlHandle;
 use crate::{
-    dlfcn::syscall::{
-        dynlib::DynamicLibrary,
-        DYNAMIC_LIBRARY_REGISTRY,
-    },
+    dlfcn::syscall::dynlib::DynamicLibrary,
     fork_handlers::{
         lock_masked,
         MaskedGuard,
@@ -54,7 +51,7 @@ pub fn dlclose(handle: &DlHandle) -> Result<(), Error> {
     // registry removal is deferred to phase 3, after every destructor has run.
     let fini_order: Vec<Arc<Mutex<DynamicLibrary>>> = {
         let registry: MaskedGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
-            lock_masked(&DYNAMIC_LIBRARY_REGISTRY);
+            super::lock_registry_for_update();
 
         // Check if the dynamic library file is open.
         let root: &Arc<Mutex<DynamicLibrary>> = match registry.get(handle) {
@@ -203,7 +200,7 @@ pub fn dlclose(handle: &DlHandle) -> Result<(), Error> {
     };
     {
         let mut registry: MaskedGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
-            lock_masked(&DYNAMIC_LIBRARY_REGISTRY);
+            super::lock_registry_for_update();
         for dlfile in fini_order.iter() {
             let handle: DlHandle = dlfile.lock().handle();
             if !registry.contains_key(&handle) {
@@ -246,8 +243,8 @@ pub fn dlclose(handle: &DlHandle) -> Result<(), Error> {
     }
 
     // Drop the libraries now that all destructors have run and they have been
-    // removed from the registry, unmapping their segments, and releasing their
-    // address ranges and file descriptors. The registry lock is not held here.
+    // removed from the registry, unmapping their segments and releasing their
+    // address ranges. The registry lock is not held here.
     drop(fini_order);
     drop(signal_mask);
 

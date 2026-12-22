@@ -112,8 +112,7 @@ pub(crate) mod close_route;
 #[cfg(feature = "syscall")]
 pub(crate) mod rpc;
 
-/// Gate that lets `fork()` take the locks of the thread registry and of the `mmap()` family ahead of
-/// the other threads.
+/// Gates that let `fork()` take some of the locks of the library ahead of the other threads.
 #[cfg(feature = "syscall")]
 pub(crate) mod fork_gate;
 

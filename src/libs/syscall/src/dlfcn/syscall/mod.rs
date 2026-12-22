@@ -67,7 +67,9 @@ use ::sys::{
 /// Registry of the loaded libraries, keyed by handle. `fork()` takes the lock, so its holders block
 /// the signals that they could catch (see [`lock_masked()`]), as do the holders of the other locks
 /// of the loader below. A holder of the registry may wait for the lock of a library, so the threads
-/// that lock a library without the registry block these signals too.
+/// that lock a library without the registry block these signals too. The threads that load or
+/// unload libraries, which hold the registry across kernel calls, take it with
+/// [`lock_registry_for_update()`].
 static DYNAMIC_LIBRARY_REGISTRY: Lazy<Mutex<BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 
@@ -272,18 +274,36 @@ fn substitute_origin(entry: &str) -> String {
     entry.replace("$ORIGIN", ".")
 }
 
-/// Returns `true` if a regular file exists at `candidate`.
+/// Returns `true` if a regular file exists at `candidate`. The probe opens the file close-on-fork
+/// and close-on-exec, as [`DynamicLibrary::open()`] does. The caller may not hold the registry,
+/// whose holders block the signals that they could catch, so the probe blocks them itself until it
+/// closed the file. Otherwise, a handler could fork while the file is open, and a child that went
+/// on with the probe, which does not inherit its descriptor, would close another descriptor that
+/// the child got with the same number.
 fn probe_exists(candidate: &str) -> bool {
     let path: crate::safe::FileSystemPath = match crate::safe::FileSystemPath::new(candidate) {
         Ok(p) => p,
         Err(_) => return false,
     };
-    crate::safe::FileSystem::open_regular_file(
+    let _signal_mask: Option<SignalMaskGuard> = match SignalMaskGuard::block_all() {
+        Ok(signal_mask) => Some(signal_mask),
+        Err(_error) => {
+            ::syslog::warn!("probe_exists(): failed to block signals (error={_error:?})");
+            None
+        },
+    };
+    // The file closes at the end of this statement, with signals still blocked. Returning the
+    // expression instead would close it after unblocking them, as the temporaries of the tail
+    // expression of a function outlive its locals.
+    let exists: bool = crate::safe::FileSystem::open_regular_file(
         &path,
-        &crate::safe::RegularFileOpenFlags::read_only(),
+        &crate::safe::RegularFileOpenFlags::read_only()
+            .set_close_on_fork(true)
+            .set_close_on_exec(true),
         None,
     )
-    .is_ok()
+    .is_ok();
+    exists
 }
 
 /// Populates `GLOBAL_SYMBOL_TABLE` from the executable's `.dynsym`/`.dynstr`
@@ -551,16 +571,39 @@ pub(super) fn run_global_destructors() {
 ///
 /// # Description
 ///
+/// Locks the registry of libraries for a thread that loads or unloads libraries, which holds the
+/// registry across kernel calls. Like [`lock_masked()`], it blocks the signals that the calling
+/// thread could catch until the registry is unlocked. The calling thread first waits at the fork
+/// gate of the loader (see `crate::fork_gate`), so that a fork does not starve behind a thread that
+/// loads and unloads libraries back to back. It must therefore hold none of the locks that
+/// `fork()` takes.
+///
+/// # Returns
+///
+/// A guard of the registry.
+///
+fn lock_registry_for_update() -> MaskedGuard<'static, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>>
+{
+    crate::fork_gate::wait_for_loader();
+    lock_masked(&DYNAMIC_LIBRARY_REGISTRY)
+}
+
+///
+/// # Description
+///
 /// Takes the locks of the loader before the calling process is duplicated, in their order: the
 /// registry of libraries, the libraries pinned in the global scope, the libraries pinned for their
 /// fork handlers, the global symbol table, the search paths, and the error that `dlerror()`
 /// reports. This is the `prepare` fork handler of the loader. It first completes the initialization
 /// of the global symbol table, so that no initialization is in progress when the process is
-/// duplicated, and records the identifier of the calling thread for [`unlock_in_child()`].
+/// duplicated, records the identifier of the calling thread for [`unlock_in_child()`], and
+/// announces itself at the fork gate of the loader, so that it takes the registry ahead of the
+/// threads that load and unload libraries.
 ///
 pub(crate) fn lock_for_fork() {
     dlinit();
     let tid: i32 = dlopen::current_tid().unwrap_or(-1);
+    crate::fork_gate::announce_to_loader();
     fork_handlers::lock_for_fork(&DYNAMIC_LIBRARY_REGISTRY);
     FORKING_TID.store(tid, Ordering::Relaxed);
     fork_handlers::lock_for_fork(&GLOBAL_PINNED_LIBRARIES);
@@ -573,8 +616,9 @@ pub(crate) fn lock_for_fork() {
 ///
 /// # Description
 ///
-/// Releases the locks of the loader that [`lock_for_fork()`] took, in the parent. This is the
-/// `parent` fork handler of the loader.
+/// Releases the locks of the loader that [`lock_for_fork()`] took, in the parent, and withdraws
+/// its announcement at the fork gate of the loader. This is the `parent` fork handler of the
+/// loader.
 ///
 /// # Safety
 ///
@@ -590,16 +634,18 @@ pub(crate) unsafe fn unlock_in_parent() {
         fork_handlers::unlock_after_fork(&GLOBAL_PINNED_LIBRARIES);
         fork_handlers::unlock_after_fork(&DYNAMIC_LIBRARY_REGISTRY);
     }
+    crate::fork_gate::withdraw_from_loader();
 }
 
 ///
 /// # Description
 ///
 /// Releases, in the child, the locks of the loader that [`lock_for_fork()`] took in the parent,
-/// and the lock of each library. This is the `child` fork handler of the loader. While `fork()`
-/// holds the registry, the other threads only read the libraries, so a library that one of them
-/// locked is consistent, and the threads do not exist in the child. No thread finishes the
-/// constructors that they were running either, so the child fails to open their libraries (see
+/// and the lock of each library, and clears the announcements at the fork gate of the loader. This
+/// is the `child` fork handler of the loader. While `fork()` holds the registry, the other threads
+/// only read the libraries, so a library that one of them locked is consistent, and the threads do
+/// not exist in the child. No thread finishes the constructors that they were running either, so
+/// the child fails to open their libraries (see
 /// [`InitState::forget_other_threads()`](dynlib::InitState::forget_other_threads)).
 ///
 /// # Safety
@@ -617,6 +663,7 @@ pub(crate) unsafe fn unlock_in_child() {
         fork_handlers::unlock_after_fork(&GLOBAL_PINNED_LIBRARIES);
         fork_handlers::unlock_after_fork(&DYNAMIC_LIBRARY_REGISTRY);
     }
+    crate::fork_gate::reset_loader();
     let forking_tid: Option<i32> =
         Some(FORKING_TID.load(Ordering::Relaxed)).filter(|tid| *tid >= 0);
     let child_tid: Option<i32> = dlopen::current_tid().ok();
