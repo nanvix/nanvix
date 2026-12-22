@@ -10,6 +10,10 @@ use crate::{
         Error,
         ErrorCode,
     },
+    kcall::{
+        address_argument,
+        size_argument,
+    },
     kcall2,
     number::KcallNumber,
 };
@@ -46,7 +50,8 @@ pub const MAX_DEBUG_MESSAGE_SIZE: usize = ::config::kernel::DEBUG_BUFFER_SIZE;
 ///
 #[unsafe(no_mangle)]
 pub fn __kcall_debug(buf: *const u8, size: usize) -> Result<(), Error> {
-    let result: i64 = kcall2!(KcallNumber::Debug.into(), buf as u32, size as u32);
+    let result: i64 =
+        kcall2!(KcallNumber::Debug.into(), address_argument(buf as usize)?, size_argument(size)?);
 
     if result == 0 {
         Ok(())

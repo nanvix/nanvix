@@ -2,6 +2,14 @@
 // Licensed under the MIT License.
 
 //==================================================================================================
+// Modules
+//==================================================================================================
+
+/// Tests of addresses above 4 GiB, which exist only on 64-bit targets.
+#[cfg(target_pointer_width = "64")]
+mod above_4_gib;
+
+//==================================================================================================
 // Imports
 //==================================================================================================
 
@@ -393,6 +401,8 @@ fn test_mmap_multi_page() -> bool {
 /// Tests kernel calls in the process management kernel calls.
 ///
 pub fn test() {
+    #[cfg(target_pointer_width = "64")]
+    above_4_gib::test();
     crate::test!(test_mmap_munmap());
     crate::test!(test_mmap_write_munmap());
     crate::test!(test_mmap_munmap_many_times_inplace());

@@ -10,6 +10,7 @@ use crate::{
         Error,
         ErrorCode,
     },
+    kcall::address_argument,
     kcall1,
     kcall2,
     kcall4,
@@ -30,7 +31,8 @@ use ::sysapi::signal::sigval;
 /// # Description
 ///
 /// Converts the address of a kernel-call argument into the 32-bit register that carries it,
-/// rejecting an address that does not fit rather than silently truncating it.
+/// rejecting an address that does not fit rather than silently truncating it (see
+/// [`address_argument()`]).
 ///
 /// # Parameters
 ///
@@ -41,8 +43,7 @@ use ::sysapi::signal::sigval;
 /// Upon success, the address is returned. Upon failure, an error is returned instead.
 ///
 fn argument_address<T>(argument: *const T) -> Result<u32, Error> {
-    u32::try_from(argument as usize)
-        .map_err(|_| Error::new(ErrorCode::InvalidArgument, "argument address exceeds u32::MAX"))
+    address_argument(argument as usize)
 }
 
 ///

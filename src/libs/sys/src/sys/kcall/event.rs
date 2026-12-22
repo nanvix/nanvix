@@ -26,7 +26,12 @@ use crate::{
 
 #[unsafe(no_mangle)]
 pub fn __kcall_resume(event: EventDescriptor) -> Result<(), Error> {
-    let result: i64 = kcall1!(KcallNumber::Resume.into(), usize::from(event) as u32);
+    // The kernel call carries the descriptor in a 32-bit register: reject one that does not fit,
+    // rather than resuming another event.
+    let event_raw: u32 = u32::try_from(usize::from(event)).map_err(|_| {
+        Error::new(ErrorCode::InvalidArgument, "event descriptor exceeds the kernel-call ABI")
+    })?;
+    let result: i64 = kcall1!(KcallNumber::Resume.into(), event_raw);
 
     if result == 0 {
         Ok(())

@@ -10,6 +10,7 @@ use crate::{
         Error,
         ErrorCode,
     },
+    kcall::address_argument,
     kcall0,
     kcall1,
     kcall2,
@@ -397,8 +398,8 @@ pub fn __kcall_sigcheckpoint(
         oldset.map_or(::core::ptr::null_mut(), |oldset| oldset as *mut SigSet);
     let result: i64 = kcall2!(
         KcallNumber::Sigcheckpoint.into(),
-        set_ptr as usize as u32,
-        oldset_ptr as usize as u32
+        address_argument(set_ptr as usize)?,
+        address_argument(oldset_ptr as usize)?
     );
     if result < 0 {
         Err(Error::new(ErrorCode::try_from(result)?, "failed to checkpoint signals"))
@@ -439,8 +440,8 @@ pub unsafe fn __kcall_sigaction(
     let result: i64 = kcall3!(
         KcallNumber::Sigaction.into(),
         signum as u32,
-        act as usize as u32,
-        oldact as usize as u32
+        address_argument(act as usize)?,
+        address_argument(oldact as usize)?
     );
 
     if result < 0 {
@@ -483,8 +484,8 @@ pub unsafe fn __kcall_sigprocmask(
     let result: i64 = kcall3!(
         KcallNumber::Sigprocmask.into(),
         how as u32,
-        set as usize as u32,
-        oldset as usize as u32
+        address_argument(set as usize)?,
+        address_argument(oldset as usize)?
     );
 
     if result < 0 {
@@ -518,14 +519,7 @@ pub unsafe fn __kcall_sigprocmask(
 /// pointer to a [`SigSet`] value.
 ///
 pub unsafe fn __kcall_sigpending(set: *mut SigSet) -> Result<(), Error> {
-    // The kernel call carries the address in a single 32-bit register, so reject a pointer that does
-    // not fit rather than silently truncating it (which could forward a wrong address on a 64-bit
-    // image whose buffer sits above 4 GiB).
-    let set_raw: u32 = u32::try_from(set as usize).map_err(|_| {
-        Error::new(ErrorCode::InvalidArgument, "signal set address exceeds u32::MAX")
-    })?;
-
-    let result: i64 = kcall1!(KcallNumber::Sigpending.into(), set_raw);
+    let result: i64 = kcall1!(KcallNumber::Sigpending.into(), address_argument(set as usize)?);
 
     if result < 0 {
         Err(Error::new(ErrorCode::try_from(result)?, "failed to sigpending()"))
@@ -562,14 +556,7 @@ pub unsafe fn __kcall_sigpending(set: *mut SigSet) -> Result<(), Error> {
 /// pointer to a [`SigSet`] value.
 ///
 pub unsafe fn __kcall_sigsuspend(mask: *const SigSet) -> Result<(), Error> {
-    // The kernel call carries the address in a single 32-bit register, so reject a pointer that does
-    // not fit rather than silently truncating it (which could forward a wrong address on a 64-bit
-    // image whose buffer sits above 4 GiB).
-    let mask_raw: u32 = u32::try_from(mask as usize).map_err(|_| {
-        Error::new(ErrorCode::InvalidArgument, "signal mask address exceeds u32::MAX")
-    })?;
-
-    let result: i64 = kcall1!(KcallNumber::Sigsuspend.into(), mask_raw);
+    let result: i64 = kcall1!(KcallNumber::Sigsuspend.into(), address_argument(mask as usize)?);
 
     if result < 0 {
         Err(Error::new(ErrorCode::try_from(result)?, "sigsuspend() interrupted"))
@@ -600,13 +587,7 @@ pub unsafe fn __kcall_sigsuspend(mask: *const SigSet) -> Result<(), Error> {
 /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
 ///
 pub fn __kcall_sig_restorer(restorer: usize) -> Result<(), Error> {
-    // The kernel call carries the address in a single 32-bit register, so reject a restorer that
-    // does not fit rather than silently truncating it (which could register a wrong address, or even
-    // pass kernel validation, on a 64-bit image whose trampoline sits above 4 GiB).
-    let restorer_raw: u32 = u32::try_from(restorer)
-        .map_err(|_| Error::new(ErrorCode::InvalidArgument, "restorer address exceeds u32::MAX"))?;
-
-    let result: i64 = kcall1!(KcallNumber::SigRestorer.into(), restorer_raw);
+    let result: i64 = kcall1!(KcallNumber::SigRestorer.into(), address_argument(restorer)?);
 
     if result < 0 {
         Err(Error::new(ErrorCode::try_from(result)?, "failed to register signal restorer"))
@@ -768,10 +749,8 @@ pub fn __kcall_create_thread(args: &mut ThreadCreateArgs) -> Result<ThreadIdenti
 
     // The kernel takes the arguments in a form that is valid for every bit pattern.
     let raw_args: RawThreadCreateArgs = RawThreadCreateArgs::from(&*args);
-    let result: i64 = kcall1!(
-        KcallNumber::CreateThread.into(),
-        &raw_args as *const RawThreadCreateArgs as usize as u32
-    );
+    let raw_args_addr: u32 = address_argument(&raw_args as *const RawThreadCreateArgs as usize)?;
+    let result: i64 = kcall1!(KcallNumber::CreateThread.into(), raw_args_addr);
 
     // NOTE: errors may happen on resource exhaustion, but are still unlikely in general.
     if unlikely(result < 0) {
@@ -810,6 +789,8 @@ pub fn __kcall_exit_thread(status: usize) -> Result<!, Error> {
     // Dropping the response stash may enter the allocator. Keep signals blocked so allocator
     // cleanup cannot deliver a handler that recreates request state for this departing thread.
     crate::ipc::clear_request_state(tid);
+    // The kernel keeps 32 bits of the exit status of a thread, so the higher bits of a wider status
+    // are dropped.
     let result: i64 = kcall1!(KcallNumber::ExitThread.into(), status as u32);
 
     unsafe {
@@ -838,8 +819,8 @@ pub fn __kcall_exit_thread(status: usize) -> Result<!, Error> {
 ///
 #[unsafe(no_mangle)]
 pub fn __kcall_join_thread(tid: ThreadIdentifier, retval: &mut usize) -> Result<(), Error> {
-    let result: i64 =
-        kcall2!(KcallNumber::JoinThread.into(), i32::from(tid) as u32, retval as *mut usize as u32);
+    let retval_addr: u32 = address_argument(retval as *mut usize as usize)?;
+    let result: i64 = kcall2!(KcallNumber::JoinThread.into(), i32::from(tid) as u32, retval_addr);
 
     // NOTE: errors are unlikely because join typically succeeds for a valid thread.
     if unlikely(result != 0) {
@@ -907,10 +888,8 @@ pub fn __kcall_detach_thread(tid: ThreadIdentifier) -> Result<(), Error> {
 pub fn __kcall_duplicate(args: &ThreadCreateArgs) -> Result<ProcessIdentifier, Error> {
     // The kernel takes the arguments in a form that is valid for every bit pattern.
     let raw_args: RawThreadCreateArgs = RawThreadCreateArgs::from(args);
-    let result: i64 = kcall1!(
-        KcallNumber::Duplicate.into(),
-        &raw_args as *const RawThreadCreateArgs as usize as u32
-    );
+    let raw_args_addr: u32 = address_argument(&raw_args as *const RawThreadCreateArgs as usize)?;
+    let result: i64 = kcall1!(KcallNumber::Duplicate.into(), raw_args_addr);
 
     if unlikely(result < 0) {
         Err(Error::new(ErrorCode::try_from(result)?, "failed to duplicate process"))
@@ -945,7 +924,11 @@ pub fn __kcall_duplicate(args: &ThreadCreateArgs) -> Result<ProcessIdentifier, E
 ///
 #[unsafe(no_mangle)]
 pub fn __kcall_execv(args: &ExecvArgs) -> Error {
-    let result: i64 = kcall1!(KcallNumber::Execv.into(), args as *const ExecvArgs as usize as u32);
+    let args_addr: u32 = match address_argument(args as *const ExecvArgs as usize) {
+        Ok(args_addr) => args_addr,
+        Err(error) => return error,
+    };
+    let result: i64 = kcall1!(KcallNumber::Execv.into(), args_addr);
 
     // The kernel returns only on failure; a successful `execv()` replaces the image and never
     // returns to this call site.
@@ -993,7 +976,7 @@ pub fn __kcall_lock_mutex(
 
     let result: i64 = kcall3!(
         KcallNumber::MutexLock.into(),
-        usize::from(mutex_addr) as u32,
+        address_argument(usize::from(mutex_addr))?,
         seconds,
         nanoseconds
     );
@@ -1025,7 +1008,8 @@ pub fn __kcall_lock_mutex(
 ///
 #[unsafe(no_mangle)]
 pub fn __kcall_unlock_mutex(mutex_addr: MutexAddress) -> Result<(), Error> {
-    let result: i64 = kcall1!(KcallNumber::MutexUnlock.into(), usize::from(mutex_addr) as u32);
+    let result: i64 =
+        kcall1!(KcallNumber::MutexUnlock.into(), address_argument(usize::from(mutex_addr))?);
 
     // NOTE: errors are unlikely because unlock typically succeeds for a valid, held mutex.
     if unlikely(result != 0) {
@@ -1058,7 +1042,7 @@ pub fn __kcall_unlock_mutex(mutex_addr: MutexAddress) -> Result<(), Error> {
 pub fn __kcall_signal_cond(cond_addr: ConditionAddress, broadcast: bool) -> Result<usize, Error> {
     let result: i64 = kcall4!(
         KcallNumber::CondSignal.into(),
-        usize::from(cond_addr) as u32,
+        address_argument(usize::from(cond_addr))?,
         broadcast as u32,
         u32::MAX,
         u32::MAX
@@ -1115,8 +1099,8 @@ pub fn __kcall_wait_cond(
 
     let result: i64 = kcall4!(
         KcallNumber::CondWait.into(),
-        usize::from(cond_addr) as u32,
-        usize::from(mutex_addr) as u32,
+        address_argument(usize::from(cond_addr))?,
+        address_argument(usize::from(mutex_addr))?,
         seconds,
         nanoseconds
     );
@@ -1247,6 +1231,7 @@ pub fn __kcall_add_children_cputime(pid: ProcessIdentifier, cpu_time_ns: u64) ->
     let result: i64 = kcall3!(
         KcallNumber::AddChildrenCpuTime.into(),
         u32::try_from(pid)?,
+        // The CPU time is split into its lower and upper halves, so the truncations are intended.
         cpu_time_ns as u32,
         (cpu_time_ns >> 32) as u32
     );
@@ -1259,7 +1244,7 @@ pub fn __kcall_add_children_cputime(pid: ProcessIdentifier, cpu_time_ns: u64) ->
 }
 
 fn gettime(buffer: &mut SystemTime, number: KcallNumber) -> Result<(), Error> {
-    let result: i64 = kcall1!(number.into(), buffer as *mut SystemTime as usize as u32);
+    let result: i64 = kcall1!(number.into(), address_argument(buffer as *mut SystemTime as usize)?);
 
     // NOTE: errors are unlikely because gettime typically succeeds for a valid buffer.
     if unlikely(result != 0) {
@@ -1317,7 +1302,9 @@ pub unsafe fn __kcall_getentropy_raw(buffer: *mut u8, len: usize) -> Result<(), 
         return Err(Error::new(ErrorCode::InvalidArgument, "buffer exceeds GETENTROPY_MAX"));
     }
 
-    let result: i64 = kcall2!(KcallNumber::GetEntropy.into(), buffer as usize as u32, len as u32);
+    // The length fits in 32 bits, as it is at most GETENTROPY_MAX.
+    let result: i64 =
+        kcall2!(KcallNumber::GetEntropy.into(), address_argument(buffer as usize)?, len as u32);
 
     if unlikely(result != 0) {
         Err(Error::new(ErrorCode::try_from(result)?, "failed to get entropy"))
@@ -1390,7 +1377,7 @@ pub fn __kcall_sleep(timeout: Duration, remaining: Option<&mut Duration>) -> Res
     // sleep.
     let mut unslept: SystemTime = SystemTime::default();
     let unslept_addr: u32 = if remaining.is_some() {
-        &mut unslept as *mut SystemTime as usize as u32
+        address_argument(&mut unslept as *mut SystemTime as usize)?
     } else {
         0
     };
@@ -1470,13 +1457,16 @@ pub fn __kcall_get_thread_data_area() -> Result<*mut u8, Error> {
 /// This function fails with the following error codes:
 ///
 /// - [`ErrorCode::InvalidArgument`]: The provided thread-local storage pointer is invalid.
+/// - [`ErrorCode::BadAddress`]: The provided thread-local storage pointer does not fit in the
+///   32-bit register of the kernel call.
 /// - [`ErrorCode::NoSuchEntry`]: The specified process or thread does not exist.
 /// - [`ErrorCode::ResourceBusy`]: The process manager is busy and cannot handle the request.
 ///
 ///
 #[unsafe(no_mangle)]
 pub fn __kcall_set_thread_data_area(user_tda: *mut u8) -> Result<(), Error> {
-    let result: i64 = kcall1!(KcallNumber::SetThreadDataArea.into(), user_tda as usize as u32);
+    let result: i64 =
+        kcall1!(KcallNumber::SetThreadDataArea.into(), address_argument(user_tda as usize)?);
 
     // NOTE: errors are unlikely because set_thread_data_area typically succeeds.
     if unlikely(result != 0) {

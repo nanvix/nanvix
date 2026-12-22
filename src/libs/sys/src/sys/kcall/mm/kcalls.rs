@@ -10,6 +10,7 @@ use crate::{
         Error,
         ErrorCode,
     },
+    kcall::address_argument,
     kcall2,
     kcall3,
     kcall4,
@@ -29,6 +30,7 @@ use crate::{
 //==================================================================================================
 
 fn split_tag(tag: u64) -> (u32, u32) {
+    // The tag is split into its lower and upper halves, so the truncations are intended.
     let lower: u32 = tag as u32;
     let upper: u32 = (tag >> 32) as u32;
     (lower, upper)
@@ -41,15 +43,11 @@ fn mmap(
     npages: usize,
     access: u32,
 ) -> Result<(), Error> {
+    let vaddr_raw: u32 = address_argument(vaddr.into_raw_value())?;
     let npages_u32: u32 = u32::try_from(npages)
         .map_err(|_| Error::new(ErrorCode::InvalidArgument, "npages exceeds u32 range"))?;
-    let result: i64 = kcall4!(
-        KcallNumber::MemoryMap.into(),
-        pid.try_into()?,
-        vaddr.into_raw_value() as u32,
-        npages_u32,
-        access
-    );
+    let result: i64 =
+        kcall4!(KcallNumber::MemoryMap.into(), pid.try_into()?, vaddr_raw, npages_u32, access);
 
     if result == 0 {
         Ok(())
@@ -113,8 +111,8 @@ pub fn __kcall_mmap_shared(
 
 #[unsafe(no_mangle)]
 pub fn __kcall_munmap(pid: ProcessIdentifier, vaddr: VirtualAddress) -> Result<(), Error> {
-    let result: i64 =
-        kcall2!(KcallNumber::MemoryUnmap.into(), pid.try_into()?, vaddr.into_raw_value() as u32);
+    let vaddr_raw: u32 = address_argument(vaddr.into_raw_value())?;
+    let result: i64 = kcall2!(KcallNumber::MemoryUnmap.into(), pid.try_into()?, vaddr_raw);
 
     if result == 0 {
         Ok(())
@@ -133,12 +131,9 @@ pub fn __kcall_mprotect(
     vaddr: VirtualAddress,
     access: AccessPermission,
 ) -> Result<(), Error> {
-    let result: i64 = kcall3!(
-        KcallNumber::MemoryCtrl.into(),
-        pid.try_into()?,
-        vaddr.into_raw_value() as u32,
-        access.into()
-    );
+    let vaddr_raw: u32 = address_argument(vaddr.into_raw_value())?;
+    let result: i64 =
+        kcall3!(KcallNumber::MemoryCtrl.into(), pid.try_into()?, vaddr_raw, access.into());
 
     if result == 0 {
         Ok(())
@@ -234,8 +229,9 @@ pub fn __kcall_mmio_info(tag: u64) -> Result<MmioRegionInfo, Error> {
     let (lower, upper): (u32, u32) = split_tag(tag);
     let mut info: MmioRegionInfo = MmioRegionInfo::default();
     let buffer: *mut MmioRegionInfo = &mut info;
+    let buffer_raw: u32 = address_argument(buffer as usize)?;
 
-    let result: i64 = kcall3!(KcallNumber::MmioInfo.into(), lower, upper, buffer as usize as u32);
+    let result: i64 = kcall3!(KcallNumber::MmioInfo.into(), lower, upper, buffer_raw);
 
     if result == 0 {
         Ok(info)
