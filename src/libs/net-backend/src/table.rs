@@ -38,6 +38,7 @@ use ::std::{
         Mutex,
         MutexGuard,
         PoisonError,
+        RwLock,
     },
 };
 use ::sys::error::ErrorCode;
@@ -55,6 +56,8 @@ struct Entry<T> {
     calls: Vec<Arc<Cancellation>>,
     /// Whether the server closed the socket while it was pinned.
     closed: bool,
+    /// Lock of the local address of the socket (see [`PinnedSocket::address_lock`]).
+    address: Arc<RwLock<()>>,
 }
 
 /// Host sockets that a server opened, by descriptor, with information of type `T` on each.
@@ -83,6 +86,7 @@ impl<T: Copy> SocketTable<T> {
             info,
             calls: Vec::new(),
             closed: false,
+            address: Arc::default(),
         };
         // Sockets leave the table before their descriptor is closed, and the host does not hand out
         // a descriptor that is still open, so a new socket never replaces another one.
@@ -136,6 +140,7 @@ impl<T: Copy> SocketTable<T> {
                     fd,
                     info: entry.info,
                     cancellation,
+                    address: Arc::clone(&entry.address),
                 })
             },
             _ => Err(ErrorCode::BadFile),
@@ -231,6 +236,8 @@ pub struct PinnedSocket<'a, T> {
     info: T,
     /// Cancellation with which the call waits.
     cancellation: Arc<Cancellation>,
+    /// Lock of the local address of the socket.
+    address: Arc<RwLock<()>>,
 }
 
 impl<T: Copy> PinnedSocket<'_, T> {
@@ -248,6 +255,12 @@ impl<T: Copy> PinnedSocket<'_, T> {
     /// server may do on its own (see [`SocketTable::pin_with`]).
     pub fn cancellation(&self) -> &Cancellation {
         &self.cancellation
+    }
+
+    /// Returns the lock of the local address of the socket, which the calls that may change it hold
+    /// for reading, and a call that acts on a check of it holds for writing.
+    pub fn address_lock(&self) -> &RwLock<()> {
+        &self.address
     }
 
     /// Returns whether the server closed the socket since it was pinned.

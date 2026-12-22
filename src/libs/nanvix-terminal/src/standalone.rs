@@ -286,6 +286,7 @@ impl Terminal {
             self.config.host_mounts().to_vec(),
             self.config.networking_mode(),
             self.config.host_filter(),
+            self.config.host_ingress(),
             #[cfg(feature = "gdb")]
             self.config.gdb_port(),
         );

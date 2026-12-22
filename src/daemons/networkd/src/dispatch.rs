@@ -24,11 +24,16 @@ use ::log::{
 };
 use ::net_backend::{
     HostFilter,
+    HostIngress,
     NetBackend,
     cancel::Cancellation,
     error::NetError,
 };
-use ::std::sync::Arc;
+use ::std::sync::{
+    Arc,
+    RwLockReadGuard,
+    RwLockWriteGuard,
+};
 use ::sys::{
     error::{
         Error,
@@ -154,6 +159,7 @@ pub fn is_cancellable_kind(kind: &SystemCallMessageKind) -> bool {
 ///
 /// - `backend`: Reference to the networking backend.
 /// - `filter`: Host egress filter applied to guest `connect()` destinations.
+/// - `ingress`: Host ingress policy applied to guest `bind()` and `listen()` calls.
 /// - `endpoints`: Host endpoints that the daemon created for the guest.
 /// - `calls`: Calls in flight that their guest thread can cancel.
 /// - `source`: The message source (identifies the calling thread).
@@ -167,6 +173,7 @@ pub fn is_cancellable_kind(kind: &SystemCallMessageKind) -> bool {
 pub fn dispatch_message(
     backend: &NetBackend,
     filter: &HostFilter,
+    ingress: HostIngress,
     endpoints: &EndpointTable,
     calls: &Arc<CallTable>,
     source: MessageSender,
@@ -186,7 +193,7 @@ pub fn dispatch_message(
         },
         SystemCallMessageKind::BindSocketRequest => {
             let request: BindSocketRequest = BindSocketRequest::from_bytes(syscall_msg.payload);
-            Some(do_bind(backend, endpoints, tid, request))
+            Some(do_bind(backend, ingress, endpoints, tid, request))
         },
         SystemCallMessageKind::CloseRequest => {
             let request: CloseRequest = CloseRequest::from_bytes(syscall_msg.payload);
@@ -217,7 +224,7 @@ pub fn dispatch_message(
         },
         SystemCallMessageKind::ListenSocketRequest => {
             let request: ListenSocketRequest = ListenSocketRequest::from_bytes(syscall_msg.payload);
-            Some(do_listen(backend, endpoints, tid, request))
+            Some(do_listen(backend, ingress, endpoints, tid, request))
         },
         SystemCallMessageKind::ShutdownSocketRequest => {
             let request: ShutdownSocketRequest =
@@ -573,6 +580,7 @@ fn do_socketpair(
 
 fn do_bind(
     backend: &NetBackend,
+    ingress: HostIngress,
     endpoints: &EndpointTable,
     tid: ThreadIdentifier,
     request: BindSocketRequest,
@@ -582,7 +590,22 @@ fn do_bind(
         Ok(address) => address,
         Err(response) => return response,
     };
-    match with_endpoint(backend, endpoints, request.sockfd, |fd, _| backend.bind(fd, &address)) {
+    // Pin the endpoint, so that the check and the bind apply to the same socket even if the guest
+    // closes its descriptor concurrently.
+    let endpoint: PinnedEndpoint<'_> = match endpoints.pin(backend, to_host_fd(request.sockfd)) {
+        Ok(endpoint) => endpoint,
+        Err(code) => return build_error(tid, code),
+    };
+    // Enforce the host ingress policy, since a bind can expose an endpoint that the host reaches,
+    // such as a UDP socket bound to a port or a Unix socket bound to a path.
+    let info: EndpointInfo = endpoint.info();
+    if !ingress.permits_bind(info.domain(), info.transport(), &address) {
+        trace!("networkd::bind(): address denied by host ingress policy");
+        return build_error(tid, ErrorCode::PermissionDenied);
+    }
+    // A bind() may change the local address of the socket (see do_listen()).
+    let _address: Option<RwLockReadGuard<'_, ()>> = endpoint.address_lock().read().ok();
+    match endpoint.complete(backend.bind(endpoint.fd(), &address)) {
         Ok(()) => BindSocketResponse::build(tid),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
@@ -630,6 +653,8 @@ fn do_connect(
         trace!("networkd::connect(): destination denied by host egress filter");
         return answer(call, build_error(tid, ErrorCode::PermissionDenied));
     }
+    // A connect() may change the local address of the socket (see do_listen()).
+    let _address: Option<RwLockReadGuard<'_, ()>> = endpoint.address_lock().read().ok();
     let connected: Result<(), NetError> =
         backend.connect(endpoint.fd(), &address, Some(endpoint.cancellation()));
     let response: Message = match endpoint.complete(connected) {
@@ -644,14 +669,35 @@ fn do_connect(
 
 fn do_listen(
     backend: &NetBackend,
+    ingress: HostIngress,
     endpoints: &EndpointTable,
     tid: ThreadIdentifier,
     request: ListenSocketRequest,
 ) -> Message {
     trace!("networkd::listen(): tid={tid:?}, request={request:?}");
-    match with_endpoint(backend, endpoints, request.sockfd, |fd, _| {
-        backend.listen(fd, request.backlog)
-    }) {
+    let endpoint: PinnedEndpoint<'_> = match endpoints.pin(backend, to_host_fd(request.sockfd)) {
+        Ok(endpoint) => endpoint,
+        Err(code) => return build_error(tid, code),
+    };
+    // Enforce the host ingress policy, since listening exposes the socket to the host at the
+    // address to which it is bound. An unbound socket would be bound to the wildcard address, and
+    // a socket that the host cannot name is not exposed. A bind(), connect() or shutdown() may
+    // move the address to the wildcard one on Linux, so the check excludes them until the listen
+    // returns, and fails while one runs, as listen() does on Linux while the socket connects.
+    let address: Option<RwLockWriteGuard<'_, ()>> = endpoint.address_lock().try_write().ok();
+    if ingress == HostIngress::Loopback && address.is_none() {
+        trace!("networkd::listen(): the address of the socket is changing");
+        return build_error(tid, ErrorCode::InvalidArgument);
+    }
+    let permitted: bool = ingress == HostIngress::Any
+        || backend
+            .getsockname(endpoint.fd())
+            .is_ok_and(|local| ingress.permits_listen(endpoint.info().domain(), &local));
+    if !permitted {
+        trace!("networkd::listen(): denied by host ingress policy");
+        return build_error(tid, ErrorCode::PermissionDenied);
+    }
+    match endpoint.complete(backend.listen(endpoint.fd(), request.backlog)) {
         Ok(()) => ListenSocketResponse::build(tid),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
@@ -770,7 +816,13 @@ fn do_shutdown(
             return build_error(tid, error.code);
         },
     };
-    match with_endpoint(backend, endpoints, request.sockfd, |fd, _| backend.shutdown(fd, how)) {
+    let endpoint: PinnedEndpoint<'_> = match endpoints.pin(backend, to_host_fd(request.sockfd)) {
+        Ok(endpoint) => endpoint,
+        Err(code) => return build_error(tid, code),
+    };
+    // A shutdown() may change the local address of the socket (see do_listen()).
+    let _address: Option<RwLockReadGuard<'_, ()>> = endpoint.address_lock().read().ok();
+    match endpoint.complete(backend.shutdown(endpoint.fd(), how)) {
         Ok(()) => ShutdownSocketResponse::build(tid),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),

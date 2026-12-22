@@ -623,3 +623,79 @@ fn config_file_and_command_line_host_mounts_accumulate() {
         ]
     );
 }
+
+#[test]
+fn allow_ingress_selects_the_ingress_policy() {
+    let args = Args::parse(argv(&["-allow-host-networking", "--", "/bin/foo"])).expect("parse");
+    assert_eq!(args.host_ingress(), HostIngress::Deny, "the guest should expose no endpoint");
+    for (mode, ingress) in [
+        ("deny", HostIngress::Deny),
+        ("loopback", HostIngress::Loopback),
+        ("any", HostIngress::Any),
+    ] {
+        let args = Args::parse(argv(&[
+            "-allow-host-networking",
+            Args::OPT_ALLOW_INGRESS,
+            mode,
+            "--",
+            "/bin/foo",
+        ]))
+        .expect("parse");
+        assert_eq!(args.host_ingress(), ingress, "{mode}");
+    }
+}
+
+#[test]
+fn allow_ingress_rejects_unknown_modes() {
+    let res = Args::parse(argv(&[
+        "-allow-host-networking",
+        Args::OPT_ALLOW_INGRESS,
+        "all",
+        "--",
+        "/bin/foo",
+    ]));
+    let msg: String = format!("{:#}", res.expect_err("expected invalid-mode error"));
+    assert!(msg.contains(Args::OPT_ALLOW_INGRESS), "unexpected error: {msg}");
+    assert!(msg.contains(HostIngress::SYNTAX), "unexpected error: {msg}");
+
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+    let config_path: String =
+        write_config_file(&tmp_dir, "allow_host_networking = true\nallow_ingress = \"all\"\n");
+    let res = Args::parse(argv(&["-config", &config_path, "--", "/bin/foo"]));
+    let msg: String = format!("{:#}", res.expect_err("expected invalid-mode error"));
+    assert!(msg.contains("allow_ingress"), "unexpected error: {msg}");
+}
+
+#[test]
+fn allow_ingress_requires_networking_enabled() {
+    let res = Args::parse(argv(&[Args::OPT_ALLOW_INGRESS, "loopback", "--", "/bin/foo"]));
+    let msg: String = format!("{:#}", res.expect_err("expected requires-networking error"));
+    assert!(msg.contains(Args::OPT_ALLOW_INGRESS), "unexpected error: {msg}");
+    assert!(msg.contains(Args::OPT_ALLOW_HOST_NETWORKING), "unexpected error: {msg}");
+
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+    let config_path: String = write_config_file(&tmp_dir, "allow_ingress = \"loopback\"\n");
+    let res = Args::parse(argv(&["-config", &config_path, "--", "/bin/foo"]));
+    let msg: String = format!("{:#}", res.expect_err("expected requires-networking error"));
+    assert!(msg.contains("allow_ingress"), "unexpected error: {msg}");
+}
+
+#[test]
+fn command_line_ingress_policy_overrides_config_file() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+    let config_path: String =
+        write_config_file(&tmp_dir, "allow_host_networking = true\nallow_ingress = \"loopback\"\n");
+    let args = Args::parse(argv(&["-config", &config_path, "--", "/bin/foo"])).expect("parse");
+    assert_eq!(args.host_ingress(), HostIngress::Loopback);
+
+    let args = Args::parse(argv(&[
+        "-config",
+        &config_path,
+        Args::OPT_ALLOW_INGRESS,
+        "deny",
+        "--",
+        "/bin/foo",
+    ]))
+    .expect("parse");
+    assert_eq!(args.host_ingress(), HostIngress::Deny);
+}

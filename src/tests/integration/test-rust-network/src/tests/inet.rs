@@ -9,7 +9,10 @@ use ::core::{
     ptr,
     slice,
 };
-use ::sys::error::Error;
+use ::sys::error::{
+    Error,
+    ErrorCode,
+};
 use ::sysapi::{
     ffi::c_int,
     sys_types::pid_t,
@@ -58,6 +61,9 @@ const SEND_RECV_MESSAGE: &[u8] = b"hello";
 
 /// Port used by the process-exit socket reclaim regression test.
 const SOCKET_RECLAIM_PORT: u16 = 1993;
+
+/// Port to which the ingress policy test tries to bind a datagram socket.
+const INGRESS_PORT: u16 = 1994;
 
 /// Exit status used by a child that completed the socket reclaim setup.
 const CHILD_EXIT_SUCCESS: c_int = 0;
@@ -395,6 +401,28 @@ fn test_recv_into_cow_page() -> Result<(), Error> {
     close_connected_sockets(server_fd, client_fd, accepted_fd)
 }
 
+/// Tests the ingress policy under which the suite runs (`-allow-ingress loopback`), which exposes
+/// loopback endpoints only: a stream socket bound to the wildcard address, or to no address, which
+/// listening binds to the wildcard address, cannot listen, and a datagram socket cannot bind to a
+/// port of a non-loopback address. Each call fails with `EACCES`.
+fn test_ingress_exposes_loopback_endpoints_only() -> Result<(), Error> {
+    let wildcard: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new([0, 0, 0, 0]), 0));
+    let wildcard_fd: i32 = new_bound_socket(&wildcard)?;
+    let unbound_fd: i32 = new_unbound_socket()?;
+    for sockfd in [wildcard_fd, unbound_fd] {
+        let error: Option<ErrorCode> = listen(sockfd, LISTEN_BACKLOG).err().map(|error| error.code);
+        assert_eq!(error, Some(ErrorCode::PermissionDenied), "listen() must fail with EACCES");
+        close(sockfd)?;
+    }
+
+    let datagram_fd: i32 = socket(AddressFamily::Inet, SocketType::Datagram, Protocol::Udp)?;
+    let other: SocketAddr =
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new([192, 0, 2, 1]), INGRESS_PORT));
+    let error: Option<ErrorCode> = bind(datagram_fd, &other).err().map(|error| error.code);
+    assert_eq!(error, Some(ErrorCode::PermissionDenied), "bind() must fail with EACCES");
+    close(datagram_fd)
+}
+
 //==================================================================================================
 // Entry Point
 //==================================================================================================
@@ -414,6 +442,7 @@ pub fn run() -> Result<(), Error> {
     test_dup2_socket_shares_endpoint()?;
     test_process_exit_reclaims_duplicated_socket_endpoint()?;
     test_recv_into_cow_page()?;
+    test_ingress_exposes_loopback_endpoints_only()?;
 
     Ok(())
 }

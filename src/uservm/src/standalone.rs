@@ -36,6 +36,7 @@ use ::log::{
 };
 use ::nanvix_sandbox_config::{
     HostFilter,
+    HostIngress,
     NetworkingMode,
 };
 use ::networkd::NetworkDaemon;
@@ -517,6 +518,9 @@ impl StandaloneVmHandle {
     ///   cold-booting.
     /// - `host_mounts`: Host directories that the guest sees at distinct directories of the hostfs
     ///   mount point. Without any, hostfs requests fail.
+    /// - `networking_mode`: Whether the guest has host networking.
+    /// - `host_filter`: Host egress filter applied to guest connections.
+    /// - `host_ingress`: Host ingress policy, which decides which guest endpoints the host reaches.
     ///
     /// # Returns
     ///
@@ -535,6 +539,7 @@ impl StandaloneVmHandle {
         host_mounts: Vec<HostMount>,
         networking_mode: NetworkingMode,
         host_filter: HostFilter,
+        host_ingress: HostIngress,
         #[cfg(feature = "gdb")] gdb_port: Option<u16>,
     ) -> (Self, StandaloneVmIo) {
         // Create internal VM channels and wire them directly to the standalone I/O handler.
@@ -591,6 +596,7 @@ impl StandaloneVmHandle {
                 io_counters,
                 networking_mode,
                 host_filter,
+                host_ingress,
                 host_mounts,
                 io_signal_requests,
             )
@@ -871,6 +877,7 @@ async fn standalone_io_handler(
     counters: MessageCounters,
     networking_mode: NetworkingMode,
     host_filter: HostFilter,
+    host_ingress: HostIngress,
     host_mounts: Vec<HostMount>,
     signal_requests: IoSignalRequests,
 ) {
@@ -889,7 +896,7 @@ async fn standalone_io_handler(
     let mut worker_long_op_id: Option<::hostfs_api::OperationId> = None;
 
     let network_daemon: Option<Arc<NetworkDaemon>> = if networking_mode.is_enabled() {
-        match NetworkDaemon::new(host_filter) {
+        match NetworkDaemon::new(host_filter, host_ingress) {
             Ok(nd) => Some(Arc::new(nd)),
             Err(e) => {
                 error!("standalone io_handler: failed to initialize network daemon: {e}");

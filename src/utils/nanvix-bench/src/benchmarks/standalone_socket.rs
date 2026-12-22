@@ -40,6 +40,10 @@ use ::tokio::{
 /// Maximum time to wait for `nanvixd` to exit after asking Tokio to kill it.
 const NANVIXD_TEARDOWN_TIMEOUT_SECS: u64 = 5;
 
+/// Host ingress policy (`-allow-ingress`) that exposes the guest echo server, which listens on a
+/// loopback port, to the host client.
+const GUEST_ECHO_INGRESS: &str = "loopback";
+
 //==================================================================================================
 // Implementations
 //==================================================================================================
@@ -62,12 +66,15 @@ impl Benchmark {
         }
         Self::ensure_guest_echo_port_available()?;
 
-        // Boot the guest via nanvixd with host networking enabled. The guest echo server ignores
-        // stdin/stdout and communicates exclusively over its network socket; stderr is inherited
-        // so startup failures remain visible.
+        // Boot the guest via nanvixd with host networking enabled, and with its loopback endpoints
+        // exposed to the host. The guest echo server ignores stdin/stdout and communicates
+        // exclusively over its network socket; stderr is inherited so startup failures remain
+        // visible.
         // `kill_on_drop` guarantees the VM is torn down even on an early return.
         let mut cmd: Command = Command::new(&nanvixd_bin);
         cmd.arg(::nanvixd::args::Args::OPT_ALLOW_HOST_NETWORKING)
+            .arg(::nanvixd::args::Args::OPT_ALLOW_INGRESS)
+            .arg(GUEST_ECHO_INGRESS)
             .arg(::nanvixd::args::Args::OPT_SEPARATOR)
             .arg(&program)
             .stdin(Stdio::null())

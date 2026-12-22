@@ -10,6 +10,7 @@ use crate::message::{
 };
 use ::nanvix_sandbox_config::{
     HostFilter,
+    HostIngress,
     NetworkingMode,
 };
 use ::std::{
@@ -96,6 +97,7 @@ fn test_config(tmp_dir: &Path, gateway_sockaddr: Option<String>) -> StandaloneCo
         None,
         NetworkingMode::Disabled,
         HostFilter::default(),
+        HostIngress::default(),
         #[cfg(feature = "gdb")]
         None,
         gateway_sockaddr,

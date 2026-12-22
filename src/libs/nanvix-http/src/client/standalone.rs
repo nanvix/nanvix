@@ -520,6 +520,7 @@ impl super::HttpClient {
             state.config.host_mounts().to_vec(),
             state.config.networking_mode(),
             state.config.host_filter(),
+            state.config.host_ingress(),
             #[cfg(feature = "gdb")]
             state.config.gdb_port(),
         );

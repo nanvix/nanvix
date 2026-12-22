@@ -128,6 +128,7 @@ async fn async_main(args: Args) -> Result<ExitCode> {
         args.kernel_args().map(str::to_string),
         args.networking_mode(),
         args.host_filter(),
+        args.host_ingress(),
         #[cfg(feature = "gdb")]
         args.gdb_port(),
         args.gateway_sockaddr().map(str::to_string),

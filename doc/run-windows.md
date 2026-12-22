@@ -106,10 +106,12 @@ You can also invoke `nanvixd.exe` directly:
 ### Enabling Host Networking
 
 By default, networking system calls from the guest are blocked. To allow the guest to access the
-host network stack, pass `-allow-host-networking`:
+host network stack, pass `-allow-host-networking`. This test suite also runs servers on loopback
+addresses, which `-allow-ingress loopback` exposes to the host (see
+[Exposing Guest Endpoints](#exposing-guest-endpoints)):
 
 ```powershell
-.\bin\nanvixd.exe -allow-host-networking -- .\bin\test-rust-network.elf
+.\bin\nanvixd.exe -allow-host-networking -allow-ingress loopback -- .\bin\test-rust-network.elf
 ```
 
 #### Filtering Host Egress
@@ -169,6 +171,26 @@ To permit only a proxy that listens on TCP port 8080 of the host:
 
 While any filter is active, sockets other than IPv4 ones (for example, IPv6 and `AF_UNIX` sockets),
 non-IPv4 destinations, and `0.0.0.0` are denied: name the destination instead, such as `127.0.0.1`.
+
+#### Exposing Guest Endpoints
+
+Guest sockets are host sockets, so a guest server would be reachable from the host, and from the
+local network if it listened on the wildcard address (`0.0.0.0`) or on a LAN address of the host.
+So, even with host networking enabled, the guest exposes no endpoint by default: `listen()` fails
+with `EACCES`, and so does `bind()` of a UDP socket to a port other than 0 or of a Unix socket.
+Sockets that only connect or send keep working, including the replies that they receive, and TCP
+sockets still bind to any address before they connect. `-allow-ingress <mode>` exposes endpoints:
+
+| Mode       | Exposes                                                                            |
+| ---------- | ---------------------------------------------------------------------------------- |
+| `deny`     | No endpoint (the default)                                                          |
+| `loopback` | TCP listeners and UDP sockets bound to a loopback address (`127.0.0.0/8` or `::1`) |
+| `any`      | Every endpoint, including wildcard, LAN, and Unix ones, as without this option     |
+
+Only the local host reaches a loopback address. Under `loopback`, bind a TCP socket to one before
+it listens: listening on an unbound socket binds it to the wildcard address, which stays denied.
+The example of [Enabling Host Networking](#enabling-host-networking) runs guest servers that
+clients of the host reach on `127.0.0.1`.
 
 ### Mounting Host Directories
 
@@ -419,6 +441,7 @@ replaced by underscores. Every key is optional:
 | `allow_hosts`           | Array of strings | `-allow-host`, once per entry                                  |
 | `block_hosts`           | Array of strings | `-block-host`, once per entry                                  |
 | `allow_dns`             | Boolean          | `-allow-dns`                                                   |
+| `allow_ingress`         | String           | `-allow-ingress <mode>`                                        |
 | `gateway_sockaddr`      | String           | `-gateway-sockaddr <path>`                                     |
 | `hwloc`                 | String (path)    | None (see [Pinning nanvixd to CPUs](#pinning-nanvixd-to-cpus)) |
 

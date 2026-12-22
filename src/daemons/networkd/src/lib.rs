@@ -28,6 +28,7 @@ use crate::{
 };
 use ::net_backend::{
     HostFilter,
+    HostIngress,
     NetBackend,
     error::NetError,
 };
@@ -60,6 +61,8 @@ pub struct NetworkDaemon {
     backend: NetBackend,
     /// Host egress filter applied to guest `connect()` destinations.
     filter: HostFilter,
+    /// Host ingress policy applied to guest `bind()` and `listen()` calls.
+    ingress: HostIngress,
     /// Host endpoints that the daemon created for the guest.
     endpoints: EndpointTable,
     /// Calls in flight that their guest thread can cancel.
@@ -87,13 +90,17 @@ impl NetworkDaemon {
     ///
     /// `filter` is the host egress policy enforced on guest `connect()`
     /// destinations. Pass [`HostFilter::allow_all`] for unrestricted networking.
+    /// `ingress` is the host ingress policy enforced on guest `bind()` and
+    /// `listen()` calls, which decides which guest endpoints the host reaches.
+    /// Pass [`HostIngress::Any`] to expose every endpoint.
     ///
     /// Returns an error if platform networking initialization fails.
     ///
-    pub fn new(filter: HostFilter) -> Result<Self, NetError> {
+    pub fn new(filter: HostFilter, ingress: HostIngress) -> Result<Self, NetError> {
         Ok(Self {
             backend: NetBackend::new()?,
             filter,
+            ingress,
             endpoints: EndpointTable::default(),
             calls: Arc::new(CallTable::default()),
         })
@@ -175,6 +182,7 @@ impl NetworkDaemon {
         dispatch::dispatch_message(
             &self.backend,
             &self.filter,
+            self.ingress,
             &self.endpoints,
             &self.calls,
             source,
@@ -335,8 +343,10 @@ impl NetworkDaemon {
 }
 
 impl Default for NetworkDaemon {
+    /// Creates a network daemon that permits every egress, and exposes no guest endpoint, as the
+    /// default ingress policy does.
     fn default() -> Self {
-        Self::new(HostFilter::allow_all())
+        Self::new(HostFilter::allow_all(), HostIngress::default())
             .expect("platform networking initialization should succeed")
     }
 }

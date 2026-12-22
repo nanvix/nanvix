@@ -4,6 +4,7 @@
 use super::*;
 use ::nanvix_sandbox_config::{
     HostFilter,
+    HostIngress,
     NetworkingMode,
 };
 use ::std::{
@@ -136,6 +137,7 @@ async fn serve_kill_removes_gateway_socket() {
         None,
         NetworkingMode::Disabled,
         HostFilter::default(),
+        HostIngress::default(),
         #[cfg(feature = "gdb")]
         None,
         Some(gateway_path.to_string_lossy().into_owned()),
@@ -194,6 +196,7 @@ fn failing_vm_state(tmp_dir: &TempDir, gateway_path: &::std::path::Path) -> Arc<
         None,
         NetworkingMode::Disabled,
         HostFilter::default(),
+        HostIngress::default(),
         #[cfg(feature = "gdb")]
         None,
         Some(gateway_path.to_string_lossy().into_owned()),

@@ -8,6 +8,7 @@
 pub mod cancel;
 pub mod error;
 pub mod filter;
+pub mod ingress;
 pub mod io;
 pub(crate) mod platform;
 pub mod query;
@@ -23,6 +24,7 @@ pub use filter::{
     Ipv4Cidr,
     Transport,
 };
+pub use ingress::HostIngress;
 
 //==================================================================================================
 // NetBackend
