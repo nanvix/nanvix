@@ -463,9 +463,10 @@ signal to the application (see [#3550](https://github.com/nanvix/nanvix/issues/3
 application cannot handle it.
 
 The exit status of an application is 128 + the signal of the `KILL` request that stopped it (`137`
-for `SIGKILL`), the exit status that the application chose if it exited on its own, or `-1` if its
-User VM failed. A `KILL` request for an application that already exited replies with its exit
-status. `nanvixd` removes the gateway socket of the application before it replies.
+for `SIGKILL`), the exit status that the application chose if it exited on its own, 128 + the signal
+if the default action of a signal terminated it in the guest (`139` if a fault raised `SIGSEGV`), or
+`-1` if its User VM failed. A `KILL` request for an application that already exited replies with its
+exit status. `nanvixd` removes the gateway socket of the application before it replies.
 
 ### HTTP Error Codes
 

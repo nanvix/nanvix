@@ -40,8 +40,15 @@ use ::nanvix_sandbox_config::{
 };
 use ::networkd::NetworkDaemon;
 use ::std::{
-    collections::VecDeque,
-    sync::Arc,
+    collections::{
+        HashMap,
+        VecDeque,
+    },
+    sync::{
+        Arc,
+        Mutex,
+        MutexGuard,
+    },
 };
 use ::sys::{
     error::ErrorCode,
@@ -56,6 +63,8 @@ use ::sys::{
         RequestIdentifier,
     },
     pm::{
+        HostSignalRequest,
+        HostSignalResponse,
         ProcessIdentifier,
         ThreadIdentifier,
     },
@@ -259,6 +268,160 @@ impl ConsoleResponseContext {
     }
 }
 
+/// Acknowledgment of a signal by the guest kernel (see [`StandaloneVmController::deliver_signal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalAcknowledgment {
+    /// The guest kernel delivered the signal to the initial process of the guest.
+    Delivered,
+    /// The initial process of the guest already terminated, so the guest is about to exit.
+    NoInitialProcess,
+    /// The guest kernel failed to deliver the signal, with the given error.
+    Failed(ErrorCode),
+}
+
+///
+/// # Description
+///
+/// Signals that the host asked the guest kernel to deliver, which await its acknowledgment (see
+/// [`StandaloneVmController::deliver_signal`]).
+///
+/// The I/O handler completes each request once the acknowledgment arrives, and closes the table
+/// once it stops (see [`IoSignalRequests`]), which fails the requests that are still pending: their
+/// channels close without an acknowledgment.
+///
+struct SignalRequests {
+    /// Sends IKC frames to the guest, without keeping its input channel open.
+    vm_input: mpsc::WeakSender<IkcFrame>,
+    /// Counts the frames sent to the guest, as the memory thread checks that it gets no others.
+    counters: MessageCounters,
+    /// Pending requests, or `None` once the table is closed.
+    table: Mutex<Option<SignalRequestTable>>,
+}
+
+/// Pending signal requests of a VM, and the identifier of the next one.
+#[derive(Default)]
+struct SignalRequestTable {
+    /// Identifier of the next request.
+    next_id: u32,
+    /// Channels through which pending requests get their acknowledgment, by identifier.
+    pending: HashMap<u32, oneshot::Sender<SignalAcknowledgment>>,
+}
+
+impl SignalRequests {
+    ///
+    /// # Description
+    ///
+    /// Creates an open table without pending requests.
+    ///
+    /// # Parameters
+    ///
+    /// - `vm_input`: Sends IKC frames to the guest.
+    /// - `counters`: Counters of the frames that the guest gets.
+    ///
+    fn new(vm_input: mpsc::WeakSender<IkcFrame>, counters: MessageCounters) -> Self {
+        Self {
+            vm_input,
+            counters,
+            table: Mutex::new(Some(SignalRequestTable::default())),
+        }
+    }
+
+    /// Locks the table, which stays consistent if a holder of the lock panicked.
+    fn lock(&self) -> MutexGuard<'_, Option<SignalRequestTable>> {
+        self.table
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Registers a request to deliver a signal, and sends it to the guest kernel.
+    ///
+    /// # Parameters
+    ///
+    /// - `signal`: Number of the signal to deliver.
+    ///
+    /// # Returns
+    ///
+    /// The channel of the acknowledgment of the request, or `None` if the table is closed, or if
+    /// the request cannot be sent.
+    ///
+    fn send(&self, signal: u32) -> Option<oneshot::Receiver<SignalAcknowledgment>> {
+        let vm_input: mpsc::Sender<IkcFrame> = self.vm_input.upgrade()?;
+        let (acknowledgment, acknowledged): (
+            oneshot::Sender<SignalAcknowledgment>,
+            oneshot::Receiver<SignalAcknowledgment>,
+        ) = oneshot::channel();
+        let id: u32 = {
+            let mut guard: MutexGuard<'_, Option<SignalRequestTable>> = self.lock();
+            let table: &mut SignalRequestTable = guard.as_mut()?;
+            let id: u32 = table.next_id;
+            table.next_id = table.next_id.wrapping_add(1);
+            table.pending.insert(id, acknowledgment);
+            id
+        };
+        let request: Message = HostSignalRequest { id, signal }.into_message();
+        self.counters.increment_io_handler_messages_sent();
+        if let Err(error) = vm_input.try_send(IkcFrame::Message(request)) {
+            debug!("deliver_signal(): failed to send the request (signal={signal}, error={error})");
+            let mut guard: MutexGuard<'_, Option<SignalRequestTable>> = self.lock();
+            if let Some(table) = guard.as_mut() {
+                table.pending.remove(&id);
+            }
+            return None;
+        }
+        Some(acknowledged)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Completes the request that an acknowledgment of the guest kernel answers.
+    ///
+    /// # Parameters
+    ///
+    /// - `response`: Acknowledgment of the guest kernel.
+    ///
+    fn complete(&self, response: HostSignalResponse) {
+        let mut guard: MutexGuard<'_, Option<SignalRequestTable>> = self.lock();
+        let acknowledgment: Option<oneshot::Sender<SignalAcknowledgment>> = guard
+            .as_mut()
+            .and_then(|table| table.pending.remove(&response.id));
+        match acknowledgment {
+            Some(acknowledgment) => {
+                // The requester may have stopped waiting.
+                let _ = acknowledgment.send(match response.error {
+                    None => SignalAcknowledgment::Delivered,
+                    Some(ErrorCode::NoSuchProcess) => SignalAcknowledgment::NoInitialProcess,
+                    Some(error) => SignalAcknowledgment::Failed(error),
+                });
+            },
+            None => {
+                warn!(
+                    "standalone io_handler: unexpected signal acknowledgment (id={})",
+                    response.id
+                );
+            },
+        }
+    }
+}
+
+///
+/// # Description
+///
+/// Signal requests of a VM, as its I/O handler holds them. Dropping them, once the handler stops or
+/// is aborted, even before it first runs, closes their table, as the guest then sends no more
+/// acknowledgments: the pending requests and every later one fail.
+///
+struct IoSignalRequests(Arc<SignalRequests>);
+
+impl Drop for IoSignalRequests {
+    fn drop(&mut self) {
+        *self.0.lock() = None;
+    }
+}
+
 ///
 /// # Description
 ///
@@ -299,6 +462,8 @@ pub struct StandaloneVmHandle {
     _io_cmd_tx: mpsc::Sender<IoControlCommand>,
     /// Kept alive so the orchestrator can send control responses without a closed-channel error.
     _io_resp_rx: mpsc::Receiver<IoControlResponse>,
+    /// Signals that await the acknowledgment of the guest kernel.
+    signal_requests: Arc<SignalRequests>,
     /// Performance timings collector for fine-grained startup breakdown.
     #[cfg(feature = "profile-time")]
     perf_timings: PerfTimings,
@@ -322,6 +487,8 @@ pub struct StandaloneVmController {
     io_aborter: AbortHandle,
     /// Aborts the shutdown watchdog task.
     watchdog_aborter: AbortHandle,
+    /// Signals that await the acknowledgment of the guest kernel.
+    signal_requests: Arc<SignalRequests>,
 }
 
 //==================================================================================================
@@ -412,6 +579,9 @@ impl StandaloneVmHandle {
 
         // Spawn the I/O handler task that processes guest IKC messages and bridges them to the
         // external I/O channels.
+        let signal_requests: Arc<SignalRequests> =
+            Arc::new(SignalRequests::new(inbound_data_tx.downgrade(), io_counters.clone()));
+        let io_signal_requests: IoSignalRequests = IoSignalRequests(signal_requests.clone());
         let io_handle: JoinHandle<()> = tokio::spawn(async move {
             standalone_io_handler(
                 standalone_data_rx,
@@ -422,6 +592,7 @@ impl StandaloneVmHandle {
                 networking_mode,
                 host_filter,
                 host_mounts,
+                io_signal_requests,
             )
             .await;
         });
@@ -462,6 +633,7 @@ impl StandaloneVmHandle {
             watchdog_handle,
             _io_cmd_tx: io_cmd_tx,
             _io_resp_rx: io_resp_rx,
+            signal_requests,
             #[cfg(feature = "profile-time")]
             perf_timings,
         };
@@ -485,6 +657,7 @@ impl StandaloneVmHandle {
             vmm_aborter: self.vmm_handle.abort_handle(),
             io_aborter: self.io_handle.abort_handle(),
             watchdog_aborter: self.watchdog_handle.abort_handle(),
+            signal_requests: self.signal_requests.clone(),
         }
     }
 
@@ -625,6 +798,27 @@ impl StandaloneVmController {
         self.io_aborter.abort();
         self.watchdog_aborter.abort();
     }
+
+    ///
+    /// # Description
+    ///
+    /// Asks the guest kernel to deliver a signal to the initial process of the guest, the first
+    /// process that it spawned that is not a system daemon, as `kill()` does. The guest kernel
+    /// acknowledges the request once it delivered the signal, or failed to.
+    ///
+    /// # Parameters
+    ///
+    /// - `signal`: Number of the signal to deliver.
+    ///
+    /// # Returns
+    ///
+    /// A channel that gets the acknowledgment of the guest kernel, or `None` if the request cannot
+    /// be sent, as the guest no longer runs, or its input is full. The channel closes without an
+    /// acknowledgment if the guest stops sending messages first.
+    ///
+    pub fn deliver_signal(&self, signal: u32) -> Option<oneshot::Receiver<SignalAcknowledgment>> {
+        self.signal_requests.send(signal)
+    }
 }
 
 //==================================================================================================
@@ -665,6 +859,8 @@ fn extract_tid(source: ::sys::ipc::MessageSender) -> ThreadIdentifier {
 /// - `vm_stdin_tx`: Sends IKC frames to the guest (consumed by `input_fn`).
 /// - `output_tx`: Forwards application data written by the guest to the external consumer.
 /// - `input_rx`: Receives application data from the external consumer for guest reads.
+/// - `signal_requests`: Signals that await the acknowledgment of the guest kernel, which the
+///   handler completes as acknowledgments arrive, and which close once the handler stops.
 ///
 #[allow(clippy::too_many_arguments)]
 async fn standalone_io_handler(
@@ -676,6 +872,7 @@ async fn standalone_io_handler(
     networking_mode: NetworkingMode,
     host_filter: HostFilter,
     host_mounts: Vec<HostMount>,
+    signal_requests: IoSignalRequests,
 ) {
     let console_input_tx: mpsc::Sender<ConsoleInputRequest> =
         spawn_console_input_broker(input_rx, vm_stdin_tx.downgrade(), counters.clone());
@@ -875,6 +1072,11 @@ async fn standalone_io_handler(
         trace!("standalone io_handler: received frame (type={})", frame.frame_type_byte());
         match frame {
             IkcFrame::Message(msg) => {
+                // The guest kernel acknowledges the signals of the host with messages of its own.
+                if let Some(response) = HostSignalResponse::from_message(&msg) {
+                    signal_requests.0.complete(response);
+                    continue;
+                }
                 let syscall_msg: SystemCallMessage =
                     match SystemCallMessage::try_from_bytes(msg.payload) {
                         Ok(syscall_msg) => syscall_msg,

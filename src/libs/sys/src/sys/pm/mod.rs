@@ -8,6 +8,7 @@
 mod capability;
 mod execv_args;
 mod gid;
+mod host_signal;
 mod pid;
 mod signal;
 mod sync;
@@ -23,6 +24,10 @@ mod uid;
 pub use capability::Capability;
 pub use execv_args::ExecvArgs;
 pub use gid::GroupIdentifier;
+pub use host_signal::{
+    HostSignalRequest,
+    HostSignalResponse,
+};
 pub use pid::ProcessIdentifier;
 pub use signal::{
     SigAction,

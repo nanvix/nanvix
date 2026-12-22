@@ -20,6 +20,7 @@ async fn shutdown_requests_vcpu_stop_and_waits_for_completion() {
         watchdog_handle: tokio::spawn(::std::future::pending()),
         _io_cmd_tx: io_cmd_tx,
         _io_resp_rx: io_resp_rx,
+        signal_requests: closed_signal_requests(),
         #[cfg(feature = "profile-time")]
         perf_timings: PerfTimings::new(),
     };
@@ -50,6 +51,7 @@ async fn controller_aborts_vm_while_handle_waits() {
         watchdog_handle: tokio::spawn(::std::future::pending::<()>()),
         _io_cmd_tx: io_cmd_tx,
         _io_resp_rx: io_resp_rx,
+        signal_requests: closed_signal_requests(),
         #[cfg(feature = "profile-time")]
         perf_timings: PerfTimings::new(),
     };
@@ -75,6 +77,7 @@ async fn controller_stop_is_acknowledged_only_while_orchestrator_runs() {
         watchdog_handle: tokio::spawn(async {}),
         _io_cmd_tx: io_cmd_tx,
         _io_resp_rx: io_resp_rx,
+        signal_requests: closed_signal_requests(),
         #[cfg(feature = "profile-time")]
         perf_timings: PerfTimings::new(),
     };
@@ -93,6 +96,74 @@ async fn controller_stop_is_acknowledged_only_while_orchestrator_runs() {
     assert!(acknowledged.await.is_err(), "a VM that has shut down cannot be stopped");
     assert!(controller.request_stop().is_none(), "the orchestrator no longer takes requests");
     drop(handle);
+}
+
+#[tokio::test]
+async fn io_handler_routes_signal_acknowledgments() {
+    let mut harness: IoHandlerHarness = IoHandlerHarness::spawn();
+
+    // The guest kernel gets each request, which counts as a frame sent to the guest, and the I/O
+    // handler routes its acknowledgment, which carries the outcome of the delivery, to the request.
+    for (sent, (error, expected)) in [
+        (None, SignalAcknowledgment::Delivered),
+        (Some(ErrorCode::NoSuchProcess), SignalAcknowledgment::NoInitialProcess),
+        (
+            Some(ErrorCode::InvalidArgument),
+            SignalAcknowledgment::Failed(ErrorCode::InvalidArgument),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let acknowledged: oneshot::Receiver<SignalAcknowledgment> =
+            harness.signal_requests.send(15).expect("request sent");
+        assert_eq!(harness.counters.get_io_handler_messages_sent(), sent + 1);
+        let request: Option<HostSignalRequest> = match harness.recv().await {
+            IkcFrame::Message(message) => HostSignalRequest::from_message(&message),
+            _ => None,
+        };
+        let request: HostSignalRequest = request.expect("the guest must get the request");
+        assert_eq!(request.signal, 15);
+        let response: HostSignalResponse = HostSignalResponse {
+            id: request.id,
+            error,
+        };
+        harness
+            .send(IkcFrame::Message(response.into_message()))
+            .await;
+        let acknowledgment: SignalAcknowledgment =
+            tokio::time::timeout(REPLY_TIMEOUT, acknowledged)
+                .await
+                .expect("acknowledgment must arrive")
+                .expect("acknowledgment channel");
+        assert_eq!(acknowledgment, expected);
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn aborted_io_handler_fails_pending_signals() {
+    let harness: IoHandlerHarness = IoHandlerHarness::spawn();
+    let acknowledged: oneshot::Receiver<SignalAcknowledgment> =
+        harness.signal_requests.send(15).expect("request sent");
+
+    // The handler has not run yet, so the abort drops it before its first poll: the guest sends no
+    // more acknowledgments, so the pending request fails, and so does every later one.
+    harness.handler.abort();
+    let acknowledgment: Result<SignalAcknowledgment, oneshot::error::RecvError> =
+        tokio::time::timeout(REPLY_TIMEOUT, acknowledged)
+            .await
+            .expect("an aborted I/O handler must fail its pending signals");
+    assert!(acknowledgment.is_err(), "an aborted I/O handler cannot acknowledge a signal");
+    assert!(harness.signal_requests.send(15).is_none());
+}
+
+/// Returns signal requests of a guest that no longer runs.
+fn closed_signal_requests() -> Arc<SignalRequests> {
+    Arc::new(SignalRequests::new(
+        mpsc::channel::<IkcFrame>(1).0.downgrade(),
+        MessageCounters::new(),
+    ))
 }
 
 fn test_pid() -> ProcessIdentifier {
@@ -253,6 +324,8 @@ struct IoHandlerHarness {
     guest_rx: mpsc::Receiver<IkcFrame>,
     _output_rx: mpsc::Receiver<Vec<u8>>,
     _input_tx: mpsc::Sender<Vec<u8>>,
+    counters: MessageCounters,
+    signal_requests: Arc<SignalRequests>,
     handler: JoinHandle<()>,
 }
 
@@ -266,21 +339,27 @@ impl IoHandlerHarness {
             mpsc::channel(CHANNEL_CAPACITY);
         let (input_tx, input_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
             mpsc::channel(CHANNEL_CAPACITY);
+        let counters: MessageCounters = MessageCounters::new();
+        let signal_requests: Arc<SignalRequests> =
+            Arc::new(SignalRequests::new(vm_stdin_tx.downgrade(), counters.clone()));
         let handler: JoinHandle<()> = tokio::spawn(standalone_io_handler(
             vm_stdout_rx,
             vm_stdin_tx,
             output_tx,
             input_rx,
-            MessageCounters::new(),
+            counters.clone(),
             NetworkingMode::Disabled,
             HostFilter::default(),
             Vec::new(),
+            IoSignalRequests(signal_requests.clone()),
         ));
         Self {
             guest_tx,
             guest_rx,
             _output_rx: output_rx,
             _input_tx: input_tx,
+            counters,
+            signal_requests,
             handler,
         }
     }

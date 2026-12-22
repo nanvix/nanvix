@@ -3246,6 +3246,158 @@ fn test_signal_kcall_result_split_join_preserves_bits() -> bool {
 }
 
 //==================================================================================================
+// Host Signal Tests
+//==================================================================================================
+
+/// Exit status of a program that the kernel spawned and that `SIGTERM` terminates: 128 + 15.
+const SIGTERM_EXIT_STATUS: u32 = 143;
+
+///
+/// # Description
+///
+/// Verifies that the kernel delivers a signal of the host to the initial process as `kill()` does:
+/// a caught signal stays pending for the handler of the process, and a signal whose default action
+/// terminates the process gives it the exit status 128 + the signal number, at once, or at the
+/// return-to-user checkpoint of its kernel call if it runs. Without an initial process, the request
+/// fails.
+///
+/// # Returns
+///
+/// `true` if every signal reaches the initial process as expected, otherwise `false`.
+///
+fn test_host_signal_reaches_initial_process() -> bool {
+    let Some(mut manager) = new_user_process_manager() else {
+        return false;
+    };
+    match manager.signal_initial_process(SIGTERM) {
+        Err(error) if error.code == ErrorCode::NoSuchProcess => {},
+        result => {
+            error!("signal without an initial process did not fail (result={result:?})");
+            return false;
+        },
+    }
+
+    // The initial process is ready while another process runs, as when the kernel serves the host.
+    // The fixture catches SIGUSR1.
+    for signum in [SIGUSR1, SIGTERM] {
+        let Some((mut manager, pid, _tid)) = sleeping_sibling_manager(SleeperLocation::Ready, 0, 0)
+        else {
+            return false;
+        };
+        manager.initial_process = Some(pid);
+        if let Err(error) = manager.signal_initial_process(signum) {
+            error!("failed to signal the initial process (signum={signum}, error={error:?})");
+            return false;
+        }
+        let Ok(mut process) = manager.find_process_mut(pid) else {
+            return false;
+        };
+        let pending: bool = process.state_mut().signals().pending() & (1u64 << (signum - 1)) != 0;
+        let status: Option<ExitStatus> = process.state_mut().take_pending_exit_status();
+        let expected: (bool, Option<ExitStatus>) = if signum == SIGTERM {
+            (false, Some(ExitStatus::from(SIGTERM_EXIT_STATUS)))
+        } else {
+            (true, None)
+        };
+        if (pending, status) != expected {
+            error!(
+                "signal reached the initial process wrongly (signum={signum}, pending={pending}, \
+                 status={status:?})"
+            );
+            return false;
+        }
+    }
+
+    // The initial process runs, as when the kernel serves the host within one of its kernel calls:
+    // SIGTERM stays pending, and the return-to-user checkpoint of the call terminates the process,
+    // which a SIGSTOP before it no longer keeps stopped, so that its threads can exit.
+    let Some(mut manager) = new_capctl_fixture(
+        ProcessIdentifier::INIT,
+        ProcessIdentifier::KERNEL,
+        None,
+        ProcessRole::Init,
+    ) else {
+        return false;
+    };
+    manager.initial_process = Some(ProcessIdentifier::INIT);
+    let delivered: Result<(), Error> = manager
+        .signal_initial_process(SIGSTOP)
+        .and_then(|()| manager.signal_initial_process(SIGTERM));
+    let action: Option<DefaultAction> = manager.deliver_pending_default_signal();
+    let status: Option<ExitStatus> = manager
+        .get_running_mut()
+        .state_mut()
+        .take_pending_exit_status();
+    let stopped: bool = manager.get_running().state().is_stopped();
+    if delivered.is_err()
+        || stopped
+        || action != Some(DefaultAction::Terminate)
+        || status != Some(ExitStatus::from(SIGTERM_EXIT_STATUS))
+    {
+        error!(
+            "signal did not wait for the checkpoint of the running initial process \
+             (delivered={delivered:?}, stopped={stopped}, action={action:?}, status={status:?})"
+        );
+        return false;
+    }
+
+    true
+}
+
+///
+/// # Description
+///
+/// Verifies that only a program that the kernel spawned, other than a system daemon, exits with
+/// 128 + the signal number when the default action of a signal terminates it. A daemon and a forked
+/// process keep the exit status of their termination path.
+///
+/// # Returns
+///
+/// `true` if each process gets the expected exit status, otherwise `false`.
+///
+fn test_signal_termination_status_of_spawned_program() -> bool {
+    let cases: [(ProcessIdentifier, Option<&'static str>, ProcessRole, Option<ExitStatus>); 3] = [
+        (
+            ProcessIdentifier::INIT,
+            None,
+            ProcessRole::Init,
+            Some(ExitStatus::from(SIGTERM_EXIT_STATUS)),
+        ),
+        (ProcessIdentifier::VFSD, Some(::config::daemons::VFSD_NAME), ProcessRole::Daemon, None),
+        (ProcessIdentifier::from(FORKED_PID_RAW), None, ProcessRole::User, None),
+    ];
+    for (pid, daemon_name, role, expected) in cases {
+        let parent: ProcessIdentifier = match role {
+            ProcessRole::User => ProcessIdentifier::INIT,
+            ProcessRole::Init | ProcessRole::Daemon => ProcessIdentifier::KERNEL,
+        };
+        let Some(mut manager) = new_capctl_fixture(pid, parent, daemon_name, role) else {
+            return false;
+        };
+        // SIGTERM is pending with its default action, as after the process signalled itself.
+        manager
+            .get_running_mut()
+            .state_mut()
+            .signals_mut()
+            .post(SIGTERM);
+        let action: Option<DefaultAction> = manager.deliver_pending_default_signal();
+        let status: Option<ExitStatus> = manager
+            .get_running_mut()
+            .state_mut()
+            .take_pending_exit_status();
+        if action != Some(DefaultAction::Terminate) || status != expected {
+            error!(
+                "signal termination recorded a wrong status (role={role:?}, action={action:?}, \
+                 status={status:?})"
+            );
+            return false;
+        }
+    }
+
+    true
+}
+
+//==================================================================================================
 // Capability Control Tests
 //==================================================================================================
 
@@ -3944,6 +4096,8 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_capctl_allows_acquire_from_daemon_process);
     passed &= run_test!(test_capctl_denies_acquire_from_user_process);
     passed &= run_test!(test_capctl_allows_release_from_user_process);
+    passed &= run_test!(test_host_signal_reaches_initial_process);
+    passed &= run_test!(test_signal_termination_status_of_spawned_program);
     passed &= run_test!(test_mmio_detach_revokes_user_access);
     passed &= run_test!(test_mmio_alloc_failure_revokes_user_access);
     passed &= run_test!(test_add_children_cpu_time);
