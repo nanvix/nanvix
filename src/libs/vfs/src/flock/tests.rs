@@ -17,6 +17,7 @@ use crate::{
         vfs_unlink,
         ProcessExitReclaim,
     },
+    parking::PARKED_PER_THREAD_MAX,
     process::PROCESSES,
     state::{
         create_mount,
@@ -249,4 +250,297 @@ fn host_files_are_known_by_host_identifier() {
         vfs_close(fd).expect("close descriptor");
     }
     PROCESSES.lock().remove(&pid);
+}
+
+/// Locks the file of `target` as [`FileLockTable::lock()`] does, and returns whether the
+/// description holds the lock.
+fn lock(
+    table: &mut FileLockTable,
+    target: LockTarget,
+    kind: LockKind,
+    waiter: Option<FileLockWaiter>,
+) -> Result<bool, ErrorCode> {
+    table
+        .lock(target, kind, waiter)
+        .map(|grant| grant.is_some())
+}
+
+/// Grants the next request that waits for file `file`, and returns its thread and its lock target.
+fn next(table: &mut FileLockTable, file: u64) -> Option<(FileLockWaiter, LockTarget)> {
+    let (waiter, grant): (FileLockWaiter, Grant) = table.grant_next(FileKey::Named(file))?;
+    Some((waiter, grant.target))
+}
+
+/// Returns the lock target of description `description` of file `file`.
+fn target(file: u64, description: u64) -> LockTarget {
+    LockTarget {
+        key: FileKey::Named(file),
+        description,
+    }
+}
+
+/// Returns the waiter of request 1 of thread `tid` of process `pid`.
+fn waiter(pid: i32, tid: i32) -> FileLockWaiter {
+    FileLockWaiter {
+        pid: ProcessIdentifier::from(pid),
+        tid: ThreadIdentifier::from(tid),
+        request_id: RequestIdentifier::from_raw(1),
+    }
+}
+
+/// Tests that shared locks of a file coexist, that an exclusive lock conflicts with the locks of
+/// other descriptions, and that a description may lock its file again.
+#[test]
+fn shared_locks_coexist_and_exclusive_locks_conflict() {
+    let mut table: FileLockTable = FileLockTable::new();
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Shared, None), Ok(true));
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Shared, None), Ok(true));
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Shared, None), Ok(true), "a lock again");
+    let exclusive: Result<bool, ErrorCode> =
+        lock(&mut table, target(1, 3), LockKind::Exclusive, None);
+    assert_eq!(exclusive, Err(ErrorCode::TryAgain), "the shared locks should hold it up");
+    assert_eq!(lock(&mut table, target(2, 3), LockKind::Exclusive, None), Ok(true), "another file");
+    let shared: Result<bool, ErrorCode> = lock(&mut table, target(2, 4), LockKind::Shared, None);
+    assert_eq!(shared, Err(ErrorCode::TryAgain), "the exclusive lock should hold it up");
+}
+
+/// Tests that the requests that wait for a file are granted in arrival order once they conflict
+/// with no lock, and that a waiting request holds up no request that does not conflict with it.
+#[test]
+fn waiting_requests_are_granted_in_arrival_order() {
+    let mut table: FileLockTable = FileLockTable::new();
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Exclusive, None), Ok(true));
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Shared, Some(waiter(2, 2))), Ok(false));
+    assert_eq!(lock(&mut table, target(1, 3), LockKind::Exclusive, Some(waiter(3, 3))), Ok(false));
+    assert_eq!(lock(&mut table, target(1, 4), LockKind::Shared, Some(waiter(4, 4))), Ok(false));
+    assert_eq!(next(&mut table, 1), None, "the exclusive lock holds them up");
+
+    table.unlock(target(1, 1));
+    assert_eq!(next(&mut table, 1), Some((waiter(2, 2), target(1, 2))));
+    assert_eq!(next(&mut table, 1), Some((waiter(4, 4), target(1, 4))));
+    assert_eq!(next(&mut table, 1), None, "the shared locks hold it up");
+    let shared: Result<bool, ErrorCode> = lock(&mut table, target(1, 5), LockKind::Shared, None);
+    assert_eq!(shared, Ok(true), "a waiting request should hold up no other");
+
+    for description in [2, 4, 5] {
+        table.unlock(target(1, description));
+    }
+    assert_eq!(next(&mut table, 1), Some((waiter(3, 3), target(1, 3))));
+}
+
+/// Tests that a request for the other kind of lock gives the lock of its description up first,
+/// even if it then fails or waits.
+#[test]
+fn conversions_give_the_lock_up_first() {
+    let mut table: FileLockTable = FileLockTable::new();
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Shared, None), Ok(true));
+    assert_eq!(
+        lock(&mut table, target(1, 1), LockKind::Exclusive, None),
+        Ok(true),
+        "a lone upgrade"
+    );
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Shared, None), Ok(true), "a downgrade");
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Shared, None), Ok(true));
+
+    let upgrade: Result<bool, ErrorCode> =
+        lock(&mut table, target(1, 1), LockKind::Exclusive, None);
+    assert_eq!(upgrade, Err(ErrorCode::TryAgain), "the other shared lock should hold it up");
+    table.unlock(target(1, 2));
+    let exclusive: Result<bool, ErrorCode> =
+        lock(&mut table, target(1, 3), LockKind::Exclusive, None);
+    assert_eq!(exclusive, Ok(true), "the failed upgrade should have given the lock up");
+
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Shared, Some(waiter(2, 2))), Ok(false));
+    let downgrade: Result<bool, ErrorCode> =
+        lock(&mut table, target(1, 3), LockKind::Shared, Some(waiter(3, 3)));
+    assert_eq!(downgrade, Ok(true), "a downgrade should not wait");
+    assert_eq!(next(&mut table, 1), Some((waiter(2, 2), target(1, 2))));
+}
+
+/// Tests that the requests that wait convert the locks that other requests of their descriptions
+/// got meanwhile, when that lets one of them get its lock, and only then.
+#[test]
+fn waiting_requests_convert_the_locks_of_their_descriptions() {
+    let mut table: FileLockTable = FileLockTable::new();
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Exclusive, None), Ok(true));
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Exclusive, Some(waiter(2, 2))), Ok(false));
+    assert_eq!(lock(&mut table, target(1, 3), LockKind::Exclusive, Some(waiter(3, 3))), Ok(false));
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Shared, None), Ok(true), "a downgrade");
+    // Other requests of the descriptions that wait get shared locks.
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Shared, None), Ok(true));
+    assert_eq!(lock(&mut table, target(1, 3), LockKind::Shared, None), Ok(true));
+    assert_eq!(next(&mut table, 1), None, "a lock of another description holds them up");
+    let exclusive: Result<bool, ErrorCode> =
+        lock(&mut table, target(1, 4), LockKind::Exclusive, None);
+    assert_eq!(exclusive, Err(ErrorCode::TryAgain), "the shared locks should stay");
+
+    table.unlock(target(1, 1));
+    assert_eq!(next(&mut table, 1), Some((waiter(2, 2), target(1, 2))), "the first converts");
+    assert_eq!(next(&mut table, 1), None, "the exclusive lock holds the second up");
+}
+
+/// Tests that a request does not get its lock before an earlier one that only a lock of its own
+/// description holds up: the later request converts that lock instead.
+#[test]
+fn conversions_keep_the_arrival_order() {
+    let mut table: FileLockTable = FileLockTable::new();
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Exclusive, None), Ok(true));
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Exclusive, Some(waiter(2, 2))), Ok(false));
+    assert_eq!(lock(&mut table, target(1, 3), LockKind::Exclusive, Some(waiter(3, 3))), Ok(false));
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Shared, None), Ok(true), "a downgrade");
+    // Another request of the description of the later waiting request gets a shared lock.
+    assert_eq!(lock(&mut table, target(1, 3), LockKind::Shared, None), Ok(true));
+
+    table.unlock(target(1, 1));
+    let first: Option<(FileLockWaiter, LockTarget)> = next(&mut table, 1);
+    assert_eq!(first, Some((waiter(2, 2), target(1, 2))), "the earlier request should go first");
+    assert_eq!(next(&mut table, 1), None, "the exclusive lock holds the later one up");
+}
+/// Tests that a request, shared or exclusive, that only the conversion of an exclusive lock admits
+/// is granted after the shared request that converts it, so that taking that grant back restores the
+/// exclusive lock.
+#[test]
+fn conversions_are_granted_before_the_requests_that_they_admit() {
+    for kind in [LockKind::Shared, LockKind::Exclusive] {
+        let mut table: FileLockTable = FileLockTable::new();
+        assert_eq!(lock(&mut table, target(1, 1), LockKind::Exclusive, None), Ok(true));
+        let first: Option<FileLockWaiter> = Some(waiter(2, 2));
+        assert_eq!(lock(&mut table, target(1, 2), LockKind::Exclusive, first), Ok(false));
+        assert_eq!(lock(&mut table, target(1, 3), kind, Some(waiter(3, 3))), Ok(false));
+        // Another thread of the first waiting description waits for a shared lock.
+        assert_eq!(lock(&mut table, target(1, 2), LockKind::Shared, Some(waiter(4, 4))), Ok(false));
+
+        table.unlock(target(1, 1));
+        assert_eq!(next(&mut table, 1), Some((waiter(2, 2), target(1, 2))), "the exclusive lock");
+        let (converting, grant): (FileLockWaiter, Grant) =
+            table.grant_next(FileKey::Named(1)).expect("the conversion");
+        assert_eq!(converting, waiter(4, 4), "the conversion should go before {kind:?}");
+        // The thread of the conversion is gone.
+        table.revert(grant);
+        assert_eq!(next(&mut table, 1), None, "the exclusive lock should hold {kind:?} up");
+        let shared: Result<bool, ErrorCode> =
+            lock(&mut table, target(1, 5), LockKind::Shared, None);
+        assert_eq!(shared, Err(ErrorCode::TryAgain), "the exclusive lock should be back");
+    }
+}
+/// Tests that a request that no longer waits converts nothing: the lock that its description got
+/// meanwhile holds the other requests up as is.
+#[test]
+fn withdrawn_requests_convert_nothing() {
+    let mut table: FileLockTable = FileLockTable::new();
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Exclusive, None), Ok(true));
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Exclusive, Some(waiter(2, 2))), Ok(false));
+    assert_eq!(lock(&mut table, target(1, 3), LockKind::Exclusive, Some(waiter(3, 3))), Ok(false));
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Shared, None), Ok(true), "a downgrade");
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Shared, None), Ok(true));
+    table.purge_tid(ProcessIdentifier::from(2), ThreadIdentifier::from(2));
+
+    table.unlock(target(1, 1));
+    assert_eq!(next(&mut table, 1), None, "the shared lock should hold the other request up");
+}
+/// Tests that a cancellation withdraws exactly the waiting request that it targets.
+#[test]
+fn cancellations_withdraw_waiting_requests() {
+    let mut table: FileLockTable = FileLockTable::new();
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Exclusive, None), Ok(true));
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Exclusive, Some(waiter(2, 2))), Ok(false));
+    assert_eq!(lock(&mut table, target(1, 3), LockKind::Exclusive, Some(waiter(3, 3))), Ok(false));
+    assert!(table.cancel(waiter(2, 2)), "the request should wait");
+    assert!(!table.cancel(waiter(2, 2)), "the request should be gone");
+    table.unlock(target(1, 1));
+    assert_eq!(next(&mut table, 1), Some((waiter(3, 3), target(1, 3))));
+}
+
+/// Tests that a description that lost its last descriptor gives its lock up and fails its waiting
+/// requests.
+#[test]
+fn released_descriptions_give_locks_and_waits_up() {
+    let mut table: FileLockTable = FileLockTable::new();
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Exclusive, None), Ok(true));
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Shared, Some(waiter(2, 2))), Ok(false));
+    assert_eq!(lock(&mut table, target(1, 3), LockKind::Shared, Some(waiter(3, 3))), Ok(false));
+    assert_eq!(table.release(target(1, 2)), [waiter(2, 2)], "its request should fail");
+    assert_eq!(table.release(target(1, 1)), [], "it waited for nothing");
+    assert_eq!(next(&mut table, 1), Some((waiter(3, 3), target(1, 3))));
+}
+
+/// Tests that the requests of a terminated thread or of a process that `exec()` or exit ended stop
+/// waiting, and that those of the other threads stay.
+#[test]
+fn purges_drop_the_waits_of_threads_and_processes() {
+    let mut table: FileLockTable = FileLockTable::new();
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Exclusive, None), Ok(true));
+    for (description, pid, tid) in [(2, 2, 2), (3, 2, 3), (4, 4, 4)] {
+        let waiting: Result<bool, ErrorCode> =
+            lock(&mut table, target(1, description), LockKind::Shared, Some(waiter(pid, tid)));
+        assert_eq!(waiting, Ok(false), "the request should wait");
+    }
+    table.purge_tid(ProcessIdentifier::from(2), ThreadIdentifier::from(2));
+    assert!(!table.cancel(waiter(2, 2)), "the thread should no longer wait");
+    assert_eq!(lock(&mut table, target(1, 2), LockKind::Shared, Some(waiter(2, 2))), Ok(false));
+    table.purge_pid(ProcessIdentifier::from(2));
+    assert!(!table.cancel(waiter(2, 2)) && !table.cancel(waiter(2, 3)), "the process stops");
+    assert!(table.cancel(waiter(4, 4)), "another process should still wait");
+}
+
+/// Tests that a thread may not wait twice with one request, nor with more requests than the C
+/// library keeps active.
+#[test]
+fn waits_of_a_thread_are_bounded_and_distinct() {
+    let mut table: FileLockTable = FileLockTable::new();
+    assert_eq!(lock(&mut table, target(1, 0), LockKind::Exclusive, None), Ok(true));
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Shared, Some(waiter(2, 2))), Ok(false));
+    let duplicate: Result<bool, ErrorCode> =
+        lock(&mut table, target(1, 2), LockKind::Shared, Some(waiter(2, 2)));
+    assert_eq!(duplicate, Err(ErrorCode::LockNotAvailable), "one request should wait once");
+    for (index, description) in (2..).take(PARKED_PER_THREAD_MAX - 1).enumerate() {
+        let request_id: RequestIdentifier = RequestIdentifier::from_raw(index as u32 + 2);
+        let waiter: FileLockWaiter = FileLockWaiter {
+            request_id,
+            ..waiter(2, 2)
+        };
+        let waiting: Result<bool, ErrorCode> =
+            lock(&mut table, target(1, description), LockKind::Shared, Some(waiter));
+        assert_eq!(waiting, Ok(false), "the thread may wait up to the bound");
+    }
+    let request_id: RequestIdentifier = RequestIdentifier::from_raw(99);
+    let excess: Result<bool, ErrorCode> = lock(
+        &mut table,
+        target(1, 99),
+        LockKind::Shared,
+        Some(FileLockWaiter {
+            request_id,
+            ..waiter(2, 2)
+        }),
+    );
+    assert_eq!(excess, Err(ErrorCode::LockNotAvailable), "the thread may not exceed the bound");
+}
+
+/// Tests that taking back a lock that the thread of a request did not get restores the lock that
+/// another request of the description got, instead of giving the lock up.
+#[test]
+fn reverted_grants_keep_the_locks_of_other_requests() {
+    let mut table: FileLockTable = FileLockTable::new();
+    assert_eq!(lock(&mut table, target(1, 1), LockKind::Exclusive, None), Ok(true));
+    // Two threads wait for shared locks with one description.
+    let first: Result<bool, ErrorCode> =
+        lock(&mut table, target(1, 2), LockKind::Shared, Some(waiter(2, 2)));
+    let second: Result<bool, ErrorCode> =
+        lock(&mut table, target(1, 2), LockKind::Shared, Some(waiter(2, 3)));
+    assert_eq!((first, second), (Ok(false), Ok(false)), "both requests should wait");
+    table.unlock(target(1, 1));
+    let (_, first): (FileLockWaiter, Grant) = table
+        .grant_next(FileKey::Named(1))
+        .expect("the first request should get the lock");
+    let (_, second): (FileLockWaiter, Grant) = table
+        .grant_next(FileKey::Named(1))
+        .expect("the second request should get the lock");
+    table.revert(second);
+    let exclusive: Result<bool, ErrorCode> =
+        lock(&mut table, target(1, 3), LockKind::Exclusive, None);
+    assert_eq!(exclusive, Err(ErrorCode::TryAgain), "the first request should keep its lock");
+    table.revert(first);
+    let exclusive: Result<bool, ErrorCode> =
+        lock(&mut table, target(1, 3), LockKind::Exclusive, None);
+    assert_eq!(exclusive, Ok(true), "taking both locks back should give the lock up");
 }
