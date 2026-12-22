@@ -82,8 +82,23 @@ use ::syslog::trace_syscall;
 /// - A file is mapped by copying it: the mapping holds the bytes that the file has when `mmap()`
 ///   reads it, and zeros past the end of the file, in the rest of its last page and in its pages
 ///   wholly past the end of the file, which do not raise `SIGBUS` when touched.
-/// - A shared mapping of a file is supported only if `fd` is not open for writing, so that the
-///   mapping may never be written: it fails with `EINVAL` otherwise.
+/// - A shared mapping of a file is coherent within the calling process only: other processes, and
+///   reads and writes of the file, do not see its changes until they are written back, and it does
+///   not see later changes of the file, nor those of another mapping of it. The bytes that the
+///   process changed are written back to the file by `msync()`, and by `munmap()` and `mremap()`
+///   for the pages that they unmap, but not when the process exits or replaces its image. Only the
+///   bytes that the file had when it was mapped are written back.
+/// - After `fork()`, the parent and the child each have a copy of a shared mapping of a file, and
+///   each one writes back the bytes that it changes, the child only those that it changes after
+///   `fork()`. A byte that both change holds in the file the value that was written back last.
+/// - A shared mapping of a file that may be written keeps a copy of the bytes of the file, to tell
+///   the bytes that changed, and writes them back through a duplicate of `fd` with `FD_CLOEXEC`
+///   set, the lowest free descriptor at or above 1024 (`MAX_OPEN_FDS / 2`), which it closes once
+///   its last page is unmapped. The program must not close or replace that descriptor: closing it
+///   makes the write-backs fail, and replacing it, with `dup2()` or `dup3()`, or by closing it and
+///   reusing its number, redirects them to another file, whose descriptor the mapping then closes.
+///   The child of a `fork()` that ran while another thread mapped the file, or unmapped the last
+///   page of the mapping, keeps the duplicate open until it exits or replaces its image.
 /// - A shared anonymous mapping is shared only with the children of `fork()`, which inherit it:
 ///   other processes cannot map its pages. `mremap()` cannot grow it, and fails with `EINVAL`.
 /// - `MAP_FIXED` is not supported.
