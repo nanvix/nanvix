@@ -66,6 +66,7 @@ use ::syscall::{
         PipeReadRetry,
     },
     semaphore::message::SemaphoreRequest,
+    sys::file::message::FileLockRequest,
 };
 use alloc::{
     collections::BTreeMap,
@@ -214,9 +215,11 @@ fn handle_system_message(
                     console_wait.purge_pid(pid);
                     pipe_wait.purge_pid(pid);
                     // Exit closes the named semaphores and the message queue descriptors of the
-                    // process, as `sem_close()` and `mq_close()` would.
+                    // process, as `sem_close()` and `mq_close()` would, and ends its `flock()`
+                    // waits. Its descriptions give their locks up once the event is handled.
                     handler::semaphore::release_process(pid);
                     handler::mqueue::release_process(pid);
+                    handler::flock::purge_pid(pid);
                     for closure in reclaim.pipe_closures {
                         if closure.was_write {
                             handler::pipe::wake_all_readers_eof(closure.pipe_id, pipe_wait);
@@ -270,9 +273,11 @@ fn handle_system_message(
                     console_wait.purge_pid(pid);
                     pipe_wait.purge_pid(pid);
                     // Exec closes the named semaphores and the message queue descriptors of the
-                    // process, as `sem_close()` and `mq_close()` would.
+                    // process, as `sem_close()` and `mq_close()` would, and ends the `flock()`
+                    // waits of the old image. The `flock()` locks stay with their descriptions.
                     handler::semaphore::release_process(pid);
                     handler::mqueue::release_process(pid);
+                    handler::flock::purge_pid(pid);
                     // Bind the VFS to the exec'ing process and seed the root console if this is the
                     // root's first VFS-visible event, mirroring the fork-clone and syscall paths so
                     // close-on-exec is applied against a consistent table. The seed helper is
@@ -615,6 +620,19 @@ pub(crate) fn handle_ipc_message(
             let request: MessageQueueRequest = MessageQueueRequest::from_bytes(syscall_msg.payload);
             if let Some(response) =
                 handler::mqueue::handle_request(response_context, syscall_msg.kind(), request)
+            {
+                response_context.send(&response);
+            }
+        },
+
+        //==========================================================================================
+        // File locks: single message request, single message response, except that a request
+        // that may wait for its lock is answered once it completes.
+        //==========================================================================================
+        SystemCallMessageKind::FileLockRequest | SystemCallMessageKind::FileLockCancelRequest => {
+            let request: FileLockRequest = FileLockRequest::from_bytes(syscall_msg.payload);
+            if let Some(response) =
+                handler::flock::handle_request(response_context, syscall_msg.kind(), request)
             {
                 response_context.send(&response);
             }

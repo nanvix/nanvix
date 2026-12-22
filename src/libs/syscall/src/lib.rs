@@ -473,6 +473,12 @@ pub enum SystemCallMessageKind {
     /// Request that gets, and may first set, the limits of the caller on a resource.
     ResourceLimitRequest = 234,
     ResourceLimitResponse = 235,
+    /// Request of `flock()`, which vfsd answers once it completes if it may wait for its lock.
+    FileLockRequest = 236,
+    FileLockResponse = 237,
+    /// Request to cancel a `FileLockRequest` that a signal interrupted.
+    FileLockCancelRequest = 238,
+    FileLockCancelResponse = 239,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -727,6 +733,10 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == MessageQueueRetry as u16 => Ok(MessageQueueRetry),
             x if x == ResourceLimitRequest as u16 => Ok(ResourceLimitRequest),
             x if x == ResourceLimitResponse as u16 => Ok(ResourceLimitResponse),
+            x if x == FileLockRequest as u16 => Ok(FileLockRequest),
+            x if x == FileLockResponse as u16 => Ok(FileLockResponse),
+            x if x == FileLockCancelRequest as u16 => Ok(FileLockCancelRequest),
+            x if x == FileLockCancelResponse as u16 => Ok(FileLockCancelResponse),
             _ => Err(()),
         }
     }

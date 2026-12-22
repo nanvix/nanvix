@@ -22,6 +22,9 @@ pub use crate::{
 // Modules
 //==================================================================================================
 
+/// Advisory file locks of `flock()`, which the VFS daemon keeps.
+pub mod file;
+
 /// Device control operations.
 pub mod ioctl;
 

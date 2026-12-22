@@ -100,6 +100,9 @@ pub mod signal;
 /// Standard type definitions.
 pub mod stddef;
 
+/// Advisory file locks.
+pub mod sys_file;
+
 /// Device control operations.
 pub mod sys_ioctl;
 

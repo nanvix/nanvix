@@ -65,11 +65,17 @@ impl ResponseContext {
 
     /// Sends a response to the exact requesting thread with the matching request identifier.
     pub(crate) fn send(self, response: &Message) {
-        let mut response: Message = response.clone();
-        self.prepare_response(&mut response);
-        if let Err(e) = ::sys::kcall::ipc::__kcall_send(&response) {
+        if let Err(e) = self.try_send(response) {
             ::syslog::warn!("send_response(): failed to send response (error={:?})", e);
         }
+    }
+
+    /// Sends a response as [`ResponseContext::send()`] does, and returns the error of the kernel if
+    /// it could not deliver it, as to a thread that terminated.
+    pub(crate) fn try_send(self, response: &Message) -> Result<(), ::sys::error::Error> {
+        let mut response: Message = response.clone();
+        self.prepare_response(&mut response);
+        ::sys::kcall::ipc::__kcall_send(&response)
     }
 }
 
