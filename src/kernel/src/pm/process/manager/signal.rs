@@ -305,7 +305,9 @@ impl ProcessManager {
     /// Runs an operation on the timers of a process. The timers that are due expire before and
     /// after the operation, so that it sees and leaves no expired timer. Each expiration applies
     /// the effects of the signals that it generates, in turn (see
-    /// [`ProcessRefMut::expire_posix_timers`]).
+    /// [`ProcessRefMut::expire_posix_timers`]). A running process is first charged for the CPU
+    /// time of its running thread, so that its CPU-time clock is exact (see
+    /// [`ProcessRefMut::timer_now`]).
     ///
     /// # Parameters
     ///
@@ -322,8 +324,8 @@ impl ProcessManager {
         pid: ProcessIdentifier,
         operation: impl FnOnce(&mut SignalControl, &TimerNow) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let now: TimerNow = TimerNow::new(clock::now(), clock::monotonic());
         let mut process: ProcessRefMut = self.find_process_mut(pid)?;
+        let now: TimerNow = process.timer_now(clock::now());
         process.expire_posix_timers(&now);
         let result: Result<T, Error> = operation(process.state_mut().signals_mut(), &now);
         process.expire_posix_timers(&now);

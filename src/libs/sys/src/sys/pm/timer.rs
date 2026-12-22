@@ -40,6 +40,7 @@ pub use ::sysapi::{
     time::{
         clock_ids::{
             CLOCK_MONOTONIC,
+            CLOCK_PROCESS_CPUTIME_ID,
             CLOCK_REALTIME,
         },
         TIMER_ABSTIME,

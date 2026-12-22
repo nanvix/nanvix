@@ -86,6 +86,7 @@ pub use timer::{
     TimerEvent,
     TimerSpec,
     CLOCK_MONOTONIC,
+    CLOCK_PROCESS_CPUTIME_ID,
     CLOCK_REALTIME,
     DELAYTIMER_MAX,
     SIGEV_NONE,
