@@ -122,6 +122,7 @@ async fn run(
         stderr,
         snapshot_path,
         Vec::new(),
+        Vec::new(),
         NetworkingMode::Disabled,
         HostFilter::allow_all(),
         HostIngress::Deny,

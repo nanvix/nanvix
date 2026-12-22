@@ -125,6 +125,7 @@ async fn async_main(args: Args) -> Result<ExitCode> {
         args.console_file(),
         args.snapshot_path().map(str::to_string),
         args.host_mounts().to_vec(),
+        args.denied_paths().to_vec(),
         args.kernel_args().map(str::to_string),
         args.networking_mode(),
         args.host_filter(),
@@ -303,6 +304,10 @@ fn print_startup_info(args: &Args) {
             mount.guest_directory(),
             mount.access()
         );
+    }
+
+    for path in args.denied_paths() {
+        info!("denied path: {}", path.guest_path());
     }
 }
 

@@ -93,7 +93,8 @@ fn read_only_open_never_creates() {
     let tmp: ::tempfile::TempDir = ::tempfile::TempDir::new().expect("create mount");
     let mount: HostMount =
         HostMount::parse("ro", &tmp.path().to_string_lossy(), "/mnt").expect("valid mount");
-    let handler: HostFsHandler = HostFsHandler::with_mounts(vec![mount]).expect("create handler");
+    let handler: HostFsHandler =
+        HostFsHandler::with_mounts(vec![mount], Vec::new()).expect("create handler");
     let path: HostResolvedPath =
         HostResolvedPath::from_wire(String::from("file")).expect("decode path");
     let file: PathBuf = tmp.path().join("file");

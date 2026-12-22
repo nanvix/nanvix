@@ -12,6 +12,7 @@ use crate::{
         FdTable,
     },
     mount::{
+        DeniedPath,
         HostMount,
         MountAccess,
     },
@@ -19,6 +20,7 @@ use crate::{
         MountId,
         Namespace,
         NodeId,
+        RuleId,
     },
     sandbox::{
         self,
@@ -420,18 +422,19 @@ impl HostFsHandler {
     ///
     /// Returns an error if the root directory does not exist or is not a directory.
     pub fn new(root: PathBuf) -> std::io::Result<Self> {
-        Self::with_mounts(vec![HostMount::at_mount_point(MountAccess::ReadWrite, root)])
+        Self::with_mounts(vec![HostMount::at_mount_point(MountAccess::ReadWrite, root)], Vec::new())
     }
 
-    /// Creates a new handler that serves `mounts`, whose positions in the list identify them.
+    /// Creates a new handler that serves `mounts`, whose positions in the list identify them, and
+    /// that denies the `denied` paths.
     ///
     /// # Errors
     ///
-    /// Fails if two mounts have the same guest directory, or if the host directory of a mount does
-    /// not exist or is not a directory.
-    pub fn with_mounts(mounts: Vec<HostMount>) -> std::io::Result<Self> {
+    /// Fails if two mounts have the same guest directory, if the host directory of a mount does
+    /// not exist or is not a directory, or if a denied path is neither in nor above a mount.
+    pub fn with_mounts(mounts: Vec<HostMount>, denied: Vec<DeniedPath>) -> std::io::Result<Self> {
         Ok(Self {
-            namespace: Namespace::new(mounts)?,
+            namespace: Namespace::new(mounts, denied)?,
             fd_table: FdTable::new(),
             assembler: HostFsAssembler::new(),
             extra_responses: std::collections::VecDeque::new(),
@@ -872,6 +875,7 @@ impl HostFsHandler {
         let execute_only: bool = flags & O_EXEC != 0;
         let mount: Option<MountId> = lookup.mount();
         let nodes: Vec<OsString> = self.nodes(lookup.node());
+        let denied: Vec<OsString> = self.denied(lookup.rules());
         if let Some(node) = lookup.synthetic() {
             let entry: FdEntry = FdEntry::new(None, true, execute_only, None, self.access(None));
             let id: HostFileId = HostFileId::Synthetic(node.into());
@@ -915,7 +919,7 @@ impl HostFsHandler {
 
         let entry: FdEntry =
             FdEntry::new(Some(file), is_dir, execute_only, mount, self.access(mount));
-        self.answer_open(entry.with_nodes(nodes), response);
+        self.answer_open(entry.with_nodes(nodes).with_denied(denied), response);
     }
 
     /// Allocates a remote descriptor for `entry`, and answers an open with it and with the
@@ -961,6 +965,17 @@ impl HostFsHandler {
                 .collect()
         })
         .unwrap_or_default()
+    }
+
+    /// Returns the names of the denied paths in the directory at `rules` of the tree of denied paths.
+    fn denied(&self, rules: &[RuleId]) -> Vec<OsString> {
+        let namespace: &Namespace = &self.namespace;
+        rules
+            .iter()
+            .flat_map(|&rule| namespace.rule_children(rule))
+            .filter(|&child| namespace.denies(child))
+            .map(|child| namespace.rule_name(child).to_os_string())
+            .collect()
     }
 
     /// Handles a fully assembled long RENAME request.
@@ -1976,6 +1991,7 @@ impl HostFsHandler {
         let execute_only: bool = flags & O_EXEC != 0;
         let mount: Option<MountId> = lookup.mount();
         let nodes: Vec<OsString> = self.nodes(lookup.node());
+        let denied: Vec<OsString> = self.denied(lookup.rules());
         if let Some(node) = lookup.synthetic() {
             let entry: FdEntry = FdEntry::new(None, true, execute_only, None, self.access(None));
             let id: HostFileId = HostFileId::Synthetic(node.into());
@@ -2033,7 +2049,7 @@ impl HostFsHandler {
 
         let entry: FdEntry =
             FdEntry::new(Some(file), is_dir, execute_only, mount, self.access(mount));
-        self.answer_open(entry.with_nodes(nodes), response);
+        self.answer_open(entry.with_nodes(nodes).with_denied(denied), response);
     }
 
     fn handle_close(
@@ -2992,10 +3008,17 @@ fn io_error_to_code(e: &io::Error) -> i32 {
 /// Renames the final entry of `from` to the final entry of `to`.
 ///
 /// The root of a mount and the directories of the namespace keep their names, so renaming or
-/// replacing one fails with `EBUSY`, and an entry cannot move to another mount (`EXDEV`).
+/// replacing one fails with `EBUSY`, and an entry cannot move to another mount (`EXDEV`). Nor can
+/// a directory move from or to a path that a denied path extends (`EACCES`): it would take a denied
+/// entry out of the path, or bring one into it, unknown to the descriptors open in the directory.
 fn rename_entry(from: &mut Lookup<'_>, to: &mut Lookup<'_>) -> io::Result<()> {
     if from.node().is_some() || to.node().is_some() {
         return Err(io::ErrorKind::ResourceBusy.into());
+    }
+    if (!from.rules().is_empty() || !to.rules().is_empty())
+        && from.inspect()? == Some(EntryKind::Directory)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
     if from.mount() != to.mount() {
         return Err(io::ErrorKind::CrossesDevices.into());

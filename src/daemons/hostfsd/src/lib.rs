@@ -22,6 +22,11 @@
 //! The handler serves one or more host mounts ([`HostMount`]), each of which maps a host directory
 //! to a guest directory at or beneath the hostfs mount point. Each mount has a root of its own, and
 //! the guest directories form a namespace whose walks select the mount that serves a path.
+//!
+//! # Denied Paths
+//!
+//! The handler may also deny guest paths in or above its mounts ([`DeniedPath`]), whichever alias,
+//! link, or rename leads to them, except for the mounts beneath them.
 
 mod fd_table;
 mod handler;
@@ -32,6 +37,7 @@ mod statvfs;
 
 pub use handler::HostFsHandler;
 pub use mount::{
+    DeniedPath,
     HostMount,
     InvalidHostMount,
     MountAccess,

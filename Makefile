@@ -1085,7 +1085,7 @@ RUST_UNIT_TEST_TARGETS += test-nanvix-bench test-nanvixd test-host-binaries-mkra
 # On Windows, test selected host components (other host rlibs have Unix-only test dependencies).
 ifeq ($(IS_WINDOWS),yes)
 RUST_UNIT_TEST_TARGETS += test-uservm test-nanvix-test test-host-rlib-build-utils \
-	test-host-rlib-net-backend test-host-rlib-networkd test-nanvix-shim
+	test-host-rlib-hostfsd test-host-rlib-net-backend test-host-rlib-networkd test-nanvix-shim
 else
 RUST_UNIT_TEST_TARGETS += test-host-rlibs test-nanvix-shim test-nanvix-test
 # The tests of the KVM backend of uservm need a KVM device, which the CI Build jobs lack, so the

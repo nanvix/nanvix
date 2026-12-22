@@ -375,6 +375,7 @@ impl IoHandlerHarness {
             HostFilter::default(),
             HostIngress::default(),
             Vec::new(),
+            Vec::new(),
             IoSignalRequests(signal_requests.clone()),
             host_io.clone(),
         ));

@@ -703,11 +703,13 @@ pub(super) fn file_id(file: &File) -> io::Result<(u64, u128)> {
     Ok((info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier)))
 }
 
-/// Lists an open directory through its handle, without the entries that `hidden` names, by their
-/// names or their short names, which the directory records with them.
+/// Lists an open directory through its handle, without the entries that `hidden` names, and with a
+/// size of zero for the entries that `denied` names, by their names or their short names, which the
+/// directory records with them.
 pub(super) fn read_dir(
     dir: &File,
     hidden: impl Fn(&OsStr) -> bool,
+    denied: impl Fn(&OsStr) -> bool,
 ) -> io::Result<Vec<(OsString, bool, u64)>> {
     let mut entries: Vec<(OsString, bool, u64)> = Vec::new();
     // `u64` elements align the records that the system writes.
@@ -739,7 +741,8 @@ pub(super) fn read_dir(
             let record: Record = read_record(bytes, offset)?;
             let listed: bool = record.name != "." && record.name != "..";
             if listed && !hidden(&record.name) && !hidden(&record.short) {
-                entries.push((record.name, record.is_dir, record.size));
+                let is_denied: bool = denied(&record.name) || denied(&record.short);
+                entries.push((record.name, record.is_dir, if is_denied { 0 } else { record.size }));
             }
             match record.next {
                 0 => break,

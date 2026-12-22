@@ -21,6 +21,7 @@ fn namespace(mounts: &[(&str, &Path, &str)]) -> io::Result<Namespace> {
                 HostMount::parse(access, &host.to_string_lossy(), guest).expect("valid mount")
             })
             .collect(),
+        Vec::new(),
     )
 }
 
