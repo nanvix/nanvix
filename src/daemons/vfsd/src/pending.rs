@@ -94,7 +94,7 @@ use ::syscall::unistd::message::ChangeDirectoryResponse;
 use ::syslog::error;
 use ::vfs::{
     fd::{
-        vfs_alloc_hostfs,
+        vfs_alloc_hostfs_with_id,
         vfs_current_generation,
         vfs_set_cwd,
     },
@@ -1496,7 +1496,7 @@ fn complete_open(
         return;
     }
     let is_dir = resp.is_dir != 0;
-    match vfs_alloc_hostfs(
+    match vfs_alloc_hostfs_with_id(
         resp.fd,
         is_dir,
         if is_dir {
@@ -1504,6 +1504,7 @@ fn complete_open(
         } else {
             None
         },
+        resp.id,
         flags,
     ) {
         Ok(local_fd) => {

@@ -39,7 +39,10 @@ use ::fs_core::path::{
     WalkError,
     walk,
 };
-use ::hostfs_api::HostResolvedPath;
+use ::hostfs_api::{
+    HostFileId,
+    HostResolvedPath,
+};
 use std::{
     ffi::OsString,
     fs::File,
@@ -332,6 +335,13 @@ fn look_up<'a>(
 /// cannot redirect the listing to another directory.
 pub(crate) fn read_dir(dir: &File) -> io::Result<Vec<(OsString, bool, u64)>> {
     sys::read_dir(dir)
+}
+
+/// Returns the identifier of the host file that `file` refers to, which every handle of that file
+/// has, whatever name opened it, for as long as the file exists.
+pub(crate) fn file_id(file: &File) -> io::Result<HostFileId> {
+    let (volume, file): (u64, u128) = sys::file_id(file)?;
+    Ok(HostFileId::File { volume, file })
 }
 
 /// Returns the names under which `dir` lists the entries that the nodes named `nodes` hide: their

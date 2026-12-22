@@ -4368,6 +4368,7 @@ dependencies = [
  "fat32",
  "fatfs",
  "fs-core",
+ "hostfs-api",
  "spin",
  "sys",
  "sysapi",

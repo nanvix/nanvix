@@ -10,9 +10,9 @@
 //! from [`take_released()`] which locked descriptions lost their last descriptor, whatever dropped
 //! it: `close()`, `dup2()`, `exec()`, or process exit.
 //!
-//! A named file is known by its identity (see [`crate::identity`]), and any other file but those of
-//! the host mounts, which cannot be locked, by the device and inode numbers that `fstat()` reports
-//! for it.
+//! A named file is known by its identity (see [`crate::identity`]), a file of the host mounts by the
+//! identifier that hostfsd reports for it as it opens it, and any other file by the device and inode
+//! numbers that `fstat()` reports for it.
 
 //==================================================================================================
 // Imports
@@ -44,6 +44,7 @@ use ::core::{
     },
 };
 use ::fat32::Fat32Error;
+use ::hostfs_api::HostFileId;
 use ::spin::Mutex;
 use ::sysapi::{
     ffi::c_int,
@@ -62,6 +63,8 @@ use ::sysapi::{
 pub enum FileKey {
     /// A named file, by its identity.
     Named(u64),
+    /// A file of the host mounts, by the identifier that hostfsd reports for it.
+    Host(HostFileId),
     /// Any other file, by the device and inode numbers that `fstat()` reports for it.
     Node(dev_t, ino_t),
 }
@@ -97,8 +100,9 @@ static RELEASED: Mutex<Vec<LockTarget>> = Mutex::new(Vec::new());
 /// # Errors
 ///
 /// - [`Fat32Error::InvalidFd`]: The process has no descriptor `fd`.
-/// - [`Fat32Error::NotSupported`]: The descriptor refers to a file of the host mounts, or to a named
-///   file that has no identity, as it happens only if it was opened before the VFS was initialized.
+/// - [`Fat32Error::NotSupported`]: The descriptor refers to a file of the host mounts that hostfsd
+///   could not identify, or to a named file that has no identity, as it happens only if it was
+///   opened before the VFS was initialized.
 pub fn lock_target(fd: c_int) -> Result<LockTarget, Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let mut entry: ::spin::MutexGuard<'_, VfsEntry> = file.lock();
@@ -150,10 +154,17 @@ fn file_key(entry: &VfsEntry) -> Result<FileKey, Fat32Error> {
         },
         // Every directory but that of devfs is a named file.
         VfsFileHandle::Directory(_) => (FilesystemDeviceId::DevFs, DevFsInodeId::Directory.into()),
+        VfsFileHandle::HostFs(handle) => {
+            return handle
+                .id()
+                .map(FileKey::Host)
+                .ok_or(Fat32Error::NotSupported);
+        },
         VfsFileHandle::Fat32(_)
         | VfsFileHandle::Fat32ReadOnly(_)
-        | VfsFileHandle::DirectRead(_)
-        | VfsFileHandle::HostFs(_) => return Err(Fat32Error::NotSupported),
+        | VfsFileHandle::DirectRead(_) => {
+            return Err(Fat32Error::NotSupported);
+        },
     };
     Ok(FileKey::Node(device.into(), inode))
 }

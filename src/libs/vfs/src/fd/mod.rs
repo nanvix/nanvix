@@ -88,6 +88,7 @@ use ::fat32::{
     FAT_EPOCH_SECS,
     MAX_FILE_SIZE,
 };
+use ::hostfs_api::HostFileId;
 use ::spin::Mutex;
 use ::sys::pm::{
     GroupIdentifier,
@@ -697,7 +698,21 @@ pub fn vfs_alloc_hostfs(
     path: Option<String>,
     open_flags: c_int,
 ) -> Result<c_int, Fat32Error> {
-    let handle: VfsFileHandle = VfsFileHandle::HostFs(HostFsHandle::new(remote_fd, is_dir, path));
+    vfs_alloc_hostfs_with_id(remote_fd, is_dir, path, None, open_flags)
+}
+
+/// Allocates a VFS file descriptor for a host filesystem handle as [`vfs_alloc_hostfs()`] does, for
+/// the host file that hostfsd identifies by `id`, if it could: the `flock()` locks know the file by
+/// it (see [`crate::flock`]).
+pub fn vfs_alloc_hostfs_with_id(
+    remote_fd: i32,
+    is_dir: bool,
+    path: Option<String>,
+    id: Option<HostFileId>,
+    open_flags: c_int,
+) -> Result<c_int, Fat32Error> {
+    let handle: VfsFileHandle =
+        VfsFileHandle::HostFs(HostFsHandle::new(remote_fd, is_dir, path, id));
     let status_flags: c_int = open_flags & (OPEN_STATUS_FLAGS | file_status_flags::O_APPEND);
     alloc_fd_with_flags(handle, open_fd_flags(open_flags), status_flags)
 }

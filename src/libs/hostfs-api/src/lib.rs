@@ -76,6 +76,7 @@ pub use self::{
     },
     mkdir::MkdirRequest,
     open::{
+        HostFileId,
         OpenRequest,
         OpenResponse,
     },

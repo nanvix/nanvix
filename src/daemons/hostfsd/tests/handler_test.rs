@@ -3814,3 +3814,47 @@ fn test_readlink_long_target_multipart_response() {
     assert_eq!(resp.target.len(), target_str.len());
     assert_eq!(resp.target, target_str.as_bytes());
 }
+
+//==================================================================================================
+// Tests: File Identifiers
+//==================================================================================================
+
+/// Opens `path` with `flags`, closes it, and returns the identifier of its file that the open
+/// reported.
+fn open_id(handler: &mut HostFsHandler, path: &str, flags: i32) -> Option<HostFileId> {
+    let payload: [u8; Message::PAYLOAD_SIZE] = make_open_request(path, flags, 0o666);
+    let resp: OpenResponse = OpenResponse::decode(&handler.handle_request(&payload).unwrap());
+    assert!(resp.fd > 0, "open {path:?}: {}", resp.fd);
+    handler
+        .handle_request(&make_close_request(resp.fd))
+        .unwrap();
+    resp.id
+}
+
+/// The opens of a file report one identifier, whatever names reach it, which the file keeps as it
+/// moves, while another file, and a file created where a moved one was, report others.
+#[test]
+fn test_open_identifies_files() {
+    let (mut handler, tmp) = setup();
+    fs::create_dir(tmp.path().join("dir")).unwrap();
+    fs::write(tmp.path().join("dir/file"), b"data").unwrap();
+    fs::write(tmp.path().join("other"), b"other").unwrap();
+    fs::hard_link(tmp.path().join("other"), tmp.path().join("link")).unwrap();
+
+    let file: Option<HostFileId> = open_id(&mut handler, "dir/file", O_RDONLY);
+    assert!(matches!(file, Some(HostFileId::File { .. })), "the file should be identified");
+    assert_eq!(open_id(&mut handler, "dir/../dir/file", O_RDWR), file, "another path to it");
+    let other: Option<HostFileId> = open_id(&mut handler, "other", O_RDONLY);
+    assert_ne!(other, file, "another file should have another identifier");
+    assert_eq!(open_id(&mut handler, "link", O_RDONLY), other, "a link to the other file");
+    let dir: Option<HostFileId> = open_id(&mut handler, "dir", O_RDONLY | O_DIRECTORY);
+    assert!(matches!(dir, Some(HostFileId::File { .. })), "the directory should be identified");
+    assert_ne!(dir, file, "the directory is another file");
+
+    fs::rename(tmp.path().join("dir"), tmp.path().join("moved")).unwrap();
+    assert_eq!(open_id(&mut handler, "moved/file", O_RDONLY), file, "the moved file");
+    assert_eq!(open_id(&mut handler, "moved", O_RDONLY), dir, "the moved directory");
+    fs::create_dir(tmp.path().join("dir")).unwrap();
+    fs::write(tmp.path().join("dir/file"), b"new").unwrap();
+    assert_ne!(open_id(&mut handler, "dir/file", O_RDONLY), file, "a new file in its place");
+}
