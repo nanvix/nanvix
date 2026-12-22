@@ -1,0 +1,38 @@
+# Copyright(c) The Maintainers of Nanvix.
+# Licensed under the MIT License.
+#
+# C header specification for sys/file.h.
+
+file = "sys/file.h"
+brief = "Advisory file locks."
+description = '''
+Declares flock(), which applies or removes an advisory lock on an open file. A
+lock belongs to the open file description, which the descriptors that dup() and
+fork() make share, and lasts until it is removed or until the last of these
+descriptors is closed. Locks on files under /mnt are taken in the guest only.
+Includes fcntl.h, as glibc does.'''
+includes = ["fcntl.h"]
+guard = "_NANVIX_SYS_FILE_H"
+scan_crates = ["syscall"]
+content_order = ["rust_constants:operations", "section:0"]
+
+[[rust_constants]]
+path = "sys_file::LOCK_SH"
+group = "operations"
+section_title = "Operations"
+
+[[rust_constants]]
+path = "sys_file::LOCK_EX"
+group = "operations"
+
+[[rust_constants]]
+path = "sys_file::LOCK_NB"
+group = "operations"
+
+[[rust_constants]]
+path = "sys_file::LOCK_UN"
+group = "operations"
+
+[[sections]]
+title = "Functions"
+functions = ["flock"]

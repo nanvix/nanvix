@@ -150,6 +150,7 @@ int main(int argc, const char *argv[])
     test_pwrite_padding();  // requires open(), close(), pread(), pwritev() and unlink().
     test_append();          // requires open(), dup(), fcntl(), fork(), lseek() and pread().
     test_fdatasync();       // requires open(), close(), read(), write(), and unlink().
+    test_flock(false);      // requires open(), dup(), rename(), fork(), and alarm().
     test_mmap_private();    // requires open(), close(), write(), read(), pipe() and unlink().
     test_mmap_shared();     // requires open(), close(), write(), read(), fork() and unlink().
     test_stat();
@@ -191,6 +192,7 @@ int main(int argc, const char *argv[])
         test_select();     // requires open(), close(), write(), read(), and unlink().
         test_read_multipage_hostfs(); // requires open(), close(), write(), lseek() and unlink().
         test_pwrite_padding(); // requires open(), close(), pread(), pwritev() and unlink().
+        test_flock(true);  // requires open(), dup(), rename(), link(), fork(), and alarm().
         test_linkat();     // requires open(), stat() and unlinkat().
         test_link();       // requires open(), stat() and unlinkat().
         test_symlinkat();  // requires open(), stat() and unlinkat().
