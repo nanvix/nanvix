@@ -10,6 +10,7 @@ use crate::{
     pm::{
         self,
         process::state::signal::TimerClock,
+        AnyBitPattern,
         ProcessManager,
     },
 };
@@ -232,7 +233,7 @@ fn write_setting(
 }
 
 // Copies a kernel-call argument from the user space of the calling process.
-fn read_argument<T: Default>(
+fn read_argument<T: AnyBitPattern + Default>(
     pm: &mut ProcessManager,
     pid: ProcessIdentifier,
     address: u32,

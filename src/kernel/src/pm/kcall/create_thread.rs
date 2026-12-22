@@ -24,6 +24,7 @@ use ::sys::{
     },
     pm::{
         ProcessIdentifier,
+        RawThreadCreateArgs,
         ThreadCreateArgs,
     },
 };
@@ -40,7 +41,8 @@ use ::sys::{
 /// # Parameters
 ///
 /// - `pid`: Identifier of the calling process.
-/// - `arg0`: Pointer to the thread creation arguments in user space.
+/// - `arg0`: Pointer to the thread creation arguments in user space, in the form of a
+///   [`RawThreadCreateArgs`].
 ///
 /// # Returns
 ///
@@ -57,24 +59,37 @@ pub fn create_thread(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
     let unsafe_thread_create_args: VirtualAddress = VirtualAddress::from_raw_value(arg0 as usize);
 
     // Check if thread_create_args does not lie in user space.
-    if UserAddress::from_region(unsafe_thread_create_args, size_of::<ThreadCreateArgs>()).is_err() {
+    if UserAddress::from_region(unsafe_thread_create_args, size_of::<RawThreadCreateArgs>())
+        .is_err()
+    {
         let reason: &str = "thread_create_args does not lie in user space";
         error!("{reason} (thread_create_args={unsafe_thread_create_args:?})");
         return KcallResult::Error(ErrorCode::InvalidArgument.into());
     }
 
     // Copy thread_create_args from user space to kernel space.
-    let mut thread_create_args: ThreadCreateArgs = ThreadCreateArgs::default();
+    let mut raw_thread_create_args: RawThreadCreateArgs = RawThreadCreateArgs::default();
     if let Err(error) = pm::copy_from_user(
         pm,
         pid,
-        &mut thread_create_args,
-        unsafe_thread_create_args.into_raw_value() as *const ThreadCreateArgs,
+        &mut raw_thread_create_args,
+        unsafe_thread_create_args.into_raw_value() as *const RawThreadCreateArgs,
     ) {
         let reason: &str = "failed to copy thread_create_args from user space";
         error!("{reason:?} (error={:?})", error);
         return KcallResult::Error(error.code.into());
     }
+
+    // Decode thread_create_args, which fails if their flag of the thread data area is invalid.
+    let thread_create_args: ThreadCreateArgs =
+        match ThreadCreateArgs::try_from(raw_thread_create_args) {
+            Ok(thread_create_args) => thread_create_args,
+            Err(error) => {
+                let reason: &str = "invalid thread_create_args";
+                error!("{reason} (args={raw_thread_create_args:?}, error={error:?})");
+                return KcallResult::Error(error.code.into());
+            },
+        };
 
     // Check if the user wrapper function does not lie within the user address space.
     if UserAddress::new(thread_create_args.user_fn).is_err() {

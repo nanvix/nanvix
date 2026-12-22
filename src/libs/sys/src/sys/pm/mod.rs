@@ -71,7 +71,10 @@ pub use sync::{
     ConditionAddress,
     MutexAddress,
 };
-pub use thread_create_args::ThreadCreateArgs;
+pub use thread_create_args::{
+    RawThreadCreateArgs,
+    ThreadCreateArgs,
+};
 pub use tid::ThreadIdentifier;
 pub use timer::{
     RawTimerSpec,

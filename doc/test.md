@@ -221,6 +221,10 @@ made while the pusher sleeps, must time out without data.
 The `test-rust-kernel` message-type tests issue the `send()` kernel call directly on messages whose
 type byte is zero or out of range: each call must fail with `EINVAL` and deliver nothing, so that a
 valid message that the process then sends to itself is the next one that it receives.
+The `test-rust-kernel` thread-creation argument tests issue the create-thread and duplicate kernel
+calls directly on arguments whose flag of the thread data area encodes neither its absence nor its
+presence: each call must fail with `EINVAL`, while a create-thread call on the same arguments with
+either valid flag must create a thread that runs.
 The `test-rust-network` pull-timeout cases issue the `recvfrom()` exchange by hand, so that they
 control the wait of the bulk pull of the datagram from the host, and send the datagram only after
 the pull ended: after its timeout expired, or after `SIGALRM` interrupted a pull without a timeout.

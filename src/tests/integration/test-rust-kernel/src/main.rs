@@ -36,6 +36,7 @@ mod push_interrupt;
 mod rendezvous;
 mod signal_epoch;
 mod source_spoofing;
+mod thread_create_args;
 mod tls;
 mod transfer_buffers;
 
@@ -88,6 +89,8 @@ pub fn main() -> Result<(), Error> {
     source_spoofing::run()?;
 
     message_type::run()?;
+
+    thread_create_args::run()?;
 
     copy_to_user::run()?;
 
