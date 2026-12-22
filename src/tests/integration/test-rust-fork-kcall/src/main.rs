@@ -27,35 +27,67 @@ mod tests;
 // Imports
 //==================================================================================================
 
-use ::sys::error::{
-    Error,
-    ErrorCode,
+use ::sys::{
+    error::Error,
+    kcall::pm,
 };
+
+//==================================================================================================
+// Types
+//==================================================================================================
+
+/// A test module: its name, and the function that runs it.
+type Module = (&'static str, fn() -> Result<(), Error>);
 
 //==================================================================================================
 // Constants
 //==================================================================================================
 
-/// Exit code returned by the parent process once every `fork()` check passes.
+/// Exit status of the parent process once every `fork()` test module passed.
 ///
-/// Success is signaled through a distinctive non-zero exit code rather than a stdout marker, so the
-/// test harness can assert on an exact value. A crash or an unexpected early exit surfaces a
-/// different code and is therefore reported as a failure instead of a false success. This mirrors
-/// the convention used by the in-kernel test program.
-const EXIT_CODE: i32 = 13;
+/// Success is signaled through a distinctive non-zero exit status rather than a stdout marker, so
+/// the test harness can assert on an exact value. As in `test-rust-kernel`, no error code, signal,
+/// or failure of the kernel gives this status, so that no failure can pass for success.
+const SUCCESS_EXIT_STATUS: i32 = 210;
+
+/// Exit status of the parent process when the first test module fails. As in `test-rust-kernel`,
+/// the module at index `i` of [`tests::MODULES`] makes it exit with
+/// `FIRST_FAILURE_EXIT_STATUS + i`, so that the status names it.
+const FIRST_FAILURE_EXIT_STATUS: i32 = SUCCESS_EXIT_STATUS + 1;
 
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
 
+///
+/// # Description
+///
+/// Runs the test modules in order, and stops at the first one that fails.
+///
+/// # Returns
+///
+/// [`SUCCESS_EXIT_STATUS`] if every module passed. Otherwise, the exit status of the module that
+/// failed.
+///
+fn run_modules() -> i32 {
+    for (status, (name, run)) in (FIRST_FAILURE_EXIT_STATUS..).zip(tests::MODULES) {
+        if let Err(error) = run() {
+            ::syslog::error!(
+                "test-fork-kcall: module {name} failed (error={error:?}, exit_status={status})"
+            );
+            return status;
+        }
+    }
+
+    SUCCESS_EXIT_STATUS
+}
+
 #[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
-    tests::run_all()?;
+    let status: i32 = run_modules();
 
     // Only the parent process reaches this point; the child terminates via `exit()` inside the
-    // test. The nvx runtime converts this error into the process exit code consumed by the harness.
-    Err(Error::new(
-        ErrorCode::try_from(EXIT_CODE).unwrap_or(ErrorCode::OperationNotPermitted),
-        "fork() regression suite completed successfully",
-    ))
+    // test. Exit with the status directly, as returning from this function can only exit with zero
+    // or with an error code, which a failing test could return as well.
+    pm::__kcall_exit(status)?
 }
