@@ -262,6 +262,55 @@ pub mod memory_layout {
     ///
     /// # Description
     ///
+    /// Size of each of the two guard areas around the MMIO window: one separates the window from
+    /// the unified mmap region below it, and the other separates it from the user stack above it.
+    ///
+    /// # Notes
+    ///
+    /// - This should be a multiple of the page table size.
+    ///
+    pub const USER_MMIO_GUARD_SIZE: usize = 4 * crate::constants::MEGABYTE;
+
+    ///
+    /// # Description
+    ///
+    /// Base address of the MMIO window.
+    ///
+    /// The kernel maps each memory-mapped I/O region that a process attaches in the MMIO window of
+    /// that process, at an address that the kernel chooses, so that no other process can reach the
+    /// region. Nothing else is mapped in this window.
+    ///
+    /// # Notes
+    ///
+    /// - This should be aligned to page and page table boundaries.
+    ///
+    pub const USER_MMIO_BASE_RAW: usize = USER_MMAP_END_RAW + USER_MMIO_GUARD_SIZE;
+
+    ///
+    /// # Description
+    ///
+    /// End address of the MMIO window.
+    ///
+    /// # Notes
+    ///
+    /// - This should be aligned to page and page table boundaries.
+    ///
+    pub const USER_MMIO_END_RAW: usize = USER_STACK_TOP_RAW - USER_MMIO_GUARD_SIZE;
+
+    ///
+    /// # Description
+    ///
+    /// Size of the MMIO window in bytes, which bounds the size of a memory-mapped I/O region that a
+    /// process attaches.
+    ///
+    pub const USER_MMIO_SIZE: usize = USER_MMIO_END_RAW - USER_MMIO_BASE_RAW;
+
+    // Verify that the MMIO window is not empty.
+    const _: () = assert!(USER_MMIO_BASE_RAW < USER_MMIO_END_RAW, "MMIO window is empty");
+
+    ///
+    /// # Description
+    ///
     /// Maximum capacity of the user heap in bytes. The heap is backed by the unified mmap region
     /// and grows lazily on demand.
     ///

@@ -8,9 +8,21 @@ Processes in Nanvix have the following virtual memory layout.
 | [`KPOOL_BASE_RAW`, `USER_BASE_RAW`)                           | Kernel | Kernel page pool                                      |
 | [`USER_BASE_RAW`, `USER_MMAP_BASE_RAW`)                       | User   | User binary                                           |
 | [`USER_MMAP_BASE_RAW`, `USER_MMAP_END_RAW`)                   | User   | User heap, shared libraries, and memory-mapped object |
-| [`USER_MMAP_END_RAW`, `USER_STACK_TOP_RAW`)                   | User   | Guard region                                          |
+| [`USER_MMAP_END_RAW`, `USER_MMIO_BASE_RAW`)                   | User   | Guard region                                          |
+| [`USER_MMIO_BASE_RAW`, `USER_MMIO_END_RAW`)                   | User   | MMIO window                                           |
+| [`USER_MMIO_END_RAW`, `USER_STACK_TOP_RAW`)                   | User   | Guard region                                          |
 | [`USER_STACK_TOP_RAW`, `USER_STACK_BASE_RAW`)                 | User   | User stack                                            |
 | [`USER_STACK_BASE_RAW`, `USER_END_RAW`)                       | User   | Unused                                                |
+
+## MMIO Window
+
+The MMIO window holds the memory-mapped I/O regions that the kernel maps into a process. It spans
+500 MiB, and a guard region of 4 MiB separates it from the mmap region and from the user stack.
+
+Only memory-mapped I/O regions are mapped in the window: the kernel rejects other user pages in it,
+and keeps the page tables of the window apart from those of the other user pages, so that unmapping
+user pages, changing their access permissions, sharing them copy-on-write, and copying data from or
+to them never reach a device frame.
 
 ## Address Validation
 

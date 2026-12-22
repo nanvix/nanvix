@@ -25,7 +25,10 @@ mod test;
 //==================================================================================================
 
 #[cfg(feature = "test")]
-pub(crate) use test::query_user_page;
+pub(crate) use test::{
+    query_user_page,
+    query_user_page_cache,
+};
 
 //==================================================================================================
 // Constants
@@ -45,6 +48,12 @@ const PTE_WRITABLE: u64 = 1 << 1;
 
 /// Page table entry flag: User-accessible.
 const PTE_USER: u64 = 1 << 2;
+
+/// Page table entry flag: Page-level Write-Through.
+const PTE_PWT: u64 = 1 << 3;
+
+/// Page table entry flag: Page-level Cache Disable.
+const PTE_PCD: u64 = 1 << 4;
 
 /// Page directory entry flag: Page Size (2 MiB page).
 const PDE_PS: u64 = 1 << 7;
@@ -284,7 +293,7 @@ pub unsafe fn create_user_pml4() -> u64 {
     #[cfg(feature = "whp")]
     {
         let lapic: usize = ::config::microvm::DEFAULT_LAPIC_BASE;
-        map_in(new_pml4, lapic, lapic, false, true);
+        map_in(new_pml4, lapic, lapic, false, true, 0);
     }
 
     new_pml4
@@ -296,7 +305,40 @@ pub unsafe fn create_user_pml4() -> u64 {
 ///
 /// `pml4` must be a valid PML4 physical address from [`create_user_pml4`].
 pub unsafe fn map_user(pml4: u64, vaddr: usize, paddr: usize, writable: bool) {
-    map_in(pml4, vaddr, paddr, true, writable);
+    map_in(pml4, vaddr, paddr, true, writable, 0);
+}
+
+/// Maps a single 4 KiB page `vaddr` → `paddr` of a memory-mapped I/O region (User-accessible) in
+/// the given per-process PML4, with the given cache policy.
+///
+/// # Parameters
+///
+/// - `pml4`: Physical address of the PML4.
+/// - `vaddr`: Virtual address (must be 4 KiB aligned).
+/// - `paddr`: Physical frame address.
+/// - `writable`: If true, the page is writable.
+/// - `write_through`: If true, the page is mapped with the Write-Through attribute (PWT=1).
+/// - `cache_enabled`: If false, caching is disabled for the page (PCD=1).
+///
+/// # Safety
+///
+/// `pml4` must be a valid PML4 physical address from [`create_user_pml4`].
+pub unsafe fn map_user_mmio(
+    pml4: u64,
+    vaddr: usize,
+    paddr: usize,
+    writable: bool,
+    write_through: bool,
+    cache_enabled: bool,
+) {
+    let mut cache: u64 = 0;
+    if write_through {
+        cache |= PTE_PWT;
+    }
+    if !cache_enabled {
+        cache |= PTE_PCD;
+    }
+    map_in(pml4, vaddr, paddr, true, writable, cache);
 }
 
 /// Unmaps a single 4 KiB user page at `vaddr` in the given per-process PML4.
@@ -322,7 +364,7 @@ pub unsafe fn unmap_user(pml4: u64, vaddr: usize) {
 /// Must be called after [`init`]. `vaddr` must lie within the boot `PD0` coverage (the low 1 GiB).
 pub unsafe fn map_kernel_mmio(vaddr: usize, paddr: usize, writable: bool) {
     assert!(INITIALIZED, "hwpt: not initialized");
-    map_in(PML4_PADDR as u64, vaddr, paddr, true, writable);
+    map_in(PML4_PADDR as u64, vaddr, paddr, true, writable, 0);
 }
 
 /// Revokes user access to a single 4 KiB page that [`map_kernel_mmio`] exposed, restoring the
@@ -336,7 +378,7 @@ pub unsafe fn map_kernel_mmio(vaddr: usize, paddr: usize, writable: bool) {
 /// coverage (the low 1 GiB).
 pub unsafe fn revoke_kernel_mmio(vaddr: usize) {
     assert!(INITIALIZED, "hwpt: not initialized");
-    map_in(PML4_PADDR as u64, vaddr, vaddr, false, true);
+    map_in(PML4_PADDR as u64, vaddr, vaddr, false, true, 0);
 }
 
 /// Updates the writable permission of an already-mapped 4 KiB user page (used for copy-on-write).
@@ -458,8 +500,9 @@ unsafe fn unmap_in(pml4: u64, vaddr: usize) {
 /// Discovered from the boot PML4 during `init()`.
 static mut BOOT_PD0_PADDR: u64 = 0;
 
-/// Maps a single 4 KiB page in a specific PML4 hierarchy.
-unsafe fn map_in(pml4: u64, vaddr: usize, paddr: usize, user: bool, writable: bool) {
+/// Maps a single 4 KiB page in a specific PML4 hierarchy. `cache` holds the cache-control flags of
+/// the page (`PTE_PWT` and `PTE_PCD`), or zero for a write-back page.
+unsafe fn map_in(pml4: u64, vaddr: usize, paddr: usize, user: bool, writable: bool, cache: u64) {
     let pml4_idx: usize = (vaddr >> 39) & 0x1FF;
     let pdpt_idx: usize = (vaddr >> 30) & 0x1FF;
     let pd_idx: usize = (vaddr >> 21) & 0x1FF;
@@ -499,7 +542,7 @@ unsafe fn map_in(pml4: u64, vaddr: usize, paddr: usize, user: bool, writable: bo
     if user {
         flags |= PTE_USER;
     }
-    let pte: u64 = (paddr as u64 & ADDR_MASK_4K) | flags;
+    let pte: u64 = (paddr as u64 & ADDR_MASK_4K) | flags | cache;
     write_entry(pt, pt_idx, pte);
 
     invlpg(vaddr);

@@ -10,7 +10,9 @@ use super::{
     ADDR_MASK_4K,
     ENTRIES_PER_TABLE,
     PDE_PS,
+    PTE_PCD,
     PTE_PRESENT,
+    PTE_PWT,
     PTE_USER,
     PTE_WRITABLE,
 };
@@ -46,4 +48,22 @@ pub(crate) unsafe fn query_user_page(pml4: u64, vaddr: usize) -> Option<(usize, 
         table = entry & ADDR_MASK_4K;
     }
     Some((table as usize, writable))
+}
+
+/// Reads the cache-control flags of a 4 KiB user mapping for kernel tests: whether its page table
+/// entry sets the Page-level Write-Through (PWT) and the Page-level Cache Disable (PCD) flags.
+///
+/// Returns `None` if [`query_user_page`] finds no user mapping at `vaddr`.
+///
+/// # Safety
+///
+/// The same as for [`query_user_page`].
+pub(crate) unsafe fn query_user_page_cache(pml4: u64, vaddr: usize) -> Option<(bool, bool)> {
+    query_user_page(pml4, vaddr)?;
+    let mut table: u64 = pml4;
+    for shift in [39, 30, 21] {
+        table = read_entry(table, (vaddr >> shift) & (ENTRIES_PER_TABLE - 1)) & ADDR_MASK_4K;
+    }
+    let entry: u64 = read_entry(table, (vaddr >> 12) & (ENTRIES_PER_TABLE - 1));
+    Some((entry & PTE_PWT != 0, entry & PTE_PCD != 0))
 }

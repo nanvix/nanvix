@@ -22,9 +22,11 @@ use crate::{
             Address,
             FrameAddress,
             KernelAddress,
+            MmioCachePolicy,
             PageAddress,
             PageAligned,
             PageDirectoryAddress,
+            PageRange,
             PageTableAddress,
             PageTableAligned,
             PhysicalAddress,
@@ -58,6 +60,7 @@ use ::arch::mem::{
         AccessedFlag,
         CopyOnWriteFlag,
         DirtyFlag,
+        FrameNumber,
         PageCacheDisableFlag,
         PageDirectoryEntry,
         PageTableEntry,
@@ -71,6 +74,10 @@ use ::arch::mem::{
     PAGE_ALIGNMENT,
     PAGE_TABLE_LENGTH,
     PGTAB_ALIGNMENT,
+};
+use ::config::memory_layout::{
+    USER_MMIO_BASE_RAW,
+    USER_MMIO_END_RAW,
 };
 use ::core::{
     cell::RefCell,
@@ -108,6 +115,9 @@ pub struct Vmem {
     kernel_pages: LinkedList<Rc<RefCell<KernelPage>>>,
     /// List of user page tables.
     user_page_tables: LinkedList<(PageTableAddress, PageTable<PageTableStorage>)>,
+    /// List of the page tables of the MMIO window (see [`Self::map_mmio`]). They are kept apart from
+    /// the user page tables, so that the operations on user pages never reach a device frame.
+    mmio_page_tables: LinkedList<(PageTableAddress, PageTable<PageTableStorage>)>,
     /// Physical address of the per-process hardware 4-level page table (PML4) on x86_64.
     ///
     /// x86_64 hardware uses 4-level paging, but the `pgdir` above is a 2-level (32-bit-style)
@@ -190,6 +200,7 @@ impl Vmem {
             kernel_page_tables: kpage_tables,
             kernel_pages: kpages,
             user_page_tables: LinkedList::new(),
+            mmio_page_tables: LinkedList::new(),
             // The kernel address space runs on the VMM-provided boot PML4 (see `hw_pml4`).
             #[cfg(target_arch = "x86_64")]
             hw_pml4: 0,
@@ -239,6 +250,7 @@ impl Vmem {
             kernel_page_tables,
             kernel_pages,
             user_page_tables: LinkedList::new(),
+            mmio_page_tables: LinkedList::new(),
             #[cfg(target_arch = "x86_64")]
             hw_pml4,
         })
@@ -324,6 +336,38 @@ impl Vmem {
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = (vaddr, writable);
+        }
+    }
+
+    /// Mirrors a mapping of the MMIO window into the per-process hardware page table (x86_64),
+    /// with the cache policy of the page. No-op on other architectures and for the kernel address
+    /// space.
+    #[inline]
+    fn hw_map_mmio(
+        &self,
+        vaddr: usize,
+        paddr: usize,
+        writable: bool,
+        cache_policy: MmioCachePolicy,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if self.hw_pml4 != 0 {
+            // SAFETY: `hw_pml4` is the per-process PML4 that `Vmem::clone()` created, and it lives
+            // as long as this address space.
+            unsafe {
+                crate::hal::arch::x86::mem::mmu::hwpt::map_user_mmio(
+                    self.hw_pml4,
+                    vaddr,
+                    paddr,
+                    writable,
+                    cache_policy.write_through(),
+                    cache_policy.cache_enabled(),
+                );
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (vaddr, paddr, writable, cache_policy);
         }
     }
 
@@ -485,7 +529,8 @@ impl Vmem {
         Ok(page_table)
     }
 
-    /// Maps a page to the target virtual address space.
+    /// Maps a page to the target virtual address space. The page must lie in user space, outside
+    /// the MMIO window, which holds only the pages that [`Self::map_mmio`] maps.
     ///
     /// On failure, no new mapping or page table is published, and the supplied frame is released.
     pub fn map(
@@ -497,6 +542,13 @@ impl Vmem {
         // Check if the provided address lies outside the user space.
         if UserAddress::new(vaddr.into_inner()).is_err() {
             let reason: &str = "address is not in user space";
+            error!("{reason} (uframe={uframe:?}, vaddr={vaddr:?}, access={access:?})",);
+            return Err(Error::new(ErrorCode::BadAddress, reason));
+        }
+
+        // Check if the provided address lies in the MMIO window.
+        if Self::overlaps_mmio_window(vaddr.into_raw_value(), mem::PAGE_SIZE) {
+            let reason: &str = "address is in the mmio window";
             error!("{reason} (uframe={uframe:?}, vaddr={vaddr:?}, access={access:?})",);
             return Err(Error::new(ErrorCode::BadAddress, reason));
         }
@@ -773,12 +825,18 @@ impl Vmem {
         Ok((pgtable_vaddr, first, count.min(PAGE_TABLE_LENGTH - first)))
     }
 
-    /// Checks that the `count` pages that start at `vaddr` lie entirely in user space.
+    /// Checks that the `count` pages that start at `vaddr` lie entirely in user space, outside the
+    /// MMIO window.
     fn check_user_range(vaddr: PageAligned<VirtualAddress>, count: usize) -> Result<(), Error> {
         match count.checked_mul(mem::PAGE_SIZE) {
-            Some(size) if UserAddress::from_region(vaddr.into_inner(), size).is_ok() => Ok(()),
+            Some(size)
+                if UserAddress::from_region(vaddr.into_inner(), size).is_ok()
+                    && !Self::overlaps_mmio_window(vaddr.into_raw_value(), size) =>
+            {
+                Ok(())
+            },
             _ => {
-                let reason: &str = "range is not entirely in user space";
+                let reason: &str = "range is not entirely in user space, outside the mmio window";
                 error!("{reason} (vaddr={vaddr:?}, count={count})");
                 Err(Error::new(ErrorCode::BadAddress, reason))
             },
@@ -788,8 +846,9 @@ impl Vmem {
     ///
     /// # Description
     ///
-    /// Checks that the `count` pages that start at `vaddr` lie in user space and that none of them
-    /// is mapped, looking up each page table that the range spans once.
+    /// Checks that the `count` pages that start at `vaddr` lie in user space, outside the MMIO
+    /// window, and that none of them is mapped, looking up each page table that the range spans
+    /// once.
     ///
     /// # Returns
     ///
@@ -2414,6 +2473,300 @@ impl Vmem {
     ///
     /// # Description
     ///
+    /// Maps a run of physically contiguous frames of a memory-mapped I/O region to consecutive
+    /// pages of the MMIO window of the address space (see [`USER_MMIO_BASE_RAW`]), with the given
+    /// access permissions and cache policy. The pages are user-accessible, but the page tables of
+    /// the window are kept apart from those of the user pages, so that the operations on user pages
+    /// (unmapping them, changing their access permissions, sharing them copy-on-write, clearing the
+    /// user space, and copying data from or to them) never reach a page of the window. They thus
+    /// never free, share or copy a device frame.
+    ///
+    /// # Parameters
+    ///
+    /// - `vaddr`: Virtual address of the first page.
+    /// - `base`: Address of the first frame of the run.
+    /// - `count`: Number of pages to map.
+    /// - `access`: Access permissions of the pages.
+    /// - `cache_policy`: Cache policy of the pages.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Upon failure, an error is returned instead, and the pages
+    /// mapped before the failure are unmapped.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::BadAddress`]: The pages do not lie entirely in the MMIO window.
+    /// - [`ErrorCode::ResourceBusy`]: A page is already mapped.
+    ///
+    // TODO (#3385): Remove this attribute once the process manager maps MMIO regions in the window.
+    #[cfg_attr(not(feature = "test"), allow(dead_code))]
+    pub fn map_mmio(
+        &mut self,
+        vaddr: PageAligned<VirtualAddress>,
+        base: FrameAddress,
+        count: usize,
+        access: AccessPermission,
+        cache_policy: MmioCachePolicy,
+    ) -> Result<(), Error> {
+        Self::check_mmio_range(vaddr, count)?;
+
+        let mut mapped: usize = 0;
+        if let Err(error) =
+            self.map_mmio_frames(vaddr, base, count, access, cache_policy, &mut mapped)
+        {
+            // Roll back the pages mapped before the failure.
+            if let Err(e) = self.unmap_mmio(vaddr, mapped) {
+                warn!("map_mmio(): rollback failed (vaddr={vaddr:?}, error={e:?})");
+            }
+            return Err(error);
+        }
+
+        Ok(())
+    }
+
+    /// Maps the frames of a run to consecutive pages of the MMIO window, one page table at a time,
+    /// as [`Self::map_frames`] does for user frames, and counts the pages that it maps in `mapped`.
+    fn map_mmio_frames(
+        &mut self,
+        vaddr: PageAligned<VirtualAddress>,
+        base: FrameAddress,
+        count: usize,
+        access: AccessPermission,
+        cache_policy: MmioCachePolicy,
+        mapped: &mut usize,
+    ) -> Result<(), Error> {
+        // Same flags as `PageTable::map()` sets for user pages, with the cache policy of the region.
+        let flags: PageTableEntryFlags = PageTableEntryFlags::new(
+            PresentFlag::Present,
+            if access.is_writable() {
+                ReadWriteFlag::ReadWrite
+            } else {
+                ReadWriteFlag::ReadOnly
+            },
+            UserSupervisorFlag::User,
+            if cache_policy.write_through() {
+                PageWriteThroughFlag::WriteThrough
+            } else {
+                PageWriteThroughFlag::NotWriteThrough
+            },
+            if cache_policy.cache_enabled() {
+                PageCacheDisableFlag::CacheEnabled
+            } else {
+                PageCacheDisableFlag::CacheDisabled
+            },
+            AccessedFlag::NotAccessed,
+            DirtyFlag::NotDirty,
+        );
+
+        while *mapped < count {
+            let page: usize = vaddr.into_raw_value() + *mapped * mem::PAGE_SIZE;
+            let frame: FrameAddress = Self::nth_frame(base, *mapped)?;
+            let (pgtable_vaddr, first, span): (PageTableAddress, usize, usize) =
+                Self::page_table_span(page, count - *mapped)?;
+            let pde: PageDirectoryEntry = match self.pgdir.read_pde(pgtable_vaddr) {
+                Some(pde) => pde,
+                None => {
+                    let reason: &str = "failed to read page directory entry";
+                    error!("{reason}");
+                    return Err(Error::new(ErrorCode::TryAgain, reason));
+                },
+            };
+
+            // Keep a new table private until all of its pages have been mapped successfully.
+            let mut new_page_table: Option<PageTable<PageTableStorage>> = if !pde.is_present() {
+                Some(Self::allocate_user_page_table()?)
+            } else {
+                None
+            };
+            let page_table: &mut PageTable<PageTableStorage> = match new_page_table.as_mut() {
+                Some(page_table) => page_table,
+                None => self.lookup_mmio_page_table(pgtable_vaddr)?,
+            };
+
+            // Entries written to a published table before a failure stay mapped.
+            let (filled, error): (usize, Option<Error>) =
+                match page_table.fill(first, span, frame, flags, false) {
+                    Ok(filled) => (filled, None),
+                    Err((filled, error)) => (filled, Some(error)),
+                };
+
+            if let Some(page_table) = new_page_table {
+                // On failure, the new table is dropped along with the entries written to it.
+                if let Some(error) = error {
+                    return Err(error);
+                }
+                let page_table_address: FrameAddress = page_table.physical_address()?;
+                self.pgdir
+                    .map(pgtable_vaddr, page_table_address, false, AccessPermission::RDWR)?;
+                self.mmio_page_tables
+                    .push_front((pgtable_vaddr, page_table));
+            }
+
+            // Mirror the mappings into the per-process hardware page table (x86_64).
+            for index in 0..filled {
+                self.hw_map_mmio(
+                    page + index * mem::PAGE_SIZE,
+                    frame.into_raw_value() + index * mem::FRAME_SIZE,
+                    access.is_writable(),
+                    cache_policy,
+                );
+            }
+
+            *mapped += filled;
+            if let Some(error) = error {
+                return Err(error);
+            }
+        }
+
+        Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Unmaps pages of the MMIO window of the address space, which [`Self::map_mmio`] mapped. The
+    /// frames of the pages are not freed, as the address space does not own them. A page table of
+    /// the window is released once it maps no page. Pages that are not mapped are skipped, and a
+    /// page that cannot be unmapped does not prevent the other pages from being unmapped.
+    ///
+    /// # Parameters
+    ///
+    /// - `vaddr`: Virtual address of the first page.
+    /// - `count`: Number of pages to unmap.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Upon failure, the first error is returned instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::BadAddress`]: The pages do not lie entirely in the MMIO window.
+    ///
+    // TODO (#3385): Remove this attribute once the process manager maps MMIO regions in the window.
+    #[cfg_attr(not(feature = "test"), allow(dead_code))]
+    pub fn unmap_mmio(
+        &mut self,
+        vaddr: PageAligned<VirtualAddress>,
+        count: usize,
+    ) -> Result<(), Error> {
+        if count == 0 {
+            return Ok(());
+        }
+        Self::check_mmio_range(vaddr, count)?;
+
+        let mut result: Result<(), Error> = Ok(());
+        for page in PageRange::new(vaddr, count * mem::PAGE_SIZE)? {
+            if let Err(error) = self.unmap_mmio_page(page) {
+                error!("failed to unmap mmio page (vaddr={page:?}, error={error:?})");
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
+        }
+        result
+    }
+
+    /// Unmaps a page of the MMIO window, if it is mapped, and releases its page table if the table
+    /// maps no other page.
+    fn unmap_mmio_page(&mut self, vaddr: PageAligned<VirtualAddress>) -> Result<(), Error> {
+        let pgtable_vaddr: PageTableAddress =
+            PageTableAddress::new(PageTableAligned::from_raw_value(::sys::mm::align_down(
+                vaddr.into_raw_value(),
+                PGTAB_ALIGNMENT,
+            ))?);
+        let page_address: PageAddress = PageAddress::new(vaddr);
+
+        let Some((_, page_table)) = self
+            .mmio_page_tables
+            .iter_mut()
+            .find(|(addr, _)| *addr == pgtable_vaddr)
+        else {
+            return Ok(());
+        };
+        if !page_table.is_page_present(page_address)? {
+            return Ok(());
+        }
+        // This also invalidates the TLB entry of the page.
+        page_table.unmap(page_address)?;
+        let empty: bool = page_table.nmapped() == 0;
+
+        // Mirror the unmapping into the per-process hardware page table (x86_64).
+        self.hw_unmap_user(vaddr.into_raw_value());
+
+        if empty {
+            self.pgdir.unmap(pgtable_vaddr)?;
+            self.mmio_page_tables
+                .retain(|(addr, _)| *addr != pgtable_vaddr);
+        }
+
+        Ok(())
+    }
+
+    /// Looks up the page table of the MMIO window whose virtual base address is `pt_vaddr`.
+    fn lookup_mmio_page_table(
+        &mut self,
+        pt_vaddr: PageTableAddress,
+    ) -> Result<&mut PageTable<PageTableStorage>, Error> {
+        match self
+            .mmio_page_tables
+            .iter_mut()
+            .find(|(addr, _)| *addr == pt_vaddr)
+        {
+            Some((_, page_table)) => Ok(page_table),
+            None => {
+                let reason: &str = "mmio page table not found";
+                error!("{reason} (pt_vaddr={pt_vaddr:?})");
+                Err(Error::new(ErrorCode::NoSuchEntry, reason))
+            },
+        }
+    }
+
+    /// Returns the address of the frame that lies `index` frames above `base`.
+    fn nth_frame(base: FrameAddress, index: usize) -> Result<FrameAddress, Error> {
+        let frame_number: Option<FrameNumber> = base
+            .into_frame_number()
+            .into_raw_value()
+            .checked_add(index)
+            .and_then(FrameNumber::from_raw_value);
+        match frame_number {
+            Some(frame_number) => FrameAddress::from_frame_number(frame_number),
+            None => {
+                let reason: &str = "frame number out of range";
+                error!("{reason} (base={base:?}, index={index})");
+                Err(Error::new(ErrorCode::BadAddress, reason))
+            },
+        }
+    }
+
+    /// Checks that the `count` pages that start at `vaddr` lie entirely in the MMIO window, and that
+    /// `count` is not zero.
+    fn check_mmio_range(vaddr: PageAligned<VirtualAddress>, count: usize) -> Result<(), Error> {
+        let start: usize = vaddr.into_raw_value();
+        let end: Option<usize> = count
+            .checked_mul(mem::PAGE_SIZE)
+            .and_then(|size| start.checked_add(size));
+        match end {
+            Some(end) if count > 0 && start >= USER_MMIO_BASE_RAW && end <= USER_MMIO_END_RAW => {
+                Ok(())
+            },
+            _ => {
+                let reason: &str = "range is not entirely in the mmio window";
+                error!("{reason} (vaddr={vaddr:?}, count={count})");
+                Err(Error::new(ErrorCode::BadAddress, reason))
+            },
+        }
+    }
+
+    /// Checks whether the `size` bytes that start at `start` overlap the MMIO window, which holds no
+    /// user page.
+    fn overlaps_mmio_window(start: usize, size: usize) -> bool {
+        start < USER_MMIO_END_RAW && start.saturating_add(size) > USER_MMIO_BASE_RAW
+    }
+
+    ///
+    /// # Description
+    ///
     /// Changes access permissions on a kernel page. When `dry_run` is `true`, validates that the
     /// operation would succeed without modifying any page table entries.
     ///
@@ -2567,6 +2920,12 @@ impl Drop for Vmem {
 
         while let Some((_pgtable_vaddr, user_page_table)) = self.user_page_tables.pop_front() {
             drop(user_page_table);
+        }
+
+        // Release the page tables of the MMIO window. This frees only their backing storage: the
+        // address space does not own the frames that they map.
+        while let Some((_pgtable_vaddr, mmio_page_table)) = self.mmio_page_tables.pop_front() {
+            drop(mmio_page_table);
         }
 
         // Unmap shared kernel pages.

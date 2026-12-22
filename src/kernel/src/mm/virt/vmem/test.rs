@@ -31,6 +31,7 @@ fn check_bad_directory(existing_table: bool) -> bool {
         kernel_page_tables: LinkedList::new(),
         kernel_pages: LinkedList::new(),
         user_page_tables: LinkedList::new(),
+        mmio_page_tables: LinkedList::new(),
         #[cfg(target_arch = "x86_64")]
         hw_pml4: 0,
     };
@@ -743,6 +744,298 @@ fn test_map_range_rolls_back(root: &Vmem) -> bool {
     true
 }
 
+/// Returns the frame that the MMIO window tests map first. The tests never access the frames that
+/// they map, and never load the address spaces that map them.
+fn test_mmio_frame() -> FrameAddress {
+    FrameAddress::from_raw_value(::config::microvm::DEFAULT_PVCLOCK_PAGE)
+        .expect("invalid test mmio frame")
+}
+
+/// Returns the page of the MMIO window that lies `offset` bytes above its base.
+fn mmio_page(offset: usize) -> PageAligned<VirtualAddress> {
+    PageAligned::from_raw_value(USER_MMIO_BASE_RAW + offset).expect("invalid test mmio address")
+}
+
+/// Returns the address of the page table that maps `vaddr`.
+fn page_table_of(vaddr: PageAligned<VirtualAddress>) -> PageTableAddress {
+    PageTableAddress::new(
+        PageTableAligned::from_raw_value(::sys::mm::align_down(
+            vaddr.into_raw_value(),
+            PGTAB_ALIGNMENT,
+        ))
+        .expect("invalid test table address"),
+    )
+}
+
+/// Reads the frame and the writable permission of a user page in the hardware page table of an
+/// address space (x86_64).
+#[cfg(target_arch = "x86_64")]
+fn hardware_user_page(vmem: &Vmem, vaddr: PageAligned<VirtualAddress>) -> Option<(usize, bool)> {
+    // SAFETY: the address space is alive and never loaded, and tests run with interrupts disabled.
+    unsafe {
+        crate::hal::arch::x86::mem::mmu::hwpt::query_user_page(vmem.hw_pml4, vaddr.into_raw_value())
+    }
+}
+
+/// Reads whether a user page sets the write-through and the cache-disable flags in the hardware
+/// page table of an address space (x86_64).
+#[cfg(target_arch = "x86_64")]
+fn hardware_user_page_cache(
+    vmem: &Vmem,
+    vaddr: PageAligned<VirtualAddress>,
+) -> Option<(bool, bool)> {
+    // SAFETY: the address space is alive and never loaded, and tests run with interrupts disabled.
+    unsafe {
+        crate::hal::arch::x86::mem::mmu::hwpt::query_user_page_cache(
+            vmem.hw_pml4,
+            vaddr.into_raw_value(),
+        )
+    }
+}
+
+/// Maps a run of frames across three page tables of the MMIO window, and checks that each page maps
+/// the matching frame with the requested permissions and cache policy, and that the operations on
+/// user pages neither see nor change the pages of the window. Unmapping the run releases the tables.
+fn test_map_mmio_across_page_tables(root: &Vmem) -> bool {
+    // The run covers the last page of a table, all pages of the next one, and a page of a third.
+    const COUNT: usize = PAGE_TABLE_LENGTH + 2;
+
+    // SAFETY: the memory managers are initialized and these tests run sequentially.
+    let pgdir_page: KernelPage = unsafe { VirtMemoryManager::get_mut() }
+        .alloc_kpage(true)
+        .expect("failed to allocate test page directory");
+    let mut vmem: Vmem = Vmem::clone(root, pgdir_page).expect("failed to clone root address space");
+    let start: PageAligned<VirtualAddress> = mmio_page(mem::PGTAB_SIZE - mem::PAGE_SIZE);
+    let page = |index: usize| -> PageAligned<VirtualAddress> {
+        PageAligned::from_raw_value(start.into_raw_value() + index * mem::PAGE_SIZE)
+            .expect("invalid test mmio address")
+    };
+    let frame: FrameAddress = test_mmio_frame();
+
+    vmem.map_mmio(start, frame, COUNT, AccessPermission::RDWR, MmioCachePolicy::UNCACHEABLE)
+        .expect("failed to map test mmio run");
+    assert_eq!(vmem.mmio_page_tables.len(), 3, "unexpected mmio table count");
+    assert!(vmem.user_page_tables.is_empty(), "mmio pages were mapped in user tables");
+
+    let flags: PageTableEntryFlags = PageTableEntryFlags::new(
+        PresentFlag::Present,
+        ReadWriteFlag::ReadWrite,
+        UserSupervisorFlag::User,
+        PageWriteThroughFlag::WriteThrough,
+        PageCacheDisableFlag::CacheDisabled,
+        AccessedFlag::NotAccessed,
+        DirtyFlag::NotDirty,
+    );
+    let expected = |index: usize| -> PteWord {
+        let frame: FrameAddress = Vmem::nth_frame(frame, index).expect("invalid test frame");
+        PageTableEntry::new(flags, frame.into_frame_number()).into_raw_value()
+    };
+    for index in 0..COUNT {
+        let pte: PageTableEntry = vmem
+            .find_mmio_pte(page(index))
+            .expect("page of the run is not mapped");
+        assert_eq!(pte.into_raw_value(), expected(index), "wrong mmio entry {index}");
+        assert!(
+            vmem.try_find_user_pte(page(index))
+                .expect("failed to look up the user page")
+                .is_none(),
+            "mmio page is a user page"
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(
+            hardware_user_page(&vmem, start),
+            Some((frame.into_raw_value(), true)),
+            "hardware page table does not map the mmio page"
+        );
+        assert_eq!(
+            hardware_user_page_cache(&vmem, start),
+            Some((true, true)),
+            "hardware page table does not map the mmio page uncacheable"
+        );
+    }
+
+    // The operations on user pages do not reach the pages of the window.
+    assert!(vmem.unmap(start).expect("unmap failed").is_none(), "unmap reached an mmio page");
+    assert!(vmem.uctrl(start, AccessPermission::RDONLY).is_err(), "uctrl reached an mmio page");
+    assert!(
+        !vmem.is_user_region_mapped(start.into_inner(), mem::PAGE_SIZE),
+        "mmio page is a mapped user region"
+    );
+    let mut buffer: [u8; 1] = [0; 1];
+    assert!(
+        vmem.copy_from_user_unaligned(
+            VirtualAddress::new(buffer.as_mut_ptr() as usize),
+            start.into_inner(),
+            buffer.len(),
+        )
+        .is_err(),
+        "copy from user read an mmio page"
+    );
+    vmem.clear_user_space()
+        .expect("failed to clear the user space");
+    assert_eq!(
+        vmem.find_mmio_pte(start)
+            .expect("clearing the user space unmapped an mmio page")
+            .into_raw_value(),
+        expected(0),
+        "clearing the user space changed an mmio page"
+    );
+
+    vmem.unmap_mmio(start, COUNT)
+        .expect("failed to unmap test mmio run");
+    assert!(vmem.mmio_page_tables.is_empty(), "unmapping retained mmio tables");
+    for index in [0, 1, COUNT - 1] {
+        assert!(
+            !vmem
+                .pgdir
+                .read_pde(page_table_of(page(index)))
+                .expect("missing test PDE")
+                .is_present(),
+            "unmapping retained an mmio directory entry"
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(hardware_user_page(&vmem, start), None, "hardware page table maps the mmio page");
+
+    info!("passed: test_map_mmio_across_page_tables");
+    true
+}
+
+/// Rejects mappings of the MMIO window that do not lie entirely in it, and user pages in it.
+fn test_mmio_window_is_apart(root: &Vmem) -> bool {
+    // SAFETY: the memory managers are initialized and these tests run sequentially.
+    let pgdir_page: KernelPage = unsafe { VirtMemoryManager::get_mut() }
+        .alloc_kpage(true)
+        .expect("failed to allocate test page directory");
+    let mut vmem: Vmem = Vmem::clone(root, pgdir_page).expect("failed to clone root address space");
+    let below: PageAligned<VirtualAddress> =
+        PageAligned::from_raw_value(USER_MMIO_BASE_RAW - mem::PAGE_SIZE)
+            .expect("invalid test address");
+    let last: PageAligned<VirtualAddress> =
+        PageAligned::from_raw_value(USER_MMIO_END_RAW - mem::PAGE_SIZE)
+            .expect("invalid test address");
+
+    for (vaddr, count) in [(below, 1), (below, 2), (last, 2), (mmio_page(0), 0)] {
+        let error: Error = vmem
+            .map_mmio(
+                vaddr,
+                test_mmio_frame(),
+                count,
+                AccessPermission::RDONLY,
+                MmioCachePolicy::UNCACHEABLE,
+            )
+            .expect_err("a mapping that is not entirely in the mmio window must fail");
+        assert_eq!(error.code, ErrorCode::BadAddress, "unexpected mmio mapping error");
+    }
+
+    // SAFETY: the physical memory manager is initialized and access is exclusive.
+    let owner: UserFrame = unsafe { PhysMemoryManager::get_mut() }
+        .alloc_user_frame()
+        .expect("failed to allocate test user frame");
+    for vaddr in [mmio_page(0), last] {
+        let error: Error = vmem
+            .map(owner.share().expect("failed to share test frame"), vaddr, AccessPermission::RDWR)
+            .expect_err("a user page in the mmio window must be rejected");
+        assert_eq!(error.code, ErrorCode::BadAddress, "unexpected user mapping error");
+    }
+    assert_eq!(
+        owner.refcount().expect("failed to read frame refcount"),
+        1,
+        "failed mapping retained the frame"
+    );
+    let error: Error = vmem
+        .check_unmapped_user_range(below, 2)
+        .expect_err("a user range that reaches the mmio window must be rejected");
+    assert_eq!(error.code, ErrorCode::BadAddress, "unexpected user range error");
+
+    assert!(vmem.mmio_page_tables.is_empty(), "failed mappings retained an mmio table");
+    assert!(vmem.user_page_tables.is_empty(), "failed mappings retained a user table");
+    info!("passed: test_mmio_window_is_apart");
+    true
+}
+
+/// Fails to map a run of the MMIO window that collides with a mapped page in its second page table,
+/// and checks that the pages and the page table mapped before the collision are rolled back.
+fn test_map_mmio_rolls_back(root: &Vmem) -> bool {
+    // SAFETY: the memory managers are initialized and these tests run sequentially.
+    let pgdir_page: KernelPage = unsafe { VirtMemoryManager::get_mut() }
+        .alloc_kpage(true)
+        .expect("failed to allocate test page directory");
+    let mut vmem: Vmem = Vmem::clone(root, pgdir_page).expect("failed to clone root address space");
+    let busy: PageAligned<VirtualAddress> = mmio_page(mem::PGTAB_SIZE);
+    vmem.map_mmio(
+        busy,
+        test_mmio_frame(),
+        1,
+        AccessPermission::RDONLY,
+        MmioCachePolicy::WRITE_BACK,
+    )
+    .expect("failed to map test mmio page");
+    let busy_pte: PteWord = vmem
+        .find_mmio_pte(busy)
+        .expect("missing busy mmio page")
+        .into_raw_value();
+    let write_back: PageTableEntryFlags = PageTableEntryFlags::new(
+        PresentFlag::Present,
+        ReadWriteFlag::ReadOnly,
+        UserSupervisorFlag::User,
+        PageWriteThroughFlag::NotWriteThrough,
+        PageCacheDisableFlag::CacheEnabled,
+        AccessedFlag::NotAccessed,
+        DirtyFlag::NotDirty,
+    );
+    assert_eq!(
+        busy_pte,
+        PageTableEntry::new(write_back, test_mmio_frame().into_frame_number()).into_raw_value(),
+        "wrong write-back mmio entry"
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(
+            hardware_user_page(&vmem, busy),
+            Some((test_mmio_frame().into_raw_value(), false)),
+            "hardware page table does not map the busy page"
+        );
+        assert_eq!(
+            hardware_user_page_cache(&vmem, busy),
+            Some((false, false)),
+            "hardware page table does not map the busy page write-back"
+        );
+    }
+
+    // The run fills the last two pages of the first table, and then reaches the busy page.
+    let start: PageAligned<VirtualAddress> = mmio_page(mem::PGTAB_SIZE - 2 * mem::PAGE_SIZE);
+    let error: Error = vmem
+        .map_mmio(start, test_mmio_frame(), 4, AccessPermission::RDWR, MmioCachePolicy::UNCACHEABLE)
+        .expect_err("mapping a run over a mapped page must fail");
+    assert_eq!(error.code, ErrorCode::ResourceBusy, "unexpected mapping error");
+    assert_eq!(vmem.mmio_page_tables.len(), 1, "failed mapping retained a new mmio table");
+    assert!(
+        !vmem
+            .pgdir
+            .read_pde(page_table_of(start))
+            .expect("missing test PDE")
+            .is_present(),
+        "failed mapping retained a directory entry"
+    );
+    assert_eq!(
+        vmem.find_mmio_pte(busy)
+            .expect("failed mapping unmapped the busy page")
+            .into_raw_value(),
+        busy_pte,
+        "failed mapping changed the busy page"
+    );
+
+    // Unmapping a range skips the pages that are not mapped.
+    vmem.unmap_mmio(start, 4)
+        .expect("failed to unmap test mmio range");
+    assert!(vmem.mmio_page_tables.is_empty(), "unmapping retained an mmio table");
+    info!("passed: test_map_mmio_rolls_back");
+    true
+}
+
 /// Runs the virtual address space mapping regression tests.
 pub fn test(root: &Vmem) -> bool {
     let mut passed: bool = true;
@@ -755,6 +1048,9 @@ pub fn test(root: &Vmem) -> bool {
     passed &= test_copy_to_user_checks_destination(root);
     passed &= test_map_range_across_page_tables(root);
     passed &= test_map_range_rolls_back(root);
+    passed &= test_map_mmio_across_page_tables(root);
+    passed &= test_mmio_window_is_apart(root);
+    passed &= test_map_mmio_rolls_back(root);
     passed
 }
 
@@ -793,5 +1089,36 @@ impl Vmem {
             .iter()
             .find(|entry| entry.borrow().1.physical_address().ok() == Some(pgtab_addr))
             .and_then(|entry| entry.borrow().1.read_pte_at(PageAddress::new(vaddr)))
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Reads the entry that maps a page of the MMIO window. In-kernel tests use it to check how the
+    /// pages of the window are mapped.
+    ///
+    /// # Parameters
+    ///
+    /// - `vaddr`: Virtual address of the target page.
+    ///
+    /// # Returns
+    ///
+    /// A decoded copy of the page table entry, or [`None`] if the page is not mapped.
+    ///
+    pub(crate) fn find_mmio_pte(
+        &self,
+        vaddr: PageAligned<VirtualAddress>,
+    ) -> Option<PageTableEntry> {
+        let pt_vaddr: PageTableAddress = PageTableAddress::new(
+            PageTableAligned::from_raw_value(::sys::mm::align_down(
+                vaddr.into_raw_value(),
+                PGTAB_ALIGNMENT,
+            ))
+            .ok()?,
+        );
+        self.mmio_page_tables
+            .iter()
+            .find(|(addr, _)| *addr == pt_vaddr)
+            .and_then(|(_, page_table)| page_table.read_pte_at(PageAddress::new(vaddr)))
     }
 }
