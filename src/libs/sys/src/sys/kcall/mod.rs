@@ -41,6 +41,68 @@ pub mod sched;
 pub mod timer;
 
 //==================================================================================================
+// Imports
+//==================================================================================================
+
+use crate::error::{
+    Error,
+    ErrorCode,
+};
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Converts an address into the 32-bit register of a kernel call that carries it. An address that
+/// does not fit is rejected rather than truncated, because a truncated address may be another
+/// valid one, and the kernel would then access or change memory that the caller did not name.
+///
+/// # Parameters
+///
+/// - `address`: Address to convert.
+///
+/// # Returns
+///
+/// Upon success, the address is returned. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::BadAddress`]: `address` does not fit in 32 bits, so it does not lie in user
+///   space.
+///
+pub(crate) fn address_argument(address: usize) -> Result<u32, Error> {
+    u32::try_from(address)
+        .map_err(|_| Error::new(ErrorCode::BadAddress, "address exceeds the kernel-call ABI"))
+}
+
+///
+/// # Description
+///
+/// Converts a size or a count into the 32-bit register of a kernel call that carries it. A value
+/// that does not fit is rejected rather than truncated, because the kernel would then act on fewer
+/// bytes or items than the caller asked for.
+///
+/// # Parameters
+///
+/// - `size`: Size or count to convert.
+///
+/// # Returns
+///
+/// Upon success, the size or count is returned. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: `size` does not fit in 32 bits.
+///
+pub(crate) fn size_argument(size: usize) -> Result<u32, Error> {
+    u32::try_from(size)
+        .map_err(|_| Error::new(ErrorCode::InvalidArgument, "size exceeds the kernel-call ABI"))
+}
+
+//==================================================================================================
 //  Macros
 //==================================================================================================
 

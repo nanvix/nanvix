@@ -18,6 +18,7 @@ use crate::{
         SignalMaskRestore,
         Timeout,
     },
+    kcall::address_argument,
     kcall1,
     kcall3,
     number::KcallNumber,
@@ -68,7 +69,7 @@ pub unsafe fn __kcall_send_uninit(message: &MaybeUninit<Message>) -> Result<(), 
 
 /// Issues the kernel call that sends the message at `message`, whose bytes the kernel copies.
 fn send(message: *const Message) -> Result<(), Error> {
-    let result: i64 = kcall1!(KcallNumber::Send.into(), message as usize as u32);
+    let result: i64 = kcall1!(KcallNumber::Send.into(), address_argument(message as usize)?);
 
     if result == 0 {
         Ok(())
@@ -85,8 +86,8 @@ fn send(message: *const Message) -> Result<(), Error> {
 pub fn __kcall_recv() -> Result<Message, Error> {
     let mut message: Message = Default::default();
 
-    let result: i64 =
-        kcall1!(KcallNumber::Recv.into(), &mut message as *mut Message as usize as u32);
+    let message_raw: u32 = address_argument(&mut message as *mut Message as usize)?;
+    let result: i64 = kcall1!(KcallNumber::Recv.into(), message_raw);
 
     if result == 0 {
         Ok(message)
@@ -112,9 +113,11 @@ pub fn __kcall_recv() -> Result<Message, Error> {
 ///
 pub fn __kcall_recv_restoring_signals(mask: SigSet) -> Result<Message, Error> {
     let mut message: Message = Message::default();
+    let message_raw: u32 = address_argument(&mut message as *mut Message as usize)?;
+    // The mask is split into its lower and upper halves, so the truncations are intended.
     let result: i64 = kcall3!(
         KcallNumber::RecvRestoringSignals.into(),
-        &mut message as *mut Message as usize as u32,
+        message_raw,
         mask as u32,
         (mask >> 32) as u32
     );
@@ -486,7 +489,7 @@ unsafe fn push_raw_with_timeout(
     let args: PushArgs = PushArgs {
         dst_pid: destination_pid,
         dst_tid: destination_tid,
-        buffer: buffer as usize as u32,
+        buffer: address_argument(buffer as usize)?,
         len: transfer_len,
         tag: tag.raw(),
         signal_mask_restore,
@@ -494,7 +497,8 @@ unsafe fn push_raw_with_timeout(
         flags,
     };
 
-    let result: i64 = kcall1!(KcallNumber::Push.into(), &args as *const PushArgs as usize as u32);
+    let args_raw: u32 = address_argument(&args as *const PushArgs as usize)?;
+    let result: i64 = kcall1!(KcallNumber::Push.into(), args_raw);
 
     if result == 0 {
         Ok(())
@@ -819,14 +823,15 @@ unsafe fn pull_raw_with_timeout(
     let args: PullArgs = PullArgs {
         src_pid: sender_pid,
         src_tid: sender_tid,
-        buffer: buffer as usize as u32,
+        buffer: address_argument(buffer as usize)?,
         len: transfer_len,
         tag: tag.raw(),
         signal_mask_restore,
         timeout,
     };
 
-    let result: i64 = kcall1!(KcallNumber::Pull.into(), &args as *const PullArgs as usize as u32);
+    let args_raw: u32 = address_argument(&args as *const PullArgs as usize)?;
+    let result: i64 = kcall1!(KcallNumber::Pull.into(), args_raw);
 
     if result >= 0 {
         usize::try_from(result).map_err(|_| {
