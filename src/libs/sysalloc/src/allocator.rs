@@ -506,11 +506,9 @@ fn try_reclaim(talc: &mut Talc<NanvixOomHandler>) -> Result<(), Error> {
     let span: Span = unsafe { talc.truncate(current_span, new_span) };
     talc.oom_handler.span = Some(span);
 
-    // Now unmap the freed tail pages. If this fails, shrink() stops at the
-    // first failing page and updates heap.size() to reflect the actual mapped
-    // extent. Talc's span is already truncated so unmapped pages won't be
-    // reused; the still-mapped (but now outside Talc's view) pages are a
-    // benign leak that the next OOM cycle can reclaim.
+    // Now unmap the freed tail pages. Even if this fails, shrink() drops them from the heap, so
+    // that heap.size() never covers a page that is not mapped. Talc's span is already truncated,
+    // so no allocation uses them; the ones that the kernel failed to unmap are leaked.
     talc.oom_handler.heap.shrink(alloc_end)
 }
 

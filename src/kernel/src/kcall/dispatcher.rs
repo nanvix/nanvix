@@ -145,6 +145,8 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
         KcallNumber::MemoryMap => pm::mmap(pid, arg0, arg1, arg2, arg3),
         // Handle `munmap()` locally.
         KcallNumber::MemoryUnmap => pm::munmap(pid, arg0, arg1),
+        // Handle `munmap_range()` locally.
+        KcallNumber::MemoryUnmapRange => pm::munmap_range(pid, arg0, arg1, arg2),
         // Handle `mctrl()` locally.
         KcallNumber::MemoryCtrl => pm::mctrl(pid, arg0, arg1, arg2),
         // Handle `mcopy()` locally.
@@ -368,6 +370,7 @@ const fn polls_ikc_messages(kcall: KcallNumber) -> bool {
         | KcallNumber::Recv
         | KcallNumber::MemoryMap
         | KcallNumber::MemoryUnmap
+        | KcallNumber::MemoryUnmapRange
         | KcallNumber::MemoryCtrl
         | KcallNumber::MemoryCopy
         | KcallNumber::AllocMmio

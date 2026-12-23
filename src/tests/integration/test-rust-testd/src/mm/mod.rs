@@ -15,7 +15,12 @@ mod above_4_gib;
 
 use ::arch::mem::PAGE_SIZE;
 use ::sys::{
-    config::memory_layout::USER_MMAP_END,
+    config::memory_layout::{
+        USER_END,
+        USER_MMAP_END,
+        USER_MMAP_SIZE,
+    },
+    error::ErrorCode,
     mm::{
         AccessPermission,
         Address,
@@ -392,6 +397,198 @@ fn test_mmap_multi_page() -> bool {
 }
 
 //==================================================================================================
+// Tests munmap_range()
+//==================================================================================================
+
+/// Number of pages that the `munmap_range()` tests map.
+const MM_RANGE_NPAGES: usize = 8;
+
+///
+/// # Description
+///
+/// Maps several pages with one `mmap()` call, writes to each of them, unmaps them all with one
+/// `munmap_range()` call, and checks that none of them is mapped anymore: mapping the range again
+/// fails if one of its pages is still mapped, and gives zeroed pages.
+///
+/// # Returns
+///
+/// If the test passed, `true` is returned. Otherwise, `false` is returned instead.
+///
+fn test_munmap_range() -> bool {
+    // Acquire memory management capability.
+    if ::sys::kcall::pm::__kcall_capctl(Capability::MemoryManagement, true).is_err() {
+        return false;
+    }
+
+    let mypid: ProcessIdentifier = match ::sys::kcall::pm::getpid_uncached() {
+        Ok(pid) => pid,
+        Err(_) => return false,
+    };
+
+    let base_vaddr: VirtualAddress = USER_MMAP_END;
+
+    // Map the pages, and write to each of them.
+    if ::sys::kcall::mm::__kcall_mmap(mypid, base_vaddr, MM_RANGE_NPAGES, AccessPermission::RDWR)
+        .is_err()
+    {
+        return false;
+    }
+    for i in 0..MM_RANGE_NPAGES {
+        let ptr: *mut u8 = (base_vaddr.into_raw_value() + i * PAGE_SIZE) as *mut u8;
+        unsafe {
+            *ptr = 0xFF;
+        }
+    }
+
+    // Unmap all pages with one kernel call.
+    if ::sys::kcall::mm::__kcall_munmap_range(mypid, base_vaddr, MM_RANGE_NPAGES).is_err() {
+        return false;
+    }
+
+    // Map the range again, which fails if one of its pages is still mapped, and check that the pages
+    // are new.
+    if ::sys::kcall::mm::__kcall_mmap(mypid, base_vaddr, MM_RANGE_NPAGES, AccessPermission::RDONLY)
+        .is_err()
+    {
+        return false;
+    }
+    for i in 0..MM_RANGE_NPAGES {
+        let ptr: *const u8 = (base_vaddr.into_raw_value() + i * PAGE_SIZE) as *const u8;
+        if unsafe { *ptr } != 0 {
+            return false;
+        }
+    }
+
+    // Unmap all pages.
+    if ::sys::kcall::mm::__kcall_munmap_range(mypid, base_vaddr, MM_RANGE_NPAGES).is_err() {
+        return false;
+    }
+
+    // Release memory management capability.
+    ::sys::kcall::pm::__kcall_capctl(Capability::MemoryManagement, false).is_ok()
+}
+
+///
+/// # Description
+///
+/// Checks that `munmap_range()` skips a page of the range that is not mapped: it fails with
+/// `ENOENT`, but unmaps the other pages, so that the range can be mapped again.
+///
+/// # Returns
+///
+/// If the test passed, `true` is returned. Otherwise, `false` is returned instead.
+///
+fn test_munmap_range_skips_unmapped_pages() -> bool {
+    // Acquire memory management capability.
+    if ::sys::kcall::pm::__kcall_capctl(Capability::MemoryManagement, true).is_err() {
+        return false;
+    }
+
+    let mypid: ProcessIdentifier = match ::sys::kcall::pm::getpid_uncached() {
+        Ok(pid) => pid,
+        Err(_) => return false,
+    };
+
+    let base_vaddr: VirtualAddress = USER_MMAP_END;
+
+    // Map the pages, and unmap one in the middle of them.
+    if ::sys::kcall::mm::__kcall_mmap(mypid, base_vaddr, MM_RANGE_NPAGES, AccessPermission::RDONLY)
+        .is_err()
+    {
+        return false;
+    }
+    let hole: VirtualAddress = VirtualAddress::from_raw_value(
+        base_vaddr.into_raw_value() + MM_RANGE_NPAGES / 2 * PAGE_SIZE,
+    );
+    if ::sys::kcall::mm::__kcall_munmap(mypid, hole).is_err() {
+        return false;
+    }
+
+    // Unmap the range, which reports the page that is not mapped.
+    match ::sys::kcall::mm::__kcall_munmap_range(mypid, base_vaddr, MM_RANGE_NPAGES) {
+        Err(error) if error.code == ErrorCode::NoSuchEntry => (),
+        _ => return false,
+    }
+
+    // Map the range again, which fails if one of its pages is still mapped, and unmap it.
+    if ::sys::kcall::mm::__kcall_mmap(mypid, base_vaddr, MM_RANGE_NPAGES, AccessPermission::RDONLY)
+        .is_err()
+    {
+        return false;
+    }
+    if ::sys::kcall::mm::__kcall_munmap_range(mypid, base_vaddr, MM_RANGE_NPAGES).is_err() {
+        return false;
+    }
+
+    // Release memory management capability.
+    ::sys::kcall::pm::__kcall_capctl(Capability::MemoryManagement, false).is_ok()
+}
+
+///
+/// # Description
+///
+/// Checks that `munmap_range()` rejects invalid ranges before it unmaps any page: an empty range,
+/// a range of more pages than the mmap region holds, an unaligned address, a range in kernel
+/// space, and, on 64-bit targets, an address above 4 GiB.
+///
+/// # Returns
+///
+/// If the test passed, `true` is returned. Otherwise, `false` is returned instead.
+///
+fn test_munmap_range_rejects_invalid_ranges() -> bool {
+    // Acquire memory management capability.
+    if ::sys::kcall::pm::__kcall_capctl(Capability::MemoryManagement, true).is_err() {
+        return false;
+    }
+
+    let mypid: ProcessIdentifier = match ::sys::kcall::pm::getpid_uncached() {
+        Ok(pid) => pid,
+        Err(_) => return false,
+    };
+
+    let vaddr: VirtualAddress = USER_MMAP_END;
+
+    // Map a page, which each invalid range starts at or holds.
+    if ::sys::kcall::mm::__kcall_mmap(mypid, vaddr, 1, AccessPermission::RDONLY).is_err() {
+        return false;
+    }
+
+    let invalid_ranges: [(VirtualAddress, usize, ErrorCode); 4] = [
+        (vaddr, 0, ErrorCode::InvalidArgument),
+        (vaddr, USER_MMAP_SIZE / PAGE_SIZE + 1, ErrorCode::InvalidArgument),
+        (VirtualAddress::from_raw_value(vaddr.into_raw_value() + 1), 1, ErrorCode::BadAddress),
+        (USER_END, 1, ErrorCode::BadAddress),
+    ];
+    for (address, npages, code) in invalid_ranges {
+        match ::sys::kcall::mm::__kcall_munmap_range(mypid, address, npages) {
+            Err(error) if error.code == code => (),
+            _ => return false,
+        }
+    }
+
+    // An address above 4 GiB, which exists only on 64-bit targets, does not fit the kernel call: it
+    // must be rejected rather than truncated to the address of the page.
+    let above_4_gib: Option<VirtualAddress> = u64::try_from(vaddr.into_raw_value())
+        .ok()
+        .and_then(|raw| usize::try_from(raw + (1 << 32)).ok())
+        .map(VirtualAddress::from_raw_value);
+    if let Some(address) = above_4_gib {
+        match ::sys::kcall::mm::__kcall_munmap_range(mypid, address, 1) {
+            Err(error) if error.code == ErrorCode::BadAddress => (),
+            _ => return false,
+        }
+    }
+
+    // Unmap the page, which fails if one of the calls above unmapped it.
+    if ::sys::kcall::mm::__kcall_munmap(mypid, vaddr).is_err() {
+        return false;
+    }
+
+    // Release memory management capability.
+    ::sys::kcall::pm::__kcall_capctl(Capability::MemoryManagement, false).is_ok()
+}
+
+//==================================================================================================
 // Public Standalone Functions
 //==================================================================================================
 
@@ -409,4 +606,7 @@ pub fn test() {
     crate::test!(test_mmap_munmap_many_times_rolling());
     crate::test!(test_mmap_munmap_return_zeros());
     crate::test!(test_mmap_multi_page());
+    crate::test!(test_munmap_range());
+    crate::test!(test_munmap_range_skips_unmapped_pages());
+    crate::test!(test_munmap_range_rejects_invalid_ranges());
 }
