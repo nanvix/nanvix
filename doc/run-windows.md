@@ -233,9 +233,9 @@ multicast query, and `poll()` may report a socket readable for a datagram that i
 #### Socket Options
 
 `getsockopt()` and `setsockopt()` support `SO_BROADCAST`, `SO_ERROR`, `SO_KEEPALIVE`, `SO_LINGER`,
-`SO_RCVBUF`, `SO_REUSEADDR`, `SO_SNDBUF`, and `SO_TYPE` at the `SOL_SOCKET` level, `TCP_NODELAY`
-for TCP sockets, and `IPV6_V6ONLY` for IPv6 sockets, with the same values and layouts on every host.
-Any other option fails with `ENOPROTOOPT`, including `SO_RCVTIMEO` and `SO_SNDTIMEO`. The options
+`SO_RCVBUF`, `SO_RCVTIMEO`, `SO_REUSEADDR`, `SO_SNDBUF`, `SO_SNDTIMEO`, and `SO_TYPE` at the
+`SOL_SOCKET` level, `TCP_NODELAY` for TCP sockets, and `IPV6_V6ONLY` for IPv6 sockets, with the
+same values and layouts on every host. Any other option fails with `ENOPROTOOPT`. The options
 apply to the host socket, with these differences between hosts:
 
 - A Linux host reports twice the size set with `SO_RCVBUF` or `SO_SNDBUF`, as Linux does.
@@ -250,6 +250,17 @@ apply to the host socket, with these differences between hosts:
   abortive, which resets its connection. With a nonzero `l_linger`, the option is reported back,
   but the close stays graceful and completes in the background, as with `SO_LINGER` turned off,
   instead of making `close()` wait for unsent data.
+
+`SO_RCVTIMEO` and `SO_SNDTIMEO` take a `struct timeval`, and bound how long a call on the socket
+waits in all, the same way on every host: the receive timeout a call of `recv()`, `recvfrom()`,
+`recvmsg()`, or `accept()`, and the send timeout one of `send()`, `sendto()`, `sendmsg()`, or
+`connect()`. A call that waits that long without moving any data fails with `EAGAIN`, or with
+`EINPROGRESS` for a `connect()`, whose connection goes on in the background, as on Linux, and one
+that moved some data returns its count. No data is lost, and signals still interrupt the calls,
+but unlike on Linux, a handler installed with `SA_RESTART` lets a call that has a timeout go on
+until it completes or its timeout expires, instead of failing it with `EINTR`. A zero timeout, the
+default, lets the calls wait for as long as they need, and so does one too long to represent, while
+a negative one, or one whose microseconds are not less than a second, fails with `EINVAL`.
 
 ### Mounting Host Directories
 
