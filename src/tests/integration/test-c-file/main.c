@@ -149,6 +149,7 @@ int main(int argc, const char *argv[])
     test_pwrite();          // requires open(), close(), read(), lseek() and unlink().
     test_pwrite_padding();  // requires open(), close(), pread(), pwritev() and unlink().
     test_append();          // requires open(), dup(), fcntl(), fork(), lseek() and pread().
+    test_io_access_modes(); // requires open(), dup(), lseek(), fstat() and unlink().
     test_fdatasync();       // requires open(), close(), read(), write(), and unlink().
     test_mmap_private();    // requires open(), close(), write(), read(), pipe() and unlink().
     test_mmap_shared();     // requires open(), close(), write(), read(), fork() and unlink().

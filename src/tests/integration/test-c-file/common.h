@@ -154,6 +154,10 @@ extern void test_pwrite_padding(void);
 // writes at its offset, and whether fcntl() reports, sets and clears O_APPEND.
 extern void test_append(void);
 
+// Tests whether reads through a descriptor that is not open for reading, and writes through one
+// that is not open for writing, fail with EBADF.
+extern void test_io_access_modes(void);
+
 // Tests whether we can write to a file using pwritev.
 extern void test_pwritev(void);
 

@@ -1204,6 +1204,28 @@ fn description_access(entry: &VfsEntry) -> (bool, bool) {
     }
 }
 
+/// Rejects a read through the open file description `entry` unless it permits reads, with
+/// [`Fat32Error::InvalidFd`] (POSIX `EBADF`), as POSIX requires of `read()` and `pread()` through a
+/// descriptor that is not open for reading. It comes before anything else, so that the read fails
+/// whatever the offset and the size of the file, and even if it is empty.
+fn require_readable(entry: &VfsEntry) -> Result<(), Fat32Error> {
+    match description_access(entry) {
+        (true, _) => Ok(()),
+        (false, _) => Err(Fat32Error::InvalidFd),
+    }
+}
+
+/// Rejects a write through the open file description `entry` unless it permits writes, with
+/// [`Fat32Error::InvalidFd`] (POSIX `EBADF`), as POSIX requires of `write()` and `pwrite()` through
+/// a descriptor that is not open for writing, such as every descriptor of a file of a read-only
+/// mount. As [`require_readable()`], it comes before anything else.
+fn require_writable(entry: &VfsEntry) -> Result<(), Fat32Error> {
+    match description_access(entry) {
+        (_, true) => Ok(()),
+        (_, false) => Err(Fat32Error::InvalidFd),
+    }
+}
+
 /// Opens a standard-descriptor alias by duplicating the descriptor it names.
 ///
 /// The new descriptor shares the named descriptor's open file description, as if by `dup`: both
@@ -1560,11 +1582,14 @@ pub fn vfs_open_resolved(path: ResolvedPath, flags: c_int) -> Result<c_int, Fat3
 /// Uses the virtual position tracker. If the position is at or past EOF,
 /// returns 0 (POSIX EOF semantics). Otherwise syncs the handle, reads,
 /// and advances the virtual position.
+///
+/// A descriptor that is not open for reading fails with [`Fat32Error::InvalidFd`] (POSIX `EBADF`)
+/// right away, wherever its position is.
 pub fn vfs_read(fd: c_int, buf: &mut [u8]) -> Result<c_size_t, Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
     let entry: &mut VfsEntry = &mut guard;
-    entry.require_data_access()?;
+    require_readable(entry)?;
 
     if let VfsFileHandle::Null(handle) = &entry.handle {
         return handle.read().map(|count| count as c_size_t);
@@ -1596,13 +1621,15 @@ pub fn vfs_read(fd: c_int, buf: &mut [u8]) -> Result<c_size_t, Fat32Error> {
 /// comes in between. The position moves only once the write succeeds: a write
 /// that fails leaves it where it was, as POSIX requires.
 ///
-/// A handle that can only read, such as the one of a file of a read-only mount, fails with
-/// [`Fat32Error::ReadOnly`] right away, whatever the position is, since there is nothing to extend.
+/// A descriptor that is not open for writing, such as every descriptor of a file of a read-only
+/// mount, fails with [`Fat32Error::InvalidFd`] (POSIX `EBADF`) right away, whatever the position
+/// is, and so does a handle that can only read, with [`Fat32Error::ReadOnly`], since it has nothing
+/// to extend.
 pub fn vfs_write(fd: c_int, buf: &[u8]) -> Result<c_size_t, Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
     let entry: &mut VfsEntry = &mut guard;
-    entry.require_data_access()?;
+    require_writable(entry)?;
 
     if let VfsFileHandle::Null(handle) = &entry.handle {
         return handle.write(buf).map(|count| count as c_size_t);
@@ -2577,7 +2604,8 @@ pub fn vfs_console_peek(fd: c_int, buf: &mut [u8]) -> Result<ConsoleReadOutcome,
 ///
 /// POSIX semantics: reading past EOF returns 0 bytes (not an error), and a read returns fewer bytes
 /// than requested only at EOF, even though the FAT backend stops each of its reads at a cluster
-/// boundary. An error after some bytes were read returns those bytes.
+/// boundary. An error after some bytes were read returns those bytes. A descriptor that is not open
+/// for reading fails with [`Fat32Error::InvalidFd`] (POSIX `EBADF`) right away, also past EOF.
 pub fn vfs_pread(fd: c_int, buf: &mut [u8], offset: off_t) -> Result<c_size_t, Fat32Error> {
     if offset < 0 {
         return Err(Fat32Error::InvalidArgument);
@@ -2585,7 +2613,7 @@ pub fn vfs_pread(fd: c_int, buf: &mut [u8], offset: off_t) -> Result<c_size_t, F
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
     let entry: &mut VfsEntry = &mut guard;
-    entry.require_data_access()?;
+    require_readable(entry)?;
 
     if let VfsFileHandle::Null(handle) = &entry.handle {
         return handle.read().map(|count| count as c_size_t);
@@ -2623,7 +2651,8 @@ pub fn vfs_pread(fd: c_int, buf: &mut [u8], offset: off_t) -> Result<c_size_t, F
 ///
 /// POSIX semantics: writing past EOF extends the file with zeros up to the offset.
 ///
-/// A handle that can only read fails with [`Fat32Error::ReadOnly`] right away, as [`vfs_write`]
+/// A descriptor that is not open for writing fails with [`Fat32Error::InvalidFd`] (POSIX `EBADF`),
+/// and a handle that can only read with [`Fat32Error::ReadOnly`], right away, as [`vfs_write`]
 /// does.
 pub fn vfs_pwrite(fd: c_int, buf: &[u8], offset: off_t) -> Result<c_size_t, Fat32Error> {
     if offset < 0 {
@@ -2632,7 +2661,7 @@ pub fn vfs_pwrite(fd: c_int, buf: &[u8], offset: off_t) -> Result<c_size_t, Fat3
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();
     let entry: &mut VfsEntry = &mut guard;
-    entry.require_data_access()?;
+    require_writable(entry)?;
 
     if let VfsFileHandle::Null(handle) = &entry.handle {
         return handle.write(buf).map(|count| count as c_size_t);

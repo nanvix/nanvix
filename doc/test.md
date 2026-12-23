@@ -281,8 +281,12 @@ It also checks that every `write()` through a descriptor with `O_APPEND` appends
 offset, after the bytes that the file held when it was opened, also through a duplicate and through
 a descriptor that a child inherits, that `pwrite()` still writes at its offset and leaves the file
 offset unchanged, that `fcntl()` reports `O_APPEND`, and clears and sets it with `F_SETFL`, and
-that a `write()` that fails, through an `O_RDONLY` descriptor with `O_APPEND` or its duplicate,
-leaves the offset unchanged, also past the end of an empty file.
+that a `write()` through an `O_RDONLY` descriptor with `O_APPEND` or its duplicate fails with
+`EBADF` and leaves the offset unchanged, also past the end of an empty file. It checks that
+`read()`, `readv()`, and `pread()` through a descriptor that is not open for reading, and `write()`,
+`writev()`, and `pwrite()` through one that is not open for writing, fail with `EBADF`, within, at,
+and past the end of a file that holds bytes and of an empty one, also through a duplicate, and
+change neither the file nor the offset.
 The existing `posix/test-c-signal-rpc` suite additionally checks nested handler RPCs and mailbox
 correlation. It also sends a caught signal to a child whose write heads the writers of a full pipe,
 so that `vfsd` cancels that write: the write of another child queued behind it must then complete

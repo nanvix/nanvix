@@ -3,10 +3,10 @@
 
 //! Positional I/O tests over hostfs: `pread()` and `pwrite()` read and write the bytes at their
 //! offset, also across several requests and past the end of the file, leave the file offset
-//! unchanged, fail with `EBADF` on descriptors whose access mode does not permit them, and
-//! `pread()` of a directory fails with `EISDIR`. Through a descriptor opened with `O_APPEND`,
-//! `pwrite()` writes at its offset too, while `write()` appends wherever the file offset is, and
-//! `F_SETFL` sets and clears `O_APPEND`.
+//! unchanged, fail with `EBADF`, as `read()` and `write()` do, on descriptors whose access mode does
+//! not permit them, and `pread()` of a directory fails with `EISDIR`. Through a descriptor opened
+//! with `O_APPEND`, `pwrite()` writes at its offset too, while `write()` appends wherever the file
+//! offset is, and `F_SETFL` sets and clears `O_APPEND`.
 
 use ::sys::error::{
     Error,
@@ -84,6 +84,10 @@ const TAIL_OFFSET: usize = 70;
 /// File offset that the positional calls leave unchanged.
 const FILE_OFFSET: usize = 5;
 
+/// Offsets at which the I/O that the access mode does not permit starts: within the scratch file,
+/// at its end, and past it.
+const ACCESS_OFFSETS: [off_t; 4] = [0, 2, 4, 10];
+
 /// Runs the test.
 pub fn test() -> Result<(), Error> {
     test_seeded_file()?;
@@ -155,16 +159,41 @@ fn test_scratch_file() -> Result<(), Error> {
     unistd::unlink(PATH)
 }
 
-/// Checks that `pread()` fails with `EBADF` on a descriptor that is not open for reading, and
-/// `pwrite()` on one that is not open for writing, and that `pread()` of a directory fails with
-/// `EISDIR`.
+/// Checks that `read()` and `pread()` fail with `EBADF` on a descriptor that is not open for
+/// reading, and `write()` and `pwrite()` on one that is not open for writing, wherever they start,
+/// also at and past the end of the file and through a duplicate, and leave the file and the file
+/// offset unchanged, and that `pread()` of a directory fails with `EISDIR`.
 fn test_access_modes() -> Result<(), Error> {
     let mut buffer: [u8; 4] = [0u8; 4];
     let fd: c_int = fcntl::open(PATH, O_WRONLY | O_CREAT | O_TRUNC, FILE_MODE)?;
-    check(is_bad_file(unistd::pread(fd, &mut buffer, 0)), "pread() of a write-only host file")?;
+    check(unistd::write(fd, b"abcd")? == 4, "write() of the scratch file")?;
+    let duplicate: c_int = unistd::dup(fd)?;
+    for offset in ACCESS_OFFSETS {
+        for fd in [fd, duplicate] {
+            unistd::lseek(fd, offset, SEEK_SET)?;
+            check(is_bad_file(unistd::read(fd, &mut buffer)), "read() of a write-only host file")?;
+            let result: Result<c_size_t, Error> = unistd::pread(fd, &mut buffer, offset);
+            check(is_bad_file(result), "pread() of a write-only host file")?;
+            check(unistd::lseek(fd, 0, SEEK_CUR)? == offset, "file offset after failed reads")?;
+        }
+    }
+    unistd::close(duplicate)?;
     unistd::close(fd)?;
+
     let fd: c_int = fcntl::open(PATH, O_RDONLY, 0)?;
-    check(is_bad_file(unistd::pwrite(fd, TAIL, 0)), "pwrite() of a read-only host file")?;
+    let duplicate: c_int = unistd::dup(fd)?;
+    for offset in ACCESS_OFFSETS {
+        for fd in [fd, duplicate] {
+            unistd::lseek(fd, offset, SEEK_SET)?;
+            check(is_bad_file(unistd::write(fd, TAIL)), "write() of a read-only host file")?;
+            let result: Result<c_size_t, Error> = unistd::pwrite(fd, TAIL, offset);
+            check(is_bad_file(result), "pwrite() of a read-only host file")?;
+            check(unistd::lseek(fd, 0, SEEK_CUR)? == offset, "file offset after failed writes")?;
+        }
+    }
+    let count: usize = unistd::pread(fd, &mut buffer, 0)? as usize;
+    check(buffer[..count] == *b"abcd", "contents after failed writes")?;
+    unistd::close(duplicate)?;
     unistd::close(fd)?;
     unistd::unlink(PATH)?;
 

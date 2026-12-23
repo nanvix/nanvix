@@ -201,9 +201,10 @@ the wire protocol carries no mount identifier:
   a synthetic directory, they fail with `EXDEV`.
 - Each remote descriptor records its mount and access when hostfsd opens it, and keeps them, so
   descriptors that the guest duplicates, inherits through `fork()`, uses as the directory of an
-  `*at()` call, or reuses after a close keep them too. Writes, truncation, `fchmod()`, `fchown()`,
-  and `futimens()` through a descriptor of a read-only mount or of a synthetic directory fail with
-  `EROFS`.
+  `*at()` call, or reuses after a close keep them too. Truncation, `fchmod()`, `fchown()`, and
+  `futimens()` through a descriptor of a read-only mount or of a synthetic directory fail with
+  `EROFS`. Such a descriptor is only open for reading, so its writes fail with `EBADF`, which vfsd
+  reports before they reach hostfsd, as for any descriptor that is not open for writing.
 - Reads and writes go directly to the host directories, without staging copies: a change that a
   mount or a host process makes is visible at once through every mount of the same directory,
   subject only to the directory listing cache of each descriptor.
@@ -380,8 +381,10 @@ that exercises the full hostfs feature set in standalone mode. It is structured 
 2. **Filesystem operations** — mkdir/rmdir, create/unlink, rename on `/mnt` paths.
 3. **File operations** — write/read, positional reads and writes (`pread()`/`pwrite()`, which leave
    the file offset unchanged, also through `O_APPEND` descriptors, whose `write()` appends, also
-   once `fcntl(F_SETFL)` set `O_APPEND`), seek (from start/end), fstat (size verification),
-   ftruncate, fsync, and private mappings (`mmap()`) on `/mnt` paths.
+   once `fcntl(F_SETFL)` set `O_APPEND`), reads and writes that the access mode of a descriptor or
+   of its duplicate does not permit (`EBADF`, with the file and its offset unchanged), seek (from
+   start/end), fstat (size verification), ftruncate, fsync, and private mappings (`mmap()`) on
+   `/mnt` paths.
 4. **Cross-filesystem consistency** — performs identical operations on both RAMFS and hostfs,
    verifying that results and error codes are consistent.
 
@@ -417,7 +420,8 @@ host mounts of directories that the build system resets before each test run, as
 mount at `/mnt/a/b` below the synthetic `/mnt/a`, and a read-only view of that same directory at
 `/mnt/ro/view`. It checks that files with the same name never cross mounts, that nested mounts take
 precedence, that synthetic directories list the mounts beneath them and reject changes, that every
-change to a read-only mount fails with `EROFS`, that moves and links between mounts fail with
+change to a read-only mount fails with `EROFS`, and a write through one of its descriptors, which
+are only open for reading, with `EBADF`, that moves and links between mounts fail with
 `EXDEV`, that a change through one mount is visible at once through another, and that descriptors
 keep their access across `dup()`, `fork()`, `*at()` calls, and descriptor reuse. The `mounts_test`
 tests of hostfsd check the same rules through the wire protocol.

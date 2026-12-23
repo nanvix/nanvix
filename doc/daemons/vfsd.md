@@ -261,6 +261,14 @@ write exchange to its inline write capacity. Likewise, a write that fails after 
 returns their count instead of the error, whatever the error, so that a caller that retries does not
 write them twice. An error that persists is reported by the next write.
 
+Every read and write checks the access mode of the open file description of its descriptor before
+any data moves: `read()` and `pread()` through a descriptor that is not open for reading, and
+`write()` and `pwrite()` through one that is not open for writing, fail with `EBADF`, as POSIX
+requires, on every file system, whatever the offset and the size of the file, and change neither the
+file nor the offset. So do `readv()` and `writev()`, which libposix carries out as reads and writes.
+Pipes, terminals, the console, and the null device also fail with `EBADF` through a descriptor that
+does not permit the transfer.
+
 Guest-vfsd bulk rendezvous carry the same request ID as their metadata message. The kernel matches
 on source TID, destination TID, and request ID, so a signal handler's nested transfer cannot consume
 the interrupted operation's data. Clients block catchable signals between sending metadata and
@@ -435,11 +443,13 @@ backoff by the helper timer thread. A request that arrives while an earlier one,
 is still outstanding is rejected with `OperationAlreadyInProgress`. Clients yield and retry it for
 at most five seconds, then fail it with `OperationTimedOut`, so a late response that never arrives
 cannot stall later I/O on the descriptor forever. Positioned reads and writes are not serialized:
-they carry their own offset, and their completion leaves the shared offset unchanged. vfsd checks
-their access mode before forwarding them, because `hostfsd` reports the `EBADF` of an I/O through a
-host handle that does not permit it as a generic failure: a `pread()` of a descriptor that is not
-open for reading, or a `pwrite()` of one that is not open for writing, fails with `EBADF` in vfsd.
-For the same reason, a `pread()` of a hostfs directory fails with `EISDIR` in vfsd.
+they carry their own offset, and their completion leaves the shared offset unchanged. Because
+`hostfsd` reports the `EBADF` of an I/O through a host handle that does not permit it as a generic
+failure, which maps to `EPERM`, vfsd checks the access mode of every read and write, positional or
+not, before it forwards it: a `read()` or `pread()` of a descriptor that is not open for reading, or
+a `write()` or `pwrite()` of one that is not open for writing, fails with `EBADF` in vfsd, as on the
+local file systems, also on a read-only mount, for which `hostfsd` would report `EROFS`. For the
+same reason, a `pread()` of a hostfs directory fails with `EISDIR` in vfsd.
 
 The pending queue holds at most 64 operations and tombstones. Operation ID zero is reserved for
 `FIRE_AND_FORGET`, which is used for cleanup closes that have no waiting client. Responses for that

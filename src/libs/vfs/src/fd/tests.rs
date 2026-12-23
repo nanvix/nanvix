@@ -899,7 +899,8 @@ fn read_only_opens_pick_the_handle_by_mount() {
 
 /// Tests that a descriptor with a handle that can only read reads, seeks, and reports the size of
 /// its file as any other descriptor does, and that nothing that would change the file succeeds,
-/// wherever it would write.
+/// wherever it would write: the descriptor is only open for reading, so its writes fail with
+/// `EBADF`.
 #[test]
 fn read_only_handle_reads_and_rejects_writes() {
     let _guard = FORK_TEST_GUARD.lock();
@@ -934,8 +935,8 @@ fn read_only_handle_reads_and_rejects_writes() {
     // Nothing that would change the file succeeds, even if it starts past the end of the file.
     for pos in [0, 100, len + 10] {
         assert_eq!(vfs_lseek(fd, pos, file_seek::SEEK_SET), Ok(pos));
-        assert_eq!(vfs_write(fd, b"x"), Err(Fat32Error::ReadOnly), "write at {pos}");
-        assert_eq!(vfs_pwrite(fd, b"x", pos), Err(Fat32Error::ReadOnly), "pwrite at {pos}");
+        assert_eq!(vfs_write(fd, b"x"), Err(Fat32Error::InvalidFd), "write at {pos}");
+        assert_eq!(vfs_pwrite(fd, b"x", pos), Err(Fat32Error::InvalidFd), "pwrite at {pos}");
     }
     assert_eq!(vfs_ftruncate(fd, 0), Err(Fat32Error::ReadOnly));
     assert_eq!(vfs_ftruncate(fd, len + 100), Err(Fat32Error::ReadOnly));
@@ -953,8 +954,8 @@ fn read_only_handle_reads_and_rejects_writes() {
     let fd: c_int =
         vfs_open("/readonly-io/data.txt", file_access_mode::O_RDONLY).expect("open data file");
     assert_eq!(handle_kind(fd), "DirectRead");
-    assert_eq!(vfs_write(fd, b"x"), Err(Fat32Error::ReadOnly));
-    assert_eq!(vfs_pwrite(fd, b"x", 1000), Err(Fat32Error::ReadOnly));
+    assert_eq!(vfs_write(fd, b"x"), Err(Fat32Error::InvalidFd));
+    assert_eq!(vfs_pwrite(fd, b"x", 1000), Err(Fat32Error::InvalidFd));
     vfs_close(fd).expect("close data file");
     forget_processes(&[pid]);
 }
@@ -2378,9 +2379,9 @@ fn setfl_sets_and_clears_append() {
     forget_processes(&[pid]);
 }
 
-/// Tests that a write that fails through a descriptor whose open file description has `O_APPEND`,
-/// as one that is not open for writing, leaves the offset of the description where it was, also
-/// through a duplicate, so that both still read the file from there.
+/// Tests that a write through a descriptor whose open file description has `O_APPEND`, but that is
+/// not open for writing, fails with `EBADF` and leaves the offset of the description where it was,
+/// also through a duplicate, so that both still read the file from there.
 #[test]
 fn failed_append_keeps_offset() {
     let _guard = FORK_TEST_GUARD.lock();
@@ -2398,16 +2399,64 @@ fn failed_append_keeps_offset() {
     let flags: c_int = file_access_mode::O_RDONLY | file_status_flags::O_APPEND;
     let fd: c_int = vfs_open("/append-failure/file", flags).expect("open the file to read");
     let duplicate: c_int = vfs_dup(fd).expect("dup the descriptor");
-    assert!(vfs_write(fd, b"x").is_err(), "the descriptor is not open for writing");
+    assert_eq!(vfs_write(fd, b"x"), Err(Fat32Error::InvalidFd), "not open for writing");
     assert_eq!(vfs_lseek(duplicate, 0, file_seek::SEEK_CUR), Ok(0), "offset after a failed write");
     let mut contents: [u8; 8] = [0; 8];
     assert_eq!(vfs_read(duplicate, &mut contents[..2]), Ok(2));
-    assert!(vfs_write(duplicate, b"x").is_err(), "the duplicate is not open for writing");
+    assert_eq!(vfs_write(duplicate, b"x"), Err(Fat32Error::InvalidFd), "nor is the duplicate");
     assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_CUR), Ok(2), "offset after another failed write");
     assert_eq!(vfs_read(fd, &mut contents[2..]), Ok(2));
     assert_eq!(&contents[..4], b"abcd", "the file should be unchanged");
 
     for fd in [duplicate, fd] {
+        vfs_close(fd).expect("close descriptor");
+    }
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
+/// Tests that `read()` and `pread()` through a descriptor of a local file that is not open for
+/// reading, and `write()` and `pwrite()` through one that is not open for writing, fail with
+/// `EBADF` ([`Fat32Error::InvalidFd`]) wherever they start, also at and past the end of the file,
+/// and also through a duplicate, and leave the file and the offset of the description as they were.
+#[test]
+fn io_not_permitted_by_access_mode_fails() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x743d);
+    set_current_process(pid);
+    let mount: &str = "/access-mode";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    let path: &str = "/access-mode/file";
+
+    let creation: c_int = file_access_mode::O_WRONLY | file_creation_flags::O_CREAT;
+    let fd: c_int = vfs_open(path, creation).expect("create the file");
+    assert_eq!(vfs_write(fd, b"abcd"), Ok(4));
+    vfs_close(fd).expect("close the file");
+
+    let mut buf: [u8; 8] = [0; 8];
+    let writer: c_int = vfs_open(path, file_access_mode::O_WRONLY).expect("open to write");
+    let reader: c_int = vfs_open(path, file_access_mode::O_RDONLY).expect("open to read");
+    let writer_duplicate: c_int = vfs_dup(writer).expect("dup the writer");
+    let reader_duplicate: c_int = vfs_dup(reader).expect("dup the reader");
+    for pos in [0, 2, 4, 10] {
+        for fd in [writer, writer_duplicate] {
+            assert_eq!(vfs_lseek(fd, pos, file_seek::SEEK_SET), Ok(pos));
+            assert_eq!(vfs_read(fd, &mut buf), Err(Fat32Error::InvalidFd), "read at {pos}");
+            assert_eq!(vfs_pread(fd, &mut buf, pos), Err(Fat32Error::InvalidFd), "pread at {pos}");
+            assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_CUR), Ok(pos), "offset after reads");
+        }
+        for fd in [reader, reader_duplicate] {
+            assert_eq!(vfs_lseek(fd, pos, file_seek::SEEK_SET), Ok(pos));
+            assert_eq!(vfs_write(fd, b"x"), Err(Fat32Error::InvalidFd), "write at {pos}");
+            assert_eq!(vfs_pwrite(fd, b"x", pos), Err(Fat32Error::InvalidFd), "pwrite at {pos}");
+            assert_eq!(vfs_lseek(fd, 0, file_seek::SEEK_CUR), Ok(pos), "offset after writes");
+        }
+    }
+    assert_eq!(vfs_pread(reader, &mut buf, 0), Ok(4));
+    assert_eq!(&buf[..4], b"abcd", "the file should be unchanged");
+
+    for fd in [writer_duplicate, reader_duplicate, writer, reader] {
         vfs_close(fd).expect("close descriptor");
     }
     crate::state::unmount(mount).expect("unmount filesystem");
