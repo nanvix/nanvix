@@ -4,7 +4,10 @@
 use super::*;
 use crate::endpoint::EndpointInfo;
 use ::std::{
-    io::Read,
+    io::{
+        Read,
+        Write,
+    },
     net::{
         TcpListener,
         TcpStream,
@@ -95,6 +98,11 @@ const RETURN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Returns the thread that issues the requests of the tests.
 fn tid() -> ThreadIdentifier {
     ThreadIdentifier::from(TID)
+}
+
+/// Returns a network daemon that permits every egress and exposes every guest endpoint.
+fn unrestricted() -> NetworkDaemon {
+    NetworkDaemon::new(HostFilter::allow_all(), HostIngress::Any).expect("networkd")
 }
 
 /// Returns the IPv4 address `octets` with `port`.
@@ -224,7 +232,7 @@ fn foreign_sockfd(listener: &TcpListener) -> i32 {
 /// Tests that the guest cannot operate on a host socket that networkd did not create.
 #[test]
 fn foreign_descriptor_fails_with_ebadf() {
-    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all()).expect("networkd");
+    let daemon: NetworkDaemon = unrestricted();
     let listener: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a host listener");
     let sockfd: i32 = foreign_sockfd(&listener);
 
@@ -252,7 +260,7 @@ fn foreign_descriptor_fails_with_ebadf() {
 /// Tests that an accepted socket gets the properties of its listening socket.
 #[test]
 fn accepted_socket_inherits_listener_properties() {
-    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all()).expect("networkd");
+    let daemon: NetworkDaemon = unrestricted();
     let listener: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Ip)
         .expect("create the listening socket");
     call(&daemon, BindSocketRequest::build(tid(), listener, &loopback(0))).expect("bind");
@@ -284,7 +292,7 @@ fn accepted_socket_inherits_listener_properties() {
 /// it for a new socket, which then gets properties of its own.
 #[test]
 fn closed_descriptor_is_forgotten_until_reused() {
-    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all()).expect("networkd");
+    let daemon: NetworkDaemon = unrestricted();
     let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("create a stream socket");
     close(&daemon, stream).expect("close the stream socket");
@@ -308,8 +316,7 @@ fn closed_descriptor_is_forgotten_until_reused() {
 /// peer sees the end of the stream.
 #[test]
 fn close_cancels_blocked_calls() {
-    let daemon: Arc<NetworkDaemon> =
-        Arc::new(NetworkDaemon::new(HostFilter::allow_all()).expect("networkd"));
+    let daemon: Arc<NetworkDaemon> = Arc::new(unrestricted());
     let listener: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("create the listening socket");
     call(&daemon, BindSocketRequest::build(tid(), listener, &loopback(0))).expect("bind");
@@ -403,8 +410,7 @@ fn cancel(daemon: &NetworkDaemon, sockfd: i32, request_id: u32) -> bool {
 /// can no longer be cancelled.
 #[test]
 fn cancel_ends_only_the_cancelled_accept() {
-    let daemon: Arc<NetworkDaemon> =
-        Arc::new(NetworkDaemon::new(HostFilter::allow_all()).expect("networkd"));
+    let daemon: Arc<NetworkDaemon> = Arc::new(unrestricted());
     let (listener, port): (i32, u16) = listening_socket(&daemon);
     let cancelled: mpsc::Receiver<Option<Message>> = spawn_call(&daemon, move |daemon| {
         let request: Message = with_id(AcceptSocketRequest::build(tid(), listener), 1);
@@ -439,8 +445,7 @@ fn cancel_ends_only_the_cancelled_accept() {
 /// promptly, without an answer.
 #[test]
 fn cancel_ends_a_waiting_connect() {
-    let daemon: Arc<NetworkDaemon> =
-        Arc::new(NetworkDaemon::new(HostFilter::allow_all()).expect("networkd"));
+    let daemon: Arc<NetworkDaemon> = Arc::new(unrestricted());
     let (listener, port): (i32, u16) = listening_socket(&daemon);
     // The listener does not answer a connection once its backlog is full: Linux drops it until the
     // backlog has room, and Windows refuses it after about two seconds.
@@ -469,7 +474,7 @@ fn cancel_ends_a_waiting_connect() {
 /// descriptor: the socket stays unconnected.
 #[test]
 fn cancel_before_start_leaves_the_socket_alone() {
-    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all()).expect("networkd");
+    let daemon: NetworkDaemon = unrestricted();
     let (listener, port): (i32, u16) = listening_socket(&daemon);
     let client: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("create the client socket");
@@ -491,7 +496,7 @@ fn cancel_before_start_leaves_the_socket_alone() {
 /// cancelled.
 #[test]
 fn cancel_before_start_sends_nothing() {
-    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all()).expect("networkd");
+    let daemon: NetworkDaemon = unrestricted();
     let host: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a host listener");
     let port: u16 = host.local_addr().expect("host listener address").port();
     let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
@@ -543,7 +548,7 @@ const DNS_PORT: u16 = 53;
 fn daemon_allowing(allow: &str) -> NetworkDaemon {
     let filter: HostFilter =
         HostFilter::from_lists(&[allow.to_string()], &[], false).expect("the rule should be valid");
-    NetworkDaemon::new(filter).expect("networkd")
+    NetworkDaemon::new(filter, HostIngress::Any).expect("networkd")
 }
 
 /// Sends `data` to `addr` from the socket `sockfd` through `daemon`.
@@ -712,7 +717,7 @@ fn descriptor_reuse_cannot_bypass_policy() {
 fn daemon_blocking(block: &str) -> NetworkDaemon {
     let filter: HostFilter =
         HostFilter::from_lists(&[], &[block.to_string()], false).expect("the rule should be valid");
-    NetworkDaemon::new(filter).expect("networkd")
+    NetworkDaemon::new(filter, HostIngress::Any).expect("networkd")
 }
 
 /// Tests that a TCP connection to the unspecified address `0.0.0.0`, which Linux makes to the local
@@ -801,7 +806,7 @@ fn corrupt(mut message: Message, address: &SocketAddress, index: usize, value: u
 /// reaches the host, even if the policy allows everything.
 #[test]
 fn malformed_addresses_are_rejected() {
-    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all()).expect("networkd");
+    let daemon: NetworkDaemon = unrestricted();
     let datagram: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Datagram, Protocol::Udp)
         .expect("create a datagram socket");
     let address: SocketAddress = loopback(9);
@@ -850,7 +855,7 @@ fn ipv6_addresses_cross_networkd_unchanged() {
     let mut loopback6: [u8; 16] = [0; 16];
     loopback6[15] = 1;
 
-    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all()).expect("networkd");
+    let daemon: NetworkDaemon = unrestricted();
     let datagram: i32 = socket(&daemon, AddressFamily::Inet6, SocketType::Datagram, Protocol::Udp)
         .expect("create an IPv6 datagram socket");
     call(&daemon, BindSocketRequest::build(tid(), datagram, &ipv6(loopback6, 0))).expect("bind");
@@ -885,4 +890,200 @@ fn ipv6_addresses_cross_networkd_unchanged() {
         .expect("the response should carry a valid address");
     assert_eq!(source, ipv6(loopback6, peer_port), "the source should be the complete address");
     close(&daemon, datagram).expect("close the datagram socket");
+}
+
+//==================================================================================================
+// Ingress Policy
+//==================================================================================================
+
+/// Returns a network daemon that permits every egress, and exposes the guest endpoints that
+/// `ingress` permits.
+fn daemon_exposing(ingress: HostIngress) -> NetworkDaemon {
+    NetworkDaemon::new(HostFilter::allow_all(), ingress).expect("networkd")
+}
+
+/// Creates a TCP socket through `daemon`, and returns its guest descriptor.
+fn tcp_socket(daemon: &NetworkDaemon) -> i32 {
+    socket(daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create a stream socket")
+}
+
+/// Creates a UDP socket through `daemon`, and returns its guest descriptor.
+fn udp_socket(daemon: &NetworkDaemon) -> i32 {
+    socket(daemon, AddressFamily::Inet, SocketType::Datagram, Protocol::Udp)
+        .expect("create a datagram socket")
+}
+
+/// Binds the socket `sockfd` to `addr` through `daemon`.
+fn bind(daemon: &NetworkDaemon, sockfd: i32, addr: &SocketAddress) -> Result<(), ErrorCode> {
+    call(daemon, BindSocketRequest::build(tid(), sockfd, addr)).map(|_| ())
+}
+
+/// Makes the socket `sockfd` listen through `daemon`.
+fn listen(daemon: &NetworkDaemon, sockfd: i32) -> Result<(), ErrorCode> {
+    call(daemon, ListenSocketRequest::build(tid(), sockfd, 1)).map(|_| ())
+}
+
+/// Returns the port to which the socket `sockfd` is bound, through `daemon`.
+fn local_port(daemon: &NetworkDaemon, sockfd: i32) -> u16 {
+    let response: SystemCallMessage =
+        call(daemon, GetSockNameRequest::build(tid(), sockfd)).expect("getsockname");
+    let local: SocketAddress = GetSockNameResponse::from_bytes(response.payload)
+        .address()
+        .expect("the response should carry a valid address");
+    as_ipv4(&local).port()
+}
+
+/// Binds a Unix socket to a path through `daemon`, and returns the result.
+///
+/// The host may not let the tests create Unix sockets, but the ingress policy denies the bind before
+/// it reaches the host, so a TCP socket stands in for the Unix one (see `socket_recorded_as()`).
+fn bind_unix_socket(daemon: &NetworkDaemon) -> Result<(), ErrorCode> {
+    let unix: EndpointInfo =
+        EndpointInfo::new(AddressFamily::Unix, SocketType::Stream, Protocol::Ip);
+    let sockfd: i32 = socket_recorded_as(daemon, unix);
+    let path: SocketAddress = SocketAddress::try_from(&SocketAddr::Unix(SocketAddrUnix::new("s")))
+        .expect("a Unix address should encode");
+    let bound: Result<(), ErrorCode> = bind(daemon, sockfd, &path);
+    close(daemon, sockfd).expect("close the socket");
+    bound
+}
+
+/// Tests that the default ingress policy keeps the guest from exposing an endpoint, with `EACCES`:
+/// no socket listens, not even on the loopback address, no UDP socket binds to a port, and no Unix
+/// socket binds. Binds that expose nothing still succeed.
+#[test]
+fn default_ingress_exposes_no_endpoint() {
+    let daemon: NetworkDaemon = daemon_exposing(HostIngress::default());
+    let denied: Result<(), ErrorCode> = Err(ErrorCode::PermissionDenied);
+
+    let stream: i32 = tcp_socket(&daemon);
+    bind(&daemon, stream, &loopback(0)).expect("a TCP socket should bind");
+    assert_eq!(listen(&daemon, stream), denied, "listen() on the loopback address");
+    close(&daemon, stream).expect("close the stream socket");
+
+    let datagram: i32 = udp_socket(&daemon);
+    assert_eq!(bind(&daemon, datagram, &loopback(9)), denied, "bind() to a UDP port");
+    bind(&daemon, datagram, &loopback(0)).expect("bind to the ephemeral UDP port");
+    close(&daemon, datagram).expect("close the datagram socket");
+
+    assert_eq!(bind_unix_socket(&daemon), denied, "bind() of a Unix socket");
+}
+
+/// Tests that outbound traffic keeps working under the default ingress policy: a TCP connection to
+/// a host service carries data both ways, and a UDP socket that sends first, and so binds to an
+/// ephemeral port, receives the reply.
+#[test]
+fn default_ingress_keeps_outbound_traffic() {
+    let daemon: NetworkDaemon = daemon_exposing(HostIngress::default());
+
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let port: u16 = listener.local_addr().expect("listener address").port();
+    let stream: i32 = tcp_socket(&daemon);
+    connect(&daemon, stream, &loopback(port)).expect("connect to the host service");
+    let (mut peer, _): (TcpStream, ::std::net::SocketAddr) =
+        listener.accept().expect("accept the connection");
+    peer.write_all(b"pong").expect("reply to the guest");
+    assert_eq!(recv(&daemon, stream), Ok(4), "the guest should receive the reply");
+    close(&daemon, stream).expect("close the stream socket");
+
+    let host: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind a host socket");
+    host.set_read_timeout(Some(RETURN_TIMEOUT))
+        .expect("set the read timeout");
+    let port: u16 = host.local_addr().expect("host socket address").port();
+    let datagram: i32 = udp_socket(&daemon);
+    sendto(&daemon, datagram, b"ping", &loopback(port)).expect("send to the host socket");
+    let mut buffer: [u8; 8] = [0; 8];
+    let (count, source): (usize, ::std::net::SocketAddr) =
+        host.recv_from(&mut buffer).expect("receive the datagram");
+    assert_eq!(&buffer[..count], b"ping", "the host socket should receive the datagram");
+    host.send_to(b"pong", source).expect("reply to the guest");
+    assert_eq!(recv(&daemon, datagram), Ok(4), "the guest should receive the reply");
+    close(&daemon, datagram).expect("close the datagram socket");
+}
+
+/// Tests that the loopback ingress policy exposes TCP and UDP endpoints on the loopback address,
+/// which the host reaches, but no endpoint on the wildcard address or on another address, and no
+/// Unix endpoint, with `EACCES`.
+#[test]
+fn loopback_ingress_exposes_loopback_endpoints_only() {
+    let daemon: NetworkDaemon = daemon_exposing(HostIngress::Loopback);
+    let denied: Result<(), ErrorCode> = Err(ErrorCode::PermissionDenied);
+
+    let listener: i32 = tcp_socket(&daemon);
+    bind(&daemon, listener, &loopback(0)).expect("bind to the loopback address");
+    listen(&daemon, listener).expect("listen on the loopback address");
+    let port: u16 = local_port(&daemon, listener);
+    TcpStream::connect(("127.0.0.1", port)).expect("the host should reach the listener");
+    close(&daemon, listener).expect("close the listener");
+
+    // Listening on an unbound socket would bind it to the wildcard address.
+    let wildcard: i32 = tcp_socket(&daemon);
+    bind(&daemon, wildcard, &ipv4([0; 4], 0)).expect("bind to the wildcard address");
+    assert_eq!(listen(&daemon, wildcard), denied, "listen() on the wildcard address");
+    let unbound: i32 = tcp_socket(&daemon);
+    assert_eq!(listen(&daemon, unbound), denied, "listen() on an unbound socket");
+    for sockfd in [wildcard, unbound] {
+        close(&daemon, sockfd).expect("close the stream socket");
+    }
+
+    let datagram: i32 = udp_socket(&daemon);
+    let wildcard: SocketAddress = ipv4([0; 4], 9);
+    assert_eq!(bind(&daemon, datagram, &wildcard), denied, "bind() to the wildcard address");
+    let other: SocketAddress = ipv4([192, 0, 2, 1], 9);
+    assert_eq!(bind(&daemon, datagram, &other), denied, "bind() to a non-loopback address");
+    let host: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind a host socket");
+    let port: u16 = {
+        // Release a port of the loopback address for the guest.
+        let free: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("find a free port");
+        free.local_addr().expect("free port").port()
+    };
+    bind(&daemon, datagram, &loopback(port)).expect("bind to a port of the loopback address");
+    host.send_to(b"ping", ("127.0.0.1", port))
+        .expect("send to the guest");
+    assert_eq!(recv(&daemon, datagram), Ok(4), "the guest should receive the datagram");
+    close(&daemon, datagram).expect("close the datagram socket");
+
+    assert_eq!(bind_unix_socket(&daemon), denied, "bind() of a Unix socket");
+}
+
+/// Tests that, under the loopback ingress policy, `listen()` excludes the calls that may change the
+/// address of its socket, which share it: it fails with `EINVAL` while one runs, as on Linux while
+/// the socket connects, and `bind()`, `connect()` and `shutdown()` wait for it.
+#[test]
+fn loopback_ingress_serializes_listen_and_address_changes() {
+    let daemon: Arc<NetworkDaemon> = Arc::new(daemon_exposing(HostIngress::Loopback));
+    let host: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a host listener");
+    let port: u16 = host.local_addr().expect("listener address").port();
+    let stream: i32 = tcp_socket(&daemon);
+    let endpoint: crate::endpoint::PinnedEndpoint<'_> = daemon
+        .endpoints
+        .pin(&daemon.backend, stream - SOCKET_FD_BASE)
+        .expect("pin the socket");
+
+    // A call that may change the address holds it for reading, as a connect() in flight does.
+    let changing: ::std::sync::RwLockReadGuard<'_, ()> =
+        endpoint.address_lock().read().expect("lock the address");
+    bind(&daemon, stream, &loopback(0)).expect("bind() should share the address");
+    assert_eq!(listen(&daemon, stream), Err(ErrorCode::InvalidArgument), "listen()");
+    drop(changing);
+
+    // A listen() holds it for writing from its check to its listen.
+    let listening: ::std::sync::RwLockWriteGuard<'_, ()> =
+        endpoint.address_lock().write().expect("lock the address");
+    let shutdown: Message = ShutdownSocketRequest::build(tid(), stream, Shutdown::ReadWrite);
+    let calls: Vec<mpsc::Receiver<Result<(), ErrorCode>>> = vec![
+        spawn_call(&daemon, move |daemon| bind(daemon, stream, &loopback(0))),
+        spawn_call(&daemon, move |daemon| connect(daemon, stream, &loopback(port))),
+        spawn_call(&daemon, move |daemon| call(daemon, shutdown).map(|_| ())),
+    ];
+    thread::sleep(BLOCK_DELAY);
+    for (index, waiting) in calls.iter().enumerate() {
+        assert!(waiting.try_recv().is_err(), "call {index} should wait for the listen()");
+    }
+    drop(listening);
+    for waiting in calls {
+        assert!(waiting.recv_timeout(RETURN_TIMEOUT).is_ok(), "the call should return");
+    }
+    close(&daemon, stream).expect("close the stream socket");
 }

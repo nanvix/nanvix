@@ -13,6 +13,7 @@
 
 use crate::{
     HostFilter,
+    HostIngress,
     HostMount,
     NetworkingMode,
 };
@@ -48,6 +49,9 @@ pub struct StandaloneConfig {
     /// Host egress filter applied to guest `connect()` destinations. Only
     /// meaningful when `networking_mode` is enabled.
     host_filter: HostFilter,
+    /// Host ingress policy, which decides which guest endpoints the host
+    /// reaches. Only meaningful when `networking_mode` is enabled.
+    host_ingress: HostIngress,
     /// Optional GDB server port for debugging the guest.
     #[cfg(feature = "gdb")]
     gdb_port: Option<u16>,
@@ -85,6 +89,7 @@ impl StandaloneConfig {
     /// - `kernel_args`: Optional kernel arguments written to guest control registers.
     /// - `networking_mode`: Networking mode for host networking.
     /// - `host_filter`: Host egress filter applied to guest connections.
+    /// - `host_ingress`: Host ingress policy applied to guest endpoints.
     /// - `gdb_port`: Optional GDB server port.
     ///
     #[allow(clippy::too_many_arguments)]
@@ -97,6 +102,7 @@ impl StandaloneConfig {
         kernel_args: Option<String>,
         networking_mode: NetworkingMode,
         host_filter: HostFilter,
+        host_ingress: HostIngress,
         #[cfg(feature = "gdb")] gdb_port: Option<u16>,
         gateway_sockaddr: Option<String>,
     ) -> Self {
@@ -109,6 +115,7 @@ impl StandaloneConfig {
             kernel_args,
             networking_mode,
             host_filter,
+            host_ingress,
             #[cfg(feature = "gdb")]
             gdb_port,
             gateway_sockaddr,
@@ -153,6 +160,11 @@ impl StandaloneConfig {
     /// Returns the host egress filter.
     pub fn host_filter(&self) -> HostFilter {
         self.host_filter.clone()
+    }
+
+    /// Returns the host ingress policy.
+    pub fn host_ingress(&self) -> HostIngress {
+        self.host_ingress
     }
 
     /// Returns the optional GDB server port.

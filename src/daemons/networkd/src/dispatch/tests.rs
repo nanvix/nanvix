@@ -38,8 +38,16 @@ fn socket_fields(domain: i32, typ: i32, protocol: i32) -> Vec<u8> {
 fn dispatch(backend: &NetBackend, request: SystemCallMessage) -> Message {
     let endpoints: EndpointTable = EndpointTable::default();
     let calls: Arc<CallTable> = Arc::new(CallTable::default());
-    dispatch_message(backend, &HostFilter::allow_all(), &endpoints, &calls, source(), request)
-        .expect("networkd should answer a socket request")
+    dispatch_message(
+        backend,
+        &HostFilter::allow_all(),
+        HostIngress::Any,
+        &endpoints,
+        &calls,
+        source(),
+        request,
+    )
+    .expect("networkd should answer a socket request")
 }
 
 //==================================================================================================

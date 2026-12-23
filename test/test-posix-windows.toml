@@ -404,7 +404,7 @@ build_modes = ["debug", "release"]
 executor = "terminal"
 name = "posix/test-c-network"
 program = "./bin/test-c-network.initrd"
-extra_nanvixd_args = "-allow-host-networking"
+extra_nanvixd_args = "-allow-host-networking -allow-ingress loopback"
 expected_exit_code = 0
 
 [[tests]]
@@ -448,7 +448,7 @@ build_modes = ["debug", "release"]
 executor = "terminal"
 name = "posix/test-c-send"
 program = "./bin/test-c-send.initrd"
-extra_nanvixd_args = "-allow-host-networking"
+extra_nanvixd_args = "-allow-host-networking -allow-ingress loopback"
 expected_exit_code = 0
 
 [[tests]]
@@ -485,7 +485,7 @@ build_modes = ["debug", "release"]
 executor = "terminal"
 name = "posix/test-c-signal-socket"
 program = "./bin/test-c-signal-socket.initrd"
-extra_nanvixd_args = "-allow-host-networking"
+extra_nanvixd_args = "-allow-host-networking -allow-ingress loopback"
 expected_exit_code = 0
 
 [[tests]]

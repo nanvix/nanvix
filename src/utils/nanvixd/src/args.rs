@@ -21,6 +21,7 @@ use ::nanvix::{
     log::DEFAULT_LOG_DIRECTORY,
     sandbox_config::{
         HostFilter,
+        HostIngress,
         HostMount,
         HostRule,
         MountAccess,
@@ -78,6 +79,9 @@ pub struct Args {
     /// Every rule is validated at parse time, so this is always the complete
     /// policy the user asked for.
     host_filter: HostFilter,
+    /// Host ingress policy (`-allow-ingress`), which decides which guest
+    /// endpoints the host reaches.
+    host_ingress: HostIngress,
     /// When `true`, route nanvixd's logs to stdout instead of a auto-named file.
     log_to_stdout: bool,
     /// Optional path of the standalone gateway endpoint -- the host-side
@@ -131,6 +135,8 @@ impl Args {
     pub const OPT_BLOCK_HOST: &'static str = "-block-host";
     /// Command-line flag that permits DNS to every destination under an egress allowlist.
     pub const OPT_ALLOW_DNS: &'static str = "-allow-dns";
+    /// Command-line option that selects the guest endpoints that the host can reach.
+    pub const OPT_ALLOW_INGRESS: &'static str = "-allow-ingress";
     /// Command-line flag that routes nanvixd's logs to stdout instead of the auto-named file.
     pub const OPT_LOG_TO_STDOUT: &'static str = "-log-to-stdout";
     /// Command-line option for the standalone gateway endpoint (UDS
@@ -189,6 +195,7 @@ impl Args {
         let mut allow_hosts: Vec<String> = Vec::new();
         let mut block_hosts: Vec<String> = Vec::new();
         let mut allow_dns: bool = false;
+        let mut host_ingress: Option<HostIngress> = None;
         let mut log_to_stdout: bool = false;
         let mut gateway_sockaddr: Option<String> = None;
 
@@ -356,6 +363,24 @@ impl Args {
                 Self::OPT_ALLOW_DNS => {
                     allow_dns = true;
                 },
+                Self::OPT_ALLOW_INGRESS => {
+                    i += 1;
+                    if i >= args.len() {
+                        Self::usage(args[0].as_str());
+                        return Err(anyhow::anyhow!(
+                            "missing value for: {}",
+                            Self::OPT_ALLOW_INGRESS
+                        ));
+                    }
+                    host_ingress = Some(HostIngress::parse(&args[i]).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "invalid {} value (expected {}): {}",
+                            Self::OPT_ALLOW_INGRESS,
+                            HostIngress::SYNTAX,
+                            args[i]
+                        )
+                    })?);
+                },
                 Self::OPT_LOG_TO_STDOUT => {
                     log_to_stdout = true;
                 },
@@ -435,7 +460,33 @@ impl Args {
                     Self::OPT_ALLOW_HOST_NETWORKING,
                 );
             }
+            // So is an ingress policy: the guest has no endpoint to expose.
+            if host_ingress.is_some() {
+                anyhow::bail!(
+                    "{} requires {}",
+                    Self::OPT_ALLOW_INGRESS,
+                    Self::OPT_ALLOW_HOST_NETWORKING
+                );
+            }
+            if config_file.allow_ingress.is_some() {
+                anyhow::bail!(
+                    "allow_ingress of the configuration file requires allow_host_networking or {}",
+                    Self::OPT_ALLOW_HOST_NETWORKING,
+                );
+            }
         }
+
+        // The ingress policy is a single option: the one given on the command line overrides the
+        // one of the configuration file, which was validated when it was loaded. Without either,
+        // the guest exposes no endpoint.
+        let host_ingress: HostIngress = host_ingress
+            .or_else(|| {
+                config_file
+                    .allow_ingress
+                    .as_deref()
+                    .and_then(HostIngress::parse)
+            })
+            .unwrap_or_default();
 
         // Host rules accumulate, like repeated command-line options: the rules of the
         // configuration file apply along with the ones given on the command line.
@@ -530,6 +581,7 @@ impl Args {
             gdb_port,
             networking_mode,
             host_filter,
+            host_ingress,
             log_to_stdout,
             gateway_sockaddr,
             cpu_mask,
@@ -587,6 +639,10 @@ Options:
              and UDP) to every destination (requires {allow_host_networking}).
       A host rule has the form {host_rule}. Without a transport and a port, it covers every port \
              over every transport. For example, tcp:127.0.0.1:8080 permits TCP port 8080 only.
+    {allow_ingress} <{ingress_modes}>       Guest endpoints that the host can reach (requires \
+             {allow_host_networking}): none (deny, the default), the TCP listeners and UDP \
+             sockets bound to a loopback address (loopback), or every one, wildcard, LAN, and \
+             Unix ones included (any).
   {log_to_stdout}                          Route nanvixd's own logrus output to stdout instead of \
              a file in {log_dir} (file logger is otherwise the default).
     {gateway_sockaddr} <path>                 Path at which to expose the gateway endpoint -- the \
@@ -610,6 +666,8 @@ Options:
             allow_host = Self::OPT_ALLOW_HOST,
             block_host = Self::OPT_BLOCK_HOST,
             allow_dns = Self::OPT_ALLOW_DNS,
+            allow_ingress = Self::OPT_ALLOW_INGRESS,
+            ingress_modes = HostIngress::SYNTAX,
             host_rule = HostRule::SYNTAX,
             log_to_stdout = Self::OPT_LOG_TO_STDOUT,
             gateway_sockaddr = Self::OPT_GATEWAY_SOCKADDR,
@@ -812,6 +870,12 @@ Options:
     /// `-block-host` rules. Returns [`HostFilter::allow_all`] when neither is set.
     pub fn host_filter(&self) -> HostFilter {
         self.host_filter.clone()
+    }
+
+    /// Returns the host ingress policy (`-allow-ingress`), which is
+    /// [`HostIngress::Deny`] when none is given.
+    pub fn host_ingress(&self) -> HostIngress {
+        self.host_ingress
     }
 
     /// When `true`, nanvixd should route its logrus output to stdout

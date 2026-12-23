@@ -24,6 +24,7 @@ use ::log::{
 };
 use ::nanvix_sandbox_config::{
     HostFilter,
+    HostIngress,
     NetworkingMode,
 };
 use ::std::{
@@ -123,6 +124,7 @@ async fn run(
         Vec::new(),
         NetworkingMode::Disabled,
         HostFilter::allow_all(),
+        HostIngress::Deny,
         #[cfg(feature = "gdb")]
         gdb_port,
     );

@@ -17,6 +17,7 @@ use ::nanvix::{
         HwLoc,
     },
     sandbox_config::{
+        HostIngress,
         HostMount,
         HostRule,
     },
@@ -73,6 +74,7 @@ pub const FALLBACK_BIN_DIRECTORY: &str = "./bin";
 /// allow_hosts = ["10.0.0.0/8", "tcp:127.0.0.1:8080"]
 /// block_hosts = ["10.0.0.1"]
 /// allow_dns = true
+/// allow_ingress = "loopback"
 /// hwloc = "hwloc.json"
 /// ```
 ///
@@ -116,6 +118,8 @@ pub(crate) struct ConfigFile {
     /// Permit DNS to every destination under an egress allowlist (`-allow-dns`).
     #[serde(default)]
     pub(crate) allow_dns: bool,
+    /// Guest endpoints that the host can reach (`-allow-ingress`): `deny`, `loopback`, or `any`.
+    pub(crate) allow_ingress: Option<String>,
     /// Path of the gateway endpoint (`-gateway-sockaddr`).
     pub(crate) gateway_sockaddr: Option<String>,
     /// Hardware locality file, whose `nanvixd_core_str` entry lists the CPUs to which the Nanvix
@@ -285,6 +289,13 @@ impl ConfigFile {
             if let Some(host) = hosts.iter().find(|host| HostRule::parse(host).is_none()) {
                 anyhow::bail!("invalid {key} entry (expected {}): {host}", HostRule::SYNTAX);
             }
+        }
+        if let Some(ingress) = self
+            .allow_ingress
+            .as_deref()
+            .filter(|ingress| HostIngress::parse(ingress).is_none())
+        {
+            anyhow::bail!("invalid allow_ingress (expected {}): {ingress}", HostIngress::SYNTAX);
         }
         Ok(())
     }

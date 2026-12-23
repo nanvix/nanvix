@@ -350,6 +350,7 @@ impl IoHandlerHarness {
             counters.clone(),
             NetworkingMode::Disabled,
             HostFilter::default(),
+            HostIngress::default(),
             Vec::new(),
             IoSignalRequests(signal_requests.clone()),
         ));
