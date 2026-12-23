@@ -58,6 +58,7 @@ cfg_if::cfg_if! {
         pub mod lchown;
         pub mod link;
         pub mod linkat;
+        pub mod lockf;
         pub mod lseek;
         pub mod nice;
         pub mod pread;

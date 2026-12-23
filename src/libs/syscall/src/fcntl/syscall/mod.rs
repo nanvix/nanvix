@@ -11,6 +11,7 @@ mod fallocate;
 mod fcntl;
 mod open;
 mod openat;
+mod record_lock;
 mod rename;
 mod renameat;
 mod unlinkat;
@@ -26,6 +27,10 @@ pub use self::{
     fcntl::fcntl,
     open::open,
     openat::openat,
+    record_lock::{
+        lockf,
+        record_lock,
+    },
     rename::rename,
     renameat::renameat,
     unlinkat::unlinkat,

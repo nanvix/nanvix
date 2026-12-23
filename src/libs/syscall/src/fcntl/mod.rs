@@ -25,7 +25,9 @@ cfg_if::cfg_if! {
             posix_fallocate,
             posix_fadvise,
             fcntl,
+            lockf,
             open,
+            record_lock,
         };
 
         pub mod bindings;

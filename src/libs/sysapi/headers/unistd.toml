@@ -320,6 +320,26 @@ path = "unistd::access_mode::R_OK"
 group = "abi"
 emit = false
 
+[[rust_constants]]
+path = "unistd::lockf_command::F_ULOCK"
+group = "abi"
+emit = false
+
+[[rust_constants]]
+path = "unistd::lockf_command::F_LOCK"
+group = "abi"
+emit = false
+
+[[rust_constants]]
+path = "unistd::lockf_command::F_TLOCK"
+group = "abi"
+emit = false
+
+[[rust_constants]]
+path = "unistd::lockf_command::F_TEST"
+group = "abi"
+emit = false
+
 # Alias dependency for _SC_PAGE_SIZE.
 [[rust_constants]]
 path = "unistd::sysconf_names::SC_PAGESIZE"
@@ -472,7 +492,14 @@ extern int unlinkat(int dirfd, const char *pathname, int flags);
 extern int isatty(int fd);
 extern ssize_t readlink(const char *path, char *buf, size_t bufsize);
 extern int getentropy(void *buffer, size_t length);
-extern int symlink(const char *target, const char *linkpath);'''
+extern int symlink(const char *target, const char *linkpath);
+
+/* lockf() commands. */
+#define F_ULOCK 0
+#define F_LOCK 1
+#define F_TLOCK 2
+#define F_TEST 3
+extern int lockf(int fd, int cmd, off_t len);'''
 
 [[raw_sections]]
 title = "Command-Line Option Parsing State"

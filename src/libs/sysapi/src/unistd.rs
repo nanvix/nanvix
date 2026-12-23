@@ -59,6 +59,20 @@ pub mod access_mode {
     pub const R_OK: c_int = 4;
 }
 
+/// Commands of `lockf()`.
+pub mod lockf_command {
+    use crate::ffi::c_int;
+
+    /// Unlock a section.
+    pub const F_ULOCK: c_int = 0;
+    /// Lock a section once no other process locks a byte of it.
+    pub const F_LOCK: c_int = 1;
+    /// Lock a section, or fail at once if another process locks a byte of it.
+    pub const F_TLOCK: c_int = 2;
+    /// Test whether another process locks a byte of a section.
+    pub const F_TEST: c_int = 3;
+}
+
 /// Path configuration names for `pathconf()` and `fpathconf()`.
 pub mod pathconf_names {
     use crate::ffi::c_int;
