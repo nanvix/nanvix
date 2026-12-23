@@ -30,6 +30,7 @@ use ::sys::error::{
 };
 use ::sysapi::{
     limits::{
+        AIO_LISTIO_MAX,
         AIO_MAX,
         DELAYTIMER_MAX,
         MQ_OPEN_MAX,
@@ -122,6 +123,9 @@ impl System {
             SysConfigName::MqOpenMax => Ok(MQ_OPEN_MAX.try_into()?),
             SysConfigName::MqPrioMax => Ok(MQ_PRIO_MAX.try_into()?),
             SysConfigName::AioMax => Ok(AIO_MAX.try_into()?),
+            SysConfigName::AioListioMax => Ok(AIO_LISTIO_MAX.try_into()?),
+            // Asynchronous I/O is supported (POSIX.1-2008 option value).
+            SysConfigName::AsynchronousIo => Ok(SysConfigValue::from(200809_i32)),
             // The soft limit on open files bounds the descriptors that the process may allocate.
             SysConfigName::OpenMax => {
                 let limits: rlimit = crate::sys::resource::getrlimit(RLIMIT_NOFILE)?;

@@ -37,6 +37,21 @@ pub const AIO_NOTCANCELED: c_int = 1;
 /// `aio_cancel()` found no operation in progress.
 pub const AIO_ALLDONE: c_int = 2;
 
+/// `lio_listio()` queues a read.
+pub const LIO_READ: c_int = 0;
+
+/// `lio_listio()` queues a write.
+pub const LIO_WRITE: c_int = 1;
+
+/// `lio_listio()` skips the control block.
+pub const LIO_NOP: c_int = 2;
+
+/// `lio_listio()` waits until the operations completed.
+pub const LIO_WAIT: c_int = 0;
+
+/// `lio_listio()` returns once the operations are queued.
+pub const LIO_NOWAIT: c_int = 1;
+
 //==================================================================================================
 // Structures
 //==================================================================================================

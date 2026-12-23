@@ -103,5 +103,11 @@ pub const _POSIX_AIO_MAX: usize = 1;
 /// Maximum number of asynchronous I/O operations that a process may have in progress.
 pub const AIO_MAX: usize = 64;
 
+/// Minimum number of asynchronous I/O operations that POSIX lets a list of `lio_listio()` hold.
+pub const _POSIX_AIO_LISTIO_MAX: usize = 2;
+
+/// Maximum number of asynchronous I/O operations that a list of `lio_listio()` may hold.
+pub const AIO_LISTIO_MAX: usize = AIO_MAX;
+
 /// Maximum number of timer expiration overruns.
 pub const DELAYTIMER_MAX: c_int = 0x7fffffff;

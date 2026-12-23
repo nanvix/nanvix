@@ -407,9 +407,14 @@ is the suite itself, staged as `/bin/prog` in its RAMFS image, which checks the 
 requests wrote. The suite also covers `aio_suspend()`, which returns at once for a request that is
 not in progress, times out with `EAGAIN`, and fails with `EINTR` once a handler ran; `aio_cancel()`,
 which cancels queued requests (`ECANCELED`), but not the request that the worker runs
-(`AIO_NOTCANCELED`); and `close()` and `dup2()` on descriptors with requests in progress, which
-cancel the queued ones, and wait until the worker completed the one that it runs, unless `dup2()`
-fails and leaves its target open, also as the target is at or above the soft limit on open files.
+(`AIO_NOTCANCELED`); `close()` and `dup2()` on descriptors with requests in progress, which cancel
+the queued ones, and wait until the worker completed the one that it runs, unless `dup2()` fails and
+leaves its target open, also as the target is at or above the soft limit on open files;
+`aio_fsync()`, which completes once the requests queued before it completed, and fails as one of
+them on its descriptor did; and `lio_listio()`, which waits for its requests with `LIO_WAIT` (and
+fails with `EIO` if one fails, or with `EINTR` once a handler ran), queues none of an invalid list
+(`EINVAL`), or of a list that does not fit in `AIO_MAX` (`EAGAIN`), as well as
+`_POSIX_ASYNCHRONOUS_IO` and `AIO_LISTIO_MAX`, which `sysconf()` reports.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges
