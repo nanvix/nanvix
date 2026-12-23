@@ -20,6 +20,7 @@ mod epoch;
 mod error;
 mod file;
 mod filesystem;
+mod name;
 mod readonly_file;
 mod storage;
 mod time;

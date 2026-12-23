@@ -165,6 +165,7 @@ int main(int argc, const char *argv[])
     test_renameat();  // requires open(), close() and unlink().
     test_renameat_subdir(); // subdir rename + replace-existing.
     test_non_ascii_names(); // requires open(), readdir(), rename(), mkdir(), unlink() and rmdir().
+    test_rejected_names();  // requires open(), statvfs(), rename(), mkdir(), unlink() and rmdir().
     test_unlinkat();   // requires open() and close().
     test_mkdirat();    // requires stat() and unlinkat().
     test_mkdir();      // requires stat() and unlinkat().
