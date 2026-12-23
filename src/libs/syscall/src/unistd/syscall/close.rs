@@ -43,6 +43,9 @@ pub fn close(fd: i32) -> Result<(), Error> {
     };
     let result: Result<(), Error> = match resolve_result(fd)? {
         Some(res) => {
+            // End the asynchronous I/O requests on the descriptor first, so that none reaches the
+            // file that a later `open()` gives the same descriptor.
+            crate::aio::end_requests(fd);
             let target: CloseTarget = close_target(fd, res);
             close_ipc(
                 target.fd,

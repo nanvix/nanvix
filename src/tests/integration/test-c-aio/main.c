@@ -4,13 +4,15 @@
  */
 
 /*
- * Tests POSIX asynchronous I/O: aio_read(), aio_write(), aio_error(), and aio_return(). A worker
- * thread of the C library runs the requests of a process one at a time, in the order in which they
- * were queued. The suite covers reads and writes at offsets, many requests in progress at once,
- * pipes and descriptors opened with O_APPEND, the errors that the calls report and those that end
- * requests, the AIO_MAX limit, a signal that targets the process while the worker waits, fork()
- * with requests in progress, and exec() with requests in progress, which must wait for them, also
- * for a read into a shared mapping of a file, which exec() must then write back.
+ * Tests POSIX asynchronous I/O: aio_read(), aio_write(), aio_error(), aio_return(), aio_suspend(),
+ * and aio_cancel(). A worker thread of the C library runs the requests of a process one at a time,
+ * in the order in which they were queued. The suite covers reads and writes at offsets, many
+ * requests in progress at once, pipes and descriptors opened with O_APPEND, the errors that the
+ * calls report and those that end requests, the AIO_MAX limit, a signal that targets the process
+ * while the worker waits, fork() with requests in progress, exec() with requests in progress, which
+ * must wait for them, also for a read into a shared mapping of a file, which exec() must then write
+ * back, waits for requests, their cancellation, and close() and dup2() on descriptors with requests
+ * in progress.
  *
  * The suite ELF is staged a second time in its RAMFS image as /bin/prog, which the exec() test
  * runs with argv[1] == "aio-exec" to check that the requests of the previous image completed.
@@ -30,6 +32,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -152,6 +155,39 @@ static void join_child(pid_t pid)
 static char exec_byte(int i)
 {
     return ((char)('a' + (i % 26)));
+}
+
+/* Returns the time of the monotonic clock, in milliseconds. */
+static long now_ms(void)
+{
+    struct timespec ts;
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (((long)ts.tv_sec * 1000L) + (ts.tv_nsec / 1000000L));
+}
+
+/* Writes a byte to the descriptor that `arg` points to, after SETTLE_MS. */
+static void *write_later(void *arg)
+{
+    sleep_ms(SETTLE_MS);
+    assert(write(*(const int *)arg, "d", 1) == 1);
+    return (NULL);
+}
+
+/* Sends SIGUSR1 to the thread that `arg` points to, after SETTLE_MS. */
+static void *signal_later(void *arg)
+{
+    sleep_ms(SETTLE_MS);
+    assert(pthread_kill(*(const pthread_t *)arg, SIGUSR1) == 0);
+    return (NULL);
+}
+
+/* Returns a descriptor number that is not open. */
+static int closed_fd(int fd)
+{
+    int closed = dup(fd);
+    assert(closed >= 0);
+    assert(close(closed) == 0);
+    return (closed);
 }
 
 //==================================================================================================
@@ -628,6 +664,224 @@ static void test_exec(void)
     fprintf(stderr, "passed\n");
 }
 
+/* Tests aio_suspend(). */
+static void test_suspend(void)
+{
+    fprintf(stderr, "testing aio_suspend() ... ");
+
+    // A read waits for data from a pipe. Null entries are ignored.
+    int fds[2];
+    assert(pipe(fds) == 0);
+    char byte = 0;
+    struct aiocb rd;
+    prepare(&rd, fds[0], &byte, 1, 0);
+    assert(aio_read(&rd) == 0);
+    const struct aiocb *list[] = {NULL, &rd, NULL};
+
+    // Invalid arguments: a negative length, a null list, and an invalid timeout.
+    struct timespec timeout = {0, 1000000000L};
+    errno = 0;
+    assert((aio_suspend(list, -1, NULL) == -1) && (errno == EINVAL));
+    errno = 0;
+    assert((aio_suspend(NULL, 1, NULL) == -1) && (errno == EINVAL));
+    errno = 0;
+    assert((aio_suspend(list, 3, &timeout) == -1) && (errno == EINVAL));
+
+    // A list without a request in progress returns at once.
+    assert(aio_suspend(list, 0, NULL) == 0);
+    assert(aio_suspend(list, 1, NULL) == 0);
+
+    // The timeout passes while the read waits.
+    timeout.tv_nsec = 0;
+    errno = 0;
+    assert((aio_suspend(list, 3, &timeout) == -1) && (errno == EAGAIN));
+    timeout.tv_nsec = SETTLE_MS * 1000000L;
+    long start = now_ms();
+    errno = 0;
+    assert((aio_suspend(list, 3, &timeout) == -1) && (errno == EAGAIN));
+    assert((now_ms() - start) >= SETTLE_MS);
+
+    // The handler of a caught signal interrupts the wait.
+    struct sigaction action, previous;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_signal;
+    assert(sigemptyset(&action.sa_mask) == 0);
+    assert(sigaction(SIGUSR1, &action, &previous) == 0);
+    caught = 0;
+    pthread_t self = pthread_self();
+    pthread_t helper;
+    assert(pthread_create(&helper, NULL, signal_later, &self) == 0);
+    errno = 0;
+    assert((aio_suspend(list, 3, NULL) == -1) && (errno == EINTR));
+    assert(caught && pthread_equal(handler_thread, self));
+    assert(pthread_join(helper, NULL) == 0);
+    assert(sigaction(SIGUSR1, &previous, NULL) == 0);
+    assert(aio_error(&rd) == EINPROGRESS);
+
+    // The read completes once data arrives, which ends the wait.
+    assert(pthread_create(&helper, NULL, write_later, &fds[1]) == 0);
+    assert(aio_suspend(list, 3, NULL) == 0);
+    assert(aio_error(&rd) == 0);
+    assert(pthread_join(helper, NULL) == 0);
+    assert(aio_return(&rd) == 1);
+    assert(byte == 'd');
+
+    // A request that completed, and a control block that describes no request, return at once.
+    struct aiocb none;
+    memset(&none, 0, sizeof(none));
+    const struct aiocb *done[] = {&none, &rd};
+    assert(aio_suspend(done, 1, NULL) == 0);
+    assert(aio_suspend(&done[1], 1, NULL) == 0);
+
+    assert(close(fds[0]) == 0);
+    assert(close(fds[1]) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests aio_cancel(). */
+static void test_cancel(void)
+{
+    fprintf(stderr, "testing aio_cancel() ... ");
+
+    // A read waits for data from a pipe, so the writes behind it stay queued.
+    int gate[2];
+    assert(pipe(gate) == 0);
+    char byte = 0;
+    struct aiocb rd;
+    prepare(&rd, gate[0], &byte, 1, 0);
+    assert(aio_read(&rd) == 0);
+    sleep_ms(SETTLE_MS);
+    int fd = create(FILE_PATH);
+    int other = dup(fd);
+    assert(other >= 0);
+    char data[] = "abcdef";
+    struct aiocb cbs[3], kept;
+    for (int i = 0; i < 3; i++) {
+        prepare(&cbs[i], fd, &data[2 * i], 2, 2 * i);
+        assert(aio_write(&cbs[i]) == 0);
+    }
+    prepare(&kept, other, data, 2, 10);
+    assert(aio_write(&kept) == 0);
+
+    // Errors: a descriptor that is not open, and a control block of another descriptor.
+    errno = 0;
+    assert((aio_cancel(closed_fd(fd), NULL) == -1) && (errno == EBADF));
+    errno = 0;
+    assert((aio_cancel(other, &cbs[0]) == -1) && (errno == EINVAL));
+    assert(aio_error(&cbs[0]) == EINPROGRESS);
+
+    // One queued request, and then the others on the descriptor, but not those on other ones.
+    assert(aio_cancel(fd, &cbs[1]) == AIO_CANCELED);
+    assert(aio_error(&cbs[1]) == ECANCELED);
+    assert(aio_return(&cbs[1]) == -1);
+    assert(aio_cancel(fd, &cbs[1]) == AIO_ALLDONE);
+    assert(aio_cancel(fd, NULL) == AIO_CANCELED);
+    assert(aio_cancel(fd, NULL) == AIO_ALLDONE);
+    for (int i = 0; i < 3; i += 2) {
+        assert(aio_error(&cbs[i]) == ECANCELED);
+        assert(aio_return(&cbs[i]) == -1);
+    }
+    assert(aio_error(&kept) == EINPROGRESS);
+
+    // The worker runs the read, which it cannot cancel.
+    assert(aio_cancel(gate[0], &rd) == AIO_NOTCANCELED);
+    assert(aio_cancel(gate[0], NULL) == AIO_NOTCANCELED);
+
+    // The requests that were not canceled complete once data arrives.
+    assert(write(gate[1], "c", 1) == 1);
+    expect_done(&rd, 1);
+    expect_done(&kept, 2);
+    assert(aio_cancel(gate[0], &rd) == AIO_ALLDONE);
+    const char expected[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'a', 'b'};
+    char buffer[16];
+    assert(pread(fd, buffer, sizeof(buffer), 0) == 12);
+    assert(memcmp(buffer, expected, 12) == 0);
+
+    assert(close(gate[0]) == 0);
+    assert(close(gate[1]) == 0);
+    assert(close(fd) == 0);
+    assert(close(other) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests close() and dup2() on descriptors with requests in progress. */
+static void test_close(void)
+{
+    fprintf(stderr, "testing close() with requests in progress ... ");
+
+    // A read waits for data from a pipe, so the writes behind it stay queued.
+    int gate[2];
+    assert(pipe(gate) == 0);
+    char byte = 0;
+    struct aiocb rd;
+    prepare(&rd, gate[0], &byte, 1, 0);
+    assert(aio_read(&rd) == 0);
+    sleep_ms(SETTLE_MS);
+    int fd = create(FILE_PATH);
+    int other = dup(fd);
+    assert(other >= 0);
+    int target = dup(fd);
+    assert(target >= 0);
+    char data[] = "data";
+    struct aiocb wr, kept, moved;
+    prepare(&wr, fd, data, 4, 0);
+    prepare(&kept, other, data, 4, 4);
+    prepare(&moved, target, data, 4, 8);
+    assert(aio_write(&wr) == 0);
+    assert(aio_write(&kept) == 0);
+    assert(aio_write(&moved) == 0);
+
+    // close() cancels the queued requests on its descriptor, but not those on other ones.
+    assert(close(fd) == 0);
+    assert(aio_error(&wr) == ECANCELED);
+    assert(aio_return(&wr) == -1);
+    assert(aio_error(&kept) == EINPROGRESS);
+
+    // dup2() cancels the queued requests on its target, unless it fails and leaves it open: its
+    // source is not open, or the target is at or above the soft limit on open files.
+    errno = 0;
+    assert((dup2(closed_fd(other), target) == -1) && (errno == EBADF));
+    assert(aio_error(&moved) == EINPROGRESS);
+    struct rlimit limits;
+    assert(getrlimit(RLIMIT_NOFILE, &limits) == 0);
+    const struct rlimit lowered = {.rlim_cur = (rlim_t)target, .rlim_max = limits.rlim_max};
+    assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
+    errno = 0;
+    assert((dup2(other, target) == -1) && (errno == EBADF));
+    assert(setrlimit(RLIMIT_NOFILE, &limits) == 0);
+    assert(aio_error(&moved) == EINPROGRESS);
+    assert(dup2(other, target) == target);
+    assert(aio_error(&moved) == ECANCELED);
+    assert(aio_return(&moved) == -1);
+
+    // close() waits until the worker completed the read, which it runs on the descriptor.
+    assert(aio_cancel(gate[0], &rd) == AIO_NOTCANCELED);
+    pthread_t helper;
+    assert(pthread_create(&helper, NULL, write_later, &gate[1]) == 0);
+    assert(close(gate[0]) == 0);
+    assert(aio_error(&rd) == 0);
+    assert(pthread_join(helper, NULL) == 0);
+    assert(aio_return(&rd) == 1);
+    assert(byte == 'd');
+
+    // Only the request that was not canceled wrote to the file.
+    expect_done(&kept, 4);
+    const char expected[8] = {0, 0, 0, 0, 'd', 'a', 't', 'a'};
+    char buffer[16];
+    assert(pread(other, buffer, sizeof(buffer), 0) == 8);
+    assert(memcmp(buffer, expected, 8) == 0);
+
+    assert(close(gate[1]) == 0);
+    assert(close(other) == 0);
+    assert(close(target) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
 /*
  * Checks, in the image that exec() started, that the requests of the previous image completed, and
  * that this image runs requests. Returns zero on success, and a distinct non-zero code otherwise.
@@ -712,6 +966,9 @@ int main(int argc, char *argv[])
     test_signals();
     test_fork();
     test_exec();
+    test_suspend();
+    test_cancel();
+    test_close();
 
     return (0);
 }
