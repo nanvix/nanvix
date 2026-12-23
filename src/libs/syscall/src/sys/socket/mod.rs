@@ -103,9 +103,15 @@ pub use ::sysapi::{
     },
 };
 
-pub use self::address::{
-    SocketAddress,
-    SocketAddressError,
+pub use self::{
+    address::{
+        SocketAddress,
+        SocketAddressError,
+    },
+    option::{
+        SocketOption,
+        SocketOptionValue,
+    },
 };
 
 cfg_if::cfg_if! {
@@ -121,6 +127,7 @@ cfg_if::cfg_if! {
 mod address;
 pub mod family;
 pub mod message;
+mod option;
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "syscall")] {

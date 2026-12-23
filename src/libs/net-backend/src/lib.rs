@@ -13,6 +13,7 @@ pub mod io;
 pub(crate) mod platform;
 pub mod query;
 pub mod socket;
+pub mod sockopt;
 pub mod table;
 mod types;
 

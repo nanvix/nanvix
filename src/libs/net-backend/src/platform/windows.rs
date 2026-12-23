@@ -435,6 +435,9 @@ unsafe fn nonblocking(socket: RawSocket) -> RawSocket {
     INVALID_SOCKET
 }
 
+/// Level of the options that apply to sockets of every protocol.
+pub(crate) const SOL_SOCKET: libc::c_int = winsock::SOL_SOCKET;
+
 /// Option of the socket level that reports and clears the pending error of a socket.
 pub(crate) const SO_ERROR: libc::c_int = 0x1007;
 
@@ -450,16 +453,71 @@ pub(crate) fn raw_at_mark(_fd: RawSocket) -> bool {
     false
 }
 
-/// Raw operation to read the integer option `name` of the socket level into `value`. Returns 0 on
-/// success and `SOCKET_ERROR` (-1) on failure, with the error retrievable via `WSAGetLastError`.
+/// Raw operation to read the option `name` of the protocol level `level` into the `len` bytes at
+/// `value`, which it updates to the size of the value. Returns 0 on success and `SOCKET_ERROR` (-1)
+/// on failure, with the error retrievable via `WSAGetLastError`.
 #[inline]
-pub(crate) unsafe fn raw_socket_option(
+pub(crate) unsafe fn raw_getsockopt(
     fd: RawSocket,
+    level: libc::c_int,
     name: libc::c_int,
-    value: &mut libc::c_int,
+    value: *mut libc::c_void,
+    len: &mut SocklenT,
 ) -> libc::c_int {
-    let mut len: SocklenT = size_of::<libc::c_int>() as SocklenT;
-    libc::getsockopt(fd, winsock::SOL_SOCKET, name, (value as *mut libc::c_int).cast(), &mut len)
+    libc::getsockopt(fd, level, name, value.cast(), len)
+}
+
+/// Raw operation to set the option `name` of the protocol level `level` to the `len` bytes at
+/// `value`. Returns 0 on success and `SOCKET_ERROR` (-1) on failure, with the error retrievable via
+/// `WSAGetLastError`.
+#[inline]
+pub(crate) unsafe fn raw_setsockopt(
+    fd: RawSocket,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: *const libc::c_void,
+    len: SocklenT,
+) -> libc::c_int {
+    libc::setsockopt(fd, level, name, value.cast(), len)
+}
+
+//==================================================================================================
+// Socket Options
+//==================================================================================================
+
+use ::syscall::sys::socket::{
+    SocketOption,
+    SocketOptionValue,
+};
+
+/// Structure of the value of the host option `SO_LINGER`, whose members are `u_short`s.
+pub(crate) type RawLinger = winsock::LINGER;
+
+/// Returns the level and the name of the host option that implements `option`, or `None` if the
+/// host does not apply it: Windows does not apply `SO_REUSEADDR`, which lets a socket bind a port
+/// that another socket uses, while Windows reuses the addresses of closed connections anyway.
+pub(crate) fn host_option(option: SocketOption) -> Option<(libc::c_int, libc::c_int)> {
+    match option {
+        SocketOption::Broadcast => Some((SOL_SOCKET, winsock::SO_BROADCAST)),
+        SocketOption::Error => Some((SOL_SOCKET, SO_ERROR)),
+        SocketOption::KeepAlive => Some((SOL_SOCKET, winsock::SO_KEEPALIVE)),
+        SocketOption::Linger => Some((SOL_SOCKET, winsock::SO_LINGER)),
+        SocketOption::NoDelay => Some((IPPROTO_TCP, winsock::TCP_NODELAY)),
+        SocketOption::ReceiveBuffer => Some((SOL_SOCKET, winsock::SO_RCVBUF)),
+        SocketOption::ReuseAddress => None,
+        SocketOption::SendBuffer => Some((SOL_SOCKET, winsock::SO_SNDBUF)),
+        SocketOption::Type => Some((SOL_SOCKET, SO_TYPE)),
+        SocketOption::V6Only => Some((winsock::IPPROTO_IPV6, winsock::IPV6_V6ONLY)),
+    }
+}
+
+/// Returns the host structure of the `SO_LINGER` value `[l_onoff, l_linger]`, or `None` if the host
+/// cannot represent it.
+pub(crate) fn raw_linger([on, seconds]: SocketOptionValue) -> Option<RawLinger> {
+    Some(winsock::LINGER {
+        l_onoff: u16::try_from(on).ok()?,
+        l_linger: u16::try_from(seconds).ok()?,
+    })
 }
 
 //==================================================================================================
@@ -531,6 +589,28 @@ pub(crate) mod winsock {
 
     /// Level of the options that apply to sockets of every protocol.
     pub const SOL_SOCKET: c_int = 0xffff;
+
+    // Options of the socket level.
+    pub const SO_KEEPALIVE: c_int = 0x0008;
+    pub const SO_BROADCAST: c_int = 0x0020;
+    pub const SO_LINGER: c_int = 0x0080;
+    pub const SO_SNDBUF: c_int = 0x1001;
+    pub const SO_RCVBUF: c_int = 0x1002;
+
+    /// Option of the TCP level that sends small segments at once.
+    pub const TCP_NODELAY: c_int = 0x0001;
+
+    /// Level of the IPv6 options, and its option that restricts a socket to IPv6.
+    pub const IPPROTO_IPV6: c_int = 41;
+    pub const IPV6_V6ONLY: c_int = 27;
+
+    /// Value of the `SO_LINGER` option.
+    #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
+    pub struct LINGER {
+        pub l_onoff: u16,
+        pub l_linger: u16,
+    }
 
     /// Socket descriptor used by `WSAPoll()`.
     #[repr(C)]

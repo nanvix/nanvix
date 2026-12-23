@@ -135,6 +135,8 @@ pub mod sockopt_ipv6 {
 
     /// bool: receive hop limit w/dgram
     pub const IPV6_RECVHOPLIMIT: c_int = 37;
+    /// bool: communicate over IPv6 only, without IPv4-mapped addresses
+    pub const IPV6_V6ONLY: c_int = 27;
 }
 
 /// Socket creation flags to be used with `socket()`, `socketpair()`, and `accept4()`.
