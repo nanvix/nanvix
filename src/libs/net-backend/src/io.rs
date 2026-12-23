@@ -58,8 +58,9 @@ impl NetBackend {
     ///
     /// Returns the number of bytes sent. As a blocking send does, waits until all of them are
     /// sent, unless `wait` is `None`, which sends what fits at once and fails with a would-block
-    /// error if nothing does, or until `wait` is cancelled, which fails the call with `ECANCELED`
-    /// (see [`crate::cancel`]). An error after some bytes were sent returns the count sent so far.
+    /// error if nothing does, or until `wait` is cancelled, which fails the call with `ECANCELED`,
+    /// or its timeout expires, which fails it with `EAGAIN` (see [`crate::cancel`]). An error after
+    /// some bytes were sent returns the count sent so far.
     pub fn send(
         &self,
         sockfd: i32,
@@ -104,8 +105,9 @@ impl NetBackend {
     ///
     /// Returns the number of bytes received. As a blocking receive does, waits until data arrives,
     /// unless `wait` is `None`, which fails the call with a would-block error, or until `wait` is
-    /// cancelled, which fails it with `ECANCELED` (see [`crate::cancel`]). The message flags behave
-    /// as on Linux, but `MSG_PEEK` with `MSG_WAITALL` fails, as on Windows.
+    /// cancelled, which fails it with `ECANCELED`, or its timeout expires, which fails it with
+    /// `EAGAIN` (see [`crate::cancel`]). The message flags behave as on Linux, but `MSG_PEEK` with
+    /// `MSG_WAITALL` fails, as on Windows.
     pub fn recv(
         &self,
         sockfd: i32,

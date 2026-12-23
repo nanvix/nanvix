@@ -25,6 +25,11 @@
 //! first waits on it, so that the sockets whose calls never wait need none. The waits also check
 //! the cancellation every second, and whenever a signal interrupts them, so that they end even if
 //! its latch could not be set.
+//!
+//! A cancellation can also bound the waits of its calls with a timeout (see
+//! [`Cancellation::set_timeout`]), as a socket timeout does on the host: once it expires, the waits
+//! end, and the calls fail with `EAGAIN`. Only the waits end, so a call that times out consumed
+//! nothing, or returns what it moved before it waited.
 
 //==================================================================================================
 // Imports
@@ -54,7 +59,10 @@ use ::std::{
         MutexGuard,
         PoisonError,
     },
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 use ::sys::error::{
     errno_to_error_code,
@@ -73,9 +81,9 @@ const MIN_RETRY_DELAY: Duration = Duration::from_millis(1);
 /// readiness but the call still cannot complete.
 const MAX_RETRY_DELAY: Duration = Duration::from_millis(50);
 
-/// Longest time, in milliseconds, that a wait goes without checking its cancellation, in case the
-/// latch of the cancellation could not be set.
-const CHECK_INTERVAL: libc::c_int = 1000;
+/// Longest time that a wait goes without checking its cancellation, in case the latch of the
+/// cancellation could not be set.
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 //==================================================================================================
 // Cancellation
@@ -93,6 +101,8 @@ struct State {
     cancelled: bool,
     /// Whether a call that uses the cancellation committed to its result.
     committed: bool,
+    /// Time after which the waits end, if any (see [`Cancellation::set_timeout`]).
+    deadline: Option<Instant>,
     /// Latch that the waits poll, once a call waited.
     latch: Option<Latch>,
 }
@@ -104,9 +114,22 @@ impl Cancellation {
             state: Mutex::new(State {
                 cancelled: false,
                 committed: false,
+                deadline: None,
                 latch: None,
             }),
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Bounds the waits of the calls that use the cancellation with `timeout`, from now on: once it
+    /// expires, the waits end, and the calls fail with `EAGAIN`, unless `timeout` is `None`, which
+    /// lets them wait for as long as they need. The attempts of the calls are not bounded, so a call
+    /// that times out consumed nothing, or returns what it moved before it waited.
+    ///
+    pub fn set_timeout(&self, timeout: Option<Duration>) {
+        self.state().deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
     }
 
     ///
@@ -174,11 +197,13 @@ impl Cancellation {
     /// # Description
     ///
     /// Waits until the socket `sockfd` reports one of the platform poll `events`, or an error or
-    /// hang-up, after sleeping for `delay` first, unless the cancellation ends the wait.
+    /// hang-up, after sleeping for `delay` first, unless the cancellation ends the wait, or its
+    /// timeout expires (see [`Cancellation::set_timeout`]).
     ///
     /// # Errors
     ///
     /// - [`ErrorCode::OperationCanceled`]: the cancellation was cancelled.
+    /// - [`ErrorCode::TryAgain`]: the timeout of the cancellation expired.
     /// - Any error of `poll()`, or of the creation of the latch.
     ///
     pub(crate) fn wait(
@@ -189,8 +214,7 @@ impl Cancellation {
     ) -> Result<(), NetError> {
         let latch: RawSocket = self.latch()?;
         if !delay.is_zero() {
-            let timeout: libc::c_int =
-                libc::c_int::try_from(delay.as_millis()).unwrap_or(libc::c_int::MAX);
+            let timeout: libc::c_int = self.poll_timeout(delay)?;
             if poll(&mut [poll_fd(latch, PLATFORM_POLLIN)], timeout)? > 0 {
                 return Err(cancelled());
             }
@@ -199,7 +223,11 @@ impl Cancellation {
             poll_fd(i32_to_raw(sockfd), events),
             poll_fd(latch, PLATFORM_POLLIN),
         ];
-        while poll(&mut fds, CHECK_INTERVAL)? == 0 {
+        loop {
+            let timeout: libc::c_int = self.poll_timeout(CHECK_INTERVAL)?;
+            if poll(&mut fds, timeout)? > 0 {
+                break;
+            }
             self.check()?;
         }
         if fds[1].revents != 0 {
@@ -236,6 +264,23 @@ impl Cancellation {
             latch => latch.insert(Latch::new()?),
         };
         Ok(latch.0)
+    }
+
+    /// Returns for how long, in milliseconds, a wait polls before it checks the cancellation again:
+    /// `longest`, or less if the timeout of the cancellation expires before. Fails with `EAGAIN` if
+    /// it expired.
+    fn poll_timeout(&self, longest: Duration) -> Result<libc::c_int, NetError> {
+        let timeout: Duration = match self.state().deadline {
+            None => longest,
+            Some(deadline) => match deadline.saturating_duration_since(Instant::now()) {
+                remaining if remaining.is_zero() => {
+                    return Err(NetError::Errno(ErrorCode::TryAgain));
+                },
+                remaining => remaining.min(longest),
+            },
+        };
+        // Rounding up keeps the wait from ending before the timeout expires.
+        Ok(libc::c_int::try_from(timeout.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX))
     }
 
     /// Locks the state of the cancellation.
@@ -326,6 +371,8 @@ impl Drop for Latch {
 /// # Errors
 ///
 /// - [`ErrorCode::OperationCanceled`]: `wait` was cancelled, before the call completed.
+/// - [`ErrorCode::TryAgain`]: the timeout of `wait` expired before the call could complete (see
+///   [`Cancellation::set_timeout`]).
 /// - Any error of `call`, or of the wait.
 ///
 pub(crate) fn block<R>(
