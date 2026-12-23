@@ -181,6 +181,11 @@ fn finish_thread() {
     // one of these threads. The mask is not restored, because the thread terminates.
     let _mask: Result<SigSet, Error> = block_signals();
 
+    // The process exits with its last thread, which unmaps the shared mappings of files, so their
+    // changes are written back first, unless a handler that interrupted a holder of the heap or the
+    // request state exits the thread (see `sync_shared_mappings_at_exit()`).
+    crate::sys::mman::sync_shared_mappings_at_exit();
+
     // Release the stacks of detached threads that finished before, so that they do not pile up.
     threads::reap();
 

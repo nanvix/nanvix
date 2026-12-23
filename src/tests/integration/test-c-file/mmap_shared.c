@@ -10,6 +10,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -183,6 +184,38 @@ static void test_mprotect(void)
     assert(munmap(map, FILE_PAGES_LEN) == 0);
 }
 
+// Tests that the changes of a shared mapping reach the file when the process exits.
+static void test_exit(void)
+{
+    pid_t pid = fork();
+    assert(pid != -1);
+    if (pid == 0) {
+        map_file(PROT_READ | PROT_WRITE, O_RDWR)[PAGE_LEN + 1] = 'h';
+        exit(0);
+    }
+
+    wait_child(pid);
+    expected[PAGE_LEN + 1] = 'h';
+    check_file();
+}
+
+// Tests that the changes of a shared mapping reach the file when the process exits with its last
+// thread, which calls pthread_exit().
+static void test_thread_exit(void)
+{
+    pid_t pid = fork();
+    assert(pid != -1);
+    if (pid == 0) {
+        map_file(PROT_READ | PROT_WRITE, O_RDWR)[PAGE_LEN + 2] = 'n';
+        pthread_exit(NULL);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    expected[PAGE_LEN + 2] = 'n';
+    check_file();
+}
+
 // Tests that the parent and the child of fork() each write back the bytes that they change in a
 // shared mapping, and that the child does not write back those that the parent changed.
 static void test_fork(void)
@@ -229,6 +262,8 @@ void test_mmap_shared(void)
     test_msync();
     test_munmap();
     test_mprotect();
+    test_exit();
+    test_thread_exit();
     test_fork();
     assert(unlink(FILE_NAME) == 0);
 

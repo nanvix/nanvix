@@ -30,7 +30,11 @@ cfg_if::cfg_if! {
     if #[cfg(feature = "syscall")] {
         mod syscalls;
         pub use self::syscalls::{
-            file::mmap_file,
+            file::{
+                mmap_file,
+                sync_shared_mappings,
+                sync_shared_mappings_at_exit,
+            },
             madvise::madvise,
             mlock::mlock,
             mmap::{

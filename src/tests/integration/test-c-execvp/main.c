@@ -37,6 +37,12 @@
  *                    implementation default path and still runs /bin/prog.
  *   NOTFOUND-OK      execvp() of a name absent from PATH returns -1 with
  *                    errno == ENOENT.
+ *   MMAP-DATA-OK     A child that changes a shared mapping of a file and
+ *                    replaces its image without msync() leaves the change in
+ *                    the file: exec writes the mapping back.
+ *   MMAP-PROG-OK     A child that corrupts the ELF magic of /bin/prog in the
+ *                    file, and restores it through a shared mapping, still
+ *                    runs it: exec writes back before it reads the program.
  *
  * Pass/fail (standalone): guest stdout is discarded, so the propagated exit code
  * is authoritative -- main() returns 0 on success and non-zero on the first
@@ -44,8 +50,10 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -65,6 +73,14 @@
 #define CHILD_EXIT_CODE 42
 /* Exit code a child reports if execvp() returned at all (i.e. it failed). */
 #define EXEC_FAILED_CODE 127
+/* File that a child changes through a shared mapping before it replaces its image. */
+#define DATA_NAME "execvp-mmap.tmp"
+/* Bytes that the data file holds when it is created, and their number. */
+#define DATA_BYTES "abcd"
+#define DATA_LEN 4
+/* Offset of the byte that a child changes through a shared mapping: in the data file, and in the
+   ELF magic ("\177ELF") of the target. */
+#define PATCH_OFFSET 1
 
 //==================================================================================================
 // Standalone Functions
@@ -111,6 +127,63 @@ static int expect_exec_ok(const char *file)
         return (-1);
     }
     return (0);
+}
+
+/*
+ * Forks a child that writes `old` at PATCH_OFFSET of the file at `path`, unless
+ * it is zero, changes that byte to `byte` through a shared mapping of the file,
+ * and then execv()s /bin/prog without synchronizing the mapping, so that only
+ * exec can write the change back. Returns 0 only if the child exited with
+ * CHILD_EXIT_CODE, i.e. if /bin/prog ran, and -1 otherwise.
+ */
+static int expect_exec_after_change(const char *path, char old, char byte)
+{
+    pid_t pid = fork();
+    if (pid < 0) {
+        return (-1);
+    }
+
+    if (pid == 0) {
+        int fd = open(path, O_RDWR);
+        if (fd < 0) {
+            _exit(EXEC_FAILED_CODE);
+        }
+        if (old != 0 && pwrite(fd, &old, 1, PATCH_OFFSET) != 1) {
+            _exit(EXEC_FAILED_CODE);
+        }
+        char *map = mmap(NULL, DATA_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED) {
+            _exit(EXEC_FAILED_CODE);
+        }
+        map[PATCH_OFFSET] = byte;
+        char *const cargv[] = {(char *)TARGET_NAME, (char *)CHILD_MARKER, NULL};
+        (void)execv(TARGET_PATH, cargv);
+        _exit(EXEC_FAILED_CODE);
+    }
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) {
+        return (-1);
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != CHILD_EXIT_CODE) {
+        return (-1);
+    }
+    return (0);
+}
+
+/* Returns the byte at PATCH_OFFSET of the file at `path`, or -1 on failure. */
+static int read_patched_byte(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return (-1);
+    }
+    unsigned char byte = 0;
+    ssize_t count = pread(fd, &byte, 1, PATCH_OFFSET);
+    if (close(fd) != 0 || count != 1) {
+        return (-1);
+    }
+    return (byte);
 }
 
 int main(int argc, char *argv[])
@@ -187,6 +260,30 @@ int main(int argc, char *argv[])
         return (1);
     }
     emit("NOTFOUND-OK\n");
+
+    /* 6. The changes that a child makes to a shared mapping of a file, and does
+          not synchronize, reach the file when it replaces its image. */
+    int fd = open(DATA_NAME, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || write(fd, DATA_BYTES, DATA_LEN) != DATA_LEN || close(fd) != 0) {
+        emit("MMAP-SETUP-FAILED\n");
+        return (1);
+    }
+    if (expect_exec_after_change(DATA_NAME, 0, 'Z') != 0 || read_patched_byte(DATA_NAME) != 'Z') {
+        emit("MMAP-DATA-FAILED\n");
+        return (1);
+    }
+    (void)unlink(DATA_NAME);
+    emit("MMAP-DATA-OK\n");
+
+    /* 7. They reach the file before exec reads the program: a child that breaks
+          the ELF magic of /bin/prog in the file, and restores it through a
+          shared mapping only, still runs it. */
+    if (expect_exec_after_change(TARGET_PATH, 'X', 'E') != 0 ||
+        read_patched_byte(TARGET_PATH) != 'E') {
+        emit("MMAP-PROG-FAILED\n");
+        return (1);
+    }
+    emit("MMAP-PROG-OK\n");
 
     emit("ok\n");
     return (0);

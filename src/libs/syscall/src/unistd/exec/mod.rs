@@ -271,6 +271,11 @@ pub fn do_execv(path: &str, argv: &[&str], envp: &[&str]) -> Error {
         }
     }
 
+    // The shared mappings of files are unmapped when the image is replaced, so their changes are
+    // written back first, before the executable, which may be one of their files, is read. A signal
+    // handler that changes a mapping after that, before the image is replaced, loses its changes.
+    crate::sys::mman::sync_shared_mappings();
+
     // Map the target executable into this address space.
     let (elf_base, elf_len, map_len): (VirtualAddress, usize, usize) = match map_executable(path) {
         Ok(image) => image,

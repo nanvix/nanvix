@@ -53,6 +53,9 @@ use ::syslog::trace_libcall;
 #[trace_libcall]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _exit(status: c_int) -> ! {
+    // The shared mappings of files are unmapped as the process exits, so their changes are written
+    // back first.
+    crate::sys::mman::sync_shared_mappings_at_exit();
     match sys::kcall::pm::__kcall_exit(status) {
         Ok(_) => unreachable!("process termination should not successfully return"),
         Err(error) => panic!("failed to terminate process (error={error:?})"),
