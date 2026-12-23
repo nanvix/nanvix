@@ -398,6 +398,7 @@ clean-posix-tests:
 	$(RM_CMD) $(POSIX_TEST_SIGNAL_EXEC_IMG)
 	$(RM_CMD) $(POSIX_TEST_RLIMIT_IMG)
 	$(RM_CMD) $(POSIX_TEST_AIO_IMG)
+	$(RM_CMD) $(POSIX_TEST_TIMER_IMG)
 	$(FORCE_RM_CMD) $(BINARIES_DIR)/posix-tests-ramfs-seed
 	$(FORCE_RM_CMD) $(foreach suite,$(POSIX_TEST_SOLIB_SUITES),$(BINARIES_DIR)/posix-tests-ramfs-$(suite)-seed)
 	$(FORCE_RM_CMD) $(POSIX_TEST_RUNPATH_SEED)
@@ -425,6 +426,7 @@ clean-posix-tests:
 	$(FORCE_RM_CMD) $(POSIX_TEST_SIGNAL_EXEC_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_RLIMIT_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_AIO_SEED)
+	$(FORCE_RM_CMD) $(POSIX_TEST_TIMER_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TESTS_OBJDIR)
 
 #---------------------------------------------------------------------------------------------------
@@ -1704,6 +1706,25 @@ $(POSIX_TEST_AIO_IMG): $(BINARIES_DIR)/$(POSIX_TEST_AIO_SUITE).$(EXEC_FORMAT) \
 		$(POSIX_TEST_AIO_SEED)/bin/prog
 	$(MKRAMFS) -o $@ $(POSIX_TEST_AIO_SEED)
 
+#---------------------------------------------------------------------------------------------------
+# timer-c: self re-exec fixture.
+#---------------------------------------------------------------------------------------------------
+#
+# test-c-timer checks that execv() replaces the image of a process that has SIGEV_THREAD timers: a
+# child execv()s /bin/prog, this suite ELF, which exits at once when argv[1] is "timer-exec-target".
+
+POSIX_TEST_TIMER_SUITE := test-c-timer
+POSIX_TEST_TIMER_SEED  := $(BINARIES_DIR)/posix-tests-ramfs-$(POSIX_TEST_TIMER_SUITE)-seed
+POSIX_TEST_TIMER_IMG   := $(BINARIES_DIR)/posix-tests-ramfs-$(POSIX_TEST_TIMER_SUITE).img
+
+$(POSIX_TEST_TIMER_IMG): $(BINARIES_DIR)/$(POSIX_TEST_TIMER_SUITE).$(EXEC_FORMAT) \
+		all-host-binaries-mkramfs
+	$(FORCE_RM_CMD) $(POSIX_TEST_TIMER_SEED)
+	@$(MKDIR_CMD) $(POSIX_TEST_TIMER_SEED)/bin
+	$(CP_CMD) $(BINARIES_DIR)/$(POSIX_TEST_TIMER_SUITE).$(EXEC_FORMAT) \
+		$(POSIX_TEST_TIMER_SEED)/bin/prog
+	$(MKRAMFS) -o $@ $(POSIX_TEST_TIMER_SEED)
+
 # The per-suite boot arguments that pair each suite with its RAMFS image
 # (`-ramfs <img>`) or enable host networking (`-allow-host-networking`) now live
 # in the nanvix-test harness configs (test/test-posix.toml and
@@ -1731,7 +1752,7 @@ POSIX_TEST_DLFCN_FIXTURE_IMGS := $(POSIX_TEST_SOLIB_IMGS) $(POSIX_TEST_RUNPATH_I
 # These images also use shared bin/ paths and must be rebuilt when the build configuration changes.
 $(POSIX_TEST_RAMFS_IMG) $(POSIX_TEST_DLFCN_FIXTURE_IMGS) $(POSIX_TEST_EXECVP_IMG) \
 		$(POSIX_TEST_EXEC_SIGNALS_IMG) $(POSIX_TEST_SIGNAL_EXEC_IMG) \
-		$(POSIX_TEST_RLIMIT_IMG) $(POSIX_TEST_AIO_IMG): $(BUILD_CONFIG_SENTINEL)
+		$(POSIX_TEST_RLIMIT_IMG) $(POSIX_TEST_AIO_IMG) $(POSIX_TEST_TIMER_IMG): $(BUILD_CONFIG_SENTINEL)
 
 .PHONY: all-posix-test-images
 all-posix-test-images: $(POSIX_TEST_INITRDS) \
@@ -1742,7 +1763,8 @@ all-posix-test-images: $(POSIX_TEST_INITRDS) \
 		$(POSIX_TEST_EXEC_SIGNALS_IMG) \
 		$(POSIX_TEST_SIGNAL_EXEC_IMG) \
 		$(POSIX_TEST_RLIMIT_IMG) \
-		$(POSIX_TEST_AIO_IMG)
+		$(POSIX_TEST_AIO_IMG) \
+		$(POSIX_TEST_TIMER_IMG)
 	@echo "All POSIX C test-suite images built."
 
 .PHONY: run-posix-tests
@@ -1773,7 +1795,7 @@ ifeq ($(filter $(TARGET),x86 x86_64),)
 run-posix-tests:
 	@echo "Skipping POSIX C test suites (no guest C toolchain for TARGET=$(TARGET))."
 else
-run-posix-tests: $(POSIX_HEADERS_CXX_STAMP) $(POSIX_TEST_INITRDS) $(if $(strip $(POSIX_TEST_RAMFS_SUITES)),$(POSIX_TEST_RAMFS_IMG)) $(POSIX_TEST_NETWORK_HOSTFS_MARKER) $(POSIX_TEST_DLFCN_FIXTURE_IMGS) $(POSIX_TEST_EXECVP_IMG) $(POSIX_TEST_EXEC_SIGNALS_IMG) $(POSIX_TEST_SIGNAL_EXEC_IMG) $(POSIX_TEST_RLIMIT_IMG) $(POSIX_TEST_AIO_IMG)
+run-posix-tests: $(POSIX_HEADERS_CXX_STAMP) $(POSIX_TEST_INITRDS) $(if $(strip $(POSIX_TEST_RAMFS_SUITES)),$(POSIX_TEST_RAMFS_IMG)) $(POSIX_TEST_NETWORK_HOSTFS_MARKER) $(POSIX_TEST_DLFCN_FIXTURE_IMGS) $(POSIX_TEST_EXECVP_IMG) $(POSIX_TEST_EXEC_SIGNALS_IMG) $(POSIX_TEST_SIGNAL_EXEC_IMG) $(POSIX_TEST_RLIMIT_IMG) $(POSIX_TEST_AIO_IMG) $(POSIX_TEST_TIMER_IMG)
 	@test -f $(NANVIX_TEST_BIN) || { echo "ERROR: $(NANVIX_TEST_BIN) missing; run './z build -- all' first."; exit 1; }
 	@test -f $(NANVIXD) || { echo "ERROR: $(NANVIXD) missing; run './z build -- all' first."; exit 1; }
 	@test -f $(KERNEL) || { echo "ERROR: $(KERNEL) missing; run './z build -- all' first."; exit 1; }

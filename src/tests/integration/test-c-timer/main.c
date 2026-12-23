@@ -25,6 +25,12 @@
 // Upper bound on the wait for a timer signal, so that a lost signal fails the test.
 #define SIGNAL_TIMEOUT_NS (5 * NANOSECONDS_PER_SECOND)
 
+// Path at which the suite ELF is staged a second time in its test ramfs, and the argv[1] sentinel
+// with which execv() starts it there: that image exits at once with its own status.
+#define TARGET_PATH "/bin/prog"
+#define EXEC_MARKER "timer-exec-target"
+#define EXEC_STATUS 42
+
 static volatile sig_atomic_t signal_count;
 static volatile sig_atomic_t last_signo;
 static volatile sig_atomic_t last_code;
@@ -33,6 +39,20 @@ static timer_t volatile overrun_timer;
 static volatile sig_atomic_t max_overrun;
 static atomic_int worker_ready;
 static atomic_int worker_done;
+
+// State of the function that the timers that call a function (SIGEV_THREAD) call.
+static pthread_t main_thread;
+static _Atomic(timer_t) overrun_thread_timer;
+static atomic_int thread_calls;
+static atomic_int thread_running;
+static atomic_int thread_overlaps;
+static atomic_int thread_on_main;
+static atomic_int thread_max_overrun;
+static atomic_int thread_delay_ms;
+static atomic_intptr_t thread_value;
+static atomic_int release_idle;
+static atomic_int idle_marks;
+static atomic_int hold_calls;
 
 static void handle_timer(int signo, siginfo_t *info, void *context)
 {
@@ -510,8 +530,308 @@ static void test_periodic_cpu_time_timer_overruns(void)
     assert(timer_delete(timer) == 0);
 }
 
-int main(void)
+// Records a call of a timer function, waiting while hold_calls is set, then for thread_delay_ms.
+static void count_call(union sigval value)
 {
+    if (atomic_fetch_add(&thread_running, 1) != 0) {
+        atomic_fetch_add(&thread_overlaps, 1);
+    }
+    if (pthread_equal(pthread_self(), main_thread)) {
+        atomic_store(&thread_on_main, 1);
+    }
+    atomic_store(&thread_value, (intptr_t)value.sival_ptr);
+    timer_t overrun_timer = atomic_load(&overrun_thread_timer);
+    if (overrun_timer != NULL) {
+        int overrun = timer_getoverrun(overrun_timer);
+        if (overrun > atomic_load(&thread_max_overrun)) {
+            atomic_store(&thread_max_overrun, overrun);
+        }
+    }
+    while (atomic_load(&hold_calls)) {
+        delay_ms(1);
+    }
+    int delay = atomic_load(&thread_delay_ms);
+    if (delay > 0) {
+        delay_ms(delay);
+    }
+    atomic_fetch_sub(&thread_running, 1);
+    atomic_fetch_add(&thread_calls, 1);
+}
+
+static timer_t create_thread_timer(void (*function)(union sigval), void *value,
+                                   pthread_attr_t *attributes)
+{
+    // Set only the members that SIGEV_THREAD uses, as a caller may: the others hold garbage.
+    struct sigevent event;
+    memset(&event, 0xa5, sizeof(event));
+    event.sigev_notify = SIGEV_THREAD;
+    event.sigev_notify_function = function;
+    event.sigev_notify_attributes = attributes;
+    event.sigev_value.sival_ptr = value;
+    timer_t timer = NULL;
+    assert(timer_create(CLOCK_MONOTONIC, &event, &timer) == 0);
+    assert(timer != NULL);
+    return (timer);
+}
+
+static void wait_for(atomic_int *counter, int expected)
+{
+    long long start = now_ns(CLOCK_MONOTONIC);
+    while (atomic_load(counter) < expected) {
+        assert(now_ns(CLOCK_MONOTONIC) - start < SIGNAL_TIMEOUT_NS);
+        delay_ms(10);
+    }
+}
+
+static void mark_idle(union sigval value)
+{
+    (void)value;
+    atomic_fetch_add(&idle_marks, 1);
+}
+
+static void wait_until_idle(void)
+{
+    // The helper runs the functions in turn: it ran those that it took once it runs a later one.
+    int marks = atomic_load(&idle_marks);
+    timer_t marker = create_thread_timer(mark_idle, NULL, NULL);
+    arm_timer(marker, 0, NANOSECONDS_PER_MILLISECOND, 0);
+    wait_for(&idle_marks, marks + 1);
+    assert(timer_delete(marker) == 0);
+}
+
+static void disarm_and_delete(timer_t timer)
+{
+    struct itimerspec disarm = {0};
+    assert(timer_settime(timer, 0, &disarm, NULL) == 0);
+    assert(timer_delete(timer) == 0);
+}
+
+static void test_thread_notification(void)
+{
+    // A timer calls its function with its value on another thread, and posts no signal. The
+    // attributes of that thread are accepted.
+    pthread_attr_t attributes;
+    assert(pthread_attr_init(&attributes) == 0);
+    timer_t timer = create_thread_timer(count_call, (void *)(intptr_t)42, &attributes);
+    assert(pthread_attr_destroy(&attributes) == 0);
+    int count = signal_count;
+    int calls = atomic_load(&thread_calls);
+    arm_timer(timer, 0, 50 * NANOSECONDS_PER_MILLISECOND, 0);
+    wait_for(&thread_calls, calls + 1);
+    assert(atomic_load(&thread_value) == 42);
+    delay_ms(200);
+    assert(atomic_load(&thread_calls) == calls + 1);
+
+    // A periodic timer calls its function on each expiration.
+    arm_timer(timer, 0, 20 * NANOSECONDS_PER_MILLISECOND, 20 * NANOSECONDS_PER_MILLISECOND);
+    wait_for(&thread_calls, calls + 4);
+    disarm_and_delete(timer);
+    wait_until_idle();
+    assert(signal_count == count);
+    assert(atomic_load(&thread_on_main) == 0);
+}
+
+static void test_thread_notification_overruns(void)
+{
+    // The functions run one at a time: the expirations of a periodic timer that elapse while its
+    // function runs count as overruns of the timer.
+    timer_t timer = create_thread_timer(count_call, NULL, NULL);
+    atomic_store(&overrun_thread_timer, timer);
+    atomic_store(&thread_max_overrun, -1);
+    atomic_store(&thread_delay_ms, 100);
+    int calls = atomic_load(&thread_calls);
+    arm_timer(timer, 0, 10 * NANOSECONDS_PER_MILLISECOND, 10 * NANOSECONDS_PER_MILLISECOND);
+    wait_for(&thread_calls, calls + 3);
+    atomic_store(&thread_delay_ms, 0);
+    disarm_and_delete(timer);
+    wait_until_idle();
+    atomic_store(&overrun_thread_timer, NULL);
+    assert(atomic_load(&thread_max_overrun) >= 5);
+    assert(atomic_load(&thread_overlaps) == 0);
+}
+
+static void test_thread_timer_delete(void)
+{
+    // Deleting a timer discards its notification, which waits while the function of another timer
+    // runs.
+    timer_t slow = create_thread_timer(count_call, NULL, NULL);
+    timer_t deleted = create_thread_timer(count_call, NULL, NULL);
+    atomic_store(&hold_calls, 1);
+    int calls = atomic_load(&thread_calls);
+    arm_timer(slow, 0, 10 * NANOSECONDS_PER_MILLISECOND, 0);
+    wait_for(&thread_running, 1);
+    arm_timer(deleted, 0, 10 * NANOSECONDS_PER_MILLISECOND, 0);
+    delay_ms(100);
+    assert(timer_delete(deleted) == 0);
+    atomic_store(&hold_calls, 0);
+    wait_until_idle();
+    assert(atomic_load(&thread_calls) == calls + 1);
+    assert(timer_delete(slow) == 0);
+}
+
+static void test_thread_timer_fork(void)
+{
+    // A child of fork() has no timers and no helper thread: its own timer starts one.
+    timer_t timer = create_thread_timer(count_call, NULL, NULL);
+    arm_timer(timer, 0, 20 * NANOSECONDS_PER_MILLISECOND, 20 * NANOSECONDS_PER_MILLISECOND);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        struct itimerspec setting;
+        if ((timer_gettime(timer, &setting) != -1) || (errno != EINVAL)) {
+            _exit(1);
+        }
+        int calls = atomic_load(&thread_calls);
+        timer_t own = create_thread_timer(count_call, NULL, NULL);
+        arm_timer(own, 0, 20 * NANOSECONDS_PER_MILLISECOND, 0);
+        wait_for(&thread_calls, calls + 1);
+        _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    disarm_and_delete(timer);
+    wait_until_idle();
+}
+
+static void *idle_thread(void *arg)
+{
+    (void)arg;
+    while (!atomic_load(&release_idle)) {
+        assert(sched_yield() == 0);
+    }
+    return (NULL);
+}
+
+// Function of a timer that unblocks SIGUSR1, which must not stay unblocked once it returns.
+static void unblock_call(union sigval value)
+{
+    sigset_t unblocked;
+    assert(sigemptyset(&unblocked) == 0);
+    assert(sigaddset(&unblocked, SIGUSR1) == 0);
+    assert(pthread_sigmask(SIG_UNBLOCK, &unblocked, NULL) == 0);
+    count_call(value);
+}
+
+// Function of a timer that ends the thread that runs it.
+static void exit_call(union sigval value)
+{
+    count_call(value);
+    pthread_exit(NULL);
+}
+
+static void test_thread_timer_keeps_signals_blocked(void)
+{
+    // The functions run with every signal blocked, even after one of them unblocked a signal: a
+    // signal that the other threads block stays pending.
+    sigset_t blocked;
+    sigset_t pending;
+    assert(sigemptyset(&blocked) == 0);
+    assert(sigaddset(&blocked, SIGUSR1) == 0);
+    assert(sigprocmask(SIG_BLOCK, &blocked, NULL) == 0);
+    timer_t timer = create_thread_timer(unblock_call, NULL, NULL);
+    int calls = atomic_load(&thread_calls);
+    arm_timer(timer, 0, 10 * NANOSECONDS_PER_MILLISECOND, 0);
+    wait_for(&thread_calls, calls + 1);
+    wait_until_idle();
+    int count = signal_count;
+    assert(kill(getpid(), SIGUSR1) == 0);
+    delay_ms(100);
+    assert(signal_count == count);
+    assert(sigpending(&pending) == 0);
+    assert(sigismember(&pending, SIGUSR1) == 1);
+    assert(sigprocmask(SIG_UNBLOCK, &blocked, NULL) == 0);
+    assert(signal_count == count + 1);
+    assert(timer_delete(timer) == 0);
+}
+
+static void test_thread_timer_function_exits(void)
+{
+    // A function that calls pthread_exit() ends only itself: the functions of the other timers
+    // still run.
+    timer_t exiting = create_thread_timer(exit_call, NULL, NULL);
+    timer_t periodic = create_thread_timer(count_call, NULL, NULL);
+    int calls = atomic_load(&thread_calls);
+    arm_timer(exiting, 0, 10 * NANOSECONDS_PER_MILLISECOND, 0);
+    wait_for(&thread_calls, calls + 1);
+    arm_timer(periodic, 0, 20 * NANOSECONDS_PER_MILLISECOND, 20 * NANOSECONDS_PER_MILLISECOND);
+    wait_for(&thread_calls, calls + 3);
+    disarm_and_delete(periodic);
+    assert(timer_delete(exiting) == 0);
+    wait_until_idle();
+}
+
+static void test_thread_timer_helper_finishes(void)
+{
+    // Once the last timer that calls a function is deleted, the helper thread finishes, so that it
+    // does not keep a process alive once its other threads exited.
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        int calls = atomic_load(&thread_calls);
+        timer_t timer = create_thread_timer(count_call, NULL, NULL);
+        arm_timer(timer, 0, 10 * NANOSECONDS_PER_MILLISECOND, 0);
+        wait_for(&thread_calls, calls + 1);
+        if (timer_delete(timer) != 0) {
+            _exit(1);
+        }
+        pthread_exit(NULL);
+    }
+    int status = 0;
+    pid_t reaped = 0;
+    long long start = now_ns(CLOCK_MONOTONIC);
+    while ((reaped = waitpid(child, &status, WNOHANG)) == 0) {
+        if (now_ns(CLOCK_MONOTONIC) - start >= SIGNAL_TIMEOUT_NS) {
+            // The helper kept the child alive.
+            assert(kill(child, SIGKILL) == 0);
+            reaped = waitpid(child, &status, 0);
+            break;
+        }
+        delay_ms(10);
+    }
+    assert(reaped == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void test_thread_timer_exec(void)
+{
+    // execv() stops the helper thread of the timers that call a function, which would keep the
+    // image of the process from being replaced, and starts it again if the image is not replaced.
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        char *argv[] = {"prog", EXEC_MARKER, NULL};
+        timer_t timer = create_thread_timer(count_call, NULL, NULL);
+        int calls = atomic_load(&thread_calls);
+        arm_timer(timer, 0, 20 * NANOSECONDS_PER_MILLISECOND, 20 * NANOSECONDS_PER_MILLISECOND);
+        wait_for(&thread_calls, calls + 1);
+
+        // A missing image, then another thread, keeps the image from being replaced.
+        pthread_t thread;
+        assert(pthread_create(&thread, NULL, idle_thread, NULL) == 0);
+        expect_error(execv("/bin/missing", argv), ENOENT);
+        expect_error(execv(TARGET_PATH, argv), EPERM);
+        calls = atomic_load(&thread_calls);
+        wait_for(&thread_calls, calls + 1);
+        atomic_store(&release_idle, 1);
+        assert(pthread_join(thread, NULL) == 0);
+
+        (void)execv(TARGET_PATH, argv);
+        _exit(1);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == EXEC_STATUS);
+}
+
+int main(int argc, char *argv[])
+{
+    // The image that execv() starts in test_thread_timer_exec() exits at once.
+    if ((argc > 1) && (strcmp(argv[1], EXEC_MARKER) == 0)) {
+        return (EXEC_STATUS);
+    }
+    main_thread = pthread_self();
+
     struct sigaction action = {0};
     action.sa_sigaction = handle_timer;
     action.sa_flags = SA_SIGINFO;
@@ -536,5 +856,13 @@ int main(void)
     test_cpu_time_clocks();
     test_cpu_time_timer();
     test_periodic_cpu_time_timer_overruns();
+    test_thread_notification();
+    test_thread_notification_overruns();
+    test_thread_timer_delete();
+    test_thread_timer_keeps_signals_blocked();
+    test_thread_timer_function_exits();
+    test_thread_timer_fork();
+    test_thread_timer_helper_finishes();
+    test_thread_timer_exec();
     return (0);
 }

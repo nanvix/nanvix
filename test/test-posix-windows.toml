@@ -560,6 +560,7 @@ build_modes = ["debug", "release"]
 executor = "terminal"
 name = "posix/test-c-timer"
 program = "./bin/test-c-timer.initrd"
+extra_nanvixd_args = "-ramfs ./bin/posix-tests-ramfs-test-c-timer.img"
 expected_exit_code = 0
 
 [[tests]]

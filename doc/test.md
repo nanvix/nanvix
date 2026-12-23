@@ -169,7 +169,13 @@ counts of a periodic timer whose signal stays blocked, two timers that share a b
 notifications are delivered, oldest first, once it is unblocked), sleep interruption, a sleep that
 `SIGTSTP` and `SIGCONT` timers with their default actions stop and continue without interrupting
 it, delivery to an unmasked sleeping thread while its masked sibling remains runnable, and exclusion
-of timers from `fork()`.
+of timers from `fork()`. Its `SIGEV_THREAD` cases check that timers call their functions with their
+values on another thread, one at a time with every signal blocked, posting no signal and counting
+the expirations meanwhile as overruns; that deleting a timer discards its waiting notification; that
+a function calling `pthread_exit()` does not stop the other timers; that a `fork()` child starts its
+own helper; that the helper finishes once the last timer is deleted, so a child exits after its main
+thread calls `pthread_exit()`; and that `execv()` fails with `EPERM` while another thread runs, and
+replaces the image otherwise (`posix-tests-ramfs-test-c-timer.img` stages the ELF as `/bin/prog`).
 The `posix/test-c-fork-locks` suite forks while another thread keeps a lock that a child needs busy:
 the thread changes the protection of a 4 MiB mapping back to back, or creates and joins threads with
 4 MiB stacks back to back. Each child must map a page, or create a thread and map a page, and exit,

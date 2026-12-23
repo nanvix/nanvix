@@ -7,8 +7,9 @@
 //! POSIX timers are kernel objects of the calling process. A timer ID (`timer_t`) carries the
 //! identifier that the kernel assigns to the timer, between one and `TIMER_MAX`, so it is never
 //! null. Timers measure `CLOCK_REALTIME`, `CLOCK_MONOTONIC`, or the CPU-time clock of the calling
-//! process, and they notify their expirations with a signal (`SIGEV_SIGNAL`) or not at all
-//! (`SIGEV_NONE`). A timer of the CPU-time clock expires once the threads of the process have
+//! process, and they notify their expirations with a signal (`SIGEV_SIGNAL`), by calling a function
+//! on a helper thread of the library (`SIGEV_THREAD`, see `crate::time::timer_thread`), or not at
+//! all (`SIGEV_NONE`). A timer of the CPU-time clock expires once the threads of the process have
 //! consumed its value of CPU time, which the kernel notices up to one scheduling quantum late, and
 //! which includes the time during which the host deschedules the virtual processor.
 //!
@@ -17,9 +18,12 @@
 // Imports
 //==================================================================================================
 
-use crate::time::cpu_clock::{
-    self,
-    CpuClock,
+use crate::time::{
+    cpu_clock::{
+        self,
+        CpuClock,
+    },
+    timer_thread,
 };
 use ::core::ptr;
 use ::sys::{
@@ -29,7 +33,6 @@ use ::sys::{
     },
     kcall::timer::{
         __kcall_timer_create,
-        __kcall_timer_delete,
         __kcall_timer_getoverrun,
         __kcall_timer_gettime,
         __kcall_timer_settime,
@@ -50,6 +53,7 @@ use ::sysapi::{
         sigval,
         SIGEV_NONE,
         SIGEV_SIGNAL,
+        SIGEV_THREAD,
     },
     sys_types::{
         clockid_t,
@@ -88,10 +92,11 @@ use ::sysapi::{
 ///
 /// # Errors
 ///
-/// - [`ErrorCode::TryAgain`] if the calling process already has `TIMER_MAX` timers.
+/// - [`ErrorCode::TryAgain`] if the calling process already has `TIMER_MAX` timers, or if `event`
+///   requests `SIGEV_THREAD` and the helper thread that calls the functions cannot be created.
 /// - [`ErrorCode::InvalidArgument`] if `clock_id` names an unknown clock, or if `event` requests
-///   another notification method than `SIGEV_NONE` and `SIGEV_SIGNAL` (`SIGEV_THREAD` is not
-///   supported), or an invalid signal.
+///   another notification method than `SIGEV_NONE`, `SIGEV_SIGNAL` and `SIGEV_THREAD`, an invalid
+///   signal, or `SIGEV_THREAD` without a function.
 /// - [`ErrorCode::OperationNotSupported`] if `clock_id` names the CPU-time clock of a thread, or
 ///   of another process.
 ///
@@ -99,8 +104,21 @@ pub fn timer_create(clock_id: clockid_t, event: Option<&sigevent>) -> Result<tim
     ::syslog::trace!("timer_create(): clock_id={clock_id:?}, has_event={}", event.is_some());
 
     let clock_id: clockid_t = kernel_clock(clock_id)?;
-    let event: Option<TimerEvent<sigval>> = event.map(to_timer_event).transpose()?;
-    let id: u32 = __kcall_timer_create(clock_id, event.as_ref())?;
+    let id: u32 = match event {
+        // Thread attributes are accepted but not applied: the function runs on the helper thread.
+        Some(event) if event.sigev_notify == SIGEV_THREAD => match event.sigev_notify_function {
+            Some(function) => timer_thread::create_timer(clock_id, function, event.sigev_value)?,
+            None => {
+                let reason: &str = "no notification function";
+                ::syslog::warn!("timer_create(): {reason}");
+                return Err(Error::new(ErrorCode::InvalidArgument, reason));
+            },
+        },
+        event => {
+            let event: Option<TimerEvent<sigval>> = event.map(to_timer_event).transpose()?;
+            __kcall_timer_create(clock_id, event.as_ref())?
+        },
+    };
     Ok(ptr::without_provenance_mut(id as usize))
 }
 
@@ -176,7 +194,8 @@ pub fn timer_gettime(timer: timer_t) -> Result<itimerspec, Error> {
 /// # Description
 ///
 /// Deletes a per-process timer. A signal that the timer posted and that is still pending stays
-/// pending.
+/// pending, but a notification of a timer that calls a function that awaits being taken is
+/// discarded, although the function may be running.
 ///
 /// # Parameters
 ///
@@ -193,7 +212,7 @@ pub fn timer_gettime(timer: timer_t) -> Result<itimerspec, Error> {
 pub fn timer_delete(timer: timer_t) -> Result<(), Error> {
     ::syslog::trace!("timer_delete(): timer={timer:?}");
 
-    __kcall_timer_delete(to_timer_id(timer)?)
+    timer_thread::delete_timer(to_timer_id(timer)?)
 }
 
 ///
@@ -263,8 +282,7 @@ fn to_timer_event(event: &sigevent) -> Result<TimerEvent<sigval>, Error> {
             signo: event.sigev_signo,
             value: event.sigev_value,
         }),
-        // `SIGEV_THREAD` is not supported: it needs a helper thread that waits for the signals of
-        // the timers and calls their notification functions.
+        // `timer_create()` hands `SIGEV_THREAD` notifications to the helper thread.
         notify => {
             let reason: &str = "unsupported notification method";
             ::syslog::warn!("timer_create(): {reason} (notify={notify:?})");
