@@ -239,7 +239,7 @@ fn address_messages(address: &SocketAddress) -> [(&'static str, Message, Address
         ("getsockname", GetSockNameResponse::build(tid, address), |payload| {
             GetSockNameResponse::from_bytes(payload).address()
         }),
-        ("recvfrom", ReceiveFromSocketResponse::build(tid, 4, address), |payload| {
+        ("recvfrom", ReceiveFromSocketResponse::build(tid, 4, address, false), |payload| {
             ReceiveFromSocketResponse::from_bytes(payload).address()
         }),
     ]
@@ -293,7 +293,7 @@ fn address_bearing_messages_keep_their_other_fields() {
         AcceptSocketResponse::from_bytes(payload_of(AcceptSocketResponse::build(tid, 8, &address)));
     assert_eq!({ accept.sockfd }, 8, "accept() should keep the descriptor");
     let recvfrom: ReceiveFromSocketResponse = ReceiveFromSocketResponse::from_bytes(payload_of(
-        ReceiveFromSocketResponse::build(tid, 1234, &address),
+        ReceiveFromSocketResponse::build(tid, 1234, &address, false),
     ));
     assert_eq!({ recvfrom.count }, 1234, "recvfrom() should keep the count");
 }

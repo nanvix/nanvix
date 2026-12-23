@@ -5,6 +5,7 @@
 // Imports
 //==================================================================================================
 
+use super::receive::Part;
 use crate::{
     sys::socket::message::{
         ReceiveSocketRequest,
@@ -80,13 +81,39 @@ pub unsafe fn recv_raw(
     // a single round trip.
     let recv_len: usize = cmp::min(ReceiveSocketResponse::MAX_DATA_SIZE, len);
 
+    // SAFETY: the caller guarantees that `buffer` is valid for writes of `len` bytes.
+    let received: Result<(usize, ()), Error> = unsafe {
+        super::receive::receive(tid, sockfd, buffer, len, flags, |part, rest, flags, continues| {
+            // `receive()` passes a part of the buffer, which is valid for writes of `rest` bytes.
+            recv_once(tid, sockfd, part, cmp::min(rest, recv_len), flags, continues)
+        })
+    };
+    received.map(|(count, ())| count)
+}
+
+/// Receives once on the networkd socket `sockfd` into the `recv_len` bytes at `buffer`, with
+/// `flags`, which do not let networkd wait, while the caller blocks signals, so that no signal
+/// interrupts the transfer: `continues` tells whether the receive continues an earlier one with
+/// `MSG_WAITALL` (see [`super::receive`]).
+///
+/// # Safety
+///
+/// `buffer` must be valid for writes of `recv_len` bytes until the call returns.
+unsafe fn recv_once(
+    tid: ThreadIdentifier,
+    sockfd: c_int,
+    buffer: *mut u8,
+    recv_len: usize,
+    flags: c_int,
+    continues: bool,
+) -> Result<Part<()>, Error> {
     // Build metadata-only request and send it via IPC message.
-    let mut request: Message = ReceiveSocketRequest::build(tid, sockfd, recv_len as u32, flags);
+    let mut request: Message =
+        ReceiveSocketRequest::build(tid, sockfd, recv_len as u32, flags, continues);
     let token: RequestToken = crate::rpc::send_request(&mut request)?;
 
     // Pull the payload via data chunk transfer directly into the user buffer.
-    // SAFETY: `recv_len` is at most `len`, and the caller guarantees that `buffer` is valid for
-    // writes of `len` bytes.
+    // SAFETY: the caller guarantees that `buffer` is valid for writes of `recv_len` bytes.
     let bytes_pulled: usize = unsafe {
         ::sys::kcall::ipc::__kcall_pull_tagged_raw(
             ProcessIdentifier::KERNEL,
@@ -133,7 +160,11 @@ pub unsafe fn recv_raw(
                         ));
                     }
 
-                    Ok(count)
+                    Ok(Part {
+                        count,
+                        more: response.more(),
+                        source: (),
+                    })
                 },
                 _ => Err(Error::new(ErrorCode::InvalidMessage, "unexpected message header")),
             },

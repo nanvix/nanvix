@@ -12,6 +12,7 @@ mod connect;
 mod getpeername;
 mod getsockname;
 mod listen;
+mod receive;
 mod recv;
 mod recvfrom;
 mod send;

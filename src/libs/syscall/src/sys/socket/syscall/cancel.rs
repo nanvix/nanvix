@@ -39,16 +39,19 @@ use ::sysapi::ffi::c_int;
 /// If a caught signal whose handler was installed without `SA_RESTART` interrupts the wait, cancels
 /// the call.
 ///
-/// Signals stay blocked from before the request is sent until the first receive of its response
-/// restores them atomically, so that a signal delivered in between interrupts that receive, which
-/// restarts if the handler was installed with `SA_RESTART`. A handler that runs between two
-/// receives of the wait ends it (see [`crate::rpc::recv_response_interruptible_after`]).
+/// Signals stay blocked from before the request is sent, or from when `signal_mask` blocked them,
+/// until the first receive of its response restores them atomically, so that a signal delivered in
+/// between interrupts that receive, which restarts if the handler was installed with `SA_RESTART`.
+/// A handler that runs between two receives of the wait ends it (see
+/// [`crate::rpc::recv_response_interruptible_after`]).
 ///
 /// # Parameters
 ///
 /// - `tid`: Thread identifier of the calling thread.
 /// - `sockfd`: networkd descriptor of the call, for diagnostics.
 /// - `request`: Request of the call.
+/// - `signal_mask`: Signals that an earlier step blocked, given only for a waiting poll, which
+///   consumes nothing: an interruption fails it even if it completed first.
 ///
 /// # Returns
 ///
@@ -59,9 +62,10 @@ pub(super) fn call(
     tid: ThreadIdentifier,
     sockfd: c_int,
     request: &mut Message,
+    signal_mask: Option<SignalMaskGuard>,
 ) -> Result<Message, Error> {
     // SAFETY: the call has no payload.
-    unsafe { call_pushing(tid, sockfd, request, None) }
+    unsafe { call_pushing(tid, sockfd, request, None, signal_mask) }
 }
 
 ///
@@ -99,12 +103,12 @@ pub(super) unsafe fn call_with_raw_payload(
     len: usize,
 ) -> Result<Message, Error> {
     // SAFETY: the caller guarantees that `buffer` is valid for reads of `len` bytes.
-    unsafe { call_pushing(tid, sockfd, request, Some((buffer, len))) }
+    unsafe { call_pushing(tid, sockfd, request, Some((buffer, len)), None) }
 }
 
 /// Sends `request`, followed by `payload`, the start and the length of the bytes to push, if any,
-/// with signals blocked, and receives the response of the call, which it cancels if a caught signal
-/// interrupts the wait (see [`call`]).
+/// with signals blocked, since `signal_mask` blocked them if given, and receives the response of
+/// the call, which it cancels if a caught signal interrupts the wait (see [`call`]).
 ///
 /// # Safety
 ///
@@ -114,9 +118,14 @@ unsafe fn call_pushing(
     sockfd: c_int,
     request: &mut Message,
     payload: Option<(*const u8, usize)>,
+    signal_mask: Option<SignalMaskGuard>,
 ) -> Result<Message, Error> {
-    let mut initial_epoch: Option<u32> = None;
-    let signal_mask: SignalMaskGuard = SignalMaskGuard::block_all_since(&mut initial_epoch)?;
+    let polls: bool = signal_mask.is_some();
+    let signal_mask: SignalMaskGuard = match signal_mask {
+        Some(signal_mask) => signal_mask,
+        None => SignalMaskGuard::block_all()?,
+    };
+    let mut initial_epoch: Option<u32> = Some(signal_mask.epoch());
     let token: RequestToken = crate::rpc::send_request(request)?;
     if let Some((buffer, len)) = payload {
         // SAFETY: the caller guarantees that `buffer` is valid for reads of `len` bytes.
@@ -135,7 +144,9 @@ unsafe fn call_pushing(
             if cancel(tid, sockfd, token.identifier())? {
                 return Err(error);
             }
-            crate::rpc::recv_response(&token)
+            let response: Message = crate::rpc::recv_response(&token)?;
+            // A poll consumed nothing, so the interruption fails it all the same.
+            (!polls).then_some(response).ok_or(error)
         },
         result => result,
     }

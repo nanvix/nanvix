@@ -29,6 +29,7 @@ use crate::{
         PLATFORM_POLLERR,
         PLATFORM_POLLHUP,
         PLATFORM_POLLIN,
+        PLATFORM_POLLMARK,
         PLATFORM_POLLNVAL,
         PLATFORM_POLLOUT,
         PLATFORM_POLLPRI,
@@ -94,7 +95,9 @@ use ::syscall::{
 impl NetBackend {
     /// Returns the events that can complete on `sockfd`: at once if `wait` is `None`, and otherwise
     /// once at least one of them can, unless `wait` is cancelled, before or during the call, which
-    /// fails it with `ECANCELED` (see [`crate::cancel`]).
+    /// fails it with `ECANCELED` (see [`crate::cancel`]). A poll that waits for urgent data waits
+    /// for the urgent mark, as receives do (see [`NetBackend::recv`]): on Windows, receives cross
+    /// the mark, and urgent data stays signaled until it is read, so waiting for it would spin.
     pub fn poll_socket(
         &self,
         sockfd: i32,
@@ -112,7 +115,10 @@ impl NetBackend {
             platform_events |= PLATFORM_POLLRDBAND;
         }
         if events & POLLPRI != 0 {
-            platform_events |= PLATFORM_POLLPRI;
+            platform_events |= match wait {
+                Some(_) => PLATFORM_POLLMARK,
+                None => PLATFORM_POLLPRI,
+            };
         }
         if events & POLLOUT != 0 {
             platform_events |= PLATFORM_POLLOUT;

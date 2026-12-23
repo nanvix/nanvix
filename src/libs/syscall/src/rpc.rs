@@ -65,6 +65,11 @@ impl SignalMaskGuard {
     pub(crate) const fn previous(&self) -> SigSet {
         self.previous
     }
+
+    /// Returns the epoch of caught signals when the signals were blocked.
+    pub(crate) const fn epoch(&self) -> u32 {
+        self.epoch
+    }
 }
 
 impl Drop for SignalMaskGuard {
@@ -155,7 +160,12 @@ pub(crate) fn send_request_with_token(
     ::sys::kcall::ipc::__kcall_send(request)
 }
 
-/// Receives the next response that matches `token`.
+/// Receives the next response that matches `token`, which no signal interrupts.
+///
+/// It is for responses that come without waiting for an event: answers to requests that the daemon
+/// handles at once, or that follow a completed transfer or a cancellation. Calls that can wait for
+/// an event wait in a way that a caught signal interrupts, and cancel the call: pipe and console
+/// I/O, `waitpid()`, `sem_wait()`, `mq_send()`, `mq_receive()`, and socket calls, receives too.
 pub(crate) fn recv_response(token: &RequestToken) -> Result<Message, Error> {
     loop {
         match recv_response_interruptible(token) {

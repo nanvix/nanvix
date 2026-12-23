@@ -578,6 +578,47 @@ fn recv_with_waitall_stops_at_the_urgent_mark() {
     backend.close(stream).expect("close the socket");
 }
 
+/// Tests that a `recv()` with `MSG_WAITALL` and `MSG_DONTWAIT` that stopped at the urgent mark
+/// tells the guest to receive no more, that one that continues another one stops there before
+/// receiving, as one that waits does, and that the next one goes on past the mark. Receives cross
+/// the mark on Windows.
+#[cfg(target_os = "linux")]
+#[test]
+fn recv_parts_with_waitall_stop_at_the_urgent_mark() {
+    use ::std::os::fd::AsRawFd;
+    use ::sysapi::netinet_in::message_flags::MSG_DONTWAIT;
+
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let (stream, mut peer): (i32, TcpStream) = connected_socket(&backend);
+    peer.write_all(b"ab").expect("write to the socket");
+    // SAFETY: the buffer holds the byte sent.
+    let sent: isize =
+        unsafe { libc::send(peer.as_raw_fd(), b"!".as_ptr().cast(), 1, libc::MSG_OOB) };
+    assert_eq!(sent, 1, "the urgent byte should be sent");
+    backend
+        .poll_socket(stream, POLLPRI, Some(&WAIT))
+        .expect("wait for the urgent byte");
+    let flags: i32 = MSG_WAITALL | MSG_DONTWAIT;
+    let mut buffer: [u8; 4] = [0; 4];
+    let received: Result<(isize, bool), NetError> =
+        backend.recv_part(stream, &mut buffer, 4, flags, false, None);
+    assert_eq!(received.ok(), Some((2, false)), "recv() should stop at the urgent mark");
+    let received: Result<(isize, bool), NetError> =
+        backend.recv_part(stream, &mut buffer[2..], 2, flags, true, None);
+    assert_eq!(received.ok(), Some((0, false)), "a continuation should stop at the urgent mark");
+
+    peer.write_all(b"cd").expect("write to the socket");
+    backend
+        .poll_socket(stream, POLLIN, Some(&WAIT))
+        .expect("wait for the data");
+    let received: Result<(isize, bool), NetError> =
+        backend.recv_part(stream, &mut buffer, 2, flags, false, None);
+    assert_eq!(received.ok(), Some((2, true)), "recv() should go on past the urgent mark");
+    assert_eq!(&buffer[..2], b"cd");
+
+    backend.close(stream).expect("close the socket");
+}
+
 /// Tests that a `recv()` with `MSG_WAITALL` on a Unix stream socket stops after data that came with
 /// ancillary data, as on Linux, whether more data is queued after it or not, and that the next
 /// `recv()` goes on. Only Linux stream sockets carry ancillary data.

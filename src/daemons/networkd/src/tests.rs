@@ -28,6 +28,7 @@ use ::sys::{
 use ::sysapi::{
     netinet_in::{
         in6_addr,
+        message_flags,
         sockaddr_in6,
     },
     poll::{
@@ -182,7 +183,7 @@ fn info(daemon: &NetworkDaemon, sockfd: i32) -> Result<EndpointInfo, ErrorCode> 
 
 /// Receives from the socket `sockfd` through `daemon`, and returns how many bytes arrived.
 fn recv(daemon: &NetworkDaemon, sockfd: i32) -> Result<u32, ErrorCode> {
-    let request: Message = ReceiveSocketRequest::build(tid(), sockfd, 16, 0);
+    let request: Message = ReceiveSocketRequest::build(tid(), sockfd, 16, 0, false);
     let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
         .expect("the request should carry a system call message");
     let (response, _): (Message, Vec<u8>) = daemon.handle_recv(request.source, syscall_msg);
@@ -877,7 +878,7 @@ fn ipv6_addresses_cross_networkd_unchanged() {
     assert_eq!(source.port(), port, "the datagram should come from the socket");
 
     peer.send_to(b"pong", source).expect("send to the socket");
-    let request: Message = ReceiveFromSocketRequest::build(tid(), datagram, 8, 0);
+    let request: Message = ReceiveFromSocketRequest::build(tid(), datagram, 8, 0, false);
     let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
         .expect("the request should carry a system call message");
     let (response, data): (Message, Vec<u8>) = daemon.handle_recvfrom(request.source, syscall_msg);
@@ -1086,4 +1087,101 @@ fn loopback_ingress_serializes_listen_and_address_changes() {
         assert!(waiting.recv_timeout(RETURN_TIMEOUT).is_ok(), "the call should return");
     }
     close(&daemon, stream).expect("close the stream socket");
+}
+
+//==================================================================================================
+// Receives That Do Not Wait
+//==================================================================================================
+
+/// Connects a TCP socket to a host peer through `daemon`, and returns its guest descriptor and the
+/// peer.
+fn connected_stream(daemon: &NetworkDaemon) -> (i32, TcpStream) {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a host listener");
+    let port: u16 = listener.local_addr().expect("listener address").port();
+    let sockfd: i32 = socket(daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create a stream socket");
+    connect(daemon, sockfd, &loopback(port)).expect("connect");
+    (sockfd, listener.accept().expect("accept").0)
+}
+
+/// Tests that a poll that waits is answered only once its socket is ready, that cancelling it ends
+/// it promptly, without an answer, before it completed only, and that closing the socket ends it
+/// with `POLLNVAL`.
+#[test]
+fn cancel_ends_a_waiting_poll() {
+    let daemon: Arc<NetworkDaemon> = Arc::new(unrestricted());
+    let (sockfd, mut peer): (i32, TcpStream) = connected_stream(&daemon);
+    let poll = |request_id: u32| {
+        move |daemon: &NetworkDaemon| {
+            let request: Message = PollSocketRequest::build_waiting(tid(), sockfd, POLLIN);
+            let request: Message = with_id(request, request_id);
+            daemon.admit(&request);
+            daemon.handle_message(request)
+        }
+    };
+    let revents = |answer: mpsc::Receiver<Option<Message>>| {
+        let answer: Message = answer
+            .recv_timeout(RETURN_TIMEOUT)
+            .expect("the poll should return promptly")
+            .expect("the poll should be answered");
+        let response: SystemCallMessage = SystemCallMessage::try_from_bytes(answer.payload)
+            .expect("the response should carry a system call message");
+        PollSocketResponse::from_bytes(response.payload).revents()
+    };
+
+    let cancelled: mpsc::Receiver<Option<Message>> = spawn_call(&daemon, poll(1));
+    thread::sleep(BLOCK_DELAY);
+    assert!(cancel(&daemon, sockfd, 1), "the poll should be cancelled before it completed");
+    let answer: Option<Message> = cancelled
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("the cancelled poll should return promptly");
+    assert!(answer.is_none(), "a cancelled poll should not be answered");
+
+    let ready: mpsc::Receiver<Option<Message>> = spawn_call(&daemon, poll(2));
+    thread::sleep(BLOCK_DELAY);
+    assert!(ready.try_recv().is_err(), "the poll should wait for its socket");
+    peer.write_all(b"ping").expect("write to the socket");
+    assert_eq!(revents(ready) & POLLIN, POLLIN, "the poll should report the data");
+    assert!(!cancel(&daemon, sockfd, 2), "a completed poll should not be cancelled");
+
+    assert_eq!(recv(&daemon, sockfd), Ok(4), "the data should be queued");
+    let closed: mpsc::Receiver<Option<Message>> = spawn_call(&daemon, poll(3));
+    thread::sleep(BLOCK_DELAY);
+    close(&daemon, sockfd).expect("close the stream socket");
+    assert_eq!(revents(closed), POLLNVAL, "the poll should report the closed descriptor");
+}
+
+/// Tests that a receive with `MSG_DONTWAIT` fails with `EAGAIN` at once if no data is queued, and
+/// that one with `MSG_WAITALL` too that gets some bytes tells the guest that it may receive more,
+/// whether it filled its buffer or not.
+#[test]
+fn receives_that_do_not_wait_tell_whether_to_receive_more() {
+    let daemon: NetworkDaemon = unrestricted();
+    let (sockfd, mut peer): (i32, TcpStream) = connected_stream(&daemon);
+    let receive = |count: u32, continues: bool| -> Result<(Vec<u8>, bool), ErrorCode> {
+        let flags: i32 = message_flags::MSG_WAITALL | message_flags::MSG_DONTWAIT;
+        let request: Message = ReceiveSocketRequest::build(tid(), sockfd, count, flags, continues);
+        let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
+            .expect("the request should carry a system call message");
+        let (response, data): (Message, Vec<u8>) = daemon.handle_recv(request.source, syscall_msg);
+        if response.status != 0 {
+            return Err(ErrorCode::try_from(response.status).expect("an error code"));
+        }
+        let response: SystemCallMessage = SystemCallMessage::try_from_bytes(response.payload)
+            .expect("the response should carry a system call message");
+        Ok((data, ReceiveSocketResponse::from_bytes(response.payload).more()))
+    };
+
+    assert_eq!(receive(4, false), Err(ErrorCode::TryAgain), "nothing should be queued");
+    for (data, count, continues, more) in [(b"ab", 4, false, true), (b"cd", 2, true, true)] {
+        peer.write_all(data).expect("write to the socket");
+        call(&daemon, PollSocketRequest::build_waiting(tid(), sockfd, POLLIN)).expect("poll");
+        assert_eq!(receive(count, continues), Ok((data.to_vec(), more)), "{data:?}");
+    }
+    // A receive that another one beat to the data that a poll reported fails at once too.
+    peer.write_all(b"ef").expect("write to the socket");
+    call(&daemon, PollSocketRequest::build_waiting(tid(), sockfd, POLLIN)).expect("poll");
+    assert_eq!(receive(2, false), Ok((b"ef".to_vec(), true)), "the first one gets the data");
+    assert_eq!(receive(2, false), Err(ErrorCode::TryAgain), "the second one should not wait");
+    close(&daemon, sockfd).expect("close the stream socket");
 }
