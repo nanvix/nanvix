@@ -882,6 +882,10 @@ pub(crate) fn handle_read_with_hostfs(
     }
 
     if let Some(remote_fd) = ::vfs::fd::vfs_hostfs_remote_fd(fd) {
+        let (readable, _): (bool, bool) = hostfs_access(fd);
+        if !readable {
+            return prepare_read_error(response_context, ErrorCode::BadFile);
+        }
         if let Err(error) = pending.admit() {
             return prepare_read_error(response_context, error);
         }
@@ -971,6 +975,10 @@ pub(crate) fn handle_write_with_hostfs(
         ) {
             Ok(pulled) => {
                 let write_len: usize = pulled.min(buf_size);
+                let (_, writable): (bool, bool) = hostfs_access(fd);
+                if !writable {
+                    return Some(build_error(source_tid, ErrorCode::BadFile));
+                }
                 if let Err(error) = pending.admit() {
                     return Some(build_error(source_tid, error));
                 }
@@ -1122,8 +1130,9 @@ pub(crate) fn handle_pwrite_with_hostfs(
 /// Returns whether hostfs descriptor `fd` permits reads and writes, respectively.
 ///
 /// hostfsd reports the `EBADF` of an I/O through a host handle that does not permit it as a generic
-/// failure, which maps to `EPERM`, so positional I/O checks the access mode of the open file
-/// description before it forwards a request.
+/// failure, which maps to `EPERM`, and a write through a descriptor of a read-only mount as `EROFS`,
+/// so every read and write, positional or not, checks the access mode of the open file description
+/// before it forwards a request, and fails with `EBADF`, as on the local file systems.
 fn hostfs_access(fd: i32) -> (bool, bool) {
     match ::vfs::fd::vfs_get_status_flags(fd) & file_access_mode::O_ACCMODE {
         file_access_mode::O_RDONLY => (true, false),
