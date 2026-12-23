@@ -552,5 +552,77 @@ class AbGateTest(unittest.TestCase):
                 self.assertEqual(self.gate(rows, threshold), verdict)
 
 
+class AbPersistTest(unittest.TestCase):
+    """Tests for the persistence of the hosted trends (ab-persist command)."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.summary = self.tmp / benchmark.AB_SUMMARY_FILENAME
+        rows = [
+            ["boot-time", "p50", 2, 20, 1000, 1100, 1.1, 1.05, 1.15, 95, 10000, 0],
+            ["boot-time", "p95", 2, 20, 1500, 1500, 1.0, 0.9, 1.1, 95, 10000, 0],
+        ]
+        self.summary.write_text(
+            "\n".join(
+                ",".join(map(str, r)) for r in [benchmark.AB_SUMMARY_COLUMNS] + rows
+            )
+            + "\n"
+        )
+        # The medians of the head over its two rounds are 1100, 1300, and 1550.
+        self.rounds = self.tmp / benchmark.AB_ROUNDS_FILENAME
+        self.rounds.write_text(
+            ",".join(benchmark.AB_ROUNDS_COLUMNS)
+            + "\nboot-time,1,base,1000,1200,1500"
+            + "\nboot-time,1,head,1000,1200,1500"
+            + "\nboot-time,2,head,1200,1400,1600"
+            + "\nboot-time,2,base,1000,1200,1500\n"
+        )
+        self.target = self.tmp / "linux-hosted"
+
+    def persist(self, commit: str, date: str) -> None:
+        args = argparse.Namespace(
+            summary=self.summary,
+            rounds=self.rounds,
+            commit=commit,
+            anchor="anchor",
+            date=date,
+            target_dir=self.target,
+            machine_type="microvm",
+            arch="X64",
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            benchmark.ab_persist(args)
+
+    def test_head_medians_and_p50_ratio_are_appended_once_per_commit(self) -> None:
+        self.persist("c1", "2026-12-21")
+        self.persist("c1", "2026-12-22")
+        self.persist("c2", "2026-12-22")
+
+        history = self.target / "nanvix_bench_boot_time_standalone_microvm_X64.csv"
+        self.assertEqual(
+            history.read_text().splitlines(),
+            ["commit,p50,p95,p99", "c1,1100,1300,1550", "c2,1100,1300,1550"],
+        )
+        trend = self.target / "nanvix_bench_ab_trend_microvm_X64.csv"
+        self.assertEqual(
+            trend.read_text().splitlines(),
+            [
+                ",".join(benchmark.AB_TREND_COLUMNS),
+                "2026-12-21,c1,anchor,boot-time,1000.0,1100.0,1.1000,1.0500,1.1500",
+                "2026-12-22,c2,anchor,boot-time,1000.0,1100.0,1.1000,1.0500,1.1500",
+            ],
+        )
+
+    def test_history_with_another_format_is_rejected(self) -> None:
+        self.target.mkdir()
+        (self.target / "nanvix_bench_ab_trend_microvm_X64.csv").write_text(
+            "date,ratio\n"
+        )
+        with self.assertRaises(ValueError):
+            self.persist("c1", "2026-12-21")
+
+
 if __name__ == "__main__":
     unittest.main()

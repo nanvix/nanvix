@@ -11,10 +11,14 @@ name: "Hosted Benchmarks"
 # `Required status check` does not need it.
 #
 #   Event                           Base                                Head
-#   push to dev, schedule (ci.yml)  the head (A/A)                      the commit
+#   push to dev (ci.yml)            the head (A/A)                      the commit
+#   schedule (ci.yml)               the anchor of the hosted trends     the tip of dev
 #   workflow_dispatch               the merge base with the base        the selected commit
 #                                   input, or the head (A/A) if empty
 #   pull_request (benchmark label)  the merge base with dev             the head of the pull request
+#
+# The nightly comparison with the anchor does not fail on a regression: it is a point of the hosted
+# trends, which the persist-trends job appends to the histories of the bench-data branch.
 #
 # Pull requests trigger this workflow directly, because labeling a pull request must trigger it: in
 # ci.yml, every label change would restart (and cancel) the whole pipeline.
@@ -79,6 +83,11 @@ env:
   # Threshold of ab-gate, in percent, chosen from A/A comparisons on these runners: see the Hosted
   # Benchmarks section of doc/benchmark.md before changing it, or AB_ROUNDS and AB_ITERATIONS.
   AB_REGRESSION_THRESHOLD: "10"
+  # Anchor of the hosted trends: the commit that the nightly run compares the tip of dev with (see
+  # the Hosted Trends section of doc/benchmark.md). A commit of dev, rather than a tag, because
+  # prune-releases.yml deletes old patch releases with their tags. Move it only with a pull request:
+  # every point of the trends records its anchor, so that a move starts a new series.
+  TREND_ANCHOR: "9f529e50701896fbd7f024434682ccf5d8148358" # Nanvix 0.24.394
 
 jobs:
   # Decide whether to compare, and which commits. Pull requests compare only if they have the
@@ -102,6 +111,8 @@ jobs:
       should-run: ${{ steps.resolve.outputs.should-run }}
       base: ${{ steps.resolve.outputs.base }}
       head: ${{ steps.resolve.outputs.head }}
+      # Whether the comparison is a point of the hosted trends (nightly).
+      trend: ${{ steps.resolve.outputs.trend }}
     steps:
       # The whole history, to find merge bases.
       - uses: actions/checkout@v7
@@ -121,6 +132,7 @@ jobs:
           set -euo pipefail
 
           skip_reason=""
+          trend=false
           head="${GITHUB_SHA}"
           base="${head}"
           case "${EVENT_NAME}" in
@@ -129,6 +141,14 @@ jobs:
               # commit that follows each of them is compared instead.
               if [[ "${HEAD_COMMIT_MSG}" == "Merge "* ]]; then
                 skip_reason="push of a merge commit"
+              fi
+              ;;
+            schedule)
+              # A point of the hosted trends: compare the tip of dev with the anchor.
+              base="${TREND_ANCHOR}"
+              trend=true
+              if ! git merge-base --is-ancestor "${base}" "${head}"; then
+                skip_reason="the anchor ${base} is not an ancestor of ${head}"
               fi
               ;;
             pull_request)
@@ -201,6 +221,7 @@ jobs:
             echo "should-run=${should_run}"
             echo "base=${base}"
             echo "head=${head}"
+            echo "trend=${trend}"
           } >> "${GITHUB_OUTPUT}"
 
   # Compare base and head on Linux under KVM, in the CI container, as the Test jobs of ci.yml do.
@@ -294,6 +315,8 @@ jobs:
           rounds: ${{ env.AB_ROUNDS }}
           iterations: ${{ env.AB_ITERATIONS }}
           regression-threshold: ${{ env.AB_REGRESSION_THRESHOLD }}
+          # A point of the hosted trends records a regression rather than failing.
+          fail-on-regression: ${{ needs.resolve.outputs.trend != 'true' }}
 
       - name: "Upload Results"
         if: ${{ !cancelled() }}
@@ -488,6 +511,8 @@ jobs:
           rounds: ${{ env.AB_ROUNDS }}
           iterations: ${{ env.AB_ITERATIONS }}
           regression-threshold: ${{ env.AB_REGRESSION_THRESHOLD }}
+          # A point of the hosted trends records a regression rather than failing.
+          fail-on-regression: ${{ needs.resolve.outputs.trend != 'true' }}
 
       - name: "Upload Results"
         if: ${{ !cancelled() }}
@@ -514,3 +539,105 @@ jobs:
             ab-builds/*/logs/
             ab/logs/
             ab/whp-probe-*.txt
+
+  # Append the nightly comparison with the anchor to the hosted trends (see the Hosted Trends
+  # section of doc/benchmark.md), which live on the bench-data branch: no workflow runs on its
+  # pushes, so they move neither dev nor the merge queue. Then deploy the benchmark site, which
+  # shows the trends.
+  persist-trends:
+    name: "Persist Trends"
+    needs: [ resolve, benchmark-hosted, windows-benchmark-hosted ]
+    if: >-
+      !cancelled() && needs.resolve.outputs.trend == 'true' && (
+        needs.benchmark-hosted.result == 'success' ||
+        needs.windows-benchmark-hosted.result == 'success'
+      )
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    permissions:
+      # Push to bench-data, and start the deployment of the site.
+      contents: write
+      actions: write
+    # One writer of bench-data at a time.
+    concurrency:
+      group: hosted-benchmarks-trends
+      cancel-in-progress: false
+
+    steps:
+      # The scripts of the compared commit, the tip of dev.
+      - uses: actions/checkout@v7
+
+      - name: "Download Results"
+        uses: actions/download-artifact@v8
+        with:
+          pattern: benchmark-hosted-*
+          path: results
+
+      - name: "Append Results to bench-data"
+        shell: bash
+        env:
+          ANCHOR: ${{ needs.resolve.outputs.base }}
+          HEAD_SHA: ${{ needs.resolve.outputs.head }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          date="$(date -u +%Y-%m-%d)"
+
+          # Append to the tip of bench-data, and start over from its new tip if the push is rejected
+          # because it moved. The first run creates the branch.
+          for ((attempt = 1; ; attempt++)); do
+            rm -rf bench-data
+            git worktree prune
+            git branch -D bench-data > /dev/null 2>&1 || true
+            # git ls-remote exits with 2 if the branch does not exist, and with another status if
+            # it cannot list the branches: fail then, rather than start a new branch.
+            status=0
+            git ls-remote --exit-code --heads origin bench-data > /dev/null || status=$?
+            if [[ "${status}" -eq 0 ]]; then
+              remote="refs/remotes/origin/bench-data"
+              git fetch --no-tags --depth=1 origin "+refs/heads/bench-data:${remote}"
+              git worktree add --detach bench-data "${remote}"
+            elif [[ "${status}" -eq 2 ]]; then
+              git worktree add --detach bench-data
+              git -C bench-data switch --orphan bench-data
+            else
+              echo "::error::Cannot look for the bench-data branch (git ls-remote: ${status})."
+              exit 1
+            fi
+
+            for runner in linux windows; do
+              results="results/benchmark-hosted-${runner}"
+              if [[ ! -f "${results}/nanvix_bench_ab_summary.csv" ]]; then
+                echo "::warning::No ${runner} results to append to the hosted trends."
+                continue
+              fi
+              python3 scripts/benchmark.py ab-persist \
+                --summary "${results}/nanvix_bench_ab_summary.csv" \
+                --rounds "${results}/nanvix_bench_ab_rounds.csv" \
+                --commit "${HEAD_SHA}" \
+                --anchor "${ANCHOR}" \
+                --date "${date}" \
+                --target-dir "bench-data/${runner}-hosted"
+            done
+
+            git -C bench-data add -A
+            if git -C bench-data diff --cached --quiet; then
+              echo "bench-data already has these results."
+              exit 0
+            fi
+            git -C bench-data commit --quiet -m "data: hosted trends of ${HEAD_SHA}"
+            if git -C bench-data push origin HEAD:refs/heads/bench-data; then
+              exit 0
+            fi
+            if ((attempt >= 3)); then
+              echo "::error::Could not push to bench-data after ${attempt} attempts."
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+
+      - name: "Deploy Benchmark Site"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run deploy-bench.yml --repo "${GITHUB_REPOSITORY}" --ref dev

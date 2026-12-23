@@ -36,6 +36,28 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # The hosted trends live on the bench-data branch, which the nightly comparisons with their
+      # anchor append to (see the Hosted Trends section of doc/benchmark.md): add them to the data
+      # of the site, next to the frozen bare-metal histories.
+      - name: "Add Hosted Trends"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # git ls-remote exits with 2 if the branch does not exist, and with another status if it
+          # cannot list the branches: fail then, rather than publish a site without the trends.
+          status=0
+          git ls-remote --exit-code --heads origin bench-data > /dev/null || status=$?
+          if [[ "${status}" -eq 2 ]]; then
+            echo "No bench-data branch yet: the site shows no hosted trends."
+          elif [[ "${status}" -ne 0 ]]; then
+            echo "::error::Cannot look for the bench-data branch (git ls-remote: ${status})."
+            exit 1
+          else
+            git fetch --no-tags --depth=1 origin refs/heads/bench-data
+            git archive FETCH_HEAD | tar -x -C www/bench/data
+            find www/bench/data -maxdepth 1
+          fi
+
       - name: "Configure Pages"
         uses: actions/configure-pages@v6
 

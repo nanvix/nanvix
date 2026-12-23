@@ -4,7 +4,8 @@
 name: "Benchmark A/B"
 description: >-
   Compare two builds side by side with scripts/benchmark.py ab, check the comparison with ab-gate,
-  write both to the job summary, and fail if ab-gate finds a regression
+  write both to the job summary, and fail if ab-gate finds a regression (unless fail-on-regression
+  is 'false')
 
 inputs:
   base-bin-dir:
@@ -37,6 +38,12 @@ inputs:
     description: "Regression threshold of ab-gate, in percent"
     required: false
     default: "40"
+  fail-on-regression:
+    description: >-
+      'true' to fail if ab-gate finds a regression, or 'false' to report it in the job summary and
+      as a warning only
+    required: false
+    default: "true"
   output-dir:
     description: "Directory where to write the results, the verdict of ab-gate, and the summary"
     required: false
@@ -79,6 +86,7 @@ runs:
         ROUNDS: ${{ inputs.rounds }}
         ITERATIONS: ${{ inputs.iterations }}
         THRESHOLD: ${{ inputs.regression-threshold }}
+        FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
         OUTPUT_DIR: ${{ inputs.output-dir }}
       run: |
         set -euo pipefail
@@ -105,7 +113,12 @@ runs:
           verdict="passed"
         else
           verdict="failed"
-          echo "::error title=ab-gate::${TITLE}: ab-gate failed (see the job summary)."
+          if [[ "${FAIL_ON_REGRESSION}" == "true" ]]; then
+            echo "::error title=ab-gate::${TITLE}: ab-gate failed (see the job summary)."
+          else
+            echo "::warning title=ab-gate::${TITLE}: ab-gate failed, which does not fail this" \
+              "comparison (see the job summary)."
+          fi
           # A build cannot regress against itself.
           if [[ "${BASE_COMMIT}" == "${HEAD_COMMIT}" ]]; then
             note="The runner was too noisy for this threshold."
@@ -130,4 +143,7 @@ runs:
           fi
         } > "${OUTPUT_DIR}/summary.md"
         cat "${OUTPUT_DIR}/summary.md" >> "${GITHUB_STEP_SUMMARY}"
+        if [[ "${FAIL_ON_REGRESSION}" != "true" ]]; then
+          exit 0
+        fi
         exit "${status}"

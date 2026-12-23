@@ -131,16 +131,21 @@ finds a regression above 10%. `ci.yml` calls it as a reusable workflow (`workflo
 the release commit that follows each merge commit, so once per merge, as soon as it is pushed (its
 push skips the source checks); other events wait for the source checks, lint, and verify to pass.
 It compares a build with itself (A/A), which fails only if the runners become too noisy for the
-threshold (`Notify Release Failure` then opens an issue). `Required status check` does not need
-that job. Pull requests to `dev` run the workflow directly, only with the `benchmark` label (A/B
-against the merge base with `dev`; drafts included, documentation-only changes skipped), and so
-does a manual dispatch (A/B against the merge base with an optional `base` input): the label must
-trigger it, which in `ci.yml` would restart the whole pipeline, and its verdict does not affect
-`Required status check`. A called workflow sees the `github` context of its caller, so its
-concurrency group must differ from that of `ci.yml`. The job summaries show the ratios with their
-confidence intervals and the verdict, and the `benchmark-hosted-linux` and
-`benchmark-hosted-windows` artifacts hold the CSVs (see the Hosted Benchmarks in CI section of
-`doc/benchmark.md`, which also explains how the threshold was chosen).
+threshold (`Notify Release Failure` then opens an issue), except nightly: it then compares the tip
+of `dev` with the anchor of the hosted trends (`TREND_ANCHOR`, a commit of `dev`) without failing
+on a regression, and its `Persist Trends` job appends the comparison to the histories on the
+`bench-data` branch (no workflow runs on its pushes) and starts `deploy-bench.yml`, which adds them
+to the benchmark site. So the `benchmark-hosted` job of `ci.yml` grants `contents: write`, which
+only `Persist Trends` uses. `Required status check` does not need that job. Pull requests to `dev`
+run the workflow directly, only with the `benchmark` label (A/B against the merge base with `dev`;
+drafts included, documentation-only changes skipped), and so does a manual dispatch (A/B against
+the merge base with an optional `base` input): the label must trigger it, which in `ci.yml` would
+restart the whole pipeline, and its verdict does not affect `Required status check`. A called
+workflow sees the `github` context of its caller, so its concurrency group must differ from that of
+`ci.yml`. The job summaries show the ratios with their confidence intervals and the verdict, and
+the `benchmark-hosted-linux` and `benchmark-hosted-windows` artifacts hold the CSVs (see the Hosted
+Benchmarks in CI and Hosted Trends sections of `doc/benchmark.md`; the first also explains how the
+threshold was chosen).
 
 Pull requests that only change documentation (Markdown files other than the root `README.md`, or
 files under `doc/`) skip the build, test, and benchmark jobs; source checks, lint, and verify still

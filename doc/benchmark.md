@@ -181,7 +181,7 @@ workflow directly; its verdict does not affect `Required status check` either.
 | Event                               | Base                         | Head                     |
 | ----------------------------------- | ---------------------------- | ------------------------ |
 | Push to `dev` (`ci.yml`)            | The head (A/A)               | Pushed commit            |
-| Nightly, at midnight UTC (`ci.yml`) | The head (A/A)               | Tip of `dev`             |
+| Nightly, at midnight UTC (`ci.yml`) | Anchor of the hosted trends  | Tip of `dev`             |
 | Manual run of `ci.yml`              | The head (A/A)               | Selected commit          |
 | Manual run of this workflow         | Merge base with `base` input | Selected commit          |
 | Pull request labeled `benchmark`    | Merge base with `dev`        | Head of the pull request |
@@ -190,7 +190,8 @@ Pushes of merge commits to `dev` are not compared: the release commit that follo
 so `dev` is compared once per merge. A build cannot regress against itself: on `dev`, the A/A
 comparisons watch the noise of the runners. One that fails means that the runners became too noisy
 for the threshold, so that the comparisons of pull requests would fail changes that do not regress:
-it fails the run, and `Notify Release Failure` opens an issue.
+it fails the run, and `Notify Release Failure` opens an issue. The nightly comparison is a point of
+the [hosted trends](#hosted-trends), and does not fail on a regression.
 
 A manual run of this workflow with an empty `base` input compares the selected commit with itself
 (A/A). Pull requests are compared on demand: when the `benchmark` label is added, and on every push
@@ -231,6 +232,43 @@ run:
 - The `benchmark-hosted-linux` and `benchmark-hosted-windows` artifacts hold the rounds and summary
   CSVs of `ab`, the output of `ab-gate`, and the job summary. From the `ci_low` column of a
   summary, `ab-gate` would have failed at any threshold below `(ci_low - 1) * 100` percent.
+
+### Hosted Trends
+
+The absolute numbers of hosted runners vary with the hosts that GitHub assigns to them, so the
+trends of the hosted benchmarks are ratios: every night, the `Hosted Benchmarks` job of `ci.yml`
+compares the tip of `dev` with a fixed anchor, in the same job, as above. The anchor is the commit
+of `dev` that `TREND_ANCHOR` in `benchmark-hosted.yml` names, at first the release commit of
+Nanvix 0.24.394: a commit rather than a tag, because `prune-releases.yml` deletes old patch
+releases with their tags. Only a pull request moves it, for example at a minor release, or once it
+no longer builds. The nightly comparison does not fail on a regression: its verdict shows in the
+job summary, and its ratios on the benchmark site. Each push to `dev` keeps its A/A comparison.
+
+After the comparison, the `Persist Trends` job appends it to the histories of each runner,
+`linux-hosted` and `windows-hosted`, on the `bench-data` branch, with
+`scripts/benchmark.py ab-persist`, and starts `deploy-bench.yml`, which publishes the benchmark
+site. No workflow runs on the pushes to `bench-data`, so they move neither `dev` nor the merge
+queue. Each runner directory holds:
+
+- `nanvix_bench_<benchmark>_standalone_microvm_X64.csv`: the medians over the rounds of the p50,
+  p95, and p99 of the tip of `dev`, one row per night (`commit,p50,p95,p99`, the format of the
+  bare-metal histories);
+- `nanvix_bench_ab_trend_microvm_X64.csv`: per night and benchmark, the date, the commit, the
+  anchor, the median p50 of the anchor and of the commit, their ratio (commit over anchor), and its
+  95% confidence interval. A ratio above 1 means that the commit is slower than the anchor. Every
+  row records its anchor, so a move of the anchor starts a new series.
+
+The benchmark site (`www/bench`, published at <https://nanvix.github.io/nanvix/>) shows the hosted
+runners first, with the ratios below the absolute numbers. The bare-metal histories under
+`www/bench/data/*-baremetal/` are frozen archives: they end on 2026-12-10, when the bare-metal
+runners were retired. To browse the hosted trends locally, extract them next to the archives
+first:
+
+```bash
+git fetch origin bench-data
+git archive FETCH_HEAD | tar -x -C www/bench/data
+python3 -m http.server -d www/bench 8000
+```
 
 ### Regression Threshold
 

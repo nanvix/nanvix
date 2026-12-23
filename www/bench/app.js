@@ -393,6 +393,98 @@ function renderSized(baseline, prRows, prCommit) {
   }
 }
 
+// --- Hosted trends ---
+
+/** Fetch the trend of a hosted runner: the ratios of the p50s of the nightly
+ * comparisons with the anchor (date,commit,anchor,benchmark,anchor_median,
+ * head_median,ratio,ci_low,ci_high), or null if it has none. */
+async function fetchTrend(runner, machine, arch) {
+  try {
+    const resp = await fetch(`data/${runner}/nanvix_bench_ab_trend_${machine}_${arch}.csv`);
+    if (!resp.ok) return null;
+    const lines = (await resp.text()).trim().split("\n");
+    const header = lines[0].split(",");
+    const rows = lines.slice(1).map((l) => {
+      const cells = l.split(",");
+      return Object.fromEntries(header.map((h, i) => [h, cells[i]]));
+    });
+    return rows;
+  } catch {
+    return null;
+  }
+}
+
+/** Render, below the history of a benchmark, its ratio to the anchor (head
+ * over anchor) in each nightly comparison, with its 95% confidence interval. */
+function renderTrend(trend, benchKey) {
+  const rows = trend.filter((r) => r.benchmark === benchKey).slice(-MAX_BASELINE_COMMITS);
+  if (rows.length === 0) return;
+  const { canvas, table } = createCanvas("p50 ratio to the anchor (head over anchor)");
+  const labels = rows.map((r) => `${r.date} ${r.commit.slice(0, SHORT_SHA)}`);
+  const series = (key) => rows.map((r) => +r[key]);
+  const chart = new Chart(canvas, {
+    type: "line",
+    data: {
+      labels,
+      datasets: [
+        // The interval is the band between its two bounds.
+        {
+          label: "95% CI",
+          data: series("ci_high"),
+          borderWidth: 0,
+          pointRadius: 0,
+          fill: "+1",
+          backgroundColor: "rgba(0, 173, 181, 0.25)",
+        },
+        { label: "", data: series("ci_low"), borderWidth: 0, pointRadius: 0, fill: false },
+        {
+          label: "ratio",
+          data: series("ratio"),
+          borderColor: "#00ffd5",
+          backgroundColor: "#00ffd5",
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      plugins: {
+        legend: {
+          labels: { color: "#e0e0e0", font: { size: 11 }, filter: (item) => item.text !== "" },
+        },
+        tooltip: {
+          // Only the ratio has a tooltip, which describes its band too.
+          filter: (item) => item.datasetIndex === 2,
+          callbacks: {
+            label(ctx) {
+              const r = rows[ctx.dataIndex];
+              const anchor = r.anchor.slice(0, SHORT_SHA);
+              return `ratio ${r.ratio} (95% CI ${r.ci_low}\u2013${r.ci_high}), ` +
+                `anchor ${anchor}: ${r.anchor_median} \u03bcs, head: ${r.head_median} \u03bcs`;
+            },
+          },
+        },
+      },
+      scales: {
+        x: {
+          ticks: { color: "#888", font: { size: 9 }, maxRotation: 60 },
+          grid: { color: "#0f3460" },
+        },
+        y: {
+          ticks: { color: "#888" },
+          grid: { color: "#0f3460" },
+          title: { display: true, text: "head / anchor", color: "#888" },
+        },
+      },
+    },
+  });
+  chartInstances.push(chart);
+  const last = rows[rows.length - 1];
+  table.textContent =
+    `Last: ${last.date}, ${last.commit.slice(0, SHORT_SHA)} vs anchor ` +
+    `${last.anchor.slice(0, SHORT_SHA)}: ratio ${last.ratio} ` +
+    `(95% CI ${last.ci_low}\u2013${last.ci_high}). Above 1, the head is slower than the anchor.`;
+}
+
 // --- Main ---
 
 const SIZED_BENCHMARKS = new Set([
@@ -410,8 +502,8 @@ const OPERATION_BENCHMARKS = new Map([
 ]);
 
 // Standard benchmark suite, used to build a default history-only payload
-// when the URL has no ?d= param (i.e. what CI runs, on
-// linux-baremetal/microvm/X64).
+// when the URL has no ?d= param (i.e. what the bare-metal runners ran, on
+// microvm/X64).
 const DEFAULT_BENCHMARKS = [
   "boot-time",
   "cold-start",
@@ -424,25 +516,45 @@ const DEFAULT_BENCHMARKS = [
   "warm-start-socket",
 ];
 
-/** Detect the runner-label matching the platform this browser is running on
- * (mirrors benchmark.py's DEFAULT_RUNNER_LABEL). Used to pick a sensible
- * default history dir when the URL has no ?d= param. */
+// Runners whose histories the site shows, with their descriptions. Each night, the hosted
+// runners compare the tip of dev with an anchor in the same job: the ratio of their p50s is the
+// trend, while their absolute numbers also vary with the hosts that GitHub assigns. The bare-metal
+// histories ended when their runners were retired, on 2026-12-10.
+const RUNNERS = new Map([
+  ["linux-hosted", "Linux (KVM), GitHub-hosted"],
+  ["windows-hosted", "Windows (WHP), GitHub-hosted"],
+  ["linux-baremetal", "Linux, bare metal: archive (until 2026-12-10)"],
+  ["windows-baremetal", "Windows, bare metal: archive (until 2026-12-10)"],
+]);
+
+// Benchmarks that the hosted runners compare (AB_BENCHMARKS of benchmark-hosted.yml).
+const HOSTED_BENCHMARKS = ["boot-time", "cold-start", "cold-start-uvm"];
+
+/** Whether the runner label names GitHub-hosted runners. */
+function isHosted(runner) {
+  return runner.endsWith("-hosted");
+}
+
+/** Detect the hosted runner-label matching the platform this browser is
+ * running on. Used to pick a sensible default history dir when the URL has
+ * no ?d= param. */
 function detectPlatformRunnerLabel() {
   const platform =
     (navigator.userAgentData && navigator.userAgentData.platform) ||
     navigator.platform ||
     navigator.userAgent ||
     "";
-  return /win/i.test(platform) ? "windows-baremetal" : "linux-baremetal";
+  return /win/i.test(platform) ? "windows-hosted" : "linux-hosted";
 }
 
-/** Build a history-only payload (no PR/highlighted commit) for the default
- * runner/machine/arch, listing every standard benchmark. Used as a fallback
- * when the URL has no ?d= param. */
-function defaultHistoryPayload() {
+/** Build a history-only payload (no PR/highlighted commit) for a runner, on
+ * microvm/X64, listing every benchmark that the runner ran. Used as a
+ * fallback when the URL has no ?d= param, and when another runner is
+ * selected. */
+function defaultHistoryPayload(runner) {
   const b = {};
-  for (const bench of DEFAULT_BENCHMARKS) b[bench] = true;
-  return { r: detectPlatformRunnerLabel(), m: "microvm", a: "X64", h: true, b };
+  for (const bench of isHosted(runner) ? HOSTED_BENCHMARKS : DEFAULT_BENCHMARKS) b[bench] = true;
+  return { r: runner, m: "microvm", a: "X64", h: true, b };
 }
 
 /**
@@ -581,7 +693,13 @@ function renderOperations(baseline, prRows, prCommit, unit) {
   }
 }
 
+// Number of the latest call of renderBench(). A call that finds a later one
+// started while it waited for its data renders nothing, so that the charts of
+// an earlier selection cannot replace those of the current one.
+let renderGeneration = 0;
+
 async function renderBench(benchKey, payload) {
+  const generation = ++renderGeneration;
   const status = document.getElementById("status");
   const historyOnly = !!payload.h;
 
@@ -591,8 +709,14 @@ async function renderBench(benchKey, payload) {
     payload.m || "microvm",
     payload.a || "X64"
   );
+  if (generation !== renderGeneration) return;
 
   if (historyOnly) {
+    const runner = payload.r || "linux-baremetal";
+    const trend = isHosted(runner)
+      ? await fetchTrend(runner, payload.m || "microvm", payload.a || "X64")
+      : null;
+    if (generation !== renderGeneration) return;
     if (!baseline) {
       status.textContent = `No history data for ${benchKey}`;
       destroyCharts();
@@ -605,6 +729,7 @@ async function renderBench(benchKey, payload) {
     } else {
       renderStandard(baseline, null, payload.c);
     }
+    if (trend) renderTrend(trend, benchKey);
     status.textContent = "";
     return;
   }
@@ -645,18 +770,18 @@ async function renderBench(benchKey, payload) {
   status.textContent = "";
 }
 
-function init() {
+/** Show a payload: its runner, its commit, and its benchmarks, rendering the
+ * first one. */
+function showPayload(payload) {
   const status = document.getElementById("status");
   const select = document.getElementById("bench-select");
   const commitLabel = document.getElementById("commit-label");
   const runnerLabel = document.getElementById("runner-label");
 
-  const payload = decodePayload() || defaultHistoryPayload();
-
   commitLabel.textContent = payload.h
     ? "history only"
     : `commit ${payload.c.slice(0, SHORT_SHA)}`;
-  if (payload.r) runnerLabel.textContent = payload.r;
+  runnerLabel.textContent = payload.r ? RUNNERS.get(payload.r) || payload.r : "";
 
   const benchKeys = Object.keys(payload.b);
   if (benchKeys.length === 0) {
@@ -673,8 +798,29 @@ function init() {
     select.appendChild(opt);
   }
 
-  select.addEventListener("change", () => renderBench(select.value, payload));
+  select.onchange = () => renderBench(select.value, payload);
   renderBench(benchKeys[0], payload);
+}
+
+function init() {
+  const runnerSelect = document.getElementById("runner-select");
+  const payload = decodePayload() || defaultHistoryPayload(detectPlatformRunnerLabel());
+
+  // The history of another runner can replace a history-only payload, but
+  // not the results of a commit.
+  const runners = new Map(RUNNERS);
+  if (payload.r && !runners.has(payload.r)) runners.set(payload.r, payload.r);
+  for (const [id, name] of runners) {
+    const opt = document.createElement("option");
+    opt.value = id;
+    opt.textContent = name;
+    runnerSelect.appendChild(opt);
+  }
+  runnerSelect.value = payload.r || "";
+  runnerSelect.disabled = !payload.h;
+  runnerSelect.onchange = () => showPayload(defaultHistoryPayload(runnerSelect.value));
+
+  showPayload(payload);
 }
 
 document.addEventListener("DOMContentLoaded", init);
