@@ -48,6 +48,16 @@ fn message(identifier: RequestIdentifier) -> Message {
     message
 }
 
+/// Reads the word of `guard`, as the kernel does before a guarded receive waits.
+///
+/// # Safety
+///
+/// The request state that holds the word must be alive, and must not change during the read.
+unsafe fn guard_word(guard: RequestGuard) -> u32 {
+    // SAFETY: the caller guarantees that the word is valid and unchanged during the read.
+    unsafe { ::core::ptr::read(guard.address() as *const u32) }
+}
+
 //==================================================================================================
 // Tests
 //==================================================================================================
@@ -191,7 +201,7 @@ fn stale_response_is_logged_and_skipped() {
 
     let matched: Message = token
         .receive_response_with(
-            || {
+            |_| {
                 responses.pop_front().ok_or_else(|| {
                     Error::new(ErrorCode::InvalidArgument, "response queue is empty")
                 })
@@ -313,4 +323,109 @@ fn active_request_query_tracks_token_lifetime() {
 
     drop(token);
     assert!(!has_active_requests(owner));
+}
+
+#[test]
+fn request_guard_counts_responses_stashed_for_its_request() {
+    let mut state: RequestState = RequestState::with_stash_capacity(MAX_ACTIVE_REQUESTS);
+    let first: RequestIdentifier = RequestIdentifier::from_raw(7);
+    let second: RequestIdentifier = RequestIdentifier::from_raw(8);
+    for identifier in [first, second] {
+        state
+            .activate(identifier, ProcessIdentifier::KERNEL)
+            .expect("identifier should become active");
+    }
+    let first_guard: RequestGuard = state.guard(first).expect("first request should be active");
+    let second_guard: RequestGuard = state
+        .guard(second)
+        .expect("second request should be active");
+    for identifier in [first, first, second] {
+        state
+            .stash(message(identifier))
+            .expect("response should fit in the stash");
+    }
+
+    // SAFETY: `state` holds the words and does not change during the reads.
+    assert_eq!(unsafe { guard_word(first_guard) }, 2);
+    // SAFETY: as above.
+    assert_eq!(unsafe { guard_word(second_guard) }, 1);
+
+    state.take(first).expect("stash lookup should succeed");
+    // SAFETY: as above.
+    assert_eq!(unsafe { guard_word(first_guard) }, 1);
+
+    // A later request in the slot of a released one must not find its count.
+    state.release(second);
+    // SAFETY: as above.
+    assert_eq!(unsafe { guard_word(second_guard) }, 0);
+}
+
+#[test]
+fn stash_overflow_sets_the_guards_of_active_requests() {
+    const TEST_STASH_CAPACITY: usize = 1;
+
+    let mut state: RequestState = RequestState::with_stash_capacity(TEST_STASH_CAPACITY);
+    let waiting: RequestIdentifier = RequestIdentifier::from_raw(7);
+    let nested: RequestIdentifier = RequestIdentifier::from_raw(8);
+    for identifier in [waiting, nested] {
+        state
+            .activate(identifier, ProcessIdentifier::KERNEL)
+            .expect("identifier should become active");
+    }
+    let guard: RequestGuard = state.guard(waiting).expect("request should be active");
+    for _ in 0..TEST_STASH_CAPACITY {
+        state
+            .stash(message(nested))
+            .expect("response should fit in the stash");
+    }
+    state
+        .stash(message(nested))
+        .expect_err("one response beyond capacity should overflow");
+
+    // The receive of the waiting request returns, and taking its response fails.
+    // SAFETY: `state` holds the word and does not change during the read.
+    assert_ne!(unsafe { guard_word(guard) }, 0);
+    let error: Error = state
+        .take(waiting)
+        .expect_err("overflow should poison the waiting request");
+    assert_eq!(error.code, ErrorCode::NoBufferSpace);
+}
+
+#[test]
+fn receive_takes_response_stashed_while_it_waits() {
+    let owner: ThreadIdentifier = ThreadIdentifier::from(0x4000_3000);
+    let outer: RequestToken = RequestToken::allocate(owner, ProcessIdentifier::KERNEL)
+        .expect("outer request token should be allocated");
+    let outer_guard: RequestGuard = outer.guard().expect("outer request should be active");
+    let mut receives: usize = 0;
+
+    let response: Message = outer
+        .receive_response_with(
+            |guard| {
+                receives += 1;
+                assert_eq!(guard, outer_guard);
+                // A signal handler interrupts the wait, and its request stashes the response.
+                let nested: RequestToken = RequestToken::allocate(owner, ProcessIdentifier::KERNEL)
+                    .expect("nested request token should be allocated");
+                assert!(matches!(
+                    nested
+                        .classify_response(message(outer.identifier()))
+                        .expect("response classification should succeed"),
+                    ResponseDisposition::Stashed
+                ));
+                drop(nested);
+                // SAFETY: the outer request is active, and nothing changes its state meanwhile.
+                assert_eq!(unsafe { guard_word(guard) }, 1);
+                // The restarted guarded receive then fails instead of waiting.
+                Err(Error::new(ErrorCode::TryAgain, "guard is set"))
+            },
+            |_| panic!("no response should be stale"),
+            |_, _, _| panic!("response source should match"),
+        )
+        .expect("stashed response should be returned");
+
+    assert_eq!(RequestIdentifier::read_from(&response), outer.identifier());
+    assert_eq!(receives, 1);
+    // SAFETY: the outer request is active, and nothing changes its state meanwhile.
+    assert_eq!(unsafe { guard_word(outer_guard) }, 0);
 }

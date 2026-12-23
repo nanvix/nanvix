@@ -1440,5 +1440,49 @@ impl PullArgs {
     }
 }
 
+///
+/// # Description
+///
+/// Arguments for a guarded receive kernel call, passed by pointer.
+///
+/// A guarded receive waits for a message only while the guard word is zero: the kernel reads the
+/// word before it waits, also when it restarts the receive after a handler installed with
+/// `SA_RESTART` interrupted it, and fails with [`ErrorCode::TryAgain`] instead if the word is
+/// nonzero. A client thread points the guard at the number of responses that it set aside for the
+/// request that it waits for, so that it never waits for a response that it holds already. All
+/// fields are fixed-width and naturally aligned, so the layout is identical on the 32-bit guest and
+/// the kernel.
+///
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct RecvArgs {
+    /// Address of the buffer in the caller's user space that receives the message.
+    pub message: u32,
+    /// Address of the guard word in the caller's user space, or zero for no guard.
+    pub guard: u32,
+    /// Signal mask to restore before waiting.
+    pub signal_mask_restore: SignalMaskRestore,
+}
+::static_assert::assert_eq_size!(RecvArgs, 5 * mem::size_of::<u32>());
+
+impl RecvArgs {
+    ///
+    /// # Description
+    ///
+    /// Creates a zeroed descriptor suitable as a destination for a copy from user space.
+    ///
+    /// # Returns
+    ///
+    /// The zeroed descriptor.
+    ///
+    pub const fn zeroed() -> Self {
+        Self {
+            message: 0,
+            guard: 0,
+            signal_mask_restore: SignalMaskRestore::none(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -9,6 +9,7 @@ use ::sys::{
     ipc::{
         PullArgs,
         PushArgs,
+        RecvArgs,
     },
     pm::{
         ExecvArgs,
@@ -79,11 +80,15 @@ macro_rules! impl_any_bit_pattern {
 unsafe impl<const N: usize> AnyBitPattern for [u8; N] {}
 
 impl_any_bit_pattern!(
+    // A `u32`.
+    u32,
     // A `u64`.
     SigSet,
     // Identifiers (`i32`s), `u32`s, and structures of `u32`s.
     PushArgs,
     PullArgs,
+    // `u32`s and a structure of `u32`s.
+    RecvArgs,
     // Addresses (`usize`s) and `usize`s.
     ExecvArgs,
     // `usize`s, a `SigSet`, and an `i32`.

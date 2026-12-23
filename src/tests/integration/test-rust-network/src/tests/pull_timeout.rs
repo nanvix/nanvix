@@ -173,7 +173,11 @@ fn send_networkd_request(
 /// Receives the response of `networkd` to the request of `token`, and fails with the error that it
 /// reports.
 fn receive_networkd_response(token: &RequestToken) -> Result<SystemCallMessage, Error> {
-    let response: Message = token.receive_response_with(ipc::__kcall_recv, |_| {}, |_, _, _| {})?;
+    let response: Message = token.receive_response_with(
+        |guard| ipc::__kcall_recv_guarded(guard, None),
+        |_| {},
+        |_, _, _| {},
+    )?;
     if response.status != 0 {
         let code: ErrorCode = ErrorCode::try_from(response.status)?;
         return Err(Error::new(code, "networkd failed the request"));

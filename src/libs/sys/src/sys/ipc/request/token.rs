@@ -7,6 +7,7 @@
 
 use super::{
     super::Message,
+    guard::RequestGuard,
     identifier::RequestIdentifier,
     response_disposition::ResponseDisposition,
     state::{
@@ -18,7 +19,10 @@ use super::{
     },
 };
 use crate::{
-    error::Error,
+    error::{
+        Error,
+        ErrorCode,
+    },
     pm::{
         ProcessIdentifier,
         ThreadIdentifier,
@@ -107,6 +111,11 @@ impl RequestToken {
         with_active_request_state(self.owner, self.identifier, |state| state.take(self.identifier))
     }
 
+    /// Returns the guard of this token, which a receive for its response passes to the kernel.
+    pub fn guard(&self) -> Result<RequestGuard, Error> {
+        with_active_request_state(self.owner, self.identifier, |state| state.guard(self.identifier))
+    }
+
     /// Classifies a received response, stashing replies for other active requests.
     pub fn classify_response(&self, message: Message) -> Result<ResponseDisposition, Error> {
         with_active_request_state(self.owner, self.identifier, |state| {
@@ -115,18 +124,29 @@ impl RequestToken {
     }
 
     /// Receives until a response for this token arrives, setting aside other active responses.
+    ///
+    /// Each iteration takes a response for this token from the stash, if it holds one, before it
+    /// calls `receive` with the guard of the token, which must receive with a guarded receive. A
+    /// signal handler may stash a response for this token between the check of the stash and the
+    /// wait of the receive, or during the wait: the guarded receive then fails with
+    /// [`ErrorCode::TryAgain`] instead of waiting, and the next iteration takes the response.
     pub fn receive_response_with(
         &self,
-        mut receive: impl FnMut() -> Result<Message, Error>,
+        mut receive: impl FnMut(RequestGuard) -> Result<Message, Error>,
         mut log_stale: impl FnMut(RequestIdentifier),
         mut log_unexpected_source: impl FnMut(RequestIdentifier, ProcessIdentifier, ProcessIdentifier),
     ) -> Result<Message, Error> {
-        if let Some(response) = self.take_stashed()? {
-            return Ok(response);
-        }
-
+        let guard: RequestGuard = self.guard()?;
         loop {
-            let response: Message = receive()?;
+            if let Some(response) = self.take_stashed()? {
+                return Ok(response);
+            }
+
+            let response: Message = match receive(guard) {
+                Ok(response) => response,
+                Err(error) if error.code == ErrorCode::TryAgain => continue,
+                Err(error) => return Err(error),
+            };
             match self.classify_response(response)? {
                 ResponseDisposition::Matched(response) => return Ok(response),
                 ResponseDisposition::Stashed => continue,

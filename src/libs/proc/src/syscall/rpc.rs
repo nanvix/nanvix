@@ -44,7 +44,7 @@ pub(super) fn recv_response(token: &RequestToken) -> Result<Message, Error> {
 /// Attempts to receive the next matching response, preserving `EINTR` for explicit arbitration.
 pub(super) fn recv_response_interruptible(token: &RequestToken) -> Result<Message, Error> {
     token.receive_response_with(
-        ::sys::kcall::ipc::__kcall_recv,
+        |guard| ::sys::kcall::ipc::__kcall_recv_guarded(guard, None),
         |identifier| {
             ::syslog::warn!(
                 "recv_response(): dropping stale response (expected_request_id={}, request_id={})",

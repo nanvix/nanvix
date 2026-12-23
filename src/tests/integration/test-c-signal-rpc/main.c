@@ -9,13 +9,18 @@
  * releases buffer space only after cancellation returns, then checks that the cancelled byte was
  * not written. SIGCHLD interrupts both. The head write scenario sends SIGUSR2 to a child whose write heads
  * the writers of a full pipe, then checks that the write queued behind it completes in the room
- * left, without a further read. The final fork detects a response left in the caller's mailbox.
+ * left, without a further read. The restarted write scenario interrupts a write to a full pipe with
+ * an SA_RESTART handler that reads from the pipe, so that vfsd completes the write, and then calls
+ * vfsd again, which receives the response of the write before its own: the restarted write must
+ * still complete. Likewise, a waitpid() whose SA_RESTART handler calls vfsd once procd answered it
+ * must still return the child. The final fork detects a response left in the caller's mailbox.
  */
 
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,12 +32,22 @@
 #define SIGNAL_RPC_BYTE 0xd4
 #define HEAD_WRITE_BYTE 0xe1
 #define QUEUED_WRITE_BYTE 0xf2
+#define RESTARTED_WRITE_BYTE 0x93
 
 /* Bounds test_cancelled_head_write(), so that a write starved behind a cancelled one fails it. */
 #define CANCEL_TIMEOUT_SECONDS 30
 
 /* Time given to a child to park its write in vfsd, or to another child to park behind it. */
 #define PARK_DELAY_MS 200
+
+/*
+ * Time after which a child signals the call of a restarted scenario, and that the handler of the
+ * signal gives the daemon to answer that call before it calls vfsd.
+ */
+#define RESTART_DELAY_MS 200
+
+/* Bounds each restarted scenario, whose call waits forever if it loses its response. */
+#define RESTART_TIMEOUT_SECONDS 10
 
 #define CHECK(step, condition) \
     do {                       \
@@ -44,6 +59,11 @@
 static volatile sig_atomic_t sigchld_count;
 static volatile sig_atomic_t signal_rpc_status;
 static int signal_rpc_fd = -1;
+/* Read end of the pipe of a restarted scenario, which its handler calls vfsd on. */
+static int restart_read_fd = -1;
+/* Outcomes of the handlers of the restarted scenarios. */
+static volatile sig_atomic_t restart_status;
+static volatile sig_atomic_t restart_wait_status;
 
 static void handle_sigchld(int signum)
 {
@@ -78,6 +98,46 @@ static int delay_ms(long milliseconds)
         }
     }
     return (0);
+}
+
+/*
+ * Reads a byte from the full pipe that the interrupted write waits on, so that vfsd completes that
+ * write, gives vfsd time to answer it, and then calls vfsd again.
+ */
+static void handle_restart_signal(int signum)
+{
+    int saved_errno = errno;
+    unsigned char value = 0;
+    struct stat status;
+
+    (void)signum;
+    int result = (read(restart_read_fd, &value, sizeof(value)) == sizeof(value)) ? 1 : -1;
+    if (result == 1 && delay_ms(RESTART_DELAY_MS) != 0) {
+        result = -1;
+    }
+    if (result == 1 && fstat(restart_read_fd, &status) != 0) {
+        result = -1;
+    }
+    restart_status = result;
+    errno = saved_errno;
+}
+
+/*
+ * Gives the child that the interrupted waitpid() waits for time to exit, and procd time to answer
+ * that waitpid(), and then calls vfsd.
+ */
+static void handle_restart_wait_signal(int signum)
+{
+    int saved_errno = errno;
+    struct stat status;
+
+    (void)signum;
+    int result = (delay_ms(2 * RESTART_DELAY_MS) == 0) ? 1 : -1;
+    if (result == 1 && fstat(restart_read_fd, &status) != 0) {
+        result = -1;
+    }
+    restart_wait_status = result;
+    errno = saved_errno;
 }
 
 static int wait_success(pid_t pid)
@@ -331,6 +391,88 @@ static int test_cancelled_head_write(void)
     return (0);
 }
 
+/*
+ * With SA_RESTART, a write to a full pipe goes on waiting after a handler that made room in the
+ * pipe and then called vfsd again, and completes.
+ */
+static int test_restarted_write_nested_rpc(void)
+{
+    alarm(RESTART_TIMEOUT_SECONDS);
+
+    struct sigaction action = {0};
+    action.sa_handler = handle_restart_signal;
+    action.sa_flags = SA_RESTART;
+    CHECK(80, sigemptyset(&action.sa_mask) == 0);
+    CHECK(81, sigaction(SIGUSR1, &action, NULL) == 0);
+
+    int data_pipe[2];
+    CHECK(82, pipe(data_pipe) == 0);
+    size_t filled = 0;
+    CHECK(83, fill_pipe(data_pipe[1], &filled) == 0);
+    restart_read_fd = data_pipe[0];
+    restart_status = 0;
+
+    pid_t parent = getpid();
+    pid_t interrupter = fork();
+    CHECK(84, interrupter >= 0);
+    if (interrupter == 0) {
+        _exit((delay_ms(RESTART_DELAY_MS) == 0 && kill(parent, SIGUSR1) == 0) ? 0 : 1);
+    }
+
+    const unsigned char value = RESTARTED_WRITE_BYTE;
+    CHECK(85, write(data_pipe[1], &value, sizeof(value)) == sizeof(value));
+    CHECK(86, restart_status == 1);
+    CHECK(87, wait_success(interrupter));
+    CHECK(88, close(data_pipe[0]) == 0);
+    CHECK(89, close(data_pipe[1]) == 0);
+    restart_read_fd = -1;
+    alarm(0);
+    return (0);
+}
+
+/*
+ * With SA_RESTART, waitpid() goes on waiting after a handler that called vfsd once procd answered
+ * the waitpid(), and returns the child.
+ */
+static int test_restarted_wait_nested_rpc(void)
+{
+    alarm(RESTART_TIMEOUT_SECONDS);
+
+    struct sigaction action = {0};
+    action.sa_handler = handle_restart_wait_signal;
+    action.sa_flags = SA_RESTART;
+    CHECK(90, sigemptyset(&action.sa_mask) == 0);
+    CHECK(91, sigaction(SIGUSR1, &action, NULL) == 0);
+
+    int probe_pipe[2];
+    CHECK(92, pipe(probe_pipe) == 0);
+    restart_read_fd = probe_pipe[0];
+    restart_wait_status = 0;
+
+    pid_t parent = getpid();
+    pid_t child = fork();
+    CHECK(93, child >= 0);
+    if (child == 0) {
+        _exit((delay_ms(RESTART_DELAY_MS) == 0) ? 0 : 1);
+    }
+    pid_t interrupter = fork();
+    CHECK(94, interrupter >= 0);
+    if (interrupter == 0) {
+        _exit((delay_ms(RESTART_DELAY_MS / 2) == 0 && kill(parent, SIGUSR1) == 0) ? 0 : 1);
+    }
+
+    int status = 0;
+    CHECK(95, waitpid(child, &status, 0) == child);
+    CHECK(96, WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(97, restart_wait_status == 1);
+    CHECK(98, wait_success(interrupter));
+    CHECK(99, close(probe_pipe[0]) == 0);
+    CHECK(100, close(probe_pipe[1]) == 0);
+    restart_read_fd = -1;
+    alarm(0);
+    return (0);
+}
+
 int main(int argc, char *argv[])
 {
     (void)argc;
@@ -466,6 +608,17 @@ int main(int argc, char *argv[])
     int cancel_test_status = test_cancelled_head_write();
     if (cancel_test_status != 0) {
         return (cancel_test_status);
+    }
+
+    // Runs with SIGCHLD blocked, so that the exit of its interrupter cannot interrupt its write.
+    int restart_test_status = test_restarted_write_nested_rpc();
+    if (restart_test_status != 0) {
+        return (restart_test_status);
+    }
+
+    int restart_wait_test_status = test_restarted_wait_nested_rpc();
+    if (restart_wait_test_status != 0) {
+        return (restart_wait_test_status);
     }
 
     pid_t probe = fork();

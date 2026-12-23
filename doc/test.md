@@ -222,6 +222,11 @@ independent per-thread epochs without requiring user-space TLS. They also verify
 restoring a mask while receiving lets a pending caught signal interrupt an empty-mailbox wait.
 A competing-receiver case checks that a message wakeup followed by a signal cannot leave a
 receiver sleeping again after its masked sibling consumes the message.
+The `test-rust-kernel` guarded-receive tests issue the guarded receive kernel call directly: with
+its guard word set, it must fail with `EAGAIN` at once, without restoring the signal mask that it
+names; with the word clear, it must receive a message; and when a handler installed with
+`SA_RESTART` sets the word of a receive that it interrupted, the restarted receive must fail with
+`EAGAIN` instead of waiting.
 A push-interruption case gives a thread a pending caught signal and lets the kernel restore its
 mask while registering a tagged push: the push must fail with `EINTR`, and a pull with the same tag,
 made while the pusher sleeps, must time out without data.
@@ -293,13 +298,20 @@ leaves the offset unchanged, also past the end of an empty file.
 The existing `posix/test-c-signal-rpc` suite additionally checks nested handler RPCs and mailbox
 correlation. It also sends a caught signal to a child whose write heads the writers of a full pipe,
 so that `vfsd` cancels that write: the write of another child queued behind it must then complete
-in the room left, without a further read. `alarm()` bounds that scenario.
+in the room left, without a further read. `alarm()` bounds that scenario. With `SA_RESTART`, a
+`write()` to a full pipe whose handler reads a byte from the pipe and then calls `fstat()`, and a
+`waitpid()` whose handler calls `fstat()` once the child exited, must complete: the later call of
+the handler receives the response of the interrupted call first and sets it aside, and the
+restarted call must still take it. `alarm()` bounds both scenarios.
 The `posix/test-c-signal-socket` suite has another thread signal the main thread, without
 `SA_RESTART`, while it waits in a loopback `accept()`, and in a `connect()` to a listener whose
 backlog is full. Both calls must fail with `EINTR`; the next `accept()` must get the connection that
 arrives afterwards, and a second `connect()` must report that the interrupted connection is still in
 progress (`EALREADY`). With `SA_RESTART`, `accept()` must go on waiting and get the connection that
-arrives after the handler ran. The suite also fills the buffers of a loopback TCP connection whose
+arrives after the handler ran, also when the handler connects to the listener and then calls
+`getsockname()`, which receives the response of `accept()` first and sets it aside; a `recv()`
+whose handler sends a byte from the peer and then calls `getsockname()` must likewise return the
+byte. The suite also fills the buffers of a loopback TCP connection whose
 peer does not read, with `send()`, `sendto()`, and `sendmsg()` in turn, until a send stalls, and
 signals it once. The send must fail with `EINTR`, or return the count of the bytes that it sent; a
 later send must work, and the peer must receive exactly the bytes that the sends reported, in

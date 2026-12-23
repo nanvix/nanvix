@@ -6,7 +6,9 @@
 //! [`RequestToken`] is the public lifecycle object. Allocating or activating a token registers a
 //! [`RequestIdentifier`] and its expected responder in the thread's private `RequestState`.
 //! Incoming responses are matched against that state and described by [`ResponseDisposition`]; a
-//! response for another active token is stashed until that token receives it. Dropping a token
+//! response for another active token is stashed until that token receives it. A token waits with a
+//! receive guarded by its [`RequestGuard`], which does not wait while the stash holds a response for
+//! the token, even one that a signal handler stashed after the token checked. Dropping a token
 //! releases its identifier and any responses still stashed for it.
 //!
 //! # Request Flow
@@ -37,6 +39,8 @@
 //!
 //! # Submodule Responsibilities
 //!
+//! - `guard` defines [`RequestGuard`], the address of the word that counts the responses stashed for
+//!   an active request, which a guarded receive checks before it waits.
 //! - `identifier` defines the identifier's wire encoding and reserved uncorrelated value using the
 //!   shared layout constants owned by the IPC message module.
 //! - `identifier_allocator` generates nonzero identifier candidates independently for each
@@ -54,6 +58,7 @@
 // Modules
 //==================================================================================================
 
+mod guard;
 mod identifier;
 mod identifier_allocator;
 mod response_disposition;
@@ -68,6 +73,7 @@ mod tests;
 // Exports
 //==================================================================================================
 
+pub use guard::RequestGuard;
 pub use identifier::RequestIdentifier;
 pub use response_disposition::ResponseDisposition;
 pub use state::{

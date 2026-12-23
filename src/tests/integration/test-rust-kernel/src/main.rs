@@ -33,6 +33,7 @@ mod lifecycle;
 mod message_type;
 mod mmio_ramfs;
 mod push_interrupt;
+mod recv_guarded;
 mod rendezvous;
 mod signal_epoch;
 mod source_spoofing;
@@ -79,6 +80,8 @@ pub fn main() -> Result<(), Error> {
     direction_flag::run()?;
 
     signal_epoch::run()?;
+
+    recv_guarded::run()?;
 
     demand_paging::run()?;
 

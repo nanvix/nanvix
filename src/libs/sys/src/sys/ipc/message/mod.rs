@@ -26,6 +26,7 @@ pub use kernel::{
     MessageSender,
     PullArgs,
     PushArgs,
+    RecvArgs,
     SegmentCount,
     SignalMaskRestore,
     Timeout,
