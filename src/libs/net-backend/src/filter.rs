@@ -115,14 +115,18 @@ impl fmt::Display for Ipv4Cidr {
 // Local Host
 //==================================================================================================
 
+mod addresses;
+
 ///
 /// # Description
 ///
 /// Lists the unicast IPv4 addresses that the interfaces of the local host have now.
 ///
 /// The addresses of the host change at run time (DHCP leases, VPNs, interfaces that come up or go
-/// down), so rules for the local host ([`HostTarget::LocalHost`]) list them each time they check a
-/// destination outside of the loopback block, instead of once.
+/// down), so rules for the local host ([`HostTarget::LocalHost`]) look them up each time they check
+/// a destination outside of the loopback block, instead of once. A lookup lists them again only
+/// after the host notifies a change of them, which Linux does before the change takes effect, and
+/// Windows shortly after it, or for each lookup if the host cannot notify changes.
 ///
 /// # Returns
 ///
@@ -131,10 +135,9 @@ impl fmt::Display for Ipv4Cidr {
 /// for each check.
 ///
 pub fn interface_addresses() -> Option<Vec<[u8; 4]>> {
-    // TODO (#3763): keep the addresses, and list them again only when the host notifies a change.
     /// Whether the last listing failed.
     static FAILING: AtomicBool = AtomicBool::new(false);
-    match crate::platform::interface_ipv4_addresses() {
+    match addresses::lookup() {
         Ok(addresses) => {
             FAILING.store(false, Ordering::Relaxed);
             Some(addresses)
@@ -158,6 +161,48 @@ type InterfaceLookup<'a> = &'a dyn Fn() -> Option<Vec<[u8; 4]>>;
 ///
 /// # Description
 ///
+/// Returns whether the routes of the local host deliver traffic of `flow` (its transport and
+/// destination port), if known, to `addr`, an address of one of its interfaces, to the host
+/// itself. A Linux host routes traffic to an address of an interface of another routing domain
+/// (VRF) than the one of the sockets of the network daemon by their routes, which may lead off the
+/// host, as may its routing rules for some protocols or ports. Routing rules that match the source
+/// address or port of the traffic, which the host picks when a socket connects or sends, and the
+/// destination NAT of the host are not checked.
+///
+/// # Returns
+///
+/// Whether it does, or `None` if the host cannot tell. Only the first of consecutive failures is
+/// logged.
+///
+fn delivers_locally(addr: [u8; 4], flow: Option<(Transport, u16)>) -> Option<bool> {
+    /// Whether the last check failed.
+    static FAILING: AtomicBool = AtomicBool::new(false);
+    match crate::platform::delivers_locally(addr, flow) {
+        Ok(local) => {
+            FAILING.store(false, Ordering::Relaxed);
+            Some(local)
+        },
+        Err(error) => {
+            if !FAILING.swap(true, Ordering::Relaxed) {
+                ::log::error!(
+                    "delivers_locally(): failed to look up the route to {}, which rules for the \
+                     local host do not permit (error={error}); further failures are not logged \
+                     until a lookup succeeds",
+                    Ipv4Addr::from(addr)
+                );
+            }
+            None
+        },
+    }
+}
+
+/// Finds out whether the local host delivers traffic to an address of one of its interfaces to
+/// itself, as [`delivers_locally`] does.
+type DeliveryLookup<'a> = &'a dyn Fn([u8; 4]) -> Option<bool>;
+
+///
+/// # Description
+///
 /// IPv4 destination that a policy checks, which finds out whether it is an address of the local
 /// host only if a rule for the local host needs to know, and then only once.
 ///
@@ -166,17 +211,26 @@ struct Destination<'a> {
     addr: [u8; 4],
     /// Lists the addresses of the interfaces of the local host.
     interfaces: InterfaceLookup<'a>,
+    /// Finds out whether the local host delivers traffic to an address of one of its interfaces to
+    /// itself.
+    delivery: DeliveryLookup<'a>,
     /// Whether the destination is an address of the local host, once known.
     local_host: OnceCell<Option<bool>>,
+    /// Whether traffic to the destination stays on the local host, once known (see
+    /// [`Destination::stays_on_local_host`]).
+    stays: OnceCell<Option<bool>>,
 }
 
 impl<'a> Destination<'a> {
-    /// Creates the destination `addr`, which `interfaces` can tell an address of the local host.
-    fn new(addr: [u8; 4], interfaces: InterfaceLookup<'a>) -> Self {
+    /// Creates the destination `addr`, which `interfaces` and `delivery` can tell an address of the
+    /// local host to which it delivers traffic to itself.
+    fn new(addr: [u8; 4], interfaces: InterfaceLookup<'a>, delivery: DeliveryLookup<'a>) -> Self {
         Self {
             addr,
             interfaces,
+            delivery,
             local_host: OnceCell::new(),
+            stays: OnceCell::new(),
         }
     }
 
@@ -188,6 +242,21 @@ impl<'a> Destination<'a> {
                 return Some(true);
             }
             (self.interfaces)().map(|addresses| addresses.contains(&self.addr))
+        })
+    }
+
+    /// Returns whether traffic to the destination stays on the local host: whether it is an address
+    /// of the loopback block, or an address of an interface of the host to which the host delivers
+    /// traffic to itself. Returns `None` if that is unknown.
+    fn stays_on_local_host(&self) -> Option<bool> {
+        *self.stays.get_or_init(|| {
+            if Ipv4Cidr::LOOPBACK.contains(self.addr) {
+                return Some(true);
+            }
+            if !self.is_local_host()? {
+                return Some(false);
+            }
+            (self.delivery)(self.addr)
         })
     }
 }
@@ -208,9 +277,11 @@ pub enum HostTarget {
     /// Every address of the local host ([`HostTarget::LOCAL_HOST`]): the loopback block
     /// (`127.0.0.0/8`) and the unicast IPv4 addresses (on Windows, not anycast ones) that the
     /// interfaces have when a destination is checked (see [`interface_addresses`]). A wildcard
-    /// listener of the host may be reached through several of them. The target trusts the list of
-    /// the interfaces, not the routes, so it does not guarantee local delivery: on a Linux host
-    /// with VRFs, traffic to an address of an interface of another VRF may leave the host.
+    /// listener of the host may be reached through several of them. An allow rule covers an
+    /// address of an interface only if the routes of the host deliver the traffic to it, on its
+    /// transport and port, to the host itself, which they do not on a Linux host for an address of
+    /// another VRF than the one of the network daemon. Routing rules that match the source of the
+    /// traffic and the destination NAT of the host are not checked.
     LocalHost,
 }
 
@@ -398,9 +469,13 @@ impl HostRule {
             None => self.is_address_only(),
         };
         // The transport and the port are checked first, since checking the address may require
-        // listing the addresses of the host. A destination that may not be covered is not.
-        // TODO (#3798): confirm that the host delivers it locally, which a VRF may not.
-        named && self.target.covers(destination) == Some(true)
+        // listing the addresses of the host. A destination that may not be covered is not, and
+        // neither is an address of the local host to which the host may not deliver traffic.
+        named
+            && match self.target {
+                HostTarget::Cidr(cidr) => cidr.contains(destination.addr),
+                HostTarget::LocalHost => destination.stays_on_local_host() == Some(true),
+            }
     }
 
     /// Returns whether the rule, as a deny rule, denies traffic to `destination`:`port` over
@@ -706,6 +781,9 @@ impl HostFilter {
     /// the local host. It is called at most once, and only if such a rule names the transport and
     /// the port of the traffic, `addr` is outside of the loopback block, and nothing that needs no
     /// list decides first: a rule for addresses, the DNS exception, or the default action.
+    /// `delivery` finds out whether the local host delivers traffic to `addr` to itself, for the
+    /// allow rules for the local host. It is called at most once, and only if `interfaces` lists
+    /// `addr`.
     ///
     fn evaluate(
         &self,
@@ -713,8 +791,9 @@ impl HostFilter {
         addr: [u8; 4],
         port: u16,
         interfaces: InterfaceLookup<'_>,
+        delivery: DeliveryLookup<'_>,
     ) -> HostAction {
-        let destination: Destination<'_> = Destination::new(addr, interfaces);
+        let destination: Destination<'_> = Destination::new(addr, interfaces, delivery);
         // Checking a rule for the local host may need the addresses of the host, so the deny rules
         // for it, which come last (see `new()`), are checked only if the destination would be
         // permitted otherwise, and the allow rules only if nothing else permits it.
@@ -747,7 +826,8 @@ impl HostFilter {
     /// ignoring the DNS exception. This is the verdict for a socket that has no ports, such as a
     /// raw socket.
     pub fn permits(&self, addr: [u8; 4]) -> bool {
-        self.evaluate(None, addr, 0, &interface_addresses) == HostAction::Allow
+        let delivery = |addr: [u8; 4]| delivers_locally(addr, None);
+        self.evaluate(None, addr, 0, &interface_addresses, &delivery) == HostAction::Allow
     }
 
     /// Returns whether a TCP connection to `addr`:`port` is permitted (see
@@ -775,12 +855,14 @@ impl HostFilter {
     /// caller, which can encode them as allow rules instead.
     ///
     /// A rule for the local host covers `addr` if [`HostTarget::LocalHost`] matches it when the
-    /// traffic is checked. If the host cannot list the addresses of its interfaces, such a rule
+    /// traffic is checked, and, for an allow rule, if the routes of the host deliver the traffic to
+    /// it, over `transport` to `port`, to the host itself. If the host cannot tell, such a rule
     /// denies the destinations outside of the loopback block that it may cover, as a deny rule, and
     /// permits none of them, as an allow rule.
     ///
     pub fn permits_endpoint(&self, transport: Option<Transport>, addr: [u8; 4], port: u16) -> bool {
-        self.evaluate(transport, addr, port, &interface_addresses) == HostAction::Allow
+        let delivery = |addr: [u8; 4]| delivers_locally(addr, transport.map(|t| (t, port)));
+        self.evaluate(transport, addr, port, &interface_addresses, &delivery) == HostAction::Allow
     }
 
     ///

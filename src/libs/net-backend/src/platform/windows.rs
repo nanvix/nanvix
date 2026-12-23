@@ -620,6 +620,89 @@ fn owned_ipv4_addresses(rows: &[MIB_UNICASTIPADDRESS_ROW]) -> Vec<[u8; 4]> {
         .collect()
 }
 
+use ::std::sync::atomic::{
+    AtomicBool,
+    Ordering,
+};
+use ::windows_sys::Win32::{
+    Foundation::HANDLE,
+    NetworkManagement::IpHelper::{
+        CancelMibChangeNotify2,
+        NotifyUnicastIpAddressChange,
+        MIB_NOTIFICATION_TYPE,
+    },
+};
+
+/// Watch of the IPv4 addresses of the interfaces of the host: a callback that the host runs after
+/// one of them is added, removed, or changed.
+pub(crate) struct AddressWatch {
+    /// Registration of the callback.
+    handle: HANDLE,
+    /// Whether the callback ran since the last call to [`AddressWatch::take`].
+    changed: &'static AtomicBool,
+}
+
+// SAFETY: the handle is only used to cancel the registration, which any thread may do.
+unsafe impl Send for AddressWatch {}
+
+impl AddressWatch {
+    /// Creates a watch, or returns the error of registering its callback.
+    pub(crate) fn new() -> Result<Self, i32> {
+        // The flag is never freed, since the callback may run while it is cancelled. The network
+        // daemon creates one watch.
+        let changed: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let mut handle: HANDLE = ::core::ptr::null_mut();
+        // SAFETY: the callback reads the flag, which outlives it, and `handle` receives the
+        // registration.
+        let error: u32 = unsafe {
+            NotifyUnicastIpAddressChange(
+                WINSOCK_AF_INET,
+                Some(address_changed),
+                (changed as *const AtomicBool).cast(),
+                0,
+                &mut handle,
+            )
+        };
+        match error {
+            NO_ERROR => Ok(Self { handle, changed }),
+            error => Err(error as i32),
+        }
+    }
+
+    /// Returns whether an address changed since the last call, or since the watch was created.
+    pub(crate) fn take(&mut self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Drop for AddressWatch {
+    fn drop(&mut self) {
+        // SAFETY: the handle is the registration of the watch, which is cancelled once.
+        unsafe { CancelMibChangeNotify2(self.handle) };
+    }
+}
+
+/// Records a change of the addresses of the host in the flag that `context` points to.
+unsafe extern "system" fn address_changed(
+    context: *const ::core::ffi::c_void,
+    _row: *const MIB_UNICASTIPADDRESS_ROW,
+    _kind: MIB_NOTIFICATION_TYPE,
+) {
+    // SAFETY: the context is the flag of a watch, which is never freed.
+    unsafe { &*context.cast::<AtomicBool>() }.store(true, Ordering::Release);
+}
+
+/// Returns whether the host delivers traffic to `addr`, an address of one of its interfaces, to
+/// itself, whatever its flow, which it does: Windows has no routing domains (VRFs) or routing rules
+/// for protocols and ports, and the network daemon lists the addresses of the compartment of its
+/// sockets.
+pub(crate) fn delivers_locally(
+    _addr: [u8; 4],
+    _flow: Option<(crate::filter::Transport, u16)>,
+) -> Result<bool, i32> {
+    Ok(true)
+}
+
 //==================================================================================================
 // Winsock FFI Bindings
 //==================================================================================================

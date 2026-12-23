@@ -155,7 +155,9 @@ that the local host has then. The `host` target matches no other address, even o
 local host, such as a broadcast, multicast, or anycast address outside of `127.0.0.0/8`, or an
 address that the host routes to itself without assigning it to an interface: block such destinations
 with rules of their own. Aliases do not widen an allowlist, which permits only the addresses that it
-names, besides port 53 with `-allow-dns`.
+names, besides port 53 with `-allow-dns`. The network daemon learns of a change of the addresses of
+the host shortly after it happens, so a check right after one may still find the addresses from
+before it.
 
 Each destination is evaluated with fixed precedence, independent of the order of the flags:
 

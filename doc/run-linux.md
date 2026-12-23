@@ -185,9 +185,13 @@ each `-block-host` rule that names a single address that the local host has then
 matches no other address, even one that reaches the local host, such as a broadcast or multicast
 address outside of `127.0.0.0/8`, or an address that the host routes to itself without assigning it
 to an interface: block such destinations with rules of their own. Aliases do not widen an allowlist,
-which permits only the addresses that it names, besides port 53 with `-allow-dns`. Rules check the
-destination that the guest names, not the routes of the host (such as those of VRFs) or its
-destination NAT, so an `-allow-host` rule for `host` may permit traffic that leaves the host.
+which permits only the addresses that it names, besides port 53 with `-allow-dns`. An `-allow-host`
+rule for `host` permits an address of an interface outside of `127.0.0.0/8` only if the routes of
+the host deliver the traffic of the network daemon to it, on its transport and port, to the host
+itself, which they do not on a host with VRFs for an address of an interface of another VRF, and not
+if the host cannot tell. The check ignores the routing rules of the host that match the source
+address or port of the traffic, which the host picks when a socket connects or sends, and its
+destination NAT, so such a rule may still permit traffic that leaves the host.
 
 Each destination is evaluated with fixed precedence, independent of the order of the flags:
 
