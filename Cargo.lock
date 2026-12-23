@@ -3558,6 +3558,7 @@ dependencies = [
  "static_assert",
  "sys",
  "sysalloc",
+ "sysapi",
  "syslog",
 ]
 

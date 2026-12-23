@@ -64,11 +64,13 @@ pub use ::sysapi::{
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
 pub struct TimerEvent<V = usize> {
-    /// Notification method: [`SIGEV_NONE`] or [`SIGEV_SIGNAL`].
+    /// Notification method: [`SIGEV_NONE`], [`SIGEV_SIGNAL`], or [`SIGEV_THREAD`], for which the
+    /// C library takes the notifications through the `timer_wait()` kernel call.
     pub notify: i32,
     /// Signal posted on each expiration when `notify` is [`SIGEV_SIGNAL`].
     pub signo: i32,
-    /// Value that accompanies the signal in the `si_value` member of its `siginfo_t`.
+    /// Value that accompanies the signal in the `si_value` member of its `siginfo_t`, or the
+    /// notification that `timer_wait()` takes.
     pub value: V,
 }
 
@@ -119,6 +121,21 @@ pub struct RawTimerSpec {
     2 * mem::size_of::<u64>() + 2 * mem::size_of::<u32>()
 );
 
+///
+/// # Description
+///
+/// Request of the `timer_wait()` kernel call, through which the C library waits for the
+/// notifications of the per-process timers that notify a thread ([`SIGEV_THREAD`]).
+///
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum TimerWaitRequest {
+    /// Takes the oldest notification of these timers, and sleeps until one is queued if there is
+    /// none, unless the wait of the process was ended.
+    Take,
+    /// Ends the current wait of the process, or its next one.
+    End,
+}
+
 //==================================================================================================
 // Implementations
 //==================================================================================================
@@ -146,6 +163,28 @@ impl TryFrom<RawTimerSpec> for TimerSpec {
         ) {
             (Some(interval), Some(value)) => Ok(Self { interval, value }),
             _ => Err(Error::new(ErrorCode::InvalidArgument, "invalid timer setting")),
+        }
+    }
+}
+
+impl From<TimerWaitRequest> for u32 {
+    fn from(request: TimerWaitRequest) -> Self {
+        match request {
+            TimerWaitRequest::Take => 0,
+            TimerWaitRequest::End => 1,
+        }
+    }
+}
+
+impl TryFrom<u32> for TimerWaitRequest {
+    type Error = Error;
+
+    /// Converts a raw request, failing with [`ErrorCode::InvalidArgument`] if it names none.
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        match raw {
+            0 => Ok(Self::Take),
+            1 => Ok(Self::End),
+            _ => Err(Error::new(ErrorCode::InvalidArgument, "invalid timer wait request")),
         }
     }
 }

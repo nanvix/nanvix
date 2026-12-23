@@ -84,6 +84,7 @@ pub use timer::{
     timer_getoverrun,
     timer_gettime,
     timer_settime,
+    timer_wait,
 };
 pub use unlock_mutex::unlock_mutex;
 pub use wait_cond::wait_cond;

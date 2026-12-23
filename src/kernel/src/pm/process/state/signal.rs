@@ -66,6 +66,7 @@ pub use timer::{
     TimerClock,
     TimerNow,
     TimerTable,
+    WaitStep,
 };
 
 //==================================================================================================
@@ -140,8 +141,8 @@ pub struct SignalControl {
     /// Registered by the `SigRestorer` kernel call and read when an asynchronous signal frame is
     /// built, to set the handler's return address.
     restorer: Option<VirtualAddress>,
-    /// Timers that post signals to the process: the one-shot `SIGALRM` timer of `alarm()`, whose
-    /// deadline is independent of thread sleep deadlines, and the POSIX timers.
+    /// Timers of the process: the one-shot `SIGALRM` timer of `alarm()`, whose deadline is
+    /// independent of thread sleep deadlines, and the POSIX timers.
     timers: TimerTable,
 }
 

@@ -199,6 +199,25 @@ impl SleepingProcess {
         }
     }
 
+    ///
+    /// # Description
+    ///
+    /// Wakes the thread that waits for the notifications of the timers that notify a thread, once
+    /// it must take one (see
+    /// [`TimerTable::notified_waiter`](super::signal::TimerTable::notified_waiter)). The timers
+    /// must have expired first (see [`Self::wakeup_alarm`]).
+    ///
+    /// # Returns
+    ///
+    /// The process, runnable, if the waiter was woken. Otherwise, the unchanged process.
+    ///
+    pub fn wakeup_timer_waiter(self) -> Result<RunnableProcess, SleepingProcess> {
+        match self.state.signals().timers().notified_waiter() {
+            Some(tid) => self.wakeup(tid),
+            None => Err(self),
+        }
+    }
+
     /// Expires the due timers of the process (see [`ProcessRefMut::expire_timers`]), and wakes the
     /// threads that they concern: a sleeping thread that can take a pending timer signal is
     /// interrupted to take it, or else every thread whose own alarm has expired times out.

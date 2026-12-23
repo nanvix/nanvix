@@ -378,8 +378,10 @@ impl RunnableProcess {
     /// would never have its alarm serviced until the whole process quiesced, allowing a CPU-bound
     /// sibling thread to starve another thread's timed wait.
     /// Also services the process's timers (see [`ProcessRefMut::expire_timers`]), waking an eligible
-    /// sleeper for each pending timer signal that no ready thread can accept. Retained interrupted
-    /// threads do not count: they cannot run before the ready ones block.
+    /// sleeper for each pending timer signal that no ready thread can accept, and the thread that
+    /// waits for the notifications of the timers that notify a thread once it must take one (see
+    /// [`TimerTable::notified_waiter`](super::signal::TimerTable::notified_waiter)). Retained
+    /// interrupted threads do not count: they cannot run before the ready ones block.
     ///
     /// # Parameters
     ///
@@ -391,6 +393,7 @@ impl RunnableProcess {
         for thread in self.ready_threads.iter() {
             wake_signals &= thread.thread_state().blocked();
         }
+        let waiter: Option<ThreadIdentifier> = self.state.signals().timers().notified_waiter();
 
         // Take the sleeping-thread list, returning early when there is nothing to service.
         let mut sleeping_threads: VecDeque<SleepingThread> = match self.sleeping_threads.take() {
@@ -408,6 +411,10 @@ impl RunnableProcess {
             let Some(thread) = sleeping_threads.pop_front() else {
                 break;
             };
+            if waiter == Some(thread.id()) {
+                self.ready_threads.push_back(thread.wakeup());
+                continue;
+            }
             let blocked: SigSet = thread.thread_state().blocked();
             if (wake_signals & !blocked) != 0 {
                 wake_signals &= blocked;

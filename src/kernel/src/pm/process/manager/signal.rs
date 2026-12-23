@@ -335,6 +335,41 @@ impl ProcessManager {
     ///
     /// # Description
     ///
+    /// Ends the wait of a process for the notifications of its POSIX timers that notify a thread:
+    /// the thread that waits for them is woken, to stop waiting, or else the next thread that waits
+    /// stops at once (see
+    /// [`TimerTable::end_wait`](crate::pm::process::state::signal::TimerTable::end_wait)).
+    ///
+    /// # Parameters
+    ///
+    /// - `pid`: Identifier of the process.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Otherwise, an error is returned instead.
+    ///
+    /// # Errors
+    ///
+    /// This function returns an error if the process does not exist.
+    ///
+    pub fn end_timer_wait(&mut self, pid: ProcessIdentifier) -> Result<(), Error> {
+        let waiter: Option<ThreadIdentifier> = self
+            .find_process_mut(pid)?
+            .state_mut()
+            .signals_mut()
+            .timers_mut()
+            .end_wait();
+        // The waiter may not sleep yet, or not anymore, which leaves nothing to wake: it stops
+        // before it sleeps again.
+        if let Some(tid) = waiter {
+            self.try_wakeup_thread(tid);
+        }
+        Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
     /// Delivers a signal that the host asks for to the initial process, as `kill()` does when the
     /// kernel posts it: the disposition and masks of the process decide whether the signal is
     /// caught, ignored, left pending, or takes its default action (see [`Self::kill`]). If the

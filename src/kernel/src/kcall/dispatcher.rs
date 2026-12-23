@@ -296,6 +296,12 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
         KcallNumber::TimerGettime => pm::timer_gettime(pid, arg0, arg1),
         KcallNumber::TimerDelete => pm::timer_delete(pid, arg0),
         KcallNumber::TimerGetoverrun => pm::timer_getoverrun(pid, arg0),
+        // SAFETY: The calling thread is not the kernel, no resources are held, and the calling
+        // process does not hold a reference to the process manager.
+        KcallNumber::TimerWait => match unsafe { pm::timer_wait(pid, tid, arg0, arg1) } {
+            Ok(timer_id) => KcallResult::Success(timer_id.into()),
+            Err(sleep_error) => handle_sleep_error(sleep_error, call),
+        },
 
         // Unknown kernel call.
         _ => {
@@ -418,6 +424,7 @@ const fn polls_ikc_messages(kcall: KcallNumber) -> bool {
         | KcallNumber::TimerGettime
         | KcallNumber::TimerDelete
         | KcallNumber::TimerGetoverrun
+        | KcallNumber::TimerWait
         | KcallNumber::GetEntropy
         | KcallNumber::Invalid => true,
     }

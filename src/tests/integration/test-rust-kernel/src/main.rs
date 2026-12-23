@@ -39,6 +39,7 @@ mod rendezvous;
 mod signal_epoch;
 mod source_spoofing;
 mod thread_create_args;
+mod timer_wait;
 mod tls;
 mod transfer_buffers;
 
@@ -73,6 +74,7 @@ const MODULES: &[Module] = &[
     ("thread_create_args", thread_create_args::run),
     ("copy_to_user", copy_to_user::run),
     ("transfer_buffers", transfer_buffers::run),
+    ("timer_wait", timer_wait::run),
     ("debug", debug::run),
 ];
 

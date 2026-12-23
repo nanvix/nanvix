@@ -249,6 +249,11 @@ Each child installs a `SIGSEGV` handler and reads one byte: one at the address w
 process maps the page, which `mmio_info()` reports, and the other at the guest-physical address of
 the page. Both reads must fault, as a memory-mapped I/O region is mapped only into the process that
 attaches it.
+The `test-rust-kernel` timer-notification tests issue the `timer_wait()` kernel call directly. The
+notifications of a periodic timer that notifies a thread (`SIGEV_THREAD`) must wake the thread that
+waits for them, carry the identifier and the value of the timer, post no signal, and count as
+overruns the expirations that elapse while one awaits being taken. Ending the wait must stop the
+thread that waits, or else the next thread that waits.
 The `test-rust-network` pull-timeout cases issue the `recvfrom()` exchange by hand, so that they
 control the wait of the bulk pull of the datagram from the host, and send the datagram only after
 the pull ended: after its timeout expired, or after `SIGALRM` interrupted a pull without a timeout.
