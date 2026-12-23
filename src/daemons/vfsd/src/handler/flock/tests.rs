@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 use super::*;
+// The tests share the process that the VFS library serves with the other tests that drive it.
+use crate::tests::VFS_SERIAL as SERIAL;
 use ::sys::ipc::RequestIdentifier;
 use ::sysapi::fcntl::file_access_mode::O_RDWR;
 use ::syscall::SystemCallMessage;
@@ -30,10 +32,6 @@ static VANISHING: ::spin::Mutex<Vec<i32>> = ::spin::Mutex::new(Vec::new());
 
 /// Answer that vfsd sent to the caller, which never waits.
 static ANSWERED: ::spin::Mutex<Option<Message>> = ::spin::Mutex::new(None);
-
-/// Serializes the tests, which share the locks of the daemon, the deliveries of the doubles, and
-/// the process that the VFS library serves.
-static SERIAL: ::spin::Mutex<()> = ::spin::Mutex::new(());
 
 /// Stands in for the kernel call that registers a deferred empty push, which fails for the threads
 /// that are gone.

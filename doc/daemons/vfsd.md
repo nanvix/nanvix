@@ -23,6 +23,7 @@ the protocols used at its boundaries, and the state machines observed by clients
 - Keeping the namespace of POSIX named semaphores and parking blocked `sem_wait()` calls.
 - Keeping the POSIX message queues and parking blocked `mq_send()` and `mq_receive()` calls.
 - Keeping the `flock()` locks of open file descriptions and parking blocked `flock()` calls.
+- Keeping the record locks of `fcntl()` and parking blocked `F_SETLKW` requests.
 - Cloning and reclaiming filesystem state on fork, exec, and process exit.
 - Reclaiming the requests of client threads that terminate while their siblings keep running.
 - Tracking socket descriptors in the flat descriptor table and forwarding final endpoint closes to
@@ -146,6 +147,7 @@ The daemon keeps protocol state separate from filesystem object state:
 | Named semaphores      | Name, or PID and `sem_t` address | Value, FIFO waiters, and references.        |
 | Message queues        | Name, or PID and descriptor | Messages, FIFO senders and receivers.            |
 | `flock()` locks       | File identity, host file ID, or device and inode | Lock of each description, FIFO waiters. |
+| Record locks          | Same as the `flock()` locks | Locked ranges of each process, FIFO waiters.          |
 
 Pipe bytes and endpoint reference counts live in the VFS library, not in the wait table. File
 descriptor slots reference shared open-file descriptions, so duplicated and inherited descriptors
@@ -669,6 +671,38 @@ process exit drop the queued requests of the process, and the termination of a t
 descriptor while it waits fails with `EBADF`, before `vfsd` grants any request a lock that the same
 event gave up.
 
+### Record Lock Protocol
+
+`vfsd` keeps the record locks of `fcntl()` (`F_GETLK`, `F_SETLK`, and `F_SETLKW`) in the
+`RecordLockTable` of the VFS library, by the same files as the `flock()` locks, of which they are
+independent, as on Linux. A record lock locks a range of bytes of a file for a process. Read locks
+(`F_RDLCK`) of different processes coexist, while a write lock (`F_WRLCK`) conflicts with every lock
+of another process on its bytes. A lock replaces the locks of its process on its range, which it
+splits at its ends, and merges with the locks of the same kind that it touches. A process gives its
+locks on a file up once it closes any of its descriptors of the file, by `close()`, `dup2()`, or
+`exec()`, and all of them once it exits; `exec()` keeps its other locks, and the child of `fork()`
+gets none. `vfsd` holds at most 1024 record locks over every file: a request that would need more,
+even to split a lock in two, fails with `ENOLCK`.
+
+The C library sends a single `RecordLockRequest` with the descriptor, the command, and the
+`struct flock`. Its range starts from the start of the file or from the offset of the descriptor:
+the C library turns a range from the end of the file into one from its start, with the size that
+`fstat()` reports. A read lock needs a descriptor open for reading, and a write lock one open for
+writing (`EBADF`). `F_GETLK` reports the lock of another process that conflicts with the request and
+starts first, with that process, or `F_UNLCK`. `F_SETLK` sets or removes a lock at once, and fails
+with `EAGAIN` if the lock conflicts with the lock of another process. A request of `F_SETLKW` that
+conflicts fails with `EDEADLK` if the process of a lock that it conflicts with waits, directly or
+through other processes, for a lock of its own process, the threads of a process counting as one, as
+on Linux. Otherwise it waits as a blocking `flock()` does (see
+[File Lock Protocol](#file-lock-protocol)), with `RecordLockResponse` and
+`RecordLockCancelRequest`, in a wait table bounded as the others are. Each time locks are given up,
+by `F_UNLCK`, by a lock that replaces locks of its process, by a process that exits, or by a process
+that closes a descriptor, which the VFS library reports after the event that closed it, `vfsd`
+grants the queued requests that no longer conflict, in arrival order. A request that waits through
+a descriptor that its process closes fails with `EBADF`, before `vfsd` grants any request a lock
+that the close gave up. Whether a request waited or not, `vfsd` changes its locks only once the
+response reaches its thread, as no thread would know of the change otherwise.
+
 ### Process-Management Protocol
 
 Process-management messages are nested under `SystemMessageHeader::ProcessManagement`. Only IPC
@@ -692,8 +726,8 @@ barrier for the same process.
 
 Exec and process exit purge incomplete request assemblers, pending HostFS operations, and parked
 console and pipe operations for the affected process. They also close its named semaphores and its
-message queue descriptors and drop its queued `flock()` requests, and a successful fork clone gives
-the child the semaphores and descriptors of its parent.
+message queue descriptors and drop its queued file lock requests, exit gives up its record locks,
+and a successful fork clone gives the child the semaphores and descriptors of its parent.
 
 `vfsd` also sends fire-and-forget terminal-access and terminal-signal notifications to `procd` for
 job-control policy and delivery.
@@ -710,14 +744,14 @@ every message that the thread sent before it terminated, so `vfsd` has handled t
 accepted only from the kernel sender.
 
 On such an event, `vfsd` drops what the terminated thread left behind: its incomplete multipart
-requests, its parked console reads, its queued semaphore and `flock()` waits, its waiting message
+requests, its parked console reads, its queued semaphore and file lock waits, its waiting message
 queue sends and receives, its parked pipe reads, and its parked pipe writes, whose bytes that the
 pipe did not accept yet are discarded as on cancellation, as is the message of a dropped send. Its
 pending HostFS operations become tombstones, so a late reply completes no operation of another
 thread, and a successful late open is closed remotely. The requests of sibling threads are kept, and
 the pipes and the console queue that lost a request are serviced again, so that a request that
 waited behind a dropped one proceeds as soon as it can. A dropped semaphore wait holds up no other
-request: a semaphore that has waiters has the value zero. Neither does a dropped `flock()` wait, as
+request: a semaphore that has waiters has the value zero. Neither does a dropped file lock wait, as
 every waiting request conflicts with a lock, nor a dropped message queue send, which made no room,
 and a message that was reserved for a dropped receive is already being retried, so that it goes to
 the next receive.

@@ -13,6 +13,7 @@ pub(crate) mod mqueue;
 pub(crate) mod pipe;
 mod poll;
 mod readwrite;
+pub(crate) mod record_lock;
 pub(crate) mod semaphore;
 mod short;
 

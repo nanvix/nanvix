@@ -205,8 +205,10 @@ pub fn main() {
 
     // Process any messages that were buffered during the signup phase.
     while let Some(message) = buffered_messages.pop_front() {
-        // A message may drop the last descriptor of a description that holds a `flock()` lock.
+        // A message may drop the last descriptor of a description that holds a `flock()` lock, or
+        // close a descriptor of a process that holds record locks.
         handler::flock::serve_released();
+        handler::record_lock::serve_closed();
         if message.message_type == MessageType::ThreadTerminationEvent {
             if let Err(e) = thread_exit::handle_thread_termination(
                 &message,
@@ -241,8 +243,10 @@ pub fn main() {
     // Single event loop: processes both IPC messages from guest apps and IKC responses
     // from hostfsd without nesting or blocking waits.
     loop {
-        // Grant the `flock()` requests that the descriptions which the last event dropped held up.
+        // Grant the `flock()` requests that the descriptions which the last event dropped held up,
+        // and the record lock requests that the descriptors which it closed held up.
         handler::flock::serve_released();
+        handler::record_lock::serve_closed();
         match ::sys::kcall::ipc::__kcall_recv() {
             Ok(message) => match message.message_type {
                 MessageType::Ipc => {
