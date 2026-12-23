@@ -896,10 +896,17 @@ async fn standalone_io_handler(
     let mut worker_long_op_id: Option<::hostfs_api::OperationId> = None;
 
     let network_daemon: Option<Arc<NetworkDaemon>> = if networking_mode.is_enabled() {
-        match NetworkDaemon::new(host_filter, host_ingress) {
-            Ok(nd) => Some(Arc::new(nd)),
-            Err(e) => {
+        // Creating the daemon blocks on calls to the host, such as the initialization of the
+        // platform networking, so it runs on the blocking pool, as each networking request does.
+        let initialize = move || NetworkDaemon::new(host_filter, host_ingress);
+        match tokio::task::spawn_blocking(initialize).await {
+            Ok(Ok(nd)) => Some(Arc::new(nd)),
+            Ok(Err(e)) => {
                 error!("standalone io_handler: failed to initialize network daemon: {e}");
+                None
+            },
+            Err(e) => {
+                error!("standalone io_handler: network daemon initialization aborted: {e}");
                 None
             },
         }
