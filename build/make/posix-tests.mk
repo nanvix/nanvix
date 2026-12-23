@@ -395,6 +395,7 @@ clean-posix-tests:
 	$(RM_CMD) $(POSIX_TEST_EXEC_SIGNALS_IMG)
 	$(RM_CMD) $(POSIX_TEST_SIGNAL_EXEC_IMG)
 	$(RM_CMD) $(POSIX_TEST_RLIMIT_IMG)
+	$(RM_CMD) $(POSIX_TEST_AIO_IMG)
 	$(FORCE_RM_CMD) $(BINARIES_DIR)/posix-tests-ramfs-seed
 	$(FORCE_RM_CMD) $(foreach suite,$(POSIX_TEST_SOLIB_SUITES),$(BINARIES_DIR)/posix-tests-ramfs-$(suite)-seed)
 	$(FORCE_RM_CMD) $(POSIX_TEST_RUNPATH_SEED)
@@ -421,6 +422,7 @@ clean-posix-tests:
 	$(FORCE_RM_CMD) $(POSIX_TEST_EXEC_SIGNALS_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_SIGNAL_EXEC_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TEST_RLIMIT_SEED)
+	$(FORCE_RM_CMD) $(POSIX_TEST_AIO_SEED)
 	$(FORCE_RM_CMD) $(POSIX_TESTS_OBJDIR)
 
 #---------------------------------------------------------------------------------------------------
@@ -1678,6 +1680,28 @@ $(POSIX_TEST_RLIMIT_IMG): $(BINARIES_DIR)/$(POSIX_TEST_RLIMIT_SUITE).$(EXEC_FORM
 		$(POSIX_TEST_RLIMIT_SEED)/bin/prog
 	$(MKRAMFS) -o $@ $(POSIX_TEST_RLIMIT_SEED)
 
+#---------------------------------------------------------------------------------------------------
+# aio-c: self re-exec fixture.
+#---------------------------------------------------------------------------------------------------
+#
+# test-c-aio validates asynchronous I/O, which writes files, so its image is writable. Its exec()
+# test runs a child that queues requests and execv()s /bin/prog, which (re-exec'd with
+# argv[1]=="aio-exec") checks that the requests completed, so the suite ELF is staged a second time
+# in this per-suite RAMFS image under that path. /bin/prog IS the suite ELF, so no extra build step
+# is needed beyond copying it into the seed.
+
+POSIX_TEST_AIO_SUITE := test-c-aio
+POSIX_TEST_AIO_SEED  := $(BINARIES_DIR)/posix-tests-ramfs-$(POSIX_TEST_AIO_SUITE)-seed
+POSIX_TEST_AIO_IMG   := $(BINARIES_DIR)/posix-tests-ramfs-$(POSIX_TEST_AIO_SUITE).img
+
+$(POSIX_TEST_AIO_IMG): $(BINARIES_DIR)/$(POSIX_TEST_AIO_SUITE).$(EXEC_FORMAT) \
+		all-host-binaries-mkramfs
+	$(FORCE_RM_CMD) $(POSIX_TEST_AIO_SEED)
+	@$(MKDIR_CMD) $(POSIX_TEST_AIO_SEED)/bin
+	$(CP_CMD) $(BINARIES_DIR)/$(POSIX_TEST_AIO_SUITE).$(EXEC_FORMAT) \
+		$(POSIX_TEST_AIO_SEED)/bin/prog
+	$(MKRAMFS) -o $@ $(POSIX_TEST_AIO_SEED)
+
 # The per-suite boot arguments that pair each suite with its RAMFS image
 # (`-ramfs <img>`) or enable host networking (`-allow-host-networking`) now live
 # in the nanvix-test harness configs (test/test-posix.toml and
@@ -1705,7 +1729,7 @@ POSIX_TEST_DLFCN_FIXTURE_IMGS := $(POSIX_TEST_SOLIB_IMGS) $(POSIX_TEST_RUNPATH_I
 # These images also use shared bin/ paths and must be rebuilt when the build configuration changes.
 $(POSIX_TEST_RAMFS_IMG) $(POSIX_TEST_DLFCN_FIXTURE_IMGS) $(POSIX_TEST_EXECVP_IMG) \
 		$(POSIX_TEST_EXEC_SIGNALS_IMG) $(POSIX_TEST_SIGNAL_EXEC_IMG) \
-		$(POSIX_TEST_RLIMIT_IMG): $(BUILD_CONFIG_SENTINEL)
+		$(POSIX_TEST_RLIMIT_IMG) $(POSIX_TEST_AIO_IMG): $(BUILD_CONFIG_SENTINEL)
 
 .PHONY: all-posix-test-images
 all-posix-test-images: $(POSIX_TEST_INITRDS) \
@@ -1715,7 +1739,8 @@ all-posix-test-images: $(POSIX_TEST_INITRDS) \
 		$(POSIX_TEST_EXECVP_IMG) \
 		$(POSIX_TEST_EXEC_SIGNALS_IMG) \
 		$(POSIX_TEST_SIGNAL_EXEC_IMG) \
-		$(POSIX_TEST_RLIMIT_IMG)
+		$(POSIX_TEST_RLIMIT_IMG) \
+		$(POSIX_TEST_AIO_IMG)
 	@echo "All POSIX C test-suite images built."
 
 .PHONY: run-posix-tests
@@ -1746,7 +1771,7 @@ ifeq ($(filter $(TARGET),x86 x86_64),)
 run-posix-tests:
 	@echo "Skipping POSIX C test suites (no guest C toolchain for TARGET=$(TARGET))."
 else
-run-posix-tests: $(POSIX_HEADERS_CXX_STAMP) $(POSIX_TEST_INITRDS) $(if $(strip $(POSIX_TEST_RAMFS_SUITES)),$(POSIX_TEST_RAMFS_IMG)) $(POSIX_TEST_NETWORK_HOSTFS_MARKER) $(POSIX_TEST_DLFCN_FIXTURE_IMGS) $(POSIX_TEST_EXECVP_IMG) $(POSIX_TEST_EXEC_SIGNALS_IMG) $(POSIX_TEST_SIGNAL_EXEC_IMG) $(POSIX_TEST_RLIMIT_IMG)
+run-posix-tests: $(POSIX_HEADERS_CXX_STAMP) $(POSIX_TEST_INITRDS) $(if $(strip $(POSIX_TEST_RAMFS_SUITES)),$(POSIX_TEST_RAMFS_IMG)) $(POSIX_TEST_NETWORK_HOSTFS_MARKER) $(POSIX_TEST_DLFCN_FIXTURE_IMGS) $(POSIX_TEST_EXECVP_IMG) $(POSIX_TEST_EXEC_SIGNALS_IMG) $(POSIX_TEST_SIGNAL_EXEC_IMG) $(POSIX_TEST_RLIMIT_IMG) $(POSIX_TEST_AIO_IMG)
 	@test -f $(NANVIX_TEST_BIN) || { echo "ERROR: $(NANVIX_TEST_BIN) missing; run './z build -- all' first."; exit 1; }
 	@test -f $(NANVIXD) || { echo "ERROR: $(NANVIXD) missing; run './z build -- all' first."; exit 1; }
 	@test -f $(KERNEL) || { echo "ERROR: $(KERNEL) missing; run './z build -- all' first."; exit 1; }

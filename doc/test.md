@@ -385,6 +385,20 @@ once their deadlines passed, and end within a second of them, as the `sem_timedw
 uninitialized: attributes with only `mq_maxmsg` and `mq_msgsize` set for `mq_open()`, or only
 `mq_flags` for `mq_setattr()`, a message with the padding of a structure, which is read back member
 by member, and the storage for a received message and its priority.
+The `posix/test-c-aio` suite covers asynchronous I/O: `aio_write()` and `aio_read()` at offsets,
+also past the end of the file and with many requests in progress at once; a pipe, whose requests
+ignore their offsets, and a description opened with `O_APPEND`, whose writes append in the order of
+their requests on the file systems that keep `O_APPEND`; the errors that the calls report (`EINVAL`,
+and `EAGAIN` past `AIO_MAX`, which `sysconf()` reports) and those that end requests (`EBADF`, also
+for an empty request, and `EINVAL`); `aio_return()`, which retrieves a return status once, after
+which the control block queues another request; the order in which the worker runs the requests,
+which a read from an empty pipe holds; a signal that targets the process while the worker waits,
+which must stay pending while the main thread blocks it, as the worker blocks it too; `fork()` with
+requests in progress, after which the child runs requests of its own, and none of its parent; and
+`exec()` while writes, and a read into a shared mapping of a file, wait behind a read from an empty
+pipe, which `exec()` must wait for before it writes the mapping back. The image that `exec()` starts
+is the suite itself, staged as `/bin/prog` in its RAMFS image, which checks the files that the
+requests wrote.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges
