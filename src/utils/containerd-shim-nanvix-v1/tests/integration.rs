@@ -59,6 +59,9 @@ const SIGTERM: u32 = 15;
 /// Exit status of a task that the shim killed with [`SIGTERM`]: nanvixd stops its VM at once.
 const KILLED_EXIT_STATUS: u32 = 128 + SIGTERM;
 
+/// Input that the lifecycle tests give the guest, which echoes it to its standard output.
+const INPUT: &str = "Hello from the standard input of the task!\n";
+
 /// Configuration of the shim that `scripts/install-shim.sh` installs, which the shim prefers over
 /// the one in its working directory (see `NanvixRuntimeConfig::load_or_default()`).
 const INSTALLED_SHIM_CONFIG: &str = "/etc/nanvix/shim-config.toml";
@@ -67,8 +70,8 @@ const INSTALLED_SHIM_CONFIG: &str = "/etc/nanvix/shim-config.toml";
 struct NanvixPaths {
     nanvixd: PathBuf,
     mkramfs: PathBuf,
-    hello_elf: PathBuf,
-    /// Guest program that runs until it is killed: it waits for input that never comes.
+    /// Guest program that echoes its standard input to its standard output, until its end: it runs
+    /// until it is killed if its input never ends.
     echo_elf: PathBuf,
 }
 
@@ -88,15 +91,10 @@ impl NanvixPaths {
         let paths = Self {
             nanvixd: base.join(format!("nanvixd{HOST_EXE_SUFFIX}")),
             mkramfs: base.join(format!("mkramfs{HOST_EXE_SUFFIX}")),
-            hello_elf: base.join("hello-rust-nostd.elf"),
             echo_elf: base.join("echo-rust-nostd.elf"),
         };
 
-        if paths.nanvixd.exists()
-            && paths.mkramfs.exists()
-            && paths.hello_elf.exists()
-            && paths.echo_elf.exists()
-        {
+        if paths.nanvixd.exists() && paths.mkramfs.exists() && paths.echo_elf.exists() {
             Some(paths)
         } else {
             None
@@ -156,6 +154,55 @@ fn make_sandbox_config(
     }
 }
 
+/// Standard input of a task that the test holds open without writing to it, so that a guest that
+/// reads it runs until it is killed: a FIFO that the test holds open on Unix, or a named pipe that it
+/// serves on Windows.
+struct HeldStdin {
+    /// Path of the endpoint, as containerd names it.
+    path: String,
+    /// Read and write end of the FIFO, which never lets it reach its end.
+    #[cfg(unix)]
+    _fifo: std::fs::File,
+    /// Server of the named pipe, which never lets it reach its end.
+    #[cfg(windows)]
+    _server: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+impl HeldStdin {
+    #[cfg(unix)]
+    fn open(directory: &Path, id: &str) -> Self {
+        let path: PathBuf = directory.join(format!("{id}-stdin"));
+        let c_path: std::ffi::CString = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+            .expect("path should have no NUL");
+        // SAFETY: `c_path` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo failed");
+        // Opening a FIFO for reading and writing does not wait for its other end.
+        let fifo: std::fs::File = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("failed to open the stdin FIFO");
+        Self {
+            path: path.display().to_string(),
+            _fifo: fifo,
+        }
+    }
+
+    #[cfg(windows)]
+    fn open(_directory: &Path, id: &str) -> Self {
+        let path: String = format!(r"\\.\pipe\nanvix-shim-test-{}-{id}-stdin", std::process::id());
+        let server: tokio::net::windows::named_pipe::NamedPipeServer =
+            tokio::net::windows::named_pipe::ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&path)
+                .expect("failed to create the stdin named pipe");
+        Self {
+            path,
+            _server: server,
+        }
+    }
+}
+
 // ─── Full lifecycle: no ramfs ────────────────────────────────────────────────
 
 #[tokio::test]
@@ -172,13 +219,16 @@ async fn test_standalone_lifecycle_no_ramfs() {
 
     let tmp = tempfile::tempdir().unwrap();
     let rootfs = tmp.path().join("rootfs");
-    build_rootfs(&rootfs, &paths.hello_elf, false);
+    build_rootfs(&rootfs, &paths.echo_elf, false);
 
     let runtime_config = paths.runtime_config(tmp.path());
     let runtime = StandaloneRuntime::new("test-no-ramfs".to_string(), runtime_config.clone());
     let mut sandbox_config = make_sandbox_config("test-no-ramfs", &rootfs, &runtime_config, false);
 
-    // Point stdout to a temp file so we can verify it after execution.
+    // The guest reads its input from a file, and writes it to another one, which the test checks.
+    let stdin_file: PathBuf = tmp.path().join("stdin.txt");
+    std::fs::write(&stdin_file, INPUT).expect("failed to write the input of the task");
+    sandbox_config.stdin = stdin_file;
     let stdout_file = tmp.path().join("stdout.log");
     sandbox_config.stdout = stdout_file.clone();
 
@@ -197,7 +247,7 @@ async fn test_standalone_lifecycle_no_ramfs() {
     assert!(pid > 0, "Expected a valid PID, got {}", pid);
     assert!(matches!(runtime.state().await.unwrap(), WorkloadState::Running { .. }));
 
-    // Give the application a moment to execute.
+    // Give the application a moment to execute: it exits once it echoed its input.
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
     // Kill — terminates the application via the HTTP API and retrieves its exit code.
@@ -207,13 +257,10 @@ async fn test_standalone_lifecycle_no_ramfs() {
     let (exit_code, _) = runtime.wait().await;
     eprintln!("  nanvixd exited with code {}", exit_code);
 
-    // Verify stdout — the guest console output should have been written to the file.
+    // Verify stdout — the guest application echoed its input to the file.
     let stdout_output = std::fs::read_to_string(&stdout_file)
         .unwrap_or_else(|e| panic!("failed to read stdout file {:?}: {}", stdout_file, e));
-    assert!(
-        !stdout_output.is_empty(),
-        "Expected non-empty stdout from the guest application, but the stdout file was empty"
-    );
+    assert_eq!(stdout_output, INPUT, "the guest application did not echo its input to stdout");
     eprintln!("  stdout ({} bytes): {}", stdout_output.len(), stdout_output.trim());
 
     // Cleanup — stops the daemon and removes temp files.
@@ -237,13 +284,16 @@ async fn test_standalone_lifecycle_with_ramfs() {
 
     let tmp = tempfile::tempdir().unwrap();
     let rootfs = tmp.path().join("rootfs");
-    build_rootfs(&rootfs, &paths.hello_elf, true);
+    build_rootfs(&rootfs, &paths.echo_elf, true);
 
     let runtime_config = paths.runtime_config(tmp.path());
     let runtime = StandaloneRuntime::new("test-with-ramfs".to_string(), runtime_config.clone());
     let mut sandbox_config = make_sandbox_config("test-with-ramfs", &rootfs, &runtime_config, true);
 
-    // Point stdout to a temp file so we can verify it after execution.
+    // The guest reads its input from a file, and writes it to another one, which the test checks.
+    let stdin_file: PathBuf = tmp.path().join("stdin.txt");
+    std::fs::write(&stdin_file, INPUT).expect("failed to write the input of the task");
+    sandbox_config.stdin = stdin_file;
     let stdout_file = tmp.path().join("stdout.log");
     sandbox_config.stdout = stdout_file.clone();
 
@@ -270,18 +320,51 @@ async fn test_standalone_lifecycle_with_ramfs() {
     let (exit_code, _) = runtime.wait().await;
     eprintln!("  nanvixd (with ramfs) exited with code {}", exit_code);
 
-    // Verify stdout — the guest console output should have been written to the file.
+    // Verify stdout — the guest application echoed its input to the file.
     let stdout_output = std::fs::read_to_string(&stdout_file)
         .unwrap_or_else(|e| panic!("failed to read stdout file {:?}: {}", stdout_file, e));
-    assert!(
-        !stdout_output.is_empty(),
-        "Expected non-empty stdout from the guest application, but the stdout file was empty"
-    );
+    assert_eq!(stdout_output, INPUT, "the guest application did not echo its input to stdout");
     eprintln!("  stdout ({} bytes): {}", stdout_output.len(), stdout_output.trim());
 
     // Cleanup — should remove the ramfs image
     runtime.cleanup().await.unwrap();
     assert!(!img_path.exists(), "ramfs image should have been cleaned up");
+}
+
+// ─── Null IO: no standard streams ───────────────────────────────────────────
+
+/// A task whose standard streams containerd does not name (null IO, as `ctr run --null-io` asks
+/// for) gets the null device for all three: its guest reads the end of its input at once, and
+/// exits.
+#[tokio::test]
+async fn test_standalone_null_io() {
+    let paths = match NanvixPaths::discover() {
+        Some(p) => p,
+        None => {
+            eprintln!("SKIP: Nanvix binaries not found. Set NANVIX_DIR.");
+            return;
+        },
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rootfs = tmp.path().join("rootfs");
+    build_rootfs(&rootfs, &paths.echo_elf, false);
+
+    let runtime_config = paths.runtime_config(tmp.path());
+    let runtime = StandaloneRuntime::new("test-null-io".to_string(), runtime_config.clone());
+    let sandbox_config = make_sandbox_config("test-null-io", &rootfs, &runtime_config, false);
+
+    runtime
+        .prepare(&sandbox_config, &CancellationToken::new())
+        .await
+        .unwrap();
+    runtime.start().await.unwrap();
+    let (exit_code, _) = tokio::time::timeout(EXIT_TIMEOUT, runtime.wait())
+        .await
+        .expect("the guest did not exit at the end of its input");
+    assert_eq!(exit_code, 0, "the guest did not exit normally");
+
+    runtime.cleanup().await.unwrap();
 }
 
 // ─── Full lifecycle: through the shim, as containerd runs it ────────────────
@@ -340,7 +423,10 @@ async fn test_shim_task_lifecycle() {
     let mut create: api::CreateTaskRequest = api::CreateTaskRequest::new();
     create.id = id.to_string();
     create.bundle = bundle.display().to_string();
-    create.stdout = tmp.path().join("console.log").display().to_string();
+    // The task runs until it is killed: its guest reads a stdin that the test holds open.
+    let stdin: HeldStdin = HeldStdin::open(tmp.path(), id);
+    create.stdin = stdin.path.clone();
+    create.stdout = tmp.path().join("stdout.log").display().to_string();
     client
         .create(common::context(), &create)
         .await

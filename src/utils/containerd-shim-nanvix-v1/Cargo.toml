@@ -27,8 +27,11 @@ containerd-shim-protos = { workspace = true }
 nanvix-oci = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 toml = { workspace = true, features = ["display"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
