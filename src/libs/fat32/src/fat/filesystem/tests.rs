@@ -543,6 +543,60 @@ fn stat_short_name_alias() {
         .expect("short alias should resolve");
 }
 
+/// Tests that the canonical spelling of a path spells the entries that it names by their short
+/// names, including a directory and a short name without a numeric tail, with their long names, and
+/// keeps the components that name no entry.
+#[test]
+fn canonical_path_spells_short_names_long() {
+    let fat: FatHandle = FatHandle::new();
+    fat.mkdir(&test_path("Long Directory"))
+        .expect("mkdir should succeed");
+    fat.create_new(&test_path("Long Directory/Long File Name.txt"), true, true)
+        .expect("create should succeed");
+    fat.create_new(&test_path("foo."), true, true)
+        .expect("create should succeed");
+    let canonical = |path: &str| fat.canonical_path(&test_path(path));
+
+    assert_eq!(canonical("LONGDI~1/LONGFI~1.TXT"), "Long Directory/Long File Name.txt");
+    assert_eq!(canonical("long directory/LONGFI~1.TXT"), "Long Directory/Long File Name.txt");
+    assert_eq!(canonical("FOO"), "foo.", "a short name may have no numeric tail");
+    assert_eq!(canonical("LONGDI~1/missing/file"), "Long Directory/missing/file");
+    assert_eq!(canonical("LONGDI~1/LONGFI~1.TXT/a"), "Long Directory/Long File Name.txt/a");
+}
+/// Tests that the canonical spelling of a path finds an entry by its short name as fatfs decodes
+/// it, with the bytes that are not ASCII as the replacement character, as an entry of an imported
+/// image may have.
+#[test]
+fn canonical_path_decodes_short_names_as_fatfs_does() {
+    let mut fat: FatHandle = FatHandle::new();
+    fat.create_new(&test_path("Résumé Long Name.txt"), true, true)
+        .expect("create should succeed");
+    // Give the entry the short name that a code page that has `é` gives it.
+    set_short_name_byte(&mut fat._buf, b"R_SUM_~1TXT", 1, 0x82);
+    let alias: FatResolvedPath = test_path("R\u{FFFD}SUM_~1.TXT");
+    fat.stat(&alias)
+        .expect("fatfs should find the entry by its decoded short name");
+    assert_eq!(fat.canonical_path(&alias), "Résumé Long Name.txt");
+}
+
+/// Sets byte `index` of the short name `short` of an entry of `image` to `byte`, and updates the
+/// checksums of the long-name entries before it, which bind the long name to the short one.
+fn set_short_name_byte(image: &mut [u8], short: &[u8; 11], index: usize, byte: u8) {
+    let position: usize = image
+        .windows(short.len())
+        .position(|window| window == short)
+        .expect("the short name should be in the image");
+    image[position + index] = byte;
+    let checksum: u8 = image[position..position + short.len()]
+        .iter()
+        .fold(0, |sum: u8, &byte| sum.rotate_right(1).wrapping_add(byte));
+    let mut entry: usize = position;
+    // A long-name entry has the attributes 0x0F, at offset 11, and the checksum at offset 13.
+    while entry >= 32 && image[entry - 32 + 11] == 0x0F {
+        entry -= 32;
+        image[entry + 13] = checksum;
+    }
+}
 /// Tests that set_times is reflected by a later stat.
 #[test]
 fn set_times_roundtrip() {

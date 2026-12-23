@@ -71,6 +71,9 @@ mod filesystem;
 /// Statically allocated identifiers for synthetic filesystem metadata.
 pub mod identifiers;
 
+/// Identities of the named files that are open.
+mod identity;
+
 /// Process-aware file opening options.
 mod open_options;
 
@@ -82,6 +85,9 @@ pub mod fd;
 
 /// High-level file handle and OpenOptions builder.
 pub mod file;
+
+/// Files and owners of the `flock()` locks.
+pub mod flock;
 
 /// Terminal line discipline backing the vfsd console device.
 pub mod line_discipline;

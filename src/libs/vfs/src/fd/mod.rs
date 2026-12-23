@@ -42,6 +42,10 @@ use crate::{
         HostFsInodeId,
         VfsInodeId,
     },
+    identity::{
+        FileIdentity,
+        FileName,
+    },
     line_discipline::{
         ConsoleReadOutcome,
         LineDiscipline,
@@ -267,6 +271,17 @@ fn alloc_fd_with_flags(
     fd_flags: FdFlags,
     status_flags: c_int,
 ) -> Result<c_int, Fat32Error> {
+    alloc_named_fd_with_flags(handle, None, fd_flags, status_flags)
+}
+
+/// Allocates a new file descriptor as [`alloc_fd_with_flags()`] does, for a handle that opens the
+/// named file whose identity is `file`, if any (see [`crate::identity`]).
+fn alloc_named_fd_with_flags(
+    handle: VfsFileHandle,
+    file: Option<FileIdentity>,
+    fd_flags: FdFlags,
+    status_flags: c_int,
+) -> Result<c_int, Fat32Error> {
     let mut procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
         PROCESSES.lock();
     let state: &mut ProcessState = procs.entry(current_pid()).or_insert_with(ProcessState::new);
@@ -274,11 +289,7 @@ fn alloc_fd_with_flags(
     let fd: c_int = (0..MAX_OPEN_FDS)
         .find(|candidate| !state.slots.contains_key(candidate))
         .ok_or(Fat32Error::TooManyOpenFiles)?;
-    let file: OpenFile = Arc::new(Mutex::new(VfsEntry {
-        handle,
-        virtual_pos: 0,
-        status_flags,
-    }));
+    let file: OpenFile = Arc::new(Mutex::new(VfsEntry::new(handle, file, status_flags)));
     state.slots.insert(fd, Slot::with_fd_flags(file, fd_flags));
     // Allocating a descriptor graduates a lazily-inserted placeholder into an active state: a
     // process holding a real descriptor must never be overwritten by a later fork-clone.
@@ -445,11 +456,9 @@ pub fn vfs_seed_root_console(pid: ProcessIdentifier) {
         (STDOUT_FILENO, ConsoleStream::Stdout),
         (STDERR_FILENO, ConsoleStream::Stderr),
     ] {
-        let file: OpenFile = Arc::new(Mutex::new(VfsEntry {
-            handle: VfsFileHandle::Console(ConsoleHandle::with_terminal(stream, terminal.clone())),
-            virtual_pos: 0,
-            status_flags: 0,
-        }));
+        let handle: VfsFileHandle =
+            VfsFileHandle::Console(ConsoleHandle::with_terminal(stream, terminal.clone()));
+        let file: OpenFile = Arc::new(Mutex::new(VfsEntry::new(handle, None, 0)));
         state.slots.insert(fd, Slot::new(file));
     }
     // The root is now a real, active process: its state must never be mistaken for an overwritable
@@ -1320,11 +1329,15 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
     let Some(device) = path.device() else {
         // The descriptor table is not locked under the VFS lock, so the descriptor is allocated
         // once the critical section that opens the file is over.
-        let handle: VfsFileHandle = crate::state::with_state(|state| {
+        // The file gets its identity in the critical section that opens it, so that no rename or
+        // removal comes in between.
+        let (handle, file): (VfsFileHandle, FileIdentity) = crate::state::with_state(|state| {
             let path: filesystem::VfsResolvedPath = path.resolve_locked(state);
-            open_local_file(state, path, flags, require_directory)
+            let name: FileName = path.file_name(state);
+            let handle: VfsFileHandle = open_local_file(state, path, flags, require_directory)?;
+            Ok((handle, state.identities_mut().open(name)))
         })?;
-        return alloc_fd_with_flags(handle, fd_flags, status_flags);
+        return alloc_named_fd_with_flags(handle, Some(file), fd_flags, status_flags);
     };
 
     // No mount serves a path of devfs, so resolving it takes no lock.

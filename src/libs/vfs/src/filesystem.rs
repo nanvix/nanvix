@@ -38,6 +38,7 @@ use crate::{
         self,
         DevicePath,
     },
+    identity::FileName,
     mount::{
         normalize_anchored,
         MountId,
@@ -226,6 +227,23 @@ impl VfsResolvedPath {
     /// [`Fat32Error::NotFound`] if no mount serves the path, as for a path of devfs.
     pub(crate) fn mount_id(&self) -> Result<MountId, Fat32Error> {
         self.fat().map(|fat_path: &FatPath| fat_path.mount_id)
+    }
+
+    /// Returns the name by which the VFS knows the file at the path, see [`crate::identity`]: its
+    /// canonical path in the mount that serves it, whatever short (8.3) names spell it (see
+    /// [`Fat::canonical_path()`](::fat32::Fat::canonical_path)), or its own path if no mount
+    /// serves it.
+    pub(crate) fn file_name(&self, state: &VfsState) -> FileName {
+        match &self.fat {
+            Ok(fat_path) => {
+                let path: String = match state.vfs().get_mount_by_id(fat_path.mount_id) {
+                    Some(mount) => mount.fat().canonical_path(&fat_path.path),
+                    None => String::from(fat_path.path.as_str()),
+                };
+                FileName::mount(fat_path.mount_id, &path)
+            },
+            Err(_) => FileName::namespace(self.normalized.clone()),
+        }
     }
 }
 
@@ -543,6 +561,7 @@ pub(crate) fn rmdir(path: AnchoredPath) -> Result<(), Fat32Error> {
     let fat_path: &FatPath = path.fat()?;
 
     state::with_state(|state| {
+        let name: FileName = path.file_name(state);
         let mount = state
             .vfs_mut()
             .get_mount_by_id_mut(fat_path.mount_id)
@@ -554,7 +573,9 @@ pub(crate) fn rmdir(path: AnchoredPath) -> Result<(), Fat32Error> {
         }
 
         check_writable(mount)?;
-        mount.fat().rmdir(&fat_path.path)
+        mount.fat().rmdir(&fat_path.path)?;
+        state.identities_mut().remove(&name);
+        Ok(())
     })
 }
 
@@ -577,6 +598,7 @@ pub(crate) fn unlink(path: AnchoredPath) -> Result<(), Fat32Error> {
     let fat_path: &FatPath = path.fat()?;
 
     state::with_state(|state| {
+        let name: FileName = path.file_name(state);
         let mount = state
             .vfs_mut()
             .get_mount_by_id_mut(fat_path.mount_id)
@@ -588,7 +610,9 @@ pub(crate) fn unlink(path: AnchoredPath) -> Result<(), Fat32Error> {
         }
 
         check_writable(mount)?;
-        mount.fat().unlink(&fat_path.path)
+        mount.fat().unlink(&fat_path.path)?;
+        state.identities_mut().remove(&name);
+        Ok(())
     })
 }
 
@@ -705,6 +729,10 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
 
         check_writable(mount)?;
         let fat = mount.fat();
+        // The names of the source and of the destination that the rename may replace, which only
+        // the entries that exist before the rename spell.
+        let (old_name, replaced_name): (FileName, FileName) =
+            (old_path.file_name(state), new_path.file_name(state));
 
         // Ensure source exists before applying identity-rename fast path.
         let src_stat = fat.stat(&old_fat_path.path)?;
@@ -720,7 +748,7 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
         // NOTE: unlink + rename is not atomic — if rename fails after
         // unlink, the destination is lost. Fixing this requires upstream
         // rust-fatfs changes.
-        match fat.stat(&new_fat_path.path) {
+        let replaced: bool = match fat.stat(&new_fat_path.path) {
             Ok(dst_stat) => {
                 if src_stat.is_dir && !dst_stat.is_dir {
                     return Err(Fat32Error::NotADirectory);
@@ -734,12 +762,22 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
                 } else {
                     fat.unlink(&new_fat_path.path)?;
                 }
+                true
             },
-            Err(Fat32Error::NotFound) => {},
+            Err(Fat32Error::NotFound) => false,
             Err(e) => return Err(e),
-        }
+        };
 
-        fat.rename(&old_fat_path.path, &new_fat_path.path)
+        let renamed: Result<(), Fat32Error> = fat.rename(&old_fat_path.path, &new_fat_path.path);
+        let new_name: Option<FileName> = renamed.is_ok().then(|| new_path.file_name(state));
+        // The replaced destination is gone, even if the rename then failed.
+        if replaced {
+            state.identities_mut().remove(&replaced_name);
+        }
+        if let Some(new_name) = new_name {
+            state.identities_mut().rename(&old_name, &new_name);
+        }
+        renamed
     })
 }
 
