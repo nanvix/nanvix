@@ -7,7 +7,10 @@
 
 use crate::{
     errno::__errno_location,
-    sys::socket,
+    sys::socket::{
+        self,
+        SocketOption,
+    },
 };
 use ::core::{
     cmp::min,
@@ -19,6 +22,7 @@ use ::sysapi::{
         c_int,
         c_void,
     },
+    sys_select::timeval,
     sys_socket::socklen_t,
 };
 use ::syslog::trace_syscall;
@@ -32,10 +36,11 @@ use ::syslog::trace_syscall;
 ///
 /// Gets options on sockets. The `getsockopt()` function retrieves the current value of the option
 /// `optname` at the protocol level `level` of the socket `sockfd`. The supported options are
-/// `SO_BROADCAST`, `SO_ERROR`, `SO_KEEPALIVE`, `SO_LINGER`, `SO_RCVBUF`, `SO_REUSEADDR`,
-/// `SO_SNDBUF`, and `SO_TYPE` at the `SOL_SOCKET` level, `TCP_NODELAY` at the `IPPROTO_TCP` level,
-/// and `IPV6_V6ONLY` at the `IPPROTO_IPV6` level. Each value is an `int`, except that of
-/// `SO_LINGER`, which is a `struct linger`.
+/// `SO_BROADCAST`, `SO_ERROR`, `SO_KEEPALIVE`, `SO_LINGER`, `SO_RCVBUF`, `SO_RCVTIMEO`,
+/// `SO_REUSEADDR`, `SO_SNDBUF`, `SO_SNDTIMEO`, and `SO_TYPE` at the `SOL_SOCKET` level,
+/// `TCP_NODELAY` at the `IPPROTO_TCP` level, and `IPV6_V6ONLY` at the `IPPROTO_IPV6` level. Each
+/// value is an `int`, except that of `SO_LINGER`, which is a `struct linger`, and those of
+/// `SO_RCVTIMEO` and `SO_SNDTIMEO`, which are `struct timeval`s.
 ///
 /// # Parameters
 ///
@@ -82,11 +87,19 @@ pub unsafe extern "C" fn getsockopt(
 
     match socket::syscall::getsockopt(sockfd, level, optname) {
         Ok((option, value)) => {
+            let timeout: timeval;
+            let source: *const u8 = match option {
+                SocketOption::ReceiveTimeout | SocketOption::SendTimeout => {
+                    timeout = SocketOption::timeout_of(value);
+                    ptr::from_ref(&timeout).cast::<u8>()
+                },
+                _ => value.as_ptr().cast::<u8>(),
+            };
             let len: usize = min(*optlen as usize, option.size());
             if len > 0 {
-                // SAFETY: `value` holds `option.size()` bytes, and the caller ensures that `optval`
-                // is valid for writes of `*optlen` bytes.
-                ptr::copy_nonoverlapping(value.as_ptr().cast::<u8>(), optval.cast::<u8>(), len);
+                // SAFETY: `source` holds `option.size()` bytes, and the caller ensures that
+                // `optval` is valid for writes of `*optlen` bytes.
+                ptr::copy_nonoverlapping(source, optval.cast::<u8>(), len);
             }
             *optlen = len as socklen_t;
             0
