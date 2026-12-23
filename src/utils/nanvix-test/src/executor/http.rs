@@ -2,9 +2,16 @@
 // Licensed under the MIT License.
 
 //==================================================================================================
+// Modules
+//==================================================================================================
+
+mod stdio;
+
+//==================================================================================================
 // Imports
 //==================================================================================================
 
+use self::stdio::run_with_endpoints;
 use crate::{
     DEFAULT_TENANT_ID,
     config::RunnerConfig,
@@ -159,6 +166,20 @@ pub(crate) async fn test_with_http_executor(
                         workload.program_args(),
                         workload.program_env(),
                     )?;
+
+                    // A workload whose standard streams go through host endpoints has no gateway.
+                    if let Some(expected_error) = workload.expected_error() {
+                        let output: Vec<u8> = run_with_endpoints(
+                            runner_config,
+                            uservm_args,
+                            &workload,
+                            expected_error,
+                            app_name.as_str(),
+                            response_timeout,
+                        ).await?;
+                        log_layout.persist_program_output(iteration, output.as_slice())?;
+                        continue;
+                    }
 
                     let mut user_vm: UserVm = UserVm::spawn(runner_config, &uservm_args).await?;
 
@@ -316,7 +337,7 @@ async fn kill_workload(user_vm: &mut UserVm, signal: u32) -> Result<i32> {
 ///
 pub(super) async fn send_payload(user_vm: &mut UserVm, payload: &[u8]) -> Result<()> {
     trace!("send_payload(): payload_len={}, payload={:?}", payload.len(), payload);
-    if let Err(error) = user_vm.gateway_stream().write_all(payload).await {
+    if let Err(error) = user_vm.gateway_stream()?.write_all(payload).await {
         match error.kind() {
             // The guest closed the gateway before consuming its input. Mirror the read path
             // (collect_uservm_payload) and the terminal executor (send_interactive_input),
@@ -350,7 +371,7 @@ pub(super) async fn send_payload(user_vm: &mut UserVm, payload: &[u8]) -> Result
 /// exits or faults before reading stdin). Any other shutdown failure is returned as an error.
 ///
 async fn close_gateway_input(user_vm: &mut UserVm) -> Result<()> {
-    if let Err(error) = user_vm.gateway_stream().shutdown_write().await {
+    if let Err(error) = user_vm.gateway_stream()?.shutdown_write().await {
         match error.kind() {
             // The guest already closed the gateway, so shutting down the write half is a no-op
             // from the test's perspective. Tolerate it like send_payload and the read path.
@@ -452,7 +473,7 @@ async fn collect_uservm_payload(
 
     loop {
         let mut byte: [u8; 1] = [0u8; 1];
-        match user_vm.gateway_stream().read_exact(&mut byte).await {
+        match user_vm.gateway_stream()?.read_exact(&mut byte).await {
             Ok(_) => {
                 response_payload.push(byte[0]);
             },

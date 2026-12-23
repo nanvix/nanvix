@@ -305,6 +305,23 @@ kill_signal = 15
 expected_exit_code = 137
 
 #===================================================================================================
+# Standard Streams Tests
+#===================================================================================================
+
+# The NEW request names host endpoints for the standard streams of the program instead of the
+# gateway: FIFOs on Linux, named pipes on Windows, which then must carry exactly the expected
+# output and error. The program echoes its input to its standard output, and then reports on its
+# standard error how many bytes it echoed.
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "http"
+name = "http/stdio-endpoints"
+program = "./bin/test-rust-stdio.initrd"
+input = "hello world!\n"
+expected_output = "hello world!\n"
+expected_error = "echoed 13 bytes\n"
+
+#===================================================================================================
 # Terminal Executor Tests (Interactive Mode)
 #===================================================================================================
 

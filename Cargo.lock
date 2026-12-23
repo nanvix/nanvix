@@ -3789,6 +3789,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-rust-stdio"
+version = "0.24.440"
+dependencies = [
+ "libc_string",
+ "nvx",
+ "nvx-crt0",
+ "sys",
+ "sysalloc",
+ "sysapi",
+ "syscall",
+]
+
+[[package]]
 name = "test-rust-stress"
 version = "0.24.445"
 dependencies = [

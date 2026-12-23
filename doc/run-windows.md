@@ -317,7 +317,10 @@ To include a literal `;` in any section, escape it as `\;`:
 
 Clients then create, drive, and tear down User VMs through the REST API (this is the mode the
 `nanvix-test` HTTP executor uses). Guest stdio is bridged through a per-process **named pipe**
-gateway (`\\.\pipe\nanvix-standalone-gw-<pid>`) rather than the Unix-domain socket used on Linux.
+gateway (`\\.\pipe\nanvix-standalone-gw-<pid>`) rather than the Unix-domain socket used on Linux,
+unless a `NEW` request names host endpoints for it instead: named pipes, which `nanvixd` opens as
+a client, for reading only for `stdin` and for writing only for `stdout` and `stderr`, or files (see
+the [HTTP API reference](run-linux.md#new--spawn-an-application)).
 
 ### Limitations vs. Linux HTTP Mode
 
