@@ -601,6 +601,7 @@ fn map_ident_to_c(ident: &str) -> Option<&'static str> {
         "imaxdiv_t" => "imaxdiv_t",
         "jmp_buf" => "jmp_buf",
         "sigaction" => "struct sigaction",
+        "sigevent" => "struct sigevent",
         "timespec" => "struct timespec",
         // Function pointer aliases.
         "SignalHandler" => "sighandler_t",
@@ -649,6 +650,7 @@ fn map_ident_to_c(ident: &str) -> Option<&'static str> {
         // refers to them by the bare struct name, possibly module-qualified —
         // `map_type_path` already reduces a path to its last segment).
         "stat" => "struct stat",
+        "aiocb" => "struct aiocb",
         "utsname" => "struct utsname",
         "sockaddr" => "struct sockaddr",
         "sockaddr_storage" => "struct sockaddr_storage",

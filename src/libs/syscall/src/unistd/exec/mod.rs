@@ -271,6 +271,11 @@ pub fn do_execv(path: &str, argv: &[&str], envp: &[&str]) -> Error {
         }
     }
 
+    // The kernel replaces the image of a process with a single thread only, so wait until the worker
+    // of the asynchronous I/O requests ran them all and exited. Wait before the shared mappings are
+    // written back and the executable is read, so that the requests that change them take effect.
+    crate::aio::drain_for_exec();
+
     // The shared mappings of files are unmapped when the image is replaced, so their changes are
     // written back first, before the executable, which may be one of their files, is read. A signal
     // handler that changes a mapping after that, before the image is replaced, loses its changes.

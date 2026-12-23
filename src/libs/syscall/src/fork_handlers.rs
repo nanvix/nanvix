@@ -50,19 +50,22 @@
 //! 4. The environment of the C library: its table, then the array of `environ`, then the callback
 //!    of `setenv()`. The holders of the table allocate memory.
 //! 5. The registry of the handlers of `atexit()`. Its holders take no other lock.
-//! 6. The fork gate of the thread registry and of the `mmap()` family, which is not a lock either.
+//! 6. The requests of asynchronous I/O (see `crate::aio`). Its holders allocate memory, and start
+//!    the worker thread, which takes the thread registry. The worker blocks the signals that it
+//!    could catch for its whole life.
+//! 7. The fork gate of the thread registry and of the `mmap()` family, which is not a lock either.
 //!    `fork()` announces itself only once it holds the locks that come before the gate, so that no
 //!    thread waits at the gate while it holds one of them.
-//! 7. The thread registry. Its holders reserve, map and release the stacks of threads, which takes
+//! 8. The thread registry. Its holders reserve, map and release the stacks of threads, which takes
 //!    the virtual address allocator, and allocate memory.
-//! 8. The map of memory segments. Its holders reserve address space, which takes the virtual
+//! 9. The map of memory segments. Its holders reserve address space, which takes the virtual
 //!    address allocator, and allocate memory. Its `child` handler also finishes the operations that
 //!    other threads of the parent were running on the ranges that they map or unmap with the map
 //!    unlocked, which takes the virtual address allocator and the heap, whose `child` handlers run
 //!    before it.
-//! 9. The virtual address allocator. Its holders take no other lock.
-//! 10. The request state. Its holders allocate memory.
-//! 11. The heap. Its holders take no other lock.
+//! 10. The virtual address allocator. Its holders take no other lock.
+//! 11. The request state. Its holders allocate memory.
+//! 12. The heap. Its holders take no other lock.
 //!
 //! Before all of them, `fork()` takes the lock on the named semaphores of the process (see
 //! `crate::semaphore`), which it holds until the filesystem daemon copied them to the child.
@@ -221,6 +224,11 @@ static REGISTRY: &[ForkHandlers] = &[
         prepare: crate::fork_gate::announce,
         parent: crate::fork_gate::withdraw,
         child: crate::fork_gate::reset,
+    },
+    ForkHandlers {
+        prepare: crate::aio::lock_for_fork,
+        parent: crate::aio::unlock_in_parent,
+        child: crate::aio::unlock_in_child,
     },
     ForkHandlers::releasing_alike(
         ::libc_stdlib::lock_atexit_for_fork,

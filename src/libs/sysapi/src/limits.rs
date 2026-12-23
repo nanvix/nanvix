@@ -97,5 +97,11 @@ pub const MQ_PRIO_MAX: usize = 32;
 /// Maximum number of timers per process.
 pub const TIMER_MAX: usize = 32;
 
+/// Minimum number of asynchronous I/O operations that POSIX lets a process have in progress.
+pub const _POSIX_AIO_MAX: usize = 1;
+
+/// Maximum number of asynchronous I/O operations that a process may have in progress.
+pub const AIO_MAX: usize = 64;
+
 /// Maximum number of timer expiration overruns.
 pub const DELAYTIMER_MAX: c_int = 0x7fffffff;

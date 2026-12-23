@@ -1,0 +1,26 @@
+# Copyright(c) The Maintainers of Nanvix.
+# Licensed under the MIT License.
+#
+# C header specification for aio.h.
+
+file = "aio.h"
+brief = "Asynchronous input and output."
+description = '''
+Declares the POSIX asynchronous I/O control block and operations. A worker
+thread of the C library runs the operations of a process one at a time, in the
+order in which they were queued. Completions are notified with SIGEV_NONE only,
+and aio_suspend(), aio_cancel(), aio_fsync(), and lio_listio() are not provided,
+nor are their constants. The aiocb layout mirrors the Rust definition in the
+sysapi crate (aio.rs).'''
+includes = ["signal.h", "sys/types.h", "time.h"]
+guard = "_NANVIX_AIO_H"
+scan_crates = ["syscall"]
+
+[[rust_types]]
+path = "aio::aiocb"
+style = "tag"
+field_c_declarations = { aio_buf = "volatile void *aio_buf" }
+
+[[sections]]
+title = "Asynchronous I/O"
+functions = ["aio_read", "aio_write", "aio_error", "aio_return"]

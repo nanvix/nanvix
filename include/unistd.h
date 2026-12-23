@@ -74,6 +74,7 @@ extern "C" {
 #define _SC_MQ_PRIO_MAX 14 /**< Number of message priorities. */
 #define _SC_TIMER_MAX 19 /**< Maximum number of timers per process. */
 #define _SC_TIMERS 33 /**< Timers option. */
+#define _SC_AIO_MAX 35 /**< Maximum number of asynchronous I/O operations in progress per process. */
 #define _SC_DELAYTIMER_MAX 37 /**< Maximum number of timer expiration overruns. */
 #define _SC_CPUTIME 63 /**< Process CPU-time clocks option. */
 
