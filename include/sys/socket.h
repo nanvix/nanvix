@@ -51,6 +51,8 @@ extern "C" {
 #define SO_LINGER 0x0080 /**< Socket lingers on close. */
 #define SO_SNDBUF 0x1001 /**< Send buffer size. */
 #define SO_RCVBUF 0x1002 /**< Receive buffer size. */
+#define SO_SNDTIMEO 0x1005 /**< Send timeout. */
+#define SO_RCVTIMEO 0x1006 /**< Receive timeout. */
 #define SO_ERROR 0x1007 /**< Socket error status. */
 #define SO_TYPE 0x1008 /**< Socket type. */
 #define SHUT_RD 0 /**< Disable further receives. */

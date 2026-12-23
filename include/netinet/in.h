@@ -32,6 +32,7 @@ extern "C" {
 #define IPPROTO_UDP 17 /**< User datagram protocol. */
 #define IPPROTO_IPV6 41 /**< Internet protocol version 6. */
 #define IPPROTO_RAW 255 /**< Raw IP packets protocol. */
+#define IPV6_V6ONLY 27 /**< Restricts an IPv6 socket to IPv6 communications. */
 #define INADDR_ANY ((in_addr_t)0x00000000) /**< Address to accept any incoming messages. */
 #define INADDR_LOOPBACK ((in_addr_t)0x7f000001) /**< Loopback address (127.0.0.1). */
 #define INADDR_BROADCAST ((in_addr_t)0xffffffff) /**< Address to send to all hosts. */

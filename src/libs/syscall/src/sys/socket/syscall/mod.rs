@@ -20,6 +20,7 @@ mod sendto;
 mod shutdown;
 mod socket;
 mod socketpair;
+mod sockopt;
 
 //==================================================================================================
 // Exports
@@ -59,6 +60,10 @@ pub use self::{
     socketpair::{
         socketpair,
         socketpair_with_flags,
+    },
+    sockopt::{
+        getsockopt,
+        setsockopt,
     },
 };
 

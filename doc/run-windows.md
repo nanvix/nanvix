@@ -230,6 +230,27 @@ the replies to its traffic: datagrams from a destination to which it sent or con
 replies from another address or port than the one sent to, such as answers to a broadcast or
 multicast query, and `poll()` may report a socket readable for a datagram that it then discards.
 
+#### Socket Options
+
+`getsockopt()` and `setsockopt()` support `SO_BROADCAST`, `SO_ERROR`, `SO_KEEPALIVE`, `SO_LINGER`,
+`SO_RCVBUF`, `SO_REUSEADDR`, `SO_SNDBUF`, and `SO_TYPE` at the `SOL_SOCKET` level, `TCP_NODELAY`
+for TCP sockets, and `IPV6_V6ONLY` for IPv6 sockets, with the same values and layouts on every host.
+Any other option fails with `ENOPROTOOPT`, including `SO_RCVTIMEO` and `SO_SNDTIMEO`. The options
+apply to the host socket, with these differences between hosts:
+
+- A Linux host reports twice the size set with `SO_RCVBUF` or `SO_SNDBUF`, as Linux does.
+- Reading `SO_ERROR` clears the pending error on a Linux host, while a Windows host keeps reporting
+  the error of a failed connection.
+- `IPV6_V6ONLY` is off by default on a Linux host, and on on a Windows host.
+- `SO_REUSEADDR` is reported back on every host, but applies on a Linux host only, and to a UDP
+  socket only with `-allow-ingress any`, since a UDP socket that shares a port with a host socket
+  takes the datagrams sent to that port. On Windows, it would let a socket take the port of another
+  one, and Windows reuses the addresses of closed connections anyway.
+- `SO_LINGER` turned on (nonzero `l_onoff`) with a zero `l_linger` makes the close of a socket
+  abortive, which resets its connection. With a nonzero `l_linger`, the option is reported back,
+  but the close stays graceful and completes in the background, as with `SO_LINGER` turned off,
+  instead of making `close()` wait for unsent data.
+
 ### Mounting Host Directories
 
 To make a host directory accessible to the guest at `/mnt`, use the `-mount` flag:

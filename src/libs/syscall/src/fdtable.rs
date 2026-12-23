@@ -243,16 +243,20 @@ pub(crate) fn resolve_vfs(fd: i32, syscall_name: &str) -> Result<i32, Error> {
 ///
 /// Socket I/O syscalls take a flat descriptor but must address `networkd` by the descriptor it
 /// assigned (the backend fd). This consults the resolution cache (querying
-/// `vfsd` on a miss); a descriptor that is not a socket is rejected with `ENOTSOCK`. The flat
-/// descriptor never reaches `networkd`.
+/// `vfsd` on a miss); a descriptor that is not open is rejected with `EBADF`, and one that is not a
+/// socket with `ENOTSOCK`. The flat descriptor never reaches `networkd`.
 pub(crate) fn resolve_socket(fd: i32, syscall_name: &str) -> Result<i32, Error> {
     use ::sys::error::ErrorCode;
 
     match resolve_result(fd)? {
         Some(resolution) if resolution.route == Route::Socket => Ok(resolution.backend_fd),
-        _ => {
+        Some(_) => {
             ::syslog::warn!("{syscall_name}(): not a socket fd={fd}");
             Err(Error::new(ErrorCode::NotSocketFile, "fd is not a socket"))
+        },
+        None => {
+            ::syslog::warn!("{syscall_name}(): bad file descriptor fd={fd}");
+            Err(Error::new(ErrorCode::BadFile, "fd is not open"))
         },
     }
 }
