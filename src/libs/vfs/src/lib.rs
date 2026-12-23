@@ -107,6 +107,9 @@ pub mod path;
 /// In-memory pipe buffers for POSIX unnamed pipes.
 pub mod pipe;
 
+/// Record locks of `fcntl()`.
+pub mod record_lock;
+
 /// Namespace of POSIX named semaphores.
 pub mod semaphore;
 
