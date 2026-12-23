@@ -33,6 +33,7 @@ use ::syscall::{
     netinet::in_::Protocol,
     sys::socket::{
         AddressFamily,
+        SocketOptionValue,
         SocketType,
     },
 };
@@ -44,7 +45,8 @@ use ::syscall::{
 ///
 /// # Description
 ///
-/// Effective properties of a host endpoint.
+/// Effective properties of a host endpoint, with the socket options that the network daemon records
+/// for it (see the `dispatch::sockopt` module).
 ///
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EndpointInfo {
@@ -54,6 +56,10 @@ pub struct EndpointInfo {
     typ: SocketType,
     /// Effective protocol.
     protocol: Protocol,
+    /// Whether the guest enabled `SO_REUSEADDR`.
+    reuse_address: bool,
+    /// Members of the `linger` structure that the guest set with `SO_LINGER`.
+    linger: SocketOptionValue,
 }
 
 impl EndpointInfo {
@@ -89,12 +95,39 @@ impl EndpointInfo {
             domain,
             typ,
             protocol,
+            reuse_address: false,
+            linger: [0, 0],
         }
     }
 
     /// Returns the communication domain of the endpoint.
     pub fn domain(&self) -> AddressFamily {
         self.domain
+    }
+
+    /// Returns the type of the endpoint.
+    pub fn typ(&self) -> SocketType {
+        self.typ
+    }
+
+    /// Returns whether the guest enabled `SO_REUSEADDR` on the endpoint.
+    pub fn reuse_address(&self) -> bool {
+        self.reuse_address
+    }
+
+    /// Records whether the guest enabled `SO_REUSEADDR` on the endpoint.
+    pub fn set_reuse_address(&mut self, reuse_address: bool) {
+        self.reuse_address = reuse_address;
+    }
+
+    /// Returns the members of the `linger` structure that the guest set with `SO_LINGER`.
+    pub fn linger(&self) -> SocketOptionValue {
+        self.linger
+    }
+
+    /// Records the members of the `linger` structure that the guest set with `SO_LINGER`.
+    pub fn set_linger(&mut self, linger: SocketOptionValue) {
+        self.linger = linger;
     }
 
     ///

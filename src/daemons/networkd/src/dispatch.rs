@@ -2,6 +2,12 @@
 // Licensed under the MIT License.
 
 //==================================================================================================
+// Modules
+//==================================================================================================
+
+mod sockopt;
+
+//==================================================================================================
 // Imports
 //==================================================================================================
 
@@ -149,6 +155,7 @@ pub fn is_networking_kind(kind: &SystemCallMessageKind) -> bool {
             | SystemCallMessageKind::SendSocketRequest
             | SystemCallMessageKind::SendToSocketRequest
             | SystemCallMessageKind::ShutdownSocketRequest
+            | SystemCallMessageKind::SocketOptionRequest
             | SystemCallMessageKind::PollSocketRequest
             | SystemCallMessageKind::SocketCancelRequest
     )
@@ -257,6 +264,9 @@ pub fn dispatch_message(
             let request: ShutdownSocketRequest =
                 ShutdownSocketRequest::from_bytes(syscall_msg.payload);
             Some(do_shutdown(backend, endpoints, tid, request))
+        },
+        SystemCallMessageKind::SocketOptionRequest => {
+            Some(sockopt::do_sockopt(backend, ingress, endpoints, tid, syscall_msg.payload))
         },
         SystemCallMessageKind::PollSocketRequest => {
             let request: PollSocketRequest = PollSocketRequest::from_bytes(syscall_msg.payload);
@@ -852,9 +862,13 @@ fn do_accept(
     }
     Some(match accepted {
         Ok((new_sockfd, addr)) => {
-            // An accepted socket has the domain, type, and protocol of its listening socket.
-            endpoints.insert(new_sockfd, endpoint.info());
-            AcceptSocketResponse::build(tid, to_guest_fd(new_sockfd), &addr)
+            match sockopt::inherit(backend, endpoints, endpoint.fd(), new_sockfd) {
+                Ok(info) => {
+                    endpoints.insert(new_sockfd, info);
+                    AcceptSocketResponse::build(tid, to_guest_fd(new_sockfd), &addr)
+                },
+                Err(code) => build_error(tid, code),
+            }
         },
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),

@@ -29,6 +29,7 @@ mod sendto;
 mod shutdown;
 mod socket;
 mod socketpair;
+mod sockopt;
 
 //==================================================================================================
 // Exports
@@ -87,6 +88,10 @@ pub use self::{
     socketpair::{
         CreateSocketPairRequest,
         CreateSocketPairResponse,
+    },
+    sockopt::{
+        SocketOptionRequest,
+        SocketOptionResponse,
     },
 };
 

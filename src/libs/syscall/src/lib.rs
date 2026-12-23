@@ -444,9 +444,9 @@ pub enum SystemCallMessageKind {
     /// Request to cancel a networkd call that a signal interrupted.
     SocketCancelRequest = 213,
     SocketCancelResponse = 214,
-    /// Values 215 and 216 are reserved for socket options.
-    Reserved215 = 215,
-    Reserved216 = 216,
+    /// Request to get or set an option of a socket (`getsockopt()` and `setsockopt()`).
+    SocketOptionRequest = 215,
+    SocketOptionResponse = 216,
     /// Multi-part request of `mq_open()`.
     MessageQueueOpenRequestPart = 217,
     MessageQueueOpenResponse = 218,
@@ -706,8 +706,8 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == SemaphoreWaitCancelResponse as u16 => Ok(SemaphoreWaitCancelResponse),
             x if x == SocketCancelRequest as u16 => Ok(SocketCancelRequest),
             x if x == SocketCancelResponse as u16 => Ok(SocketCancelResponse),
-            x if x == Reserved215 as u16 => Ok(Reserved215),
-            x if x == Reserved216 as u16 => Ok(Reserved216),
+            x if x == SocketOptionRequest as u16 => Ok(SocketOptionRequest),
+            x if x == SocketOptionResponse as u16 => Ok(SocketOptionResponse),
             x if x == MessageQueueOpenRequestPart as u16 => Ok(MessageQueueOpenRequestPart),
             x if x == MessageQueueOpenResponse as u16 => Ok(MessageQueueOpenResponse),
             x if x == MessageQueueCloseRequest as u16 => Ok(MessageQueueCloseRequest),
