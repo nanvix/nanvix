@@ -17,6 +17,7 @@ mod delivery_test;
 mod interrupted;
 #[cfg(feature = "test")]
 mod kill_test;
+mod mmio;
 mod runnable;
 mod running;
 pub(crate) mod sigframe;
@@ -42,11 +43,14 @@ use crate::{
     hal::{
         io::{
             AnyIoPort,
-            IoMemoryRegion,
             IoPortWidth,
             MmioTag,
         },
-        mem::VirtualAddress,
+        mem::{
+            Address,
+            PageAligned,
+            VirtualAddress,
+        },
     },
     ipc::Mailbox,
     mm::Vmem,
@@ -82,9 +86,15 @@ use crate::{
     },
 };
 use ::alloc::collections::LinkedList;
-use ::config::kernel::{
-    COND_OPEN_MAX,
-    MUTEX_OPEN_MAX,
+use ::config::{
+    kernel::{
+        COND_OPEN_MAX,
+        MUTEX_OPEN_MAX,
+    },
+    memory_layout::{
+        USER_MMIO_BASE_RAW,
+        USER_MMIO_END_RAW,
+    },
 };
 use ::sorted_vec::SortedVec;
 use ::sys::{
@@ -117,6 +127,7 @@ use ::sys::{
 //==================================================================================================
 
 pub use interrupted::InterruptedProcess;
+pub use mmio::AttachedMmio;
 pub use runnable::RunnableProcess;
 pub use running::RunningProcess;
 pub use signal::exception_to_signal;
@@ -408,8 +419,8 @@ pub struct ProcessState {
     mailbox: Mailbox,
     /// Next event-service class considered by this process.
     delivery_cursor: usize,
-    /// Memory mapped I/O regions.
-    mmio: LinkedList<IoMemoryRegion>,
+    /// Memory mapped I/O regions, with the addresses where they are mapped in the MMIO window.
+    mmio: LinkedList<AttachedMmio>,
     /// I/O ports.
     pmio: LinkedList<AnyIoPort>,
     /// Mutexes, sorted by user address for binary search. The table holds at most
@@ -946,19 +957,19 @@ impl ProcessState {
 
     /// # Description
     ///
-    /// Adds an MMIO region to the process state.
+    /// Adds an MMIO region, mapped in the MMIO window of the process, to the process state.
     ///
     /// # Parameters
     ///
-    /// - `region`: The I/O memory region to add.
+    /// - `attached`: The I/O memory region to add, and the address where it is mapped.
     ///
     /// # Note
     ///
     /// Tag uniqueness is enforced by [`IoMemoryAllocator`], which guarantees that no two regions
     /// with the same tag can be allocated simultaneously.
     ///
-    pub fn add_mmio(&mut self, region: IoMemoryRegion) {
-        self.mmio.push_back(region)
+    pub fn add_mmio(&mut self, attached: AttachedMmio) {
+        self.mmio.push_back(attached)
     }
 
     ///
@@ -975,7 +986,7 @@ impl ProcessState {
     /// Tag uniqueness is enforced by [`IoMemoryAllocator`], so at most one region will match.
     ///
     /// The removed region is dropped, which returns it to the allocator. Callers must therefore
-    /// revoke user access to the pages of the region first.
+    /// unmap the pages of the region from the MMIO window first.
     ///
     pub fn remove_mmio(&mut self, tag: MmioTag) {
         if let Some(index) = self.mmio.iter().position(|r| r.tag() == tag) {
@@ -992,9 +1003,10 @@ impl ProcessState {
     /// # Returns
     ///
     /// The MMIO regions that were attached to the process. Dropping a region returns it to the
-    /// allocator, so callers must revoke user access to the pages of a region before dropping it.
+    /// allocator, so callers must unmap the pages of a region from the MMIO window before dropping
+    /// it.
     ///
-    pub fn take_mmio(&mut self) -> LinkedList<IoMemoryRegion> {
+    pub fn take_mmio(&mut self) -> LinkedList<AttachedMmio> {
         ::core::mem::take(&mut self.mmio)
     }
 
@@ -1009,10 +1021,55 @@ impl ProcessState {
     ///
     /// # Returns
     ///
-    /// A reference to the [`IoMemoryRegion`] if found, or `None` otherwise.
+    /// A reference to the [`AttachedMmio`] if found, or `None` otherwise.
     ///
-    pub fn mmio_info(&self, tag: MmioTag) -> Option<&IoMemoryRegion> {
+    pub fn mmio_info(&self, tag: MmioTag) -> Option<&AttachedMmio> {
         self.mmio.iter().find(|r| r.tag() == tag)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Finds the first range of the MMIO window of the process that is free and large enough for an
+    /// MMIO region.
+    ///
+    /// # Parameters
+    ///
+    /// - `size`: Size of the region in bytes.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, the address of the first range of the window that spans `size` bytes and
+    /// overlaps no region attached to the process is returned. Upon failure, an error is returned
+    /// instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::OutOfMemory`]: No range of the window is free and large enough.
+    ///
+    pub fn mmio_window(&self, size: usize) -> Result<PageAligned<VirtualAddress>, Error> {
+        let fits = |start: usize| -> bool {
+            match start.checked_add(size) {
+                Some(end) if end <= USER_MMIO_END_RAW => self.mmio.iter().all(|attached| {
+                    end <= attached.vaddr().into_raw_value() || start >= attached.end()
+                }),
+                _ => false,
+            }
+        };
+
+        // The first free range starts either at the base of the window or right after a region.
+        let start: Option<usize> = ::core::iter::once(USER_MMIO_BASE_RAW)
+            .chain(self.mmio.iter().map(AttachedMmio::end))
+            .filter(|start| fits(*start))
+            .min();
+        match start {
+            Some(start) => PageAligned::from_raw_value(start),
+            None => {
+                let reason: &str = "no range of the mmio window is large enough";
+                error!("{reason} (pid={:?}, size={size:#x})", self.pid);
+                Err(Error::new(ErrorCode::OutOfMemory, reason))
+            },
+        }
     }
 
     pub fn add_pmio(&mut self, port: AnyIoPort) {

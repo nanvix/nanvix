@@ -19,6 +19,12 @@ Processes in Nanvix have the following virtual memory layout.
 The MMIO window holds the memory-mapped I/O regions that the kernel maps into a process. It spans
 500 MiB, and a guard region of 4 MiB separates it from the mmap region and from the user stack.
 
+The kernel maps each region that a process attaches with `mmio_alloc()` only into that process, at
+the first range of its window that is free, with the access permissions and the cache policy of the
+region, and `mmio_info()` reports that address. The region stays mapped until the process detaches
+it with `mmio_free()` or terminates, and the size of the window bounds the size of a region that a
+process attaches. The kernel keeps its own, supervisor-only mapping of each region.
+
 Only memory-mapped I/O regions are mapped in the window: the kernel rejects other user pages in it,
 and keeps the page tables of the window apart from those of the other user pages, so that unmapping
 user pages, changing their access permissions, sharing them copy-on-write, and copying data from or

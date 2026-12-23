@@ -12,12 +12,17 @@ use crate::hal::{
     },
     mem::{
         AccessPermission,
+        Address,
+        FrameAddress,
+        MmioCachePolicy,
         PageAligned,
+        PhysicalAddress,
         TruncatedMemoryRegion,
         VirtualAddress,
     },
 };
 use ::core::mem::ManuallyDrop;
+use ::sys::error::Error;
 
 //==================================================================================================
 // Structures
@@ -104,6 +109,43 @@ impl IoMemoryRegion {
     #[must_use]
     pub fn size(&self) -> usize {
         self.region.size()
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the address of the first frame of the MMIO region. The frames of the region are
+    /// contiguous, and they need not lie in physical memory (e.g., the local APIC page).
+    ///
+    /// # Returns
+    ///
+    /// Upon success, the address of the first frame of the region is returned. Upon failure, an
+    /// error is returned instead.
+    ///
+    pub fn frame(&self) -> Result<FrameAddress, Error> {
+        let gpa: usize = crate::hal::platform::gva_to_gpa(self.base().into_raw_value());
+        // SAFETY: the address is the guest-physical address of a registered MMIO region, which may
+        // lie outside physical memory, so it must not go through the physical-address validator.
+        let address: PhysicalAddress =
+            unsafe { PhysicalAddress::from_mmio_address(VirtualAddress::from_raw_value(gpa)) };
+        Ok(FrameAddress::new(PageAligned::from_address(address)?))
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the cache policy of the MMIO region. A region without a cache policy is uncacheable,
+    /// as the kernel maps it at boot.
+    ///
+    /// # Returns
+    ///
+    /// This function returns the [`MmioCachePolicy`] of the region.
+    ///
+    #[must_use]
+    pub fn cache_policy(&self) -> MmioCachePolicy {
+        self.region
+            .cache_policy()
+            .unwrap_or(MmioCachePolicy::UNCACHEABLE)
     }
 
     ///
