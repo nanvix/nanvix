@@ -1,0 +1,531 @@
+// Copyright(c) The Maintainers of Nanvix.
+// Licensed under the MIT License.
+
+//!
+//! # Notification Thread of the Timers That Call a Function
+//!
+//! A timer whose notification method is `SIGEV_THREAD` calls a function on each expiration. The
+//! kernel queues the notifications of these timers instead of posting signals: one notification per
+//! timer, oldest first, with the expirations that elapse meanwhile as overruns of the timer. While
+//! a process has such timers, a helper thread takes their notifications in turn through the
+//! `timer_wait()` kernel call and calls their functions itself, one at a time, with every signal
+//! blocked. All these timers thus share one thread: a function that blocks delays the others, whose
+//! expirations meanwhile count as overruns, and `sigev_notify_attributes` is accepted, not applied.
+//!
+//! The first such timer starts the helper, which finishes once the last one is deleted, so that an
+//! idle helper does not keep the process alive once the other threads exited: the next helper, or
+//! `execv()`, joins it. A function that calls `pthread_exit()` finishes the helper too, which first
+//! starts another one, so that the other timers go on, and retries while no thread can be created.
+//! The child of `fork()` has no timers and no helper. As the kernel replaces the image of a process
+//! that has a single thread only, `execv()` stops the helper first, and starts it again if the
+//! image is not replaced and timers remain.
+//!
+
+//==================================================================================================
+// Imports
+//==================================================================================================
+
+use crate::{
+    fork_handlers::{
+        lock_masked,
+        MaskedGuard,
+    },
+    pthread,
+    rpc::SignalMaskGuard,
+};
+use ::config::memory_layout::USER_THREAD_STACK_SIZE;
+use ::core::{
+    cmp,
+    ptr,
+    time::Duration,
+};
+use ::spin::{
+    Mutex,
+    MutexGuard,
+};
+use ::sys::{
+    error::{
+        Error,
+        ErrorCode,
+    },
+    kcall::{
+        pm::{
+            __kcall_sigprocmask,
+            __kcall_sleep,
+        },
+        timer::{
+            __kcall_timer_create,
+            __kcall_timer_delete,
+            __kcall_timer_end_wait,
+            __kcall_timer_wait,
+        },
+    },
+    pm::{
+        SigSet,
+        TimerEvent,
+        SIG_SETMASK,
+    },
+};
+use ::sysapi::{
+    ffi::c_void,
+    limits::TIMER_MAX,
+    signal::{
+        sigval,
+        SIGEV_THREAD,
+    },
+    sys_types::{
+        clockid_t,
+        pthread_t,
+    },
+};
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Delay before a helper thread that a function finishes first retries to start another one.
+const MIN_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+/// Longest delay between these retries, as the delay doubles with each of them.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+//==================================================================================================
+// Structures
+//==================================================================================================
+
+/// Timer that calls a function on each expiration.
+#[derive(Clone, Copy)]
+struct ThreadTimer {
+    /// Function that the timer calls.
+    function: extern "C" fn(sigval),
+    /// Argument of the function.
+    value: sigval,
+    /// Value of the timer in the kernel, which differs from that of any timer that had its
+    /// identifier before, so that a notification of a deleted timer never calls a newer function.
+    cookie: usize,
+}
+
+/// State of the helper thread.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Helper {
+    /// No helper runs.
+    Stopped,
+    /// The helper runs.
+    Running(pthread_t),
+    /// `execv()` ended the wait of the helper, and joins it once it finishes.
+    Stopping(pthread_t),
+}
+
+/// Timers that call a function, and the helper thread that calls them.
+struct Notifier {
+    /// State of the helper thread.
+    helper: Helper,
+    /// Helper that finished by itself, which the next helper, `timer_create()` or `execv()` joins.
+    finished: Option<pthread_t>,
+    /// Timers, indexed by identifier minus one.
+    timers: [Option<ThreadTimer>; TIMER_MAX],
+    /// Cookie of the next timer.
+    next_cookie: usize,
+}
+
+// SAFETY: the library never dereferences the value of a timer, which it only passes back to the
+// function of the timer, as `timer_create()` requires.
+unsafe impl Send for ThreadTimer {}
+
+//==================================================================================================
+// Global Variables
+//==================================================================================================
+
+/// Timers that call a function, and their helper thread. `fork()` takes this lock first (see
+/// `crate::fork_handlers`), as its holders create the helper thread and timers.
+static NOTIFIER: Mutex<Notifier> = Mutex::new(Notifier {
+    helper: Helper::Stopped,
+    finished: None,
+    timers: [None; TIMER_MAX],
+    next_cookie: 1,
+});
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Creates a per-process timer that calls a function on each expiration, and starts the helper
+/// thread that calls the functions of these timers if it does not run.
+///
+/// # Parameters
+///
+/// - `clock_id`: Clock that the timer measures, as the kernel takes it.
+/// - `function`: Function that the timer calls.
+/// - `value`: Argument of the function.
+///
+/// # Returns
+///
+/// Upon success, the identifier of the timer is returned. Upon failure, an error is returned
+/// instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::TryAgain`] if the helper thread cannot be created, or if the calling process
+///   already has `TIMER_MAX` timers.
+///
+pub(crate) fn create_timer(
+    clock_id: clockid_t,
+    function: extern "C" fn(sigval),
+    value: sigval,
+) -> Result<u32, Error> {
+    let _signal_mask: Option<SignalMaskGuard> = SignalMaskGuard::block_all().ok();
+    let mut notifier: MaskedGuard<'_, Notifier> = reap_finished(lock_masked(&NOTIFIER));
+    // While `execv()` stops the helper, no other one starts: `execv()` restarts it if it fails.
+    if notifier.helper == Helper::Stopped {
+        notifier.helper = Helper::Running(start_helper()?);
+    }
+    let cookie: usize = notifier.next_cookie;
+    let event: TimerEvent<sigval> = TimerEvent {
+        notify: SIGEV_THREAD,
+        signo: 0,
+        value: sigval {
+            sival_ptr: ptr::without_provenance_mut(cookie),
+        },
+    };
+    let timer_id: u32 = match __kcall_timer_create(clock_id, Some(&event)) {
+        Ok(timer_id) => timer_id,
+        Err(error) => {
+            finish_if_idle(&notifier);
+            return Err(error);
+        },
+    };
+    notifier.next_cookie = cookie.wrapping_add(1);
+    if let Some(slot) = slot(&mut notifier, timer_id) {
+        *slot = Some(ThreadTimer {
+            function,
+            value,
+            cookie,
+        });
+    }
+    Ok(timer_id)
+}
+
+///
+/// # Description
+///
+/// Deletes a per-process timer. If it calls a function, a notification of the timer that awaits
+/// being taken is discarded, but the helper thread may be running the function. Deleting the last
+/// timer that calls a function finishes the helper.
+///
+/// # Parameters
+///
+/// - `timer_id`: Identifier of the timer.
+///
+/// # Returns
+///
+/// Upon success, empty is returned. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`] if `timer_id` names no timer of the calling process.
+///
+pub(crate) fn delete_timer(timer_id: u32) -> Result<(), Error> {
+    let mut notifier: MaskedGuard<'_, Notifier> = lock_masked(&NOTIFIER);
+    __kcall_timer_delete(timer_id)?;
+    if let Some(slot) = slot(&mut notifier, timer_id) {
+        *slot = None;
+    }
+    finish_if_idle(&notifier);
+    Ok(())
+}
+
+///
+/// # Description
+///
+/// Stops the helper thread before `execv()`, as the kernel replaces the image of a process that has
+/// a single thread only, and joins a helper that finished before, but not itself. The helper first
+/// finishes the function that it runs, if any. A helper that calls `execv()` itself goes on.
+///
+/// # Returns
+///
+/// Whether the helper was stopped, in which case [`restart_helper()`] must start it again if the
+/// image is not replaced.
+///
+pub(crate) fn stop_helper() -> bool {
+    let me: pthread_t = pthread::pthread_self();
+    let _signal_mask: Option<SignalMaskGuard> = SignalMaskGuard::block_all().ok();
+    loop {
+        let (helper, finished): (Option<pthread_t>, Option<pthread_t>) = {
+            let mut notifier: MaskedGuard<'_, Notifier> = lock_masked(&NOTIFIER);
+            // A finished helper must not wait for its replacement, which joins it, nor join itself.
+            if notifier.finished == Some(me) {
+                return false;
+            }
+            let helper: Option<pthread_t> = match notifier.helper {
+                Helper::Running(helper) if helper != me => {
+                    notifier.helper = Helper::Stopping(helper);
+                    Some(helper)
+                },
+                _ => None,
+            };
+            // The running helper joins the helper that finished as it starts.
+            (helper, notifier.finished.take_if(|_| helper.is_none()))
+        };
+        // The lock is released while the helpers finish, as they take it meanwhile. The one that
+        // finished may even start another one from a destructor of thread-specific data.
+        if let Some(finished) = finished {
+            join(finished);
+            continue;
+        }
+        let Some(helper) = helper else {
+            return false;
+        };
+        if let Err(_error) = __kcall_timer_end_wait() {
+            ::syslog::warn!("stop_helper(): failed to end the wait of the helper ({_error:?})");
+            lock_masked(&NOTIFIER).helper = Helper::Running(helper);
+            return false;
+        }
+        join(helper);
+        lock_masked(&NOTIFIER).helper = Helper::Stopped;
+        return true;
+    }
+}
+
+///
+/// # Description
+///
+/// Starts the helper thread again after an `execv()` that did not replace the image, if
+/// [`stop_helper()`] stopped it and timers that call a function remain.
+///
+/// # Parameters
+///
+/// - `stopped`: Whether [`stop_helper()`] stopped the helper.
+///
+pub(crate) fn restart_helper(stopped: bool) {
+    if !stopped {
+        return;
+    }
+    let _signal_mask: Option<SignalMaskGuard> = SignalMaskGuard::block_all().ok();
+    let mut notifier: MaskedGuard<'_, Notifier> = reap_finished(lock_masked(&NOTIFIER));
+    if notifier.helper == Helper::Stopped && has_timers(&notifier) {
+        // If it cannot start, the next timer that calls a function starts it.
+        if let Ok(helper) = start_helper() {
+            notifier.helper = Helper::Running(helper);
+        }
+    }
+}
+
+///
+/// # Description
+///
+/// Locks the timers that call a function before the calling process is duplicated. This is the
+/// `prepare` fork handler of the timers.
+///
+pub(crate) fn lock_for_fork() {
+    crate::fork_handlers::lock_for_fork(&NOTIFIER);
+}
+
+///
+/// # Description
+///
+/// Unlocks the timers that call a function in the parent. This is the `parent` fork handler of the
+/// timers.
+///
+/// # Safety
+///
+/// [`lock_for_fork()`] must have locked the timers in the calling process.
+///
+pub(crate) unsafe fn unlock_after_fork() {
+    // SAFETY: the caller guarantees that `lock_for_fork()` locked the timers.
+    unsafe { crate::fork_handlers::unlock_after_fork(&NOTIFIER) };
+}
+
+///
+/// # Description
+///
+/// Forgets the timers and the helper threads in the child, which has none of them, and unlocks the
+/// timers. This is the `child` fork handler of the timers.
+///
+/// # Safety
+///
+/// [`lock_for_fork()`] must have locked the timers in the parent of the calling process.
+///
+pub(crate) unsafe fn reset_in_child() {
+    // SAFETY: the caller guarantees that `lock_for_fork()` locked the timers in the parent, and the
+    // child has a single thread.
+    unsafe { crate::fork_handlers::unlock_after_fork(&NOTIFIER) };
+    let mut notifier: MutexGuard<'_, Notifier> = NOTIFIER.lock();
+    notifier.helper = Helper::Stopped;
+    notifier.finished = None;
+    notifier.timers = [None; TIMER_MAX];
+}
+
+/// Starts the helper thread, failing with [`ErrorCode::TryAgain`] if it cannot be created.
+fn start_helper() -> Result<pthread_t, Error> {
+    pthread::pthread_create(helper, 0, USER_THREAD_STACK_SIZE).map_err(|_error| {
+        ::syslog::warn!("start_helper(): failed to create the helper thread ({_error:?})");
+        Error::new(ErrorCode::TryAgain, "failed to create the helper thread of timers")
+    })
+}
+
+/// Ends the wait of the helper once no timer that calls a function remains, so that it finishes.
+fn finish_if_idle(notifier: &Notifier) {
+    if matches!(notifier.helper, Helper::Running(_)) && !has_timers(notifier) {
+        if let Err(_error) = __kcall_timer_end_wait() {
+            ::syslog::warn!("finish_if_idle(): failed to end the wait of the helper ({_error:?})");
+        }
+    }
+}
+
+/// Reports whether a timer that calls a function remains.
+fn has_timers(notifier: &Notifier) -> bool {
+    notifier.timers.iter().any(Option::is_some)
+}
+
+/// Joins the helper that finished, unless another one runs or it is the caller (from a destructor
+/// of thread-specific data), without the lock, so that it frees its thread before another starts.
+/// The caller blocks signals until then, so that no handler sees it neither recorded nor joined.
+fn reap_finished(mut notifier: MaskedGuard<'static, Notifier>) -> MaskedGuard<'static, Notifier> {
+    let me: pthread_t = pthread::pthread_self();
+    while notifier.helper == Helper::Stopped {
+        let Some(finished) = notifier.finished.take_if(|finished| *finished != me) else {
+            break;
+        };
+        drop(notifier);
+        join(finished);
+        notifier = lock_masked(&NOTIFIER);
+    }
+    notifier
+}
+
+/// Returns the entry of the timer `timer_id` in the table of `notifier`, if it names one.
+fn slot(notifier: &mut Notifier, timer_id: u32) -> Option<&mut Option<ThreadTimer>> {
+    let index: usize = usize::try_from(timer_id).ok()?.checked_sub(1)?;
+    notifier.timers.get_mut(index)
+}
+
+/// Joins a helper that finished or is about to. Its callers block signals, so that no handler runs.
+fn join(thread: pthread_t) {
+    if let Err(_error) = pthread::pthread_join(thread) {
+        ::syslog::warn!("join(): failed to join a helper thread ({_error:?})");
+    }
+}
+
+/// Blocks every signal that the calling thread could catch.
+fn block_signals() {
+    let blocked: SigSet = !0;
+    // SAFETY: `blocked` is a valid signal set, and no previous mask is requested.
+    if let Err(_error) = unsafe { __kcall_sigprocmask(SIG_SETMASK, &blocked, ptr::null_mut()) } {
+        ::syslog::warn!("block_signals(): failed to block signals ({_error:?})");
+    }
+}
+
+/// Helper thread, which takes the notifications of the timers that call a function and calls their
+/// functions, until it finishes.
+extern "C" fn helper(_arg: usize) -> usize {
+    // No handler can run on the helper, which thus takes the lock of the timers directly.
+    block_signals();
+    let me: pthread_t = pthread::pthread_self();
+    // The helper that this one replaces stays recorded until it is joined (see `stop_helper()`).
+    let finished: Option<pthread_t> = NOTIFIER.lock().finished;
+    if let Some(finished) = finished {
+        join(finished);
+        NOTIFIER.lock().finished = None;
+    }
+    loop {
+        let mut value: sigval = sigval {
+            sival_ptr: ptr::null_mut(),
+        };
+        let ended: bool = match __kcall_timer_wait(&mut value) {
+            Ok(Some(timer_id)) => {
+                // SAFETY: the kernel wrote the whole value, the cookie of the timer.
+                let cookie: usize = unsafe { value.sival_ptr }.addr();
+                if let Some(timer) = find_timer(timer_id, cookie) {
+                    call(timer);
+                }
+                false
+            },
+            Ok(None) => true,
+            // No caught signal interrupts the wait, as all are blocked, but a retry is harmless.
+            Err(error) if error.code == ErrorCode::Interrupted => false,
+            // The next timer that calls a function starts another helper.
+            Err(_error) => {
+                ::syslog::error!("helper(): failed to wait for timer notifications ({_error:?})");
+                finish(&mut NOTIFIER.lock(), me);
+                break;
+            },
+        };
+        if !keeps_running(me, ended) {
+            break;
+        }
+    }
+    0
+}
+
+/// Returns the timer of a notification, unless the timer was deleted, which discards it.
+fn find_timer(timer_id: u32, cookie: usize) -> Option<ThreadTimer> {
+    let mut notifier: MutexGuard<'_, Notifier> = NOTIFIER.lock();
+    slot(&mut notifier, timer_id)
+        .and_then(|slot| *slot)
+        .filter(|timer| timer.cookie == cookie)
+}
+
+/// Calls the function of a timer, then blocks every signal again, as the function may unblock some.
+/// If the function calls `pthread_exit()`, a new helper takes over (see [`hand_over()`]).
+fn call(timer: ThreadTimer) {
+    pthread::pthread_cleanup_push(Some(hand_over), ptr::null_mut());
+    (timer.function)(timer.value);
+    pthread::pthread_cleanup_pop(false);
+    block_signals();
+}
+
+/// Cleanup handler that runs if a function calls `pthread_exit()` on the helper thread, which then
+/// finishes: a new helper takes over and joins it. As the finishing helper holds a thread until it
+/// terminates, it retries while no thread is left for the new one.
+extern "C" fn hand_over(_arg: *mut c_void) {
+    // The helper terminates, so no handler runs on it anymore, and it takes the lock directly.
+    block_signals();
+    let me: pthread_t = pthread::pthread_self();
+    let mut delay: Duration = MIN_RETRY_DELAY;
+    loop {
+        {
+            let mut notifier: MutexGuard<'_, Notifier> = NOTIFIER.lock();
+            if notifier.helper != Helper::Running(me) || !has_timers(&notifier) {
+                finish(&mut notifier, me);
+                return;
+            }
+            if let Ok(helper) = start_helper() {
+                finish(&mut notifier, me);
+                notifier.helper = Helper::Running(helper);
+                return;
+            }
+        }
+        if let Err(_error) = __kcall_sleep(delay, None) {
+            ::syslog::warn!("hand_over(): failed to sleep ({_error:?})");
+        }
+        delay = cmp::min(delay.saturating_mul(2), MAX_RETRY_DELAY);
+    }
+}
+
+/// Reports whether the helper thread `me` goes on once it took a notification, or once its wait
+/// `ended`. It finishes once `execv()` stopped it and its wait ended, once no timer is left, and if
+/// it is a copy that a function that forked left in a child of `fork()`.
+fn keeps_running(me: pthread_t, ended: bool) -> bool {
+    let mut notifier: MutexGuard<'_, Notifier> = NOTIFIER.lock();
+    match notifier.helper {
+        Helper::Running(helper) if helper == me => {
+            !(ended && !has_timers(&notifier) && finish(&mut notifier, me))
+        },
+        Helper::Stopping(helper) if helper == me => !ended,
+        _ => false,
+    }
+}
+
+/// Records that the running helper `me` finishes by itself, so that the next helper, or `execv()`,
+/// joins it. Returns whether `me` is the running helper.
+fn finish(notifier: &mut Notifier, me: pthread_t) -> bool {
+    if notifier.helper != Helper::Running(me) {
+        return false;
+    }
+    notifier.helper = Helper::Stopped;
+    notifier.finished = Some(me);
+    true
+}
