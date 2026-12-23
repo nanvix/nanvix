@@ -71,6 +71,7 @@ use crate::{
         PROCESSES,
         ROOT_CONSOLE_SEEDED,
     },
+    record_lock,
     state::VfsState,
 };
 use ::alloc::{
@@ -579,7 +580,9 @@ pub fn vfs_process_exit(pid: ProcessIdentifier) -> ProcessExitReclaim {
 /// resolution cache (rebuilt after this returns) observes the post-close-on-exec table rather than
 /// the pre-exec one. Unlike [`vfs_process_exit`], the process itself is retained: only its
 /// close-on-exec descriptors are removed. Applying close-on-exec to an unknown `pid`, or to one
-/// with no `FD_CLOEXEC` descriptor, is a no-op that reclaims nothing.
+/// with no `FD_CLOEXEC` descriptor, is a no-op that reclaims nothing. As [`vfs_close`] does, this
+/// reports the dropped descriptors of a process that locks records (see
+/// [`record_lock::take_closed()`]).
 ///
 /// The barrier in the process manager daemon guarantees this runs before the new image issues any
 /// descriptor operation, so a descriptor flagged `FD_CLOEXEC` is provably gone before the new image
@@ -591,7 +594,7 @@ pub fn vfs_exec_cloexec(pid: ProcessIdentifier) -> ProcessExitReclaim {
     // file descriptions they hold until the lock is released. Dropping a description may run
     // backend teardown; deferring keeps the registry lock from ever nesting with backend locks,
     // matching `vfs_close` and `vfs_process_exit`.
-    let removed_slots: Vec<Slot> = {
+    let (removed_slots, record_locks): (Vec<(c_int, Slot)>, bool) = {
         let mut procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
             PROCESSES.lock();
         let Some(state) = procs.get_mut(&pid) else {
@@ -616,18 +619,23 @@ pub fn vfs_exec_cloexec(pid: ProcessIdentifier) -> ProcessExitReclaim {
                 pipe_closures: Vec::new(),
             };
         }
-        let mut removed: Vec<Slot> = Vec::with_capacity(cloexec_fds.len());
+        let mut removed: Vec<(c_int, Slot)> = Vec::with_capacity(cloexec_fds.len());
         for fd in cloexec_fds {
             if let Some(slot) = state.slots.remove(&fd) {
-                removed.push(slot);
+                removed.push((fd, slot));
             }
         }
         // The removals are the only table mutation here, so bump the generation exactly once now
         // that at least one descriptor was dropped.
         state.bump_generation();
-        removed
+        (removed, state.record_locks)
     };
-    reclaim_detached_slots(removed_slots)
+    if record_locks {
+        for (fd, slot) in &removed_slots {
+            record_lock::closed(pid, *fd, &slot.file);
+        }
+    }
+    reclaim_detached_slots(removed_slots.into_iter().map(|(_, slot)| slot).collect())
 }
 
 /// Collects the resources to reclaim for slots detached from a process's descriptor table.
@@ -1228,7 +1236,7 @@ fn alias_lookup_error(error: Fat32Error) -> Fat32Error {
 }
 
 /// Returns whether an open file description permits reads and writes, respectively.
-fn description_access(entry: &VfsEntry) -> (bool, bool) {
+pub(crate) fn description_access(entry: &VfsEntry) -> (bool, bool) {
     match &entry.handle {
         VfsFileHandle::Pipe(end) => (!end.is_write(), end.is_write()),
         VfsFileHandle::Console(handle) => {
@@ -1999,27 +2007,34 @@ pub fn vfs_fstat(fd: c_int, buf: &mut ::sysapi::sys_stat::stat) -> Result<(), Fa
 ///
 /// In the flat namespace any descriptor present in the process's slot table can be closed by its
 /// raw number, including a low console slot — freeing it for the lowest-free allocator to reuse.
+/// The descriptor is reported if the process locks records (see [`record_lock::take_closed()`]), as
+/// is the descriptor that [`vfs_dup2`] replaces.
 pub fn vfs_close(fd: c_int) -> Result<(), Fat32Error> {
+    let pid: ProcessIdentifier = current_pid();
     // Detach the descriptor while holding the registry lock, but defer dropping the open file
     // description until the lock is released. Its drop may run backend teardown (e.g. `File::drop`,
     // which takes a global VFS lock); deferring keeps the registry lock from ever nesting with
     // backend locks.
-    let removed: Option<Slot> = {
+    let removed: Option<(Slot, bool)> = {
         let mut procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
             PROCESSES.lock();
-        let state: &mut ProcessState =
-            procs.get_mut(&current_pid()).ok_or(Fat32Error::InvalidFd)?;
+        let state: &mut ProcessState = procs.get_mut(&pid).ok_or(Fat32Error::InvalidFd)?;
         let removed: Option<Slot> = state.slots.remove(&fd);
         // Removing a descriptor mutates the table; advance the coherence generation.
         if removed.is_some() {
             state.bump_generation();
         }
-        removed
+        removed.map(|slot| (slot, state.record_locks))
     };
     match removed {
         // The slot — and the open file description it holds — is dropped here, after the registry
         // lock has been released.
-        Some(_slot) => Ok(()),
+        Some((slot, record_locks)) => {
+            if record_locks {
+                record_lock::closed(pid, fd, &slot.file);
+            }
+            Ok(())
+        },
         None => Err(Fat32Error::InvalidFd),
     }
 }
@@ -2137,15 +2152,15 @@ pub fn vfs_dup2_with_flags(
     newfd: c_int,
     fd_flags: FdFlags,
 ) -> Result<c_int, Fat32Error> {
+    let pid: ProcessIdentifier = current_pid();
     // Re-point the slot while holding the registry lock, but defer dropping the displaced open file
     // description until the lock is released: its drop may run backend teardown (e.g. `File::drop`,
     // which takes a global VFS lock), and deferring keeps the registry lock from nesting with
     // backend locks — the same discipline as `vfs_close`.
-    let displaced: Option<Slot> = {
+    let (displaced, record_locks): (Option<Slot>, bool) = {
         let mut procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
             PROCESSES.lock();
-        let state: &mut ProcessState =
-            procs.get_mut(&current_pid()).ok_or(Fat32Error::InvalidFd)?;
+        let state: &mut ProcessState = procs.get_mut(&pid).ok_or(Fat32Error::InvalidFd)?;
         // `oldfd` must be open.
         let file: OpenFile = state
             .slots
@@ -2168,8 +2183,11 @@ pub fn vfs_dup2_with_flags(
             .insert(newfd, Slot::with_fd_flags(file, fd_flags));
         state.initialized = true;
         state.bump_generation();
-        displaced
+        (displaced, state.record_locks)
     };
+    if let (Some(slot), true) = (&displaced, record_locks) {
+        record_lock::closed(pid, newfd, &slot.file);
+    }
     // The displaced slot — and the open file description it held — is dropped here, after the
     // registry lock has been released.
     drop(displaced);

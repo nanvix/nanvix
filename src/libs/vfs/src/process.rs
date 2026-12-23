@@ -161,6 +161,9 @@ pub(crate) struct ProcessState {
     pub(crate) initialized: bool,
     /// Descriptor-table coherence generation.
     pub(crate) generation: u64,
+    /// Whether the process locks records, so that the descriptors that it closes are reported (see
+    /// [`crate::record_lock::take_closed()`]).
+    pub(crate) record_locks: bool,
 }
 
 impl ProcessState {
@@ -174,10 +177,11 @@ impl ProcessState {
             has_controlling_terminal: false,
             initialized: false,
             generation: 0,
+            record_locks: false,
         }
     }
 
-    /// Creates the state inherited by a freshly forked child.
+    /// Creates the state inherited by a freshly forked child, which holds no record locks.
     pub(crate) fn fork(&self) -> Self {
         Self {
             slots: self.slots.clone(),
@@ -187,6 +191,7 @@ impl ProcessState {
             has_controlling_terminal: self.has_controlling_terminal,
             initialized: true,
             generation: self.generation,
+            record_locks: false,
         }
     }
 

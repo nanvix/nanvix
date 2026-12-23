@@ -9,6 +9,7 @@ mod fadvise;
 mod fallocate;
 mod fcntl;
 mod openat;
+mod record_lock;
 mod renameat;
 mod unlinkat;
 
@@ -32,6 +33,10 @@ pub use self::{
     openat::{
         OpenAtRequest,
         OpenAtResponse,
+    },
+    record_lock::{
+        RecordLockRequest,
+        RecordLockResponse,
     },
     renameat::{
         RenameAtRequest,
