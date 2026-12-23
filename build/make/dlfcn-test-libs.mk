@@ -11,14 +11,17 @@
 
 DLFCN_TEST_LIB_SOURCE := $(SOURCES_DIR)/tests/integration/test-rust-dlfcn/libs/mul.c
 DLFCN_TEST_LIB_PROBE_SOURCE := $(SOURCES_DIR)/tests/integration/test-c-dlfcn/libs/probe.c
+DLFCN_TEST_LIB_ALIGNED_SOURCE := $(SOURCES_DIR)/tests/integration/test-c-dlfcn/libs/aligned.c
 DLFCN_TEST_LIB_OBJDIR := $(OBJECTS_DIR)/dlfcn-test-libs/$(TARGET)
 DLFCN_TEST_LIB_OBJECT := $(DLFCN_TEST_LIB_OBJDIR)/mul.o
 DLFCN_TEST_LIB_PROBE_OBJECT := $(DLFCN_TEST_LIB_OBJDIR)/probe.o
+DLFCN_TEST_LIB_ALIGNED_OBJECT := $(DLFCN_TEST_LIB_OBJDIR)/aligned.o
 DLFCN_TEST_LIB_SO := $(DLFCN_TEST_LIB_OBJDIR)/libmul.so
 DLFCN_TEST_LIB_PIE_SO := $(DLFCN_TEST_LIB_OBJDIR)/libmul-pie.so
 DLFCN_TEST_LIB_HIGH_SO := $(DLFCN_TEST_LIB_OBJDIR)/libmul-high.so
 DLFCN_TEST_LIB_HIGH_GNU_SO := $(DLFCN_TEST_LIB_OBJDIR)/libmul-high-gnu.so
 DLFCN_TEST_LIB_TOO_HIGH_SO := $(DLFCN_TEST_LIB_OBJDIR)/libmul-too-high.so
+DLFCN_TEST_LIB_ALIGNED_SO := $(DLFCN_TEST_LIB_OBJDIR)/libmul-aligned.so
 
 ifeq ($(TARGET),x86_64)
 DLFCN_TEST_LIB_CFLAGS := -m64 -march=x86-64 -mno-red-zone
@@ -97,22 +100,37 @@ $(DLFCN_TEST_LIB_HIGH_GNU_SO): $(DLFCN_TEST_LIB_OBJECT) $(DLFCN_TEST_LIBS_MAKEFI
 	$(NANVIX_LIBC_LD) $(filter-out --hash-style=sysv,$(DLFCN_TEST_LIB_LDFLAGS)) --hash-style=gnu \
 		$(DLFCN_TEST_LIB_BASE_OPTION)=0x10000000 $< -o $@
 
+# A copy of libmul with an object aligned to 64 KiB (see test-c-dlfcn/libs/aligned.c), linked with a
+# maximum page size of 64 KiB, so that every linker aligns each of its loadable segments (p_align)
+# to 64 KiB: the loader must load the library at an address that keeps the object aligned.
+$(DLFCN_TEST_LIB_ALIGNED_OBJECT): $(DLFCN_TEST_LIB_ALIGNED_SOURCE) $(DLFCN_TEST_LIBS_MAKEFILE)
+	@$(MKDIR_CMD) $(dir $@)
+	@echo "[dlfcn-test] compiling the aligned object for $(TARGET)"
+	$(GUEST_C_APP_CC) $(DLFCN_TEST_LIB_CFLAGS) -c $< -o $@
+
+$(DLFCN_TEST_LIB_ALIGNED_SO): $(DLFCN_TEST_LIB_OBJECT) $(DLFCN_TEST_LIB_ALIGNED_OBJECT) \
+		$(DLFCN_TEST_LIBS_MAKEFILE)
+	@echo "[dlfcn-test] linking libmul-aligned.so for $(TARGET)"
+	$(NANVIX_LIBC_LD) $(DLFCN_TEST_LIB_LDFLAGS) -z max-page-size=0x10000 \
+		$(DLFCN_TEST_LIB_OBJECT) $(DLFCN_TEST_LIB_ALIGNED_OBJECT) -o $@
+
 .PHONY: all-dlfcn-test-libs clean-dlfcn-test-libs
 
 all-dlfcn-test-libs: $(DLFCN_TEST_LIB_SO) $(DLFCN_TEST_LIB_PIE_SO) $(DLFCN_TEST_LIB_HIGH_SO) \
-		$(DLFCN_TEST_LIB_HIGH_GNU_SO) $(DLFCN_TEST_LIB_TOO_HIGH_SO)
+		$(DLFCN_TEST_LIB_HIGH_GNU_SO) $(DLFCN_TEST_LIB_TOO_HIGH_SO) $(DLFCN_TEST_LIB_ALIGNED_SO)
 	@$(MKDIR_CMD) $(LIBRARIES_DIR)
 	$(CP_CMD) $(DLFCN_TEST_LIB_SO) $(LIBRARIES_DIR)/libmul.so
 	$(CP_CMD) $(DLFCN_TEST_LIB_PIE_SO) $(LIBRARIES_DIR)/libmul-pie.so
 	$(CP_CMD) $(DLFCN_TEST_LIB_HIGH_SO) $(LIBRARIES_DIR)/libmul-high.so
 	$(CP_CMD) $(DLFCN_TEST_LIB_HIGH_GNU_SO) $(LIBRARIES_DIR)/libmul-high-gnu.so
 	$(CP_CMD) $(DLFCN_TEST_LIB_TOO_HIGH_SO) $(LIBRARIES_DIR)/libmul-too-high.so
+	$(CP_CMD) $(DLFCN_TEST_LIB_ALIGNED_SO) $(LIBRARIES_DIR)/libmul-aligned.so
 
 clean-dlfcn-test-libs:
 	$(FORCE_RM_CMD) $(OBJECTS_DIR)/dlfcn-test-libs
 	$(RM_CMD) $(LIBRARIES_DIR)/libmul.so $(LIBRARIES_DIR)/libmul-pie.so \
 		$(LIBRARIES_DIR)/libmul-high.so $(LIBRARIES_DIR)/libmul-high-gnu.so \
-		$(LIBRARIES_DIR)/libmul-too-high.so
+		$(LIBRARIES_DIR)/libmul-too-high.so $(LIBRARIES_DIR)/libmul-aligned.so
 
 # Direct Rust dlfcn builds and the test RAMFS images consume the staged fixtures.
 # Keep this dependency off all-guest-binaries: production and benchmark builds do
