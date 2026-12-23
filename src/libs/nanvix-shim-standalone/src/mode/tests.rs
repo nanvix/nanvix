@@ -7,6 +7,7 @@ use super::{
     exit_request,
     http_request,
     kill_exit_status,
+    log_daemon_output,
     new_request_body,
     CancellationToken,
     ExitRequest,
@@ -19,8 +20,11 @@ use super::{
     RequestEnd,
     SandboxConfig,
     StandaloneRuntime,
+    StdioPaths,
     WorkloadRuntime,
     WorkloadState,
+    DAEMON_OUTPUT_LINE_SIZE,
+    NULL_DEVICE,
     UNKNOWN_EXIT_STATUS,
 };
 use nanvix_oci::NanvixImageConfig;
@@ -93,6 +97,12 @@ impl FakeNanvixd {
 
     /// Accepts a connection, reads its request, and checks its message type.
     async fn accept(&self, message_type: &str) -> TcpStream {
+        self.accept_with_body(message_type).await.0
+    }
+
+    /// Accepts a connection, reads its request, checks its message type, and returns the connection
+    /// and the body of the request.
+    async fn accept_with_body(&self, message_type: &str) -> (TcpStream, String) {
         let (mut stream, _) = self
             .listener
             .accept()
@@ -120,7 +130,7 @@ impl FakeNanvixd {
             if request.len() >= headers_end + 4 + body_length {
                 let header: String = format!("X-NVX-Message-Type: {message_type}\r\n");
                 assert!(text.contains(&header), "unexpected request: {text:?}");
-                return stream;
+                return (stream, text[headers_end + 4..].to_string());
             }
         }
     }
@@ -149,6 +159,7 @@ async fn start_workload(nanvixd: &FakeNanvixd) -> (StandaloneRuntime, TcpStream)
         initrd_path: PathBuf::from("/initrd/app.elf"),
         initrd_args: Vec::new(),
         _ramfs_image: None,
+        stdio: StdioPaths::default(),
     });
     let addr: String = nanvixd
         .listener
@@ -207,12 +218,109 @@ fn new_request_body_keeps_program_and_arguments() {
     let program: &str = r"C:\ProgramData\nanvix\Zoë's rootfs\initrd\app.elf";
     let program_args: &str = r#"--greeting "say \"hi\"" C:\data\in.txt;NAME=Zoë"#;
 
-    let body: String = new_request_body("test", program, program_args);
+    let body: String = new_request_body("test", program, program_args, &StdioPaths::default());
     let message: serde_json::Value = serde_json::from_str(&body).expect("invalid NEW request");
     assert_eq!(message["tenant_id"], "test", "{body}");
     assert_eq!(message["app_name"], "test", "{body}");
     assert_eq!(message["program"], program, "{body}");
     assert_eq!(message["program_args"], program_args, "{body}");
+}
+
+/// Builds the configuration of a task whose standard streams containerd names with `stdin`,
+/// `stdout`, and `stderr`.
+fn sandbox_with_stdio(stdin: &str, stdout: &str, stderr: &str) -> SandboxConfig {
+    SandboxConfig {
+        id: "test".to_string(),
+        bundle_path: PathBuf::new(),
+        rootfs_path: PathBuf::new(),
+        image_config: NanvixImageConfig {
+            initrd_path: "/app.elf".to_string(),
+            initrd_args: Vec::new(),
+            initrd_env: Vec::new(),
+            ramfs_root: None,
+            arch: "x86".to_string(),
+            version: None,
+        },
+        runtime_config: NanvixRuntimeConfig::default(),
+        stdin: PathBuf::from(stdin),
+        stdout: PathBuf::from(stdout),
+        stderr: PathBuf::from(stderr),
+        rootfs_mounts: Vec::new(),
+    }
+}
+
+/// The shim takes the endpoints that containerd names for the standard streams of a task as they
+/// are, an empty path naming no stream, and the null device for every stream if containerd names
+/// none. It rejects a stream that containerd names with a URI, which nanvixd cannot open.
+#[test]
+fn stdio_paths_follow_containerd() {
+    let stdout: &str = r"\\.\pipe\ctr-test-stdout";
+    let stderr: &str = "/run/containerd/fifo/1/test-stderr";
+    let paths: StdioPaths =
+        StdioPaths::of(&sandbox_with_stdio("", stdout, stderr)).expect("failed to take paths");
+    let expected: StdioPaths = StdioPaths {
+        stdin: String::new(),
+        stdout: stdout.to_string(),
+        stderr: stderr.to_string(),
+    };
+    assert_eq!(paths, expected);
+
+    let null: StdioPaths = StdioPaths::of(&sandbox_with_stdio("", "", "")).expect("null IO failed");
+    let expected: StdioPaths = StdioPaths {
+        stdin: NULL_DEVICE.to_string(),
+        stdout: NULL_DEVICE.to_string(),
+        stderr: NULL_DEVICE.to_string(),
+    };
+    assert_eq!(null, expected);
+
+    for uri in [
+        "file:///var/log/test.log",
+        "binary:///usr/bin/logger?id=test",
+    ] {
+        let error: anyhow::Error =
+            StdioPaths::of(&sandbox_with_stdio("", uri, uri)).expect_err("URI accepted");
+        assert!(error.to_string().contains(uri), "unexpected error: {error:#}");
+    }
+}
+
+/// `start()` names, in its NEW request, the endpoints that `prepare()` took for the standard
+/// streams of the task, and only those.
+#[tokio::test]
+async fn start_names_stdio_endpoints_in_new_request() {
+    let nanvixd: FakeNanvixd = FakeNanvixd::new().await;
+    let runtime: StandaloneRuntime =
+        StandaloneRuntime::new("test".to_string(), NanvixRuntimeConfig::default());
+    let stdio: StdioPaths = StdioPaths {
+        stdin: "/run/containerd/fifo/1/test-stdin".to_string(),
+        stdout: r"\\.\pipe\ctr-test-stdout".to_string(),
+        stderr: String::new(),
+    };
+    *runtime.sandbox.lock().await = Some(PreparedSandbox {
+        initrd_path: PathBuf::from("/initrd/app.elf"),
+        initrd_args: Vec::new(),
+        _ramfs_image: None,
+        stdio: stdio.clone(),
+    });
+    let addr: String = nanvixd
+        .listener
+        .local_addr()
+        .expect("no address")
+        .to_string();
+    *runtime.http_addr.lock().await = Some(addr);
+
+    let (started, body) = tokio::join!(runtime.start(), async {
+        let (new, body): (TcpStream, String) = nanvixd.accept_with_body("NEW").await;
+        send_reply(new, OK, r#"{"user_vm_id":{"value":0},"gateway_sockaddr":""}"#).await;
+        body
+    });
+    started.expect("failed to start the workload");
+    let message: serde_json::Value = serde_json::from_str(&body).expect("invalid NEW request");
+    assert_eq!(message["stdin"], stdio.stdin.as_str(), "{body}");
+    assert_eq!(message["stdout"], stdio.stdout.as_str(), "{body}");
+    assert!(message.get("stderr").is_none(), "{body}");
+
+    // start() waits for the guest: its WAIT request gets the exit status of the guest.
+    reply_exit_status(nanvixd.accept("WAIT").await, 0).await;
 }
 
 /// The WAIT request of `start()` names the User VM, and the KILL request of `kill()` also names the
@@ -241,6 +349,24 @@ fn binary_directory_is_none_for_bare_name() {
     assert_eq!(binary_directory(&nanvixd), Some(bin.as_path()));
     assert_eq!(binary_directory(Path::new("bin/nanvixd.elf")), Some(Path::new("bin")));
     assert_eq!(binary_directory(&NanvixRuntimeConfig::default().kernel_path), None);
+}
+
+/// The output of nanvixd is read line by line as it comes, a line that does not end being cut in
+/// pieces, and only its last lines are kept.
+#[tokio::test]
+async fn daemon_output_keeps_only_its_last_lines() {
+    let size: usize = usize::try_from(DAEMON_OUTPUT_LINE_SIZE).expect("line size should fit");
+    let long: String = "x".repeat(size);
+    let output: String = format!("first\r\nsecond\n{long}{long}last");
+    let (mut writer, reader) = tokio::io::duplex(64);
+    let write = async move {
+        writer
+            .write_all(output.as_bytes())
+            .await
+            .expect("failed to write output");
+    };
+    let ((), lines) = tokio::join!(write, log_daemon_output(Some(reader), "test", "stderr", 4));
+    assert_eq!(lines, ["second", long.as_str(), long.as_str(), "last"]);
 }
 
 /// `http_request()` fails once its timeout expires if nanvixd accepts a request but never replies to

@@ -381,6 +381,7 @@ dependencies = [
  "anyhow",
  "containerd-shim-protos",
  "env_logger",
+ "libc",
  "nanvix-oci",
  "nanvix-shim-core",
  "nanvix-shim-proto",

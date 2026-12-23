@@ -433,12 +433,15 @@ ctr run --rm --null-io --config myapp\spec.json `
     --runtime C:\nanvix\bin\containerd-shim-nanvix-v1.exe myapp
 ```
 
-`--null-io` discards the standard streams of the task. To keep the console output of the guest, make
-`nanvixd` write it to a file with the `extra_args` of the shim configuration, for example
-`extra_args = ['-console-file', 'C:\nanvix\console.log']`. Apart from that, the task runs as on
-Linux (see [Building and Running](docker-images.md#building-and-running)): `ctr run` exits with the
-exit status of the guest, and `ctr task kill` and `ctr task delete` stop a task that runs in the
-background (`ctr run -d --null-io`), with its `nanvixd`.
+`--null-io` discards the standard streams of the task. Without it, containerd gives the task named
+pipes, which the shim passes to `nanvixd` in its `NEW` request, so that the program of the guest
+reads and writes the console of `ctr`. To keep the console output of the guest, which holds the
+kernel log, make `nanvixd` write it to a file with the `extra_args` of the shim configuration, for
+example `extra_args = ['-console-file', 'C:\nanvix\console.log']`: otherwise, the shim logs it at
+the debug level. Apart from that, the task runs as on Linux (see
+[Building and Running](docker-images.md#building-and-running)): `ctr run` exits with the exit status
+of the guest, and `ctr task kill` and `ctr task delete` stop a task that runs in the background
+(`ctr run -d --null-io`), with its `nanvixd`.
 
 ### Image-Based Runs
 

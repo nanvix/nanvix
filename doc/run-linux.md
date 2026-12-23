@@ -102,10 +102,12 @@ temp_dir = "/tmp"
 extra_args = ["-console-file", "/dev/null"]
 ```
 
-> **Note:** When the nanvix containerd shim spawns nanvixd, it always sets
-> `-console-file` and `-gateway-sockaddr` itself; any `-console-file` or
-> `-gateway-sockaddr` value passed in `extra_args` is stripped with a
-> warning.
+> **Note:** The shim passes the standard streams that containerd gives a task (FIFOs) to nanvixd in
+> its `NEW` request (see [NEW](#new--spawn-an-application)), so that they are those of the program
+> of the guest. A task without them (`ctr run --null-io`) gets the null device for all three. The
+> guest console, which holds the kernel log, goes wherever `extra_args` sends it
+> (`-console-file`), or else to the standard error of nanvixd, which the shim logs at the debug
+> level as it comes.
 
 The shim runs in the bundle of its task, where relative paths would name files of the bundle, so use
 absolute paths. A bare name, such as the default `nanvixd.elf`, is looked up in `PATH`, and nanvixd

@@ -36,6 +36,7 @@
 //==================================================================================================
 
 use std::{
+    collections::VecDeque,
     path::{
         Path,
         PathBuf,
@@ -91,10 +92,28 @@ const CLEANUP_KILL_SIGNAL: u32 = 9;
 /// Timeout for waiting for nanvixd HTTP server to become ready (in seconds).
 const SERVER_READY_TIMEOUT_SECS: u64 = 30;
 
+/// Number of the last lines of the standard error of nanvixd that the shim keeps, to report them
+/// once nanvixd fails (see [`log_daemon_output()`]).
+const DAEMON_STDERR_TAIL: usize = 64;
+
+/// Size of the longest line of the output of nanvixd that the shim reads at once: it logs a longer
+/// line in pieces of this size (see [`log_daemon_output()`]).
+const DAEMON_OUTPUT_LINE_SIZE: u64 = 4096;
+
 /// Exit status reported for a workload whose exit status is unknown: the VM failed, or the exit
 /// status of the guest is lost (see [`ExitState`]). containerd reports the same value for a process
 /// whose exit status it cannot determine (`UnknownExitStatus`).
 const UNKNOWN_EXIT_STATUS: u32 = 255;
+
+/// Null device of the host, which gets the standard streams of a task whose streams containerd does
+/// not name (see [`StdioPaths::of()`]).
+#[cfg(unix)]
+const NULL_DEVICE: &str = "/dev/null";
+
+/// Null device of the host, which gets the standard streams of a task whose streams containerd does
+/// not name (see [`StdioPaths::of()`]).
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
 
 //==================================================================================================
 // Types
@@ -131,6 +150,18 @@ struct PreparedSandbox {
     initrd_path: PathBuf,
     initrd_args: Vec<String>,
     _ramfs_image: Option<PathBuf>,
+    /// Host endpoints of the standard streams of the application.
+    stdio: StdioPaths,
+}
+
+/// Paths of the host endpoints of the standard streams of a task, as containerd names them in its
+/// `CreateTaskRequest`: FIFOs on Linux, named pipes (`\\.\pipe\...`) on Windows, or files. An empty
+/// path names no stream, which nanvixd then discards, or ends at once for stdin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StdioPaths {
+    stdin: String,
+    stdout: String,
+    stderr: String,
 }
 
 /// Exit status of the workload, as the shim collects it from nanvixd.
@@ -321,6 +352,46 @@ impl StandaloneRuntime {
     }
 }
 
+impl StdioPaths {
+    /// Returns the paths that containerd names for the standard streams of a task. If it names none
+    /// (null IO, as `ctr run --null-io` asks for), every stream gets the null device, as runc gives
+    /// such a process, so that nanvixd discards the output instead of queueing it for a gateway that
+    /// the shim never reads.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a path that is not valid UTF-8, which the NEW request cannot carry, or that is a
+    /// URI, such as the `file://` and `binary://` log URIs of containerd, which the shim does not
+    /// support.
+    fn of(config: &SandboxConfig) -> anyhow::Result<Self> {
+        let path = |stream: &str, path: &Path| -> anyhow::Result<String> {
+            let path: &str = path
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("{stream} path is not valid UTF-8: {path:?}"))?;
+            if path.contains("://") {
+                anyhow::bail!(
+                    "unsupported {stream} URI {path}: the shim supports FIFOs, named pipes, and \
+                     files"
+                );
+            }
+            Ok(path.to_string())
+        };
+        let paths: Self = Self {
+            stdin: path("stdin", &config.stdin)?,
+            stdout: path("stdout", &config.stdout)?,
+            stderr: path("stderr", &config.stderr)?,
+        };
+        if paths == Self::default() {
+            return Ok(Self {
+                stdin: NULL_DEVICE.to_string(),
+                stdout: NULL_DEVICE.to_string(),
+                stderr: NULL_DEVICE.to_string(),
+            });
+        }
+        Ok(paths)
+    }
+}
+
 #[async_trait]
 impl WorkloadRuntime for StandaloneRuntime {
     async fn prepare(
@@ -329,6 +400,10 @@ impl WorkloadRuntime for StandaloneRuntime {
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
         log::info!("[{}] preparing standalone sandbox", self.id);
+
+        // The standard streams of the task go to the endpoints that containerd names, which the
+        // NEW request of start() passes to nanvixd.
+        let stdio: StdioPaths = StdioPaths::of(config)?;
 
         // 0. Mount rootfs if containerd provided mount instructions.
         if !config.rootfs_mounts.is_empty() {
@@ -420,31 +495,17 @@ impl WorkloadRuntime for StandaloneRuntime {
             cmd.arg("-ramfs").arg(ramfs);
         }
 
-        // Forward guest console output to the containerd-provided stdout path when set.
-        // This overrides any `-console-file` flag from extra_args so the guest console
-        // is written to the path containerd expects to read from.
-        let stdout_override = !config.stdout.as_os_str().is_empty();
-        let mut skip_next = false;
-        for arg in &self.config.extra_args {
-            if skip_next {
-                skip_next = false;
-                continue;
-            }
-            if stdout_override && arg == "-console-file" {
-                skip_next = true;
-                continue;
-            }
-            cmd.arg(arg);
-        }
-        if stdout_override {
-            cmd.arg("-console-file").arg(&config.stdout);
-        }
+        // The output of the application reaches containerd through the NEW request, so the guest
+        // console goes wherever `extra_args` sends it (`-console-file`), or else to the standard
+        // error of nanvixd, which the shim logs as it comes (see `log_daemon_output()`).
+        cmd.args(&self.config.extra_args);
 
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
         let mut child = cmd.spawn()?;
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         // Record nanvixd at once, so that cleanup() can stop it. Without its identity, nothing
         // could stop it later, so stop it now.
         let daemon: NanvixProcess = match NanvixProcess::new(&child) {
@@ -469,17 +530,21 @@ impl WorkloadRuntime for StandaloneRuntime {
         let exit_tx = self.exit_result.clone();
         let id_clone = self.id.clone();
         tokio::spawn(async move {
-            match child.wait_with_output().await {
-                Ok(output) if output.status.success() => {
+            let (status, _, stderr) = tokio::join!(
+                child.wait(),
+                log_daemon_output(stdout, &id_clone, "stdout", 0),
+                log_daemon_output(stderr, &id_clone, "stderr", DAEMON_STDERR_TAIL),
+            );
+            match status {
+                Ok(status) if status.success() => {
                     log::info!("[{}] nanvixd daemon exited", id_clone);
                 },
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
+                Ok(status) => {
                     log::error!(
                         "[{}] nanvixd daemon exited unexpectedly ({}): {}",
                         id_clone,
-                        output.status,
-                        stderr.trim()
+                        status,
+                        stderr.join(" | ")
                     );
                 },
                 Err(e) => {
@@ -506,6 +571,7 @@ impl WorkloadRuntime for StandaloneRuntime {
             initrd_path,
             initrd_args: config.image_config.initrd_args.clone(),
             _ramfs_image: ramfs_image,
+            stdio,
         });
 
         log::info!("[{}] standalone sandbox prepared", self.id);
@@ -533,8 +599,12 @@ impl WorkloadRuntime for StandaloneRuntime {
         // Format: "arg1 arg2;ENV1=val1 ENV2=val2" (semicolon separates args from env).
         let program_args: String = sandbox.initrd_args.join(" ");
 
-        let new_body: String =
-            new_request_body(&self.id, &sandbox.initrd_path.to_string_lossy(), &program_args);
+        let new_body: String = new_request_body(
+            &self.id,
+            &sandbox.initrd_path.to_string_lossy(),
+            &program_args,
+            &sandbox.stdio,
+        );
 
         let response: String = self.http_post(&http_addr, "NEW", &new_body).await?;
 
@@ -836,6 +906,54 @@ fn binary_directory(kernel_path: &Path) -> Option<&Path> {
         .filter(|directory: &&Path| !directory.as_os_str().is_empty())
 }
 
+/// Log what nanvixd writes to its output `stream`, named `name`, for the task `id`, line by line as
+/// it comes, and return the last `tail` lines of it once nanvixd closes it. nanvixd writes its log
+/// there, and the guest console unless `extra_args` sends it elsewhere, for as long as the task
+/// runs, so none of it may pile up in the shim: a line longer than [`DAEMON_OUTPUT_LINE_SIZE`] is
+/// logged in pieces.
+async fn log_daemon_output<R: tokio::io::AsyncRead + Unpin>(
+    stream: Option<R>,
+    id: &str,
+    name: &str,
+    tail: usize,
+) -> Vec<String> {
+    use tokio::io::{
+        AsyncBufReadExt,
+        AsyncReadExt,
+        BufReader,
+        Take,
+    };
+
+    let Some(stream) = stream else {
+        return Vec::new();
+    };
+    let mut reader: BufReader<R> = BufReader::new(stream);
+    let mut lines: VecDeque<String> = VecDeque::new();
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        line.clear();
+        let mut piece: Take<&mut BufReader<R>> = (&mut reader).take(DAEMON_OUTPUT_LINE_SIZE);
+        match piece.read_until(b'\n', &mut line).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let text: String = String::from_utf8_lossy(&line).trim_end().to_string();
+                log::debug!("[{}] nanvixd {}: {}", id, name, text);
+                if tail > 0 {
+                    if lines.len() == tail {
+                        lines.pop_front();
+                    }
+                    lines.push_back(text);
+                }
+            },
+            Err(e) => {
+                log::warn!("[{}] failed to read the {} of nanvixd: {}", id, name, e);
+                break;
+            },
+        }
+    }
+    lines.into()
+}
+
 /// Return the error with which `prepare()` rejects the rootfs `mounts` that containerd passes on
 /// Windows, where the shim cannot read them: the default snapshotter passes a `windows-layer` mount,
 /// which only Windows-format layers back, and the `windows-lcow` one an `lcow-layer` mount, whose
@@ -857,16 +975,27 @@ fn unsupported_rootfs_mounts(mounts: &[(String, String, Vec<String>)]) -> anyhow
 }
 
 /// Build the body of the NEW request, which asks nanvixd to spawn `program` with `program_args` in a
-/// User VM for the task `id`. Serializing the body escapes the characters that JSON strings cannot
-/// hold as they are, such as the backslashes of Windows paths and the double quotes of arguments.
-fn new_request_body(id: &str, program: &str, program_args: &str) -> String {
-    serde_json::json!({
+/// User VM for the task `id`, with the host endpoints of `stdio` for its standard streams, each of
+/// which the body names only if containerd names it. Serializing the body escapes the characters
+/// that JSON strings cannot hold as they are, such as the backslashes of Windows paths and the double
+/// quotes of arguments.
+fn new_request_body(id: &str, program: &str, program_args: &str, stdio: &StdioPaths) -> String {
+    let mut body: serde_json::Value = serde_json::json!({
         "tenant_id": id,
         "app_name": id,
         "program": program,
         "program_args": program_args,
-    })
-    .to_string()
+    });
+    for (stream, path) in [
+        ("stdin", &stdio.stdin),
+        ("stdout", &stdio.stdout),
+        ("stderr", &stdio.stderr),
+    ] {
+        if !path.is_empty() {
+            body[stream] = serde_json::Value::from(path.as_str());
+        }
+    }
+    body.to_string()
 }
 
 /// Send an HTTP POST request to nanvixd and return its raw reply: status line, headers, and body.
