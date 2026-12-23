@@ -18,6 +18,10 @@ use crate::{
     UserVm,
     UserVmArgs,
     counters::MessageCounters,
+    host_io::{
+        HostIo,
+        HostRequest,
+    },
     orchestrator::{
         IoControlCommand,
         IoControlResponse,
@@ -110,8 +114,9 @@ use crate::perf::PerfTimings;
 //==================================================================================================
 
 /// Payload sent to the hostfsd worker thread: the IKC message, a channel for the
-/// response, and the shared message counters.
-type HostFsRequest = (Message, mpsc::Sender<IkcFrame>, MessageCounters);
+/// response, the shared message counters, and the request, which ends once the worker
+/// handled the message.
+type HostFsRequest = (Message, mpsc::Sender<IkcFrame>, MessageCounters, HostRequest);
 
 struct PendingBulkRequest {
     source: MessageSender,
@@ -571,6 +576,7 @@ impl StandaloneVmHandle {
 
         let counters: MessageCounters = MessageCounters::new();
         let io_counters: MessageCounters = counters.clone();
+        let host_io: HostIo = HostIo::new(counters.clone());
 
         #[cfg(feature = "profile-time")]
         let perf_timings: PerfTimings = PerfTimings::new();
@@ -588,6 +594,7 @@ impl StandaloneVmHandle {
             kernel_filename,
             counters,
             snapshot_path,
+            host_io: Some(host_io.clone()),
             #[cfg(feature = "gdb")]
             gdb_port,
             #[cfg(feature = "profile-time")]
@@ -613,6 +620,7 @@ impl StandaloneVmHandle {
                 host_ingress,
                 host_mounts,
                 io_signal_requests,
+                host_io,
             )
             .await;
         });
@@ -884,6 +892,7 @@ fn extract_tid(source: ::sys::ipc::MessageSender) -> ThreadIdentifier {
 /// - `input_rx`: Receives application data from the external consumer for guest reads.
 /// - `signal_requests`: Signals that await the acknowledgment of the guest kernel, which the
 ///   handler completes as acknowledgments arrive, and which close once the handler stops.
+/// - `host_io`: Host I/O state of the guest, which the handler records for snapshots.
 ///
 #[allow(clippy::too_many_arguments)]
 async fn standalone_io_handler(
@@ -898,6 +907,7 @@ async fn standalone_io_handler(
     host_ingress: HostIngress,
     host_mounts: Vec<HostMount>,
     signal_requests: IoSignalRequests,
+    host_io: HostIo,
 ) {
     let console_input_tx: mpsc::Sender<ConsoleInputRequest> =
         spawn_console_input_broker(input_rx, vm_stdin_tx.downgrade(), counters.clone());
@@ -931,6 +941,9 @@ async fn standalone_io_handler(
     } else {
         None
     };
+    if let Some(network_daemon) = &network_daemon {
+        host_io.watch_network(network_daemon);
+    }
 
     // Initialize the host filesystem daemon handler when host directories are mounted.
     // A dedicated worker thread serializes request processing to avoid concurrent host
@@ -966,6 +979,7 @@ async fn standalone_io_handler(
                 // requests. This prevents messages from piling up in the channel if the
                 // HostFsHandler fails to initialize inside the spawned thread.
                 let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+                let worker_host_io: HostIo = host_io.clone();
                 match std::thread::Builder::new()
                     .name("hostfsd-worker".into())
                     .spawn(move || {
@@ -980,14 +994,21 @@ async fn standalone_io_handler(
                                 return;
                             },
                         };
-                        while let Ok((msg, response_tx, counters)) = rx.recv() {
-                            let response_payload = match handler.handle_request(&msg.payload) {
-                                Some(payload) => payload,
-                                None => {
-                                    // Intermediate multi-part message; no response yet.
-                                    continue;
-                                },
-                            };
+                        while let Ok((msg, response_tx, counters, request)) = rx.recv() {
+                            let response_payload: Option<[u8; Message::PAYLOAD_SIZE]> =
+                                handler.handle_request(&msg.payload);
+                            // Record the state of the handler before any response, which may hand
+                            // a descriptor to the guest.
+                            worker_host_io
+                                .set_hostfs(handler.descriptor_count(), handler.is_assembling());
+                            let response_payload: [u8; Message::PAYLOAD_SIZE] =
+                                match response_payload {
+                                    Some(payload) => payload,
+                                    None => {
+                                        // Intermediate multi-part message; no response yet.
+                                        continue;
+                                    },
+                                };
                             // Build the first response message and any queued
                             // multi-part follow-ups together so the entire response
                             // stream is delivered before the next request is
@@ -1001,6 +1022,13 @@ async fn standalone_io_handler(
                             while let Some(extra) = handler.take_next_response_part() {
                                 response_payloads.push(extra);
                             }
+                            // Count the responses as in transit before the request ends, and end
+                            // it before the guest can see them, so that a snapshot that follows
+                            // them does not find it in progress.
+                            for _ in &response_payloads {
+                                counters.increment_io_handler_messages_sent();
+                            }
+                            drop(request);
                             let mut send_failed = false;
                             for payload in response_payloads {
                                 let response: Message = Message::new(
@@ -1010,7 +1038,6 @@ async fn standalone_io_handler(
                                     None,
                                     payload,
                                 );
-                                counters.increment_io_handler_messages_sent();
                                 if response_tx
                                     .blocking_send(IkcFrame::Message(response))
                                     .is_err()
@@ -1053,8 +1080,12 @@ async fn standalone_io_handler(
 
     let mut pending_bulk_requests: Vec<PendingBulkRequest> = Vec::new();
     let mut overdue_bulk_frames: usize = 0;
+    // Number of frames received from the guest, each of which is handled once the loop comes back
+    // here.
+    let mut received_frames: usize = 0;
     trace!("standalone io_handler: entering receive loop");
     loop {
+        host_io.set_handled(received_frames, pending_bulk_requests.len());
         let deadline: Option<Instant> = pending_bulk_requests
             .iter()
             .filter(|request| {
@@ -1101,6 +1132,7 @@ async fn standalone_io_handler(
         let Some(frame) = frame else {
             break;
         };
+        received_frames += 1;
         trace!("standalone io_handler: received frame (type={})", frame.frame_type_byte());
         match frame {
             IkcFrame::Message(msg) => {
@@ -1232,9 +1264,12 @@ async fn standalone_io_handler(
                         }
 
                         if let Some(ref tx) = hostfs_tx {
-                            if let Err(send_error) =
-                                tx.send((msg, vm_stdin_tx.clone(), counters.clone()))
-                            {
+                            if let Err(send_error) = tx.send((
+                                msg,
+                                vm_stdin_tx.clone(),
+                                counters.clone(),
+                                host_io.hostfs_request(),
+                            )) {
                                 error!(
                                     "standalone io_handler: failed to enqueue HostFS request \
                                      (error={send_error})"
@@ -1316,6 +1351,7 @@ async fn standalone_io_handler(
                                     vm_stdin_tx.clone(),
                                     msg,
                                     counters.clone(),
+                                    host_io.network_call(),
                                 );
                                 continue;
                             }
@@ -1416,6 +1452,7 @@ async fn standalone_io_handler(
                             syscall_msg,
                             bulk,
                             &counters,
+                            &host_io,
                         )
                         .await;
                     },
@@ -1427,6 +1464,7 @@ async fn standalone_io_handler(
                             syscall_msg,
                             bulk,
                             &counters,
+                            &host_io,
                         )
                         .await;
                     },
@@ -1438,6 +1476,7 @@ async fn standalone_io_handler(
                             syscall_msg,
                             *bulk.header(),
                             &counters,
+                            &host_io,
                         )
                         .await;
                     },
@@ -1449,6 +1488,7 @@ async fn standalone_io_handler(
                             syscall_msg,
                             *bulk.header(),
                             &counters,
+                            &host_io,
                         )
                         .await;
                     },
@@ -1664,19 +1704,23 @@ async fn send_hostfs_error(
 /// Spawns a blocking task to handle a networking system call message.
 ///
 /// Each networking operation runs on its own thread from tokio's blocking thread pool, preventing
-/// blocking libc calls (accept, recv, connect, etc.) from stalling the main IO handler loop.
+/// blocking libc calls (accept, recv, connect, etc.) from stalling the main IO handler loop. The
+/// call ends once its response counts as in transit to the guest, before the guest can see it, so
+/// that a snapshot that follows the response does not find the call in progress.
 ///
 fn spawn_networking_task(
     network_daemon: Arc<NetworkDaemon>,
     vm_stdin_tx: mpsc::Sender<IkcFrame>,
     msg: Message,
     counters: MessageCounters,
+    call: HostRequest,
 ) {
     trace!("standalone io_handler: spawning networking task");
 
     let handle = tokio::task::spawn_blocking(move || match network_daemon.handle_message(msg) {
         Some(response) => {
             counters.increment_io_handler_messages_sent();
+            drop(call);
             if vm_stdin_tx
                 .blocking_send(IkcFrame::Message(response))
                 .is_err()
@@ -2255,6 +2299,7 @@ async fn handle_send_request(
     syscall_msg: SystemCallMessage,
     bulk: DataChunk,
     counters: &MessageCounters,
+    host_io: &HostIo,
 ) {
     let tid: ThreadIdentifier = extract_tid(source);
     let response_context: ConsoleResponseContext =
@@ -2280,12 +2325,14 @@ async fn handle_send_request(
     // handler loop, mirroring `spawn_networking_task`.
     let vm_stdin_tx: mpsc::Sender<IkcFrame> = vm_stdin_tx.clone();
     let counters: MessageCounters = counters.clone();
+    let call: HostRequest = host_io.network_call();
     let handle = tokio::task::spawn_blocking(move || {
         let Some(response) = network_daemon.handle_send(source, syscall_msg, &data) else {
             debug!("standalone io_handler: send cancelled, not answered (tid={tid:?})");
             return;
         };
         counters.increment_io_handler_messages_sent();
+        drop(call);
         if vm_stdin_tx
             .blocking_send(IkcFrame::Message(response))
             .is_err()
@@ -2318,6 +2365,7 @@ async fn handle_sendto_request(
     syscall_msg: SystemCallMessage,
     bulk: DataChunk,
     counters: &MessageCounters,
+    host_io: &HostIo,
 ) {
     let tid: ThreadIdentifier = extract_tid(source);
     let response_context: ConsoleResponseContext =
@@ -2343,12 +2391,14 @@ async fn handle_sendto_request(
     // handler loop, mirroring `spawn_networking_task`.
     let vm_stdin_tx: mpsc::Sender<IkcFrame> = vm_stdin_tx.clone();
     let counters: MessageCounters = counters.clone();
+    let call: HostRequest = host_io.network_call();
     let handle = tokio::task::spawn_blocking(move || {
         let Some(response) = network_daemon.handle_sendto(source, syscall_msg, &data) else {
             debug!("standalone io_handler: sendto cancelled, not answered (tid={tid:?})");
             return;
         };
         counters.increment_io_handler_messages_sent();
+        drop(call);
         if vm_stdin_tx
             .blocking_send(IkcFrame::Message(response))
             .is_err()
@@ -2380,6 +2430,7 @@ async fn handle_recvfrom_request(
     syscall_msg: SystemCallMessage,
     pull_header: DataChunkHeader,
     counters: &MessageCounters,
+    host_io: &HostIo,
 ) {
     let tid: ThreadIdentifier = extract_tid(source);
     let response_context: ConsoleResponseContext =
@@ -2404,6 +2455,7 @@ async fn handle_recvfrom_request(
     // handler loop.
     let vm_stdin_tx: mpsc::Sender<IkcFrame> = vm_stdin_tx.clone();
     let counters: MessageCounters = counters.clone();
+    let call: HostRequest = host_io.network_call();
     let handle = tokio::task::spawn_blocking(move || {
         let (response, data): (Message, Vec<u8>) =
             network_daemon.handle_recvfrom(source, syscall_msg);
@@ -2418,6 +2470,7 @@ async fn handle_recvfrom_request(
                 let empty_header: DataChunkHeader = pull_header.with_data_len(0);
                 counters.increment_io_handler_messages_sent();
                 counters.increment_io_handler_messages_sent();
+                drop(call);
                 let _ = vm_stdin_tx
                     .blocking_send(IkcFrame::Bulk(DataChunk::new(empty_header, Vec::new())));
                 let err: Message = response_context.prepare(Message::new(
@@ -2437,6 +2490,7 @@ async fn handle_recvfrom_request(
         // Increment once for the bulk frame and once for the message response that follow.
         counters.increment_io_handler_messages_sent();
         counters.increment_io_handler_messages_sent();
+        drop(call);
         if vm_stdin_tx
             .blocking_send(IkcFrame::Bulk(response_bulk))
             .is_err()
@@ -2478,6 +2532,7 @@ async fn handle_recv_request(
     syscall_msg: SystemCallMessage,
     pull_header: DataChunkHeader,
     counters: &MessageCounters,
+    host_io: &HostIo,
 ) {
     let tid: ThreadIdentifier = extract_tid(source);
     let response_context: ConsoleResponseContext =
@@ -2500,6 +2555,7 @@ async fn handle_recv_request(
     // handler loop.
     let vm_stdin_tx: mpsc::Sender<IkcFrame> = vm_stdin_tx.clone();
     let counters: MessageCounters = counters.clone();
+    let call: HostRequest = host_io.network_call();
     let handle = tokio::task::spawn_blocking(move || {
         let (response, data): (Message, Vec<u8>) = network_daemon.handle_recv(source, syscall_msg);
 
@@ -2513,6 +2569,7 @@ async fn handle_recv_request(
                 let empty_header: DataChunkHeader = pull_header.with_data_len(0);
                 counters.increment_io_handler_messages_sent();
                 counters.increment_io_handler_messages_sent();
+                drop(call);
                 if let Err(error) = vm_stdin_tx
                     .blocking_send(IkcFrame::Bulk(DataChunk::new(empty_header, Vec::new())))
                 {
@@ -2543,6 +2600,7 @@ async fn handle_recv_request(
         // Increment once for the bulk frame and once for the message response that follow.
         counters.increment_io_handler_messages_sent();
         counters.increment_io_handler_messages_sent();
+        drop(call);
         if vm_stdin_tx
             .blocking_send(IkcFrame::Bulk(response_bulk))
             .is_err()

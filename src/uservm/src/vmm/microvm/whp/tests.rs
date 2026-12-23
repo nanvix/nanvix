@@ -178,6 +178,7 @@ fn snapshot_vmm_args(
         restoring_from_snapshot: true,
         ikc_pending: Arc::new(AtomicBool::new(false)),
         shutdown: ShutdownRequest::default(),
+        host_io: None,
         #[cfg(feature = "gdb")]
         gdb_port: None,
         #[cfg(feature = "profile-time")]

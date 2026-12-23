@@ -5,9 +5,12 @@
 // Imports
 //==================================================================================================
 
-use crate::orchestrator::{
-    VcpuControlCommand,
-    VcpuControlResponse,
+use crate::{
+    host_io::HostIo,
+    orchestrator::{
+        VcpuControlCommand,
+        VcpuControlResponse,
+    },
 };
 use ::tokio::sync::mpsc::{
     Receiver,
@@ -57,6 +60,9 @@ pub struct MicroVmArgs {
     /// Request to stop the vCPU. Clones of it given to `input` and `output` let them stop waiting
     /// on their channels once the vCPU is asked to stop.
     pub shutdown: ShutdownRequest,
+    /// Host I/O state of the guest, if any, which must be idle for the VMM to take a snapshot that
+    /// the guest requests (see [`HostIo::check_snapshot`]).
+    pub host_io: Option<HostIo>,
     /// Optional GDB server port (standalone mode only, microvm only).
     #[cfg(feature = "gdb")]
     pub gdb_port: Option<u16>,

@@ -52,6 +52,7 @@ pub mod crash_dump;
 /// Library module for manipulating ELF binaries.
 pub mod elf;
 pub mod guest_profiler;
+pub mod host_io;
 pub mod memory_thread;
 pub mod orchestrator;
 pub mod output;
@@ -69,6 +70,7 @@ pub mod vmm;
 use crate::perf::PerfTimings;
 use crate::{
     counters::MessageCounters,
+    host_io::HostIo,
     memory_thread::{
         AddCreditFn,
         MemoryThread,
@@ -142,6 +144,7 @@ use ::tokio::{
     sync::{
         Mutex,
         MutexGuard,
+        OwnedRwLockReadGuard,
         mpsc,
         mpsc::{
             Receiver,
@@ -285,6 +288,10 @@ pub struct UserVmArgs {
     pub counters: MessageCounters,
     /// Optional snapshot path: when set, restore VM state from this snapshot before running.
     pub snapshot_path: Option<String>,
+    /// Host I/O state of the guest, which the host I/O handler records and the VMM checks before it
+    /// takes a snapshot that the guest requests, or `None` if the caller keeps track of the host I/O
+    /// of the guest itself.
+    pub host_io: Option<HostIo>,
     /// Optional GDB server port (standalone mode only).
     #[cfg(feature = "gdb")]
     pub gdb_port: Option<u16>,
@@ -381,8 +388,12 @@ impl UserVm {
         // Move the stdout sender out of args so no extra clone keeps the
         // data_rx channel alive after the VMM thread finishes.
         // Output function used for emulating I/O port writes.
-        let vmm_stdout_fn: Box<StdoutFn> =
-            output_fn(args.vcpu_thread_stdout_tx, sg_bulk_registry.clone(), shutdown.clone());
+        let vmm_stdout_fn: Box<StdoutFn> = output_fn(
+            args.vcpu_thread_stdout_tx,
+            sg_bulk_registry.clone(),
+            shutdown.clone(),
+            args.host_io.clone(),
+        );
 
         // Input function used for emulating I/O port reads.
         let ikc_pending: std::sync::Arc<std::sync::atomic::AtomicBool> =
@@ -413,6 +424,7 @@ impl UserVm {
             restoring_from_snapshot: args.snapshot_path.is_some(),
             ikc_pending: ikc_pending.clone(),
             shutdown,
+            host_io: args.host_io.clone(),
             #[cfg(feature = "gdb")]
             gdb_port: args.gdb_port,
             #[cfg(feature = "profile-time")]
@@ -479,7 +491,7 @@ impl UserVm {
             memory_thread_data_tx,
             memory_thread_control_rx,
             memory_thread_control_tx,
-            add_credit_fn(guest.clone(), vmem.clone(), microvm.ikc_notifier()),
+            add_credit_fn(guest.clone(), vmem.clone(), microvm.ikc_notifier(), args.host_io),
             args.counters.clone(),
         );
         let mut memory_thread: JoinHandle<()> = memory_thread.spawn();
@@ -661,12 +673,20 @@ fn add_credit_fn(
     guest: Arc<Mutex<Guest>>,
     vmem: Arc<Mutex<VirtualMemory>>,
     notifier: crate::vmm::IkcNotifier,
+    host_io: Option<HostIo>,
 ) -> Box<AddCreditFn> {
     Box::new(move || {
         let guest: Arc<Mutex<Guest>> = guest.clone();
         let vmem: Arc<Mutex<VirtualMemory>> = vmem.clone();
         let notifier: crate::vmm::IkcNotifier = notifier.clone();
+        let host_io: Option<HostIo> = host_io.clone();
         Box::pin(async move {
+            // The credit announces the message to the guest, so it waits while a snapshot is
+            // checked and taken (see `HostIo::delivery`).
+            let _delivery: Option<OwnedRwLockReadGuard<()>> = match &host_io {
+                Some(host_io) => Some(host_io.delivery().await),
+                None => None,
+            };
             // Scope the locks so they are released before the IRQ injection.
             {
                 let mut guest = guest.lock().await;
@@ -1114,6 +1134,8 @@ fn build_input_fn(
 ///   daemon.
 /// - `sg_bulk_registry` - Registry of the pending scatter/gather pull requests.
 /// - `shutdown` - Request to stop the vCPU, which ends the wait for room in `queue`.
+/// - `host_io` - Host I/O state of the guest, if any, which counts the frames that the callback
+///   forwards.
 ///
 /// # Returns
 ///
@@ -1123,10 +1145,20 @@ fn output_fn(
     queue: Sender<IkcFrame>,
     sg_bulk_registry: Arc<Mutex<SgBulkRegistry>>,
     shutdown: ShutdownRequest,
+    host_io: Option<HostIo>,
 ) -> Box<StdoutFn> {
     // Output function used for emulating I/O port writes.
     let output = move |vm: &Arc<Mutex<VirtualMemory>>, envelope: &VmBusMessage| -> Result<()> {
         use ::std::mem;
+
+        // Counts each frame before forwarding it, so that a snapshot can wait until the host
+        // handled it.
+        let forward = |frame: IkcFrame, description: &str| -> Result<()> {
+            if let Some(host_io) = &host_io {
+                host_io.count_guest_message();
+            }
+            forward_frame(&queue, &shutdown, frame, description)
+        };
 
         let envelope_kind: VmBusMessageKind = envelope.kind().map_err(|e| {
             let reason: String = format!("invalid vmbus message kind: {e:?}");
@@ -1151,7 +1183,7 @@ fn output_fn(
                 };
 
                 trace!("output(): forwarding message to system VM");
-                forward_frame(&queue, &shutdown, IkcFrame::Message(message), "message")?;
+                forward(IkcFrame::Message(message), "message")?;
 
                 trace!("output(): message forwarded to system VM");
             },
@@ -1179,7 +1211,7 @@ fn output_fn(
                 let bulk: DataChunk = DataChunk::new(header, data);
 
                 trace!("output(): forwarding data chunk transfer ({data_len} bytes)");
-                forward_frame(&queue, &shutdown, IkcFrame::Bulk(bulk), "data chunk transfer")?;
+                forward(IkcFrame::Bulk(bulk), "data chunk transfer")?;
             },
             VmBusMessageKind::GuestSgBulk => {
                 let (sg_bulk, first_valid_transfer_id): (ValidatedSgBulk, u32) = {
@@ -1233,12 +1265,7 @@ fn output_fn(
                             sg_bulk.total_len,
                             sg_bulk.segments.len()
                         );
-                        forward_frame(
-                            &queue,
-                            &shutdown,
-                            IkcFrame::Bulk(bulk),
-                            "scatter/gather transfer",
-                        )?;
+                        forward(IkcFrame::Bulk(bulk), "scatter/gather transfer")?;
                     },
                     GuestSgBulkKind::Pull => {
                         let pending: PendingSgPull = PendingSgPull {
@@ -1280,12 +1307,9 @@ fn output_fn(
                              (transfer_id={transfer_id}, len={})",
                             sg_bulk.total_len
                         );
-                        if let Err(error) = forward_frame(
-                            &queue,
-                            &shutdown,
-                            IkcFrame::Bulk(bulk),
-                            "scatter/gather pull request",
-                        ) {
+                        if let Err(error) =
+                            forward(IkcFrame::Bulk(bulk), "scatter/gather pull request")
+                        {
                             sg_bulk_registry.blocking_lock().remove(transfer_id);
                             return Err(error);
                         }

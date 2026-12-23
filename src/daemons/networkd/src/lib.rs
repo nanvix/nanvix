@@ -385,6 +385,16 @@ impl NetworkDaemon {
     pub fn is_networking_message(kind: &SystemCallMessageKind) -> bool {
         dispatch::is_networking_kind(kind)
     }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the number of host endpoints that the daemon holds for the guest, including the
+    /// endpoints that the guest closed while calls are still in flight on them.
+    ///
+    pub fn endpoint_count(&self) -> usize {
+        self.endpoints.count()
+    }
 }
 
 impl Default for NetworkDaemon {

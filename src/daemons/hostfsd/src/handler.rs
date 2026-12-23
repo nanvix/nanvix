@@ -450,6 +450,17 @@ impl HostFsHandler {
         self.extra_responses.pop_front()
     }
 
+    /// Returns the number of files and directories that the handler holds open for the guest.
+    pub fn descriptor_count(&self) -> usize {
+        self.fd_table.count()
+    }
+
+    /// Returns whether the handler holds the first parts of a multi-part request, and waits for
+    /// its other parts.
+    pub fn is_assembling(&self) -> bool {
+        self.assembler.is_assembling()
+    }
+
     /// Dispatches a hostfs request message and returns the response payload.
     ///
     /// Returns `Some(response)` for complete single-message requests and for multi-part
@@ -3404,6 +3415,11 @@ impl HostFsAssembler {
     /// Returns the request identifier recorded from the first part.
     fn recorded_request_id(&self) -> OperationId {
         self.request_id.unwrap_or(OperationId::INVALID)
+    }
+
+    /// Returns whether the assembler holds the first parts of a request.
+    fn is_assembling(&self) -> bool {
+        self.header.is_some()
     }
 
     /// Adds a part to the assembler.

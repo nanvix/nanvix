@@ -2,6 +2,18 @@
 // Licensed under the MIT License.
 
 use super::*;
+use ::syscall::{
+    netinet::in_::Protocol,
+    sys::socket::{
+        AddressFamily,
+        SocketType,
+        message::{
+            CreateSocketRequest,
+            CreateSocketResponse,
+        },
+    },
+    unistd::message::CloseRequest,
+};
 
 #[tokio::test]
 async fn shutdown_requests_vcpu_stop_and_waits_for_completion() {
@@ -327,6 +339,7 @@ struct IoHandlerHarness {
     _input_tx: mpsc::Sender<Vec<u8>>,
     counters: MessageCounters,
     signal_requests: Arc<SignalRequests>,
+    host_io: HostIo,
     handler: JoinHandle<()>,
 }
 
@@ -350,6 +363,7 @@ impl IoHandlerHarness {
         let counters: MessageCounters = MessageCounters::new();
         let signal_requests: Arc<SignalRequests> =
             Arc::new(SignalRequests::new(vm_stdin_tx.downgrade(), counters.clone()));
+        let host_io: HostIo = HostIo::new(counters.clone());
         let handler: JoinHandle<()> = tokio::spawn(standalone_io_handler(
             vm_stdout_rx,
             vm_stdin_tx,
@@ -362,6 +376,7 @@ impl IoHandlerHarness {
             HostIngress::default(),
             Vec::new(),
             IoSignalRequests(signal_requests.clone()),
+            host_io.clone(),
         ));
         Self {
             guest_tx,
@@ -371,6 +386,7 @@ impl IoHandlerHarness {
             _input_tx: input_tx,
             counters,
             signal_requests,
+            host_io,
             handler,
         }
     }
@@ -583,4 +599,115 @@ async fn io_handler_keeps_stderr_apart_on_request() {
         assert_eq!(harness.output_rx.recv().await.as_deref(), Some(&b"out"[..]));
         harness.shutdown().await;
     }
+}
+
+/// Returns the error of a snapshot that `live`, the only live host I/O, prevents.
+fn snapshot_refusal(live: &str) -> String {
+    format!("snapshot refused: live host I/O ({live})")
+}
+
+/// The I/O handler records a request that waits for its data, and then its reply, so a snapshot is
+/// refused until the guest receives the reply.
+#[tokio::test]
+async fn snapshot_is_refused_until_the_guest_receives_the_reply() {
+    let tid: ThreadIdentifier = ThreadIdentifier::from(21);
+    let mut harness: IoHandlerHarness = IoHandlerHarness::spawn();
+
+    // Like the vCPU, count each frame of the guest before forwarding it.
+    let write: Message = WriteRequest::build(
+        tid,
+        STDOUT_FILENO,
+        4,
+        [0u8; WriteRequest::BUFFER_SIZE],
+        ProcessIdentifier::KERNEL,
+        MessageType::Ikc,
+    );
+    harness.host_io.count_guest_message();
+    harness.send(guest_request(write, tid, 1)).await;
+    let error: ::anyhow::Error = harness
+        .host_io
+        .check_snapshot()
+        .await
+        .expect_err("a request waiting for its data must prevent a snapshot");
+    assert_eq!(error.to_string(), snapshot_refusal("requests waiting for their data: 1"));
+
+    harness.host_io.count_guest_message();
+    harness.send(push_data(tid, 1, b"data")).await;
+    let error: ::anyhow::Error = harness
+        .host_io
+        .check_snapshot()
+        .await
+        .expect_err("a reply in transit to the guest must prevent a snapshot");
+    assert_eq!(error.to_string(), snapshot_refusal("messages in transit to the guest: 1"));
+
+    // Like the vCPU, count the reply once the guest receives it.
+    harness.recv().await;
+    harness.counters.increment_vmm_thread_messages_received();
+    harness
+        .host_io
+        .check_snapshot()
+        .await
+        .expect("a guest that received every reply can take a snapshot");
+    harness.shutdown().await;
+}
+
+/// Runs `message` as a networking call of the guest, as the I/O handler does, and returns its reply
+/// once the guest received it.
+async fn network_call(
+    network_daemon: &Arc<NetworkDaemon>,
+    host_io: &HostIo,
+    counters: &MessageCounters,
+    vm_stdin_tx: &mpsc::Sender<IkcFrame>,
+    guest_rx: &mut mpsc::Receiver<IkcFrame>,
+    message: Message,
+) -> SystemCallMessage {
+    let call: HostRequest = host_io.network_call();
+    spawn_networking_task(
+        network_daemon.clone(),
+        vm_stdin_tx.clone(),
+        message,
+        counters.clone(),
+        call,
+    );
+    let reply: Message = match tokio::time::timeout(REPLY_TIMEOUT, guest_rx.recv()).await {
+        Ok(Some(IkcFrame::Message(reply))) => Some(reply),
+        _ => None,
+    }
+    .expect("networkd must reply to the guest with a message");
+    // Like the vCPU, count the reply once the guest receives it.
+    counters.increment_vmm_thread_messages_received();
+    let status: i32 = reply.status;
+    assert_eq!(status, 0, "the call must succeed");
+    SystemCallMessage::try_from_bytes(reply.payload).expect("the reply must be a system call")
+}
+
+/// A socket that the guest opened prevents a snapshot, but the calls that open and close it do not,
+/// once the guest has their replies, even before the tasks that await the calls run.
+#[tokio::test]
+async fn snapshot_follows_the_network_calls_of_the_guest() {
+    let counters: MessageCounters = MessageCounters::new();
+    let host_io: HostIo = HostIo::new(counters.clone());
+    let network_daemon: Arc<NetworkDaemon> = Arc::new(NetworkDaemon::default());
+    host_io.watch_network(&network_daemon);
+    let (vm_stdin_tx, mut guest_rx): (mpsc::Sender<IkcFrame>, mpsc::Receiver<IkcFrame>) =
+        mpsc::channel(CHANNEL_CAPACITY);
+    let tid: ThreadIdentifier = ThreadIdentifier::from(21);
+
+    let open: Message =
+        CreateSocketRequest::build(tid, AddressFamily::Inet, SocketType::Datagram, Protocol::Ip);
+    let reply: SystemCallMessage =
+        network_call(&network_daemon, &host_io, &counters, &vm_stdin_tx, &mut guest_rx, open).await;
+    let error: ::anyhow::Error = host_io
+        .check_snapshot()
+        .await
+        .expect_err("an open socket must prevent a snapshot");
+    assert_eq!(error.to_string(), snapshot_refusal("open network endpoints: 1"));
+
+    let sockfd: i32 = CreateSocketResponse::from_bytes(reply.payload).sockfd;
+    let close: Message = CloseRequest::build(tid, sockfd, ::syscall::NETWORKD, MessageType::Ikc);
+    network_call(&network_daemon, &host_io, &counters, &vm_stdin_tx, &mut guest_rx, close).await;
+    host_io
+        .check_snapshot()
+        .await
+        .expect("a VM whose sockets are closed and whose calls replied can take a snapshot");
 }

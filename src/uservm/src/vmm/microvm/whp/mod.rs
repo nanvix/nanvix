@@ -27,6 +27,10 @@ pub mod vmem;
 //==================================================================================================
 
 use crate::{
+    host_io::{
+        HostIo,
+        SnapshotGuard,
+    },
     orchestrator::{
         VcpuControlCommand,
         VcpuControlResponse,
@@ -355,6 +359,8 @@ pub struct Vmm {
     /// Shared shutdown request. When made from any thread, the VMM run loop
     /// breaks on its next iteration, even if the virtual machine is paused.
     shutdown: ShutdownRequest,
+    /// Host I/O state of the guest, if any, which must be idle for a snapshot.
+    host_io: Option<HostIo>,
     /// Synchronizes cancellation with entry to and return from `WHvRunVirtualProcessor`.
     run_state: Arc<RunState>,
     /// Wraps fields that don't require individual `Arc<Mutex<_>>`s.
@@ -768,6 +774,7 @@ impl Vmm {
             partition,
             timer,
             shutdown: args.shutdown,
+            host_io: args.host_io,
             run_state,
             inner: Arc::new(Mutex::new(InteriorWhpHandle {
                 emulator,
@@ -1600,6 +1607,9 @@ impl Vmm {
     /// WHP advances RIP before delivering port-I/O exits, so the saved
     /// state already points past the `out` instruction. Unlike KVM, no
     /// `skip_next_snapshot` guard is needed to prevent re-triggering.
+    ///
+    /// The snapshot is refused while the host holds I/O state of the guest that it cannot capture
+    /// (see [`HostIo::check_snapshot`]).
     async fn handle_snapshot(&self) -> Result<bool> {
         // Scope the lock to avoid deadlock: `create_snapshot` re-acquires `self.inner`.
         // Safety: no concurrent snapshot requests can race here because snapshot is triggered
@@ -1618,6 +1628,11 @@ impl Vmm {
                 );
             }
             locked_inner.kernel_filename.clone()
+        };
+        // Hold back the messages for the guest from the check until the snapshot is taken.
+        let _host_io: Option<SnapshotGuard> = match &self.host_io {
+            Some(host_io) => Some(host_io.check_snapshot().await?),
+            None => None,
         };
         match self.create_snapshot(kernel_filename).await {
             Ok(()) => {

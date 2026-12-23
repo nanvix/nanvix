@@ -38,9 +38,17 @@ use ::sysapi::{
     },
     unistd::STDOUT_FILENO,
 };
-use ::syscall::unistd::{
-    self,
-    bindings::getentropy::getentropy,
+use ::syscall::{
+    safe::{
+        FileSystem,
+        FileSystemPath,
+        RegularFile,
+        RegularFileOpenFlags,
+    },
+    unistd::{
+        self,
+        bindings::getentropy::getentropy,
+    },
 };
 
 //==================================================================================================
@@ -59,6 +67,20 @@ const SNAPSHOT_FLAG: &[u8] = b"--snapshot";
 /// `pm::snapshot()` returns, so any clean host exit must originate from the snapshot-completion
 /// path rather than guest termination.
 const NO_EXIT_FLAG: &[u8] = b"--no-exit";
+
+/// Flag passed by the test harness to mount hostfs and hold a host file open when the workload
+/// requests the snapshot, which the VMM must then refuse.
+const HOSTFS_OPEN_FLAG: &[u8] = b"--hostfs-open";
+
+/// Flag passed by the test harness to mount hostfs and use it before the snapshot, closing the
+/// host file again, and to use it again after the restore.
+const HOSTFS_IDLE_FLAG: &[u8] = b"--hostfs-idle";
+
+/// Host file that the hostfs modes read, which the build creates in the mounted host directory.
+const HOSTFS_FILE: &str = "/mnt/input.txt";
+
+/// Line printed once the workload holds the host file open, right before it requests the snapshot.
+const HOSTFS_OPEN_MARKER: &[u8] = b"hostfs file open\n";
 
 /// The snapshot-restore executor waits two seconds before restoring.
 const MIN_SNAPSHOT_AGE: Duration = Duration::from_secs(1);
@@ -128,15 +150,39 @@ fn has_flag(flag: &[u8]) -> bool {
 /// restore, so that the executor can check that cold boots and restores of the same snapshot do
 /// not share a random stream.
 ///
+/// With `--hostfs-open`, the workload mounts hostfs and requests the snapshot while it holds a
+/// host file open: the VMM refuses the snapshot and ends the VM, so `pm::snapshot()` never
+/// returns. With `--hostfs-idle`, it mounts hostfs and reads a host file before the snapshot,
+/// closing the file again, so the VMM takes the snapshot; the restored guest then reads the host
+/// file again through the hostfs worker of the restoring host.
+///
 #[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
     if !should_snapshot() {
         return Ok(());
     }
+    let hostfs_open: bool = has_flag(HOSTFS_OPEN_FLAG);
+    let hostfs_idle: bool = has_flag(HOSTFS_IDLE_FLAG);
 
     print_entropy_sample()?;
     let (before, monotonic_before): (SystemTime, SystemTime) = sample_clocks()?;
+    let open_file: Option<RegularFile> = if hostfs_open {
+        ::syscall::sys::mount::mount("", "/mnt", "hostfs", 0)?;
+        let file: RegularFile = open_host_file()?;
+        unistd::write(STDOUT_FILENO, HOSTFS_OPEN_MARKER)?;
+        Some(file)
+    } else {
+        if hostfs_idle {
+            ::syscall::sys::mount::mount("", "/mnt", "hostfs", 0)?;
+            read_host_file()?;
+        }
+        None
+    };
     ::sys::kcall::pm::snapshot()?;
+
+    if open_file.is_some() {
+        return Err(Error::new(ErrorCode::IoErr, "snapshot taken while a host file was open"));
+    }
 
     if should_loop_after_snapshot() {
         // Spin forever so guest exit cannot mask a host-side snapshot-completion hang.
@@ -145,6 +191,9 @@ pub fn main() -> Result<(), Error> {
         }
     }
 
+    if hostfs_idle {
+        read_host_file()?;
+    }
     print_entropy_sample()?;
     let (after, monotonic_after): (SystemTime, SystemTime) = sample_clocks()?;
     let elapsed: Duration = after
@@ -159,6 +208,22 @@ pub fn main() -> Result<(), Error> {
     assert!(snapshot_age >= MIN_SNAPSHOT_AGE, "only wall clock must include the snapshot's age");
 
     Err(Error::new(SNAPSHOT_RESTORE_SENTINEL, "post-snapshot region executed"))
+}
+
+/// Opens the host file of the hostfs modes for reading.
+fn open_host_file() -> Result<RegularFile, Error> {
+    let pathname: FileSystemPath = FileSystemPath::new(HOSTFS_FILE)?;
+    FileSystem::open_regular_file(&pathname, &RegularFileOpenFlags::read_only(), None)
+}
+
+/// Reads the host file of the hostfs modes, and closes it again.
+fn read_host_file() -> Result<(), Error> {
+    let file: RegularFile = open_host_file()?;
+    let mut buffer: [u8; 64] = [0; 64];
+    if file.read(&mut buffer)? == 0 {
+        return Err(Error::new(ErrorCode::IoErr, "host file is empty"));
+    }
+    Ok(())
 }
 
 /// Records the guest clock for host-side comparison with the restore time.

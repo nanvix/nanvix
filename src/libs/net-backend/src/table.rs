@@ -208,6 +208,12 @@ impl<T: Copy> SocketTable<T> {
 }
 
 impl<T> SocketTable<T> {
+    /// Returns the number of sockets in the table, including the sockets that the server closed
+    /// while calls still pin them.
+    pub fn count(&self) -> usize {
+        self.entries().len()
+    }
+
     /// Releases the pin of a socket that the call with `cancellation` took, once the call
     /// returned. If the server closed the socket, the last pin closes its descriptor.
     fn unpin(&self, backend: &NetBackend, fd: i32, cancellation: &Arc<Cancellation>) {

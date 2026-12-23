@@ -143,6 +143,7 @@ impl Benchmark {
                 io_control_tx,
                 counters,
                 snapshot_path: None,
+                host_io: None,
                 #[cfg(feature = "gdb")]
                 gdb_port: None,
                 perf_timings: ::nanvix::uservm::perf::PerfTimings::new(),
@@ -232,6 +233,7 @@ impl Benchmark {
                 io_control_tx,
                 counters,
                 snapshot_path: None,
+                host_io: None,
                 #[cfg(feature = "gdb")]
                 gdb_port: None,
                 perf_timings: creation_perf_timings,
@@ -393,6 +395,7 @@ impl Benchmark {
                 io_control_tx,
                 counters,
                 snapshot_path: Some(kernel_filename.clone()),
+                host_io: None,
                 #[cfg(feature = "gdb")]
                 gdb_port: None,
                 perf_timings,
