@@ -436,8 +436,12 @@ impl Drop for IoSignalRequests {
 /// and signaling EOF on input — preserving backward-compatible standalone behavior.
 ///
 pub struct StandaloneVmIo {
-    /// Receives application data written by the guest to stdout/stderr.
+    /// Receives application data written by the guest to stdout, and to stderr unless the VM keeps
+    /// stderr apart (see `error_rx`), in the order in which the guest wrote it.
     pub output_rx: mpsc::Receiver<Vec<u8>>,
+    /// Receives application data written by the guest to stderr, if the VM keeps it apart from
+    /// stdout (see [`StandaloneVmHandle::spawn`]).
+    pub error_rx: Option<mpsc::Receiver<Vec<u8>>>,
     /// Sends application data to be read by the guest from stdin.
     pub input_tx: mpsc::Sender<Vec<u8>>,
 }
@@ -521,6 +525,8 @@ impl StandaloneVmHandle {
     /// - `networking_mode`: Whether the guest has host networking.
     /// - `host_filter`: Host egress filter applied to guest connections.
     /// - `host_ingress`: Host ingress policy, which decides which guest endpoints the host reaches.
+    /// - `separate_stderr`: Whether the application data that the guest writes to stderr reaches a
+    ///   channel of its own ([`StandaloneVmIo::error_rx`]), instead of the one of stdout.
     ///
     /// # Returns
     ///
@@ -540,6 +546,7 @@ impl StandaloneVmHandle {
         networking_mode: NetworkingMode,
         host_filter: HostFilter,
         host_ingress: HostIngress,
+        separate_stderr: bool,
         #[cfg(feature = "gdb")] gdb_port: Option<u16>,
     ) -> (Self, StandaloneVmIo) {
         // Create internal VM channels and wire them directly to the standalone I/O handler.
@@ -554,6 +561,12 @@ impl StandaloneVmHandle {
 
         // Create external I/O channels for consumers (terminal, HTTP gateway, etc.).
         let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
+        let (error_tx, error_rx) = if separate_stderr {
+            let (error_tx, error_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
+            (Some(error_tx), Some(error_rx))
+        } else {
+            (None, None)
+        };
         let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
 
         let counters: MessageCounters = MessageCounters::new();
@@ -592,6 +605,7 @@ impl StandaloneVmHandle {
                 standalone_data_rx,
                 inbound_data_tx,
                 output_tx,
+                error_tx,
                 input_rx,
                 io_counters,
                 networking_mode,
@@ -646,6 +660,7 @@ impl StandaloneVmHandle {
 
         let io: StandaloneVmIo = StandaloneVmIo {
             output_rx,
+            error_rx,
             input_tx,
         };
 
@@ -864,6 +879,8 @@ fn extract_tid(source: ::sys::ipc::MessageSender) -> ThreadIdentifier {
 /// - `vm_stdout_rx`: Receives IKC frames emitted by the guest (via `output_fn`).
 /// - `vm_stdin_tx`: Sends IKC frames to the guest (consumed by `input_fn`).
 /// - `output_tx`: Forwards application data written by the guest to the external consumer.
+/// - `error_tx`: Forwards application data written by the guest to stderr, if it is kept apart
+///   from stdout: otherwise, `output_tx` forwards it.
 /// - `input_rx`: Receives application data from the external consumer for guest reads.
 /// - `signal_requests`: Signals that await the acknowledgment of the guest kernel, which the
 ///   handler completes as acknowledgments arrive, and which close once the handler stops.
@@ -873,6 +890,7 @@ async fn standalone_io_handler(
     mut vm_stdout_rx: mpsc::Receiver<IkcFrame>,
     vm_stdin_tx: mpsc::Sender<IkcFrame>,
     output_tx: mpsc::Sender<Vec<u8>>,
+    error_tx: Option<mpsc::Sender<Vec<u8>>>,
     input_rx: mpsc::Receiver<Vec<u8>>,
     counters: MessageCounters,
     networking_mode: NetworkingMode,
@@ -1344,9 +1362,13 @@ async fn standalone_io_handler(
                         let response_context: ConsoleResponseContext =
                             ConsoleResponseContext::new(source, syscall_msg.request_id());
                         let request: WriteRequest = WriteRequest::from_bytes(syscall_msg.payload);
+                        let output: &mpsc::Sender<Vec<u8>> = match (request.fd, &error_tx) {
+                            (STDERR_FILENO, Some(error_tx)) => error_tx,
+                            _ => &output_tx,
+                        };
                         handle_write_request(
                             &vm_stdin_tx,
-                            &output_tx,
+                            output,
                             tid,
                             response_context,
                             &request,

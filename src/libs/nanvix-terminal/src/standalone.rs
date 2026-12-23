@@ -287,6 +287,7 @@ impl Terminal {
             self.config.networking_mode(),
             self.config.host_filter(),
             self.config.host_ingress(),
+            false,
             #[cfg(feature = "gdb")]
             self.config.gdb_port(),
         );
@@ -335,6 +336,7 @@ impl Terminal {
         let StandaloneVmIo {
             mut output_rx,
             input_tx,
+            ..
         } = io;
 
         // --- Input path (independent task): host stdin → guest input ---

@@ -153,6 +153,7 @@ async fn serve_kill_removes_gateway_socket() {
             .to_string_lossy()
             .into_owned(),
         program_args: String::new(),
+        ..message::New::default()
     };
     let new_response: message::NewResponse = HttpClient::serve_new(state.clone(), &new_message)
         .await
@@ -215,6 +216,7 @@ fn missing_program(tmp_dir: &TempDir) -> message::New {
             .to_string_lossy()
             .into_owned(),
         program_args: String::new(),
+        ..message::New::default()
     }
 }
 

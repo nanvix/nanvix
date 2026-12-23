@@ -36,7 +36,7 @@ pub const HTTP_HEADER_MESSAGE_TYPE: &str = "X-NVX-Message-Type";
 /// This message is sent by external clients to request the creation of a new sandboxed
 /// execution environment.
 ///
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct New {
     /// Tenant identifier for resource isolation and multi-tenancy support.
     pub tenant_id: String,
@@ -46,6 +46,19 @@ pub struct New {
     pub program: String,
     /// Command-line arguments and environment variables to pass to the program.
     pub program_args: String,
+    /// Host endpoint from which the program reads its standard input, from its start: a file, or
+    /// none if absent or empty. A request that names any endpoint gets no gateway endpoint, and the
+    /// program then reads its standard input to its end at once if this one names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin: Option<String>,
+    /// Host endpoint to which the program writes its standard output, as for `stdin`: a file is
+    /// appended to, and created if missing. Without it, a request with endpoints discards output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    /// Host endpoint to which the program writes its standard error, as for `stdout`. It may name
+    /// the endpoint of `stdout`, which then gets both streams, in the order of the writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
 }
 
 ///
@@ -61,7 +74,8 @@ pub struct NewResponse {
     /// Unique identifier assigned to the User VM instance.
     pub user_vm_id: UserVmIdentifier,
     /// Gateway endpoint where the host-side consumer (typically the
-    /// containerd shim) exchanges the guest's stdin/stdout.
+    /// containerd shim) exchanges the guest's stdin/stdout, or an empty
+    /// string if the NEW request named host endpoints for them instead.
     ///
     /// - Unix: Unix-domain socket path
     /// - Windows: named pipe path (e.g. `\\.\pipe\nanvix-standalone-gw-<pid>`)
