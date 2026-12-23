@@ -280,6 +280,11 @@ The `posix/test-c-execvp` suite also checks that the changes that a child makes 
 of a file, and does not synchronize, reach the file when it replaces its image, before the new
 program is read: a child that breaks the ELF magic of `/bin/prog`, and restores it through such a
 mapping, still runs it.
+The `posix/test-c-rlimit` suite checks the rules of `setrlimit()`, and that allocating a descriptor
+fails with `EMFILE` at the soft limit on open files, also once it is below open descriptors, which
+stay usable, while `dup2()` and `F_DUPFD` fail with `EBADF` and `EINVAL` at it. A child of `fork()`,
+and one that runs the suite again with `execv()`, check the limits that they inherited. A shared
+mapping of a file still works under a low limit, and fails with `EMFILE` under a limit of zero.
 The `posix/test-c-file` suite checks that one `read()` returns every byte of a regular file that
 fits in its buffer, from a contiguous, a fragmented, and a read-write descriptor, and that a read
 that fails after it transferred bytes returns them. It also checks that a `read()` returns at once

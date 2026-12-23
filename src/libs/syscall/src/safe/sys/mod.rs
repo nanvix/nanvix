@@ -36,6 +36,10 @@ use ::sysapi::{
         MQ_PRIO_MAX,
         TIMER_MAX,
     },
+    sys_resource::{
+        rlimit,
+        RLIMIT_NOFILE,
+    },
     sys_times::CLK_TCK,
 };
 
@@ -118,6 +122,12 @@ impl System {
             SysConfigName::MqOpenMax => Ok(MQ_OPEN_MAX.try_into()?),
             SysConfigName::MqPrioMax => Ok(MQ_PRIO_MAX.try_into()?),
             SysConfigName::AioMax => Ok(AIO_MAX.try_into()?),
+            // The soft limit on open files bounds the descriptors that the process may allocate.
+            SysConfigName::OpenMax => {
+                let limits: rlimit = crate::sys::resource::getrlimit(RLIMIT_NOFILE)?;
+                // `rlim_t` is as wide as `usize` on every target.
+                Ok((limits.rlim_cur as usize).try_into()?)
+            },
             _ => {
                 let reason: &str = "unsupported system configuration name";
                 ::syslog::trace!("config(): {reason}");

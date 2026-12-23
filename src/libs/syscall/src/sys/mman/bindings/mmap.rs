@@ -68,6 +68,8 @@ use ::syslog::trace_syscall;
 /// - `EACCES`: `fd` is not open for reading, or `flags` holds `MAP_SHARED`, `prot` holds
 ///   `PROT_WRITE`, and `fd` is not open for writing.
 /// - `EOVERFLOW`: the mapping ends past the largest offset of a file.
+/// - `EMFILE`: `flags` holds `MAP_SHARED`, `fd` is open for reading and writing, and no descriptor
+///   above the standard streams is free below the soft limit on open files (see below).
 /// - `ENOMEM`: there is not enough memory or virtual address space.
 ///
 /// # Safety
@@ -100,6 +102,9 @@ use ::syslog::trace_syscall;
 ///   its last page is unmapped. The program must not close or replace that descriptor: closing it
 ///   makes the write-backs fail, and replacing it, with `dup2()` or `dup3()`, or by closing it and
 ///   reusing its number, redirects them to another file, whose descriptor the mapping then closes.
+///   If none is free from 1024 below the soft `RLIMIT_NOFILE`, the duplicate is the lowest free
+///   descriptor above the standard streams instead, which may be one that the program expects
+///   `open()` to return.
 ///   The child of a `fork()` that ran while another thread mapped the file, or unmapped the last
 ///   page of the mapping, keeps the duplicate open until it exits or replaces its image.
 /// - A shared anonymous mapping is shared only with the children of `fork()`, which inherit it:
