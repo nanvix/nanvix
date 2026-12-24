@@ -33,15 +33,13 @@
 //!    itself at the gate right before it takes the registry. `dlopen()` and `dlclose()`, which hold
 //!    the registry across kernel calls, wait at the gate before they take the registry: as it comes
 //!    first, they hold no lock that `fork()` takes then. The holders of the registry load and
-//!    unload libraries, which takes the lock of each library, the lock of the unloadings in
-//!    progress, the descriptor cache, the environment, the map of memory segments, the virtual
-//!    address allocator, the request state and the heap. `fork()` does not take the lock of each
-//!    library: only the holders of the registry change a library, and other threads only read it,
-//!    so the child unlocks every library. Nor does it take the lock of the unloadings in progress,
-//!    which only the holders of the registry take. The libraries pinned for their fork handlers
-//!    come right after those pinned in the global scope. A holder of the registry may wait for the
-//!    lock of a library, so the threads that lock a library without the registry block signals too.
-//!    The holders of the error take no other lock.
+//!    unload libraries, which takes the lock of each library, the descriptor cache, the
+//!    environment, the map of memory segments, the virtual address allocator, the request state and
+//!    the heap. `fork()` does not take the lock of each library: only the holders of the registry
+//!    change a library, and other threads only read it, so the child unlocks every library. The
+//!    libraries pinned for their fork handlers come right after those pinned in the global scope. A
+//!    holder of the registry may wait for the lock of a library, so the threads that lock a library
+//!    without the registry block signals too. The holders of the error take no other lock.
 //! 2. The registries of the threads library: those of the cleanup handlers, of the condition
 //!    variables, of the mutexes, of the read-write locks, and of the thread-specific data. Their
 //!    holders allocate memory. `fork()` does not take the lock of the state of each read-write

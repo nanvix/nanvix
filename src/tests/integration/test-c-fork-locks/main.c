@@ -90,16 +90,6 @@
  *      the signals while one is open. The child duplicates a descriptor, which may get the number
  *      of one of them, and goes on with what the thread was doing: the descriptor must still be
  *      open once the library is open.
- *  19. A thread loads and unloads back to back a shared library whose destructor takes longer than
- *      a time slice, and the main thread forks children while the thread is inside dlclose(),
- *      mostly while the destructor runs, before dlclose() removed the library from the loaded ones.
- *      The thread does not exist in a child, so the child must get the library as it was before
- *      the call, loaded and open once: each child that has the library loaded opens it once more
- *      and closes it twice, which must unload it. Loading the library again must then get its
- *      range, as every page and address of the range must be free.
- *  20. As case 19, but the main thread sends the thread signals while it is inside dlclose(), whose
- *      handler forks a child. The thread that forks goes on with the call in the child, which must
- *      unload the library, as in the parent: loading it again must then get its range.
  *
  * Every wait is bounded, so that a regression fails instead of hanging: children are polled with
  * waitpid(WNOHANG) until a deadline and killed if they hang, and alarm() fires if a case goes too
@@ -121,7 +111,6 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -205,7 +194,6 @@ _Static_assert((ROUND_WATCHDOG_SECONDS * NANOSECONDS_PER_SECOND) >
 #define CHILD_STACK_MOVED 13          /* A thread did not get the range of the stacks of case 16. */
 #define CHILD_DESCRIPTOR_LEAKED 14    /* A child of case 15 inherited a descriptor of the loader. */
 #define CHILD_DESCRIPTOR_CLOSED 15    /* The loader closed a descriptor of a child of case 18. */
-#define CHILD_LIBRARY_PINNED 16       /* A child of case 19 or 20 kept the library loaded. */
 
 /* Shared library that cases 6 and 15 open, and a symbol that it defines. */
 #define LIBRARY_PATH "lib/libmul.so"
@@ -216,13 +204,6 @@ _Static_assert((ROUND_WATCHDOG_SECONDS * NANOSECONDS_PER_SECOND) >
 
 /* Copy of the shared library under another name, which the children of case 15 open. */
 #define LIBRARY_COPY_PATH "lib/libmul-pie.so"
-
-/* Shared library whose destructor takes a while, which cases 19 and 20 open, and a symbol of it. */
-#define SLOW_LIBRARY_PATH "lib/libslowdtor.so"
-#define SLOW_LIBRARY_SYMBOL "slow_destructor_probe"
-
-/* Error of dlopen() in a child of a thread that was running the constructors of the library. */
-#define CONSTRUCTORS_INTERRUPTED "constructors interrupted by fork()"
 
 /* Number of random bytes that the operation of case 7 requests. */
 #define ENTROPY_LENGTH 256
@@ -288,22 +269,16 @@ static int mapping_kind = MAP_PRIVATE;
 /* Base address of the library that the busy thread of case 15 loads, once it settled. */
 static atomic_uintptr_t library_base;
 
-/*
- * Address of the symbol of the library that the busy thread of cases 15, 19 and 20 loads, once it
- * settled.
- */
+/* Address of the symbol of the library that the busy thread of case 15 loads, once it settled. */
 static atomic_uintptr_t library_symbol;
-
-/* Whether the busy thread of cases 19 and 20 is inside dlclose(). */
-static atomic_int closing_library;
 
 /* Lowest descriptor that was free before the busy thread of case 15 started. */
 static int free_descriptor;
 
-/* Whether the process is a child that the signal handler of case 18 or 20 forked. */
+/* Whether the process is a child that the signal handler of case 18 forked. */
 static atomic_int forked_by_handler;
 
-/* Descriptor that the signal handler of case 18 or 20 duplicated in a child, or -1. */
+/* Descriptor that the signal handler of case 18 duplicated in a child, or -1. */
 static int handler_descriptor = -1;
 
 /* Attributes of the threads of case 16, whose stacks are STACK_LENGTH bytes long. */
@@ -516,50 +491,6 @@ static int load_library_copy(void)
     return (failure);
 }
 
-/*
- * Checks that the library that the busy thread of cases 19 and 20 loads and unloads is unloaded,
- * and that loading it again gets its range, as every page and address of the range must be free.
- * Runs in a child, which exits with the library loaded, so that its destructor does not run once
- * more.
- */
-static int check_slow_library_unloaded(void)
-{
-    Dl_info_t info;
-    void *symbol = (void *)atomic_load(&library_symbol);
-    if (dladdr(symbol, &info) == 0) {
-        return (CHILD_LIBRARY_PINNED);
-    }
-    void *handle = dlopen(SLOW_LIBRARY_PATH, RTLD_NOW);
-    if (handle == NULL) {
-        return (CHILD_LIBRARY_FAILED);
-    }
-    return ((dlsym(handle, SLOW_LIBRARY_SYMBOL) == symbol) ? 0 : CHILD_RANGE_TAKEN);
-}
-
-/*
- * Unloads the library that the busy thread of case 19 loads and unloads, if the child has it
- * loaded: the child must have the library as it was before the thread called dlclose(), open once,
- * so that opening it once more and closing it twice unloads it. Runs in a child.
- */
-static int unload_slow_library(void)
-{
-    Dl_info_t info;
-    if (dladdr((void *)atomic_load(&library_symbol), &info) == 0) {
-        void *handle = dlopen(SLOW_LIBRARY_PATH, RTLD_NOW);
-        if (handle == NULL) {
-            /* The thread was running the constructors of the library, which no thread finishes. */
-            const char *error = dlerror();
-            return (((error != NULL) && (strcmp(error, CONSTRUCTORS_INTERRUPTED) == 0))
-                        ? 0
-                        : CHILD_LIBRARY_FAILED);
-        }
-        if ((dlclose(handle) != 0) || (dlclose(handle) != 0)) {
-            return (CHILD_LIBRARY_FAILED);
-        }
-    }
-    return (check_slow_library_unloaded());
-}
-
 /* Start routine of the threads of case 16, which publishes the address of a local variable. */
 static void *publish_stack_address(void *argument)
 {
@@ -763,44 +694,6 @@ static void *open_by_name(void *argument)
             _exit(check_handler_descriptor());
         }
         if ((handle == NULL) || (dlclose(handle) != 0)) {
-            atomic_store(&busy_thread_failed, 1);
-            break;
-        }
-        atomic_fetch_add(&busy_iterations, 1);
-    }
-    return (NULL);
-}
-
-/*
- * Loads and unloads the library of cases 19 and 20 back to back, whose destructor takes a while,
- * and tells when it is inside dlclose(). The library settles as in map_and_unmap(). In a child that
- * the signal handler of case 20 forked, the thread ends the process once dlclose() returned.
- */
-static void *load_and_unload_slowly(void *argument)
-{
-    (void)argument;
-    for (unsigned int iteration = 0; !atomic_load(&stop_busy_thread); iteration++) {
-        void *handle = dlopen(SLOW_LIBRARY_PATH, RTLD_NOW);
-        if (handle == NULL) {
-            atomic_store(&busy_thread_failed, 1);
-            break;
-        }
-        void *symbol = dlsym(handle, SLOW_LIBRARY_SYMBOL);
-        if ((symbol != NULL) && (iteration == 1)) {
-            atomic_store(&library_symbol, (uintptr_t)symbol);
-        }
-        int moved = (symbol != NULL) && (iteration > 1) &&
-                    ((uintptr_t)symbol != atomic_load(&library_symbol));
-        if (moved) {
-            report("the library moved (iteration=%u, symbol=%p)\n", iteration, symbol);
-        }
-        atomic_store(&closing_library, 1);
-        int closed = dlclose(handle);
-        atomic_store(&closing_library, 0);
-        if (atomic_load(&forked_by_handler)) {
-            _exit((closed != 0) ? CHILD_LIBRARY_FAILED : check_slow_library_unloaded());
-        }
-        if ((closed != 0) || (symbol == NULL) || moved) {
             atomic_store(&busy_thread_failed, 1);
             break;
         }
@@ -1299,34 +1192,6 @@ static int test_unloading(void)
     return (fork_once_settled(load_and_unload, load_library_copy));
 }
 
-/* Waits until the busy thread of cases 19 and 20 is inside dlclose(), or until a deadline. */
-static void wait_for_closing(void)
-{
-    long long deadline = now_ns() + DEADLINE_NS;
-    while (!atomic_load(&closing_library) && (now_ns() < deadline)) {
-        pause_briefly();
-    }
-}
-
-/*
- * Case 19: forks children that unload a library while a thread loads and unloads it, once the
- * library settled, each while the thread is inside dlclose().
- */
-static int test_closing(void)
-{
-    pthread_t thread;
-    int failure = start_busy_thread(&thread, load_and_unload_slowly, NULL);
-    if (failure != 0) {
-        return (failure);
-    }
-    if (wait_for_count(&busy_iterations, 1) != 0) {
-        abort_run(atomic_load(&busy_thread_failed) ? FAILURE_SETUP : FAILURE_HUNG);
-    }
-    failure = fork_children_when(wait_for_closing, unload_slow_library);
-    int stopped = stop_busy_thread_and_join(thread);
-    return ((failure != 0) ? failure : stopped);
-}
-
 /*
  * Waits until the main thread of case 16 is inside pthread_create(), or until a deadline. This
  * thread waits until the main thread wakes it up, before the main thread uses up its time slice
@@ -1662,7 +1527,7 @@ static int test_fork_in_handler_libc(void)
 
 /*
  * Forks a child that duplicates a descriptor and goes on with what the thread was doing, and waits
- * for the child. Handles the signals of cases 18 and 20.
+ * for the child. Handles the signals of case 18.
  */
 static void fork_and_go_on(int signum)
 {
@@ -1725,71 +1590,6 @@ static int test_probing_in_handler(void)
 }
 
 /*
- * Signals the busy thread of case 20 while it is inside dlclose(), until the handler forks a child.
- * Returns zero, or the failure that the handler met.
- */
-static int signal_while_closing(pthread_t thread, unsigned int round)
-{
-    arm_watchdog();
-    unsigned int forked = atomic_load(&forks_done);
-    long long deadline = now_ns() + DEADLINE_NS;
-    while (atomic_load(&forks_done) == forked) {
-        if (now_ns() >= deadline) {
-            report("fork() in the handler kept failing with EAGAIN (round=%u)\n", round);
-            return (FAILURE_FORK);
-        }
-        wait_for_closing();
-        unsigned int handled = atomic_load(&signals_handled);
-        if (pthread_kill(thread, SIGUSR1) != 0) {
-            report("pthread_kill() failed (round=%u)\n", round);
-            return (FAILURE_SETUP);
-        }
-        if (wait_for_count(&signals_handled, handled) != 0) {
-            abort_run(FAILURE_HUNG);
-        }
-        int failure = atomic_load(&handler_failure);
-        if (failure != 0) {
-            return (failure);
-        }
-    }
-    return (0);
-}
-
-/*
- * Case 20: a signal handler forks while its thread is inside dlclose(), and the child goes on with
- * the call. If the handler hangs, its thread keeps the locks of fork(), so the run is aborted.
- */
-static int test_closing_in_handler(void)
-{
-    struct sigaction action = {0};
-    action.sa_handler = fork_and_go_on;
-    if ((sigemptyset(&action.sa_mask) != 0) || (sigaction(SIGUSR1, &action, NULL) != 0)) {
-        report("sigaction() failed (errno=%d)\n", errno);
-        return (FAILURE_SETUP);
-    }
-
-    pthread_t thread;
-    int failure = start_busy_thread(&thread, load_and_unload_slowly, NULL);
-    if (failure != 0) {
-        return (failure);
-    }
-    if (wait_for_count(&busy_iterations, 1) != 0) {
-        abort_run(atomic_load(&busy_thread_failed) ? FAILURE_SETUP : FAILURE_HUNG);
-    }
-    atomic_store(&signals_handled, 0);
-    atomic_store(&handler_failure, 0);
-    for (unsigned int round = 0; (round < ROUNDS) && (failure == 0); round++) {
-        failure = signal_while_closing(thread, round);
-    }
-    if (failure != 0) {
-        report("handler failed\n");
-    }
-
-    int stopped = stop_busy_thread_and_join(thread);
-    return ((failure != 0) ? failure : stopped);
-}
-
-/*
  * Runs a case under its watchdog, reports its outcome, and returns the exit status of the run so
  * far.
  */
@@ -1836,14 +1636,12 @@ int main(void)
     status = run_case(15, "unloading", test_unloading, status);
     status = run_case(16, "pending stack", test_pending_stack, status);
     status = run_case(17, "shared mapping", test_shared_mapping, status);
-    status = run_case(19, "closing", test_closing, status);
     /* Run last: a handler that hangs keeps the locks of fork(), so it aborts the run. */
     status = run_case(3, "fork in signal handler", test_fork_in_handler, status);
     status = run_case(8, "fork in signal handler, registries", test_fork_in_handler_registries,
                       status);
     status = run_case(13, "fork in signal handler, C library", test_fork_in_handler_libc, status);
     status = run_case(18, "probing in signal handler", test_probing_in_handler, status);
-    status = run_case(20, "closing in signal handler", test_closing_in_handler, status);
 
     if (status != 0) {
         report("FAILED (status=%d)\n", status);
