@@ -76,9 +76,7 @@ pub fn pthread_mutex_destroy(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
 }
 
 pub fn pthread_mutex_lock(mutex: &mut pthread_mutex_t) -> Result<(), Error> {
-    lazy_register_mutex(mutex);
-
-    __kcall_lock_mutex(MutexAddress::from(mutex as *const pthread_mutex_t as usize), None)
+    pthread_mutex_timedlock(mutex, None)
 }
 
 pub fn pthread_mutex_timedlock(
@@ -87,7 +85,17 @@ pub fn pthread_mutex_timedlock(
 ) -> Result<(), Error> {
     lazy_register_mutex(mutex);
 
-    __kcall_lock_mutex(MutexAddress::from(mutex as *const pthread_mutex_t as usize), timeout)
+    // POSIX forbids `EINTR`, so the lock is waited for again once a caught signal, such as the one
+    // that carries cancellation requests, is handled. The timeout is an absolute time.
+    loop {
+        match __kcall_lock_mutex(
+            MutexAddress::from(mutex as *const pthread_mutex_t as usize),
+            timeout,
+        ) {
+            Err(error) if error.code == ErrorCode::Interrupted => continue,
+            result => return result,
+        }
+    }
 }
 
 pub fn pthread_mutex_trylock(mutex: &mut pthread_mutex_t) -> Result<(), Error> {

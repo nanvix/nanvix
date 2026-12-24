@@ -198,7 +198,8 @@ const _: () = {
 };
 
 /// `sigaction` — installs and/or queries the disposition of a signal via the `sigaction()` kernel
-/// call. This is the backend symbol that `libc_signal`'s `signal()` shim links against.
+/// call. This is the backend symbol that `libc_signal`'s `signal()` shim links against. The signal
+/// that the threads library reserves for cancellation requests fails with `EINVAL`.
 ///
 /// `libc_signal::signal::sigaction_t` and `sys::pm::SigAction` are ABI-compatible (same `repr(C)`
 /// size, alignment, and field offsets for `sa_handler`, `sa_mask`, `sa_flags`, `sa_sigaction`,
@@ -216,6 +217,10 @@ pub unsafe extern "C" fn sigaction(
     act: *const libc_signal::signal::sigaction_t,
     oldact: *mut libc_signal::signal::sigaction_t,
 ) -> c_int {
+    if signum == ::sysapi::signal::SIGCANCEL {
+        *__errno() = ::sysapi::errno::EINVAL;
+        return -1;
+    }
     match unsafe {
         ::sys::kcall::pm::__kcall_sigaction(
             signum,
@@ -251,8 +256,14 @@ pub unsafe extern "C" fn sigaction(
 // Signal mask (sigprocmask) backend required by libc_signal
 //==================================================================================================
 
+/// Signals that the C library reserves, which a mask that an application sets never blocks: the
+/// signal that carries cancellation requests.
+#[cfg(feature = "backend-nanvix")]
+const RESERVED_SIGNALS: ::sys::pm::SigSet = 1 << (::sysapi::signal::SIGCANCEL - 1);
+
 /// `sigprocmask` backend gets and/or modifies the calling thread's blocked-signal mask via the
-/// `sigprocmask()` kernel call.
+/// `sigprocmask()` kernel call. The signal that the threads library reserves for cancellation
+/// requests is left out of `set`, so that it is never blocked.
 ///
 /// # Safety
 ///
@@ -265,12 +276,15 @@ pub unsafe extern "C" fn __nanvix_sigprocmask(
     set: *const libc_signal::signal::sigset_t,
     oldset: *mut libc_signal::signal::sigset_t,
 ) -> c_int {
+    let allowed: ::sys::pm::SigSet;
+    let set: *const ::sys::pm::SigSet = if set.is_null() {
+        ::core::ptr::null()
+    } else {
+        allowed = unsafe { *set } & !RESERVED_SIGNALS;
+        &allowed
+    };
     match unsafe {
-        ::sys::kcall::pm::__kcall_sigprocmask(
-            how,
-            set as *const ::sys::pm::SigSet,
-            oldset as *mut ::sys::pm::SigSet,
-        )
+        ::sys::kcall::pm::__kcall_sigprocmask(how, set, oldset as *mut ::sys::pm::SigSet)
     } {
         Ok(()) => 0,
         Err(error) => {
@@ -333,6 +347,8 @@ pub unsafe extern "C" fn __nanvix_sigpending(_set: *mut libc_signal::signal::sig
 
 /// `sigsuspend` backend installs `mask` and suspends until a caught signal is delivered via the
 /// `sigsuspend()` kernel call. It always returns `-1`; on the expected path `errno` is `EINTR`.
+/// The signal that the threads library reserves for cancellation requests is left out of `mask`,
+/// so that it is never blocked.
 ///
 /// # Safety
 ///
@@ -341,7 +357,14 @@ pub unsafe extern "C" fn __nanvix_sigpending(_set: *mut libc_signal::signal::sig
 #[cfg(feature = "backend-nanvix")]
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nanvix_sigsuspend(mask: *const libc_signal::signal::sigset_t) -> c_int {
-    match unsafe { ::sys::kcall::pm::__kcall_sigsuspend(mask as *const ::sys::pm::SigSet) } {
+    let allowed: ::sys::pm::SigSet;
+    let mask: *const ::sys::pm::SigSet = if mask.is_null() {
+        ::core::ptr::null()
+    } else {
+        allowed = unsafe { *mask } & !RESERVED_SIGNALS;
+        &allowed
+    };
+    match unsafe { ::sys::kcall::pm::__kcall_sigsuspend(mask) } {
         // sigsuspend() never succeeds; this arm is unreachable but keeps the match total.
         Ok(()) => 0,
         Err(error) => {
