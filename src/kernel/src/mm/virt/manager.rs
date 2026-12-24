@@ -757,6 +757,25 @@ impl VirtMemoryManager {
         clear: bool,
         nframes: usize,
     ) -> Result<(), Error> {
+        Self::alloc_upages_in(vmem, vaddr, access, clear, nframes)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Allocates and maps user pages into a virtual address space, as
+    /// [`Self::alloc_upages_contiguous`] does with the same parameters and return values, but
+    /// without a reference to the memory manager, whose state this does not use, so that code that
+    /// runs while its caller holds the memory manager, as the code that maps the pages of a stack
+    /// on demand does, can allocate user pages.
+    ///
+    pub(crate) fn alloc_upages_in(
+        vmem: &mut Vmem,
+        vaddr: PageAligned<VirtualAddress>,
+        access: AccessPermission,
+        clear: bool,
+        nframes: usize,
+    ) -> Result<(), Error> {
         trace!("vaddr={:?}, nframes={}", vaddr, nframes);
 
         // Check that the range lies in user space and that none of its pages is mapped. The page

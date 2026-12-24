@@ -855,22 +855,115 @@ impl ProcessState {
         !self.mmio.is_empty() || !self.pmio.is_empty() || !self.events.is_empty()
     }
 
+    ///
+    /// # Description
+    ///
+    /// Copies data from the user space of the process to kernel space, as
+    /// [`Vmem::copy_from_user_unaligned`] does, but first maps the pages of the source that lie on a
+    /// stack and are not mapped yet (see [`ThreadStacks`]). Pages are looked up only if the copy
+    /// finds one that is not mapped, so that copies from mapped pages cost nothing more.
+    ///
+    /// # Parameters
+    ///
+    /// - `dst`: Destination address in kernel space.
+    /// - `src`: Source address in user space.
+    /// - `size`: Number of bytes to copy.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+    ///
     pub fn copy_from_user_unaligned(
-        &self,
+        &mut self,
         dst: VirtualAddress,
         src: VirtualAddress,
         size: usize,
     ) -> Result<(), Error> {
-        self.vmem.copy_from_user_unaligned(dst, src, size)
+        let stacks: &ThreadStacks = &self.stacks;
+        self.vmem
+            .copy_from_user_unaligned_or_else(dst, src, size, |vmem: &mut Vmem| {
+                stacks.back(vmem, src, size)
+            })
     }
 
+    ///
+    /// # Description
+    ///
+    /// Copies data from kernel space to the user space of the process, as
+    /// [`Vmem::copy_to_user_unaligned`] does, but first maps the pages of the destination that lie
+    /// on a stack and are not mapped yet (see [`ThreadStacks`]). Pages are looked up only if the
+    /// check of the destination finds one that is not mapped, so that copies to mapped pages cost
+    /// nothing more.
+    ///
+    /// # Parameters
+    ///
+    /// - `dst`: Destination address in user space.
+    /// - `src`: Source address in kernel space.
+    /// - `size`: Number of bytes to copy.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+    ///
     pub fn copy_to_user_unaligned(
         &mut self,
         dst: VirtualAddress,
         src: VirtualAddress,
         size: usize,
     ) -> Result<(), Error> {
-        self.vmem.copy_to_user_unaligned(dst, src, size)
+        let stacks: &ThreadStacks = &self.stacks;
+        self.vmem
+            .copy_to_user_unaligned_or_else(dst, src, size, |vmem: &mut Vmem| {
+                stacks.back(vmem, dst, size)
+            })
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Checks whether a user region is mapped and writable, and whether any page of it is
+    /// copy-on-write, as [`Vmem::check_user_region_writable`] does, once the pages of the region
+    /// that lie on a stack and are not mapped yet are mapped (see [`ThreadStacks`]).
+    ///
+    /// # Parameters
+    ///
+    /// - `start`: Starting virtual address of the region.
+    /// - `size`: Size of the region in bytes.
+    ///
+    /// # Returns
+    ///
+    /// `None` if the region is not writable. Otherwise, `Some(true)` if a page of it is
+    /// copy-on-write, and `Some(false)` if none is.
+    ///
+    pub fn check_user_region_writable(
+        &mut self,
+        start: VirtualAddress,
+        size: usize,
+    ) -> Option<bool> {
+        let mut checked: Option<bool> = self.vmem.check_user_region_writable(start, size);
+        if checked.is_none() && self.back_stack_pages(start, size) {
+            checked = self.vmem.check_user_region_writable(start, size);
+        }
+        checked
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Maps, zeroed, the pages of a user region that lie on a stack but are not mapped yet (see
+    /// [`ThreadStacks::back`]).
+    ///
+    /// # Parameters
+    ///
+    /// - `start`: Starting virtual address of the region.
+    /// - `size`: Size of the region in bytes.
+    ///
+    /// # Returns
+    ///
+    /// `true` if a page was mapped, `false` otherwise.
+    ///
+    pub fn back_stack_pages(&mut self, start: VirtualAddress, size: usize) -> bool {
+        self.stacks.back(&mut self.vmem, start, size)
     }
 
     pub fn add_event(&mut self, ownership: EventOwnership) {
