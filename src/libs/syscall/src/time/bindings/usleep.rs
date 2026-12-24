@@ -28,7 +28,8 @@ use ::syslog::trace_libcall;
 /// Suspends the calling thread until either the number of real-time microseconds specified by
 /// `usec` has elapsed, or a signal whose action is to invoke a handler or to terminate the process
 /// is delivered to the calling thread. The suspension may be longer than requested, due to the
-/// granularity of the system timer and the scheduling of other activity by the system.
+/// granularity of the system timer and the scheduling of other activity by the system. This is a
+/// cancellation point.
 ///
 /// POSIX allows, but does not require, rejecting intervals of one second or more with `EINVAL`.
 /// Such intervals are honored instead, as other common C libraries do, so that programs relying on
@@ -51,6 +52,8 @@ use ::syslog::trace_libcall;
 #[trace_libcall]
 #[unsafe(no_mangle)]
 pub extern "C" fn usleep(usec: c_uint) -> c_int {
+    crate::pthread::testcancel();
+
     // A zero-microsecond request has no effect, so it completes with no kernel round-trip.
     if usec == 0 {
         return 0;
@@ -65,7 +68,7 @@ pub extern "C" fn usleep(usec: c_uint) -> c_int {
     };
 
     // Suspend the calling thread for the requested interval.
-    match crate::time::nanosleep(&req, None) {
+    match crate::pthread::testcancel_if_interrupted(crate::time::nanosleep(&req, None)) {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!("usleep(): failed (usec={}, error={:?})", usec, error);

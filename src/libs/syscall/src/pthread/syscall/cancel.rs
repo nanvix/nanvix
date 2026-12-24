@@ -18,6 +18,14 @@
 //! point. The functions that POSIX forbids to fail with `EINTR`, such as `pthread_mutex_lock()`, wait
 //! again once the signal is handled.
 //!
+//! A cancellation point checks for a request on entry, and again when a signal ended its wait with
+//! `EINTR`, or when its timeout expired (see [`testcancel_if_interrupted()`]): the signal of a
+//! request that comes once a timed wait expired, while the wait reacquires its lock, is handled as
+//! the call finishes, which then reports the timeout. The signal of a request that comes between
+//! the check on entry and the start of the wait is handled before the wait starts, so it does not
+//! end the wait: the thread acts upon that request only once the wait ended for another reason, at
+//! its next cancellation point.
+//!
 
 //==================================================================================================
 // Imports
@@ -38,11 +46,13 @@ use ::sys::{
         pm::{
             __kcall_kill_thread,
             __kcall_sigaction,
+            __kcall_sigprocmask,
         },
     },
     pm::{
         SigAction,
         SigSet,
+        SIG_UNBLOCK,
     },
 };
 use ::sysalloc::tda::{
@@ -56,11 +66,15 @@ use ::sysapi::{
     pthread::{
         PTHREAD_CANCELED,
         PTHREAD_CANCEL_ASYNCHRONOUS,
+        PTHREAD_CANCEL_DEFERRED,
         PTHREAD_CANCEL_DISABLE,
         PTHREAD_CANCEL_ENABLE,
     },
     signal::SIGCANCEL,
-    sys_types::pthread_t,
+    sys_types::{
+        pthread_cond_t,
+        pthread_t,
+    },
 };
 
 //==================================================================================================
@@ -78,6 +92,9 @@ const DISABLED: u32 = PTHREAD_CANCEL_DISABLE as u32;
 
 /// Value of the cancellation type of a thread that has the asynchronous cancellation type.
 const ASYNCHRONOUS: u32 = PTHREAD_CANCEL_ASYNCHRONOUS as u32;
+
+/// Value of the cancellation type of a thread that has the deferred cancellation type.
+const DEFERRED: u32 = PTHREAD_CANCEL_DEFERRED as u32;
 
 /// Signal set that holds [`SIGCANCEL`] alone.
 pub(super) const SIGCANCEL_SET: SigSet = 1 << (SIGCANCEL - 1);
@@ -113,8 +130,7 @@ static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 ///
 /// # Errors
 ///
-/// - [`ErrorCode::NoSuchProcess`]: No thread that `pthread_create()` created has the identifier
-///   `thread`, which does not identify the calling thread either.
+/// - [`ErrorCode::NoSuchProcess`]: No thread with the identifier `thread` exists.
 /// - [`ErrorCode::InvalidSysCall`]: The calling thread, which `thread` identifies, has no thread
 ///   data area.
 /// - Any error of the kernel calls that install the handler of [`SIGCANCEL`] and send it.
@@ -187,8 +203,24 @@ pub(super) unsafe fn request(tda: *mut u8) -> bool {
 /// cancellation enabled. This is the check of a cancellation point.
 ///
 pub fn testcancel() {
+    if must_act() {
+        act();
+    }
+}
+
+///
+/// # Description
+///
+/// Tells whether a cancellation request is pending for the calling thread, which has cancellation
+/// enabled, so that a cancellation point acts upon it.
+///
+/// # Return Value
+///
+/// `true` if a cancellation point acts upon a request, or `false` otherwise.
+///
+fn must_act() -> bool {
     if !REQUESTED.load(Ordering::SeqCst) || !super::has_thread_data_area() {
-        return;
+        return false;
     }
     // SAFETY: the calling thread has a thread data area.
     let (pending, state): (u32, u32) = unsafe {
@@ -197,9 +229,70 @@ pub fn testcancel() {
             arch::read_tda_u32(TDA_CANCEL_STATE_OFFSET as u32),
         )
     };
-    if pending == PENDING && state == ENABLED {
+    pending == PENDING && state == ENABLED
+}
+
+///
+/// # Description
+///
+/// Checks the result of a cancellation point. If a signal interrupted the call, the signal may be
+/// the one that carries a cancellation request, which the calling thread then acts upon. So may a
+/// signal that came once the timeout of the call expired, which the call then reports.
+///
+/// # Parameters
+///
+/// - `result`: Result of the call.
+///
+/// # Return Value
+///
+/// `result`, unless the calling thread acts upon a cancellation request.
+///
+pub fn testcancel_if_interrupted<T>(result: Result<T, Error>) -> Result<T, Error> {
+    if result.as_ref().is_err_and(ended_by_signal) {
+        testcancel();
+    }
+    result
+}
+
+///
+/// # Description
+///
+/// Tells whether a signal may have ended a wait that failed with `error`: one that interrupted it,
+/// or one that came once its timeout expired.
+///
+fn ended_by_signal(error: &Error) -> bool {
+    matches!(error.code, ErrorCode::Interrupted | ErrorCode::OperationTimedOut)
+}
+
+///
+/// # Description
+///
+/// Checks the result of a wait on the condition variable `cond`, as [`testcancel_if_interrupted()`]
+/// does, but signals `cond` before the calling thread acts upon a cancellation request: a signal of
+/// `cond` may have ended the wait before the signal of the request interrupted the reacquisition of
+/// the mutex, and a canceled waiter must not consume a signal that another waiter could get. If the
+/// wait consumed none, another waiter at worst wakes up spuriously.
+///
+/// # Parameters
+///
+/// - `result`: Result of the wait.
+/// - `cond`: Condition variable of the wait.
+///
+/// # Return Value
+///
+/// `result`, unless the calling thread acts upon a cancellation request.
+///
+pub fn testcancel_after_cond_wait(
+    result: Result<(), Error>,
+    cond: &pthread_cond_t,
+) -> Result<(), Error> {
+    if result.as_ref().is_err_and(ended_by_signal) && must_act() {
+        if let Err(_error) = super::pthread_cond_signal(cond) {
+            ::syslog::warn!("testcancel_after_cond_wait(): failed to signal ({_error:?})");
+        }
         act();
     }
+    result
 }
 
 ///
@@ -244,13 +337,40 @@ fn act() -> ! {
 ///
 /// # Description
 ///
-/// Disables cancellation for the calling thread, which exits, so that the cleanup handlers and the
-/// destructors that it runs on the way out do not act upon a cancellation request, as in glibc.
+/// Disables cancellation for the calling thread. A thread that exits does so, so that the cleanup
+/// handlers and the destructors that it runs on the way out do not act upon a cancellation request,
+/// as in glibc, and so does the helper thread of timers outside of the functions that it calls.
 ///
-pub(super) fn disable() {
+pub(crate) fn disable() {
     if super::has_thread_data_area() {
         // SAFETY: the calling thread has a thread data area.
         unsafe { arch::write_tda_u32(TDA_CANCEL_STATE_OFFSET as u32, DISABLED) };
+    }
+}
+
+///
+/// # Description
+///
+/// Gives the calling thread the cancellation state of a new thread: cancellation enabled, the
+/// deferred type, no pending request, and [`SIGCANCEL`] unblocked. The helper thread of timers
+/// calls this function before each function that it calls, which runs as if it were the start
+/// routine of a new thread, so that it does not inherit the state of the previous one.
+///
+pub(crate) fn reset() {
+    if super::has_thread_data_area() {
+        // The thread enables cancellation last, so that it acts upon no request made before.
+        // SAFETY: the calling thread has a thread data area.
+        unsafe {
+            arch::write_tda_u32(TDA_CANCEL_PENDING_OFFSET as u32, TDA_CANCEL_NOT_PENDING);
+            arch::write_tda_u32(TDA_CANCEL_TYPE_OFFSET as u32, DEFERRED);
+            arch::write_tda_u32(TDA_CANCEL_STATE_OFFSET as u32, ENABLED);
+        }
+    }
+    // SAFETY: `SIGCANCEL_SET` is a valid signal set, and no previous mask is requested.
+    if let Err(_error) =
+        unsafe { __kcall_sigprocmask(SIG_UNBLOCK, &SIGCANCEL_SET, ::core::ptr::null_mut()) }
+    {
+        ::syslog::warn!("reset(): failed to unblock the cancellation signal ({_error:?})");
     }
 }
 

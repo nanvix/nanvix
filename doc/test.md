@@ -163,8 +163,24 @@ interrupts its sleep, and acts upon the request once it enables cancellation aga
 returns with a request pending exits with the status that it returns, as its destructors act upon
 no request.
 `pthread_cancel()` fails with `ESRCH` for an unknown thread and leaves the exit status of a finished
-thread alone, and the child of `fork()` does not inherit the request pending for the thread that
-forked.
+thread alone, the child of `fork()` does not inherit the request pending for the thread that forked,
+and another thread can cancel the main thread.
+The waits of the threads library, the sleep functions and `sigsuspend()` act upon a request pending
+on entry, and upon a request that comes while the thread waits in them: `pthread_join()`,
+`pthread_cond_wait()`, `pthread_cond_timedwait()`, `sem_wait()`, `sem_timedwait()`, `nanosleep()`,
+`clock_nanosleep()`, `sleep()`, `usleep()` and `sigsuspend()`. A thread canceled in a condition wait
+holds the mutex again in its cleanup handlers, and a thread canceled in `pthread_join()` leaves its
+target joinable. Of two waiters of a condition variable, the one that a signal of it woke up and a
+request then interrupts while it waits for the mutex passes the signal on to the other, and of two
+waiters of an unnamed semaphore, the one that a post woke up and a request then interrupts takes the
+semaphore, so that the post is not lost. An initialization of `pthread_once()` that a request ends
+runs again at the next call.
+The function of a `SIGEV_THREAD` timer runs with the cancellation state of a new thread, whatever
+state its previous call left (cancellation disabled, the asynchronous type, and a request pending),
+and another thread can cancel it while it sleeps: another helper thread then calls it again.
+A timed wait on a condition variable, and one on an unnamed semaphore, act upon a request that
+interrupts the reacquisition of their lock once their deadline passed, while the main thread held
+the lock.
 The `posix/test-c-sigwait` suite checks `SIGRTMIN`, `SIGRTMAX`, and `RTSIG_MAX`, which `sysconf()`
 reports, and that `sigwait()`, `sigwaitinfo()`, and `sigtimedwait()` take a pending signal of their
 set at once, even one whose default action terminates the process, without changing `errno`, while

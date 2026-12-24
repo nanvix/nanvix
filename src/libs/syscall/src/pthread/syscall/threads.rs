@@ -27,6 +27,7 @@ use ::sys::{
         ErrorCode,
     },
     kcall::pm::{
+        __kcall_get_thread_data_area,
         __kcall_gettid,
         __kcall_join_thread,
         getpid,
@@ -82,6 +83,15 @@ struct ThreadRecord {
     status: Option<usize>,
 }
 
+/// A running thread that `pthread_create()` did not create, such as the main thread, but which
+/// created a thread, so that the threads that it created can cancel it.
+struct Creator {
+    /// Identifier of the thread in the kernel.
+    tid: ThreadIdentifier,
+    /// Address of the thread data area of the thread.
+    tda: usize,
+}
+
 /// Registry of the threads that `pthread_create()` created, which owns their stacks.
 ///
 /// A stack is released once its thread terminated, which joining the thread waits for. A joinable
@@ -100,6 +110,9 @@ struct Threads {
     owner: Option<ProcessIdentifier>,
     /// Registered threads, indexed by identifier.
     records: BTreeMap<pthread_t, ThreadRecord>,
+    /// Running threads that `pthread_create()` did not create but which created threads, indexed by
+    /// identifier.
+    creators: BTreeMap<pthread_t, Creator>,
     /// Stacks of the threads that `pthread_create()` creates, which are not registered yet.
     pending: Vec<Stack>,
     /// Number of threads of the process that did not start to exit.
@@ -150,6 +163,7 @@ impl Threads {
         Self {
             owner: None,
             records: BTreeMap::new(),
+            creators: BTreeMap::new(),
             pending: Vec::new(),
             live: 1,
             exiting: false,
@@ -170,6 +184,8 @@ impl Threads {
     /// gets this identifier. The surviving thread has no pending stack: it keeps the signals that
     /// it could catch blocked while it creates a thread, so none of its handlers called `fork()`.
     /// It is the only thread of the child, and no other thread exits the child.
+    /// The threads that `pthread_create()` did not create are forgotten: the surviving thread is
+    /// recorded again as such once it creates a thread.
     ///
     /// # Parameters
     ///
@@ -185,6 +201,7 @@ impl Threads {
         self.exiting = false;
         self.exit_owner = None;
         drop(::core::mem::take(&mut self.pending));
+        drop(::core::mem::take(&mut self.creators));
 
         let marker: u8 = 0;
         let stack_pointer: usize = ::core::ptr::addr_of!(marker) as usize;
@@ -406,7 +423,8 @@ pub(super) fn reserve_stack(size: usize, guard_size: usize) -> Result<PendingSta
 /// # Description
 ///
 /// Registers a thread that `pthread_create()` created, which takes over the pending stack of the
-/// thread.
+/// thread. If `pthread_create()` did not create the calling thread, such as the main thread, the
+/// calling thread is recorded as well, so that the threads that it creates can cancel it.
 ///
 /// # Parameters
 ///
@@ -434,6 +452,40 @@ pub(super) fn register(thread: pthread_t, tid: ThreadIdentifier, stack: PendingS
     };
     let previous: Option<ThreadRecord> = threads.records.insert(thread, record);
     debug_assert!(previous.is_none(), "thread should not be registered twice");
+    record_creator(&mut threads);
+}
+
+///
+/// # Description
+///
+/// Records the calling thread as a creator of threads, unless `pthread_create()` created it or it
+/// is recorded already.
+///
+/// # Parameters
+///
+/// - `threads`: Registry, which the calling thread locked.
+///
+fn record_creator(threads: &mut Threads) {
+    let creator: pthread_t = match super::try_pthread_self() {
+        Ok(creator) => creator,
+        Err(_error) => {
+            ::syslog::warn!("record_creator(): failed to resolve thread identifier ({_error:?})");
+            return;
+        },
+    };
+    if threads.records.contains_key(&creator) || threads.creators.contains_key(&creator) {
+        return;
+    }
+    match (__kcall_gettid(), __kcall_get_thread_data_area()) {
+        (Ok(tid), Ok(tda)) if !tda.is_null() => {
+            let tda: usize = tda as usize;
+            threads.creators.insert(creator, Creator { tid, tda });
+        },
+        (Ok(_), Ok(_)) => ::syslog::warn!("record_creator(): thread data area is not configured"),
+        (Err(_error), _) | (_, Err(_error)) => {
+            ::syslog::warn!("record_creator(): failed to identify the calling thread ({_error:?})");
+        },
+    }
 }
 
 ///
@@ -595,8 +647,8 @@ pub(super) fn detach(thread: pthread_t) -> Result<bool, Error> {
 ///
 /// # Errors
 ///
-/// - [`ErrorCode::NoSuchProcess`]: No running or finished thread that `pthread_create()` created
-///   has the identifier `thread`.
+/// - [`ErrorCode::NoSuchProcess`]: No running or finished thread with the identifier `thread` is
+///   known.
 ///
 pub(super) fn request_cancel(thread: pthread_t) -> Result<Option<ThreadIdentifier>, Error> {
     // A thread releases its thread data area once it finished, which takes the lock, so the area
@@ -607,10 +659,13 @@ pub(super) fn request_cancel(thread: pthread_t) -> Result<Option<ThreadIdentifie
             (record.tid, record.tda)
         },
         Some(_) => return Ok(None),
-        None => {
-            let reason: &str = "no such thread";
-            ::syslog::warn!("request_cancel(): {reason} (thread={thread:?})");
-            return Err(Error::new(ErrorCode::NoSuchProcess, reason));
+        None => match threads.creators.get(&thread) {
+            Some(creator) => (creator.tid, creator.tda),
+            None => {
+                let reason: &str = "no such thread";
+                ::syslog::warn!("request_cancel(): {reason} (thread={thread:?})");
+                return Err(Error::new(ErrorCode::NoSuchProcess, reason));
+            },
         },
     };
     if tda == 0 {
@@ -626,8 +681,8 @@ pub(super) fn request_cancel(thread: pthread_t) -> Result<Option<ThreadIdentifie
 ///
 /// # Description
 ///
-/// Records that a registered thread finished, which is the calling thread: the thread can now be
-/// reaped, and keeps its whole exit status for `pthread_join()`.
+/// Records that a thread finished, which is the calling thread: a registered thread can now be
+/// reaped, and keeps its whole exit status for `pthread_join()`, and a creator is forgotten.
 ///
 /// # Parameters
 ///
@@ -635,13 +690,17 @@ pub(super) fn request_cancel(thread: pthread_t) -> Result<Option<ThreadIdentifie
 /// - `status`: Exit status of the calling thread.
 ///
 pub(super) fn finish(thread: pthread_t, status: usize) {
-    if let Some(record) = lock().records.get_mut(&thread) {
+    let mut threads: LockedThreads = lock();
+    if let Some(record) = threads.records.get_mut(&thread) {
         record.state = match record.state {
             ThreadState::Joinable => ThreadState::Finished,
             ThreadState::Detached => ThreadState::Reapable,
             state => state,
         };
         record.status = Some(status);
+    } else {
+        // A creator is forgotten, as it is about to release its thread data area.
+        threads.creators.remove(&thread);
     }
 }
 

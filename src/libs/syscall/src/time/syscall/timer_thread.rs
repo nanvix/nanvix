@@ -9,19 +9,24 @@
 //! timer, oldest first, with the expirations that elapse meanwhile as overruns of the timer. While
 //! a process has such timers, a helper thread takes their notifications in turn through the
 //! `timer_wait()` kernel call and calls their functions itself, one at a time, with every signal
-//! blocked. All these timers thus share one thread: a function that blocks delays the others, whose
-//! expirations meanwhile count as overruns, and `sigev_notify_attributes` is accepted, not applied.
+//! blocked but the one that carries cancellation requests. All these timers thus share one thread:
+//! a function that blocks delays the others, whose expirations meanwhile count as overruns, and
+//! `sigev_notify_attributes` is accepted, not applied.
+//!
+//! Each function runs as if it were the start routine of a new thread as far as cancellation goes:
+//! with cancellation enabled and deferred, and no request pending, whatever the previous one left.
+//! The helper keeps cancellation disabled otherwise, so that it never acts upon a request itself.
 //!
 //! The first such timer starts the helper, which finishes once the last one is deleted, so that an
 //! idle helper does not keep the process alive once the other threads exited: the next helper, or
 //! `execv()`, joins it. The helper is detached, so that a function cannot detach it, and the
-//! library joins it through the kernel. A function that calls `pthread_exit()` finishes the helper
-//! too, which first starts another one, so that the other timers go on, and retries while no thread
-//! can be created. The child of `fork()` has no timers and no helper: a copy of the helper that a
-//! function that forked left there exits once the function returns, and `execv()` reaps it. As the
-//! kernel replaces the image of a process that has a single thread only, `execv()` stops the helper
-//! first, no helper starts until it returns, and it starts the helper again if the image is not
-//! replaced and timers remain.
+//! library joins it through the kernel. A function that calls `pthread_exit()`, or that acts upon
+//! a cancellation request, finishes the helper too, which first starts another one, so that the
+//! other timers go on, and retries while no thread can be created. The child of `fork()` has no
+//! timers and no helper: a copy of the helper that a function that forked left there exits once
+//! the function returns, and `execv()` reaps it. As the kernel replaces the image of a process that
+//! has a single thread only, `execv()` stops the helper first, no helper starts until it returns,
+//! and it starts the helper again if the image is not replaced and timers remain.
 //!
 //! The library also queues notifications for the helper from user space, such as those of the
 //! asynchronous I/O requests that call a function once they complete: [`expect()`] starts the
@@ -636,8 +641,10 @@ fn block_signals() {
 /// Helper thread, which takes the notifications of the timers that call a function, and those that
 /// the library queued, and calls their functions, until it finishes.
 extern "C" fn helper(_arg: usize) -> usize {
-    // No handler can run on the helper, which thus takes the lock of the timers directly.
+    // No handler can run on the helper, which thus takes the lock of the timers directly, and the
+    // helper never acts upon a cancellation request itself.
     block_signals();
+    pthread::disable_cancellation();
     let me: pthread_t = pthread::pthread_self();
     // The helper that this one replaces stays recorded until it is joined (see `stop_helper()`).
     let finished: Option<pthread_t> = NOTIFIER.lock().finished;
@@ -721,19 +728,23 @@ fn call_notices(me: pthread_t) {
     }
 }
 
-/// Calls `function` with `value`, then blocks every signal again, as the function may unblock some.
-/// If the function calls `pthread_exit()`, a new helper takes over (see [`hand_over()`]).
+/// Calls `function` with `value` with the cancellation state of a new thread, then disables
+/// cancellation and blocks every signal again, as the function may unblock some. If the function
+/// calls `pthread_exit()`, or acts upon a cancellation request, a new helper takes over (see
+/// [`hand_over()`]).
 fn call(function: extern "C" fn(sigval), value: sigval) {
     pthread::pthread_cleanup_push(Some(hand_over), ptr::null_mut());
+    pthread::reset_cancellation();
     function(value);
+    pthread::disable_cancellation();
     pthread::pthread_cleanup_pop(false);
     block_signals();
 }
 
-/// Cleanup handler that runs if a function calls `pthread_exit()` on the helper thread, which then
-/// finishes: a new helper takes over and joins it, unless `execv()` runs, which starts it if it
-/// fails. As the finishing helper holds a thread until it terminates, it retries while no thread is
-/// left for the new one.
+/// Cleanup handler that runs if a function exits the helper thread, with `pthread_exit()` or by
+/// acting upon a cancellation request, which then finishes: a new helper takes over and joins it,
+/// unless `execv()` runs, which starts it if it fails. As the finishing helper holds a thread until
+/// it terminates, it retries while no thread is left for the new one.
 extern "C" fn hand_over(_arg: *mut c_void) {
     // The helper terminates, so no handler runs on it anymore, and it takes the lock directly.
     block_signals();

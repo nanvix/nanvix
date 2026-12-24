@@ -23,7 +23,7 @@ use sysapi::errno::__errno_location;
 ///
 /// Suspends the calling thread until the time interval `req` elapses, as measured by the real-time
 /// clock. A signal whose action is to invoke a handler cuts the sleep short, even if the handler
-/// was installed with `SA_RESTART`.
+/// was installed with `SA_RESTART`. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -56,6 +56,8 @@ use sysapi::errno::__errno_location;
 #[trace_syscall]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nanosleep(req: *const timespec, rem: *mut timespec) -> c_int {
+    crate::pthread::testcancel();
+
     // Check if `req` is valid.
     if req.is_null() {
         ::syslog::warn!("nanosleep(): invalid req pointer");
@@ -73,7 +75,7 @@ pub unsafe extern "C" fn nanosleep(req: *const timespec, rem: *mut timespec) -> 
         unsafe { rem.cast::<MaybeUninit<timespec>>().as_mut() };
 
     // Sleep for the requested time and check for errors.
-    match crate::time::nanosleep(&req, rem) {
+    match crate::pthread::testcancel_if_interrupted(crate::time::nanosleep(&req, rem)) {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!("nanosleep(): failed (req={req:?}, error={error:?})");
