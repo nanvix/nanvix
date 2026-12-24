@@ -11,6 +11,7 @@ use ::sys::{
 };
 use ::sysapi::{
     ffi::c_int,
+    signal::SIGCANCEL,
     sys_types::pthread_t,
 };
 use ::syslog::trace_libcall;
@@ -37,12 +38,16 @@ use ::syslog::trace_libcall;
 ///
 /// # Errors
 ///
-/// Returns `EINVAL` for an invalid signal, or `ESRCH` if the target is not a live thread in the
-/// calling process.
+/// Returns `EINVAL` for an invalid signal, or for the signal that the library reserves for
+/// cancellation requests, or `ESRCH` if the target is not a live thread in the calling process.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]
 pub extern "C" fn pthread_kill(thread: pthread_t, sig: c_int) -> c_int {
+    if sig == SIGCANCEL {
+        ::syslog::warn!("pthread_kill(): reserved signal (thread={thread}, sig={sig})");
+        return ErrorCode::InvalidArgument.get();
+    }
     let tid: ThreadIdentifier = match ThreadIdentifier::try_from(thread) {
         Ok(tid) => tid,
         Err(error) => {

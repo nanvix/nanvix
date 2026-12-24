@@ -15,7 +15,19 @@ fn test_sigemptyset() {
 fn test_sigfillset() {
     let mut set: sigset_t = 0;
     assert_eq!(unsafe { sigfillset(&mut set) }, 0);
+    // Every signal but the one reserved for cancellation requests.
+    assert_eq!(set, !(1 << (SIGCANCEL - 1)));
+}
+
+#[test]
+fn test_sigset_reserved_signal() {
+    let mut set: sigset_t = 0;
+    assert_eq!(unsafe { sigaddset(&mut set, SIGCANCEL) }, -1);
+    assert_eq!(set, 0);
+    set = u64::MAX;
+    assert_eq!(unsafe { sigdelset(&mut set, SIGCANCEL) }, -1);
     assert_eq!(set, u64::MAX);
+    assert_eq!(unsafe { sigismember(&set, SIGCANCEL) }, 1);
 }
 
 #[test]
