@@ -5,6 +5,9 @@
 // Modules
 //==================================================================================================
 
+/// Cancellation requests.
+mod cancel;
+
 /// Cancellation cleanup handlers.
 mod cleanup;
 
@@ -97,6 +100,11 @@ use ::sysapi::sys_types::pthread_t;
 // Exports
 //==================================================================================================
 
+pub use cancel::{
+    act_if_asynchronous,
+    pthread_cancel,
+    testcancel,
+};
 pub use cleanup::{
     pthread_cleanup_pop,
     pthread_cleanup_push,
@@ -127,7 +135,8 @@ struct ThreadStartArgs {
     func: extern "C" fn(usize) -> usize,
     /// Argument of the start routine.
     arg: usize,
-    /// Signal mask of the creator of the thread, which the thread restores once it is registered.
+    /// Signal mask that the thread restores once it is registered: the one of its creator, but for
+    /// [`SIGCANCEL`](::sysapi::signal::SIGCANCEL), which a new thread never has blocked.
     mask: SigSet,
     /// Whether the creator of the thread registered it, which the thread waits for before running.
     registered: AtomicBool,
@@ -155,13 +164,16 @@ extern "C" fn pthread_start(arg: usize) -> usize {
     restore_signals(start_args.mask);
     let retval: usize = (start_args.func)(start_args.arg);
 
+    // The thread exits as if it called `pthread_exit()`, which disables cancellation first.
+    cancel::disable();
+
     // Handlers left pending on a normal return are discarded rather than run, because their
     // arguments commonly point into the start routine's stack frame, which is already gone.
     cleanup::discard();
 
     tda::run_destructors();
 
-    finish_thread();
+    finish_thread(retval);
 
     if let Err(error) = ::sysalloc::tda::cleanup() {
         ::syslog::warn!("pthread_start(): failed to cleanup thread data area ({error:?})");
@@ -173,9 +185,14 @@ extern "C" fn pthread_start(arg: usize) -> usize {
 ///
 /// # Description
 ///
-/// Records that the calling thread finished, so that its stack is released once it terminated.
+/// Records that the calling thread finished, so that its stack is released once it terminated, and
+/// so that `pthread_join()` reports its whole exit status.
 ///
-fn finish_thread() {
+/// # Parameters
+///
+/// - `status`: Exit status of the calling thread.
+///
+fn finish_thread(status: usize) {
     // From here on, the thread only tears itself down, and other threads may wait for it to
     // terminate. Block the signals that it could catch, so that no handler runs on it and waits for
     // one of these threads. The mask is not restored, because the thread terminates.
@@ -190,7 +207,7 @@ fn finish_thread() {
     threads::reap();
 
     match try_pthread_self() {
-        Ok(thread) => threads::finish(thread),
+        Ok(thread) => threads::finish(thread, status),
         Err(_error) => {
             ::syslog::warn!("finish_thread(): failed to resolve thread identifier ({_error:?})");
         },
@@ -342,7 +359,10 @@ pub fn pthread_create_with_guard(
     let start_args: *mut ThreadStartArgs = Box::into_raw(Box::new(ThreadStartArgs {
         func,
         arg,
-        mask,
+        // A thread that acted upon its cancellation request in the handler of `SIGCANCEL` keeps the
+        // signal blocked while it runs its cleanup handlers, which may create threads: these must
+        // not inherit it blocked, or a request could not interrupt them, as in glibc.
+        mask: mask & !cancel::SIGCANCEL_SET,
         registered: AtomicBool::new(false),
     }));
     let mut args: ThreadCreateArgs = ThreadCreateArgs {
@@ -387,7 +407,7 @@ pub fn pthread_create_with_guard(
     };
 
     // Register the thread, which takes over its stack, and let the thread run.
-    threads::register(thread, tid, stack);
+    threads::register(thread, tid, stack, user_tda_ptr.map_or(0, |tda_ptr| tda_ptr as usize));
     // SAFETY: the thread does not free `start_args` before it observes this store.
     unsafe { &(*start_args).registered }.store(true, Ordering::Release);
     restore_signals(mask);
@@ -430,10 +450,10 @@ pub fn pthread_join(thread: pthread_t) -> Result<usize, Error> {
     let mut retval: usize = 0;
     __kcall_join_thread(tid, &mut retval)?;
 
-    // Release the stack of the thread, which terminated.
-    threads::unregister(thread);
-
-    Ok(retval)
+    // Release the stack of the thread, which terminated. The kernel keeps only 32 bits of the exit
+    // status of a thread, such as `PTHREAD_CANCELED`, so report the whole one that the thread
+    // recorded, if `pthread_create()` created it.
+    Ok(threads::unregister(thread).unwrap_or(retval))
 }
 
 ///
@@ -479,7 +499,9 @@ pub fn pthread_detach(thread: pthread_t) -> Result<(), Error> {
 ///
 /// # Description
 ///
-/// Exits the calling thread.
+/// Exits the calling thread. Cancellation is disabled for the thread first, so that no
+/// cancellation request is acted upon while it runs its cleanup handlers and the destructors of its
+/// thread-specific data.
 ///
 /// # Parameters
 ///
@@ -493,11 +515,13 @@ pub fn pthread_detach(thread: pthread_t) -> Result<(), Error> {
 pub fn pthread_exit(retval: usize) -> Result<!, Error> {
     ::syslog::trace!("pthread_exit(): retval={:?}", retval);
 
+    cancel::disable();
+
     cleanup::run();
 
     tda::run_destructors();
 
-    finish_thread();
+    finish_thread(retval);
 
     // Attempt to clean up thread data area and check for errors.
     if let Err(error) = ::sysalloc::tda::cleanup() {
@@ -506,6 +530,23 @@ pub fn pthread_exit(retval: usize) -> Result<!, Error> {
     }
 
     __kcall_exit_thread(retval)
+}
+
+///
+/// # Description
+///
+/// Tells whether the calling thread has a thread data area, which keeps its cached identifier and
+/// its cancellation state.
+///
+/// # Return Value
+///
+/// `true` if the calling thread has a thread data area, or `false` otherwise.
+///
+fn has_thread_data_area() -> bool {
+    // `is_initialized()` indicates that TDA support was initialized for the process, and
+    // `__kcall_get_thread_data_area()` verifies that the calling thread has a valid segment base.
+    ::sysalloc::tda::is_initialized()
+        && __kcall_get_thread_data_area().is_ok_and(|tda_ptr| !tda_ptr.is_null())
 }
 
 ///
@@ -520,12 +561,7 @@ pub fn pthread_exit(retval: usize) -> Result<!, Error> {
 ///
 fn try_pthread_self() -> Result<pthread_t, Error> {
     // Fast path: read the cached thread ID from the TDA via segment register.
-    //
-    // Safety: `is_initialized()` indicates that TDA support was initialized for the process, and
-    // `__kcall_get_thread_data_area()` verifies that the calling thread has a valid segment base.
-    let has_tda: bool = ::sysalloc::tda::is_initialized()
-        && __kcall_get_thread_data_area().is_ok_and(|tda_ptr| !tda_ptr.is_null());
-    if has_tda {
+    if has_thread_data_area() {
         let tid: u32 = unsafe { arch::read_tda_u32(TDA_TID_OFFSET as u32) };
 
         // Check if the TDA slot contains a valid thread ID.
@@ -633,7 +669,8 @@ pub(crate) unsafe fn unlock_registries_in_parent() {
 /// Releases, in the child, the locks of the registries that [`lock_registries_for_fork()`] took in
 /// the parent, and the lock of the state of each read-write lock. Then drops the thread-specific
 /// data and the cleanup handlers of the threads of the parent that do not exist in the child (see
-/// [`forget_other_threads()`]). This is the `child` fork handler of the registries.
+/// [`forget_other_threads()`]), and the cancellation request pending for the thread that forked.
+/// This is the `child` fork handler of the registries.
 ///
 /// # Safety
 ///
@@ -650,4 +687,5 @@ pub(crate) unsafe fn unlock_registries_in_child() {
         unlock_after_fork(&cleanup::CLEANUP_HANDLERS);
     }
     forget_other_threads();
+    cancel::forget_request();
 }

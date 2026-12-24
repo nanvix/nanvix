@@ -9,8 +9,10 @@ cfg_if::cfg_if! {
     if #[cfg(feature = "syscall")] {
         mod syscall;
         pub use syscall::Pointer;
+        pub use syscall::act_if_asynchronous;
         pub use syscall::pthread_attr_destroy;
         pub use syscall::pthread_attr_init;
+        pub use syscall::pthread_cancel;
         pub use syscall::pthread_cleanup_pop;
         pub use syscall::pthread_cleanup_push;
         pub use syscall::pthread_create;
@@ -49,6 +51,7 @@ cfg_if::cfg_if! {
         pub use syscall::pthread_key_delete;
         pub use syscall::pthread_setspecific;
         pub use syscall::pthread_getspecific;
+        pub use syscall::testcancel;
         pub(crate) use syscall::lock_threads_for_fork;
         pub(crate) use syscall::unlock_threads_after_fork;
         pub(crate) use syscall::lock_registries_for_fork;

@@ -76,6 +76,10 @@ struct ThreadRecord {
     stack: Stack,
     /// State of the thread.
     state: ThreadState,
+    /// Address of the thread data area of the thread, or zero if it has none.
+    tda: usize,
+    /// Exit status of the thread once it finished. The kernel keeps only 32 bits of it.
+    status: Option<usize>,
 }
 
 /// Registry of the threads that `pthread_create()` created, which owns their stacks.
@@ -389,8 +393,9 @@ pub(super) fn reserve_stack(size: usize, guard_size: usize) -> Result<PendingSta
 /// - `thread`: Identifier of the thread.
 /// - `tid`: Identifier of the thread in the kernel.
 /// - `stack`: Pending stack of the thread, which the registry releases once the thread terminated.
+/// - `tda`: Address of the thread data area of the thread, or zero if it has none.
 ///
-pub(super) fn register(thread: pthread_t, tid: ThreadIdentifier, stack: PendingStack) {
+pub(super) fn register(thread: pthread_t, tid: ThreadIdentifier, stack: PendingStack, tda: usize) {
     let mut threads: LockedThreads = lock();
     // Only a child of `fork()` releases pending stacks, and the calling thread does not exist in a
     // child that has the stack.
@@ -402,6 +407,8 @@ pub(super) fn register(thread: pthread_t, tid: ThreadIdentifier, stack: PendingS
         tid,
         stack,
         state: ThreadState::Joinable,
+        tda,
+        status: None,
     };
     let previous: Option<ThreadRecord> = threads.records.insert(thread, record);
     debug_assert!(previous.is_none(), "thread should not be registered twice");
@@ -483,10 +490,18 @@ pub(super) fn joinable(thread: pthread_t) -> Result<Option<ThreadIdentifier>, Er
 ///
 /// - `thread`: Identifier of the thread.
 ///
-pub(super) fn unregister(thread: pthread_t) {
+/// # Return Value
+///
+/// The whole exit status of the thread, or `None` if the thread is not registered or did not
+/// record its exit status.
+///
+pub(super) fn unregister(thread: pthread_t) -> Option<usize> {
     let mut threads: LockedThreads = lock();
+    let record: Option<ThreadRecord> = threads.records.remove(&thread);
+    let status: Option<usize> = record.as_ref().and_then(|record| record.status);
     // Release the stack before unlocking, so that the stack stays registered until it is released.
-    drop(threads.records.remove(&thread));
+    drop(record);
+    status
 }
 
 ///
@@ -527,19 +542,67 @@ pub(super) fn detach(thread: pthread_t) -> Result<bool, Error> {
 ///
 /// # Description
 ///
-/// Records that a registered thread finished. The calling thread must be that thread.
+/// Records a cancellation request for a thread other than the calling one.
+///
+/// # Parameters
+///
+/// - `thread`: Identifier of the thread.
+///
+/// # Return Value
+///
+/// On success, the identifier of the thread in the kernel is returned if the thread runs with
+/// cancellation enabled, in which case a signal must interrupt it, and `None` otherwise. A thread
+/// that finished is left alone, as its outcome is settled. On failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::NoSuchProcess`]: No running or finished thread that `pthread_create()` created
+///   has the identifier `thread`.
+///
+pub(super) fn request_cancel(thread: pthread_t) -> Result<Option<ThreadIdentifier>, Error> {
+    // A thread releases its thread data area once it finished, which takes the lock, so the area
+    // stays valid while the lock is held.
+    let threads: LockedThreads = lock();
+    let (tid, tda): (ThreadIdentifier, usize) = match threads.records.get(&thread) {
+        Some(record) if matches!(record.state, ThreadState::Joinable | ThreadState::Detached) => {
+            (record.tid, record.tda)
+        },
+        Some(_) => return Ok(None),
+        None => {
+            let reason: &str = "no such thread";
+            ::syslog::warn!("request_cancel(): {reason} (thread={thread:?})");
+            return Err(Error::new(ErrorCode::NoSuchProcess, reason));
+        },
+    };
+    if tda == 0 {
+        let reason: &str = "thread has no thread data area";
+        ::syslog::warn!("request_cancel(): {reason} (thread={thread:?})");
+        return Err(Error::new(ErrorCode::NoSuchProcess, reason));
+    }
+    // SAFETY: the thread runs, and keeps its thread data area while the lock is held.
+    let enabled: bool = unsafe { super::cancel::request(tda as *mut u8) };
+    Ok(enabled.then_some(tid))
+}
+
+///
+/// # Description
+///
+/// Records that a registered thread finished, which is the calling thread: the thread can now be
+/// reaped, and keeps its whole exit status for `pthread_join()`.
 ///
 /// # Parameters
 ///
 /// - `thread`: Identifier of the calling thread.
+/// - `status`: Exit status of the calling thread.
 ///
-pub(super) fn finish(thread: pthread_t) {
+pub(super) fn finish(thread: pthread_t, status: usize) {
     if let Some(record) = lock().records.get_mut(&thread) {
         record.state = match record.state {
             ThreadState::Joinable => ThreadState::Finished,
             ThreadState::Detached => ThreadState::Reapable,
             state => state,
         };
+        record.status = Some(status);
     }
 }
 
@@ -566,7 +629,10 @@ pub(super) fn reap() {
         };
 
         match join_finished(tid) {
-            Ok(()) => unregister(thread),
+            Ok(()) => {
+                // A detached thread has no joiner for its exit status.
+                let _status: Option<usize> = unregister(thread);
+            },
             Err(_error) => {
                 // The thread may still run on its stack, so keep the stack mapped.
                 ::syslog::warn!(

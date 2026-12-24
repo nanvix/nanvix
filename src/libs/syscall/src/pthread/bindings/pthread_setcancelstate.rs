@@ -29,7 +29,8 @@ use ::syslog::trace_libcall;
 ///
 /// # Description
 ///
-/// Sets the cancellability state of the calling thread.
+/// Sets the cancellability state of the calling thread. A thread that enables cancellation with
+/// the asynchronous type acts upon its pending cancellation request at once, if any.
 ///
 /// # Parameters
 ///
@@ -79,6 +80,11 @@ pub unsafe extern "C" fn pthread_setcancelstate(state: c_int, oldstate: *mut c_i
         unsafe {
             *oldstate = previous_state;
         }
+    }
+
+    // A thread with the asynchronous type acts upon a pending cancellation request at once.
+    if state == PTHREAD_CANCEL_ENABLE {
+        crate::pthread::act_if_asynchronous();
     }
 
     0
