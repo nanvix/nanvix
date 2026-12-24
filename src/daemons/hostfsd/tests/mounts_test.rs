@@ -139,6 +139,13 @@ fn stat_path(handler: &mut HostFsHandler, path: &str) -> LstatResponse {
 fn list(handler: &mut HostFsHandler, path: &str) -> Vec<String> {
     let fd: i32 = open(handler, path, O_RDONLY | O_DIRECTORY);
     assert!(fd > 0, "open {path:?}: {fd}");
+    let names: Vec<String> = list_open(handler, fd);
+    close(handler, fd);
+    names
+}
+
+/// Lists the open directory `fd`, and returns the sorted names.
+fn list_open(handler: &mut HostFsHandler, fd: i32) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for offset in 0u32.. {
         let payload: [u8; Message::PAYLOAD_SIZE] = ReadDirRequest {
@@ -148,14 +155,13 @@ fn list(handler: &mut HostFsHandler, path: &str) -> Vec<String> {
         }
         .serialize(SystemCallMessageKind::HostFsReadDirRequest as u16, OP_ID);
         let entry: ReadDirEntry = ReadDirEntry::decode(&request(handler, payload));
-        assert_eq!(entry.status, 0, "list {path:?}");
+        assert_eq!(entry.status, 0, "list {fd}");
         if entry.name_len == 0 {
             break;
         }
         let name: &[u8] = &entry.name[..entry.name_len as usize];
         names.push(String::from_utf8(name.to_vec()).expect("UTF-8 name"));
     }
-    close(handler, fd);
     names.sort();
     names
 }
@@ -240,6 +246,39 @@ fn host_directory(files: &[(&str, &[u8])]) -> TempDir {
     dir
 }
 
+/// A host directory that nobody may list while this lives, on Windows.
+#[cfg(windows)]
+struct Unlisted<'a>(&'a Path);
+
+#[cfg(windows)]
+impl<'a> Unlisted<'a> {
+    /// Denies everyone the listing of `dir`, or returns `None` if the host still lists it, as it
+    /// does for a user who bypasses such denials.
+    fn new(dir: &'a Path) -> Option<Self> {
+        let status: std::process::ExitStatus = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(["/deny", "*S-1-1-0:(RD)"])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run icacls");
+        assert!(status.success(), "deny the listing of {dir:?}");
+        let unlisted: Self = Self(dir);
+        fs::read_dir(dir).is_err().then_some(unlisted)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Unlisted<'_> {
+    fn drop(&mut self) {
+        // The temporary directory can be removed only once it can be listed again.
+        let _ = std::process::Command::new("icacls")
+            .arg(self.0)
+            .args(["/remove:d", "*S-1-1-0"])
+            .stdout(std::process::Stdio::null())
+            .status();
+    }
+}
+
 //==================================================================================================
 // Tests
 //==================================================================================================
@@ -319,6 +358,38 @@ fn listings_hide_entries_that_short_names_reach() {
     assert_eq!(list(&mut handler, ""), ["OTHERL~1"]);
 }
 
+/// On Windows, a listing through a descriptor that the guest opened before the host denied the
+/// listing of its directory still lists the host entries, but hides the entry that a mount point
+/// named with its short name reaches: the records that the listing reads tell the short names, so
+/// it needs no other query.
+#[cfg(windows)]
+#[test]
+fn listings_of_open_directories_hide_entries_that_short_names_reach() {
+    let root: TempDir = host_directory(&[
+        ("OtherLongName/secret.txt", b"hidden"),
+        ("visible.txt", b"listed"),
+    ]);
+    if !root.path().join("OTHERL~1").exists() {
+        println!("skipping: the volume creates no short names");
+        return;
+    }
+    let data: TempDir = host_directory(&[]);
+    let mut handler: HostFsHandler = handler(&[
+        ("rw", root.path(), "/mnt"),
+        ("ro", data.path(), "/mnt/OTHERL~1"),
+    ]);
+    let fd: i32 = open(&mut handler, "", O_RDONLY | O_DIRECTORY);
+    assert!(fd > 0, "open the mount root: {fd}");
+    let Some(_unlisted) = Unlisted::new(root.path()) else {
+        println!("skipping: the host lets this user list any directory");
+        return;
+    };
+
+    // The host entry next to the hidden one shows that the descriptor still lists the directory.
+    assert_eq!(list_open(&mut handler, fd), ["OTHERL~1", "visible.txt"]);
+    close(&mut handler, fd);
+}
+
 /// On Windows, the name of a stream of a host file that a mount point hides leads to the mount
 /// point, so no stream of that file can be created through it, whether it exists or not.
 #[cfg(windows)]
@@ -334,6 +405,32 @@ fn hidden_files_get_no_streams() {
     let flags: i32 = O_WRONLY | O_CREAT | ::sysapi::fcntl::file_creation_flags::O_EXCL;
     assert_eq!(open(&mut handler, "notes:new", flags), HOSTFS_ERR_EXISTS);
     assert!(fs::metadata(root.path().join("notes:new")).is_err(), "a stream was created");
+}
+
+/// On Windows, hostfsd tells the other names of a mount point apart from the records of the host
+/// directory that holds it, which a path that spells the mount point, or a stream of it, does not
+/// need, but a path that spells another entry there does: it fails if hostfsd may not list them.
+#[cfg(windows)]
+#[test]
+fn unlisted_directories_lead_to_mount_points() {
+    let root: TempDir = host_directory(&[("private/key.txt", b"key"), ("other.txt", b"other")]);
+    let public: TempDir = host_directory(&[("file.txt", b"public")]);
+    let mut handler: HostFsHandler = handler(&[
+        ("rw", root.path(), "/mnt"),
+        ("ro", public.path(), "/mnt/private/public"),
+    ]);
+    let Some(_unlisted) = Unlisted::new(root.path()) else {
+        println!("skipping: the host lets this user list any directory");
+        return;
+    };
+
+    for path in [
+        "private/public/file.txt",
+        "private::$INDEX_ALLOCATION/public/file.txt",
+    ] {
+        assert_eq!(read(&mut handler, path), b"public", "{path}");
+    }
+    assert_eq!(stat_path(&mut handler, "other.txt").status, HOSTFS_ERR_PERMISSION);
 }
 
 /// A read-only mount may be read, but every change fails with `EROFS`, whatever the permissions of

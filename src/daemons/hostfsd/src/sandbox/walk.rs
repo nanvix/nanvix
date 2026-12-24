@@ -45,9 +45,6 @@ use ::std::{
     path::PathBuf,
 };
 
-/// An entry that a walk opened, with its kind.
-type Opened = (File, EntryKind);
-
 /// The last name that a walk reached.
 pub(super) struct Entry {
     /// The name in the current directory.
@@ -385,9 +382,8 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
-    /// Returns, for `name` in the innermost directory, a host directory that holds nodes, the node
-    /// whose hidden entry `name` reaches although it is not the name of the node, or else the entry
-    /// that `name` reaches there, with its kind, in which the walk then goes on.
+    /// Returns the node below the innermost directory that one of `names` spells, the names of the
+    /// entry that a name reaches in that directory.
     ///
     /// Windows reaches an entry through several names: its short name, and the names of its streams
     /// (`name:stream`, `name::$INDEX_ALLOCATION`), whether the stream exists or not. A node hides
@@ -396,40 +392,35 @@ impl<'a> Walker<'a> {
     /// Another hard link to a file that a node hides is listed under a name of its own, which no
     /// node hides.
     #[cfg(windows)]
-    fn alias(&self, name: &OsStr) -> io::Result<(Option<NodeId>, Option<Opened>)> {
+    fn alias(&self, names: &[&OsStr]) -> Option<NodeId> {
+        let (namespace, node): (&Namespace, NodeId) = self.namespace.zip(self.top().node)?;
+        let hidden: &OsStr = namespace
+            .children(node)
+            .find(|hidden| names.iter().any(|name| sys::same_name(hidden, name)))?;
+        namespace.child(node, hidden)
+    }
+
+    /// Returns the long and short names under which the host directory of the innermost directory
+    /// lists the entry that `name` reaches, if that directory holds nodes, one of which may spell
+    /// either name, unless `node`, the node that the name of the entry spells, settles it.
+    #[cfg(windows)]
+    fn listed(
+        &self,
+        name: &OsStr,
+        node: Option<NodeId>,
+    ) -> io::Result<Option<(OsString, OsString)>> {
         let frame: &Frame<'a> = self.top();
-        let (Some(namespace), Some(node), Some(host)) = (self.namespace, frame.node, &frame.host)
-        else {
-            return Ok((None, None));
+        let (Some(namespace), Some(host)) = (self.namespace, &frame.host) else {
+            return Ok(None);
         };
-        if namespace.children(node).next().is_none() {
-            return Ok((None, None));
+        let nodes: bool = node.is_none()
+            && frame
+                .node
+                .is_some_and(|node| namespace.children(node).next().is_some());
+        if !nodes {
+            return Ok(None);
         }
-        // No name of an entry holds a colon, which separates it from the name of a stream.
-        let wide: Vec<u16> = name.encode_wide().collect();
-        let stream: Option<usize> = wide.iter().position(|&unit| unit == u16::from(b':'));
-        let base: OsString = OsString::from_wide(&wide[..stream.unwrap_or(wide.len())]);
-        if stream.is_some()
-            && let Some(child) = namespace.child(node, &base)
-        {
-            return Ok((Some(child), None));
-        }
-        let Some((entry, listed)) = sys::open_listed(host.handle(), &base)? else {
-            return Ok((None, None));
-        };
-        for hidden in namespace.children(node) {
-            if sys::listed_name(host.handle(), hidden)
-                .is_some_and(|hidden| sys::same_name(&hidden, &listed))
-            {
-                return Ok((namespace.child(node, hidden), None));
-            }
-        }
-        if stream.is_some() {
-            // The entry of a stream is not the stream.
-            return Ok((None, None));
-        }
-        let kind: EntryKind = kind(&entry.metadata()?);
-        Ok((None, Some((entry, kind))))
+        sys::listed_names(host.handle(), name)
     }
 }
 
@@ -469,24 +460,30 @@ impl Adapter for Walker<'_> {
             .namespace
             .zip(self.top().node)
             .and_then(|(namespace, node)| namespace.child(node, &name));
+        // On Windows, nodes may spell the entry that a name, or the name of one of its streams,
+        // reaches under any name that the directory records for it, which the records tell without
+        // opening the entry. A node that the name of the entry spells needs no records.
         #[cfg(windows)]
-        let (node, checked): (Option<NodeId>, Option<Opened>) = match node {
-            Some(node) => (Some(node), None),
-            None => self.alias(&name)?,
+        let node: Option<NodeId> = {
+            let base: OsString = stream_base(&name);
+            let node: Option<NodeId> = node.or_else(|| self.alias(&[base.as_os_str()]));
+            match self.listed(&base, node)? {
+                Some((long, short)) => node.or_else(|| {
+                    self.alias(&[base.as_os_str(), long.as_os_str(), short.as_os_str()])
+                }),
+                None => node,
+            }
         };
-        #[cfg(not(windows))]
-        let checked: Option<Opened> = None;
         // A name that leads to a node names the entry that the node hides as the node does, so that
         // the walk reaches that entry, and not, say, a stream of it.
         let name: OsString = match self.namespace.zip(node) {
             Some((namespace, node)) => namespace.name(node).to_os_string(),
             None => name,
         };
-        let (file, kind): (Option<File>, Option<EntryKind>) = checked.unzip();
         self.entry = Some(Entry {
             name,
-            file,
-            kind,
+            file: None,
+            kind: None,
             // A synthetic directory holds nothing but the nodes below it.
             missing: node.is_none() && self.top().host.is_none(),
             node,
@@ -547,7 +544,7 @@ impl Adapter for Walker<'_> {
         let Some(host) = host else {
             return Err(ErrorKind::NotFound.into());
         };
-        // An entry that the walk checked for an alias stays the entry that it checked.
+        // An entry that the walk inspected already stays the entry that it inspected.
         if let (Some(_), Some(kind)) = (&entry.file, entry.kind) {
             return Ok(kind);
         }
@@ -600,6 +597,15 @@ fn final_dot(path: &Path) -> Option<WalkComponent<OsString>> {
     }
     (cfg!(target_os = "linux") && matches!(path, b"." | [.., b'/', b'.']))
         .then(|| WalkComponent::Name(OsString::from(".")))
+}
+
+/// Returns the name of the entry that a name reaches, which may be the name of a stream of that
+/// entry (`name:stream`, `name::$INDEX_ALLOCATION`): no name of an entry holds a colon.
+#[cfg(windows)]
+fn stream_base(name: &OsStr) -> OsString {
+    let wide: Vec<u16> = name.encode_wide().collect();
+    let stream: Option<usize> = wide.iter().position(|&unit| unit == u16::from(b':'));
+    OsString::from_wide(&wide[..stream.unwrap_or(wide.len())])
 }
 
 /// Applies `..` components lexically, as Windows does in a relative or rooted link target: each one

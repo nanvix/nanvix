@@ -329,12 +329,15 @@ fn look_up<'a>(
     }
 }
 
-/// Lists the entries of an open directory: name, whether it is a directory, and size.
+/// Lists the entries of an open directory: name, whether it is a directory, and size, without the
+/// entries that the nodes named `nodes` hide: those that the names of the nodes reach, however the
+/// host lists them, such as an entry whose Windows short name names a node.
 ///
 /// The listing reads the directory that `dir` refers to, so renaming it or one of its ancestors
-/// cannot redirect the listing to another directory.
-pub(crate) fn read_dir(dir: &File) -> io::Result<Vec<(OsString, bool, u64)>> {
-    sys::read_dir(dir)
+/// cannot redirect the listing to another directory. The records of the entries tell their other
+/// names, so the listing needs no other query, which the host may deny once the directory is open.
+pub(crate) fn read_dir(dir: &File, nodes: &[OsString]) -> io::Result<Vec<(OsString, bool, u64)>> {
+    sys::read_dir(dir, |name| nodes.iter().any(|node| same_name(node, name)))
 }
 
 /// Returns the identifier of the host file that `file` refers to, which every handle of that file
@@ -342,14 +345,6 @@ pub(crate) fn read_dir(dir: &File) -> io::Result<Vec<(OsString, bool, u64)>> {
 pub(crate) fn file_id(file: &File) -> io::Result<HostFileId> {
     let (volume, file): (u64, u128) = sys::file_id(file)?;
     Ok(HostFileId::File { volume, file })
-}
-
-/// Returns the names under which `dir` lists the entries that the nodes named `nodes` hide: their
-/// own names, and the names under which the host lists the entries that they reach, if these differ,
-/// such as the long name of an entry that a node named with its Windows short name reaches.
-pub(crate) fn hidden_names(dir: &File, nodes: &[OsString]) -> Vec<OsString> {
-    let listed = nodes.iter().filter_map(|node| sys::listed_name(dir, node));
-    nodes.iter().cloned().chain(listed).collect()
 }
 
 //==================================================================================================
