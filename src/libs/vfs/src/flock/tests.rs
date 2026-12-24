@@ -5,6 +5,7 @@ use super::*;
 use crate::{
     fd::{
         set_current_process,
+        vfs_alloc_hostfs_with_id,
         vfs_close,
         vfs_dup,
         vfs_fork_clone,
@@ -216,6 +217,35 @@ fn unnamed_files_are_known_by_device_and_inode() {
         null,
         null_again,
     ] {
+        vfs_close(fd).expect("close descriptor");
+    }
+    PROCESSES.lock().remove(&pid);
+}
+
+/// Tests that the files of the host mounts are known by the identifiers that hostfsd reports for
+/// them, whatever names opened them, and that a host file that hostfsd could not identify has no
+/// key.
+#[test]
+fn host_files_are_known_by_host_identifier() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x4566);
+    set_current_process(pid);
+    let open_host = |remote_fd: i32, id: Option<HostFileId>| {
+        vfs_alloc_hostfs_with_id(remote_fd, false, None, id, O_RDWR).expect("open host file")
+    };
+    let id: HostFileId = HostFileId::File { volume: 1, file: 2 };
+    let file: c_int = open_host(7, Some(id));
+    let alias: c_int = open_host(8, Some(id));
+    let other: c_int = open_host(9, Some(HostFileId::File { volume: 2, file: 2 }));
+    let unidentified: c_int = open_host(10, None);
+
+    assert_eq!(key(file), FileKey::Host(id), "the file should be known by its identifier");
+    assert_eq!(key(alias), key(file), "the descriptions of the file should share its key");
+    assert_ne!(key(other), key(file), "a file of another volume should be another file");
+    let unknown: Result<LockTarget, Fat32Error> = lock_target(unidentified);
+    assert_eq!(unknown, Err(Fat32Error::NotSupported), "an unidentified file should have no key");
+    for fd in [file, alias, other, unidentified] {
         vfs_close(fd).expect("close descriptor");
     }
     PROCESSES.lock().remove(&pid);

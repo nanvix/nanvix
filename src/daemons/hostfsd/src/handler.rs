@@ -21,6 +21,7 @@ use crate::{
         NodeId,
     },
     sandbox::{
+        self,
         Final,
         Lookup,
         OpenOptions,
@@ -866,9 +867,10 @@ impl HostFsHandler {
         let execute_only: bool = flags & O_EXEC != 0;
         let mount: Option<MountId> = lookup.mount();
         let nodes: Vec<OsString> = self.nodes(lookup.node());
-        if lookup.synthetic().is_some() {
+        if let Some(node) = lookup.synthetic() {
             let entry: FdEntry = FdEntry::new(None, true, execute_only, None, self.access(None));
-            self.answer_open(entry.with_nodes(nodes), response);
+            let id: HostFileId = HostFileId::Synthetic(node.into());
+            self.answer_identified_open(entry.with_nodes(nodes), Some(id), response);
             return;
         }
 
@@ -912,12 +914,31 @@ impl HostFsHandler {
         self.answer_open(entry.with_nodes(nodes), response);
     }
 
-    /// Allocates a remote descriptor for `entry`, and answers an open with it.
+    /// Allocates a remote descriptor for `entry`, and answers an open with it and with the
+    /// identifier of the host file that it refers to.
+    ///
+    /// The open succeeds even if the host cannot identify the file, which then cannot be locked.
     fn answer_open(&mut self, entry: FdEntry, response: &mut [u8; Message::PAYLOAD_SIZE]) {
+        let id: Option<HostFileId> = entry.file.as_ref().and_then(|file| {
+            sandbox::file_id(file)
+                .inspect_err(|error| log::debug!("hostfsd: cannot identify an open file: {error}"))
+                .ok()
+        });
+        self.answer_identified_open(entry, id, response);
+    }
+
+    /// Allocates a remote descriptor for `entry`, and answers an open with it and with `id`, the
+    /// identifier of the file that it refers to, if known.
+    fn answer_identified_open(
+        &mut self,
+        entry: FdEntry,
+        id: Option<HostFileId>,
+        response: &mut [u8; Message::PAYLOAD_SIZE],
+    ) {
         let is_dir: u8 = u8::from(entry.is_dir);
         set_kind(response, SystemCallMessageKind::HostFsOpenResponse as u16);
         match self.fd_table.alloc(entry) {
-            Ok(fd) => OpenResponse { fd, is_dir }.encode(response),
+            Ok(fd) => OpenResponse { fd, is_dir, id }.encode(response),
             Err(_) => set_payload_data(response, &HOSTFS_ERR_IO.to_le_bytes()),
         }
     }
@@ -1951,9 +1972,10 @@ impl HostFsHandler {
         let execute_only: bool = flags & O_EXEC != 0;
         let mount: Option<MountId> = lookup.mount();
         let nodes: Vec<OsString> = self.nodes(lookup.node());
-        if lookup.synthetic().is_some() {
+        if let Some(node) = lookup.synthetic() {
             let entry: FdEntry = FdEntry::new(None, true, execute_only, None, self.access(None));
-            self.answer_open(entry.with_nodes(nodes), response);
+            let id: HostFileId = HostFileId::Synthetic(node.into());
+            self.answer_identified_open(entry.with_nodes(nodes), Some(id), response);
             return;
         }
 

@@ -220,6 +220,12 @@ pub(super) fn chown(file: &File, owner: Option<u32>, group: Option<u32>) -> io::
     Ok(())
 }
 
+/// Identifies the object that `file` refers to by its device and inode numbers.
+pub(super) fn file_id(file: &File) -> io::Result<(u64, u128)> {
+    let metadata: Metadata = file.metadata()?;
+    Ok((metadata.dev(), u128::from(metadata.ino())))
+}
+
 /// Lists an open directory through its `/proc/self/fd` entry, which reopens that directory.
 pub(super) fn read_dir(dir: &File) -> io::Result<Vec<(OsString, bool, u64)>> {
     let entries: fs::ReadDir = fs::read_dir(proc_path(dir))?;

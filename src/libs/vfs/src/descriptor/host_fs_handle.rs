@@ -8,6 +8,7 @@
 //==================================================================================================
 
 use ::alloc::string::String;
+use ::hostfs_api::HostFileId;
 
 //==================================================================================================
 // Structures
@@ -29,6 +30,8 @@ pub struct HostFsHandle {
     is_dir: bool,
     /// Absolute path used to open this handle (stored only for directories to support dirfd).
     path: Option<String>,
+    /// Identifier of the host file, if hostfsd could identify it.
+    id: Option<HostFileId>,
     /// Next directory entry index to return on the following `getdents` call.
     readdir_offset: u32,
 }
@@ -41,12 +44,14 @@ impl HostFsHandle {
     /// Creates a new HostFs handle with the given remote file descriptor.
     ///
     /// The `path` argument is only meaningful for directory handles (used by dirfd resolution).
-    /// Pass `None` for regular file handles to avoid unnecessary allocations.
-    pub fn new(remote_fd: i32, is_dir: bool, path: Option<String>) -> Self {
+    /// Pass `None` for regular file handles to avoid unnecessary allocations. `id` is the identifier
+    /// that hostfsd reports for the host file, if any.
+    pub fn new(remote_fd: i32, is_dir: bool, path: Option<String>, id: Option<HostFileId>) -> Self {
         Self {
             remote_fd,
             is_dir,
             path: if is_dir { path } else { None },
+            id,
             readdir_offset: 0,
         }
     }
@@ -64,6 +69,11 @@ impl HostFsHandle {
     /// Returns the path used to open this handle (only available for directories).
     pub fn path(&self) -> Option<&str> {
         self.path.as_deref()
+    }
+
+    /// Returns the identifier of the host file, if hostfsd could identify it.
+    pub fn id(&self) -> Option<HostFileId> {
+        self.id
     }
 
     /// Returns the current directory iteration cursor.

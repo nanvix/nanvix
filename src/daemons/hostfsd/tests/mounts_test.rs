@@ -216,6 +216,19 @@ fn statvfs_flags(handler: &mut HostFsHandler, path: &str) -> u32 {
     StatVfsFilesResponse::decode(&files).flags
 }
 
+/// Opens `path` for reading, closes it, and returns the identifier of its file that the open
+/// reported.
+fn open_id(handler: &mut HostFsHandler, path: &str) -> Option<HostFileId> {
+    let data: Option<Vec<u8>> =
+        long_msg::serialize_long_open_request(OP_ID, O_RDONLY, 0o644, path.as_bytes());
+    let response: [u8; Message::PAYLOAD_SIZE] =
+        long_request(handler, SystemCallMessageKind::HostFsOpenRequestPart, data);
+    let response: OpenResponse = OpenResponse::decode(&response);
+    assert!(response.fd > 0, "open {path:?}: {}", response.fd);
+    close(handler, response.fd);
+    response.id
+}
+
 /// Creates a temporary host directory that holds `files`, given as path and contents.
 fn host_directory(files: &[(&str, &[u8])]) -> TempDir {
     let dir: TempDir = TempDir::new().expect("create tempdir");
@@ -536,4 +549,23 @@ fn descriptors_keep_the_access_of_their_mount() {
     close(&mut handler, read_write);
     assert_eq!(fs::read(ro.path().join("file.txt")).expect("read ro"), b"ro");
     assert_eq!(fs::read(rw.path().join("file.txt")).expect("read rw"), b"rW");
+}
+
+/// The opens of a synthetic directory report its node, whatever path reaches it, and the opens of
+/// the files of the mounts report the files, so that the files of different mounts differ.
+#[test]
+fn opens_identify_synthetic_directories_and_files() {
+    let a: TempDir = host_directory(&[("file", b"a")]);
+    let b: TempDir = host_directory(&[("file", b"b")]);
+    let mut handler: HostFsHandler =
+        handler(&[("rw", a.path(), "/mnt/x/a"), ("rw", b.path(), "/mnt/x/b")]);
+
+    let synthetic: Option<HostFileId> = open_id(&mut handler, "x");
+    assert!(matches!(synthetic, Some(HostFileId::Synthetic(_))), "x should be synthetic");
+    assert_eq!(open_id(&mut handler, "x/a/.."), synthetic, "`..` should return to x");
+    assert_ne!(open_id(&mut handler, ""), synthetic, "the root should be another node");
+    let file: Option<HostFileId> = open_id(&mut handler, "x/a/file");
+    assert!(matches!(file, Some(HostFileId::File { .. })), "the file should be identified");
+    assert_eq!(open_id(&mut handler, "x/b/../a/file"), file, "another path to the file");
+    assert_ne!(open_id(&mut handler, "x/b/file"), file, "the file of b is another file");
 }

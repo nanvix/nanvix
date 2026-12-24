@@ -639,7 +639,7 @@ fn nt_path(full: &OsStr) -> Vec<u16> {
 }
 
 /// Identifies the object that `file` refers to by its volume and file identifier.
-pub(super) fn file_id(file: &File) -> io::Result<(u64, [u8; 16])> {
+pub(super) fn file_id(file: &File) -> io::Result<(u64, u128)> {
     let mut info: FILE_ID_INFO = FILE_ID_INFO {
         VolumeSerialNumber: 0,
         FileId: FILE_ID_128 {
@@ -658,7 +658,7 @@ pub(super) fn file_id(file: &File) -> io::Result<(u64, [u8; 16])> {
     if succeeded == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+    Ok((info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier)))
 }
 
 /// Lists an open directory through its handle.
