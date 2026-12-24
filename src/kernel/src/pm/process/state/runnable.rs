@@ -18,6 +18,7 @@ use crate::{
                 ProcessRefMut,
                 ProcessState,
                 RunningProcess,
+                ThreadStacks,
                 ZombieProcessTransition,
             },
             LifecycleTerminationCredit,
@@ -197,6 +198,22 @@ impl RunnableProcess {
     ///
     pub fn set_signals(&mut self, signals: SignalControl) {
         self.state.set_signals(signals);
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Installs the stacks of the threads of this process.
+    ///
+    /// Used by `fork()` to install the stacks of the thread of the freshly created child before it
+    /// is enqueued onto the ready list.
+    ///
+    /// # Parameters
+    ///
+    /// - `stacks`: The stacks to install.
+    ///
+    pub fn set_stacks(&mut self, stacks: ThreadStacks) {
+        *self.state.stacks_mut() = stacks;
     }
 
     ///

@@ -80,6 +80,7 @@ use crate::{
                 RunnableProcess,
                 RunningProcess,
                 SleepingProcess,
+                ThreadStacks,
                 ZombieProcess,
                 ZombieProcessTransition,
             },
@@ -121,7 +122,6 @@ use ::arch::{
 };
 use ::config::memory_layout::{
     USER_STACK_MIN_SIZE,
-    USER_STACK_SIZE,
     USER_STACK_TOP_RAW,
 };
 use ::no_fail::no_fail;
@@ -706,6 +706,12 @@ impl ProcessManager {
             // pending zombies on demand if the system-wide thread cap has been reached.
             let (tid, next_tid): (ThreadIdentifier, ThreadIdentifier) =
                 manager.try_next_tid_reaping(mm)?;
+            // Make room for the stack of the thread, whose pages are mapped on demand.
+            manager
+                .get_running_mut()
+                .state_mut()
+                .stacks_mut()
+                .try_reserve()?;
             let enable_interrupts: bool = manager.interrupt_capable;
             let (kernel_stack, context): (KernelStack, ContextInformation) =
                 Self::forge_user_context(
@@ -743,9 +749,16 @@ impl ProcessManager {
             // Commit the next thread identifier now that all fallible operations have succeeded.
             self.tm.commit_next_tid(next_tid);
 
-            // Add the new thread to the running process.
+            // Add the new thread to the running process, whose stacks now include the one of the
+            // thread.
             let tid: ThreadIdentifier = ready_thread.id();
-            self.get_running_mut().add_thread(ready_thread);
+            let process: &mut RunningProcess = self.get_running_mut();
+            process.state_mut().stacks_mut().insert(
+                tid,
+                thread_create_args.user_stack_base,
+                thread_create_args.user_stack_size,
+            );
+            process.add_thread(ready_thread);
 
             Ok(tid)
         }))
@@ -2105,6 +2118,16 @@ impl ProcessManager {
                 manager.try_next_tid_reaping(mm)?;
             manager.check_lifecycle_creation_injection()?;
 
+            // The thread of the child starts on the stack that it is given, and then resumes on its
+            // copy of the stack of the calling thread, so the child keeps the ranges of both
+            // stacks, and only them, as it has no other thread.
+            let stacks: ThreadStacks = manager.get_running().state().stacks().try_duplicate(
+                tid,
+                child_tid,
+                args.user_stack_base,
+                args.user_stack_size,
+            )?;
+
             // Clone the caller's address space.
             let mut vmem: Vmem = mm.new_vmem(manager.get_running().state().vmem())?;
 
@@ -2150,6 +2173,7 @@ impl ProcessManager {
             let mut process: RunnableProcess =
                 RunnableProcess::new_uncommitted(child_pid, pid, thread, vmem);
             process.set_signals(inherited_signals);
+            process.set_stacks(stacks);
 
             Ok((child_pid, next_pid, next_tid, PreparedProcess::new(process)))
         })?;
@@ -4667,8 +4691,10 @@ impl ProcessManager {
         }
 
         if unmapped != npages {
+            // The pages of a range that the process never touched are not mapped, as with a thread
+            // stack whose pages were mapped on demand, so this is no error of the kernel.
             let reason: &str = "pages are not mapped";
-            error!("{reason} (pid={pid:?}, vaddr={vaddr:?}, npages={npages}, unmapped={unmapped})");
+            debug!("{reason} (pid={pid:?}, vaddr={vaddr:?}, npages={npages}, unmapped={unmapped})");
             return Err(Error::new(ErrorCode::NoSuchEntry, reason));
         }
 
@@ -4999,8 +5025,8 @@ impl ProcessManager {
     /// # Description
     ///
     /// Handles a page fault that may be caused by user-space stack growth.
-    /// If the faulting address falls within the user stack region and the page is not present,
-    /// a new page is demand-allocated and mapped.
+    /// If the faulting address lies on a stack of the running process (see [`ThreadStacks`]) and
+    /// the page is not present, a new page is demand-allocated and mapped.
     ///
     /// # Parameters
     ///
@@ -5011,8 +5037,8 @@ impl ProcessManager {
     /// # Returns
     ///
     /// - `Ok(true)` if the fault was resolved by mapping a new stack page.
-    /// - `Ok(false)` if the fault address is not within the user stack region or the fault is not
-    ///   a page-not-present fault from user mode.
+    /// - `Ok(false)` if the fault address does not lie on a stack, or the fault is not a
+    ///   page-not-present fault from user mode.
     /// - `Err(...)` if page allocation failed.
     ///
     pub fn handle_stack_page_fault(
@@ -5032,9 +5058,10 @@ impl ProcessManager {
     ///
     /// # Description
     ///
-    /// Demand-allocates the page of the running process's main-thread user stack that contains
-    /// `addr`. This is the stack-growth policy shared by user stack page faults and signal-frame
-    /// construction: any page of the stack region may be allocated on demand, and nothing outside it.
+    /// Demand-allocates the page of a stack of the running process that contains `addr` (see
+    /// [`ThreadStacks`]). This is the stack-growth policy shared by user stack page faults and
+    /// signal-frame construction: any page of the stack region of the main thread, or of the stack
+    /// of a live thread, may be allocated on demand, and nothing else.
     ///
     /// # Parameters
     ///
@@ -5044,15 +5071,11 @@ impl ProcessManager {
     /// # Returns
     ///
     /// - `Ok(true)` if a new stack page was mapped.
-    /// - `Ok(false)` if `addr` is not within the user stack region.
+    /// - `Ok(false)` if `addr` does not lie on a stack.
     /// - `Err(...)` if page allocation failed.
     ///
     fn grow_user_stack(&mut self, mm: &mut VirtMemoryManager, addr: usize) -> Result<bool, Error> {
-        // Check if the address falls within the main-thread user stack region.
-        // The stack occupies [USER_STACK_TOP_RAW, USER_STACK_TOP_RAW + USER_STACK_SIZE).
-        const STACK_REGION_START: usize = USER_STACK_TOP_RAW;
-        const STACK_REGION_END: usize = STACK_REGION_START + USER_STACK_SIZE;
-        if !(STACK_REGION_START..STACK_REGION_END).contains(&addr) {
+        if !self.get_running().state().stacks().contains(addr) {
             return Ok(false);
         }
 

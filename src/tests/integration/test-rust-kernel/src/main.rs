@@ -39,6 +39,7 @@ mod rendezvous;
 mod signal_epoch;
 mod source_spoofing;
 mod thread_create_args;
+mod thread_stacks;
 mod timer_wait;
 mod tls;
 mod transfer_buffers;
@@ -67,6 +68,7 @@ const MODULES: &[Module] = &[
     ("signal_epoch", signal_epoch::run),
     ("recv_guarded", recv_guarded::run),
     ("demand_paging", demand_paging::run),
+    ("thread_stacks", thread_stacks::run),
     ("rendezvous", rendezvous::run),
     ("push_interrupt", push_interrupt::run),
     ("source_spoofing", source_spoofing::run),
