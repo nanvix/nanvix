@@ -14,6 +14,7 @@ homepage.workspace = true
 name = "test-rust-thread"
 
 [dependencies]
+arch = { workspace = true }
 nvx = { workspace = true }
 nvx-crt0 = { workspace = true, features = ["rust-main", "provides-allocator"] }
 sysalloc = { workspace = true }

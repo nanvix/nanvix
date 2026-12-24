@@ -20,6 +20,7 @@ mod nowait;
 mod once;
 mod rwlocks;
 mod scheduler;
+mod stacks;
 mod sync_reclaim;
 mod tda;
 mod thread_local;
@@ -35,6 +36,7 @@ pub fn run_all() -> Result<(), Error> {
     threads::run()?;
     identity::run()?;
     attributes::run()?;
+    stacks::run()?;
     mutexes::run()?;
     mutex_timedlock::run()?;
     mutex_holder_exit::run()?;
