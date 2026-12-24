@@ -32,7 +32,8 @@ use ::syslog::trace_syscall;
 /// buffer pointed to by `buffer` to the file referred to by the file descriptor `fd`. The number
 /// of bytes written may be less than `count` if, for example, there is insufficient space on the
 /// underlying physical medium, or the `RLIMIT_FSIZE` resource limit is encountered, or the call
-/// was interrupted by a signal handler after having written less than `count` bytes.
+/// was interrupted by a signal handler after having written less than `count` bytes. This is a
+/// cancellation point.
 ///
 /// # Parameters
 ///
@@ -64,6 +65,8 @@ use ::syslog::trace_syscall;
 #[trace_syscall]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: c_size_t) -> c_ssize_t {
+    crate::pthread::testcancel();
+
     // Check if buffer is invalid.
     if buffer.is_null() {
         ::syslog::warn!("write(): invalid buffer (fd={fd:?}, buffer={buffer:?}, count={count:?})");
@@ -83,7 +86,9 @@ pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: c_size_t
     // Attempt to write to file descriptor and check for errors. The buffer may hold uninitialized
     // bytes, such as the padding of a structure, so it is passed on as a raw pointer rather than as
     // a slice.
-    match unsafe { crate::unistd::syscall::write_raw(fd, buffer.cast::<u8>(), count as usize) } {
+    match crate::pthread::testcancel_if_interrupted(unsafe {
+        crate::unistd::syscall::write_raw(fd, buffer.cast::<u8>(), count as usize)
+    }) {
         Ok(bytes_written) => bytes_written as c_ssize_t,
         Err(error) => {
             ::syslog::warn!("write(): {error:?} (fd={fd:?}, buffer={:?}, count={count:?})", buffer);

@@ -63,6 +63,9 @@ pub unsafe extern "C" fn tmpfile() -> *mut FILE {
     /// Process-wide counter used to build unique temporary file names.
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
+    // The stdio functions are not cancellation points (see `cancellation`).
+    let _cancellation: crate::cancellation::CancellationDisabled = crate::cancellation::disable();
+
     // Template: "/tmp/tmpfXXXXXXXX\0" (8 hex digits).
     let mut name: [u8; 18] = *b"/tmp/tmpf00000000\0";
 

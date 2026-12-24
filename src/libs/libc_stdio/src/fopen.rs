@@ -63,6 +63,9 @@ pub unsafe extern "C" fn fopen(pathname: *const c_char, mode: *const c_char) -> 
         fn close(fd: c_int) -> c_int;
     }
 
+    // The stdio functions are not cancellation points (see `cancellation`).
+    let _cancellation: crate::cancellation::CancellationDisabled = crate::cancellation::disable();
+
     if pathname.is_null() || mode.is_null() {
         return core::ptr::null_mut();
     }

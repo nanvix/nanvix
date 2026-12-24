@@ -26,6 +26,7 @@ use ::sysapi::{
         c_char,
         c_int,
     },
+    pthread::PTHREAD_CANCEL_DISABLE,
     sys_stat::file_mode::{
         S_IRUSR,
         S_IWUSR,
@@ -50,7 +51,8 @@ const MAX_ATTEMPTS: u32 = 128;
 /// `0600`, and returns its file descriptor. The trailing `XXXXXX` of `template` is replaced in place
 /// with the characters used in the successful name. The file is created with `O_EXCL`, so it is
 /// guaranteed not to have existed beforehand. Additional `flag` bits are passed to `open()` together
-/// with `O_RDWR | O_CREAT | O_EXCL`.
+/// with `O_RDWR | O_CREAT | O_EXCL`. It is not a cancellation point: it calls `open()`, which is
+/// one, with cancellation disabled, and a pending request is acted upon at the next one instead.
 ///
 /// # Parameters
 ///
@@ -87,9 +89,13 @@ pub unsafe extern "C" fn mkostemp(template: *mut c_char, flag: c_int) -> c_int {
         // SAFETY: validate() confirmed the template is at least SUFFIX_LEN bytes long.
         unsafe { tmpname::randomize_suffix(template, len) };
 
+        let previous: Option<c_int> = set_cancel_state(PTHREAD_CANCEL_DISABLE);
         // SAFETY: template is a valid null-terminated path; flags and mode are valid.
         let fd: c_int =
             unsafe { open(template, flag | O_RDWR | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR) };
+        if let Some(previous) = previous {
+            let _state: Option<c_int> = set_cancel_state(previous);
+        }
         if fd >= 0 {
             return fd;
         }
@@ -106,4 +112,23 @@ pub unsafe extern "C" fn mkostemp(template: *mut c_char, flag: c_int) -> c_int {
 
     set_errno(EEXIST);
     -1
+}
+
+/// Sets the cancellation state of the calling thread, and returns the previous one, or `None` if it
+/// could not be set. It leaves `errno` alone.
+#[cfg(not(feature = "std"))]
+fn set_cancel_state(state: c_int) -> Option<c_int> {
+    unsafe extern "C" {
+        fn pthread_setcancelstate(state: c_int, oldstate: *mut c_int) -> c_int;
+    }
+    let mut previous: c_int = state;
+    // SAFETY: `previous` is a valid `c_int`.
+    (unsafe { pthread_setcancelstate(state, &mut previous) } == 0).then_some(previous)
+}
+
+/// Leaves the cancellation state of the calling thread alone: the host builds of the library, for
+/// its unit tests, have no cancellation.
+#[cfg(feature = "std")]
+fn set_cancel_state(_state: c_int) -> Option<c_int> {
+    None
 }

@@ -440,6 +440,8 @@ unsafe fn write_fd(fd: c_int, buf: *const u8, len: usize) -> isize {
             count: ::sysapi::sys_types::c_size_t,
         ) -> ::sysapi::sys_types::c_ssize_t;
     }
+    // The stdio functions are not cancellation points (see `cancellation`).
+    let _cancellation: crate::cancellation::CancellationDisabled = crate::cancellation::disable();
     // SAFETY: caller guarantees buf/len validity.
     unsafe {
         write(fd, buf.cast::<::sysapi::ffi::c_void>(), len as ::sysapi::sys_types::c_size_t)

@@ -6,9 +6,11 @@
 //==================================================================================================
 
 use crate::errno::__errno_location;
+use ::sys::error::Error;
 use ::sysapi::{
     ffi::c_int,
     sys_types::off_t,
+    unistd::lockf_command::F_LOCK,
 };
 use ::syslog::trace_libcall;
 
@@ -23,6 +25,8 @@ use ::syslog::trace_libcall;
 /// calling process that `fcntl()` sets. The section starts at the offset of `fd`, and it holds the
 /// `len` bytes from the offset on if `len` is positive, the `len` bytes before the offset if `len`
 /// is negative, or every byte to the end of the file, however far the file grows, if `len` is zero.
+/// With `F_LOCK`, this is a cancellation point: it checks for a cancellation request on entry, and
+/// again when a caught signal ended its wait for the lock.
 ///
 /// # Parameters
 ///
@@ -45,7 +49,17 @@ use ::syslog::trace_libcall;
 #[unsafe(no_mangle)]
 #[trace_libcall]
 pub unsafe extern "C" fn lockf(fd: c_int, cmd: c_int, len: off_t) -> c_int {
-    match crate::fcntl::lockf(fd, cmd, len) {
+    if cmd == F_LOCK {
+        crate::pthread::testcancel();
+    }
+    let result: Result<(), Error> = crate::fcntl::lockf(fd, cmd, len);
+    // Only `F_LOCK` waits, and is thus a cancellation point.
+    let result: Result<(), Error> = if cmd == F_LOCK {
+        crate::pthread::testcancel_if_interrupted(result)
+    } else {
+        result
+    };
+    match result {
         Ok(()) => 0,
         Err(error) => {
             // A locked section is an expected outcome of `F_TLOCK` and `F_TEST`, which must not

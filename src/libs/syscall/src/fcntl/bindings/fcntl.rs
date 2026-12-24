@@ -67,7 +67,9 @@ pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, args: ...) -> c_int {
 }
 
 /// Applies the record lock command `cmd` with the `struct flock` that `lock` points to, if any, to
-/// the file of descriptor `fd`, and returns what `fcntl()` returns.
+/// the file of descriptor `fd`, and returns what `fcntl()` returns. With `F_SETLKW`, this is a
+/// cancellation point: it checks for a cancellation request on entry, and again when a caught
+/// signal ended its wait for the lock, which the daemon then no longer grants.
 ///
 /// A caller initializes only the input fields of the structure, so they are read one by one, and
 /// only the outputs of `F_GETLK` are written back: the structure is never read as a whole.
@@ -77,6 +79,9 @@ pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, args: ...) -> c_int {
 /// `lock` must be null or point to a `struct flock` that is valid for writes, and whose `l_type`,
 /// `l_whence`, `l_start`, and `l_len` are initialized.
 unsafe fn record_lock(fd: c_int, cmd: c_int, lock: *mut flock) -> c_int {
+    if cmd == F_SETLKW {
+        crate::pthread::testcancel();
+    }
     let result: Result<(), Error> = if lock.is_null() {
         Err(Error::new(ErrorCode::BadAddress, "null struct flock"))
     } else {
@@ -91,6 +96,13 @@ unsafe fn record_lock(fd: c_int, cmd: c_int, lock: *mut flock) -> c_int {
             }
         };
         let result: Result<(), Error> = crate::fcntl::record_lock(fd, cmd, &mut request);
+        // Only `F_SETLKW` waits, and is thus a cancellation point: the other commands may fail with
+        // `EINTR` too, when a signal interrupts a request of theirs, but act upon no request.
+        let result: Result<(), Error> = if cmd == F_SETLKW {
+            crate::pthread::testcancel_if_interrupted(result)
+        } else {
+            result
+        };
         if result.is_ok() && cmd == F_GETLK {
             // POSIX leaves the request as it was but its type if no lock conflicts with it.
             // SAFETY: The caller guarantees that `*lock` is valid for writes.

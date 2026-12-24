@@ -542,7 +542,8 @@ pub unsafe fn aio_return(control: *mut aiocb) -> Result<c_ssize_t, Error> {
 /// [`ErrorCode::TryAgain`] once the timeout passed, with [`ErrorCode::Interrupted`] once the handler
 /// of a caught signal ran on the calling thread, and with [`ErrorCode::InvalidArgument`] if `nent`
 /// is negative, if `list` is null and `nent` is not zero, or if `timeout` is invalid. It takes no
-/// lock, so it is async-signal-safe.
+/// lock, so it is async-signal-safe. It is a cancellation point, which acts upon a request pending
+/// on entry, and whose wait the signal of a request that comes later interrupts.
 ///
 /// # Safety
 ///
@@ -553,11 +554,13 @@ pub unsafe fn aio_suspend(
     nent: c_int,
     timeout: *const timespec,
 ) -> Result<(), Error> {
+    // A handler may run on return from any kernel call, so take the epoch of the handlers that ran
+    // on this thread first, which the kernel reports from before its own return. Only then check
+    // for a cancellation request, whose signal thus interrupts the wait if it comes afterwards.
+    let epoch: u32 = __kcall_sigcheckpoint(None, None)?;
+    crate::pthread::testcancel();
     // SAFETY: the caller guarantees that `list` is null or points to `nent` entries.
     let entries: &[*const aiocb] = unsafe { entries(list, nent) }?;
-    // A handler may run on return from any kernel call, so take the epoch of the handlers that ran
-    // on this thread first, which the kernel reports from before its own return.
-    let epoch: u32 = __kcall_sigcheckpoint(None, None)?;
     let deadline: Option<SystemTime> = if timeout.is_null() {
         None
     } else {
@@ -792,16 +795,22 @@ pub unsafe fn lio_listio(
 /// Ends the requests on the descriptor `fd`, which `close()` is about to close: cancels the queued
 /// ones, and waits until the worker completed the one that it runs on the descriptor, if any, so
 /// that no request reaches the file that a later `open()` gives the same descriptor. The handlers
-/// of caught signals run meanwhile, but do not end the wait.
-pub(crate) fn end_requests(fd: c_int) {
+/// of caught signals run meanwhile, but do not end the wait, unless `cancellable` is set and the
+/// calling thread must act upon a cancellation request: it then fails with
+/// [`ErrorCode::Interrupted`], and the descriptor must stay open.
+pub(crate) fn end_requests(fd: c_int, cancellable: bool) -> Result<(), Error> {
     // TODO (#3883): end the requests that other threads queue on the descriptor while it closes.
     // Keep `close()` fast while no request is in progress.
     if IN_PROGRESS.load(Ordering::Acquire) == 0 {
-        return;
+        return Ok(());
     }
+    let canceled = || cancellable && crate::pthread::cancellation_pending();
     // Cancel again the requests that other threads queue meanwhile on the descriptor.
     while cancel(fd, ptr::null()).running {
         let left = || {
+            if canceled() {
+                return true;
+            }
             // `fork()` takes the lock of the requests.
             let _signal_mask: Option<SignalMaskGuard> = block_signals("end_requests");
             let requests: MutexGuard<'_, Requests> = REQUESTS.lock();
@@ -811,9 +820,13 @@ pub(crate) fn end_requests(fd: c_int) {
             ::syslog::warn!(
                 "end_requests(): failed to wait for request (fd={fd}, error={_error:?})"
             );
-            return;
+            return Ok(());
+        }
+        if canceled() {
+            return Err(Error::new(ErrorCode::Interrupted, "cancellation request pending"));
         }
     }
+    Ok(())
 }
 
 /// Ends the requests on the descriptor `newfd`, as [`end_requests()`] does, before `dup2()` or
@@ -844,8 +857,7 @@ pub(crate) fn end_requests_for_dup(oldfd: c_int, newfd: c_int) -> Result<(), Err
         ::syslog::warn!("end_requests_for_dup(): {reason} (newfd={newfd})");
         return Err(Error::new(ErrorCode::BadFile, reason));
     }
-    end_requests(newfd);
-    Ok(())
+    end_requests(newfd, false)
 }
 
 /// Waits until the worker ran every request in progress and exited. The kernel replaces the image of

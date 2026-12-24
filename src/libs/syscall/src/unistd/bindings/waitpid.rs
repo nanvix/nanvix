@@ -18,7 +18,7 @@ use ::syslog::trace_syscall;
 ///
 /// # Description
 ///
-/// Waits for a process to change state.
+/// Waits for a process to change state. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -71,6 +71,8 @@ pub unsafe extern "C" fn waitpid(pid: pid_t, status: *mut c_int, options: c_int)
         WUNTRACED,
     };
 
+    crate::pthread::testcancel();
+
     // Reject unknown option bits.
     if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
         // SAFETY: `__errno_location()` returns a valid pointer to the thread-local `errno`.
@@ -89,7 +91,7 @@ pub unsafe extern "C" fn waitpid(pid: pid_t, status: *mut c_int, options: c_int)
         WaitTarget::Any
     };
 
-    match ::proc::wait(target, options) {
+    match crate::pthread::testcancel_if_interrupted(::proc::wait(target, options)) {
         Ok(WaitOutcome::Reaped {
             child,
             status: raw_status,

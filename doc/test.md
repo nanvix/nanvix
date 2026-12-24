@@ -181,6 +181,15 @@ and another thread can cancel it while it sleeps: another helper thread then cal
 A timed wait on a condition variable, and one on an unnamed semaphore, act upon a request that
 interrupts the reacquisition of their lock once their deadline passed, while the main thread held
 the lock.
+The I/O functions that are cancellation points act upon a request pending on entry too, and so do
+`read()`, `readv()`, `poll()`, `select()`, `waitpid()`, `mq_receive()`, `mq_send()`,
+`aio_suspend()`, `close()` (of a descriptor that an asynchronous read keeps busy) and `fcntl()` with
+`F_SETLKW` (for a record lock that a child holds) upon a request that comes while the thread waits
+in them; the others, such as `lockf()` with `F_LOCK`, get arguments that they would reject at once.
+The stdio functions, `syslog()` and `mkostemp()` do not act upon a request: a thread with a request
+pending writes to a stream and flushes it, flushes every stream, logs a message to standard error
+and creates a scratch file, after which other threads can still flush every stream and close the
+log. Nor does `assert()`: a failed assertion aborts the process of a thread with a request pending.
 The `posix/test-c-sigqueue` suite checks `SIGQUEUE_MAX` and the realtime signals option, which
 `sysconf()` reports, and that a process that queues realtime signals to itself with `sigqueue()`
 takes them with `sigtimedwait()` lowest-numbered signal first, and the instances of a signal in
