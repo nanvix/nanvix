@@ -52,7 +52,6 @@ use ::elf::{
 use ::spin::{
     Lazy,
     Mutex,
-    MutexGuard,
     Once,
 };
 use ::sys::{
@@ -647,9 +646,7 @@ pub(crate) unsafe fn unlock_in_parent() {
 /// only read the libraries, so a library that one of them locked is consistent, and the threads do
 /// not exist in the child. No thread finishes the constructors that they were running either, so
 /// the child fails to open their libraries (see
-/// [`InitState::forget_other_threads()`](dynlib::InitState::forget_other_threads)), nor the calls
-/// to `dlclose()` that they were running, so the child restores the libraries of these calls as
-/// they were before the calls (see [`dlclose::restore_in_child()`]).
+/// [`InitState::forget_other_threads()`](dynlib::InitState::forget_other_threads)).
 ///
 /// # Safety
 ///
@@ -670,9 +667,7 @@ pub(crate) unsafe fn unlock_in_child() {
     let forking_tid: Option<i32> =
         Some(FORKING_TID.load(Ordering::Relaxed)).filter(|tid| *tid >= 0);
     let child_tid: Option<i32> = dlopen::current_tid().ok();
-    let registry: MutexGuard<'_, BTreeMap<DlHandle, Arc<Mutex<DynamicLibrary>>>> =
-        DYNAMIC_LIBRARY_REGISTRY.lock();
-    for library in registry.values() {
+    for library in DYNAMIC_LIBRARY_REGISTRY.lock().values() {
         // SAFETY: the threads that held the lock of the library, if any, do not exist in the child.
         unsafe { library.force_unlock() };
         library
@@ -680,7 +675,6 @@ pub(crate) unsafe fn unlock_in_child() {
             .init_state()
             .forget_other_threads(forking_tid, child_tid);
     }
-    dlclose::restore_in_child(&registry, forking_tid, child_tid);
 }
 
 //==================================================================================================
