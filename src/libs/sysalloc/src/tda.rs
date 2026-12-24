@@ -54,8 +54,19 @@ pub const TDA_CANCEL_TYPE_SIZE: usize = core::mem::size_of::<u32>();
 /// This value must match `sysapi::pthread::PTHREAD_CANCEL_DEFERRED`.
 const TDA_CANCEL_TYPE_DEFAULT: u32 = 0;
 
+/// Offset of the flag of the pending cancellation request within the TDA header, in bytes. Other
+/// threads set it through the address of the TDA, to request the cancellation of the thread.
+pub const TDA_CANCEL_PENDING_OFFSET: usize = TDA_CANCEL_TYPE_OFFSET + TDA_CANCEL_TYPE_SIZE;
+
+/// Size of the flag of the pending cancellation request in the TDA header, in bytes.
+pub const TDA_CANCEL_PENDING_SIZE: usize = core::mem::size_of::<u32>();
+
+/// Value of the flag of the pending cancellation request when no request is pending, as in a newly
+/// allocated thread data area.
+pub const TDA_CANCEL_NOT_PENDING: u32 = 0;
+
 /// Offset of the lowest address of the stack of the thread within the TDA header, in bytes.
-const TDA_STACK_LOW_OFFSET: usize = TDA_CANCEL_TYPE_OFFSET + TDA_CANCEL_TYPE_SIZE;
+const TDA_STACK_LOW_OFFSET: usize = TDA_CANCEL_PENDING_OFFSET + TDA_CANCEL_PENDING_SIZE;
 
 /// Offset of the address past the highest address of the stack of the thread within the TDA header,
 /// in bytes.
@@ -138,6 +149,10 @@ extern "C" {
 /// | Stack Bounds        | Lowest address of the stack of the thread, and the address past its
 /// |                     | highest one (see `is_on_own_stack()`), unaligned
 /// +---------------------+ <- tda_ptr + TDA_STACK_LOW_OFFSET
+/// |                     |
+/// | Cancellation        | u32 flag of the pending pthread cancellation request
+/// | Request             | Initialized to TDA_CANCEL_NOT_PENDING
+/// +---------------------+ <- tda_ptr + TDA_CANCEL_PENDING_OFFSET
 /// |                     |
 /// | Cancellation Type   | c_int slot for pthread cancellation type
 /// |                     | Initialized to PTHREAD_CANCEL_DEFERRED
@@ -262,6 +277,11 @@ pub fn alloc(stack_base: usize, stack_size: usize) -> Result<Option<*mut u8>, Er
         unsafe { tda_ptr.add(TDA_CANCEL_TYPE_OFFSET).cast::<u32>() };
     unsafe {
         *cancellation_type_ptr = TDA_CANCEL_TYPE_DEFAULT;
+    }
+
+    // No cancellation request is pending for the thread.
+    unsafe {
+        *tda_ptr.add(TDA_CANCEL_PENDING_OFFSET).cast::<u32>() = TDA_CANCEL_NOT_PENDING;
     }
 
     // Record the bounds of the stack of the thread.

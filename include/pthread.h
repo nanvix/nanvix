@@ -41,6 +41,7 @@ extern "C" {
 #define PTHREAD_CANCEL_DISABLE 1 /**< Thread cancellation is disabled. */
 #define PTHREAD_CANCEL_DEFERRED 0 /**< Thread cancellation is deferred. */
 #define PTHREAD_CANCEL_ASYNCHRONOUS 1 /**< Thread cancellation is asynchronous. */
+#define PTHREAD_CANCELED ((void *)-1) /**< Exit status of a canceled thread. */
 #define PTHREAD_PROCESS_PRIVATE 0 /**< Synchronization object is private to a process. */
 #define PTHREAD_PROCESS_SHARED 1 /**< Synchronization object is shared between processes. */
 
@@ -95,6 +96,16 @@ typedef struct {
         1, 0                                                                                       \
     }
 
+/** @brief Pushes a cancellation cleanup handler, in a scope that pthread_cleanup_pop() closes. */
+#define pthread_cleanup_push(routine, arg)                                                         \
+    {                                                                                              \
+        _pthread_cleanup_push((routine), (arg));
+
+/** @brief Pops the cleanup handler of pthread_cleanup_push(), and runs it if execute is not zero. */
+#define pthread_cleanup_pop(execute)                                                               \
+        _pthread_cleanup_pop(execute);                                                             \
+    }
+
 /*==================================================================================================
  * Threads
  *==================================================================================================*/
@@ -105,6 +116,7 @@ extern int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(
 extern int pthread_join(pthread_t thread, void **retval_ptr);
 extern int pthread_detach(pthread_t thread);
 extern int pthread_kill(pthread_t thread, int sig);
+extern int pthread_cancel(pthread_t thread);
 extern void pthread_exit(void *retval);
 extern pthread_t pthread_self(void);
 extern int pthread_equal(pthread_t thread1, pthread_t thread2);

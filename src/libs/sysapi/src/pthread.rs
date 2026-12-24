@@ -47,6 +47,10 @@ pub const PTHREAD_CANCEL_DEFERRED: c_int = 0;
 /// Indicates that thread cancellation requests may be acted upon at any time.
 pub const PTHREAD_CANCEL_ASYNCHRONOUS: c_int = 1;
 
+/// Exit status of a thread that a cancellation request ended, as `pthread_join()` reports it:
+/// `(void *)-1` in C.
+pub const PTHREAD_CANCELED: usize = !0;
+
 /// Indicates that a synchronization object is shared only within a process.
 pub const PTHREAD_PROCESS_PRIVATE: c_int = 0;
 

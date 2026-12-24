@@ -16,6 +16,7 @@ content_order = [
     "rust_constants",
     "rust_types",
     "raw:0",
+    "raw:1",
     "section:0",
     "section:1",
     "section:2",
@@ -81,6 +82,11 @@ path = "pthread::PTHREAD_CANCEL_ASYNCHRONOUS"
 comment = "Thread cancellation is asynchronous."
 
 [[rust_constants]]
+path = "pthread::PTHREAD_CANCELED"
+comment = "Exit status of a canceled thread."
+c_value = "((void *)-1)"
+
+[[rust_constants]]
 path = "pthread::PTHREAD_PROCESS_PRIVATE"
 comment = "Synchronization object is private to a process."
 
@@ -116,6 +122,19 @@ text = '''
         1, 0                                                                                       \
     }'''
 
+[[raw_sections]]
+c_only_reason = "C statement macros that open and close the lexical scope of a cleanup handler."
+text = '''
+/** @brief Pushes a cancellation cleanup handler, in a scope that pthread_cleanup_pop() closes. */
+#define pthread_cleanup_push(routine, arg)                                                         \
+    {                                                                                              \
+        _pthread_cleanup_push((routine), (arg));
+
+/** @brief Pops the cleanup handler of pthread_cleanup_push(), and runs it if execute is not zero. */
+#define pthread_cleanup_pop(execute)                                                               \
+        _pthread_cleanup_pop(execute);                                                             \
+    }'''
+
 [[sections]]
 title = "Threads"
 functions = [
@@ -125,6 +144,7 @@ functions = [
     "pthread_join",
     "pthread_detach",
     "pthread_kill",
+    "pthread_cancel",
     "pthread_exit",
     "pthread_self",
     "pthread_equal",
