@@ -17,6 +17,7 @@ use ::sys::{
     ipc::{
         Message,
         MessageReceiver,
+        RequestGuard,
         RequestToken,
     },
     pm::{
@@ -177,7 +178,7 @@ pub(crate) fn recv_response(token: &RequestToken) -> Result<Message, Error> {
 
 /// Attempts to receive the next matching response, preserving `EINTR` for explicit arbitration.
 pub(crate) fn recv_response_interruptible(token: &RequestToken) -> Result<Message, Error> {
-    recv_response_with(token, ::sys::kcall::ipc::__kcall_recv)
+    recv_response_with(token, |guard| ::sys::kcall::ipc::__kcall_recv_guarded(guard, None))
 }
 
 /// Checks the operation's epoch before each receive and atomically restores signals while waiting.
@@ -207,12 +208,12 @@ fn recv_response_restoring_signals(
     mut signal_mask: Option<SignalMaskGuard>,
     initial_epoch: &mut Option<u32>,
 ) -> Result<Message, Error> {
-    recv_response_with(token, || {
+    recv_response_with(token, |guard| {
         let signal_mask: SignalMaskGuard = match signal_mask.take() {
             Some(signal_mask) => signal_mask,
             None => SignalMaskGuard::block_all_since(initial_epoch)?,
         };
-        ::sys::kcall::ipc::__kcall_recv_restoring_signals(signal_mask.previous())
+        ::sys::kcall::ipc::__kcall_recv_guarded(guard, Some(signal_mask.previous()))
     })
 }
 
@@ -313,7 +314,7 @@ pub(crate) fn time_left(deadline: SystemTime) -> Result<Duration, Error> {
 /// Receives correlated responses with the selected waiting policy.
 fn recv_response_with(
     token: &RequestToken,
-    receive: impl FnMut() -> Result<Message, Error>,
+    receive: impl FnMut(RequestGuard) -> Result<Message, Error>,
 ) -> Result<Message, Error> {
     token.receive_response_with(
         receive,

@@ -200,7 +200,10 @@ the exact TID controls mailbox routing.
 Client receive helpers wait for the active request ID and expected daemon source. A response for
 another active request is placed in a bounded per-thread stash, while an inactive ID is logged and
 dropped as stale. This permits a signal handler to run a nested RPC without consuming the response
-that belongs to the interrupted call.
+that belongs to the interrupted call. The helpers wait with a guarded receive, which the kernel does
+not let wait while the stash holds a response for the request, so that a response that a handler
+stashes after the helper checked the stash, or while the kernel restarts a receive that a handler
+installed with `SA_RESTART` interrupted, ends the wait instead of being waited for.
 
 ### Single-Message RPC
 

@@ -14,6 +14,8 @@ use crate::{
         Message,
         PullArgs,
         PushArgs,
+        RecvArgs,
+        RequestGuard,
         RequestIdentifier,
         SignalMaskRestore,
         Timeout,
@@ -125,6 +127,49 @@ pub fn __kcall_recv_restoring_signals(mask: SigSet) -> Result<Message, Error> {
         Ok(message)
     } else {
         Err(Error::new(ErrorCode::try_from(result)?, "failed to receive with signal restoration"))
+    }
+}
+
+///
+/// # Description
+///
+/// Receives a message, unless the guard word of a request is nonzero, and restores the signal mask
+/// of the calling thread before waiting, if a mask is given, as [`__kcall_recv_restoring_signals`]
+/// does. The kernel reads the guard word before it waits, also when it restarts the receive after a
+/// handler installed with `SA_RESTART` interrupted it.
+///
+/// # Parameters
+///
+/// - `guard`: Guard of the request whose response the caller waits for.
+/// - `mask`: Signal mask to restore before waiting, if any.
+///
+/// # Returns
+///
+/// The received message, or an error.
+///
+/// # Errors
+///
+/// - [`ErrorCode::TryAgain`]: the guard word is nonzero, so the stash of the thread holds a response
+///   for the request. The kernel neither waits nor restores the signal mask then.
+/// - [`ErrorCode::Interrupted`]: a caught signal interrupted the wait.
+/// - [`ErrorCode::BadAddress`]: the guard word does not lie in mapped memory.
+///
+pub fn __kcall_recv_guarded(guard: RequestGuard, mask: Option<SigSet>) -> Result<Message, Error> {
+    let mut message: Message = Message::default();
+    let args: RecvArgs = RecvArgs {
+        message: address_argument(&mut message as *mut Message as usize)?,
+        guard: address_argument(guard.address())?,
+        signal_mask_restore: match mask {
+            Some(mask) => SignalMaskRestore::new(mask),
+            None => SignalMaskRestore::none(),
+        },
+    };
+    let args_raw: u32 = address_argument(&args as *const RecvArgs as usize)?;
+    let result: i64 = kcall1!(KcallNumber::RecvGuarded.into(), args_raw);
+    if result == 0 {
+        Ok(message)
+    } else {
+        Err(Error::new(ErrorCode::try_from(result)?, "failed to receive with a guard"))
     }
 }
 

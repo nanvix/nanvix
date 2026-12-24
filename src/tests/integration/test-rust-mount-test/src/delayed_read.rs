@@ -79,8 +79,11 @@ pub fn test() -> Result<(), Error> {
             panic!("delayed HostFS pull returned {pulled} bytes instead of an empty transfer");
         }
 
-        let response: Message =
-            token.receive_response_with(::sys::kcall::ipc::__kcall_recv, |_| {}, |_, _, _| {})?;
+        let response: Message = token.receive_response_with(
+            |guard| ::sys::kcall::ipc::__kcall_recv_guarded(guard, None),
+            |_| {},
+            |_, _, _| {},
+        )?;
         let status: i32 = response.status;
         if status != i32::from(ErrorCode::OperationTimedOut) {
             panic!("delayed HostFS read returned status {status}");
@@ -119,8 +122,11 @@ pub fn test() -> Result<(), Error> {
             panic!("invalid-fd read returned {pulled} bytes instead of an empty transfer");
         }
 
-        let response: Message =
-            token.receive_response_with(::sys::kcall::ipc::__kcall_recv, |_| {}, |_, _, _| {})?;
+        let response: Message = token.receive_response_with(
+            |guard| ::sys::kcall::ipc::__kcall_recv_guarded(guard, None),
+            |_| {},
+            |_, _, _| {},
+        )?;
         let status: i32 = response.status;
         if status != i32::from(ErrorCode::BadFile) {
             panic!("delayed invalid-fd read returned status {status}");

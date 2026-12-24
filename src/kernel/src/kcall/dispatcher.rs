@@ -180,6 +180,14 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
             Err(sleep_error) => handle_sleep_error(sleep_error, call),
         },
         // SAFETY: The calling thread is not the kernel and no resources are held.
+        KcallNumber::RecvGuarded => match unsafe { ipc::recv_guarded(tid, pid, arg0) } {
+            Ok(ipc::GuardedReceive::Received) => KcallResult::ok(),
+            // The caller set a response aside for the request that it waits for, which it takes
+            // instead of waiting.
+            Ok(ipc::GuardedReceive::Guarded) => KcallResult::Error(ErrorCode::TryAgain.into()),
+            Err(sleep_error) => handle_sleep_error(sleep_error, call),
+        },
+        // SAFETY: The calling thread is not the kernel and no resources are held.
         KcallNumber::Push => {
             let mut deadline: Option<SystemTime> = restart_deadline;
             match ipc::push(pid, tid, arg0, &mut deadline) {
@@ -402,6 +410,7 @@ const fn polls_ikc_messages(kcall: KcallNumber) -> bool {
         | KcallNumber::SigRestorer
         | KcallNumber::Alarm
         | KcallNumber::RecvRestoringSignals
+        | KcallNumber::RecvGuarded
         | KcallNumber::KillThread
         | KcallNumber::AddChildrenCpuTime
         | KcallNumber::TimerCreate

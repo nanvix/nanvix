@@ -19,13 +19,33 @@ use crate::{
 };
 use ::sys::{
     error::Error,
-    ipc::Message,
+    ipc::{
+        Message,
+        RecvArgs,
+    },
     pm::{
         ProcessIdentifier,
         SigSet,
         ThreadIdentifier,
     },
 };
+
+//==================================================================================================
+// Enumerations
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Outcome of a guarded receive (see [`recv_guarded`]).
+///
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardedReceive {
+    /// A message was received.
+    Received,
+    /// The guard word is nonzero, so the call returned without waiting.
+    Guarded,
+}
 
 //==================================================================================================
 // Standalone Functions
@@ -153,4 +173,63 @@ pub unsafe fn recv_restoring_signals(
             Err(SleepError::Generic(error))
         },
     }
+}
+
+///
+/// # Description
+///
+/// Receives a message, as [`recv`] does, unless the guard word that the arguments name is nonzero,
+/// and restores the signal mask that they name before waiting, if any, as
+/// [`recv_restoring_signals`] does. A client thread points the guard at the number of responses that
+/// it set aside for the request that it waits for. A signal handler can set a response aside after
+/// the thread checked, before the thread waits or while it waits, so the call reads the guard before
+/// it waits, and so does the restart of a call that a caught signal interrupted. Only the calling
+/// thread changes its guard word, from user space, so the word cannot change while the call waits:
+/// a handler that sets it interrupts the wait first.
+///
+/// # Parameters
+///
+/// - `tid`: Calling thread.
+/// - `pid`: Calling process.
+/// - `args_ptr`: User-space pointer to the [`RecvArgs`] descriptor.
+///
+/// # Returns
+///
+/// [`GuardedReceive::Received`] once a message was copied to user space, or
+/// [`GuardedReceive::Guarded`] if the guard word is nonzero, in which case the call neither waits nor
+/// restores the signal mask. On failure, a sleep error is returned instead.
+///
+/// # Safety
+///
+/// The requirements of [`recv`] apply. No process-manager reference may be held across this call.
+///
+pub unsafe fn recv_guarded(
+    tid: ThreadIdentifier,
+    pid: ProcessIdentifier,
+    args_ptr: u32,
+) -> Result<GuardedReceive, SleepError> {
+    let mut args: RecvArgs = RecvArgs::zeroed();
+    pm::copy_from_user(ProcessManager::get_mut(), pid, &mut args, args_ptr as *const RecvArgs)
+        .map_err(SleepError::Generic)?;
+    let mask: Option<SigSet> = args
+        .signal_mask_restore
+        .mask()
+        .map_err(SleepError::Generic)?;
+
+    if args.guard != 0 {
+        let mut guard: u32 = 0;
+        pm::copy_from_user(ProcessManager::get_mut(), pid, &mut guard, args.guard as *const u32)
+            .map_err(SleepError::Generic)?;
+        if guard != 0 {
+            trace!("guard is set (pid={pid:?}, tid={tid:?}, guard={guard})");
+            return Ok(GuardedReceive::Guarded);
+        }
+    }
+
+    let msg: usize = args.message as usize;
+    match mask {
+        Some(mask) => recv_restoring_signals(tid, pid, msg, mask),
+        None => recv(tid, pid, msg),
+    }?;
+    Ok(GuardedReceive::Received)
 }

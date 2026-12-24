@@ -20,6 +20,14 @@
 //! A stash overflow poisons every request active in that thread until the final token is released.
 //! Failing the complete response window prevents callers from silently continuing after one or
 //! more out-of-order responses have been lost.
+//!
+//! Each active request also has a guard word, which counts the responses stashed for it. The thread
+//! hands its address to a guarded receive, which the kernel does not let wait while the word is
+//! nonzero: a signal handler may stash the response of a request after the request checked the
+//! stash, before its receive waits or while it waits, as the kernel restarts an interrupted receive
+//! without returning to user space, and the receive must not then wait for a response that the stash
+//! holds. A stash overflow sets the words of the active requests, so that their receives return and
+//! fail instead of waiting for lost responses.
 
 //==================================================================================================
 // Imports
@@ -27,6 +35,7 @@
 
 use super::{
     super::Message,
+    guard::RequestGuard,
     identifier::RequestIdentifier,
     identifier_allocator::RequestIdentifierAllocator,
     response_disposition::ResponseDisposition,
@@ -50,6 +59,14 @@ use crate::{
 use ::alloc::collections::VecDeque;
 
 //==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Guard word of the active requests of a state whose stash overflowed, which their waits never
+/// clear: they fail once they try to take their responses.
+const POISONED_GUARD: u32 = u32::MAX;
+
+//==================================================================================================
 // Structures
 //==================================================================================================
 
@@ -63,6 +80,11 @@ pub(super) struct RequestState {
     active: [RequestIdentifier; MAX_ACTIVE_REQUESTS],
     /// Process expected to answer each corresponding entry in `active`.
     responders: [ProcessIdentifier; MAX_ACTIVE_REQUESTS],
+    /// Guard word of each corresponding entry in `active`: the number of responses that `stash`
+    /// holds for the request, or [`POISONED_GUARD`] once a stash overflow lost responses. A guarded
+    /// receive for the request does not wait while its word is nonzero, so the words must stay at
+    /// the same address while their requests are active.
+    guards: [u32; MAX_ACTIVE_REQUESTS],
     /// Responses received for active requests other than the one currently waiting.
     stash: VecDeque<Message>,
     /// Maximum number of messages retained in `stash`.
@@ -87,6 +109,7 @@ impl RequestState {
             allocator: RequestIdentifierAllocator::new(),
             active: [RequestIdentifier::NONE; MAX_ACTIVE_REQUESTS],
             responders: [ProcessIdentifier::KERNEL; MAX_ACTIVE_REQUESTS],
+            guards: [0; MAX_ACTIVE_REQUESTS],
             stash: VecDeque::new(),
             stash_capacity: RESPONSE_STASH_CAPACITY,
             overflowed: false,
@@ -199,7 +222,30 @@ impl RequestState {
             .ok_or_else(|| Error::new(ErrorCode::NoBufferSpace, "too many active IPC requests"))?;
         self.active[index] = identifier;
         self.responders[index] = responder;
+        self.guards[index] = 0;
         Ok(())
+    }
+
+    /// Returns the guard of an active request.
+    ///
+    /// # Parameters
+    ///
+    /// - `identifier`: Active request whose guard should be returned.
+    ///
+    /// # Returns
+    ///
+    /// The guard of the request, which stays valid while the request is active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorCode::InvalidArgument`] if `identifier` is not active.
+    pub(super) fn guard(&self, identifier: RequestIdentifier) -> Result<RequestGuard, Error> {
+        let index: usize = self
+            .active
+            .iter()
+            .position(|active| *active == identifier)
+            .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "IPC request is inactive"))?;
+        Ok(RequestGuard::new(&self.guards[index]))
     }
 
     /// Releases an identifier and removes responses stashed for it.
@@ -219,6 +265,7 @@ impl RequestState {
         if let Some(index) = self.active.iter().position(|active| *active == identifier) {
             self.active[index] = RequestIdentifier::NONE;
             self.responders[index] = ProcessIdentifier::KERNEL;
+            self.guards[index] = 0;
         }
         self.stash
             .retain(|message| RequestIdentifier::read_from(message) != identifier);
@@ -246,11 +293,17 @@ impl RequestState {
         if self.overflowed {
             return Err(Error::new(ErrorCode::NoBufferSpace, "IPC response stash overflowed"));
         }
-        let response: Option<usize> = self
+        let Some(position): Option<usize> = self
             .stash
             .iter()
-            .position(|message| RequestIdentifier::read_from(message) == identifier);
-        Ok(response.and_then(|index| self.stash.remove(index)))
+            .position(|message| RequestIdentifier::read_from(message) == identifier)
+        else {
+            return Ok(None);
+        };
+        if let Some(index) = self.active.iter().position(|active| *active == identifier) {
+            self.guards[index] = self.guards[index].saturating_sub(1);
+        }
+        Ok(self.stash.remove(position))
     }
 
     /// Stashes a response when it belongs to an active request and came from its responder.
@@ -284,9 +337,17 @@ impl RequestState {
         if self.stash.len() >= self.stash_capacity || self.stash.len() == self.stash.capacity() {
             self.stash.clear();
             self.overflowed = true;
+            // Make the receives of the active requests return, so that their waits fail when they
+            // try to take their responses.
+            for (active, guard) in self.active.iter().zip(self.guards.iter_mut()) {
+                if *active != RequestIdentifier::NONE {
+                    *guard = POISONED_GUARD;
+                }
+            }
             return Err(Error::new(ErrorCode::NoBufferSpace, "IPC response stash overflowed"));
         }
         self.stash.push_back(message);
+        self.guards[index] = self.guards[index].saturating_add(1);
         Ok(true)
     }
 

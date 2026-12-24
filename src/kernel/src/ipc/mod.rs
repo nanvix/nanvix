@@ -27,6 +27,8 @@ pub use push::push;
 pub(crate) use recv::recv_with;
 pub use recv::{
     recv,
+    recv_guarded,
     recv_restoring_signals,
+    GuardedReceive,
 };
 pub use send::send;

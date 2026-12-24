@@ -13,7 +13,9 @@
  * promptly, without losing the data that arrives afterwards, nor writing into the buffer of the
  * interrupted call. A recv() with MSG_WAITALL that got some bytes must return them, and one whose
  * buffer takes several transfers must fill it. With SA_RESTART, accept(), send() and recv() must
- * go on waiting. The final fork() detects a response left in the mailbox of the caller.
+ * go on waiting, also after a handler that let an accept() or a recv() complete and then called
+ * networkd again, which received the response of the interrupted call before its own. The final
+ * fork() detects a response left in the mailbox of the caller.
  */
 
 #include <arpa/inet.h>
@@ -62,10 +64,25 @@
 // Time within which the handler of a signal must run.
 #define HANDLER_TIMEOUT_MS 5000
 
+// Time that a handler that lets the interrupted call complete gives networkd to answer that call,
+// before the handler calls networkd again.
+#define NESTED_DELAY_MS 500
+
+// Byte that a handler sends to the socket on which the main thread waits in recv().
+#define NESTED_BYTE 0x5a
+
 static pthread_t main_thread;
 // Number of signals whose handler ran. It is a lock-free atomic, which a handler may update, so
 // that the interrupter can wait for the handler.
 static atomic_int signals;
+
+// Listener on whose port a handler connects, and socket that the handler connected, or -1. Socket
+// from which a handler sends, and whether the send succeeded.
+static int nested_listener = -1;
+static int nested_port = 0;
+static volatile sig_atomic_t nested_client = -1;
+static int nested_peer = -1;
+static volatile sig_atomic_t nested_sent = 0;
 
 // Thread that signals the main thread while it waits in a call.
 struct interrupter {
@@ -183,6 +200,58 @@ static int new_listener(int backlog, int *port)
     assert(getsockname(listener, (struct sockaddr *)&address, &length) == 0);
     *port = ntohs(address.sin_port);
     return (listener);
+}
+
+// Gives networkd time to answer the call that the signal interrupted, and then calls networkd
+// again, on the socket `sockfd`: this call receives the response of the interrupted call before
+// its own, which the restarted call must still return.
+static void call_networkd_after_delay(int sockfd)
+{
+    sleep_ms(NESTED_DELAY_MS);
+    struct sockaddr_in address;
+    socklen_t length = sizeof(address);
+    (void)getsockname(sockfd, (struct sockaddr *)&address, &length);
+}
+
+// Connects to the listener on which the main thread waits in accept(), and then calls networkd
+// again.
+static void handle_signal_connect(int signum)
+{
+    (void)signum;
+    int saved_errno = errno;
+    int client = socket(AF_INET, SOCK_STREAM, 0);
+    if ((client >= 0) && (connect_to(client, nested_port) != 0)) {
+        (void)close(client);
+        client = -1;
+    }
+    nested_client = client;
+    call_networkd_after_delay(nested_listener);
+    atomic_fetch_add(&signals, 1);
+    errno = saved_errno;
+}
+
+// Sends a byte to the socket on which the main thread waits in recv(), and then calls networkd
+// again.
+static void handle_signal_send(int signum)
+{
+    (void)signum;
+    int saved_errno = errno;
+    const unsigned char value = NESTED_BYTE;
+    nested_sent = (send(nested_peer, &value, sizeof(value), 0) == sizeof(value));
+    call_networkd_after_delay(nested_peer);
+    atomic_fetch_add(&signals, 1);
+    errno = saved_errno;
+}
+
+// Installs `handler` for SIGUSR1 with SA_RESTART.
+static void install_nested_handler(void (*handler)(int))
+{
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = handler;
+    action.sa_flags = SA_RESTART;
+    assert(sigemptyset(&action.sa_mask) == 0);
+    assert(sigaction(SIGUSR1, &action, NULL) == 0);
 }
 
 // Signals the main thread, and waits until its handler ran, so that the next signal does not merge
@@ -712,6 +781,49 @@ static void test_recv_waitall_bulk(void)
     assert(close(sockets[1]) == 0);
 }
 
+// With SA_RESTART, accept() goes on waiting after a handler that connected to its listener and then
+// called networkd again, and returns the connection of the handler.
+static void test_accept_restarted_nested_rpc(void)
+{
+    install_nested_handler(handle_signal_connect);
+    nested_listener = new_listener(4, &nested_port);
+    nested_client = -1;
+
+    struct interrupter interrupter;
+    start_interrupter(&interrupter, 0);
+    int accepted = accept(nested_listener, NULL, NULL);
+    stop_interrupter(&interrupter);
+    assert(accepted >= 0);
+    assert(signals == 1);
+    assert(nested_client >= 0);
+    assert(close(accepted) == 0);
+    assert(close(nested_client) == 0);
+    assert(close(nested_listener) == 0);
+}
+
+// With SA_RESTART, recv() goes on waiting after a handler that sent a byte to its socket and then
+// called networkd again, and returns that byte.
+static void test_recv_restarted_nested_rpc(void)
+{
+    install_nested_handler(handle_signal_send);
+    int sockets[2];
+    new_stream_pair(sockets);
+    nested_peer = sockets[1];
+    nested_sent = 0;
+
+    struct interrupter interrupter;
+    start_interrupter(&interrupter, 0);
+    unsigned char value = 0;
+    ssize_t count = recv(sockets[0], &value, sizeof(value), 0);
+    stop_interrupter(&interrupter);
+    assert(count == sizeof(value));
+    assert(value == NESTED_BYTE);
+    assert(signals == 1);
+    assert(nested_sent);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+}
+
 int main(void)
 {
     main_thread = pthread_self();
@@ -749,6 +861,10 @@ int main(void)
     test_recv_waitall(1);
     alarm(WATCHDOG_SECONDS);
     test_recv_waitall_bulk();
+    alarm(WATCHDOG_SECONDS);
+    test_accept_restarted_nested_rpc();
+    alarm(WATCHDOG_SECONDS);
+    test_recv_restarted_nested_rpc();
     alarm(0);
 
     // A response left in the mailbox of the caller makes fork() fail.
