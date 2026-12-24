@@ -460,6 +460,18 @@ fn once_guard_addr() -> MutexAddress {
     MutexAddress::from(::core::ptr::addr_of!(ONCE_GUARD_MUTEX) as usize)
 }
 
+/// Acquires the once-guard mutex. The wait goes on when a caught signal, such as the one that
+/// carries cancellation requests, interrupts it: `pthread_once()` must not fail with `EINTR`, and
+/// is not a cancellation point, and the rollback of a canceled initialization must not be lost.
+fn once_guard_lock(guard_addr: MutexAddress) -> Result<(), Error> {
+    loop {
+        match __kcall_lock_mutex(guard_addr, None) {
+            Err(error) if error.code == ErrorCode::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 /// Releases the once-guard mutex.
 ///
 /// On failure this logs and returns the kernel error number so the caller can surface it instead
@@ -514,23 +526,26 @@ fn once_owner_of(control: usize) -> Option<i32> {
 /// In-flight guard for the `init_routine` call.
 ///
 /// While `init_routine` runs, the control word is `ONCE_IN_PROGRESS` and this guard owns the
-/// pending transition.  The in-flight init can end in one of two ways:
+/// pending transition.  The in-flight init can end in one of three ways:
 ///
 /// - **Normal completion.**  `pthread_once()` calls [`OnceGuard::finish()`], which re-acquires the
 ///   once-guard and, in one critical section, publishes `ONCE_DONE` and releases ownership.  This
 ///   is the only fallible finalization step, and its result is propagated to the caller so a kernel
 ///   mutex failure surfaces as an error number instead of a bogus success.
-/// - **Unwind / cancellation.**  If `init_routine` does not return normally, `finish()` never runs
-///   and the guard is still *armed*; its [`Drop`] then rolls the control word back to
-///   `ONCE_NEVER_RUN` and releases ownership, honoring the POSIX contract that a canceled
+/// - **Cancellation.**  A canceled `init_routine` does not unwind: the thread runs its cleanup
+///   handlers and exits.  `pthread_once()` pushes [`roll_back_canceled()`] as a cleanup handler
+///   while `init_routine` runs, which calls [`OnceGuard::roll_back()`] to roll the control word
+///   back to `ONCE_NEVER_RUN` and release ownership, honoring the POSIX contract that a canceled
 ///   `init_routine` leaves the control "as if `pthread_once()` was never called".
+/// - **Unwind.**  If `init_routine` unwinds, `finish()` never runs and the guard is still *armed*;
+///   its [`Drop`] then rolls the control word back as well.
 ///
-/// `Drop` is a best-effort fallback only: it cannot return a value, so it logs kernel errors
-/// instead of propagating them.  The unwind path is effectively dead code today (release builds
-/// compile with `panic = "abort"`, `init_routine` is `extern "C"` so a panic across it is UB rather
-/// than a clean unwind, and Nanvix has no `pthread_cancel`), but is retained so the contract is
-/// honored automatically if any of those change.  Re-acquiring the guard in either path is safe
-/// because the lock is *not* held while `init_routine` runs.
+/// The rollback is best-effort: it cannot return a value, so it logs kernel errors instead of
+/// propagating them.  The unwind path is effectively dead code today (release builds compile with
+/// `panic = "abort"`, and `init_routine` is `extern "C"` so a panic across it is UB rather than a
+/// clean unwind), but is retained so the contract is honored automatically if any of those change.
+/// Re-acquiring the guard in any path is safe because the lock is *not* held while `init_routine`
+/// runs.
 struct OnceGuard {
     guard_addr: MutexAddress,
     state_ptr: *mut c_int,
@@ -555,7 +570,7 @@ impl OnceGuard {
         // Re-acquire the guard *before* disarming.  If this fails, `self` is still armed, so the
         // `drop` that runs as it unwinds attempts the rollback rather than silently leaving the
         // control word stuck at `ONCE_IN_PROGRESS` with a leaked owner-table entry.
-        __kcall_lock_mutex(self.guard_addr, None).map_err(|error| {
+        once_guard_lock(self.guard_addr).map_err(|error| {
             ::syslog::warn!(
                 "pthread_once(): failed to acquire once guard while publishing ONCE_DONE \
                  ({error:?})"
@@ -571,24 +586,23 @@ impl OnceGuard {
         self.armed = false;
         once_guard_unlock(self.guard_addr)
     }
-}
 
-impl ::core::ops::Drop for OnceGuard {
-    fn drop(&mut self) {
-        // Best-effort fallback for the unwind/cancellation path only.  If `finish()` already ran
-        // (normal completion) the guard is disarmed and there is nothing to do.  Otherwise
-        // `init_routine` did not return normally, so roll the control word back to `ONCE_NEVER_RUN`
-        // and release ownership, leaving the control "as if `pthread_once()` was never called".
+    /// Rolls the control word back to `ONCE_NEVER_RUN` and releases ownership, leaving the control
+    /// "as if `pthread_once()` was never called", unless the guard is disarmed: `finish()` ran
+    /// (normal completion), or the control word was rolled back already. The guard is disarmed only
+    /// once the once-guard is held, as `finish()` does.
+    fn roll_back(&mut self) {
         if !self.armed {
             return;
         }
 
-        if let Err(error) = __kcall_lock_mutex(self.guard_addr, None) {
+        if let Err(error) = once_guard_lock(self.guard_addr) {
             ::syslog::warn!(
                 "pthread_once(): failed to acquire once guard while rolling back init ({error:?})"
             );
             return;
         }
+        self.armed = false;
         // SAFETY: the guard is held, granting exclusive access to the state word.
         // Use the raw-pointer accessor without constructing an aliased Rust reference.
         unsafe {
@@ -601,6 +615,21 @@ impl ::core::ops::Drop for OnceGuard {
             );
         }
     }
+}
+
+impl ::core::ops::Drop for OnceGuard {
+    fn drop(&mut self) {
+        // Best-effort fallback for the unwind path only.
+        self.roll_back();
+    }
+}
+
+/// Cleanup handler that `pthread_once()` pushes while `init_routine` runs, with its [`OnceGuard`]
+/// as argument: a canceled `init_routine` does not unwind, so the guard is not dropped, and this
+/// handler rolls the control word back instead.
+extern "C" fn roll_back_canceled(guard: *mut c_void) {
+    // SAFETY: `pthread_once()` pops the handler before its guard goes out of scope.
+    unsafe { &mut *guard.cast::<OnceGuard>() }.roll_back();
 }
 
 ///
@@ -673,7 +702,7 @@ pub unsafe extern "C" fn pthread_once(
 
     loop {
         // Serialize all state-word transitions behind the process-global guard.
-        if let Err(error) = __kcall_lock_mutex(guard_addr, None) {
+        if let Err(error) = once_guard_lock(guard_addr) {
             ::syslog::warn!("pthread_once(): failed to acquire once guard ({error:?})");
             return error.code.get();
         }
@@ -747,16 +776,19 @@ pub unsafe extern "C" fn pthread_once(
         // Run the initializer OUTSIDE the guard so that (a) `pthread_once()` on unrelated
         // controls can proceed and (b) a recursive self-call can acquire the guard, observe our
         // ownership, and return.  While `init_routine` is in flight the guard is armed, so it
-        // reverts the state word if `init_routine` unwinds.
-        let guard = OnceGuard {
+        // reverts the state word if `init_routine` unwinds, or if it is canceled, through the
+        // cleanup handler that is pushed meanwhile.
+        let mut guard = OnceGuard {
             guard_addr,
             state_ptr,
             control_key,
             armed: true,
         };
+        pthread::pthread_cleanup_push(Some(roll_back_canceled), (&raw mut guard).cast::<c_void>());
         // SAFETY: `init_fn` is a valid `extern "C" fn()` per the POSIX contract; the caller is
         // responsible for ensuring it does not violate Rust's aliasing rules on shared state.
         unsafe { init_fn() };
+        pthread::pthread_cleanup_pop(false);
 
         // Normal completion: publish `ONCE_DONE` and release ownership explicitly so a kernel mutex
         // failure is propagated to the caller instead of being swallowed by `drop` (which cannot

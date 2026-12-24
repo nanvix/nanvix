@@ -26,8 +26,9 @@ use ::syslog::trace_libcall;
 ///
 /// # Description
 ///
-/// Waits on a condition variable with a timeout. A caught signal wakes the caller up spuriously,
-/// with the mutex held.
+/// Waits on a condition variable with a timeout. This is a cancellation point: a canceled caller
+/// holds the mutex again when it runs its cleanup handlers, and passes on a signal of `cond` that
+/// it may have consumed. A caught signal wakes the caller up spuriously, with the mutex held.
 ///
 /// # Parameters
 ///
@@ -55,6 +56,8 @@ pub unsafe extern "C" fn pthread_cond_timedwait(
     mutex: *mut pthread_mutex_t,
     abstime: *const timespec,
 ) -> c_int {
+    crate::pthread::testcancel();
+
     // Check if `cond` is not valid.
     if cond.is_null() {
         ::syslog::warn!("pthread_cond_timedwait(): invalid condition variable pointer");
@@ -89,7 +92,10 @@ pub unsafe extern "C" fn pthread_cond_timedwait(
             },
         };
 
-    match crate::pthread::pthread_cond_timedwait(&*cond, &*mutex, Some(timeout)) {
+    match crate::pthread::testcancel_after_cond_wait(
+        crate::pthread::pthread_cond_timedwait(&*cond, &*mutex, Some(timeout)),
+        &*cond,
+    ) {
         // POSIX forbids `EINTR`: the kernel took the mutex back, as on a spurious wakeup.
         Err(error) if error.code == ErrorCode::Interrupted => 0,
         Ok(()) => 0,

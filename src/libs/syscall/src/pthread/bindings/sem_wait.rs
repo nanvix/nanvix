@@ -24,7 +24,7 @@ use ::syslog::trace_libcall;
 /// # Description
 ///
 /// Locks the semaphore referred to by `sem`, blocking the calling thread until its value becomes
-/// positive and then decrementing it.
+/// positive and then decrementing it. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -47,6 +47,8 @@ use ::syslog::trace_libcall;
 #[unsafe(no_mangle)]
 #[trace_libcall]
 pub unsafe extern "C" fn sem_wait(sem: *mut sem_t) -> c_int {
+    crate::pthread::testcancel();
+
     // Check if `sem` is not valid.
     if sem.is_null() {
         ::syslog::warn!("sem_wait(): invalid semaphore pointer");
@@ -59,7 +61,7 @@ pub unsafe extern "C" fn sem_wait(sem: *mut sem_t) -> c_int {
     } else {
         crate::pthread::sem_wait(&mut *sem)
     };
-    match result {
+    match crate::pthread::testcancel_if_interrupted(result) {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!("sem_wait(): {error:?}");

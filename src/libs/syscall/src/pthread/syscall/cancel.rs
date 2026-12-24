@@ -18,6 +18,12 @@
 //! point. The functions that POSIX forbids to fail with `EINTR`, such as `pthread_mutex_lock()`, wait
 //! again once the signal is handled.
 //!
+//! A cancellation point checks for a request on entry, and again when a signal ended its wait with
+//! `EINTR` (see [`testcancel_if_interrupted()`]). The signal of a request that comes between the
+//! check on entry and the start of the wait is handled before the wait starts, so it does not end
+//! the wait: the thread acts upon that request only once the wait ended for another reason, at its
+//! next cancellation point.
+//!
 
 //==================================================================================================
 // Imports
@@ -60,7 +66,10 @@ use ::sysapi::{
         PTHREAD_CANCEL_ENABLE,
     },
     signal::SIGCANCEL,
-    sys_types::pthread_t,
+    sys_types::{
+        pthread_cond_t,
+        pthread_t,
+    },
 };
 
 //==================================================================================================
@@ -113,8 +122,7 @@ static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 ///
 /// # Errors
 ///
-/// - [`ErrorCode::NoSuchProcess`]: No thread that `pthread_create()` created has the identifier
-///   `thread`, which does not identify the calling thread either.
+/// - [`ErrorCode::NoSuchProcess`]: No thread with the identifier `thread` exists.
 /// - [`ErrorCode::InvalidSysCall`]: The calling thread, which `thread` identifies, has no thread
 ///   data area.
 /// - Any error of the kernel calls that install the handler of [`SIGCANCEL`] and send it.
@@ -187,8 +195,24 @@ pub(super) unsafe fn request(tda: *mut u8) -> bool {
 /// cancellation enabled. This is the check of a cancellation point.
 ///
 pub fn testcancel() {
+    if must_act() {
+        act();
+    }
+}
+
+///
+/// # Description
+///
+/// Tells whether a cancellation request is pending for the calling thread, which has cancellation
+/// enabled, so that a cancellation point acts upon it.
+///
+/// # Return Value
+///
+/// `true` if a cancellation point acts upon a request, or `false` otherwise.
+///
+fn must_act() -> bool {
     if !REQUESTED.load(Ordering::SeqCst) || !super::has_thread_data_area() {
-        return;
+        return false;
     }
     // SAFETY: the calling thread has a thread data area.
     let (pending, state): (u32, u32) = unsafe {
@@ -197,9 +221,66 @@ pub fn testcancel() {
             arch::read_tda_u32(TDA_CANCEL_STATE_OFFSET as u32),
         )
     };
-    if pending == PENDING && state == ENABLED {
+    pending == PENDING && state == ENABLED
+}
+
+///
+/// # Description
+///
+/// Checks the result of a cancellation point. If a signal interrupted the call, the signal may be
+/// the one that carries a cancellation request, which the calling thread then acts upon.
+///
+/// # Parameters
+///
+/// - `result`: Result of the call.
+///
+/// # Return Value
+///
+/// `result`, unless the calling thread acts upon a cancellation request.
+///
+pub fn testcancel_if_interrupted<T>(result: Result<T, Error>) -> Result<T, Error> {
+    if result
+        .as_ref()
+        .is_err_and(|error| error.code == ErrorCode::Interrupted)
+    {
+        testcancel();
+    }
+    result
+}
+
+///
+/// # Description
+///
+/// Checks the result of a wait on the condition variable `cond`, as [`testcancel_if_interrupted()`]
+/// does, but signals `cond` before the calling thread acts upon a cancellation request: a signal of
+/// `cond` may have ended the wait before the signal of the request interrupted the reacquisition of
+/// the mutex, and a canceled waiter must not consume a signal that another waiter could get. If the
+/// wait consumed none, another waiter at worst wakes up spuriously.
+///
+/// # Parameters
+///
+/// - `result`: Result of the wait.
+/// - `cond`: Condition variable of the wait.
+///
+/// # Return Value
+///
+/// `result`, unless the calling thread acts upon a cancellation request.
+///
+pub fn testcancel_after_cond_wait(
+    result: Result<(), Error>,
+    cond: &pthread_cond_t,
+) -> Result<(), Error> {
+    if result
+        .as_ref()
+        .is_err_and(|error| error.code == ErrorCode::Interrupted)
+        && must_act()
+    {
+        if let Err(_error) = super::pthread_cond_signal(cond) {
+            ::syslog::warn!("testcancel_after_cond_wait(): failed to signal ({_error:?})");
+        }
         act();
     }
+    result
 }
 
 ///
