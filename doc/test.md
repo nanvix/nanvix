@@ -142,8 +142,18 @@ interrupts its sleep, and acts upon the request once it enables cancellation aga
 returns with a request pending exits with the status that it returns, as its destructors act upon
 no request.
 `pthread_cancel()` fails with `ESRCH` for an unknown thread and leaves the exit status of a finished
-thread alone, and the child of `fork()` does not inherit the request pending for the thread that
-forked.
+thread alone, the child of `fork()` does not inherit the request pending for the thread that forked,
+and another thread can cancel the main thread.
+The waits of the threads library, the sleep functions and `sigsuspend()` act upon a request pending
+on entry, and upon a request that comes while the thread waits in them: `pthread_join()`,
+`pthread_cond_wait()`, `pthread_cond_timedwait()`, `sem_wait()`, `sem_timedwait()`, `nanosleep()`,
+`clock_nanosleep()`, `sleep()`, `usleep()` and `sigsuspend()`. A thread canceled in a condition wait
+holds the mutex again in its cleanup handlers, and a thread canceled in `pthread_join()` leaves its
+target joinable. Of two waiters of a condition variable, the one that a signal of it woke up and a
+request then interrupts while it waits for the mutex passes the signal on to the other, and of two
+waiters of an unnamed semaphore, the one that a post woke up and a request then interrupts takes the
+semaphore, so that the post is not lost. An initialization of `pthread_once()` that a request ends
+runs again at the next call.
 The `posix/test-c-thread` suite checks that a thread gets a guard area below its stack of the guard
 size of its attributes, rounded up to whole pages, without taking space from the stack, and none
 with the default attributes or with attributes that provide a stack. Child processes then access

@@ -52,6 +52,8 @@ cfg_if::cfg_if! {
         pub use syscall::pthread_setspecific;
         pub use syscall::pthread_getspecific;
         pub use syscall::testcancel;
+        pub use syscall::testcancel_after_cond_wait;
+        pub use syscall::testcancel_if_interrupted;
         pub(crate) use syscall::lock_threads_for_fork;
         pub(crate) use syscall::unlock_threads_after_fork;
         pub(crate) use syscall::lock_registries_for_fork;

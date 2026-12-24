@@ -149,7 +149,8 @@ pub fn sem_post(sem: &mut sem_t) -> Result<(), Error> {
 /// # Description
 ///
 /// Locks a semaphore, blocking the calling thread until its value becomes positive and then
-/// decrementing it.
+/// decrementing it. A caught signal that interrupts the wait makes the call fail, unless a post
+/// woke the thread up first, as in [`sem_timedwait`].
 ///
 /// # Parameters
 ///
@@ -165,6 +166,12 @@ pub fn sem_wait(sem: &mut sem_t) -> Result<(), Error> {
     // Wait until the semaphore value is positive.
     while sem.count == 0 {
         if let Err(error) = super::pthread_cond_wait(&sem.cond, &sem.lock) {
+            // The kernel takes the mutex back even on errors. Take the semaphore if a post woke
+            // this thread up before the error, such as the signal of a cancellation request, so
+            // that the post is not lost for other waiters.
+            if sem.count > 0 {
+                break;
+            }
             let _ = super::pthread_mutex_unlock(&mut sem.lock);
             return Err(error);
         }

@@ -104,6 +104,8 @@ pub use cancel::{
     act_if_asynchronous,
     pthread_cancel,
     testcancel,
+    testcancel_after_cond_wait,
+    testcancel_if_interrupted,
 };
 pub use cleanup::{
     pthread_cleanup_pop,

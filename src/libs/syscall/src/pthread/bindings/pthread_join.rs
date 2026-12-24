@@ -22,7 +22,8 @@ use ::syslog::trace_libcall;
 ///
 /// # Description
 ///
-/// Waits for a thread to terminate. A caught signal does not end the wait.
+/// Waits for a thread to terminate. This is a cancellation point: a canceled caller leaves the
+/// thread joinable. A caught signal does not end the wait.
 ///
 /// # Parameters
 ///
@@ -44,8 +45,9 @@ use ::syslog::trace_libcall;
 #[unsafe(no_mangle)]
 #[trace_libcall]
 pub unsafe extern "C" fn pthread_join(thread: pthread_t, retval_ptr: *mut *mut c_void) -> c_int {
+    crate::pthread::testcancel();
     loop {
-        match crate::pthread::pthread_join(thread) {
+        match crate::pthread::testcancel_if_interrupted(crate::pthread::pthread_join(thread)) {
             Ok(retval) => {
                 ::syslog::trace!("pthread_join(): retval={:#x?}", retval);
                 if !retval_ptr.is_null() {

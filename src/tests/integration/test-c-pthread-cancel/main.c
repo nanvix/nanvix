@@ -15,7 +15,13 @@
  * with the asynchronous type can be canceled at once too. A thread that disabled cancellation keeps
  * the request pending, and no signal interrupts it meanwhile. The child of fork() does not inherit
  * the request pending for the thread that forked. A thread that returns with a request pending
- * exits with the status that it returns.
+ * exits with the status that it returns. Another thread can cancel the main thread of a
+ * process. The waits of the threads library, the sleep functions and sigsuspend() act upon a
+ * pending request on entry, and upon a request that comes while the thread waits in them: a thread
+ * canceled in a condition wait holds the mutex again in its cleanup handlers, and one canceled in
+ * pthread_join() leaves its target joinable, and one that a signal woke up passes that signal on.
+ * Nor does a canceled waiter of an unnamed semaphore lose the post that woke it up. The
+ * initialization of pthread_once() that a request ends runs again.
  */
 
 #include <assert.h>
@@ -49,15 +55,35 @@
 /* Cancellation points that a thread can wait in. */
 enum point {
     POINT_TESTCANCEL,
+    POINT_JOIN,
+    POINT_COND_WAIT,
+    POINT_COND_TIMEDWAIT,
+    POINT_SEM_WAIT,
+    POINT_SEM_TIMEDWAIT,
+    POINT_NANOSLEEP,
+    POINT_CLOCK_NANOSLEEP,
+    POINT_SLEEP,
+    POINT_USLEEP,
+    POINT_SIGSUSPEND,
     POINT_COUNT,
 };
 
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
 static pthread_key_t key;
+static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 /* Semaphore that is posted only to release a thread. */
 static sem_t sem;
+
+/* Semaphore that is never posted. */
+static sem_t never;
+
+/* Thread that pthread_join() waits for in a cancellation point. */
+static pthread_t blocker;
+
+/* Main thread of a child, which another thread cancels. */
+static pthread_t main_thread;
 
 /* Thread that a cleanup handler created. */
 static pthread_t spawned;
@@ -285,9 +311,43 @@ static void test_signaled_waits(void)
     assert(result == NULL);
 }
 
+/* Unlocks the mutex, which a thread canceled in a condition wait holds again. */
+static void unlock_mutex(void *arg)
+{
+    (void)arg;
+    if (pthread_mutex_unlock(&mutex) != 0) {
+        fail(CHECK_FAILED + 16);
+    }
+}
+
+/* Waits on the condition variable, which is never signaled, with the mutex held. */
+static void wait_on_cond(int timed, const struct timespec *deadline)
+{
+    if (pthread_mutex_lock(&mutex) != 0) {
+        fail(CHECK_FAILED + 17);
+    }
+    pthread_cleanup_push(unlock_mutex, NULL);
+    for (;;) {
+        if (timed) {
+            (void)pthread_cond_timedwait(&cond, &mutex, deadline);
+        } else {
+            (void)pthread_cond_wait(&cond, &mutex);
+        }
+    }
+    pthread_cleanup_pop(0);
+}
+
 /* Waits in a cancellation point, which only a cancellation request ends. */
 static void wait_in(enum point point)
 {
+    struct timespec forever = {.tv_sec = TEST_TIMEOUT_SECONDS, .tv_nsec = 0};
+    struct timespec deadline;
+    sigset_t mask;
+
+    if ((clock_gettime(CLOCK_REALTIME, &deadline) != 0) || (sigemptyset(&mask) != 0)) {
+        fail(CHECK_FAILED + 18);
+    }
+    deadline.tv_sec += TEST_TIMEOUT_SECONDS;
     atomic_store(&ready, 1);
     switch (point) {
         case POINT_TESTCANCEL:
@@ -295,6 +355,34 @@ static void wait_in(enum point point)
                 pthread_testcancel();
                 (void)sched_yield();
             }
+        case POINT_JOIN:
+            (void)pthread_join(blocker, NULL);
+            break;
+        case POINT_COND_WAIT:
+        case POINT_COND_TIMEDWAIT:
+            wait_on_cond(point == POINT_COND_TIMEDWAIT, &deadline);
+            break;
+        case POINT_SEM_WAIT:
+            (void)sem_wait(&never);
+            break;
+        case POINT_SEM_TIMEDWAIT:
+            (void)sem_timedwait(&never, &deadline);
+            break;
+        case POINT_NANOSLEEP:
+            (void)nanosleep(&forever, NULL);
+            break;
+        case POINT_CLOCK_NANOSLEEP:
+            (void)clock_nanosleep(CLOCK_MONOTONIC, 0, &forever, NULL);
+            break;
+        case POINT_SLEEP:
+            (void)sleep(TEST_TIMEOUT_SECONDS);
+            break;
+        case POINT_USLEEP:
+            (void)usleep(TEST_TIMEOUT_SECONDS * 1000000U);
+            break;
+        case POINT_SIGSUSPEND:
+            (void)sigsuspend(&mask);
+            break;
         default:
             break;
     }
@@ -327,6 +415,21 @@ static void *wait_point(void *arg)
 }
 
 /*
+ * Requests the cancellation of a thread that waits in a cancellation point, until the thread acts
+ * upon it. The signal of a request that comes right before the wait starts is handled before the
+ * wait, which it then does not end, so the request is made again, which sends the signal again.
+ */
+static void cancel_waiting(pthread_t thread)
+{
+    struct timespec delay = {.tv_sec = 0, .tv_nsec = BLOCK_DELAY_NS};
+
+    do {
+        assert(pthread_cancel(thread) == 0);
+        assert(nanosleep(&delay, NULL) == 0);
+    } while (atomic_load(&records) == 0);
+}
+
+/*
  * Cancels a thread in a cancellation point: before it reaches the point if `pending` is set, and
  * while it waits there otherwise. The thread runs its cleanup handlers, the most recent first, then
  * the destructor of its thread-specific value.
@@ -337,15 +440,28 @@ static void test_point(enum point point, int pending)
 
     atomic_store(&ready, 0);
     atomic_store(&records, 0);
+    if (point == POINT_JOIN) {
+        assert(pthread_create(&blocker, NULL, wait_semaphore, NULL) == 0);
+    }
     assert(pthread_create(&thread, NULL, wait_point, (void *)(intptr_t)(point * 2 + pending)) == 0);
     if (!pending) {
         wait_blocked();
-        assert(pthread_cancel(thread) == 0);
+        /* A thread waiting on the condition variable released the mutex, which it held before. */
+        if ((point == POINT_COND_WAIT) || (point == POINT_COND_TIMEDWAIT)) {
+            assert(pthread_mutex_lock(&mutex) == 0);
+            assert(pthread_mutex_unlock(&mutex) == 0);
+        }
+        cancel_waiting(thread);
     }
     join_canceled(thread);
     assert(atomic_load(&records) == 4);
     for (int index = 0; index < 4; index++) {
         assert(atomic_load(&record_args[index]) == ((index < 3) ? 3 - index : 4));
+    }
+    /* The thread that the canceled thread waited for is still to be joined. */
+    if (point == POINT_JOIN) {
+        assert(sem_post(&sem) == 0);
+        assert(pthread_join(blocker, NULL) == 0);
     }
 }
 
@@ -433,6 +549,129 @@ static void test_cleanup_thread(void)
     assert(pthread_cancel(spawned) == 0);
     join_canceled(spawned);
     assert(atomic_load(&records) == 1);
+}
+
+/* Predicate of the condition variable that the waiters of test_cond_handoff() wait for. */
+static int go;
+
+/* Number of waiters of test_cond_handoff() that returned from the condition wait. */
+static atomic_int returned;
+
+/* Waits on the condition variable until the predicate is set, counts its return, and goes on. */
+static void *wait_go(void *arg)
+{
+    (void)arg;
+    if (pthread_mutex_lock(&mutex) != 0) {
+        fail(CHECK_FAILED + 21);
+    }
+    pthread_cleanup_push(unlock_mutex, NULL);
+    atomic_store(&ready, 1);
+    while (go == 0) {
+        (void)pthread_cond_wait(&cond, &mutex);
+    }
+    atomic_fetch_add(&returned, 1);
+    pthread_cleanup_pop(1);
+    pthread_testcancel();
+    return (NULL);
+}
+
+/* Starts a waiter of test_cond_handoff(), and waits until it waits on the condition variable. */
+static void start_waiter(pthread_t *thread)
+{
+    atomic_store(&ready, 0);
+    assert(pthread_create(thread, NULL, wait_go, NULL) == 0);
+    wait_blocked();
+    assert(pthread_mutex_lock(&mutex) == 0);
+    assert(pthread_mutex_unlock(&mutex) == 0);
+}
+
+/*
+ * Cancels the first of two waiters of the condition variable once a signal woke it up, while it
+ * waits for the mutex, which the main thread holds. The kernel wakes the waiters up in the order in
+ * which they wait, and the request interrupts the reacquisition of the mutex: the canceled waiter
+ * must pass the signal on, or the second waiter never wakes up.
+ */
+static void test_cond_handoff(void)
+{
+    struct timespec delay = {.tv_sec = 0, .tv_nsec = BLOCK_DELAY_NS};
+    pthread_t first;
+    pthread_t second;
+
+    go = 0;
+    atomic_store(&returned, 0);
+    start_waiter(&first);
+    start_waiter(&second);
+    assert(pthread_mutex_lock(&mutex) == 0);
+    go = 1;
+    assert(pthread_cond_signal(&cond) == 0);
+    assert(nanosleep(&delay, NULL) == 0);
+    assert(pthread_cancel(first) == 0);
+    assert(nanosleep(&delay, NULL) == 0);
+    assert(pthread_mutex_unlock(&mutex) == 0);
+    join_canceled(first);
+    /* If the request came too late, the first waiter returned, and the second needs a signal. */
+    if (atomic_load(&returned) != 0) {
+        assert(pthread_cond_signal(&cond) == 0);
+    }
+    assert(pthread_join(second, NULL) == 0);
+}
+
+/* Unnamed semaphore that the waiters of test_sem_handoff() wait for. */
+static sem_t handoff;
+
+/* Waits for the semaphore of test_sem_handoff(), counts its return, and goes on. */
+static void *wait_handoff(void *arg)
+{
+    (void)arg;
+    atomic_store(&ready, 1);
+    if (sem_wait(&handoff) == 0) {
+        atomic_fetch_add(&returned, 1);
+    }
+    pthread_testcancel();
+    return (NULL);
+}
+
+/* Starts a waiter of test_sem_handoff(), and waits until it waits for the semaphore. */
+static void start_sem_waiter(pthread_t *thread)
+{
+    atomic_store(&ready, 0);
+    assert(pthread_create(thread, NULL, wait_handoff, NULL) == 0);
+    wait_blocked();
+    assert(pthread_mutex_lock(&handoff.__lock) == 0);
+    assert(pthread_mutex_unlock(&handoff.__lock) == 0);
+}
+
+/*
+ * Cancels the first of two waiters of an unnamed semaphore once a post woke it up, while it waits
+ * for the lock of the semaphore, which the main thread holds: the waiter must take the semaphore,
+ * or the post is lost while the second waiter sleeps. The main thread posts as sem_post() does,
+ * through the members of the semaphore, so as to keep its lock meanwhile.
+ */
+static void test_sem_handoff(void)
+{
+    struct timespec delay = {.tv_sec = 0, .tv_nsec = BLOCK_DELAY_NS};
+    pthread_t first;
+    pthread_t second;
+    int value = -1;
+
+    assert(sem_init(&handoff, 0, 0) == 0);
+    atomic_store(&returned, 0);
+    start_sem_waiter(&first);
+    start_sem_waiter(&second);
+    assert(pthread_mutex_lock(&handoff.__lock) == 0);
+    handoff.__count = 1;
+    assert(pthread_cond_signal(&handoff.__cond) == 0);
+    assert(nanosleep(&delay, NULL) == 0);
+    assert(pthread_cancel(first) == 0);
+    assert(nanosleep(&delay, NULL) == 0);
+    assert(pthread_mutex_unlock(&handoff.__lock) == 0);
+    join_canceled(first);
+    /* The first waiter took the semaphore, so the next post releases the second one. */
+    assert((sem_getvalue(&handoff, &value) == 0) && (value == 0));
+    assert(sem_post(&handoff) == 0);
+    assert(pthread_join(second, NULL) == 0);
+    assert(atomic_load(&returned) == 2);
+    assert(sem_destroy(&handoff) == 0);
 }
 
 /*
@@ -533,6 +772,44 @@ static void test_errors(void)
     assert((status == (void *)7) && (atomic_load(&records) == 1));
 }
 
+/* Number of times that the initialization of pthread_once() ran. */
+static atomic_int once_runs;
+
+/* Initializes once: the first time, cancels the calling thread, which ends the initialization. */
+static void init_once(void)
+{
+    if (atomic_fetch_add(&once_runs, 1) == 0) {
+        (void)pthread_cancel(pthread_self());
+        pthread_testcancel();
+        fail(NOT_CANCELED + POINT_COUNT + 3);
+    }
+}
+
+/* Calls pthread_once(). */
+static void *call_once(void *arg)
+{
+    (void)arg;
+    if (pthread_once(&once, init_once) != 0) {
+        fail(CHECK_FAILED + 20);
+    }
+    return (NULL);
+}
+
+/*
+ * Checks that an initialization of pthread_once() that a request ends leaves the control as if
+ * pthread_once() was never called: the next call runs the initialization again.
+ */
+static void test_once(void)
+{
+    pthread_t thread;
+
+    assert(pthread_create(&thread, NULL, call_once, NULL) == 0);
+    join_canceled(thread);
+    assert(pthread_create(&thread, NULL, call_once, NULL) == 0);
+    assert(pthread_join(thread, NULL) == 0);
+    assert(atomic_load(&once_runs) == 2);
+}
+
 /* Ends a child that acted upon the cancellation request of the thread of its parent. */
 static void exit_inherited(void *arg)
 {
@@ -582,10 +859,56 @@ static void test_fork(void)
     join_canceled(thread);
 }
 
+/* Records that the main thread acted upon its cancellation request. */
+static void main_canceled(void *arg)
+{
+    atomic_store((atomic_int *)arg, 1);
+}
+
+/* Cancels the main thread, and ends the process once the main thread acted upon the request. */
+static void *cancel_main(void *arg)
+{
+    if (pthread_cancel(main_thread) != 0) {
+        fail(CHECK_FAILED + 8);
+    }
+    while (atomic_load((atomic_int *)arg) == 0) {
+        (void)sched_yield();
+    }
+    _exit(0);
+    return (NULL);
+}
+
+/* Checks that another thread can cancel the main thread of a process, in a child. */
+static void test_main_thread(void)
+{
+    static atomic_int canceled;
+    int status = 0;
+    pid_t child = fork();
+
+    if (child == 0) {
+        pthread_t thread;
+        (void)alarm(TEST_TIMEOUT_SECONDS);
+        main_thread = pthread_self();
+        pthread_cleanup_push(main_canceled, &canceled);
+        if (pthread_create(&thread, NULL, cancel_main, &canceled) != 0) {
+            fail(CHECK_FAILED + 9);
+        }
+        for (;;) {
+            pthread_testcancel();
+            (void)sched_yield();
+        }
+        pthread_cleanup_pop(0);
+    }
+    assert(child > 0);
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && (WEXITSTATUS(status) == 0));
+}
+
 int main(void)
 {
     (void)alarm(TEST_TIMEOUT_SECONDS);
     assert(sem_init(&sem, 0, 0) == 0);
+    assert(sem_init(&never, 0, 0) == 0);
     assert(pthread_key_create(&key, record) == 0);
 
     test_reserved_signal();
@@ -596,11 +919,15 @@ int main(void)
     }
     test_asynchronous();
     test_cleanup_thread();
+    test_cond_handoff();
+    test_sem_handoff();
     for (int mode = 0; mode < 3; mode++) {
         test_disabled(mode);
     }
     test_errors();
+    test_once();
     test_fork();
+    test_main_thread();
 
     (void)alarm(0);
     return (0);

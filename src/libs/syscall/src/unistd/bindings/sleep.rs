@@ -24,7 +24,7 @@ use ::syslog::trace_libcall;
 /// Suspends the calling thread until either the number of real-time seconds specified by `seconds`
 /// has elapsed, or a signal whose action is to invoke a handler or to terminate the process is
 /// delivered to the calling thread. A signal handler ends the sleep even if it was installed with
-/// `SA_RESTART`.
+/// `SA_RESTART`. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -41,6 +41,8 @@ use ::syslog::trace_libcall;
 #[trace_libcall]
 #[unsafe(no_mangle)]
 pub extern "C" fn sleep(seconds: c_uint) -> c_uint {
+    crate::pthread::testcancel();
+
     // A zero-second request completes immediately, with no kernel round-trip.
     if seconds == 0 {
         return 0;
@@ -54,7 +56,7 @@ pub extern "C" fn sleep(seconds: c_uint) -> c_uint {
     // Suspend the calling thread for the requested interval. If a signal interrupts the sleep,
     // `nanosleep()` overwrites `rem` with the unslept interval.
     let mut rem: MaybeUninit<timespec> = MaybeUninit::new(req);
-    match crate::time::nanosleep(&req, Some(&mut rem)) {
+    match crate::pthread::testcancel_if_interrupted(crate::time::nanosleep(&req, Some(&mut rem))) {
         // The full interval elapsed.
         Ok(()) => 0,
         // A signal interrupted the sleep.
