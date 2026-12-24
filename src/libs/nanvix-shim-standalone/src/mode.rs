@@ -172,6 +172,8 @@ struct PreparedSandbox {
     _ramfs_image: Option<PathBuf>,
     /// Host endpoints of the standard streams of the application.
     stdio: StdioPaths,
+    /// Whether the console of the application is a terminal, rather than a pipe.
+    terminal: bool,
 }
 
 /// Paths of the host endpoints of the standard streams of a task, as containerd names them in its
@@ -408,7 +410,10 @@ impl StdioPaths {
     /// Returns the paths that containerd names for the standard streams of a task. If it names none
     /// (null IO, as `ctr run --null-io` asks for), every stream gets the null device, as runc gives
     /// such a process, so that nanvixd discards the output instead of queueing it for a gateway that
-    /// the shim never reads.
+    /// the shim never reads. A terminal is a single stream: the standard error of a task with a
+    /// terminal goes to its standard output, as on a terminal, or nowhere without one, whatever
+    /// containerd names for the standard error, which it never reads then, and which is left
+    /// unchecked (`ctr run -t` names none, and the CRI of containerd a FIFO).
     ///
     /// # Errors
     ///
@@ -428,10 +433,17 @@ impl StdioPaths {
             }
             Ok(path.to_string())
         };
+        let stdin: String = path("stdin", &config.stdin)?;
+        let stdout: String = path("stdout", &config.stdout)?;
+        let stderr: String = if config.terminal {
+            stdout.clone()
+        } else {
+            path("stderr", &config.stderr)?
+        };
         let paths: Self = Self {
-            stdin: path("stdin", &config.stdin)?,
-            stdout: path("stdout", &config.stdout)?,
-            stderr: path("stderr", &config.stderr)?,
+            stdin,
+            stdout,
+            stderr,
         };
         if paths == Self::default() {
             return Ok(Self {
@@ -634,6 +646,7 @@ impl WorkloadRuntime for StandaloneRuntime {
             initrd_args: config.image_config.initrd_args.clone(),
             _ramfs_image: ramfs_image,
             stdio,
+            terminal: config.terminal,
         });
 
         log::info!("[{}] standalone sandbox prepared", self.id);
@@ -669,6 +682,7 @@ impl WorkloadRuntime for StandaloneRuntime {
             &sandbox.initrd_path.to_string_lossy(),
             &program_args,
             &sandbox.stdio,
+            sandbox.terminal,
         );
 
         let response: String = self.http_post(&http_addr, "NEW", &new_body).await?;
@@ -1113,10 +1127,16 @@ fn extract_lcow_rootfs(
 
 /// Build the body of the NEW request, which asks nanvixd to spawn `program` with `program_args` in a
 /// User VM for the task `id`, with the host endpoints of `stdio` for its standard streams, each of
-/// which the body names only if containerd names it. Serializing the body escapes the characters
-/// that JSON strings cannot hold as they are, such as the backslashes of Windows paths and the double
-/// quotes of arguments.
-fn new_request_body(id: &str, program: &str, program_args: &str, stdio: &StdioPaths) -> String {
+/// which the body names only if `stdio` has one, as `StdioPaths::of()` derives it, and with a
+/// terminal for its console if `terminal` is set. The body escapes the characters that JSON strings
+/// cannot hold as they are, such as backslashes of Windows paths and double quotes of arguments.
+fn new_request_body(
+    id: &str,
+    program: &str,
+    program_args: &str,
+    stdio: &StdioPaths,
+    terminal: bool,
+) -> String {
     let mut body: serde_json::Value = serde_json::json!({
         "tenant_id": id,
         "app_name": id,
@@ -1131,6 +1151,9 @@ fn new_request_body(id: &str, program: &str, program_args: &str, stdio: &StdioPa
         if !path.is_empty() {
             body[stream] = serde_json::Value::from(path.as_str());
         }
+    }
+    if terminal {
+        body["terminal"] = serde_json::Value::from(true);
     }
     body.to_string()
 }

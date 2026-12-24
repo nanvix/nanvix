@@ -511,6 +511,7 @@ All requests are `POST` to `http://<host:port>/`. The message type is specified 
 | `stdin`        | string | no       | Host endpoint of the standard input.      |
 | `stdout`       | string | no       | Host endpoint of the standard output.     |
 | `stderr`       | string | no       | Host endpoint of the standard error.      |
+| `terminal`     | bool   | no       | Whether the console is a terminal.        |
 
 Arguments and environment variables are packed into a single string separated by `;`. The format
 is `<app args>;<env vars>`. Everything before the first unescaped semicolon becomes command-line
@@ -543,11 +544,22 @@ write fails), so that the writes of the application wait until a reader opens th
 then gets the rest. An endpoint that fails, such as a named pipe whose server went away on Windows,
 gets no more output: `nanvixd` logs it once, and discards the rest of the stream.
 
-The application still reads `stdin` through its console, which stays a terminal with line editing,
-echo, and terminal-generated signals, as with the gateway socket: its input may be edited, or echoed
-to `stdout`, and control bytes, such as `^C`, may raise signals instead of reaching it. An
-application that needs its input byte for byte clears these modes (`tcsetattr()`), as the
-`test-rust-stdio` test program does.
+`terminal` tells whether the console of the application is a terminal, as containerd's `terminal`
+(`ctr run -t`): with line editing, echo, and terminal-generated signals (`^C`). Without one (the
+default), with endpoints as with the gateway socket, the console behaves as a pipe: every byte of
+the standard input reaches the application as it is, without echo, and only the end of the standard
+input ends it. Only its input processing changes: the console stays a terminal (`isatty()`), whose
+attributes and job control (`SIGTTIN`, `SIGTTOU`) the application may still use. The mode takes
+effect through `vfsd`: an application that runs without it, such as a bare ELF program, reads the
+console as it is either way. The guest must come from the build of `nanvixd`: an older `vfsd` keeps
+a terminal, and so does a newer one with an older host, which sends it no mode, if that host speaks
+the console protocol of `vfsd` and answers its console poll at its startup: else, `vfsd` may wait
+there. A VM restored from a snapshot (`-snapshot`) keeps the mode that its console had in the
+snapshot, unless the snapshot predates the console subscription of `vfsd`: the restoring request
+then sets it. A terminal takes its input from the host only as the application reads its console, or
+polls it for input (`POLLIN`, even with a zero timeout), so that a `^C` raises its signal only then,
+and only once a foreground process group is set (`tcsetpgrp()`), as a shell does: to signal an
+application otherwise, send it the signal in a `KILL` request.
 
 **Success response (200):**
 

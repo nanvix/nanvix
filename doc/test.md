@@ -114,6 +114,12 @@ of `expected_output`, which tolerates output before and after it. A test that se
 `exact_output = true` reads the gateway until it closes, as the workload exits, and its whole output
 must be `expected_output`: a copy of the input that the console echoes, for example, fails it. A
 test whose standard streams use host endpoints (`expected_error`) checks its output exactly anyway.
+An `http` test gets a console that passes its input as a pipe does, as `NEW` makes it by default,
+unless it sets `terminal = true`, which asks for a terminal (line editing, echo, and
+terminal-generated signals). Other executors reject the key, even when it is `false`. The mode takes
+effect through `vfsd`: a bare ELF program reads the console as it is either way. With `snapshot`,
+only the restoring requests of a test that sets it ask for a terminal, which a VM restored after
+`vfsd` subscribed ignores, as it keeps the pipe of the run that took the snapshot.
 
 A test of the `http` executor that sets `snapshot = true` first runs its program with `--snapshot`,
 under a `nanvixd` whose kernel takes the snapshot that the program requests, as the

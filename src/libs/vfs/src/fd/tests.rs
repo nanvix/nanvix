@@ -3629,6 +3629,35 @@ fn tty_termios_round_trips_via_console_descriptor() {
     forget_processes(&[root]);
 }
 
+/// Tests that the console stays a terminal in pipe mode: a console descriptor serves the attributes
+/// of pipe mode, and a `tcsetattr`-style update through it round-trips through `tcgetattr`.
+#[test]
+fn tty_termios_round_trips_in_pipe_mode() {
+    let _guard = FORK_TEST_GUARD.lock();
+    let root: ProcessIdentifier = root_process_identifier();
+    vfs_seed_root_console(root);
+    set_current_process(root);
+
+    vfs_console_device_set_pipe_mode();
+    let piped: Termios = vfs_tty_get_termios(STDIN_FILENO).expect("console get termios");
+    let local: u32 = ::sysapi::termios::ICANON | ::sysapi::termios::ECHO | ::sysapi::termios::ISIG;
+    assert_eq!(piped.c_lflag & local, 0, "pipe mode clears ICANON, ECHO, and ISIG");
+    assert_eq!(piped.c_cc[::sysapi::termios::VMIN], 1, "a read in pipe mode waits for a byte");
+
+    // The application may still change the attributes, as on any terminal.
+    let mut modified: Termios = piped;
+    modified.c_lflag |= ::sysapi::termios::ECHO;
+    modified.c_cc[::sysapi::termios::VMIN] = 4;
+    vfs_tty_set_termios(STDIN_FILENO, modified).expect("console set termios");
+    assert_eq!(
+        vfs_tty_get_termios(STDIN_FILENO),
+        Ok(modified),
+        "the modified attributes must round-trip"
+    );
+
+    forget_processes(&[root]);
+}
+
 /// Tests that the terminal attributes are shared across the standard streams: a change made
 /// through one console descriptor is visible through the others, because they reference one
 /// shared terminal object.

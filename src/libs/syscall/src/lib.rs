@@ -498,6 +498,8 @@ pub enum SystemCallMessageKind {
     SessionExited = 249,
     SessionFailed = 250,
     SessionBusy = 251,
+    /// Host notification of the mode of the console (see `poll::input_message::ConsoleMode`).
+    ConsoleMode = 252,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -768,6 +770,7 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == SessionExited as u16 => Ok(SessionExited),
             x if x == SessionFailed as u16 => Ok(SessionFailed),
             x if x == SessionBusy as u16 => Ok(SessionBusy),
+            x if x == ConsoleMode as u16 => Ok(ConsoleMode),
             _ => Err(()),
         }
     }

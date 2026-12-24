@@ -60,6 +60,15 @@ pub struct New {
     /// the endpoint of `stdout`, which then gets both streams, in the order of the writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
+    /// Whether the console of the program is a terminal, with line editing, echo, and
+    /// terminal-generated signals, as containerd's `terminal`. Without one, the console behaves as
+    /// a pipe: every byte of the standard input reaches the program as it is, without echo. The
+    /// mode takes effect through vfsd: a program that runs without it, such as a bare ELF program,
+    /// reads the console as it is either way. A VM restored from a snapshot keeps the mode that its
+    /// console had in the snapshot, unless the snapshot predates the console subscription of vfsd,
+    /// at its startup: the restoring request then sets it.
+    #[serde(default, skip_serializing_if = "::std::ops::Not::not")]
+    pub terminal: bool,
 }
 
 ///

@@ -19,6 +19,22 @@ fn response_round_trip() {
     assert_eq!(decoded.status(), PollInputRequest::STATUS_DATA);
 }
 
+/// Tests that the host's notification of the mode of the console reaches VFSD with its mode.
+#[test]
+fn console_mode_round_trip() {
+    for terminal in [false, true] {
+        let notification: Message = ConsoleMode::build(terminal);
+        let (source, destination): (MessageSender, MessageReceiver) =
+            (notification.source, notification.destination);
+        assert!(source == MessageSender::KERNEL, "the host sends the mode");
+        assert!(destination == MessageReceiver::VFSD, "VFSD receives the mode");
+        let message: SystemCallMessage = SystemCallMessage::try_from_bytes(notification.payload)
+            .expect("console mode notification should decode");
+        assert_eq!(message.kind(), SystemCallMessageKind::ConsoleMode);
+        assert_eq!(ConsoleMode::from_bytes(message.payload).terminal(), terminal);
+    }
+}
+
 /// Tests console-read cancellation target preservation through serialization.
 #[test]
 fn console_read_cancel_request_round_trip() {

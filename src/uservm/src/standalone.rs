@@ -80,6 +80,7 @@ use ::syscall::{
     SystemCallMessageKind,
     message::SystemCallMessagePart,
     poll::input_message::{
+        ConsoleMode,
         PollInputRequest,
         PollInputResponse,
     },
@@ -545,6 +546,8 @@ impl StandaloneVmHandle {
     /// - `host_ingress`: Host ingress policy, which decides which guest endpoints the host reaches.
     /// - `separate_stderr`: Whether the application data that the guest writes to stderr reaches a
     ///   channel of its own ([`StandaloneVmIo::error_rx`]), instead of the one of stdout.
+    /// - `terminal`: Whether the console of the guest is a terminal (line editing, echo, and
+    ///   terminal-generated signals), rather than a pipe, which passes every input byte as it is.
     ///
     /// # Returns
     ///
@@ -566,6 +569,7 @@ impl StandaloneVmHandle {
         host_filter: HostFilter,
         host_ingress: HostIngress,
         separate_stderr: bool,
+        terminal: bool,
         #[cfg(feature = "gdb")] gdb_port: Option<u16>,
     ) -> (Self, StandaloneVmIo) {
         // Create internal VM channels and wire them directly to the standalone I/O handler.
@@ -630,6 +634,7 @@ impl StandaloneVmHandle {
                 output_tx,
                 error_tx,
                 input_rx,
+                terminal,
                 io_counters,
                 networking_mode,
                 host_filter,
@@ -924,6 +929,8 @@ fn extract_tid(source: ::sys::ipc::MessageSender) -> ThreadIdentifier {
 /// - `error_tx`: Forwards application data written by the guest to stderr, if it is kept apart
 ///   from stdout: otherwise, `output_tx` forwards it.
 /// - `input_rx`: Receives application data from the external consumer for guest reads.
+/// - `terminal`: Whether the console of the guest is a terminal, rather than a pipe, which the
+///   handler tells vfsd once vfsd subscribes to console input, before any input notification.
 /// - `signal_requests`: Signals that await the acknowledgment of the guest kernel, which the
 ///   handler completes as acknowledgments arrive, and which close once the handler stops.
 /// - `host_io`: Host I/O state of the guest, which the handler records for snapshots.
@@ -936,6 +943,7 @@ async fn standalone_io_handler(
     output_tx: mpsc::Sender<Vec<u8>>,
     error_tx: Option<mpsc::Sender<Vec<u8>>>,
     input_rx: mpsc::Receiver<Vec<u8>>,
+    terminal: bool,
     counters: MessageCounters,
     networking_mode: NetworkingMode,
     host_filter: HostFilter,
@@ -951,6 +959,7 @@ async fn standalone_io_handler(
         vm_stdin_tx.downgrade(),
         counters.clone(),
         host_io.clone(),
+        terminal,
     );
 
     // Tracks the logical op_id of the long-request multi-part stream currently
@@ -1262,6 +1271,9 @@ async fn standalone_io_handler(
                         }
                         // A snapshot keeps the subscription, which vfsd does not take again.
                         host_io.subscribe_console();
+                        // The console input broker replies with the mode of the console, which
+                        // is in transit to the guest from now on, so that no snapshot can miss it.
+                        counters.increment_io_handler_messages_sent();
                         if console_input_tx
                             .send(ConsoleInputRequest::Subscribe)
                             .await
@@ -1970,6 +1982,8 @@ async fn handle_poll_input_request(
     let source_pid: ProcessIdentifier = response_context.source_pid();
     let tid: ThreadIdentifier = response_context.source_tid();
     if request.count() == 0 {
+        // The status reply is in transit to the guest from now on, so that no snapshot can miss it.
+        counters.increment_io_handler_messages_sent();
         if console_input_tx
             .send(ConsoleInputRequest::PollStatus {
                 source_pid,
@@ -1985,7 +1999,6 @@ async fn handle_poll_input_request(
                 tid,
                 response_context,
                 PollInputRequest::STATUS_EMPTY,
-                counters,
             )
             .await;
         }
@@ -2014,13 +2027,16 @@ async fn handle_poll_input_request(
 }
 
 /// Starts the task that owns host-console input and completes reads without blocking the I/O loop.
-/// It notifies vfsd of input once vfsd subscribes, or once `host_io` restores the subscription that
-/// vfsd took before a snapshot.
+/// Once vfsd subscribes to console input, it tells vfsd whether the console is a `terminal`, before
+/// any input notification, so that vfsd applies the mode before it takes any input. It notifies vfsd
+/// of input once vfsd subscribes, or once `host_io` restores the subscription that vfsd took before
+/// a snapshot, without the mode, which vfsd keeps from the snapshot.
 fn spawn_console_input_broker(
     mut input_rx: mpsc::Receiver<Vec<u8>>,
     vm_stdin_tx: mpsc::WeakSender<IkcFrame>,
     counters: MessageCounters,
     host_io: HostIo,
+    terminal: bool,
 ) -> mpsc::Sender<ConsoleInputRequest> {
     let (request_tx, mut request_rx): (
         mpsc::Sender<ConsoleInputRequest>,
@@ -2139,12 +2155,22 @@ fn spawn_console_input_broker(
                     match request {
                         ConsoleInputRequest::Shutdown => break,
                         ConsoleInputRequest::Subscribe => {
+                            let Some(sender) = vm_stdin_tx.upgrade() else {
+                                break;
+                            };
+                            // The I/O handler counted the mode as sent once it took the
+                            // subscription.
+                            if sender
+                                .send(IkcFrame::Message(ConsoleMode::build(terminal)))
+                                .await
+                                .is_err()
+                            {
+                                error!("standalone io_handler: failed to send the console mode");
+                                break;
+                            }
                             notifications_enabled = true;
                             if (!input_buffer.is_empty() || input_closed)
                                 && !notification_pending {
-                                let Some(sender) = vm_stdin_tx.upgrade() else {
-                                    break;
-                                };
                                 if !notify_console_input_available(&sender, &counters).await {
                                     break;
                                 }
@@ -2237,14 +2263,8 @@ fn spawn_console_input_broker(
                             let Some(sender) = vm_stdin_tx.upgrade() else {
                                 break;
                             };
-                            send_console_poll_status(
-                                &sender,
-                                tid,
-                                response_context,
-                                status,
-                                &counters,
-                            )
-                            .await;
+                            send_console_poll_status(&sender, tid, response_context, status)
+                                .await;
                         },
                     }
                 },
@@ -2341,15 +2361,14 @@ async fn send_console_poll_response(
     }
 }
 
-/// Sends an immediate console readiness status without a bulk transfer.
+/// Sends an immediate console readiness status without a bulk transfer, which the I/O handler
+/// counted as in transit when it took the poll.
 async fn send_console_poll_status(
     vm_stdin_tx: &mpsc::Sender<IkcFrame>,
     tid: ThreadIdentifier,
     response_context: ConsoleResponseContext,
     status: u8,
-    counters: &MessageCounters,
 ) {
-    counters.increment_io_handler_messages_sent();
     let response: Message = response_context.prepare(PollInputResponse::build(tid, status));
     if vm_stdin_tx.send(IkcFrame::Message(response)).await.is_err() {
         error!("standalone io_handler: failed to send poll-input status response");

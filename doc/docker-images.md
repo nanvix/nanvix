@@ -134,7 +134,15 @@ sudo ctr run --rm --runtime io.containerd.nanvix.v1 \
 > automatically. You must pass `com.nanvix.*` annotations via `--label` flags.
 
 The standard streams of the task are those of the program of the guest: `ctr run` shows what it
-writes to its standard output and error, and gives it its own input.
+writes to its standard output and error, and gives it its own input. Its console behaves as a pipe,
+unless `ctr run -t` asks for a terminal, which echoes the input: a program that runs without `vfsd`
+reads its console as it is either way (see [`terminal`](run-linux.md#new--spawn-an-application)).
+With `ctr run -t`, the standard error of the program goes to the standard output, as on a terminal,
+which the shim does not resize (`ResizePty`): it starts at 80 columns by 24 rows, which only the
+program of the guest may change (`TIOCSWINSZ`), and `ctr run -t` may log that the resize failed.
+Unlike a Linux terminal, it does not turn the newlines that the program writes into CR-LF pairs
+(`ONLCR`): in the raw console of `ctr run -t`, a newline then moves the cursor down without
+returning it to the start of the line.
 
 `ctr run` exits with the exit status of the guest. If the VM fails, the shim reports exit status
 255, which containerd also reports for a process whose exit status it cannot determine.
