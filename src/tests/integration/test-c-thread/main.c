@@ -185,6 +185,7 @@ int main(int argc, const char *argv[])
     test_pthread_key_destructor();
     test_thread_local();
     test_semaphore();
+    test_pthread_exit_last(); // requires fork(), pipe(), fdopen(), setvbuf() and atexit().
 
     // Must be last test.
     test_pthread_nowait();

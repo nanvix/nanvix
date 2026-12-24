@@ -51,6 +51,9 @@ extern void test_pthread_condattr_setpshared(void);
 // Tests if calling exit() causes the program to exit even if there are other threads running.
 extern void test_pthread_nowait(void);
 
+// Tests whether a process exits as if it called exit(0) when its last thread exits.
+extern void test_pthread_exit_last(void);
+
 // Tests if statically initialized condition variables can be used for synchronization.
 extern void test_pthread_cond_static_init(void);
 

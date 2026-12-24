@@ -344,7 +344,9 @@ pub extern "C" fn pthread_detach(thread: pthread_t) -> c_int {
 ///
 /// # Description
 ///
-/// Terminates the calling thread.
+/// Terminates the calling thread. If it is the last thread of the process, the process exits with
+/// status zero, as if the thread called `exit(0)`: the handlers that `atexit()` registered run, and
+/// the open streams are flushed.
 ///
 /// # Parameters
 ///
