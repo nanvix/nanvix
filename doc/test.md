@@ -131,7 +131,19 @@ send the signal that the C library reserves for cancellation requests (32): `sig
 reject it, `sigfillset()` leaves it out, and a mask that the application fills by hand does not
 block it. A signal that a handler installed without `SA_RESTART` catches must not make
 `pthread_mutex_lock()` or `pthread_join()` fail with `EINTR`, and makes `pthread_cond_wait()` return
-zero, with the mutex held, as on a spurious wakeup.
+zero, with the mutex held, as on a spurious wakeup. The suite cancels threads in
+`pthread_testcancel()`, with the request pending when the thread gets there or coming while it loops
+there, and a thread that spins with the asynchronous cancellation type: each runs its cleanup
+handlers, the most recent first, then the destructors of its thread-specific data, and
+`pthread_join()` reports `PTHREAD_CANCELED`. So does a thread that a cleanup handler creates while
+its creator acts upon a request with the asynchronous type, which must not inherit the reserved
+signal blocked. A thread that disabled cancellation keeps the request pending, gets no signal that
+interrupts its sleep, and acts upon the request once it enables cancellation again. A thread that
+returns with a request pending exits with the status that it returns, as its destructors act upon
+no request.
+`pthread_cancel()` fails with `ESRCH` for an unknown thread and leaves the exit status of a finished
+thread alone, and the child of `fork()` does not inherit the request pending for the thread that
+forked.
 The `posix/test-c-thread` suite checks that a thread gets a guard area below its stack of the guard
 size of its attributes, rounded up to whole pages, without taking space from the stack, and none
 with the default attributes or with attributes that provide a stack. Child processes then access
