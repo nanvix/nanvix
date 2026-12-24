@@ -192,6 +192,14 @@ it listens: listening on an unbound socket binds it to the wildcard address, whi
 The example of [Enabling Host Networking](#enabling-host-networking) runs guest servers that
 clients of the host reach on `127.0.0.1`.
 
+A UDP socket on an ephemeral port, which a bind to port 0 or its first send gives it, receives the
+datagrams that any host sends to that port. So, unless the mode is `any`, or it is `loopback` and
+the guest bound the socket to a loopback address, the network daemon delivers to a UDP socket only
+the replies to its traffic: datagrams from a destination to which it sent or connected, among its
+64 most recent ones. It discards the others, even when the guest only peeks at them, including
+replies from another address or port than the one sent to, such as answers to a broadcast or
+multicast query, and `poll()` may report a socket readable for a datagram that it then discards.
+
 ### Mounting Host Directories
 
 To make a host directory accessible to the guest at `/mnt`, use the `-mount` flag:

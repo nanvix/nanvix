@@ -6,6 +6,7 @@
 //==================================================================================================
 
 mod calls;
+mod destinations;
 mod dispatch;
 pub(crate) mod endpoint;
 #[cfg(target_os = "linux")]
@@ -24,6 +25,7 @@ use crate::{
         CallKey,
         CallTable,
     },
+    destinations::DestinationTable,
     endpoint::EndpointTable,
 };
 use ::net_backend::{
@@ -61,10 +63,12 @@ pub struct NetworkDaemon {
     backend: NetBackend,
     /// Host egress filter applied to guest `connect()` destinations.
     filter: HostFilter,
-    /// Host ingress policy applied to guest `bind()` and `listen()` calls.
+    /// Host ingress policy applied to guest `bind()`, `listen()`, and datagram receives.
     ingress: HostIngress,
     /// Host endpoints that the daemon created for the guest.
     endpoints: EndpointTable,
+    /// Recent destinations of the datagram sockets, whose replies the ingress policy admits.
+    destinations: DestinationTable,
     /// Calls in flight that their guest thread can cancel.
     calls: Arc<CallTable>,
 }
@@ -91,8 +95,9 @@ impl NetworkDaemon {
     /// `filter` is the host egress policy enforced on guest `connect()`
     /// destinations. Pass [`HostFilter::allow_all`] for unrestricted networking.
     /// `ingress` is the host ingress policy enforced on guest `bind()` and
-    /// `listen()` calls, which decides which guest endpoints the host reaches.
-    /// Pass [`HostIngress::Any`] to expose every endpoint.
+    /// `listen()` calls, which decides which guest endpoints the host reaches,
+    /// and on the datagrams that UDP sockets receive (see the `destinations`
+    /// module). Pass [`HostIngress::Any`] to expose every endpoint.
     ///
     /// Returns an error if platform networking initialization fails.
     ///
@@ -102,6 +107,7 @@ impl NetworkDaemon {
             filter,
             ingress,
             endpoints: EndpointTable::default(),
+            destinations: DestinationTable::default(),
             calls: Arc::new(CallTable::default()),
         })
     }
@@ -184,6 +190,7 @@ impl NetworkDaemon {
             &self.filter,
             self.ingress,
             &self.endpoints,
+            &self.destinations,
             &self.calls,
             source,
             syscall_msg,
@@ -265,7 +272,9 @@ impl NetworkDaemon {
         dispatch::dispatch_sendto(
             &self.backend,
             &self.filter,
+            self.ingress,
             &self.endpoints,
+            &self.destinations,
             &self.calls,
             source,
             syscall_msg,
@@ -298,8 +307,14 @@ impl NetworkDaemon {
         syscall_msg: SystemCallMessage,
     ) -> (Message, Vec<u8>) {
         let request_id: RequestIdentifier = syscall_msg.request_id();
-        let (mut response, data): (Message, Vec<u8>) =
-            dispatch::dispatch_recvfrom(&self.backend, &self.endpoints, source, syscall_msg);
+        let (mut response, data): (Message, Vec<u8>) = dispatch::dispatch_recvfrom(
+            &self.backend,
+            self.ingress,
+            &self.endpoints,
+            &self.destinations,
+            source,
+            syscall_msg,
+        );
         Self::prepare_response(source, request_id, &mut response);
         (response, data)
     }
@@ -325,8 +340,14 @@ impl NetworkDaemon {
         syscall_msg: SystemCallMessage,
     ) -> (Message, Vec<u8>) {
         let request_id: RequestIdentifier = syscall_msg.request_id();
-        let (mut response, data): (Message, Vec<u8>) =
-            dispatch::dispatch_recv(&self.backend, &self.endpoints, source, syscall_msg);
+        let (mut response, data): (Message, Vec<u8>) = dispatch::dispatch_recv(
+            &self.backend,
+            self.ingress,
+            &self.endpoints,
+            &self.destinations,
+            source,
+            syscall_msg,
+        );
         Self::prepare_response(source, request_id, &mut response);
         (response, data)
     }

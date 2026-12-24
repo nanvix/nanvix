@@ -12,7 +12,9 @@
 //!
 //! Sockets that the guest only uses to connect or to send keep working under every policy: their
 //! implicit binds take an ephemeral port, and the replies that they receive come back through
-//! them.
+//! them. A UDP socket on an ephemeral port receives the datagrams of any host, though, so the
+//! network daemon delivers to it only the replies to its traffic, unless the guest bound it to an
+//! address at which the policy exposes it (see [`HostIngress::permits_listen`]).
 
 //==================================================================================================
 // Imports

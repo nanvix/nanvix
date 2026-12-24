@@ -11,6 +11,10 @@ use crate::{
         CallKey,
         CallTable,
     },
+    destinations::{
+        DestinationTable,
+        Peer,
+    },
     endpoint::{
         EndpointInfo,
         EndpointTable,
@@ -26,11 +30,14 @@ use ::net_backend::{
     HostFilter,
     HostIngress,
     NetBackend,
+    Transport,
     cancel::Cancellation,
     error::NetError,
 };
 use ::std::sync::{
     Arc,
+    PoisonError,
+    RwLock,
     RwLockReadGuard,
     RwLockWriteGuard,
 };
@@ -51,7 +58,10 @@ use ::sys::{
         ThreadIdentifier,
     },
 };
-use ::sysapi::poll::poll_errors::POLLNVAL;
+use ::sysapi::{
+    netinet_in::message_flags,
+    poll::poll_errors::POLLNVAL,
+};
 use ::syscall::{
     SOCKET_FD_BASE,
     SystemCallMessage,
@@ -102,6 +112,16 @@ use ::syscall::{
         CloseResponse,
     },
 };
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Size of a buffer that holds any UDP datagram whole.
+const MAX_DATAGRAM_SIZE: usize = 64 * 1024;
+
+/// Most datagrams that a receive that does not wait discards (see `receive_replies()`).
+pub(crate) const MAX_DISCARDS: usize = 64;
 
 //==================================================================================================
 // Public Functions
@@ -162,8 +182,10 @@ pub fn is_cancellable(syscall_msg: &SystemCallMessage) -> bool {
 ///
 /// - `backend`: Reference to the networking backend.
 /// - `filter`: Host egress filter applied to guest `connect()` destinations.
-/// - `ingress`: Host ingress policy applied to guest `bind()` and `listen()` calls.
+/// - `ingress`: Host ingress policy applied to guest `bind()` and `listen()` calls, and to the
+///   datagrams that UDP sockets receive.
 /// - `endpoints`: Host endpoints that the daemon created for the guest.
+/// - `destinations`: Recent destinations of the datagram sockets.
 /// - `calls`: Calls in flight that their guest thread can cancel.
 /// - `source`: The message source (identifies the calling thread).
 /// - `syscall_msg`: The parsed system call message.
@@ -173,11 +195,13 @@ pub fn is_cancellable(syscall_msg: &SystemCallMessage) -> bool {
 /// The response message on success. Returns `None` if the message source has no thread
 /// identifier, if the message is not a networking message, or if the guest cancelled the call.
 ///
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_message(
     backend: &NetBackend,
     filter: &HostFilter,
     ingress: HostIngress,
     endpoints: &EndpointTable,
+    destinations: &DestinationTable,
     calls: &Arc<CallTable>,
     source: MessageSender,
     syscall_msg: SystemCallMessage,
@@ -196,17 +220,17 @@ pub fn dispatch_message(
         },
         SystemCallMessageKind::BindSocketRequest => {
             let request: BindSocketRequest = BindSocketRequest::from_bytes(syscall_msg.payload);
-            Some(do_bind(backend, ingress, endpoints, tid, request))
+            Some(do_bind(backend, ingress, endpoints, destinations, tid, request))
         },
         SystemCallMessageKind::CloseRequest => {
             let request: CloseRequest = CloseRequest::from_bytes(syscall_msg.payload);
-            Some(do_close(backend, endpoints, tid, request))
+            Some(do_close(backend, endpoints, destinations, tid, request))
         },
         SystemCallMessageKind::ConnectSocketRequest => {
             let request: ConnectSocketRequest =
                 ConnectSocketRequest::from_bytes(syscall_msg.payload);
             let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()));
-            do_connect(backend, filter, endpoints, &call, tid, request)
+            do_connect(backend, filter, ingress, endpoints, destinations, &call, tid, request)
         },
         SystemCallMessageKind::CreateSocketPairRequest => {
             let request: CreateSocketPairRequest =
@@ -215,7 +239,7 @@ pub fn dispatch_message(
         },
         SystemCallMessageKind::CreateSocketRequest => {
             let request: CreateSocketRequest = CreateSocketRequest::from_bytes(syscall_msg.payload);
-            Some(do_socket(backend, endpoints, tid, request))
+            Some(do_socket(backend, endpoints, destinations, tid, request))
         },
         SystemCallMessageKind::GetPeerNameRequest => {
             let request: GetPeerNameRequest = GetPeerNameRequest::from_bytes(syscall_msg.payload);
@@ -302,7 +326,9 @@ pub fn dispatch_send(
 ///
 /// - `backend`: Reference to the networking backend.
 /// - `filter`: Host egress filter applied to the destination address.
+/// - `ingress`: Host ingress policy, which decides whether the socket records its destination.
 /// - `endpoints`: Host endpoints that the daemon created for the guest.
+/// - `destinations`: Recent destinations of the datagram sockets.
 /// - `calls`: Calls in flight that their guest thread can cancel.
 /// - `source`: The message source (identifies the calling thread).
 /// - `syscall_msg`: The parsed `SendToSocketRequest` system call message.
@@ -313,10 +339,13 @@ pub fn dispatch_send(
 /// The response message to send back to the guest, or `None` if the guest cancelled the call
 /// before it sent any byte.
 ///
+#[allow(clippy::too_many_arguments)]
 pub fn dispatch_sendto(
     backend: &NetBackend,
     filter: &HostFilter,
+    ingress: HostIngress,
     endpoints: &EndpointTable,
+    destinations: &DestinationTable,
     calls: &Arc<CallTable>,
     source: MessageSender,
     syscall_msg: SystemCallMessage,
@@ -325,7 +354,7 @@ pub fn dispatch_sendto(
     let tid: ThreadIdentifier = source.tid;
     let request: SendToSocketRequest = SendToSocketRequest::from_bytes(syscall_msg.payload);
     let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()));
-    do_sendto(backend, filter, endpoints, &call, tid, request, data)
+    do_sendto(backend, filter, ingress, endpoints, destinations, &call, tid, request, data)
 }
 
 ///
@@ -337,7 +366,9 @@ pub fn dispatch_sendto(
 /// # Parameters
 ///
 /// - `backend`: Reference to the networking backend.
+/// - `ingress`: Host ingress policy, which decides which datagrams the socket receives.
 /// - `endpoints`: Host endpoints that the daemon created for the guest.
+/// - `destinations`: Recent destinations of the datagram sockets.
 /// - `source`: The message source (identifies the calling thread).
 /// - `syscall_msg`: The parsed `ReceiveFromSocketRequest` system call message.
 ///
@@ -347,14 +378,16 @@ pub fn dispatch_sendto(
 ///
 pub fn dispatch_recvfrom(
     backend: &NetBackend,
+    ingress: HostIngress,
     endpoints: &EndpointTable,
+    destinations: &DestinationTable,
     source: MessageSender,
     syscall_msg: SystemCallMessage,
 ) -> (Message, Vec<u8>) {
     let tid: ThreadIdentifier = source.tid;
     let request: ReceiveFromSocketRequest =
         ReceiveFromSocketRequest::from_bytes(syscall_msg.payload);
-    do_recvfrom(backend, endpoints, tid, request)
+    do_recvfrom(backend, ingress, endpoints, destinations, tid, request)
 }
 
 ///
@@ -366,7 +399,9 @@ pub fn dispatch_recvfrom(
 /// # Parameters
 ///
 /// - `backend`: Reference to the networking backend.
+/// - `ingress`: Host ingress policy, which decides which datagrams the socket receives.
 /// - `endpoints`: Host endpoints that the daemon created for the guest.
+/// - `destinations`: Recent destinations of the datagram sockets.
 /// - `source`: The message source (identifies the calling thread).
 /// - `syscall_msg`: The parsed `ReceiveSocketRequest` system call message.
 ///
@@ -376,13 +411,15 @@ pub fn dispatch_recvfrom(
 ///
 pub fn dispatch_recv(
     backend: &NetBackend,
+    ingress: HostIngress,
     endpoints: &EndpointTable,
+    destinations: &DestinationTable,
     source: MessageSender,
     syscall_msg: SystemCallMessage,
 ) -> (Message, Vec<u8>) {
     let tid: ThreadIdentifier = source.tid;
     let request: ReceiveSocketRequest = ReceiveSocketRequest::from_bytes(syscall_msg.payload);
-    do_recv(backend, endpoints, tid, request)
+    do_recv(backend, ingress, endpoints, destinations, tid, request)
 }
 
 //==================================================================================================
@@ -500,6 +537,7 @@ fn decode_socket_arguments(
 fn do_socket(
     backend: &NetBackend,
     endpoints: &EndpointTable,
+    destinations: &DestinationTable,
     tid: ThreadIdentifier,
     request: CreateSocketRequest,
 ) -> Message {
@@ -514,6 +552,9 @@ fn do_socket(
         };
     match backend.socket(domain, typ, protocol) {
         Ok(sockfd) => {
+            // The descriptor may name a socket that the guest closed while a call recorded a
+            // destination on it, which the new socket must not inherit.
+            destinations.forget(sockfd);
             endpoints.insert(sockfd, EndpointInfo::new(domain, typ, protocol));
             CreateSocketResponse::build(tid, to_guest_fd(sockfd))
         },
@@ -560,11 +601,15 @@ fn do_poll(
 fn do_close(
     backend: &NetBackend,
     endpoints: &EndpointTable,
+    destinations: &DestinationTable,
     tid: ThreadIdentifier,
     request: CloseRequest,
 ) -> Message {
     let fd: i32 = to_host_fd(request.fd);
     trace!("networkd::close(): tid={tid:?}, fd={fd}");
+    // Once the socket is closed, the host may hand its descriptor out to a new socket, whose
+    // sources the socket must not forget then.
+    destinations.forget(fd);
     match endpoints.close(backend, fd) {
         Ok(()) => CloseResponse::build(tid, 0, ::syscall::NETWORKD, MessageType::Ikc),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
@@ -603,6 +648,7 @@ fn do_bind(
     backend: &NetBackend,
     ingress: HostIngress,
     endpoints: &EndpointTable,
+    destinations: &DestinationTable,
     tid: ThreadIdentifier,
     request: BindSocketRequest,
 ) -> Message {
@@ -624,19 +670,35 @@ fn do_bind(
         trace!("networkd::bind(): address denied by host ingress policy");
         return build_error(tid, ErrorCode::PermissionDenied);
     }
-    // A bind() may change the local address of the socket (see do_listen()).
-    let _address: Option<RwLockReadGuard<'_, ()>> = endpoint.address_lock().read().ok();
-    match endpoint.complete(backend.bind(endpoint.fd(), &address)) {
+    // A bind() may change the local address of the socket (see do_listen()), and the binds of a
+    // datagram socket also update its exposure (see below).
+    let filtered: bool = receives_replies_only(ingress, info);
+    let _address: AddressHold<'_> = hold_address(&endpoint, filtered);
+    // Only a bind exposes a datagram socket, at an address at which a stream socket may listen,
+    // such as a loopback address under `loopback`: the socket receives nothing before it is bound,
+    // and only another bind, once a disconnection released its port, changes its address then. A
+    // connect() to a loopback peer also gives a loopback address to a socket that a send bound to
+    // the wildcard address on Linux, but the datagrams that any host sent it before stay queued.
+    // So a bind ends the exposure while it runs, and then starts it if it bound the socket to such
+    // an address, or restores it if it failed, which leaves the address of the socket unchanged.
+    let exposed: bool = filtered && ingress.permits_listen(info.domain(), &address);
+    let previously: bool = destinations.expose(endpoint.fd(), false);
+    let bound: Result<(), NetError> = endpoint.complete(backend.bind(endpoint.fd(), &address));
+    destinations.expose(endpoint.fd(), if bound.is_ok() { exposed } else { previously });
+    match bound {
         Ok(()) => BindSocketResponse::build(tid),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
         Err(NetError::Errno(code)) => build_error(tid, code),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn do_connect(
     backend: &NetBackend,
     filter: &HostFilter,
+    ingress: HostIngress,
     endpoints: &EndpointTable,
+    destinations: &DestinationTable,
     call: &Call,
     tid: ThreadIdentifier,
     request: ConnectSocketRequest,
@@ -674,10 +736,20 @@ fn do_connect(
         trace!("networkd::connect(): destination denied by host egress filter");
         return answer(call, build_error(tid, ErrorCode::PermissionDenied));
     }
-    // A connect() may change the local address of the socket (see do_listen()).
-    let _address: Option<RwLockReadGuard<'_, ()>> = endpoint.address_lock().read().ok();
+    // A connect() may change the local address of the socket (see do_listen()), and the connect()
+    // calls of a datagram socket also update its peer.
+    let filtered: bool = receives_replies_only(ingress, endpoint.info());
+    let _address: AddressHold<'_> = hold_address(&endpoint, filtered);
+    // The peer of a datagram socket replies to it, however many destinations it sends to, as soon
+    // as it is connected, and a connect() that fails leaves the socket with its previous peer.
+    let local = || backend.getsockname(endpoint.fd()).ok();
+    let previous: Option<Option<Peer>> =
+        filtered.then(|| destinations.connect(endpoint.fd(), &address, local));
     let connected: Result<(), NetError> =
         backend.connect(endpoint.fd(), &address, Some(endpoint.cancellation()));
+    if let (Some(previous), Err(_)) = (previous, &connected) {
+        destinations.restore_peer(endpoint.fd(), previous);
+    }
     let response: Message = match endpoint.complete(connected) {
         Ok(()) => ConnectSocketResponse::build(tid),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
@@ -801,7 +873,9 @@ fn answer(call: &Call, response: Message) -> Option<Message> {
 
 fn do_recv(
     backend: &NetBackend,
+    ingress: HostIngress,
     endpoints: &EndpointTable,
+    destinations: &DestinationTable,
     tid: ThreadIdentifier,
     request: ReceiveSocketRequest,
 ) -> (Message, Vec<u8>) {
@@ -809,9 +883,21 @@ fn do_recv(
     let recv_len: usize =
         core::cmp::min(ReceiveSocketResponse::MAX_DATA_SIZE, request.count as usize);
     let mut buffer: Vec<u8> = vec![0u8; recv_len];
-    match with_endpoint(backend, endpoints, request.sockfd, |fd, wait| {
-        backend.recv_part(fd, &mut buffer, recv_len, request.flags, request.continues(), Some(wait))
-    }) {
+    let endpoint: PinnedEndpoint<'_> = match endpoints.pin(backend, to_host_fd(request.sockfd)) {
+        Ok(endpoint) => endpoint,
+        Err(code) => return (build_error(tid, code), Vec::new()),
+    };
+    let received: Result<(isize, bool), NetError> =
+        if receives_replies_only(ingress, endpoint.info()) {
+            // A datagram never leaves more to receive.
+            receive_replies(backend, destinations, &endpoint, &mut buffer, request.flags)
+                .map(|(count, _)| (count, false))
+        } else {
+            let wait: Option<&Cancellation> = Some(endpoint.cancellation());
+            let (flags, continues): (i32, bool) = (request.flags, request.continues());
+            backend.recv_part(endpoint.fd(), &mut buffer, recv_len, flags, continues, wait)
+        };
+    match endpoint.complete(received) {
         Ok((count, more)) => {
             // Trim the buffer to the bytes actually received so the bulk transfer carries only
             // the received payload.
@@ -881,10 +967,13 @@ fn do_send(
     answer(call, response)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn do_sendto(
     backend: &NetBackend,
     filter: &HostFilter,
+    ingress: HostIngress,
     endpoints: &EndpointTable,
+    destinations: &DestinationTable,
     call: &Call,
     tid: ThreadIdentifier,
     request: SendToSocketRequest,
@@ -909,6 +998,12 @@ fn do_sendto(
         trace!("networkd::sendto(): destination denied by host egress filter");
         return answer(call, build_error(tid, ErrorCode::PermissionDenied));
     }
+    // The destination may reply before the send returns, but a send that fails leaves the
+    // destinations of the socket as they were.
+    let local = || backend.getsockname(endpoint.fd()).ok();
+    let pending: Option<Peer> = receives_replies_only(ingress, endpoint.info())
+        .then(|| destinations.send(endpoint.fd(), &address, local))
+        .flatten();
     let sent: Result<isize, NetError> = backend.sendto(
         endpoint.fd(),
         data,
@@ -917,6 +1012,9 @@ fn do_sendto(
         &address,
         Some(endpoint.cancellation()),
     );
+    if let Some(peer) = pending {
+        destinations.sent(endpoint.fd(), peer, sent.is_ok());
+    }
     let response: Message = match endpoint.complete(sent) {
         Ok(count) => SendToSocketResponse::build(tid, count as i32),
         Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
@@ -927,7 +1025,9 @@ fn do_sendto(
 
 fn do_recvfrom(
     backend: &NetBackend,
+    ingress: HostIngress,
     endpoints: &EndpointTable,
+    destinations: &DestinationTable,
     tid: ThreadIdentifier,
     request: ReceiveFromSocketRequest,
 ) -> (Message, Vec<u8>) {
@@ -935,10 +1035,21 @@ fn do_recvfrom(
     let recv_len: usize =
         core::cmp::min(ReceiveFromSocketResponse::MAX_DATA_SIZE, request.count as usize);
     let mut buffer: Vec<u8> = vec![0u8; recv_len];
-    match with_endpoint(backend, endpoints, request.sockfd, |fd, wait| {
-        let continues: bool = request.continues();
-        backend.recvfrom_part(fd, &mut buffer, recv_len, request.flags, continues, Some(wait))
-    }) {
+    let endpoint: PinnedEndpoint<'_> = match endpoints.pin(backend, to_host_fd(request.sockfd)) {
+        Ok(endpoint) => endpoint,
+        Err(code) => return (build_error(tid, code), Vec::new()),
+    };
+    let received: Result<(isize, SocketAddress, bool), NetError> =
+        if receives_replies_only(ingress, endpoint.info()) {
+            // A datagram never leaves more to receive.
+            receive_replies(backend, destinations, &endpoint, &mut buffer, request.flags)
+                .map(|(count, source)| (count, source, false))
+        } else {
+            let wait: Option<&Cancellation> = Some(endpoint.cancellation());
+            let (flags, continues): (i32, bool) = (request.flags, request.continues());
+            backend.recvfrom_part(endpoint.fd(), &mut buffer, recv_len, flags, continues, wait)
+        };
+    match endpoint.complete(received) {
         Ok((count, addr, more)) => {
             // Trim the buffer to the bytes actually received so the bulk transfer carries only
             // the datagram payload.
@@ -948,6 +1059,89 @@ fn do_recvfrom(
         Err(NetError::Interrupted) => (build_error(tid, ErrorCode::Interrupted), Vec::new()),
         Err(NetError::Errno(code)) => (build_error(tid, code), Vec::new()),
     }
+}
+
+/// A hold of the address lock of a socket (see `do_listen()`): shared, or exclusive.
+type AddressHold<'a> = (Option<RwLockReadGuard<'a, ()>>, Option<RwLockWriteGuard<'a, ()>>);
+
+/// Holds the address lock of the socket of `endpoint` (see `do_listen()`) for a call that may
+/// change its address: shared with the other ones, or, if `exclusive`, for a call that also
+/// updates the sources of a datagram socket (see the `destinations` module), so that two such
+/// calls never interleave their updates. The calls on a datagram socket return at once, so the
+/// wait for an exclusive hold is short.
+fn hold_address<'a>(endpoint: &'a PinnedEndpoint<'_>, exclusive: bool) -> AddressHold<'a> {
+    let lock: &RwLock<()> = endpoint.address_lock();
+    if exclusive {
+        (None, Some(lock.write().unwrap_or_else(PoisonError::into_inner)))
+    } else {
+        (lock.read().ok(), None)
+    }
+}
+
+/// Returns whether the ingress policy `ingress` lets the socket of `info` receive only the replies
+/// to its own traffic (see the `destinations` module): a UDP socket, unless the policy exposes
+/// every endpoint.
+fn receives_replies_only(ingress: HostIngress, info: EndpointInfo) -> bool {
+    ingress != HostIngress::Any && info.transport() == Some(Transport::Udp)
+}
+
+///
+/// # Description
+///
+/// Receives a datagram from the UDP socket of `endpoint` into `buffer`, with the `flags` of the
+/// guest, as `recvfrom()` does, after it discards the datagrams that the ingress policy keeps from
+/// the socket.
+///
+/// The socket receives the datagrams of its peer and of its recent destinations in `destinations`,
+/// which are replies, and every datagram if the policy exposes it (see `do_bind()`): under
+/// `loopback`, if the guest bound it to a loopback address, which only the local host reaches. It
+/// discards any other datagram, even one that the guest only peeks at, and then waits for the next
+/// one, as it waited for the first one. One that does not wait, whose answer the guest awaits with
+/// signals blocked, fails with `EAGAIN` after `MAX_DISCARDS` of them, and the guest then polls.
+///
+/// Each datagram is received whole, so that its source is known whatever its size (Windows fails a
+/// receive into a smaller buffer), and a datagram that `buffer` cannot hold is truncated, as POSIX
+/// requires.
+///
+/// # Returns
+///
+/// The length of the datagram in `buffer` and its source, or the error of the host.
+///
+fn receive_replies(
+    backend: &NetBackend,
+    destinations: &DestinationTable,
+    endpoint: &PinnedEndpoint<'_>,
+    buffer: &mut [u8],
+    flags: i32,
+) -> Result<(isize, SocketAddress), NetError> {
+    let mut whole: Vec<u8> = vec![0; MAX_DATAGRAM_SIZE];
+    let waits: bool = flags & message_flags::MSG_DONTWAIT == 0;
+    for _ in 0..if waits { usize::MAX } else { MAX_DISCARDS } {
+        let (count, source): (isize, SocketAddress) = backend.recvfrom(
+            endpoint.fd(),
+            &mut whole,
+            MAX_DATAGRAM_SIZE,
+            flags,
+            Some(endpoint.cancellation()),
+        )?;
+        if destinations.admits(endpoint.fd(), &source) {
+            let copied: usize = (count as usize).min(buffer.len());
+            buffer[..copied].copy_from_slice(&whole[..copied]);
+            return Ok((copied as isize, source));
+        }
+        trace!("networkd::recv(): discarded an unsolicited datagram (source={source:?})");
+        if flags & message_flags::MSG_PEEK != 0 {
+            // A peek leaves the datagram queued, so dequeue it.
+            let flags: i32 = flags & !message_flags::MSG_PEEK;
+            match backend.recvfrom(endpoint.fd(), &mut whole, MAX_DATAGRAM_SIZE, flags, None) {
+                // Another receive dequeued it first.
+                Err(error) if error.is_would_block() => {},
+                Err(error) => return Err(error),
+                Ok(_) => {},
+            }
+        }
+    }
+    Err(NetError::Errno(ErrorCode::TryAgain))
 }
 
 //==================================================================================================
