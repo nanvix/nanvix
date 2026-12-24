@@ -666,7 +666,8 @@ pub(crate) fn read_dir(path: AnchoredPath) -> Result<Vec<DirEntry>, Fat32Error> 
 
 /// Renames a file or directory.
 ///
-/// Both paths must be on the same mount.
+/// Both paths must be on the same mount. A rename between two names of one entry, such as names
+/// that differ in the case of ASCII letters, or its short (8.3) and long names, does nothing.
 ///
 /// # Parameters
 ///
@@ -678,7 +679,8 @@ pub(crate) fn read_dir(path: AnchoredPath) -> Result<Vec<DirEntry>, Fat32Error> 
 /// - [`Fat32Error::NotInitialized`] if the filesystem hasn't been initialized.
 /// - [`Fat32Error::ReadOnly`] if the mount is read-only.
 /// - [`Fat32Error::NotFound`] if `old_path` doesn't exist.
-/// - [`Fat32Error::NotADirectory`] if source is a directory but destination is a file.
+/// - [`Fat32Error::NotADirectory`] if source is a directory but destination is a file, or if
+///   source is a file that `new_path` names with a trailing slash, which requires a directory.
 /// - [`Fat32Error::NotAFile`] if source is a file but destination is a directory.
 /// - [`Fat32Error::NotEmpty`] if destination is a non-empty directory (via `rmdir`).
 /// - [`Fat32Error::InvalidArgument`] if either path ends in a `.` or `..` component.
@@ -737,8 +739,14 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
         // Ensure source exists before applying identity-rename fast path.
         let src_stat = fat.stat(&old_fat_path.path)?;
 
-        // POSIX: rename(path, path) is a no-op (when the path exists).
-        if old_fat_path.path == new_fat_path.path {
+        // POSIX: a rename between two names of one existing entry does nothing. FAT compares names
+        // regardless of the case of ASCII letters, and also by the short (8.3) names of entries, so
+        // the names that spell one entry differently share its canonical name, while the stat of
+        // the destination below would find the source, and remove it as the file that it replaces.
+        if old_name == replaced_name {
+            if new_path.has_trailing_separator() && !src_stat.is_dir {
+                return Err(Fat32Error::NotADirectory);
+            }
             return Ok(());
         }
 

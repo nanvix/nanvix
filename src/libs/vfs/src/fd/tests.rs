@@ -1081,6 +1081,54 @@ fn renameat_uses_separate_anchors() {
     forget_processes(&[pid]);
 }
 
+/// Tests that a rename between two spellings of the name of one entry, in another case of ASCII
+/// letters or by its short (8.3) name, succeeds and does nothing, as POSIX requires of a rename
+/// between two names of one file: a file keeps its name and its data, and so does a directory,
+/// empty or not, also named with a trailing slash, which fails the rename of a file.
+#[test]
+fn renames_between_spellings_of_an_entry_do_nothing() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7441);
+    set_current_process(pid);
+    let mount: &str = "/same-entry";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    let flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let file: c_int = vfs_open("/same-entry/Long File Name.txt", flags).expect("create file");
+    write_all(file, b"data");
+    vfs_close(file).expect("close file");
+    vfs_mkdir("/same-entry/empty").expect("create empty directory");
+    vfs_mkdir("/same-entry/full").expect("create directory");
+    vfs_close(vfs_open("/same-entry/full/file", flags).expect("create file")).expect("close file");
+
+    for (old, new) in [
+        ("/same-entry/Long File Name.txt", "/same-entry/LONG FILE NAME.TXT"),
+        ("/same-entry/LONGFI~1.TXT", "/same-entry/long file name.txt"),
+        ("/same-entry/Long File Name.txt", "/same-entry/longfi~1.txt"),
+        ("/same-entry/empty", "/same-entry/EMPTY/"),
+        ("/same-entry/FULL", "/same-entry/full"),
+    ] {
+        assert_eq!(vfs_rename(old, new), Ok(()), "rename {old} to {new}");
+    }
+    // A trailing slash requires a directory.
+    let renamed: Result<(), Fat32Error> =
+        vfs_rename("/same-entry/Long File Name.txt", "/same-entry/LONGFI~1.TXT/");
+    assert_eq!(renamed, Err(Fat32Error::NotADirectory));
+    let mut names: Vec<String> = vfs_readdir(mount)
+        .expect("list the mount")
+        .iter()
+        .map(|entry| String::from(entry.name()))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Long File Name.txt", "empty", "full"], "the entries keep their names");
+    let file: c_int = vfs_open("/same-entry/Long File Name.txt", flags).expect("open file");
+    assert_eq!(read_to_end(file), b"data", "the file keeps its data");
+    vfs_close(file).expect("close file");
+    assert_eq!(vfs_readdir("/same-entry/full").map(|entries| entries.len()), Ok(1));
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
 /// Writes all of `data` to a descriptor, looping on short writes.
 fn write_all(fd: c_int, data: &[u8]) {
     let mut written: usize = 0;

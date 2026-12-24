@@ -135,6 +135,21 @@ fn removed_files_lose_their_names() {
     tear_down(&fds, "/flock-remove", pid);
 }
 
+/// Tests that a file keeps its key when it is renamed to another spelling of its name, which names
+/// the same entry.
+#[test]
+fn renames_between_spellings_keep_the_key() {
+    let _guard = FORK_TEST_GUARD.lock();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x4568);
+    set_up("/flock-spelling", pid);
+    let file: c_int = open("/flock-spelling/Long File Name.txt");
+    vfs_rename("/flock-spelling/LONGFI~1.TXT", "/flock-spelling/LONG FILE NAME.TXT")
+        .expect("rename to another spelling");
+    let again: c_int = open("/flock-spelling/long file name.txt");
+    assert_eq!(key(again), key(file), "the file should keep its key");
+    tear_down(&[file, again], "/flock-spelling", pid);
+}
+
 /// Tests that the short (8.3) names of a file and of its directory, with or without a numeric tail,
 /// name the file that their long names name, so that the file keeps its key when it is opened,
 /// renamed, or removed by them.
