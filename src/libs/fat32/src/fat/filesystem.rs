@@ -16,6 +16,7 @@ use crate::{
             FatFile,
             IntoFileInner,
         },
+        name::is_entry_name,
         readonly_file::ReadOnlyFatFile,
         storage::{
             RawMemoryStorage,
@@ -426,15 +427,11 @@ impl Fat {
                 Err(e) => return Err(map_fatfs_error(e)),
             };
             self.epoch.advance();
-            // The setters are deprecated upstream but are the only write path.
-            #[allow(deprecated)]
-            {
-                if let Some(secs) = mtime {
-                    file.set_modified(unix_to_datetime(secs));
-                }
-                if let Some(secs) = atime {
-                    file.set_accessed(unix_to_datetime(secs).date);
-                }
+            if let Some(secs) = mtime {
+                file.set_modified(unix_to_datetime(secs));
+            }
+            if let Some(secs) = atime {
+                file.set_accessed(unix_to_datetime(secs).date);
             }
             // Flush the dir entry now so I/O errors surface here, not on drop.
             Write::flush(&mut file).map_err(map_fatfs_error)?;
@@ -670,6 +667,40 @@ impl Fat {
         false
     }
 
+    /// Checks that fatfs can give a new entry the name of the last component of `path`.
+    ///
+    /// # Description
+    ///
+    /// fatfs checks the name of an entry only when it writes the entry, after it has started to
+    /// change the filesystem to rename an entry or to create a directory: it first removes the
+    /// entry of the source of a rename, or allocates the cluster of a new directory. Check the name
+    /// before calling fatfs, so that a name that fatfs rejects changes nothing.
+    ///
+    /// fatfs looks the parent directory of the new entry up before it checks the name, so this does
+    /// too for a rejected name, and fails as fatfs does if the lookup fails.
+    ///
+    /// # Parameters
+    ///
+    /// - `path`: Path of the new entry, relative to the FAT root.
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::NotFound`] or [`Fat32Error::InvalidPath`] if fatfs rejects the name, and the
+    ///   parent directory does not exist or is not a directory.
+    /// - [`Fat32Error::InvalidPath`] if fatfs rejects the name.
+    fn check_new_name(&self, path: &str) -> Result<(), Fat32Error> {
+        let (parent, name): (&str, &str) = path.rsplit_once('/').unwrap_or(("", path));
+        if is_entry_name(name) {
+            return Ok(());
+        }
+        if !parent.is_empty() {
+            dispatch_fs!(self, |fs| {
+                fs.root_dir().open_dir(parent).map_err(map_fatfs_error)?;
+            });
+        }
+        Err(Fat32Error::InvalidPath)
+    }
+
     /// Creates a directory.
     ///
     /// # Parameters
@@ -680,6 +711,7 @@ impl Fat {
     ///
     /// - [`Fat32Error::AlreadyExists`] if directory already exists.
     /// - [`Fat32Error::NotFound`] if parent directory doesn't exist.
+    /// - [`Fat32Error::InvalidPath`] if fatfs cannot give an entry the name of the directory.
     pub fn mkdir(&self, path: &FatResolvedPath) -> Result<(), Fat32Error> {
         let path_str: &str = path.as_str();
         // Empty path means the caller resolved to the root — reject
@@ -700,9 +732,14 @@ impl Fat {
                 return Err(Fat32Error::AlreadyExists);
             }
 
-            self.epoch.advance();
-            root.create_dir(path_str)
-                .map_err(|e| match map_fatfs_error(e) {
+            // fatfs allocates the cluster of the directory before it checks the name, so a name
+            // that it rejects would leak the cluster.
+            self.check_new_name(path_str)
+                .and_then(|()| {
+                    self.epoch.advance();
+                    root.create_dir(path_str).map_err(map_fatfs_error)
+                })
+                .map_err(|e| match e {
                     Fat32Error::InvalidPath if self.has_non_directory_ancestor(path) => {
                         Fat32Error::NotADirectory
                     },
@@ -798,26 +835,35 @@ impl Fat {
     ///
     /// - [`Fat32Error::NotFound`] if source doesn't exist.
     /// - [`Fat32Error::AlreadyExists`] if destination already exists.
+    /// - [`Fat32Error::InvalidPath`] if fatfs cannot give an entry the last component of
+    ///   `new_path` as its name.
     pub fn rename(
         &self,
         old_path: &FatResolvedPath,
         new_path: &FatResolvedPath,
     ) -> Result<(), Fat32Error> {
-        let old_path: &str = old_path.as_str();
-        let new_path: &str = new_path.as_str();
+        let old_path_str: &str = old_path.as_str();
+        let new_path_str: &str = new_path.as_str();
         // Empty path means the caller resolved to the root — reject
         // before reaching fatfs, which would panic on an empty name.
-        if old_path.is_empty() || new_path.is_empty() {
+        if old_path_str.is_empty() || new_path_str.is_empty() {
             return Err(Fat32Error::NotFound);
         }
         if self.is_readonly() {
             return Err(Fat32Error::ReadOnly);
         }
+        // fatfs removes the entry of the source before it checks the new name, so a name that it
+        // rejects would lose the file. It looks the source up first, though, so report a missing
+        // source first.
+        if let Err(error) = self.check_new_name(new_path_str) {
+            self.stat(old_path)?;
+            return Err(error);
+        }
 
         dispatch_fs!(self, |fs| {
             let root = fs.root_dir();
             self.epoch.advance();
-            root.rename(old_path, &root, new_path)
+            root.rename(old_path_str, &root, new_path_str)
                 .map_err(map_fatfs_error)
         })
     }

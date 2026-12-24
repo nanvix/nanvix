@@ -185,6 +185,14 @@ extern void test_renameat(void);
 // Tests rename within subdirectories and replace-existing.
 extern void test_renameat_subdir(void);
 
+// Tests whether we can create, list, rename, and remove files and directories of the RAMFS whose
+// names start with a character that is not ASCII.
+extern void test_non_ascii_names(void);
+
+// Tests whether rename() and mkdir() fail with EINVAL, and change nothing, on names that the RAMFS
+// rejects.
+extern void test_rejected_names(void);
+
 // Tests whether we can get file status information.
 extern void test_stat(void);
 

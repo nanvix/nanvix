@@ -829,6 +829,192 @@ fn rename_empty_new_path_fails() {
     assert_eq!(result.unwrap_err(), Fat32Error::NotFound);
 }
 
+// -- non-ASCII name tests ----------------------------------------------------
+
+/// Names that start with a character that is not ASCII, which UTF-8 encodes in two and three
+/// bytes.
+const NON_ASCII_NAMES: [&str; 2] = ["été.txt", "日本語.txt"];
+
+/// Helper: returns the sorted names of the entries of the directory at `path`.
+fn sorted_names(fat: &Fat, path: &str) -> Vec<alloc::string::String> {
+    let entries: Vec<FatDirEntry> = fat
+        .read_dir(&test_path(path))
+        .expect("read_dir should succeed");
+    let mut names: Vec<alloc::string::String> = entries.into_iter().map(|e| e.name).collect();
+    names.sort_unstable();
+    names
+}
+
+/// Tests that files whose names start with a character that is not ASCII can be created, listed,
+/// read, and removed.
+#[test]
+fn non_ascii_names_create_list_unlink() {
+    let fat: FatHandle = FatHandle::new();
+    for name in NON_ASCII_NAMES {
+        let mut file: FatFile<'_> = fat
+            .create_new(&test_path(name), false, true)
+            .expect("create should succeed");
+        write_all(&mut file, name.as_bytes());
+    }
+
+    let mut expected: [&str; 2] = NON_ASCII_NAMES;
+    expected.sort_unstable();
+    assert_eq!(sorted_names(&fat, ""), expected, "the files should be listed by their names");
+
+    for name in NON_ASCII_NAMES {
+        {
+            let mut reader: FatFile<'_> = fat
+                .open(&test_path(name), true, false, false, false)
+                .expect("open for read should succeed");
+            assert_eq!(read_to_end(&mut reader), name.as_bytes(), "{name} should keep its data");
+        }
+        fat.unlink(&test_path(name)).expect("unlink should succeed");
+    }
+    assert!(sorted_names(&fat, "").is_empty(), "the files should be removed");
+}
+
+/// Tests that files and directories can be created and renamed with names that start with a
+/// character that is not ASCII, within a directory and across directories.
+#[test]
+fn non_ascii_names_mkdir_rename_rmdir() {
+    let fat: FatHandle = FatHandle::new();
+    {
+        let mut file: FatFile<'_> = fat
+            .create_new(&test_path("plain.txt"), false, true)
+            .expect("create should succeed");
+        write_all(&mut file, b"data");
+    }
+
+    fat.rename(&test_path("plain.txt"), &test_path("été.txt"))
+        .expect("rename within a directory should succeed");
+    fat.mkdir(&test_path("ñandú"))
+        .expect("mkdir should succeed");
+    fat.rename(&test_path("été.txt"), &test_path("ñandú/日本語.txt"))
+        .expect("rename across directories should succeed");
+    fat.rename(&test_path("ñandú"), &test_path("ödir"))
+        .expect("rename of a directory should succeed");
+    assert_eq!(sorted_names(&fat, ""), ["ödir"], "the directory should be renamed");
+    assert_eq!(sorted_names(&fat, "ödir"), ["日本語.txt"], "the file should be moved");
+    {
+        let mut reader: FatFile<'_> = fat
+            .open(&test_path("ödir/日本語.txt"), true, false, false, false)
+            .expect("open for read should succeed");
+        assert_eq!(read_to_end(&mut reader), b"data", "the renamed file should keep its data");
+    }
+
+    fat.unlink(&test_path("ödir/日本語.txt"))
+        .expect("unlink should succeed");
+    fat.rmdir(&test_path("ödir")).expect("rmdir should succeed");
+    assert!(sorted_names(&fat, "").is_empty(), "the directory should be removed");
+}
+
+/// Tests that creating a file whose name starts with a character outside the Basic Multilingual
+/// Plane, which fatfs does not support in long names, fails.
+#[test]
+fn non_ascii_name_outside_bmp_fails() {
+    let fat: FatHandle = FatHandle::new();
+    let result: Option<Fat32Error> = fat.create_new(&test_path("😀.txt"), false, true).err();
+    assert_eq!(result, Some(Fat32Error::InvalidPath), "create should fail");
+    assert!(sorted_names(&fat, "").is_empty(), "no file should be created");
+}
+
+// -- rejected name tests -----------------------------------------------------
+
+/// Helper: returns names that fatfs rejects, with a reserved character, with a character outside
+/// the Basic Multilingual Plane, or with more than 255 bytes.
+fn rejected_names() -> [alloc::string::String; 4] {
+    [
+        alloc::string::String::from("b:c"),
+        alloc::string::String::from("a*b"),
+        alloc::string::String::from("😀.txt"),
+        "x".repeat(256),
+    ]
+}
+
+/// Tests that renaming a file to a name that fatfs rejects fails, within a directory and across
+/// directories, and leaves the file in place with its data.
+#[test]
+fn rename_to_rejected_name_keeps_source() {
+    let fat: FatHandle = FatHandle::new();
+    fat.mkdir(&test_path("dir")).expect("mkdir should succeed");
+    for path in ["source.txt", "dir/source.txt"] {
+        let mut file: FatFile<'_> = fat
+            .create_new(&test_path(path), false, true)
+            .expect("create should succeed");
+        write_all(&mut file, b"data");
+    }
+    let free: u32 = fat.stats().expect("stats should succeed").free_clusters;
+
+    for name in rejected_names() {
+        let renames: [(&str, alloc::string::String); 3] = [
+            ("source.txt", name.clone()),
+            ("source.txt", alloc::format!("dir/{name}")),
+            ("dir/source.txt", name.clone()),
+        ];
+        for (source, target) in renames {
+            assert_eq!(
+                fat.rename(&test_path(source), &test_path(&target)),
+                Err(Fat32Error::InvalidPath),
+                "rename of {source} to {target} should fail"
+            );
+        }
+    }
+
+    for path in ["source.txt", "dir/source.txt"] {
+        let mut reader: FatFile<'_> = fat
+            .open(&test_path(path), true, false, false, false)
+            .expect("the source should remain");
+        assert_eq!(read_to_end(&mut reader), b"data", "{path} should keep its data");
+    }
+    assert_eq!(sorted_names(&fat, ""), ["dir", "source.txt"], "no entry should change");
+    assert_eq!(sorted_names(&fat, "dir"), ["source.txt"], "no entry should change");
+    let stats: FatStats = fat.stats().expect("stats should succeed");
+    assert_eq!(stats.free_clusters, free, "no cluster should leak");
+}
+
+/// Tests that creating a directory with a name that fatfs rejects fails without leaking a cluster.
+#[test]
+fn mkdir_with_rejected_name_keeps_clusters() {
+    let fat: FatHandle = FatHandle::new();
+    fat.mkdir(&test_path("dir")).expect("mkdir should succeed");
+    let free: u32 = fat.stats().expect("stats should succeed").free_clusters;
+
+    for name in rejected_names() {
+        for path in [name.clone(), alloc::format!("dir/{name}")] {
+            assert_eq!(
+                fat.mkdir(&test_path(&path)),
+                Err(Fat32Error::InvalidPath),
+                "mkdir of {path} should fail"
+            );
+        }
+    }
+
+    assert_eq!(sorted_names(&fat, ""), ["dir"], "no directory should be created");
+    assert!(sorted_names(&fat, "dir").is_empty(), "no directory should be created");
+    let stats: FatStats = fat.stats().expect("stats should succeed");
+    assert_eq!(stats.free_clusters, free, "no cluster should leak");
+}
+
+/// Tests that a rename to, or the creation of a directory with, a name that fatfs rejects reports
+/// a missing source or parent directory first, as fatfs does.
+#[test]
+fn rejected_name_reports_lookup_errors_first() {
+    let fat: FatHandle = FatHandle::new();
+    fat.create_new(&test_path("file.txt"), false, true)
+        .expect("create should succeed");
+
+    let missing_source: Result<(), Fat32Error> =
+        fat.rename(&test_path("missing.txt"), &test_path("b:c"));
+    assert_eq!(missing_source, Err(Fat32Error::NotFound), "rename should miss the source");
+    let missing_parent: Result<(), Fat32Error> =
+        fat.rename(&test_path("file.txt"), &test_path("missing/b:c"));
+    assert_eq!(missing_parent, Err(Fat32Error::NotFound), "rename should miss the parent");
+    let missing_parent: Result<(), Fat32Error> = fat.mkdir(&test_path("missing/b:c"));
+    assert_eq!(missing_parent, Err(Fat32Error::NotFound), "mkdir should miss the parent");
+    let file_parent: Result<(), Fat32Error> = fat.mkdir(&test_path("file.txt/b:c"));
+    assert_eq!(file_parent, Err(Fat32Error::NotADirectory), "mkdir should find a file parent");
+}
+
 // -- file_raw_region tests ---------------------------------------------------
 
 /// Tests that file_raw_region returns None for non-existent files.
