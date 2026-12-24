@@ -116,6 +116,39 @@ pass it on a dedicated machine, configure the machine as follows, or the benchma
 - Both: keep other workloads off the machine while the benchmarks run, so that the background load
   stays below 10%.
 
+## Performance Counters
+
+With `-counters`, `nanvix-bench` collects the performance counters of the processes that host the
+user VMs, with all their threads (the vCPU threads that run the guest included), and the threads
+and processes that they start. Counting adds work to the counted threads, so compare the latencies
+of a run with `-counters` only with those of other runs with it. Other benchmarks reject it.
+
+| Benchmark        | Counted process                      | Sample of an iteration                   |
+| ---------------- | ------------------------------------ | ---------------------------------------- |
+| `boot-time`      | `nanvix-bench`, which hosts the VM   | From the start of the VM to its teardown |
+| `cold-start`     | The `nanvixd` of the iteration       | The whole life of that `nanvixd`         |
+| `cold-start-uvm` | The `nanvixd` that serves every VM   | From the NEW request to the KILL reply   |
+
+- Linux: `perf_event_open()` in counting mode, with `cycles`, `instructions` (and their ratio,
+  `ipc`), `cache-misses`, `branch-misses`, and `task-clock`, the CPU time in nanoseconds, which
+  works even where the CPU exposes no hardware event. The counters of a `nanvixd` are opened on the
+  thread that spawns it, disabled until it calls `exec()`, so they count none of the work of
+  `nanvix-bench`. Those of `nanvix-bench` are opened before it starts its other threads, which
+  inherit them. They count user and kernel mode if `kernel.perf_event_paranoid` is at most 1, and
+  else user mode only, without the host kernel (KVM included) and the guest kernel. Counts that the
+  kernel multiplexed are scaled by the time enabled over the time counted.
+- Windows: `cycle-time`, the cycles that `QueryProcessCycleTime()` charges to the threads of the
+  process, guest included, in user and kernel mode. It counts at the rate of the time-stamp counter
+  (TSC), whatever the frequency of the core. The hardware counters of Windows (PMCs), which need an
+  elevated ETW session and a CPU that exposes them, are not supported yet.
+
+After the environment report, `nanvix-bench` reports how each counter counts, or why it is
+unavailable (the error, `perf_event_paranoid`, and a hint), e.g., under the seccomp profile of a
+container, at `perf_event_paranoid` 3 or above, or in a VM without PMU passthrough, and runs the
+benchmark anyway, even with `-strict`. After the results, it prints to stderr the number of samples
+and the p50, p95, and p99 of each counter over the iterations. stdout does not change, and
+`scripts/benchmark.py` does not pass `-counters`.
+
 ## A/B Comparisons
 
 On a shared host, such as a GitHub-hosted runner, results vary much more from one run to the next

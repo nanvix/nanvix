@@ -5,7 +5,10 @@
 // Imports
 //==================================================================================================
 
-use crate::benchmark::Benchmark;
+use crate::{
+    benchmark::Benchmark,
+    counters::Recorder,
+};
 use ::anyhow::Result;
 use ::indicatif::{
     ProgressBar,
@@ -98,8 +101,9 @@ impl Benchmark {
     /// Runs the standalone cold-start benchmark. Each iteration spawns a fresh nanvixd process in
     /// interactive mode with the echo program, writes a payload to stdin, and measures the time
     /// until the echo response arrives on stdout.
+    /// The `recorder` collects the performance counters of each nanvixd, over its whole life.
     ///
-    pub async fn run_cold_start_standalone(&mut self) -> Result<()> {
+    pub async fn run_cold_start_standalone(&mut self, mut recorder: Recorder) -> Result<()> {
         let nanvixd_bin: PathBuf = self.standalone_nanvixd_path();
         let program: String = self.flavour.get_program(&self.binary_directory);
 
@@ -130,7 +134,7 @@ impl Benchmark {
             #[cfg(feature = "profile-time")]
             let (latency, phase_timings) = ::tokio::time::timeout(
                 Duration::from_secs(COLD_START_TIMEOUT_SECS),
-                self.run_standalone_iteration(&nanvixd_bin, &program),
+                self.run_standalone_iteration(&nanvixd_bin, &program, &mut recorder),
             )
             .await
             .map_err(|_| {
@@ -140,7 +144,7 @@ impl Benchmark {
             #[cfg(not(feature = "profile-time"))]
             let (latency, _phase_timings) = ::tokio::time::timeout(
                 Duration::from_secs(COLD_START_TIMEOUT_SECS),
-                self.run_standalone_iteration(&nanvixd_bin, &program),
+                self.run_standalone_iteration(&nanvixd_bin, &program, &mut recorder),
             )
             .await
             .map_err(|_| {
@@ -210,6 +214,7 @@ impl Benchmark {
                 }
             }
         }
+        recorder.print("the nanvixd of each iteration, over its whole life")?;
 
         Ok(())
     }
@@ -220,6 +225,7 @@ impl Benchmark {
         &self,
         nanvixd_bin: &PathBuf,
         program: &str,
+        recorder: &mut Recorder,
     ) -> Result<(u128, Option<serde_json::Map<String, serde_json::Value>>)> {
         let start: Instant = Instant::now();
 
@@ -237,7 +243,7 @@ impl Benchmark {
         #[cfg(not(feature = "profile-time"))]
         cmd.stderr(::std::process::Stdio::null());
 
-        let mut child: ::tokio::process::Child = cmd.spawn()?;
+        let mut child: ::tokio::process::Child = recorder.spawn(&mut cmd)?;
 
         // Write payload to stdin and drop it. Closing the pipe delivers EOF to the guest, causing
         // the echo program to exit after processing the payload.
@@ -270,6 +276,7 @@ impl Benchmark {
                 None => {
                     // Wait for nanvixd to exit cleanly.
                     let _ = child.wait().await;
+                    recorder.stop();
                     return Ok((elapsed.as_micros(), None));
                 },
             };
@@ -288,6 +295,7 @@ impl Benchmark {
 
         // Wait for nanvixd to exit cleanly.
         let _ = child.wait().await;
+        recorder.stop();
 
         Ok((elapsed.as_micros(), phase_timings))
     }

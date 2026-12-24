@@ -15,7 +15,10 @@ use super::{
     CLEANUP_SLEEP_DURATION,
     WARMUP_SLEEP_DURATION,
 };
-use crate::benchmark::Benchmark;
+use crate::{
+    benchmark::Benchmark,
+    counters::Recorder,
+};
 use ::anyhow::Result;
 use ::indicatif::{
     ProgressBar,
@@ -160,7 +163,8 @@ enum GatewayStream {
 
 impl NanvixdSession {
     /// Spawns one standalone daemon and waits for its HTTP readiness endpoint.
-    async fn spawn(benchmark: &Benchmark) -> Result<Self> {
+    /// The `recorder` collects the performance counters of the daemon.
+    async fn spawn(benchmark: &Benchmark, recorder: &mut Recorder) -> Result<Self> {
         let nanvixd_path = benchmark.standalone_nanvixd_path();
         if !nanvixd_path.exists() {
             anyhow::bail!("nanvixd binary not found at {}", nanvixd_path.display());
@@ -187,7 +191,7 @@ impl NanvixdSession {
             .current_dir(benchmark.working_directory())
             .kill_on_drop(true);
 
-        let child: Child = command.spawn()?;
+        let child: Child = recorder.spawn(&mut command)?;
         let mut session: Self = Self {
             child,
             request_url,
@@ -481,7 +485,9 @@ impl GatewayStream {
 
 impl Benchmark {
     /// Measures fresh User VM startup through the first standalone gateway echo.
-    pub async fn run_cold_start_uvm(&mut self) -> Result<()> {
+    /// The `recorder` collects the performance counters of the daemon over each iteration, from
+    /// the NEW request to the reply to the KILL request that releases the User VM.
+    pub async fn run_cold_start_uvm(&mut self, mut recorder: Recorder) -> Result<()> {
         let progress: ProgressBar = ProgressBar::new(
             self.iterations
                 .try_into()
@@ -495,16 +501,18 @@ impl Benchmark {
         );
         progress.set_message("Benchmark progress:");
 
-        let mut nanvixd: NanvixdSession = NanvixdSession::spawn(self).await?;
+        let mut nanvixd: NanvixdSession = NanvixdSession::spawn(self, &mut recorder).await?;
         let run_result: Result<()> = async {
             let mut latencies: Vec<u128> = Vec::with_capacity(self.iterations);
             for _ in 0..self.iterations {
+                recorder.start();
                 let start: Instant = Instant::now();
                 let mut session: GatewaySession = nanvixd.spawn_vm(self).await?;
                 let echo_result: Result<()> = session.round_trip(COLD_START_PAYLOAD).await;
                 let latency: u128 = start.elapsed().as_micros();
                 let terminate_result: Result<()> = nanvixd.terminate_vm(session).await;
                 combine_results(echo_result, terminate_result)?;
+                recorder.stop();
 
                 latencies.push(latency);
                 progress.inc(1);
@@ -517,6 +525,7 @@ impl Benchmark {
             println!("p50: {} us", latencies[(self.iterations as f64 * 0.50) as usize]);
             println!("p95: {} us", latencies[(self.iterations as f64 * 0.95) as usize]);
             println!("p99: {} us", latencies[(self.iterations as f64 * 0.99) as usize]);
+            recorder.print("the persistent nanvixd, per iteration")?;
 
             Ok(())
         }
@@ -545,7 +554,8 @@ impl Benchmark {
         );
         progress.set_message("Benchmark progress:");
 
-        let mut nanvixd: NanvixdSession = NanvixdSession::spawn(self).await?;
+        let mut nanvixd: NanvixdSession =
+            NanvixdSession::spawn(self, &mut Recorder::new(None)).await?;
         let run_result: Result<()> = async {
             let mut session: GatewaySession = nanvixd.spawn_vm(self).await?;
             let measurement_result: Result<()> = async {

@@ -137,6 +137,30 @@ fn parse_makes_environment_warnings_fatal_only_with_strict() {
 }
 
 #[test]
+fn parse_accepts_counters_only_for_benchmarks_that_collect_them() {
+    let cases: [(&str, bool); 4] = [
+        ("boot-time", true),
+        ("cold-start", true),
+        ("cold-start-uvm", true),
+        ("warm-start-vmm", false),
+    ];
+
+    for (benchmark, accepted) in cases {
+        let args: Vec<String> = ["nanvix-bench", "-benchmark", benchmark, "-counters"]
+            .map(String::from)
+            .to_vec();
+
+        match Args::parse(args) {
+            Ok(args) => assert!(accepted && args.counters(), "unexpected success for {benchmark}"),
+            Err(error) => assert!(
+                !accepted && error.to_string().contains("does not accept -counters"),
+                "unexpected error for {benchmark}: {error}"
+            ),
+        }
+    }
+}
+
+#[test]
 fn parse_accepts_bin_directory_only_when_given() {
     let args: Vec<String> = [
         "nanvix-bench",

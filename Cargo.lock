@@ -1958,6 +1958,7 @@ dependencies = [
  "fatfs",
  "indicatif",
  "koptions",
+ "libc",
  "log",
  "multiimage",
  "nanvix",
