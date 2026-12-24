@@ -165,7 +165,8 @@ pub(crate) async fn test_with_http_executor(
                         program_path.as_str(),
                         workload.program_args(),
                         workload.program_env(),
-                    )?;
+                    )?
+                    .with_terminal(workload.terminal());
 
                     // A workload whose standard streams go through host endpoints has no gateway.
                     if let Some(expected_error) = workload.expected_error() {

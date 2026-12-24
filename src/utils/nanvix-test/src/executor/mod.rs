@@ -84,6 +84,12 @@ pub struct WorkloadSpec<'a> {
     /// of its own, as it does its stdout payload, which must then be the expected output.
     ///
     expected_error: Option<&'a str>,
+    ///
+    /// # Description
+    ///
+    /// Whether the console of the workload is a terminal, rather than a pipe.
+    ///
+    terminal: bool,
 }
 
 impl<'a> WorkloadSpec<'a> {
@@ -124,6 +130,7 @@ impl<'a> WorkloadSpec<'a> {
             expect_empty_output,
             expected_exit_code,
             expected_error: None,
+            terminal: false,
         }
     }
 
@@ -155,6 +162,35 @@ impl<'a> WorkloadSpec<'a> {
     /// Returns the optional expected stderr payload, when provided.
     pub const fn expected_error(&self) -> Option<&'a str> {
         self.expected_error
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Sets whether the console of the workload is a terminal, rather than a pipe.
+    ///
+    /// # Parameters
+    ///
+    /// - `terminal`: Whether the console of the workload is a terminal.
+    ///
+    /// # Return Value
+    ///
+    /// Returns the workload specification with the mode of its console.
+    pub const fn with_terminal(mut self, terminal: bool) -> Self {
+        self.terminal = terminal;
+        self
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Retrieves whether the console of the workload is a terminal.
+    ///
+    /// # Return Value
+    ///
+    /// Returns `true` if the console of the workload is a terminal.
+    pub const fn terminal(&self) -> bool {
+        self.terminal
     }
 
     ///

@@ -126,6 +126,7 @@ async fn run(
         HostFilter::allow_all(),
         HostIngress::Deny,
         false,
+        true,
         #[cfg(feature = "gdb")]
         gdb_port,
     );

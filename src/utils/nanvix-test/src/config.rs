@@ -601,6 +601,11 @@ pub struct TestCaseConfig {
     /// output must then be exactly `expected_output`, or empty without it. Only supported by the
     /// `http` executor, without `kill_signal`.
     pub expected_error: Option<String>,
+    /// Whether the console of the workload is a terminal (line editing and echo), which the `http`
+    /// executor asks nanvixd for in its NEW request, if set and true. Otherwise, the console
+    /// behaves as a pipe. Only supported by the `http` executor: the others take no value, as
+    /// their consoles are what they are.
+    pub terminal: Option<bool>,
 }
 
 impl TestCaseConfig {
@@ -655,6 +660,7 @@ impl TestCaseConfig {
         let distinct_output_field: String = format!("{entry_prefix}.distinct_output");
         let time_limit_ms_field: String = format!("{entry_prefix}.time_limit_ms");
         let expected_error_field: String = format!("{entry_prefix}.expected_error");
+        let terminal_field: String = format!("{entry_prefix}.terminal");
 
         Ok(Self {
             executor: read_required_string(table, "executor", executor_field.as_str())?,
@@ -730,6 +736,10 @@ impl TestCaseConfig {
                 "expected_error",
                 expected_error_field.as_str(),
             )?,
+            terminal: table
+                .contains_key("terminal")
+                .then(|| read_bool_with_default(table, "terminal", terminal_field.as_str(), false))
+                .transpose()?,
         })
     }
 
@@ -828,6 +838,15 @@ impl TestCaseConfig {
             let reason: String = format!(
                 "tests[{index}] cannot set 'distinct_output' when executor is '{}' (only the \
                  'snapshot-restore' executor supports it)",
+                self.executor
+            );
+            return Err(::anyhow::anyhow!(reason));
+        }
+
+        if self.terminal.is_some() && self.executor != "http" {
+            let reason: String = format!(
+                "tests[{index}] cannot set 'terminal' when executor is '{}' (only the 'http' \
+                 executor supports it)",
                 self.executor
             );
             return Err(::anyhow::anyhow!(reason));

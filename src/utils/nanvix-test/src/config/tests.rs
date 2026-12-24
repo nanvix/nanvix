@@ -98,6 +98,7 @@ fn validate_accepts_expected_exit_code() -> Result<()> {
         distinct_output: false,
         time_limit_ms: None,
         expected_error: None,
+        terminal: None,
     };
     config.validate(0)?;
     Ok(())
@@ -128,6 +129,7 @@ fn validate_accepts_absent_expected_exit_code() -> Result<()> {
         distinct_output: false,
         time_limit_ms: None,
         expected_error: None,
+        terminal: None,
     };
     config.validate(0)?;
     Ok(())
@@ -226,6 +228,7 @@ fn validate_rejects_both_program_args_and_padding_len() {
         distinct_output: false,
         time_limit_ms: None,
         expected_error: None,
+        terminal: None,
     };
     let result = config.validate(0);
     assert!(
@@ -259,6 +262,7 @@ fn config_with_build_modes(build_modes: Vec<String>) -> TestCaseConfig {
         distinct_output: false,
         time_limit_ms: None,
         expected_error: None,
+        terminal: None,
     }
 }
 
@@ -566,6 +570,23 @@ fn validate_rejects_empty_or_misplaced_expected_error() -> Result<()> {
     let mut config: TestCaseConfig = config_with_signal("terminal", None);
     config.expected_error = Some("error".to_string());
     assert!(config.validate(0).is_err(), "validate() must reject it for other executors");
+    Ok(())
+}
+
+#[test]
+fn validate_rejects_terminal_for_other_executors() -> Result<()> {
+    let mut table: Table = build_test_table("http", None);
+    table.insert("program".to_string(), Value::String("./bin/test-program".to_string()));
+    table.insert("terminal".to_string(), Value::Boolean(true));
+    let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
+    assert_eq!(config.terminal, Some(true));
+    config.validate(0)?;
+    // Even `false` is rejected, which other executors could not honor either.
+    for terminal in [false, true] {
+        let mut config: TestCaseConfig = config_with_signal("terminal", None);
+        config.terminal = Some(terminal);
+        assert!(config.validate(0).is_err(), "validate() must reject 'terminal' ({terminal})");
+    }
     Ok(())
 }
 

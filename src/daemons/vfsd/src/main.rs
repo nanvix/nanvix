@@ -13,6 +13,7 @@
 //==================================================================================================
 
 mod assembler;
+mod console_mode;
 mod console_wait;
 mod error;
 mod handler;
@@ -149,6 +150,29 @@ pub fn main() {
         ::syscall::poll::input_message::PollInputRequest::build_subscription(tid);
     ::sys::kcall::ipc::__kcall_send(&subscription)
         .expect("failed to subscribe to console input notifications");
+
+    // The host replies to the subscription with the mode of the console, before any input. vfsd
+    // applies it before it serves any request, so that no input is cooked in another mode, and
+    // buffers the messages that arrive meanwhile, as during the signup.
+    loop {
+        let message: Message =
+            ::sys::kcall::ipc::__kcall_recv().expect("failed to receive the console mode");
+        if let Some(terminal) = console_mode::console_mode(&message) {
+            if !terminal {
+                ::vfs::fd::vfs_console_device_set_pipe_mode();
+            }
+            ::syslog::info!("received console mode (terminal={})", terminal);
+            break;
+        }
+        if matches!(message.message_type, MessageType::Ipc | MessageType::ThreadTerminationEvent) {
+            buffered_messages.push_back(message);
+        } else {
+            ::syslog::error!(
+                "discarding message while waiting for the console mode (type={:?})",
+                message.message_type
+            );
+        }
+    }
 
     // Delay HostFS read-delivery retries without sleeping the single-threaded event loop.
     let main_tid_raw: usize = tid

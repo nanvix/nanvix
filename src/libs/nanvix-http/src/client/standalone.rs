@@ -653,6 +653,7 @@ impl super::HttpClient {
             endpoints
                 .as_ref()
                 .is_some_and(StdioEndpoints::separates_stderr),
+            message.terminal,
             #[cfg(feature = "gdb")]
             state.config.gdb_port(),
         );

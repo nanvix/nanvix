@@ -91,14 +91,18 @@ Startup in [`main.rs`](../../src/daemons/vfsd/src/main.rs) proceeds as follows:
 4. Send a signup request to `procd`.
 5. Wait for `SignupResponse`, buffering guest IPC and thread-termination events that arrive before
    signup completes.
-6. Send a one-way `ConsoleInputSubscribe` IKC request.
+6. Send a `ConsoleInputSubscribe` IKC request, and wait for the `ConsoleMode` reply of the host,
+   which tells whether the console is a terminal, or behaves as a pipe: apply it to the console
+   (`vfs_console_device_set_pipe_mode()`) before serving any request, so that no input is cooked in
+   another mode. Guest IPC and thread-termination events that arrive meanwhile are buffered, as
+   during signup; other messages are logged and discarded.
 7. Start the HostFS read-retry timer thread.
 8. Create the request assemblers, HostFS pending queue, and console and pipe wait tables.
 9. Dispatch the buffered messages, in arrival order, and enter the main receive loop.
 
 Root-image initialization failures are logged and startup continues. Failure to send the console
-subscription is fatal, but the subscription has no acknowledgement; a later host-side registration
-failure is visible only in UserVM logs.
+subscription, or to receive the reply, is fatal. The host always replies with the mode, so a host
+that never does (one of another Nanvix version) leaves `vfsd` waiting.
 
 The main loop receives every message through `__kcall_recv()` and dispatches by transport:
 
@@ -471,8 +475,13 @@ by itself.
 
 ### Console Protocol
 
-At startup, `vfsd` sends a console-input subscription. The kernel later sends
-`ConsoleInputAvailable` over IKC. Notifications are accepted only from the kernel sender.
+At startup, `vfsd` sends a console-input subscription, to which the host replies with
+`ConsoleMode`, before any input notification: whether the console is a terminal (line editing,
+echo, and terminal-generated signals), or behaves as a pipe, which passes every input byte as it is
+(see [Startup and Event Loop](#startup-and-event-loop)). The console-input broker of the host then
+sends `ConsoleInputAvailable` over IKC whenever input awaits. It sends `ConsoleMode` too, first,
+which keeps the two in order. Both reach `vfsd` from the kernel sender, the only sender from which
+it accepts them.
 
 A console read follows this service-side protocol:
 
@@ -847,7 +856,7 @@ table refuses a request beyond its per-thread bound, or with the identity of a p
 `ResourceBusy` too (see [State Ownership](#state-ownership)).
 
 Most runtime failures are logged and isolated to one request so the daemon can continue. Startup
-failures in essential identity, signup, or sending the console subscription are fatal.
+failures in essential identity, signup, or the console subscription and its reply are fatal.
 
 ## Current Limits
 

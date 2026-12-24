@@ -288,6 +288,8 @@ impl Terminal {
             self.config.host_filter(),
             self.config.host_ingress(),
             false,
+            // The guest reads the terminal of the user, whose input the guest echoes.
+            true,
             #[cfg(feature = "gdb")]
             self.config.gdb_port(),
         );

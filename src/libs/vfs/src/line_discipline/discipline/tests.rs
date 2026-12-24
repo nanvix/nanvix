@@ -6,6 +6,7 @@ use ::sysapi::termios::{
     ECHO,
     ICANON,
     ISIG,
+    VMIN,
 };
 
 /// Reads all immediately-available bytes into a freshly allocated vector of length `max`.
@@ -95,6 +96,23 @@ fn raw_mode_echoes_when_enabled() {
     let echo: Vec<u8> = ld.push_input(b"xy");
     assert_eq!(echo, b"xy", "raw bytes are echoed verbatim when ECHO is set");
     assert_eq!(read_bytes(&mut ld, 16), b"xy");
+}
+
+/// Tests that a console in pipe mode delivers every byte as it is, at once and without echo, and
+/// ends its input only at the end of the host stream, even if a read did not wait for input before.
+#[test]
+fn pipe_mode_passes_bytes_as_they_are() {
+    let mut ld: LineDiscipline = LineDiscipline::default();
+    ld.termios.c_cc[VMIN] = 0;
+    ld.set_pipe_mode();
+    // Interrupt (^C), end-of-file (^D), carriage return, and erase are data.
+    let input: &[u8] = b"a\x03b\x04c\rd\x7fe";
+    assert!(ld.push_input(input).is_empty(), "a pipe echoes nothing");
+    assert!(ld.take_signals().is_empty(), "^C raises no signal");
+    assert_eq!(read_bytes(&mut ld, 64), input, "every byte reaches the reader as it is");
+    assert_eq!(ld.read(&mut [0u8; 16]), ConsoleReadOutcome::WouldBlock);
+    ld.push_eof();
+    assert_eq!(ld.read(&mut [0u8; 16]), ConsoleReadOutcome::Eof);
 }
 
 /// Tests that `^D` on an empty line yields a zero-length read (EOF).
