@@ -117,8 +117,8 @@ $(DLFCN_TEST_LIB_ALIGNED_SO): $(DLFCN_TEST_LIB_OBJECT) $(DLFCN_TEST_LIB_ALIGNED_
 	$(NANVIX_LIBC_LD) $(DLFCN_TEST_LIB_LDFLAGS) -z max-page-size=0x10000 \
 		$(DLFCN_TEST_LIB_OBJECT) $(DLFCN_TEST_LIB_ALIGNED_OBJECT) -o $@
 
-# A library whose destructor takes a while (see test-c-fork-locks/libs/slowdtor.c), which cases 19
-# and 20 of test-c-fork-locks load and unload while they fork children.
+# A library whose destructor the test can hold (see test-c-fork-locks/libs/slowdtor.c), which cases
+# 19 and 20 of test-c-fork-locks load and unload while they fork children.
 $(DLFCN_TEST_LIB_SLOWDTOR_OBJECT): $(DLFCN_TEST_LIB_SLOWDTOR_SOURCE) $(DLFCN_TEST_LIBS_MAKEFILE)
 	@$(MKDIR_CMD) $(dir $@)
 	@echo "[dlfcn-test] compiling libslowdtor for $(TARGET)"
