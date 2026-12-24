@@ -467,8 +467,9 @@ POSIX_TEST_INITRDS := $(foreach suite,$(ALL_POSIX_TESTS),$(BINARIES_DIR)/$(suite
 # carries lib/libmul.so (the target-specific fixture built by
 # dlfcn-test-libs.mk) so dlfcn-c can dlopen("lib/libmul.so"), the copies of
 # it that are linked at a nonzero address (lib/libmul-high.so,
-# lib/libmul-high-gnu.so and lib/libmul-too-high.so), and the copy whose
-# loadable segments are aligned to 64 KiB (lib/libmul-aligned.so). Suites that
+# lib/libmul-high-gnu.so and lib/libmul-too-high.so), the copy whose
+# loadable segments are aligned to 64 KiB (lib/libmul-aligned.so), and the
+# library whose destructor takes a while (lib/libslowdtor.so). Suites that
 # need the image are listed in POSIX_TEST_RAMFS_SUITES. Suites with their own
 # fixtures (the dlfcn global/needed variants, below) override the image with a
 # per-suite one.
@@ -503,6 +504,7 @@ $(POSIX_TEST_RAMFS_IMG): $(POSIX_TEST_RAMFS_SEED)/marker.txt \
 	$(CP_CMD) $(LIBRARIES_DIR)/libmul-high-gnu.so $(POSIX_TEST_RAMFS_SEED)/lib/
 	$(CP_CMD) $(LIBRARIES_DIR)/libmul-too-high.so $(POSIX_TEST_RAMFS_SEED)/lib/
 	$(CP_CMD) $(LIBRARIES_DIR)/libmul-aligned.so $(POSIX_TEST_RAMFS_SEED)/lib/
+	$(CP_CMD) $(LIBRARIES_DIR)/libslowdtor.so $(POSIX_TEST_RAMFS_SEED)/lib/
 	$(MKRAMFS) -o $(POSIX_TEST_RAMFS_IMG) $(POSIX_TEST_RAMFS_SEED)
 
 #---------------------------------------------------------------------------------------------------
