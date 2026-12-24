@@ -2,6 +2,10 @@
 // Licensed under the MIT License.
 
 use super::*;
+use oci_spec::runtime::{
+    Process,
+    Spec,
+};
 
 fn make_labels(pairs: &[(&str, &str)]) -> HashMap<String, String> {
     pairs
@@ -75,4 +79,31 @@ fn empty_ramfs_root_treated_as_none() {
 
     let config = NanvixImageConfig::from_annotations(&labels).unwrap();
     assert!(config.ramfs_root.is_none());
+}
+
+/// A spec without Nanvix annotations, as `ctr run` writes on Windows, gets its configuration from
+/// the `com.nanvix.*` variables of its environment, over which Nanvix annotations take precedence.
+#[test]
+fn from_oci_spec_falls_back_on_environment() {
+    let mut process: Process = Process::default();
+    process.set_env(Some(vec![
+        "PATH=/bin".to_string(),
+        "com.nanvix.os=nanvix".to_string(),
+        "com.nanvix.initrd.path=/initrd/env.elf".to_string(),
+        "com.nanvix.ramfs.root=/ramfs".to_string(),
+    ]));
+    let mut spec: Spec = Spec::default();
+    spec.set_process(Some(process));
+    spec.set_annotations(Some(make_labels(&[("org.opencontainers.image.title", "app")])));
+    let config = NanvixImageConfig::from_oci_spec(&spec).expect("no configuration from env");
+    assert_eq!(config.initrd_path, "/initrd/env.elf");
+    assert_eq!(config.ramfs_root, Some("/ramfs".to_string()));
+
+    spec.set_annotations(Some(make_labels(&[
+        (annotations::OS, "nanvix"),
+        (annotations::INITRD_PATH, "/initrd/app.elf"),
+    ])));
+    let config = NanvixImageConfig::from_oci_spec(&spec).expect("no configuration");
+    assert_eq!(config.initrd_path, "/initrd/app.elf");
+    assert!(config.ramfs_root.is_none(), "annotations merged with the environment");
 }

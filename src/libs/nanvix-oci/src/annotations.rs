@@ -29,3 +29,6 @@ pub const RAMFS_ROOT: &str = "com.nanvix.ramfs.root";
 
 /// Optional Nanvix version compatibility hint.
 pub const VERSION: &str = "com.nanvix.version";
+
+/// Prefix of the keys of the Nanvix annotations.
+pub const PREFIX: &str = "com.nanvix.";

@@ -364,11 +364,10 @@ Linux implementation in the following ways:
 ## Running Containers
 
 The containerd shim (`containerd-shim-nanvix-v1.exe`) runs Nanvix OCI images (see
-[Building Nanvix OCI Images](docker-images.md)) with containerd 2.0 or later on Windows too, with one
-restriction: containerd must give the task no rootfs mounts. containerd on Windows cannot unpack a
-Nanvix image into a directory that the shim can read (see [Image-Based Runs](#image-based-runs)), so
-you unpack the image yourself, and run the task with `ctr run --config`, from an OCI runtime spec
-whose `root.path` names the unpacked image.
+[Building Nanvix OCI Images](docker-images.md)) with containerd 2.0 or later on Windows too, in two
+ways: from the image, which the `windows-lcow` snapshotter of containerd unpacks (see
+[Image-Based Runs](#image-based-runs)), or from an image that you unpack yourself, with
+`ctr run --config` and an OCI runtime spec whose `root.path` names the unpacked image.
 
 Build the shim along with the rest of Nanvix, which places `containerd-shim-nanvix-v1.exe` in
 `bin\`:
@@ -463,17 +462,61 @@ background (`ctr run -d --null-io`), with its `nanvixd`.
 
 ### Image-Based Runs
 
-On Windows, the shim cannot run a task that containerd creates from an image, such as with
-`ctr run <image> <id>` or through the CRI plugin (Kubernetes), as containerd gives such a task a
-rootfs mount that the shim cannot read:
+containerd runs a task from an image, as with `ctr run <image> <id>` or through the CRI plugin
+(Kubernetes), with a snapshotter, which unpacks the image and gives the task a rootfs mount. Its
+default snapshotter on Windows, `windows`, cannot unpack a Linux image such as a Nanvix one: use
+`windows-lcow`, which unpacks each layer of the image into an ext4 file system for a Linux utility
+VM, and gives the task an `lcow-layer` mount of them (the shim rejects any other rootfs mount). The
+shim extracts the initrd binary and the ramfs directory of the task from these layers, as overlayfs
+would stack them (whiteouts and opaque directories included), to the `lcow-rootfs` directory of the
+bundle of the task, which it removes when containerd deletes the task. It extracts only regular
+files and directories: a symbolic link or a special file in the ramfs directory, or on the path of
+a file to extract, makes it fail (`mkramfs` follows symbolic links on Linux, and skips the others).
 
-- The default snapshotter, `windows`, cannot unpack a Nanvix image: it expects Windows layers.
-- The `windows-lcow` snapshotter (`ctr run --snapshotter windows-lcow --platform linux/amd64`)
-  unpacks it into ext4 layers for a Linux utility VM, and gives the task an `lcow-layer` mount,
-  which nothing on the host mounts.
+The snapshotter gives each container a scratch disk, a copy of `scratch.vhdx` in its root directory,
+which it creates with `runhcs.exe create-scratch` and a Linux utility VM if missing. The shim never
+uses it: on a host without such a VM, create an empty file instead if there is none, for example for
+the default root directory of containerd:
 
-The shim then fails to create the task, with an error that names the type of the mount. Reading
-`lcow-layer` mounts is tracked in [#3744](https://github.com/nanvix/nanvix/issues/3744).
+```powershell
+$scratch = 'C:\ProgramData\containerd\root\io.containerd.snapshotter.v1.windows-lcow\scratch.vhdx'
+if (-not (Test-Path $scratch)) { New-Item -ItemType File -Force $scratch }
+```
+
+On Windows, `ctr run` passes neither the labels of the image nor its `--label` flags to the shim, so
+pass the `com.nanvix.*` settings as environment variables of the task, which the shim reads from a
+spec without `com.nanvix.*` annotations (an image that sets them with `ENV` needs no flag). And
+`ctr run` resolves the image for the platform of the host there, whatever its `--platform` flag
+says, so it cannot pick the Linux manifest of an image index, such as one that Docker builds with
+attestations: save the image as a single manifest, and import it without unpacking it, which
+`ctr run` does:
+
+```powershell
+docker save --platform linux/amd64 myapp:latest -o myapp.tar
+ctr images import --platform linux/amd64 --no-unpack myapp.tar
+ctr run --rm --null-io --snapshotter windows-lcow --platform linux/amd64 `
+    --runtime io.containerd.nanvix.v1 `
+    --env com.nanvix.os=nanvix --env com.nanvix.arch=x86 `
+    --env com.nanvix.initrd.path=/initrd/myapp.elf --env com.nanvix.ramfs.root=/ramfs `
+    docker.io/library/myapp:latest myapp
+```
+
+For the CRI plugin, give the runtime of the shim the `windows-lcow` snapshotter, and pull its images
+for `linux/amd64` with it. `pod_annotations` passes the `com.nanvix.*` annotations of a pod to its
+containers; without them, the shim reads the environment of each container:
+
+```toml
+version = 3
+
+[plugins.'io.containerd.cri.v1.images'.runtime_platforms.nanvix]
+  platform = 'linux/amd64'
+  snapshotter = 'windows-lcow'
+
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.nanvix]
+  runtime_type = 'io.containerd.nanvix.v1'
+  snapshotter = 'windows-lcow'
+  pod_annotations = ['com.nanvix.*']
+```
 
 ## Configuration File
 
