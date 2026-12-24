@@ -45,10 +45,6 @@ pub struct FdEntry {
     pub mount: Option<MountId>,
     /// The access of the mount of the descriptor; a synthetic directory is read-only.
     pub access: MountAccess,
-    /// Whether the descriptor was opened with `O_APPEND`, so that its writes without an offset
-    /// append. The host file is not in append mode, so that its positional writes honor their
-    /// offset.
-    pub append: bool,
     /// Names of the nodes of the mount tree below the directory, which its listings show.
     nodes: Vec<OsString>,
     /// Cached directory entries (rebuilt whenever a listing starts at its first entry).
@@ -81,7 +77,7 @@ impl FdEntry {
     ///
     /// # Returns
     ///
-    /// The entry, whose listings show no node of the mount tree, and whose writes do not append.
+    /// The entry, whose listings show no node of the mount tree.
     ///
     pub fn new(
         file: Option<File>,
@@ -97,16 +93,9 @@ impl FdEntry {
             execute_position: 0,
             mount,
             access,
-            append: false,
             nodes: Vec::new(),
             dir_cache: None,
         }
-    }
-
-    /// Makes the writes of the descriptor without an offset append if `append` is set.
-    pub fn with_append(mut self, append: bool) -> Self {
-        self.append = append;
-        self
     }
 
     /// Makes listings of the directory show `nodes`, the names of the nodes of the mount tree below

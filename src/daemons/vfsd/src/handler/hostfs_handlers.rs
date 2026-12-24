@@ -983,9 +983,10 @@ pub(crate) fn handle_write_with_hostfs(
                         return Some(build_error(source_tid, fat32_to_error_code(&error)));
                     },
                 };
-                // A write through a descriptor opened with `O_APPEND` goes to the end of the file,
-                // which only hostfsd knows, so it is sent without an offset, and hostfsd appends
-                // it. The virtual offset then moves to the end of the file that it reports.
+                // A write through a descriptor with `O_APPEND`, which `open()` or `F_SETFL` set,
+                // goes to the end of the file, which only hostfsd knows, so it is sent without an
+                // offset, and hostfsd appends it. The virtual offset then moves to the end of the
+                // file that it reports.
                 let request_offset: i64 = if ::vfs::fd::vfs_get_status_flags(fd) & O_APPEND != 0 {
                     -1
                 } else {

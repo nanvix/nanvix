@@ -265,10 +265,11 @@ The following file operations are supported on hostfs-mounted paths (`/mnt/...`)
 | Unlink         | `unlinkat()`             | Removes file on host                                                                       |
 | Rename         | `renameat()`             | Both paths must resolve within one host mount (`EXDEV` otherwise)                          |
 
-A write through a descriptor opened with `O_APPEND` appends at the end of the file, wherever the
-file offset is, and leaves the offset past the bytes that it wrote, while `pwrite()` writes at its
-offset and leaves the file offset unchanged, as POSIX requires: `hostfsd` opens the host file
-without append mode, and appends each such write itself, atomically (with `pwritev2()` and
+A write through a descriptor with `O_APPEND`, which `open()` or `fcntl(F_SETFL)` set, appends at
+the end of the file, wherever the file offset is, and leaves the offset past the bytes that it
+wrote, while `pwrite()` writes at its offset and leaves the file offset unchanged, as POSIX
+requires: `vfsd` sends such a write without an offset, and `hostfsd`, which opens host files
+without append mode, appends each write without an offset itself, atomically (with `pwritev2()` and
 `RWF_APPEND` on Linux, or, before Linux 4.16, with `O_APPEND` set on the host descriptor for the
 write only, and at the end-of-file offset of `WriteFile()` on Windows). `O_APPEND` may come with
 `O_TRUNC`.
@@ -378,9 +379,9 @@ that exercises the full hostfs feature set in standalone mode. It is structured 
 1. **Mount lifecycle** — mount, double-mount rejection, umount, double-umount rejection, re-mount.
 2. **Filesystem operations** — mkdir/rmdir, create/unlink, rename on `/mnt` paths.
 3. **File operations** — write/read, positional reads and writes (`pread()`/`pwrite()`, which leave
-   the file offset unchanged, also through `O_APPEND` descriptors, whose `write()` appends), seek
-   (from start/end), fstat (size verification), ftruncate, fsync, and private mappings (`mmap()`)
-   on `/mnt` paths.
+   the file offset unchanged, also through `O_APPEND` descriptors, whose `write()` appends, also
+   once `fcntl(F_SETFL)` set `O_APPEND`), seek (from start/end), fstat (size verification),
+   ftruncate, fsync, and private mappings (`mmap()`) on `/mnt` paths.
 4. **Cross-filesystem consistency** — performs identical operations on both RAMFS and hostfs,
    verifying that results and error codes are consistent.
 

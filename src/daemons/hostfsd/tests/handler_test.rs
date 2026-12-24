@@ -1016,6 +1016,24 @@ fn test_append_descriptor_truncates() {
     assert_eq!(fs::read(&path).unwrap(), b"abcd");
 }
 
+/// A write without an offset appends, also through a descriptor opened without `O_APPEND`: vfsd
+/// sends that way the writes of a descriptor that `F_SETFL` gave `O_APPEND`, and every other write
+/// at its offset.
+#[test]
+fn test_write_without_offset_appends() {
+    let (mut handler, tmp) = setup();
+    let path: PathBuf = tmp.path().join("append.txt");
+    fs::write(&path, b"abcd").unwrap();
+    let fd: i32 = open_file(&mut handler, "append.txt", O_RDWR);
+    assert!(fd > 0, "open failed ({fd})");
+
+    let resp: WriteResponse = write_at(&mut handler, fd, b"e", -1);
+    assert_eq!((resp.bytes_written, resp.offset), (1, 5), "append");
+    let resp: WriteResponse = write_at(&mut handler, fd, b"Z", 0);
+    assert_eq!(resp.bytes_written, 1, "positional write");
+    assert_eq!(fs::read(&path).unwrap(), b"Zbcde");
+}
+
 //==================================================================================================
 // Tests: Stat
 //==================================================================================================

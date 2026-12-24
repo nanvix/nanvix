@@ -162,8 +162,13 @@ const DEFAULT_FILE_CREATION_MASK: mode_t = 0;
 const FILE_PERMISSION_BITS: mode_t = file_mode::S_IRWXU | file_mode::S_IRWXG | file_mode::S_IRWXO;
 
 /// Access mode and supported status flags retained by an open file description.
-const OPEN_STATUS_FLAGS: c_int =
-    file_access_mode::O_ACCMODE | file_status_flags::O_NONBLOCK | file_status_flags::O_SYNC;
+const OPEN_STATUS_FLAGS: c_int = file_access_mode::O_ACCMODE
+    | file_status_flags::O_APPEND
+    | file_status_flags::O_NONBLOCK
+    | file_status_flags::O_SYNC;
+
+/// Status flags of an open file description that `F_SETFL` changes.
+const SETTABLE_STATUS_FLAGS: c_int = file_status_flags::O_APPEND | file_status_flags::O_NONBLOCK;
 
 //==================================================================================================
 // Global State
@@ -685,10 +690,10 @@ pub fn vfs_pipe_is_last_ref(fd: c_int) -> bool {
 /// This is called by vfsd after receiving a successful OPEN response from hostfsd.
 /// The returned FD is handed back to the user process.
 ///
-/// `open_flags` are the flags the caller passed to `open`. The access mode, `O_NONBLOCK`, and
-/// advisory synchronization flags are recorded in the open file description, as for a local open, so
-/// `F_GETFL` and duplicates of the descriptor observe the access the host file was opened with.
-/// `O_APPEND` is recorded too, as vfsd sends the writes of such a descriptor without an offset, for
+/// `open_flags` are the flags the caller passed to `open`. The access mode, `O_APPEND`,
+/// `O_NONBLOCK`, and advisory synchronization flags are recorded in the open file description, as
+/// for a local open, so `F_GETFL` and duplicates of the descriptor observe the access the host file
+/// was opened with, and vfsd sends the writes of an `O_APPEND` descriptor without an offset, for
 /// hostfsd to append them. `O_CLOEXEC` and `O_CLOFORK` set `FD_CLOEXEC` and `FD_CLOFORK` on the new
 /// descriptor as its slot is allocated, so no `fork` or `exec` can observe the descriptor without
 /// them.
@@ -713,7 +718,7 @@ pub fn vfs_alloc_hostfs_with_id(
 ) -> Result<c_int, Fat32Error> {
     let handle: VfsFileHandle =
         VfsFileHandle::HostFs(HostFsHandle::new(remote_fd, is_dir, path, id));
-    let status_flags: c_int = open_flags & (OPEN_STATUS_FLAGS | file_status_flags::O_APPEND);
+    let status_flags: c_int = open_flags & OPEN_STATUS_FLAGS;
     alloc_fd_with_flags(handle, open_fd_flags(open_flags), status_flags)
 }
 
@@ -1585,6 +1590,11 @@ pub fn vfs_read(fd: c_int, buf: &mut [u8]) -> Result<c_size_t, Fat32Error> {
 ///
 /// Uses the virtual position tracker. If the position is past EOF, extends
 /// the file with zeros first, then writes and advances the virtual position.
+/// A descriptor whose open file description has `O_APPEND` writes at the end
+/// of the file instead, so that each write appends, whatever the position
+/// was: vfsd serves one request at a time, so no write of another descriptor
+/// comes in between. The position moves only once the write succeeds: a write
+/// that fails leaves it where it was, as POSIX requires.
 ///
 /// A handle that can only read, such as the one of a file of a read-only mount, fails with
 /// [`Fat32Error::ReadOnly`] right away, whatever the position is, since there is nothing to extend.
@@ -1604,10 +1614,17 @@ pub fn vfs_write(fd: c_int, buf: &[u8]) -> Result<c_size_t, Fat32Error> {
     }
 
     let size: u64 = entry.handle.size()?;
-    if (entry.virtual_pos as u64) > size {
-        // Extend file with zeros up to virtual_pos.
+    // TODO (#3757): Share the handle of a file among its open file descriptions, so that an append
+    // also follows the writes through the descriptors opened separately on the file.
+    let position: off_t = if entry.status_flags & file_status_flags::O_APPEND != 0 {
+        off_t::try_from(size).map_err(|_| Fat32Error::FileTooLarge)?
+    } else {
+        entry.virtual_pos
+    };
+    if (position as u64) > size {
+        // Extend file with zeros up to the position.
         entry.handle.seek(0, file_seek::SEEK_END)?;
-        let gap: usize = (entry.virtual_pos as u64 - size) as usize;
+        let gap: usize = (position as u64 - size) as usize;
         let zeros: [u8; 512] = [0u8; 512];
         let mut remaining: usize = gap;
         while remaining > 0 {
@@ -1620,10 +1637,10 @@ pub fn vfs_write(fd: c_int, buf: &[u8]) -> Result<c_size_t, Fat32Error> {
         }
     }
 
-    // Sync handle to virtual position, write, advance.
-    entry.handle.seek(entry.virtual_pos, file_seek::SEEK_SET)?;
+    // Sync handle to the position, write, then advance the virtual position.
+    entry.handle.seek(position, file_seek::SEEK_SET)?;
     let n: usize = entry.handle.write(buf)?;
-    entry.virtual_pos += n as off_t;
+    entry.virtual_pos = position + n as off_t;
     Ok(n as c_size_t)
 }
 
@@ -2701,8 +2718,8 @@ pub fn vfs_accessat(dirfd: c_int, path: &str) -> Result<(), Fat32Error> {
 ///   on the slot. Because these flags live per descriptor, setting them on one descriptor never
 ///   affects another that shares the same open file description through `dup` or `fork`.
 /// - `F_GETFL`/`F_SETFL` read and write the open-file status flags. `F_SETFL` stores only the
-///   mutable subset (currently `O_NONBLOCK`); the access-mode and creation bits are not changeable
-///   per POSIX.
+///   mutable subset (`O_APPEND` and `O_NONBLOCK`); the access-mode and creation bits are not
+///   changeable per POSIX.
 ///
 /// The duplication command `F_DUPFD` is *not* handled here: it is a slot-table allocation that the
 /// daemon routes to [`vfs_dup_from`]. Any other command returns [`Fat32Error::NotSupported`].
@@ -2719,12 +2736,12 @@ pub fn vfs_fcntl(fd: c_int, cmd: c_int, arg: c_int) -> Result<c_int, Fat32Error>
         },
         file_control_request::F_GETFL => Ok(entry_arc(fd)?.lock().status_flags),
         file_control_request::F_SETFL => {
-            // Persist only the mutable status-flag subset (currently `O_NONBLOCK`). The remaining
-            // bits (access mode, synchronization flags) are not changeable via `F_SETFL` per POSIX.
+            // Persist only the mutable status-flag subset. The remaining bits (access mode,
+            // synchronization flags) are not changeable via `F_SETFL` per POSIX.
             let file: OpenFile = entry_arc(fd)?;
             let mut entry = file.lock();
-            entry.status_flags = (entry.status_flags & !file_status_flags::O_NONBLOCK)
-                | (arg & file_status_flags::O_NONBLOCK);
+            entry.status_flags =
+                (entry.status_flags & !SETTABLE_STATUS_FLAGS) | (arg & SETTABLE_STATUS_FLAGS);
             Ok(0)
         },
         _ => Err(Fat32Error::NotSupported), // Other commands not supported.

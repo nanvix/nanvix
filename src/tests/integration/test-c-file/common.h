@@ -150,6 +150,10 @@ extern void test_pwrite(void);
 // Tests whether pwrite() and pwritev() write structures whose padding is uninitialized.
 extern void test_pwrite_padding(void);
 
+// Tests whether every write() through a descriptor with O_APPEND appends, whether pwrite() still
+// writes at its offset, and whether fcntl() reports, sets and clears O_APPEND.
+extern void test_append(void);
+
 // Tests whether we can write to a file using pwritev.
 extern void test_pwritev(void);
 

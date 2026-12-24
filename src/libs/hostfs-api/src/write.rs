@@ -19,8 +19,8 @@ pub struct WriteRequest {
     pub fd: i32,
     /// Number of bytes to write.
     pub count: u32,
-    /// File offset for positional write, or -1 for the current position, which hostfsd moves to the
-    /// end of the file first for a descriptor opened with `O_APPEND`.
+    /// File offset of a positional write, or -1 to append to the end of the file, which vfsd sends
+    /// for the writes of a descriptor with `O_APPEND`.
     pub offset: i64,
     /// Inline data (up to `MAX_INLINE_WRITE_DATA` bytes).
     pub data_len: u16,
