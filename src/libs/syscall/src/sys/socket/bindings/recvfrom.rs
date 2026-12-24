@@ -40,7 +40,8 @@ use ::syslog::trace_syscall;
 /// connectionless sockets, `recvfrom()` allows the application to retrieve the source address of
 /// the received data. For connection-oriented sockets, the source address is filled in but is
 /// typically not needed since the peer address is already known. This function blocks until data is
-/// available unless the socket is configured for non-blocking operation.
+/// available unless the socket is configured for non-blocking operation. This is a cancellation
+/// point.
 ///
 /// # Parameters
 ///
@@ -83,6 +84,7 @@ pub unsafe extern "C" fn recvfrom(
     sockaddr: *mut sockaddr,
     addrlen: *mut socklen_t,
 ) -> c_ssize_t {
+    crate::pthread::testcancel();
     {
         // Check if `buf` is valid.
         if buf.is_null() {
@@ -133,7 +135,9 @@ pub unsafe extern "C" fn recvfrom(
 
         // When no source address is requested, `recvfrom()` behaves like `recv()`.
         if sockaddr.is_null() {
-            return match unsafe { socket::syscall::recv_raw(sockfd, buf, len, flags) } {
+            return match crate::pthread::testcancel_if_interrupted(unsafe {
+                socket::syscall::recv_raw(sockfd, buf, len, flags)
+            }) {
                 Ok(bytes_received) => match bytes_received.try_into() {
                     Ok(bytes_received) => bytes_received,
                     Err(_error) => {
@@ -161,7 +165,9 @@ pub unsafe extern "C" fn recvfrom(
             return -1;
         }
 
-        match unsafe { socket::syscall::recvfrom_raw(sockfd, buf, len, flags) } {
+        match crate::pthread::testcancel_if_interrupted(unsafe {
+            socket::syscall::recvfrom_raw(sockfd, buf, len, flags)
+        }) {
             Ok((bytes_received, source)) => match bytes_received.try_into() {
                 Ok(bytes_received) => {
                     let (source, source_len): (sockaddr, socklen_t) = source.into();

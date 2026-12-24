@@ -27,7 +27,7 @@ use ::syslog::trace_syscall;
 ///
 /// # Description
 ///
-/// Opens the file specified by `pathname`.
+/// Opens the file specified by `pathname`. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -52,6 +52,8 @@ use ::syslog::trace_syscall;
 #[trace_syscall]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
+    crate::pthread::testcancel();
+
     // Check if `path` is null.
     if path.is_null() {
         ::syslog::trace!(
@@ -74,7 +76,7 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: mode_t) -
     };
 
     // Run system call and check for errors.
-    match fcntl::open(pathname, flags, mode) {
+    match crate::pthread::testcancel_if_interrupted(fcntl::open(pathname, flags, mode)) {
         Ok(fd) => fd,
         Err(error) => {
             ::syslog::warn!("open(): {error:?} (path={path:?}, flags={flags:?}, mode={mode:?})");

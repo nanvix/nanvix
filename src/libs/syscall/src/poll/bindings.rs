@@ -16,7 +16,10 @@ use crate::{
 };
 use ::alloc::vec::Vec;
 use ::core::ptr;
-use ::sys::error::ErrorCode;
+use ::sys::error::{
+    Error,
+    ErrorCode,
+};
 use ::sysapi::{
     ffi::{
         c_int,
@@ -37,7 +40,8 @@ use ::syslog::trace_syscall;
 ///
 /// # Description
 ///
-/// Waits for one of a set of file descriptors to become ready to perform I/O.
+/// Waits for one of a set of file descriptors to become ready to perform I/O. This is a
+/// cancellation point.
 ///
 /// # Parameters
 ///
@@ -62,6 +66,8 @@ use ::syslog::trace_syscall;
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn poll(fds: *mut pollfd, nfds: nfds_t, timeout: c_int) -> c_int {
+    crate::pthread::testcancel();
+
     if nfds as usize > OPEN_MAX {
         unsafe {
             *__errno_location() = ErrorCode::InvalidArgument.get();
@@ -93,7 +99,11 @@ pub unsafe extern "C" fn poll(fds: *mut pollfd, nfds: nfds_t, timeout: c_int) ->
     }
     let timeout: PollTimeout = timeout.into();
 
-    match syscall::poll(&poll_fds, timeout) {
+    // The descriptors are released before a canceled caller acts upon its request, which it does
+    // not return from.
+    let result: Result<Vec<PollEvents>, Error> = syscall::poll(&poll_fds, timeout);
+    drop(poll_fds);
+    match crate::pthread::testcancel_if_interrupted(result) {
         Ok(ready) => {
             let mut nready: c_int = 0;
             for (index, revent) in ready.iter().enumerate().take(nfds as usize) {

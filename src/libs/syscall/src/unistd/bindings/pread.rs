@@ -31,7 +31,7 @@ use ::syslog::trace_libcall;
 ///
 /// # Description
 ///
-/// Reads data from a file descriptor.
+/// Reads data from a file descriptor. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -63,6 +63,8 @@ pub unsafe extern "C" fn pread(
     count: c_size_t,
     offset: off_t,
 ) -> c_ssize_t {
+    crate::pthread::testcancel();
+
     // Check if buffer is invalid.
     if buffer.is_null() {
         ::syslog::warn!(
@@ -80,7 +82,9 @@ pub unsafe extern "C" fn pread(
 
     // Attempt to read from the file descriptor and check for errors. The buffer may be
     // uninitialized, so it is passed on as a raw pointer rather than as a slice.
-    match unsafe { unistd::pread_raw(fd, buffer.cast::<u8>(), count as usize, offset) } {
+    match crate::pthread::testcancel_if_interrupted(unsafe {
+        unistd::pread_raw(fd, buffer.cast::<u8>(), count as usize, offset)
+    }) {
         Ok(bytes_read) => bytes_read as c_ssize_t,
         Err(error) => {
             ::syslog::warn!(

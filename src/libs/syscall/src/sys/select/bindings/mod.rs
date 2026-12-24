@@ -27,7 +27,7 @@ use ::syslog::trace_syscall;
 ///
 /// # Description
 ///
-/// Performs synchronous I/O multiplexing.
+/// Performs synchronous I/O multiplexing. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -62,6 +62,8 @@ pub unsafe extern "C" fn select(
     errorfds: *mut fd_set,
     timeout: *const timeval,
 ) -> c_int {
+    crate::pthread::testcancel();
+
     // Check if `nfds` is not valid.
     if nfds < 0 || nfds as usize > FD_SETSIZE {
         ::syslog::warn!(
@@ -130,7 +132,13 @@ pub unsafe extern "C" fn select(
         Some(unsafe { timeout.read_unaligned() })
     };
 
-    match syscall::select(nfds as usize, read_ref, write_ref, error_ref, &timeout) {
+    match crate::pthread::testcancel_if_interrupted(syscall::select(
+        nfds as usize,
+        read_ref,
+        write_ref,
+        error_ref,
+        &timeout,
+    )) {
         Ok(ready_fds) => ready_fds as c_int,
         Err(err) => {
             if err.code == ErrorCode::OperationNotSupported {

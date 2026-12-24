@@ -21,19 +21,32 @@
  * canceled in a condition wait holds the mutex again in its cleanup handlers, and one canceled in
  * pthread_join() leaves its target joinable, and one that a signal woke up passes that signal on.
  * Nor does a canceled waiter of an unnamed semaphore lose the post that woke it up. The
- * initialization of pthread_once() that a request ends runs again.
+ * initialization of pthread_once() that a request ends runs again. The I/O functions that are
+ * cancellation points act upon a pending request on entry too, and those that block upon a request
+ * that comes while the thread waits in them, but neither the stdio functions, nor syslog(), nor
+ * assert() act upon a request.
  */
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <mqueue.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
+#include <syslog.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -47,12 +60,21 @@
 #define SIGCANCEL 32
 
 /* Exit status of the process when a thread goes on past the point where it must have acted. */
-#define NOT_CANCELED 64
+#define NOT_CANCELED 32
 
 /* Exit status of the process when a thread fails a check. */
 #define CHECK_FAILED 96
 
-/* Cancellation points that a thread can wait in. */
+/* Size of the messages of the message queues. */
+#define MESSAGE_SIZE 8
+
+/* Exit status of a process that abort() ends, as the process blocks SIGABRT. */
+#define STATUS_ABORTED 134
+
+/*
+ * Cancellation points. A thread waits in those before POINT_WAIT_COUNT until a request ends the
+ * wait, and the others return at once unless a request is pending.
+ */
 enum point {
     POINT_TESTCANCEL,
     POINT_JOIN,
@@ -65,6 +87,40 @@ enum point {
     POINT_SLEEP,
     POINT_USLEEP,
     POINT_SIGSUSPEND,
+    POINT_READ,
+    POINT_READV,
+    POINT_POLL,
+    POINT_SELECT,
+    POINT_WAITPID,
+    POINT_MQ_RECEIVE,
+    POINT_MQ_SEND,
+    POINT_WAIT_COUNT,
+    POINT_WRITE = POINT_WAIT_COUNT,
+    POINT_WRITEV,
+    POINT_PREAD,
+    POINT_PWRITE,
+    POINT_PREADV,
+    POINT_PWRITEV,
+    POINT_OPEN,
+    POINT_OPENAT,
+    POINT_CREAT,
+    POINT_CLOSE,
+    POINT_FSYNC,
+    POINT_FDATASYNC,
+    POINT_MSYNC,
+    POINT_WAIT,
+    POINT_TCDRAIN,
+    POINT_ACCEPT,
+    POINT_ACCEPT4,
+    POINT_CONNECT,
+    POINT_RECV,
+    POINT_RECVFROM,
+    POINT_RECVMSG,
+    POINT_SEND,
+    POINT_SENDTO,
+    POINT_SENDMSG,
+    POINT_MQ_TIMEDRECEIVE,
+    POINT_MQ_TIMEDSEND,
     POINT_COUNT,
 };
 
@@ -79,8 +135,16 @@ static sem_t sem;
 /* Semaphore that is never posted. */
 static sem_t never;
 
+/* Pipe that is never written, and message queues that are always empty and always full. */
+static int pipe_fds[2];
+static mqd_t empty_queue;
+static mqd_t full_queue;
+
 /* Thread that pthread_join() waits for in a cancellation point. */
 static pthread_t blocker;
+
+/* Child that waitpid() waits for in a cancellation point. */
+static pid_t child;
 
 /* Main thread of a child, which another thread cancels. */
 static pthread_t main_thread;
@@ -337,17 +401,33 @@ static void wait_on_cond(int timed, const struct timespec *deadline)
     pthread_cleanup_pop(0);
 }
 
-/* Waits in a cancellation point, which only a cancellation request ends. */
+/*
+ * Waits in a cancellation point, which only a cancellation request ends, or calls one that returns
+ * at once unless a request is pending.
+ */
 static void wait_in(enum point point)
 {
     struct timespec forever = {.tv_sec = TEST_TIMEOUT_SECONDS, .tv_nsec = 0};
+    struct timespec past = {.tv_sec = 0, .tv_nsec = 0};
     struct timespec deadline;
+    struct pollfd poll_fd = {.fd = pipe_fds[0], .events = POLLIN, .revents = 0};
+    struct sockaddr address;
+    struct msghdr message;
+    struct iovec vector;
+    char buffer[MESSAGE_SIZE] = {0};
     sigset_t mask;
+    fd_set set;
 
+    memset(&address, 0, sizeof(address));
+    memset(&message, 0, sizeof(message));
+    vector.iov_base = buffer;
+    vector.iov_len = 1;
     if ((clock_gettime(CLOCK_REALTIME, &deadline) != 0) || (sigemptyset(&mask) != 0)) {
         fail(CHECK_FAILED + 18);
     }
     deadline.tv_sec += TEST_TIMEOUT_SECONDS;
+    FD_ZERO(&set);
+    FD_SET(pipe_fds[0], &set);
     atomic_store(&ready, 1);
     switch (point) {
         case POINT_TESTCANCEL:
@@ -382,6 +462,106 @@ static void wait_in(enum point point)
             break;
         case POINT_SIGSUSPEND:
             (void)sigsuspend(&mask);
+            break;
+        case POINT_READ:
+            (void)read(pipe_fds[0], buffer, 1);
+            break;
+        case POINT_READV:
+            (void)readv(pipe_fds[0], &vector, 1);
+            break;
+        case POINT_POLL:
+            (void)poll(&poll_fd, 1, -1);
+            break;
+        case POINT_SELECT:
+            (void)select(pipe_fds[0] + 1, &set, NULL, NULL, NULL);
+            break;
+        case POINT_WAITPID:
+            (void)waitpid(child, NULL, 0);
+            break;
+        case POINT_MQ_RECEIVE:
+            (void)mq_receive(empty_queue, buffer, sizeof(buffer), NULL);
+            break;
+        case POINT_MQ_SEND:
+            (void)mq_send(full_queue, buffer, 1, 0);
+            break;
+        /* The others are given invalid arguments, which they would reject at once. */
+        case POINT_WRITE:
+            (void)write(-1, buffer, 1);
+            break;
+        case POINT_WRITEV:
+            (void)writev(-1, &vector, 1);
+            break;
+        case POINT_PREAD:
+            (void)pread(-1, buffer, 1, 0);
+            break;
+        case POINT_PWRITE:
+            (void)pwrite(-1, buffer, 1, 0);
+            break;
+        case POINT_PREADV:
+            (void)preadv(-1, &vector, 1, 0);
+            break;
+        case POINT_PWRITEV:
+            (void)pwritev(-1, &vector, 1, 0);
+            break;
+        case POINT_OPEN:
+            (void)open("", O_RDONLY);
+            break;
+        case POINT_OPENAT:
+            (void)openat(AT_FDCWD, "", O_RDONLY);
+            break;
+        case POINT_CREAT:
+            (void)creat("", 0600);
+            break;
+        case POINT_CLOSE:
+            (void)close(-1);
+            break;
+        case POINT_FSYNC:
+            (void)fsync(-1);
+            break;
+        case POINT_FDATASYNC:
+            (void)fdatasync(-1);
+            break;
+        case POINT_MSYNC:
+            (void)msync(NULL, 0, -1);
+            break;
+        case POINT_WAIT:
+            (void)wait(NULL);
+            break;
+        case POINT_TCDRAIN:
+            (void)tcdrain(-1);
+            break;
+        case POINT_ACCEPT:
+            (void)accept(-1, NULL, NULL);
+            break;
+        case POINT_ACCEPT4:
+            (void)accept4(-1, NULL, NULL, -1);
+            break;
+        case POINT_CONNECT:
+            (void)connect(-1, &address, sizeof(address));
+            break;
+        case POINT_RECV:
+            (void)recv(-1, buffer, 1, 0);
+            break;
+        case POINT_RECVFROM:
+            (void)recvfrom(-1, buffer, 1, 0, NULL, NULL);
+            break;
+        case POINT_RECVMSG:
+            (void)recvmsg(-1, &message, 0);
+            break;
+        case POINT_SEND:
+            (void)send(-1, buffer, 1, 0);
+            break;
+        case POINT_SENDTO:
+            (void)sendto(-1, buffer, 1, 0, &address, sizeof(address));
+            break;
+        case POINT_SENDMSG:
+            (void)sendmsg(-1, &message, 0);
+            break;
+        case POINT_MQ_TIMEDRECEIVE:
+            (void)mq_timedreceive(empty_queue, buffer, sizeof(buffer), NULL, &past);
+            break;
+        case POINT_MQ_TIMEDSEND:
+            (void)mq_timedsend(full_queue, buffer, 1, 0, &past);
             break;
         default:
             break;
@@ -442,6 +622,14 @@ static void test_point(enum point point, int pending)
     atomic_store(&records, 0);
     if (point == POINT_JOIN) {
         assert(pthread_create(&blocker, NULL, wait_semaphore, NULL) == 0);
+    } else if (point == POINT_WAITPID) {
+        child = fork();
+        if (child == 0) {
+            for (;;) {
+                (void)sleep(TEST_TIMEOUT_SECONDS);
+            }
+        }
+        assert(child > 0);
     }
     assert(pthread_create(&thread, NULL, wait_point, (void *)(intptr_t)(point * 2 + pending)) == 0);
     if (!pending) {
@@ -458,10 +646,13 @@ static void test_point(enum point point, int pending)
     for (int index = 0; index < 4; index++) {
         assert(atomic_load(&record_args[index]) == ((index < 3) ? 3 - index : 4));
     }
-    /* The thread that the canceled thread waited for is still to be joined. */
+    /* The thread or child that the canceled thread waited for is still to be joined or reaped. */
     if (point == POINT_JOIN) {
         assert(sem_post(&sem) == 0);
         assert(pthread_join(blocker, NULL) == 0);
+    } else if (point == POINT_WAITPID) {
+        assert(kill(child, SIGKILL) == 0);
+        assert(waitpid(child, NULL, 0) == child);
     }
 }
 
@@ -772,6 +963,88 @@ static void test_errors(void)
     assert((status == (void *)7) && (atomic_load(&records) == 1));
 }
 
+/*
+ * Writes to a stream and flushes it, flushes every stream, and logs a message to standard error,
+ * with a request pending: neither the stdio functions nor syslog() act upon the request, which
+ * would leave a stream half written, or a lock held.
+ */
+static void *write_pending(void *arg)
+{
+    FILE *stream = (FILE *)arg;
+
+    if ((fputc('x', stream) == EOF) || (pthread_cancel(pthread_self()) != 0) ||
+        (fflush(stream) != 0) || (fputc('y', stream) == EOF) || (fflush(NULL) != 0)) {
+        fail(CHECK_FAILED + 19);
+    }
+    openlog("test-c-pthread-cancel", LOG_PERROR, LOG_USER);
+    syslog(LOG_INFO, "a pending cancellation request");
+    atomic_store(&step, 1);
+    pthread_testcancel();
+    fail(NOT_CANCELED + POINT_COUNT + 2);
+    return (NULL);
+}
+
+/* Checks that the stdio functions and syslog() do not act upon a pending request. */
+static void test_stdio(void)
+{
+    pthread_t thread;
+    FILE *stream;
+    int fds[2];
+    char bytes[2] = {0};
+
+    assert(pipe(fds) == 0);
+    stream = fdopen(fds[1], "w");
+    assert(stream != NULL);
+    atomic_store(&step, 0);
+    assert(pthread_create(&thread, NULL, write_pending, stream) == 0);
+    join_canceled(thread);
+    assert(atomic_load(&step) == 1);
+    /* The locks of the list of streams and of the log are free. */
+    assert(fflush(NULL) == 0);
+    closelog();
+    assert((read(fds[0], bytes, 2) == 2) && (bytes[0] == 'x') && (bytes[1] == 'y'));
+    assert(fclose(stream) == 0);
+    assert(close(fds[0]) == 0);
+}
+
+/* Ends the child of test_assert() if its main thread went on past its failed assertion. */
+static void *exit_late(void *arg)
+{
+    struct timespec delay = {.tv_sec = 1, .tv_nsec = 0};
+
+    (void)arg;
+    (void)nanosleep(&delay, NULL);
+    _exit(CHECK_FAILED + 22);
+    return (NULL);
+}
+
+/*
+ * Checks that a failed assertion aborts the process of a thread with a request pending: assert()
+ * writes, but it is not a cancellation point. The child blocks SIGABRT, so that abort() ends it
+ * with a status of its own, and another thread ends it with another one if the assertion did not.
+ */
+static void test_assert(void)
+{
+    int status = 0;
+    pid_t child = fork();
+
+    if (child == 0) {
+        pthread_t thread;
+        sigset_t set;
+        if ((sigemptyset(&set) != 0) || (sigaddset(&set, SIGABRT) != 0) ||
+            (pthread_sigmask(SIG_BLOCK, &set, NULL) != 0) ||
+            (pthread_create(&thread, NULL, exit_late, NULL) != 0) ||
+            (pthread_cancel(pthread_self()) != 0)) {
+            _exit(CHECK_FAILED + 23);
+        }
+        assert(!"a failed assertion aborts the process");
+        _exit(CHECK_FAILED + 24);
+    }
+    assert(child > 0);
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && (WEXITSTATUS(status) == STATUS_ABORTED));
+}
+
 /* Number of times that the initialization of pthread_once() ran. */
 static atomic_int once_runs;
 
@@ -906,16 +1179,26 @@ static void test_main_thread(void)
 
 int main(void)
 {
+    struct mq_attr attributes = {0, 1, MESSAGE_SIZE, 0};
+    char message = 0;
+
     (void)alarm(TEST_TIMEOUT_SECONDS);
     assert(sem_init(&sem, 0, 0) == 0);
     assert(sem_init(&never, 0, 0) == 0);
     assert(pthread_key_create(&key, record) == 0);
+    assert(pipe(pipe_fds) == 0);
+    empty_queue = mq_open("/cancel-empty", O_CREAT | O_EXCL | O_RDWR, 0600, &attributes);
+    full_queue = mq_open("/cancel-full", O_CREAT | O_EXCL | O_RDWR, 0600, &attributes);
+    assert((empty_queue != (mqd_t)-1) && (full_queue != (mqd_t)-1));
+    assert(mq_send(full_queue, &message, 1, 0) == 0);
 
     test_reserved_signal();
     test_signaled_waits();
     for (int point = 0; point < POINT_COUNT; point++) {
         test_point((enum point)point, 1);
-        test_point((enum point)point, 0);
+        if (point < POINT_WAIT_COUNT) {
+            test_point((enum point)point, 0);
+        }
     }
     test_asynchronous();
     test_cleanup_thread();
@@ -925,10 +1208,14 @@ int main(void)
         test_disabled(mode);
     }
     test_errors();
+    test_stdio();
+    test_assert();
     test_once();
     test_fork();
     test_main_thread();
 
+    assert((mq_close(empty_queue) == 0) && (mq_close(full_queue) == 0));
+    assert((mq_unlink("/cancel-empty") == 0) && (mq_unlink("/cancel-full") == 0));
     (void)alarm(0);
     return (0);
 }

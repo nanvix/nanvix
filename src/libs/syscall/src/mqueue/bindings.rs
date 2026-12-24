@@ -151,7 +151,8 @@ pub unsafe extern "C" fn mq_unlink(name: *const c_char) -> c_int {
 ///
 /// Sends the message of `msg_len` bytes at `msg_ptr` with priority `msg_prio` on the message queue
 /// of `mqdes`, after the messages of the same or a higher priority. If the queue is full, the call
-/// fails if the description of `mqdes` has `O_NONBLOCK`, and waits for room otherwise.
+/// fails if the description of `mqdes` has `O_NONBLOCK`, and waits for room otherwise. This is a
+/// cancellation point.
 ///
 /// # Parameters
 ///
@@ -180,6 +181,7 @@ pub unsafe extern "C" fn mq_send(
     msg_len: c_size_t,
     msg_prio: c_uint,
 ) -> c_int {
+    crate::pthread::testcancel();
     to_status("mq_send", send(mqdes, msg_ptr, msg_len, msg_prio, None))
 }
 
@@ -187,7 +189,7 @@ pub unsafe extern "C" fn mq_send(
 /// # Description
 ///
 /// Sends a message like `mq_send()`, but fails if the queue has no room for it before the
-/// real-time clock reaches `abstime`.
+/// real-time clock reaches `abstime`. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -218,6 +220,7 @@ pub unsafe extern "C" fn mq_timedsend(
     msg_prio: c_uint,
     abstime: *const timespec,
 ) -> c_int {
+    crate::pthread::testcancel();
     let result: Result<(), ErrorCode> = deadline_from(abstime)
         .and_then(|deadline| send(mqdes, msg_ptr, msg_len, msg_prio, Some(deadline)));
     to_status("mq_timedsend", result)
@@ -229,7 +232,7 @@ pub unsafe extern "C" fn mq_timedsend(
 /// Receives the oldest message of the highest priority of the message queue of `mqdes` into the
 /// buffer of `msg_len` bytes at `msg_ptr`, and stores its priority at `msg_prio`, if it is not
 /// null. If the queue is empty, the call fails if the description of `mqdes` has `O_NONBLOCK`, and
-/// waits for a message otherwise.
+/// waits for a message otherwise. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -258,6 +261,7 @@ pub unsafe extern "C" fn mq_receive(
     msg_len: c_size_t,
     msg_prio: *mut c_uint,
 ) -> c_ssize_t {
+    crate::pthread::testcancel();
     to_length("mq_receive", receive(mqdes, msg_ptr, msg_len, msg_prio, None))
 }
 
@@ -265,7 +269,7 @@ pub unsafe extern "C" fn mq_receive(
 /// # Description
 ///
 /// Receives a message like `mq_receive()`, but fails if the queue has no message before the
-/// real-time clock reaches `abstime`.
+/// real-time clock reaches `abstime`. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -297,6 +301,7 @@ pub unsafe extern "C" fn mq_timedreceive(
     msg_prio: *mut c_uint,
     abstime: *const timespec,
 ) -> c_ssize_t {
+    crate::pthread::testcancel();
     let result: Result<c_ssize_t, ErrorCode> = deadline_from(abstime)
         .and_then(|deadline| receive(mqdes, msg_ptr, msg_len, msg_prio, Some(deadline)));
     to_length("mq_timedreceive", result)
@@ -389,6 +394,7 @@ pub unsafe extern "C" fn mq_setattr(
 }
 
 /// Sends the message of `msg_len` bytes at `msg_ptr` on behalf of `mq_send()` and `mq_timedsend()`.
+/// A cancellation request that ends the wait for room is acted upon.
 ///
 /// # Safety
 ///
@@ -405,12 +411,18 @@ unsafe fn send(
     }
     // The message may hold uninitialized bytes, such as the padding of a structure, so it is passed
     // on as a raw pointer rather than as a slice.
-    crate::mqueue::mq_send_raw(mqdes, msg_ptr.cast::<u8>(), msg_len as usize, msg_prio, deadline)
-        .map_err(|error| error.code)
+    crate::pthread::testcancel_if_interrupted(crate::mqueue::mq_send_raw(
+        mqdes,
+        msg_ptr.cast::<u8>(),
+        msg_len as usize,
+        msg_prio,
+        deadline,
+    ))
+    .map_err(|error| error.code)
 }
 
 /// Receives a message into the buffer of `msg_len` bytes at `msg_ptr` on behalf of `mq_receive()`
-/// and `mq_timedreceive()`.
+/// and `mq_timedreceive()`. A cancellation request that ends the wait for a message is acted upon.
 ///
 /// # Safety
 ///
@@ -428,9 +440,10 @@ unsafe fn receive(
     }
     // The buffer and the priority may be uninitialized, so the buffer is passed on as a raw pointer
     // rather than as a slice, and the priority is written without forming a reference to it.
-    let (length, priority): (usize, c_uint) =
-        crate::mqueue::mq_receive_raw(mqdes, msg_ptr.cast::<u8>(), msg_len as usize, deadline)
-            .map_err(|error| error.code)?;
+    let (length, priority): (usize, c_uint) = crate::pthread::testcancel_if_interrupted(
+        crate::mqueue::mq_receive_raw(mqdes, msg_ptr.cast::<u8>(), msg_len as usize, deadline),
+    )
+    .map_err(|error| error.code)?;
     if !msg_prio.is_null() {
         msg_prio.write(priority);
     }

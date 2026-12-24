@@ -34,7 +34,7 @@ use ::syslog::trace_syscall;
 /// `connect()` specifies the peer with which the socket is to be associated; this address is that
 /// to which datagrams are to be sent and is the only address from which datagrams are received.
 /// If the socket is of type `SOCK_STREAM`, `connect()` attempts to make a connection to another
-/// socket.
+/// socket. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -69,6 +69,8 @@ pub unsafe extern "C" fn connect(
     sockaddr: *const sockaddr,
     len: socklen_t,
 ) -> c_int {
+    crate::pthread::testcancel();
+
     // Check if `sockaddr` is valid.
     if sockaddr.is_null() {
         let reason: &str = "invalid socket address";
@@ -110,6 +112,10 @@ pub unsafe extern "C" fn connect(
                 "connect(): {error:?} (sockfd={sockfd:?}, sockaddr={sockaddr:?}, len={len:?})"
             );
             *__errno_location() = error.code.get();
+            // The address, such as the path of a local socket, may own memory, which is released
+            // before a canceled caller acts upon its request, from which it does not return.
+            drop(sockaddr);
+            let _ = crate::pthread::testcancel_if_interrupted::<()>(Err(error));
             -1
         },
     }
