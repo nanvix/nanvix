@@ -50,7 +50,7 @@ use ::syslog::trace_syscall;
 /// and `sendto()`, `sendmsg()` can send multiple buffers in a single call through scatter-gather
 /// I/O, include ancillary data (control messages), and specify detailed destination information.
 /// This function is particularly useful for advanced socket programming where additional message
-/// metadata needs to be transmitted.
+/// metadata needs to be transmitted. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -92,6 +92,7 @@ use ::syslog::trace_syscall;
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int) -> c_ssize_t {
+    crate::pthread::testcancel();
     {
         // Check if `msg` is valid.
         if msg.is_null() {
@@ -220,8 +221,10 @@ pub unsafe extern "C" fn sendmsg(sockfd: c_int, msg: *const msghdr, flags: c_int
             }
         };
 
-        // Check for errors.
-        match result {
+        // Check for errors, once the gathered datagram is released, as a canceled caller does not
+        // return.
+        drop(data);
+        match crate::pthread::testcancel_if_interrupted(result) {
             Ok(bytes_sent) => match bytes_sent.try_into() {
                 Ok(bytes_sent) => bytes_sent,
                 Err(_error) => {

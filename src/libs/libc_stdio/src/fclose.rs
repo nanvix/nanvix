@@ -60,6 +60,9 @@ pub unsafe extern "C" fn fclose(stream: *mut FILE) -> c_int {
         fn free(ptr: *mut c_void);
     }
 
+    // The stdio functions are not cancellation points (see `cancellation`).
+    let _cancellation: crate::cancellation::CancellationDisabled = crate::cancellation::disable();
+
     if stream.is_null() {
         return -1;
     }

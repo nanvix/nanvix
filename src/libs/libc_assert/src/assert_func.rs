@@ -12,6 +12,7 @@ use ::sysapi::ffi::{
 #[cfg(not(feature = "std"))]
 use ::sysapi::{
     ffi::c_void,
+    pthread::PTHREAD_CANCEL_DISABLE,
     sys_types::{
         c_size_t,
         c_ssize_t,
@@ -33,6 +34,7 @@ const U32_MAX_DIGITS: usize = 10;
 extern "C" {
     fn write(fd: c_int, buf: *const c_void, count: c_size_t) -> c_ssize_t;
     fn abort() -> !;
+    fn pthread_setcancelstate(state: c_int, oldstate: *mut c_int) -> c_int;
 }
 
 //==================================================================================================
@@ -94,6 +96,18 @@ impl Sink for ErrSink {
 fn err_sink() -> ErrSink {
     ErrSink
 }
+
+/// Disables cancellation for the calling thread, which reports a failed assertion: `write()` is a
+/// cancellation point, but `assert()` is not, and must abort the process.
+#[cfg(not(feature = "std"))]
+fn disable_cancellation() {
+    // SAFETY: the previous state is not requested, as the process aborts.
+    unsafe { pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, ::core::ptr::null_mut()) };
+}
+
+/// Leaves cancellation alone: the host builds of the library, for its unit tests, have none.
+#[cfg(feature = "std")]
+fn disable_cancellation() {}
 
 /// Aborts the current process and never returns.
 #[cfg(not(feature = "std"))]
@@ -229,6 +243,7 @@ pub unsafe extern "C" fn __assert_func(
     function: *const c_char,
     expression: *const c_char,
 ) -> ! {
+    disable_cancellation();
     emit_assert_func(&mut err_sink(), file, line, function, expression);
     do_abort()
 }
@@ -256,6 +271,7 @@ pub unsafe extern "C" fn __assert(
     line: c_int,
     expression: *const c_char,
 ) -> ! {
+    disable_cancellation();
     emit_assert(&mut err_sink(), file, line, expression);
     do_abort()
 }

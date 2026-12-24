@@ -30,7 +30,7 @@ use ::syslog::trace_libcall;
 ///
 /// # Description
 ///
-/// Writes data to a file descriptor.
+/// Writes data to a file descriptor. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -62,6 +62,8 @@ pub unsafe extern "C" fn pwrite(
     count: c_size_t,
     offset: off_t,
 ) -> c_ssize_t {
+    crate::pthread::testcancel();
+
     // Check if buffer is invalid.
     if buffer.is_null() {
         ::syslog::warn!(
@@ -85,7 +87,9 @@ pub unsafe extern "C" fn pwrite(
     // Attempt to write to the file descriptor and check for errors. The buffer may hold
     // uninitialized bytes, such as the padding of a structure, so it is passed on as a raw pointer
     // rather than as a slice.
-    match unsafe { unistd::pwrite_raw(fd, buffer.cast::<u8>(), count as usize, offset) } {
+    match crate::pthread::testcancel_if_interrupted(unsafe {
+        unistd::pwrite_raw(fd, buffer.cast::<u8>(), count as usize, offset)
+    }) {
         Ok(bytes_written) => bytes_written as c_ssize_t,
         Err(error) => {
             ::syslog::warn!(

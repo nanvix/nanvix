@@ -31,6 +31,11 @@ use ::core::{
     fmt::Write,
 };
 #[cfg(all(feature = "backend-nanvix", feature = "staticlib"))]
+use ::libc_stdio::cancellation::{
+    self,
+    CancellationDisabled,
+};
+#[cfg(all(feature = "backend-nanvix", feature = "staticlib"))]
 use ::sysapi::{
     sys_types::{
         c_size_t,
@@ -151,7 +156,8 @@ pub extern "C" fn setlogmask(mask: c_int) -> c_int {
 
 /// # Description
 ///
-/// Formats and writes a message to the guest console.
+/// Formats and writes a message to the guest console. The call does not act upon a cancellation
+/// request, as it holds a lock while it writes the message to standard error, if requested.
 ///
 /// # Parameters
 ///
@@ -186,6 +192,9 @@ unsafe fn syslog_inner(priority: c_int, format: *const c_char, args: VaList<'_>)
         return;
     }
 
+    // A thread that acted upon a cancellation request in the write to standard error, which does
+    // not unwind, would keep the lock. Dropped after the lock.
+    let _cancellation: CancellationDisabled = cancellation::disable();
     let _guard: OpenLogGuard = lock_openlog();
     let ident: *const c_char = OPENLOG_IDENT.load(Ordering::Relaxed);
     let options: c_int = OPENLOG_OPTIONS.load(Ordering::Relaxed);

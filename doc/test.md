@@ -153,7 +153,14 @@ target joinable. Of two waiters of a condition variable, the one that a signal o
 request then interrupts while it waits for the mutex passes the signal on to the other, and of two
 waiters of an unnamed semaphore, the one that a post woke up and a request then interrupts takes the
 semaphore, so that the post is not lost. An initialization of `pthread_once()` that a request ends
-runs again at the next call.
+runs again at the next call. The I/O functions that are cancellation points act upon a request
+pending on entry too, and so do `read()`, `readv()`, `poll()`, `select()`, `waitpid()`,
+`mq_receive()` and `mq_send()` upon a request that comes while the thread waits in them; the others
+get arguments that they would reject at once. The stdio functions and `syslog()` do not act upon a
+request: a thread with a request pending writes to a stream and flushes it, flushes every stream and
+logs a message to standard error, after which other threads can still flush every stream and close
+the log. Nor does `assert()`: a failed assertion aborts the process of a thread with a request
+pending.
 The `posix/test-c-thread` suite checks that a thread gets a guard area below its stack of the guard
 size of its attributes, rounded up to whole pages, without taking space from the stack, and none
 with the default attributes or with attributes that provide a stack. Child processes then access

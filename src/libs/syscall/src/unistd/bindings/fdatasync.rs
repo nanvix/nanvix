@@ -23,6 +23,7 @@ use ::syslog::trace_syscall;
 /// `fsync()` when only data integrity is required, as it may not need to update file access times
 /// or other metadata that doesn't affect the file's data content. The function ensures that all
 /// data written to the file is physically stored on the underlying storage device before returning.
+/// This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -53,8 +54,10 @@ use ::syslog::trace_syscall;
 #[trace_syscall]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int {
+    crate::pthread::testcancel();
+
     // Attempt to synchronize the file and check the result.
-    match crate::unistd::fdatasync(fd) {
+    match crate::pthread::testcancel_if_interrupted(crate::unistd::fdatasync(fd)) {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!("fdatasync(): {error:?} (fd={fd:?})");

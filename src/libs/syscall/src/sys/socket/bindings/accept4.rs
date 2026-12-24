@@ -29,7 +29,8 @@ use ::syslog::trace_syscall;
 /// equivalent to `accept()`, except that the flags of the new file descriptor and of its open file
 /// description are those that `flags` requests, which are set atomically: `SOCK_CLOEXEC` sets
 /// `FD_CLOEXEC` and `SOCK_CLOFORK` sets `FD_CLOFORK` on the new file descriptor, and
-/// `SOCK_NONBLOCK` sets `O_NONBLOCK` on its open file description.
+/// `SOCK_NONBLOCK` sets `O_NONBLOCK` on its open file description. This is a cancellation point,
+/// also when `flags` is not valid.
 ///
 /// # Parameters
 ///
@@ -67,6 +68,8 @@ pub unsafe extern "C" fn accept4(
     len: *mut socklen_t,
     flags: c_int,
 ) -> c_int {
+    crate::pthread::testcancel();
+
     let flags: SocketFlags = match SocketFlags::try_from(flags) {
         Ok(flags) => flags,
         Err(error) => {

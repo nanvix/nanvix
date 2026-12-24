@@ -19,7 +19,7 @@ use ::syslog::trace_syscall;
 /// # Description
 ///
 /// Waits for any child process to change state. This is a convenience wrapper equivalent to
-/// `waitpid(-1, stat_loc, 0)`.
+/// `waitpid(-1, stat_loc, 0)`, and a cancellation point.
 ///
 /// # Parameters
 ///

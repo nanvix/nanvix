@@ -172,9 +172,11 @@ pub extern "C" fn tcsendbreak(fd: c_int, _duration: c_int) -> c_int {
 ///
 /// The vfsd console keeps no output queue to drain, so once `fd` is confirmed to be a terminal the
 /// call completes immediately with success. If `fd` does not refer to a terminal, returns `-1` with
-/// `errno` set (`EBADF` or `ENOTTY`), as reported by `isatty`.
+/// `errno` set (`EBADF` or `ENOTTY`), as reported by `isatty`. This is a cancellation point, which
+/// acts upon a pending cancellation request on entry, as the call never waits.
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub extern "C" fn tcdrain(fd: c_int) -> c_int {
+    ::syscall::pthread::testcancel();
     if !fd_is_terminal(fd) {
         return -1;
     }

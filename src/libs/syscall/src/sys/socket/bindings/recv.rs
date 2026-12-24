@@ -34,7 +34,8 @@ use ::syslog::trace_syscall;
 /// This function is normally used with connected sockets because it does not permit the application
 /// to retrieve the source address of received data. For connectionless sockets, `recv()` is
 /// equivalent to `recvfrom()` with a NULL `from` parameter. The `recv()` function blocks until data
-/// is available unless the socket is configured for non-blocking operation.
+/// is available unless the socket is configured for non-blocking operation. This is a cancellation
+/// point.
 ///
 /// # Parameters
 ///
@@ -68,6 +69,8 @@ pub unsafe extern "C" fn recv(
     len: c_size_t,
     flags: c_int,
 ) -> c_ssize_t {
+    crate::pthread::testcancel();
+
     // Check if `buf` is valid.
     if buf.is_null() {
         ::syslog::warn!(
@@ -112,7 +115,9 @@ pub unsafe extern "C" fn recv(
 
     // Attempt to receive data and check for errors. The buffer may be uninitialized, so it is passed
     // on as a raw pointer rather than as a slice.
-    match unsafe { socket::syscall::recv_raw(sockfd, buf.cast::<u8>(), len, flags) } {
+    match crate::pthread::testcancel_if_interrupted(unsafe {
+        socket::syscall::recv_raw(sockfd, buf.cast::<u8>(), len, flags)
+    }) {
         Ok(bytes_received) => match bytes_received.try_into() {
             Ok(bytes_received) => bytes_received,
             Err(_error) => {

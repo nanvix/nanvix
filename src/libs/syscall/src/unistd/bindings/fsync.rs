@@ -24,7 +24,7 @@ use ::syslog::trace_syscall;
 /// which only synchronizes data, `fsync()` also synchronizes file metadata such as access times,
 /// modification times, and other file attributes. This comprehensive synchronization makes it
 /// suitable for applications that require strong durability guarantees for both file content
-/// and metadata.
+/// and metadata. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -55,7 +55,8 @@ use ::syslog::trace_syscall;
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn fsync(fd: c_int) -> c_int {
-    match crate::unistd::fsync(fd) {
+    crate::pthread::testcancel();
+    match crate::pthread::testcancel_if_interrupted(crate::unistd::fsync(fd)) {
         Ok(_) => 0,
         Err(error) => {
             ::syslog::warn!("fsync(): {error:?} (fd={fd:?})");

@@ -128,10 +128,27 @@ pub mod bindings {
     use ::sysapi::ffi::c_int;
     use ::syslog::trace_syscall;
 
+    ///
+    /// # Description
+    ///
+    /// Closes the file descriptor `fd`. This is a cancellation point, at which a canceled caller
+    /// leaves `fd` open: the call acts upon a cancellation request only before it asks the owner of
+    /// `fd` to close it, and then waits for the answer without interruption.
+    ///
+    /// # Parameters
+    ///
+    /// - `fd`: File descriptor to close.
+    ///
+    /// # Returns
+    ///
+    /// On success, `0` is returned. On failure, `-1` is returned and `errno` is set to indicate the
+    /// error.
+    ///
     #[unsafe(no_mangle)]
     #[trace_syscall]
     pub extern "C" fn close(fd: c_int) -> c_int {
-        match crate::unistd::close(fd) {
+        crate::pthread::testcancel();
+        match crate::pthread::testcancel_if_interrupted(crate::unistd::close(fd)) {
             Ok(()) => 0,
             Err(error) => {
                 ::syslog::warn!("close(): failed ({:?})", error);

@@ -51,6 +51,7 @@ mod mode;
 mod streams;
 
 pub mod asprintf;
+pub mod cancellation;
 pub mod clearerr;
 pub mod dprintf;
 pub mod fclose;

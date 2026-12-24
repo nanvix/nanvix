@@ -29,7 +29,8 @@ use ::syslog::trace_syscall;
 ///
 /// Opens the file identified by `path` relative to the directory referred to by the file
 /// descriptor `dirfd` (or relative to the current working directory when `path` is absolute or
-/// `dirfd` is `AT_FDCWD`), using the access mode and flags in `flags`.
+/// `dirfd` is `AT_FDCWD`), using the access mode and flags in `flags`. This is a cancellation
+/// point.
 ///
 /// # Parameters
 ///
@@ -60,6 +61,8 @@ pub unsafe extern "C" fn openat(
     flags: c_int,
     mode: mode_t,
 ) -> c_int {
+    crate::pthread::testcancel();
+
     // Check if `path` is null.
     if path.is_null() {
         ::syslog::trace!(
@@ -84,7 +87,7 @@ pub unsafe extern "C" fn openat(
     };
 
     // Run system call and check for errors.
-    match fcntl::openat(dirfd, pathname, flags, mode) {
+    match crate::pthread::testcancel_if_interrupted(fcntl::openat(dirfd, pathname, flags, mode)) {
         Ok(fd) => fd,
         Err(error) => {
             ::syslog::warn!(

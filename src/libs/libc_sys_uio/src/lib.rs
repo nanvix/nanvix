@@ -60,7 +60,7 @@ const EMPTY_IOVEC: iovec = iovec {
 /// Performs a positioned *gather* write: writes data from a list of `iovcnt` buffers
 /// (an `iovec` array) to the file referred to by `fd`, starting at `offset`, without
 /// changing the file offset. The buffers are written in array order, each one completely
-/// before the next, so a short write of a buffer ends the call.
+/// before the next, so a short write of a buffer ends the call. This is a cancellation point.
 ///
 /// # Standard
 ///
@@ -103,6 +103,8 @@ pub unsafe extern "C" fn pwritev(
     iovcnt: c_int,
     offset: off_t,
 ) -> c_ssize_t {
+    ::syscall::pthread::testcancel();
+
     // Check if number of elements in the vector is valid.
     if iovcnt < 0 {
         ::syslog::warn!("pwritev(): invalid iovcnt {iovcnt}");
@@ -174,17 +176,20 @@ pub unsafe extern "C" fn pwritev(
     // buffers may hold uninitialized bytes, such as the padding of a structure, so they are passed on
     // as raw pointers rather than as slices.
     let vector: &[iovec] = slice::from_raw_parts(iov, iovcnt as usize);
-    match transfer_vector(vector, |buffer, written| {
-        unsafe {
-            unistd::syscall::pwrite_raw(
-                fd,
-                buffer.iov_base.cast_const(),
-                buffer.iov_len,
-                offset + written as off_t,
-            )
-        }
-        .map(|count| count as usize)
-    }) {
+    match ::syscall::pthread::testcancel_if_interrupted(transfer_vector(
+        vector,
+        |buffer, written| {
+            unsafe {
+                unistd::syscall::pwrite_raw(
+                    fd,
+                    buffer.iov_base.cast_const(),
+                    buffer.iov_len,
+                    offset + written as off_t,
+                )
+            }
+            .map(|count| count as usize)
+        },
+    )) {
         Ok(count) => count as c_ssize_t,
         Err(error) => {
             ::syslog::warn!("pwritev(): write failed (errno={:?})", error);
@@ -199,7 +204,7 @@ pub unsafe extern "C" fn pwritev(
 ///
 /// Reads data from a file descriptor, at a given offset, into a list of `iovcnt` buffers (an
 /// `iovec` array). The buffers are filled in array order, each one completely before the next, so
-/// a short read into a buffer ends the call.
+/// a short read into a buffer ends the call. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -232,6 +237,8 @@ pub unsafe extern "C" fn preadv(
     iovcnt: i32,
     offset: off_t,
 ) -> c_ssize_t {
+    ::syscall::pthread::testcancel();
+
     // Check if number of elements in the vector is valid.
     if (iovcnt < 0) || (iovcnt > IOV_MAX as i32) {
         ::syslog::warn!("preadv(): invalid iovcnt {iovcnt}");
@@ -287,10 +294,15 @@ pub unsafe extern "C" fn preadv(
     // uninitialized, so they are passed on as raw pointers rather than as slices.
     let mut vector: [iovec; IOV_MAX] = [EMPTY_IOVEC; IOV_MAX];
     ptr::copy_nonoverlapping(iov, vector.as_mut_ptr(), iovcnt as usize);
-    match transfer_vector(&vector[..iovcnt as usize], |buffer, read| {
-        unsafe { unistd::pread_raw(fd, buffer.iov_base, buffer.iov_len, offset + read as off_t) }
+    match ::syscall::pthread::testcancel_if_interrupted(transfer_vector(
+        &vector[..iovcnt as usize],
+        |buffer, read| {
+            unsafe {
+                unistd::pread_raw(fd, buffer.iov_base, buffer.iov_len, offset + read as off_t)
+            }
             .map(|count| count as usize)
-    }) {
+        },
+    )) {
         Ok(count) => count as c_ssize_t,
         Err(error) => {
             ::syslog::warn!("preadv(): read failed (errno={:?})", error);
@@ -305,7 +317,7 @@ pub unsafe extern "C" fn preadv(
 ///
 /// Reads a vector of data from a file. The buffers are filled in array order, each one completely
 /// before the next, so a short read into a buffer ends the call: a read from a stream returns the
-/// bytes that it holds instead of waiting for more.
+/// bytes that it holds instead of waiting for more. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -332,6 +344,8 @@ pub unsafe extern "C" fn preadv(
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssize_t {
+    ::syscall::pthread::testcancel();
+
     // Check if number of elements in the vector is valid.
     if (iovcnt < 0) || (iovcnt > IOV_MAX as i32) {
         ::syslog::warn!("readv(): invalid iovcnt {iovcnt}");
@@ -387,9 +401,13 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
     // are passed on as raw pointers rather than as slices.
     let mut vector: [iovec; IOV_MAX] = [EMPTY_IOVEC; IOV_MAX];
     ptr::copy_nonoverlapping(iov, vector.as_mut_ptr(), iovcnt as usize);
-    match transfer_vector(&vector[..iovcnt as usize], |buffer, _read| {
-        unsafe { unistd::read_raw(fd, buffer.iov_base, buffer.iov_len) }.map(|count| count as usize)
-    }) {
+    match ::syscall::pthread::testcancel_if_interrupted(transfer_vector(
+        &vector[..iovcnt as usize],
+        |buffer, _read| {
+            unsafe { unistd::read_raw(fd, buffer.iov_base, buffer.iov_len) }
+                .map(|count| count as usize)
+        },
+    )) {
         Ok(count) => count as c_ssize_t,
         Err(error) => {
             ::syslog::warn!("readv(): read failed (errno={:?})", error);
@@ -405,7 +423,8 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
 /// Performs a *gather* write: writes data from a list of `iovcnt` buffers (an `iovec`
 /// array) to the file referred to by `fd`, advancing the file offset. The buffers are
 /// written in array order, each one completely before the next, so a short write of a
-/// buffer ends the call, and the bytes written are a prefix of the concatenated data.
+/// buffer ends the call, and the bytes written are a prefix of the concatenated data. This is a
+/// cancellation point.
 ///
 /// # Standard
 ///
@@ -438,6 +457,8 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> c_ssize_t {
+    ::syscall::pthread::testcancel();
+
     // Check if number of elements in the vector is valid.
     if iovcnt < 0 {
         ::syslog::warn!("writev(): invalid iovcnt {iovcnt}");
@@ -509,10 +530,13 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> 
     // uninitialized bytes, such as the padding of a structure, so they are passed on as raw pointers
     // rather than as slices.
     let vector: &[iovec] = slice::from_raw_parts(iov, iovcnt as usize);
-    match transfer_vector(vector, |buffer, _written| {
-        unsafe { unistd::syscall::write_raw(fd, buffer.iov_base.cast_const(), buffer.iov_len) }
-            .map(|count| count as usize)
-    }) {
+    match ::syscall::pthread::testcancel_if_interrupted(transfer_vector(
+        vector,
+        |buffer, _written| {
+            unsafe { unistd::syscall::write_raw(fd, buffer.iov_base.cast_const(), buffer.iov_len) }
+                .map(|count| count as usize)
+        },
+    )) {
         Ok(count) => count as c_ssize_t,
         Err(error) => {
             ::syslog::warn!("writev(): write failed (errno={:?})", error);

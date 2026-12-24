@@ -33,7 +33,8 @@ use ::syslog::trace_syscall;
 /// function is normally used with connected sockets because it does not allow the application to
 /// specify a destination address. For connectionless sockets, `send()` is equivalent to `sendto()`
 /// with the destination address set to the connected peer. The `send()` function may block if the
-/// socket send buffer is full, unless the socket is configured for non-blocking operation.
+/// socket send buffer is full, unless the socket is configured for non-blocking operation. This is
+/// a cancellation point.
 ///
 /// # Parameters
 ///
@@ -70,6 +71,8 @@ pub unsafe extern "C" fn send(
     len: c_size_t,
     flags: c_int,
 ) -> c_ssize_t {
+    crate::pthread::testcancel();
+
     // Check if `buf` is valid.
     if buf.is_null() {
         ::syslog::warn!(
@@ -106,7 +109,9 @@ pub unsafe extern "C" fn send(
 
     // Attempt to send data and check for errors. The buffer may hold uninitialized bytes, such as
     // the padding of a structure, so it is passed on as a raw pointer rather than as a slice.
-    match unsafe { socket::syscall::send_raw(sockfd, buf.cast::<u8>(), len, flags) } {
+    match crate::pthread::testcancel_if_interrupted(unsafe {
+        socket::syscall::send_raw(sockfd, buf.cast::<u8>(), len, flags)
+    }) {
         Ok(bytes_sent) => match bytes_sent.try_into() {
             Ok(bytes_sent) => bytes_sent,
             Err(_error) => {

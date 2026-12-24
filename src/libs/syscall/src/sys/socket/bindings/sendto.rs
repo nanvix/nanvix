@@ -41,7 +41,7 @@ use ::syslog::trace_syscall;
 /// connectionless sockets (such as UDP) where each message can be sent to a different destination.
 /// For connection-oriented sockets, the destination address is usually ignored since the connection
 /// determines the peer. The `sendto()` function may block if the socket send buffer is full, unless
-/// the socket is configured for non-blocking operation.
+/// the socket is configured for non-blocking operation. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -91,6 +91,8 @@ pub unsafe extern "C" fn sendto(
     sockaddr: *const sockaddr,
     addrlen: socklen_t,
 ) -> c_ssize_t {
+    crate::pthread::testcancel();
+
     // Check if `buf` is valid.
     if buf.is_null() {
         ::syslog::warn!(
@@ -163,7 +165,7 @@ pub unsafe extern "C" fn sendto(
     };
 
     // Check for errors.
-    match result {
+    match crate::pthread::testcancel_if_interrupted(result) {
         Ok(bytes_sent) => match bytes_sent.try_into() {
             Ok(bytes_sent) => bytes_sent,
             Err(_error) => {
