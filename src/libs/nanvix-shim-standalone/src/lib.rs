@@ -16,6 +16,10 @@
 
 pub mod mode;
 
+// TODO (#3744): Read the layers of the `lcow-layer` mounts that containerd passes on Windows.
+#[cfg_attr(not(test), allow(dead_code))]
+mod ext4;
+
 #[cfg_attr(unix, path = "sys/unix/process.rs")]
 #[cfg_attr(windows, path = "sys/windows/process.rs")]
 mod process;
