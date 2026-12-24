@@ -1,0 +1,100 @@
+# Copyright(c) The Maintainers of Nanvix.
+# Licensed under the MIT License.
+
+name: "Coverage"
+
+# Measures the coverage of the Rust unit tests on the host with `./z build -- coverage` (see the
+# Measuring Coverage section of doc/test.md), and uploads the HTML report and the lcov file as the
+# coverage-report artifact of the run. The coverage target builds the tests again, with coverage
+# instrumentation, which the builds of ci.yml cannot reuse, so this workflow runs only nightly and
+# on manual dispatch, never on pull requests nor in the merge queue.
+
+on:
+  schedule:
+    # Every night at 02:30 UTC, after the nightly run of ci.yml (00:00 UTC), off the hour.
+    - cron: "30 2 * * *"
+
+  workflow_dispatch:
+
+# A newer run of the same branch cancels the older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+env:
+  # As in ci.yml: builds start from an empty target directory, so incremental compilation would only
+  # slow them down.
+  CARGO_INCREMENTAL: 0
+  # As in ci.yml: refresh the versions of workspace members in Cargo.lock before building (see
+  # refresh_workspace_lock() in z.py).
+  NANVIX_REFRESH_WORKSPACE_LOCK: "1"
+  # As in ci.yml: make a stalled Cargo download, git dependencies included, fail and retry instead
+  # of hanging until the job times out.
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "30"
+  CARGO_HTTP_LOW_SPEED_LIMIT: "10"
+
+jobs:
+  coverage:
+    name: "Coverage"
+    if: github.repository == 'nanvix/nanvix'
+    timeout-minutes: 40
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/nanvix/ci:ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: "Setup"
+        uses: ./.github/actions/native-setup
+
+      # The action downloads a prebuilt binary of this version and checks its checksum. Install the
+      # same version to measure coverage locally (see doc/test.md).
+      - name: "Install cargo-llvm-cov"
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov@0.9.4
+
+      - name: "Measure Coverage"
+        # Time out before the job does, so that a stalled build or test fails this step and the job
+        # ends normally, with its log. In its first run, this step took 9 minutes: 30 minutes leave
+        # room for slower runners, more tests, and network retries.
+        timeout-minutes: 30
+        shell: bash
+        run: ./z build -- coverage VERBOSE=yes
+
+      - name: "Summarize Coverage"
+        shell: bash
+        run: |
+          awk -F: '
+            /^LF:/ { lines += $2 }
+            /^LH:/ { covered_lines += $2 }
+            /^FNF:/ { functions += $2 }
+            /^FNH:/ { covered_functions += $2 }
+            END {
+              print "### Host Coverage"
+              print ""
+              print "|           | Covered | Total | Coverage |"
+              print "|-----------|--------:|------:|---------:|"
+              printf "| Lines     | %d | %d | %.2f%% |\n", covered_lines, lines,
+                lines ? 100 * covered_lines / lines : 0
+              printf "| Functions | %d | %d | %.2f%% |\n", covered_functions, functions,
+                functions ? 100 * covered_functions / functions : 0
+            }
+          ' target/llvm-cov/lcov.info >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Upload Coverage Report"
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            target/llvm-cov/html/
+            target/llvm-cov/lcov.info

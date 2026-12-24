@@ -292,7 +292,15 @@ export HOST_CARGO_BUILD_CMD := RUSTFLAGS=$(HOST_RUST_FLAGS) $(CARGO) build --loc
 export HOST_CARGO_CLEAN_CMD := RUSTFLAGS=$(HOST_RUST_FLAGS) $(CARGO) clean
 export HOST_CARGO_CHECK_CMD := RUSTFLAGS=$(HOST_RUST_FLAGS) $(CARGO) check --locked --message-format=json --no-default-features
 export HOST_CARGO_CLIPPY_CMD := RUSTFLAGS=$(HOST_RUST_FLAGS) $(CARGO) clippy --locked --no-default-features
-export HOST_CARGO_TEST_CMD := RUSTFLAGS=$(HOST_RUST_FLAGS) $(CARGO) test --locked --no-default-features
+# The coverage target sets COVERAGE=yes to run host tests under cargo-llvm-cov, which builds them
+# with coverage instrumentation, in a target directory of its own, and records their coverage
+# without reporting it.
+ifeq ($(COVERAGE),yes)
+HOST_CARGO_TEST := llvm-cov test --no-report
+else
+HOST_CARGO_TEST := test
+endif
+export HOST_CARGO_TEST_CMD := RUSTFLAGS=$(HOST_RUST_FLAGS) $(CARGO) $(HOST_CARGO_TEST) --locked --no-default-features
 export HOST_CARGO_FMT_CMD := RUSTFLAGS=$(HOST_RUST_FLAGS) $(CARGO) fmt
 
 # Utility Commands
@@ -569,6 +577,7 @@ help:
 	@echo "  verify          Run Verus formal verification on annotated crates"
 	@echo ""
 	@echo "Testing Targets"
+	@echo "  coverage             Measure the coverage of the unit tests with cargo-llvm-cov"
 	@echo "  run-unit-tests       Run unit tests for libraries and components"
 	@echo "  run-nanvix-tests     Run system integration tests using nanvix-test"
 	@echo "  run-posix-tests      Run the ported POSIX C test suites (standalone)"
@@ -1066,27 +1075,69 @@ endif
 	@$(MAKE) run-posix-tests
 endif
 
-run-unit-tests: all-nanvix test-guest-rlibs test-guest-daemons
+# Targets of the Rust unit tests that run-unit-tests runs on the host. Add new ones here, rather than
+# to run-unit-tests, so that the coverage target measures them too.
+RUST_UNIT_TEST_TARGETS := test-guest-rlibs test-guest-daemons
+
+ifneq ($(strip $(filter $(MACHINE),microvm)),)
+RUST_UNIT_TEST_TARGETS += test-nanvix-bench test-nanvixd test-host-binaries-mkramfs
+
+# On Windows, test selected host components (other host rlibs have Unix-only test dependencies).
+ifeq ($(IS_WINDOWS),yes)
+RUST_UNIT_TEST_TARGETS += test-uservm test-nanvix-test test-host-rlib-build-utils \
+	test-host-rlib-net-backend test-host-rlib-networkd test-nanvix-shim
+else
+RUST_UNIT_TEST_TARGETS += test-host-rlibs test-nanvix-shim test-nanvix-test
+# The tests of the KVM backend of uservm need a KVM device, which the CI Build jobs lack, so the
+# test target runs all uservm tests (test-uservm) instead, as does the CI Test Extras job. Test the
+# GDB server here even when GDB=no, so that it does not break unnoticed.
+RUST_UNIT_TEST_TARGETS += test-uservm-gdb
+endif
+endif
+
+run-unit-tests: all-nanvix $(RUST_UNIT_TEST_TARGETS)
 
 # Python unit tests for the build backend (z.py). Linux-only (venv not available on Windows).
 ifneq ($(IS_WINDOWS),yes)
 run-unit-tests: test-python
 endif
 
-ifneq ($(strip $(filter $(MACHINE),microvm)),)
-run-unit-tests: test-nanvix-bench test-nanvixd test-host-binaries-mkramfs
+# Test targets whose coverage the coverage target measures (by default, the Rust unit tests of
+# run-unit-tests), and directory of its reports.
+COVERAGE_TESTS ?= $(RUST_UNIT_TEST_TARGETS)
+COVERAGE_DIR ?= $(OBJECTS_DIR)/llvm-cov
 
-# On Windows, test selected host components (other host rlibs have Unix-only test dependencies).
+# cargo-llvm-cov leaves the sources of dependencies out of its reports by matching their paths with
+# CARGO_HOME, which this Makefile rewrites with forward slashes on Windows: there, the reports get
+# it back with backslashes, the separators of these paths.
 ifeq ($(IS_WINDOWS),yes)
-run-unit-tests: test-uservm test-nanvix-test test-host-rlib-build-utils test-host-rlib-net-backend test-host-rlib-networkd test-nanvix-shim
+COVERAGE_REPORT_CMD := CARGO_HOME='$(subst /,\,$(CARGO_HOME))' $(CARGO) llvm-cov report
 else
-run-unit-tests: test-host-rlibs test-nanvix-shim test-nanvix-test
-# The tests of the KVM backend of uservm need a KVM device, which the CI Build jobs lack, so the
-# test target runs all uservm tests (test-uservm) instead, as does the CI Test Extras job. Test the
-# GDB server here even when GDB=no, so that it does not break unnoticed.
-run-unit-tests: test-uservm-gdb
+COVERAGE_REPORT_CMD := $(CARGO) llvm-cov report
 endif
-endif
+
+# cargo-llvm-cov also leaves test files out of its reports, but only those under tests/ and those
+# named tests.rs or <name>_tests.rs: the reports leave out the other test files of the test layout
+# too (test.rs, <name>_test.rs, and test_<name>.rs), with either path separator.
+COVERAGE_REPORT_CMD += --ignore-filename-regex '[/\\](test|[^/\\]*_test|test_[^/\\]*)\.rs$$'
+
+# Measures the coverage of host tests with cargo-llvm-cov, and writes an HTML report and an lcov
+# file to COVERAGE_DIR (see doc/test.md). The tests run on the host, so the report covers the host
+# crates, and the guest libraries and daemons built with std, but neither the kernel nor the code
+# that runs only in guests.
+.PHONY: coverage
+coverage:
+	@$(CARGO) llvm-cov --version >/dev/null 2>&1 || { \
+		echo "ERROR: coverage needs cargo-llvm-cov (see Measuring Coverage in doc/test.md)."; \
+		exit 1; \
+	}
+	$(CARGO) llvm-cov clean --workspace
+	@$(MAKE_QUIET) COVERAGE=yes $(COVERAGE_TESTS)
+	$(FORCE_RM_CMD) "$(COVERAGE_DIR)/html" "$(COVERAGE_DIR)/lcov.info"
+	$(COVERAGE_REPORT_CMD) --html --output-dir "$(COVERAGE_DIR)"
+	$(COVERAGE_REPORT_CMD) --lcov --output-path "$(COVERAGE_DIR)/lcov.info"
+	$(COVERAGE_REPORT_CMD)
+	@echo "Coverage reports: $(COVERAGE_DIR)/html/index.html and $(COVERAGE_DIR)/lcov.info"
 
 # Share standalone test coverage across hosts.
 NANVIX_TEST_CONFIG := test/test-standalone.toml

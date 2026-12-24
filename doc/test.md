@@ -14,6 +14,7 @@ This document guides you through testing Nanvix.
 - [Running System Integration Tests (MicroVM Only)](#running-system-integration-tests-microvm-only)
   - [Test Modes](#test-modes)
 - [Running All Tests](#running-all-tests)
+- [Measuring Coverage](#measuring-coverage)
 - [Test Layout](#test-layout)
   - [Rules](#rules)
   - [Writing Unit Tests](#writing-unit-tests)
@@ -467,6 +468,61 @@ The `nanvix-test.elf` utility supports two execution modes:
 
 `./z build -- test` runs both unit tests and system
 integration tests.
+
+## Measuring Coverage
+
+The `coverage` target measures the coverage of the Rust unit tests that `run-unit-tests` runs, with
+[cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov). Install it once, at the version that
+CI uses (see `.github/workflows/coverage.yml`):
+
+```bash
+cargo install cargo-llvm-cov --locked --version 0.9.4
+```
+
+Then run:
+
+```bash
+./z build -- coverage      # Linux
+```
+
+```powershell
+.\z.ps1 build -- coverage  # Windows
+```
+
+Unlike `run-unit-tests`, the target does not build the system first, as the unit tests do not need
+it. It builds the tests again, with coverage instrumentation, in a target directory of its own
+(`target/llvm-cov-target/`), runs them, prints the coverage of every source file, and writes two
+reports to `target/llvm-cov/`:
+
+- `html/index.html`: an HTML report, with the coverage of every file and its source annotated with
+  the execution count of every line.
+- `lcov.info`: the line and function coverage in the lcov format, which editors (such as the
+  Coverage Gutters extension of Visual Studio Code) and other tools read.
+
+The tests run on the host, so the reports cover the host crates and the guest libraries and daemons
+that the unit tests build for the host (see [Running Unit Tests](#running-unit-tests)). They cover
+neither the kernel, nor the code that runs only in guests (for example, the kernel calls of `sys`,
+which show as not covered), nor the system integration tests, nor the Python tests of the build
+backend. The reports leave out test files: those under `tests/` directories, and those named
+`test.rs`, `tests.rs`, `<name>_test.rs`, `<name>_tests.rs`, or `test_<name>.rs` (see
+[Test Layout](#test-layout)). On each host, the target runs the tests that `run-unit-tests` runs
+there, so the reports of Linux and Windows differ.
+
+On Linux, cargo-llvm-cov warns that some functions (about 1% of them) have mismatched data: llvm-cov
+found several builds of these functions in the tests, and leaves out of the reports those that no
+test ran.
+
+To measure the coverage of other tests, list their targets in `COVERAGE_TESTS`. `COVERAGE_DIR`
+selects another directory for the reports.
+
+```bash
+./z build -- coverage "COVERAGE_TESTS=test-guest-rlib-vfs test-guest-daemon-vfsd"
+```
+
+In CI, the `Coverage` workflow (`.github/workflows/coverage.yml`) runs the `coverage` target on
+Linux nightly and when dispatched manually (**Actions** > **Coverage** > **Run workflow**), but never
+on pull requests nor in the merge queue. It uploads the reports as the `coverage-report` artifact of
+its run, which is kept for 30 days, and shows the line and function coverage in its job summary.
 
 ## Test Layout
 
