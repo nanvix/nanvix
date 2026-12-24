@@ -18,7 +18,26 @@ use ::sysapi::{
         EINVAL,
     },
     ffi::c_int,
+    signal::SIGCANCEL,
 };
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Signals that the C library reserves, which signal sets never include: the signal that carries
+/// cancellation requests.
+const RESERVED: sigset_t = 1 << (SIGCANCEL - 1);
+
+//==================================================================================================
+// Helper Functions
+//==================================================================================================
+
+/// Returns `true` if `signum` is a signal number that applications may add to a signal set or
+/// remove from it: valid, and not reserved.
+fn is_settable(signum: c_int) -> bool {
+    signum > 0 && signum <= SIG_MAX && signum != SIGCANCEL
+}
 
 //==================================================================================================
 // Standalone Functions
@@ -55,7 +74,8 @@ pub unsafe extern "C" fn sigemptyset(set: *mut sigset_t) -> c_int {
 ///
 /// # Description
 ///
-/// Initializes a signal set to be full (all signals included).
+/// Initializes a signal set to be full: all signals included, but the one that the C library
+/// reserves for cancellation requests.
 ///
 /// # Parameters
 ///
@@ -76,7 +96,7 @@ pub unsafe extern "C" fn sigfillset(set: *mut sigset_t) -> c_int {
         set_errno(EFAULT);
         return -1;
     }
-    *set = u64::MAX;
+    *set = !RESERVED;
     0
 }
 
@@ -123,7 +143,8 @@ pub unsafe extern "C" fn sigisemptyset(set: *const sigset_t) -> c_int {
 ///
 /// # Returns
 ///
-/// Zero on success, or -1 if `set` is null or `signum` is out of range.
+/// Zero on success, or -1 if `set` is null, `signum` is out of range, or `signum` is the signal
+/// that the C library reserves for cancellation requests.
 ///
 /// # Safety
 ///
@@ -136,8 +157,8 @@ pub unsafe extern "C" fn sigaddset(set: *mut sigset_t, signum: c_int) -> c_int {
         set_errno(EFAULT);
         return -1;
     }
-    if signum <= 0 || signum > SIG_MAX {
-        // POSIX: EINVAL when `signum` is not a valid signal number.
+    if !is_settable(signum) {
+        // POSIX: EINVAL when `signum` is not a valid signal number, as the reserved one is not.
         set_errno(EINVAL);
         return -1;
     }
@@ -159,7 +180,8 @@ pub unsafe extern "C" fn sigaddset(set: *mut sigset_t, signum: c_int) -> c_int {
 ///
 /// # Returns
 ///
-/// Zero on success, or -1 if `set` is null or `signum` is out of range.
+/// Zero on success, or -1 if `set` is null, `signum` is out of range, or `signum` is the signal
+/// that the C library reserves for cancellation requests.
 ///
 /// # Safety
 ///
@@ -172,8 +194,8 @@ pub unsafe extern "C" fn sigdelset(set: *mut sigset_t, signum: c_int) -> c_int {
         set_errno(EFAULT);
         return -1;
     }
-    if signum <= 0 || signum > SIG_MAX {
-        // POSIX: EINVAL when `signum` is not a valid signal number.
+    if !is_settable(signum) {
+        // POSIX: EINVAL when `signum` is not a valid signal number, as the reserved one is not.
         set_errno(EINVAL);
         return -1;
     }

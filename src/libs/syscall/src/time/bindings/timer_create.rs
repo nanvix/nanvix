@@ -53,7 +53,8 @@ use ::syslog::trace_syscall;
 /// - [`ErrorCode::BadAddress`] if `timerid` is null.
 /// - [`ErrorCode::InvalidArgument`] if `clock_id` names an unknown clock, or if `sevp` requests
 ///   another notification method than `SIGEV_NONE` and `SIGEV_SIGNAL` (`SIGEV_THREAD` is not
-///   supported), or an invalid signal.
+///   supported), or an invalid signal, such as the one that the library reserves for cancellation
+///   requests.
 /// - [`ErrorCode::OperationNotSupported`] if `clock_id` names the CPU-time clock of a thread
 ///   (`CLOCK_THREAD_CPUTIME_ID`, or an identifier that `pthread_getcpuclockid()` returns), or of
 ///   another process.

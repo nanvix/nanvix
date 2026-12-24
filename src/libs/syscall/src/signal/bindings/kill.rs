@@ -28,7 +28,8 @@ use ::syslog::trace_syscall;
 /// # Returns
 ///
 /// Upon successful completion, `0` is returned. Upon failure, `-1` is returned and `errno` is set
-/// to indicate the error.
+/// to indicate the error. The signal that the library reserves for cancellation requests fails
+/// with `EINVAL`.
 ///
 /// # Process groups
 ///
@@ -41,9 +42,21 @@ use ::syslog::trace_syscall;
 pub extern "C" fn kill(pid: pid_t, signal: c_int) -> c_int {
     use crate::errno::__errno_location;
     use ::sys::{
-        error::Error,
+        error::{
+            Error,
+            ErrorCode,
+        },
         pm::ProcessIdentifier,
     };
+
+    if signal == ::sysapi::signal::SIGCANCEL {
+        ::syslog::warn!("kill(): reserved signal (pid={pid}, signal={signal})");
+        // SAFETY: `__errno_location()` returns a valid pointer to the thread-local `errno`.
+        unsafe {
+            *__errno_location() = ErrorCode::InvalidArgument.get();
+        }
+        return -1;
+    }
 
     let target: ProcessIdentifier = ProcessIdentifier::from(pid);
 
