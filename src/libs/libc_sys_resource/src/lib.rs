@@ -12,7 +12,6 @@
 //==================================================================================================
 
 use ::config::{
-    fds::MAX_OPEN_FDS,
     kernel::{
         MAX_PROCESSES,
         MAX_THREADS,
@@ -74,9 +73,8 @@ const USER_ADDRESS_SPACE_SIZE: usize = USER_END_RAW - USER_BASE_RAW;
 const NANOSECONDS_PER_MICROSECOND: c_long = 1_000;
 
 // Resource limits are computed as `usize` values and then cast to `rlim_t`, which is lossless only
-// if `rlim_t` is at least as wide as `usize` and the descriptor bound is non-negative.
+// if `rlim_t` is at least as wide as `usize`.
 ::static_assert::assert_eq!(::core::mem::size_of::<usize>() <= ::core::mem::size_of::<rlim_t>());
-::static_assert::assert_eq!(MAX_OPEN_FDS >= 0);
 
 //==================================================================================================
 // Standalone Functions
@@ -89,7 +87,8 @@ fn valid_priority_selector(which: c_int) -> bool {
 ///
 /// # Description
 ///
-/// Looks up the limit that Nanvix enforces on the consumption of a resource.
+/// Looks up the limit that Nanvix enforces on the consumption of a resource whose limits cannot
+/// change: both the soft and the hard limit on that resource.
 ///
 /// # Parameters
 ///
@@ -102,7 +101,7 @@ fn valid_priority_selector(which: c_int) -> bool {
 ///
 /// # Errors
 ///
-/// - [`ErrorCode::InvalidArgument`]: `resource` is not a valid resource.
+/// - [`ErrorCode::InvalidArgument`]: `resource` is not a valid resource, or its limits can change.
 ///
 fn resource_limit(resource: c_int) -> Result<rlim_t, Error> {
     let limit: usize = match resource {
@@ -112,8 +111,6 @@ fn resource_limit(resource: c_int) -> Result<rlim_t, Error> {
         RLIMIT_DATA => USER_HEAP_CAPACITY,
         // The stack of the initial thread is demand-paged up to this size and cannot grow past it.
         RLIMIT_STACK => USER_STACK_SIZE,
-        // Descriptors are assigned in `[0, MAX_OPEN_FDS)`.
-        RLIMIT_NOFILE => MAX_OPEN_FDS as usize,
         // The kernel caps the number of processes and threads that may exist at the same time, and
         // every process has at least one thread, so both caps bound the number of processes.
         RLIMIT_NPROC => MAX_PROCESSES.min(MAX_THREADS),
@@ -125,6 +122,34 @@ fn resource_limit(resource: c_int) -> Result<rlim_t, Error> {
     };
 
     Ok(limit as rlim_t)
+}
+
+/// Gets the limits of the calling process on `resource`: the VFS daemon keeps the limits on open
+/// files of each process, and the limits on the other resources cannot change.
+fn resource_limits(resource: c_int) -> Result<rlimit, Error> {
+    match resource {
+        RLIMIT_NOFILE => ::syscall::sys::resource::getrlimit(resource),
+        _ => resource_limit(resource).map(|limit| rlimit {
+            rlim_cur: limit,
+            rlim_max: limit,
+        }),
+    }
+}
+
+/// Sets the limits of the calling process on `resource` to `limits` (see [`setrlimit()`]).
+fn set_resource_limits(resource: c_int, limits: rlimit) -> Result<(), Error> {
+    if resource == RLIMIT_NOFILE {
+        return ::syscall::sys::resource::setrlimit(resource, limits);
+    }
+    let limit: rlim_t = resource_limit(resource)?;
+    if limits.rlim_cur > limits.rlim_max {
+        return Err(Error::new(ErrorCode::InvalidArgument, "soft limit exceeds hard limit"));
+    }
+    if (limits.rlim_cur != limit) || (limits.rlim_max != limit) {
+        return Err(Error::new(ErrorCode::OperationNotPermitted, "limits cannot change"));
+    }
+
+    Ok(())
 }
 
 ///
@@ -232,9 +257,9 @@ fn resource_usage(who: c_int) -> Result<rusage, Error> {
 ///
 /// Gets the limits on the consumption of a resource.
 ///
-/// Nanvix does not support changing resource limits, so the soft and hard limits on a resource are
-/// the same: the limit that the system enforces on that resource, or [`RLIM_INFINITY`] if it
-/// enforces none.
+/// The soft and hard limits on open files are those of the calling process, which the VFS daemon
+/// keeps (see [`setrlimit()`]). The limits on the other resources cannot change, so both are the
+/// limit that the system enforces on that resource, or [`RLIM_INFINITY`] if it enforces none.
 ///
 /// # Parameters
 ///
@@ -264,9 +289,9 @@ fn resource_usage(who: c_int) -> Result<rusage, Error> {
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut rlimit) -> c_int {
-    // Look up the limit on `resource` and check for errors.
-    let limit: rlim_t = match resource_limit(resource) {
-        Ok(limit) => limit,
+    // Look up the limits on `resource` and check for errors.
+    let limits: rlimit = match resource_limits(resource) {
+        Ok(limits) => limits,
         Err(error) => {
             ::syslog::warn!("getrlimit(): {} (resource={})", error.reason, resource);
             unsafe {
@@ -285,27 +310,69 @@ pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut rlimit) -> c_int 
         return -1;
     }
 
-    // Limits cannot be changed, so the soft limit is the hard limit.
     unsafe {
-        *rlim = rlimit {
-            rlim_cur: limit,
-            rlim_max: limit,
-        };
+        *rlim = limits;
     }
 
     0
 }
 
-#[allow(clippy::missing_safety_doc)]
+///
+/// # Description
+///
+/// Sets the limits on the consumption of a resource.
+///
+/// The VFS daemon keeps the soft and hard limits on open files (`RLIMIT_NOFILE`) of each process,
+/// and allocates descriptors only below the soft limit. Either limit may be lowered, also below
+/// descriptors that are open, and the soft limit may be raised up to the hard limit, which cannot
+/// be raised. A child of `fork()` gets the limits of its parent, and `exec()` keeps them. The
+/// limits on the other resources cannot change.
+///
+/// # Parameters
+///
+/// - `resource`: Resource whose limits to set.
+/// - `rlim`: New limits on `resource`.
+///
+/// # Returns
+///
+/// Upon successful completion, `0` is returned. Otherwise, `-1` is returned, `errno` is set to
+/// indicate the error, and the limits are left unchanged.
+///
+/// # Errors
+///
+/// - `EINVAL`: `resource` is not a valid resource, `rlim` is a null pointer, or the soft limit
+///   exceeds the hard limit.
+/// - `EPERM`: The hard limit exceeds the current one, or the limits on a resource other than
+///   `RLIMIT_NOFILE` differ from the current ones.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences a raw pointer.
+///
+/// It is safe to call this function if `rlim` is either a null pointer or points to a valid
+/// [`rlimit`] structure.
+///
+/// # References
+///
+/// - https://pubs.opengroup.org/onlinepubs/9799919799/functions/getrlimit.html
+///
 #[unsafe(no_mangle)]
 #[trace_syscall]
-pub unsafe extern "C" fn setrlimit(_resource: c_int, _rlim: *const rlimit) -> c_int {
-    // TODO: https://github.com/nanvix/nanvix/issues/469
-    ::syslog::debug!("setrlimit(): not implemented");
-    unsafe {
-        *__errno_location() = ErrorCode::InvalidSysCall.get();
+pub unsafe extern "C" fn setrlimit(resource: c_int, rlim: *const rlimit) -> c_int {
+    // Check if `rlim` is valid, and set the limits on `resource`.
+    let result: Result<(), Error> = match unsafe { rlim.as_ref() } {
+        Some(limits) => set_resource_limits(resource, *limits),
+        None => Err(Error::new(ErrorCode::InvalidArgument, "rlim is null")),
+    };
+    if let Err(error) = result {
+        ::syslog::warn!("setrlimit(): {} (resource={})", error.reason, resource);
+        unsafe {
+            *__errno_location() = error.code.get();
+        }
+        return -1;
     }
-    -1
+
+    0
 }
 
 #[allow(clippy::missing_safety_doc)]

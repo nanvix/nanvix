@@ -552,6 +552,10 @@ pub(crate) fn handle_ipc_message(
             let response: Message = handler::handle_umask(source_tid, syscall_msg);
             response_context.send(&response);
         },
+        SystemCallMessageKind::ResourceLimitRequest => {
+            let response: Message = handler::handle_resource_limit(source_tid, syscall_msg);
+            response_context.send(&response);
+        },
         SystemCallMessageKind::FileChownRequest => {
             if let Some(response) =
                 handler::handle_fchown_with_hostfs(response_context, syscall_msg, pending)

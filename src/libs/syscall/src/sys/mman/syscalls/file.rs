@@ -94,6 +94,7 @@ use ::sysapi::{
         c_size_t,
         off_t,
     },
+    unistd::STDERR_FILENO,
 };
 
 //==================================================================================================
@@ -104,7 +105,8 @@ use ::sysapi::{
 const READ_CHUNK_SIZE: usize = 1 << 20;
 
 /// Lowest descriptor that the duplicate of the descriptor of a shared mapping takes, so that it
-/// stays clear of the low descriptors that programs expect `open()` to return.
+/// stays clear of the low descriptors that programs expect `open()` to return, unless none is free
+/// from it below the soft limit on open files (see [`share_file()`]).
 const SHARED_FILE_MIN_FD: c_int = MAX_OPEN_FDS / 2;
 
 /// Largest number of changed bytes that a write-back copies at once, into a buffer on its stack, so
@@ -468,7 +470,27 @@ fn check_file(
 
 /// Duplicates the descriptor of a shared mapping, for the mapping to write back through.
 fn share_file(fd: RawFileDescriptor) -> Result<Arc<SharedFile>, Error> {
-    let duplicate: c_int = crate::fcntl::fcntl(fd, F_DUPFD_CLOEXEC, Some(SHARED_FILE_MIN_FD))?;
+    let result: Result<c_int, Error> =
+        crate::fcntl::fcntl(fd, F_DUPFD_CLOEXEC, Some(SHARED_FILE_MIN_FD));
+    let duplicate: c_int = match result {
+        // No descriptor is free from the usual minimum (`EMFILE`), or the soft limit on open files
+        // is at or below it (`EINVAL`), so take the lowest free one above the standard streams.
+        Err(error)
+            if matches!(error.code, ErrorCode::TooManyOpenFiles | ErrorCode::InvalidArgument) =>
+        {
+            // That minimum is invalid only under a soft limit that leaves no descriptor above it.
+            let low: c_int = STDERR_FILENO + 1;
+            crate::fcntl::fcntl(fd, F_DUPFD_CLOEXEC, Some(low)).map_err(|error| {
+                match error.code {
+                    ErrorCode::InvalidArgument => {
+                        Error::new(ErrorCode::TooManyOpenFiles, "no free fd")
+                    },
+                    _ => error,
+                }
+            })?
+        },
+        result => result?,
+    };
     SHARED_FILES.fetch_add(1, Ordering::Relaxed);
     let file: Arc<SharedFile> = Arc::new(SharedFile::new(duplicate));
     // Resolve the duplicate now, which records it in the descriptor cache, so that resolving it

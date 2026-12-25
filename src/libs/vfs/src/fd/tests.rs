@@ -11,11 +11,18 @@ use crate::{
         FORK_TEST_GUARD,
     },
 };
-use ::sysapi::fcntl::{
-    file_access_mode,
-    file_descriptor_flags::{
-        FD_CLOEXEC,
-        FD_CLOFORK,
+use ::config::fds::MAX_OPEN_FDS;
+use ::sysapi::{
+    fcntl::{
+        file_access_mode,
+        file_descriptor_flags::{
+            FD_CLOEXEC,
+            FD_CLOFORK,
+        },
+    },
+    sys_resource::{
+        rlim_t,
+        RLIMIT_CORE,
     },
 };
 
@@ -2676,6 +2683,86 @@ fn umask_follows_process_lifecycle() {
     assert_eq!(vfs_apply_umask(0o7777), 0o7500, "the child's mask change is isolated");
 
     forget_processes(&[parent, child]);
+}
+
+/// Sets the limits on open files of the current process to `soft` and `hard`.
+fn set_open_files_limits(soft: c_int, hard: c_int) -> Result<(), ErrorCode> {
+    let limits: rlimit = rlimit {
+        rlim_cur: soft as rlim_t,
+        rlim_max: hard as rlim_t,
+    };
+    vfs_setrlimit(RLIMIT_NOFILE, limits)
+}
+
+/// Returns the soft and hard limits on open files of the current process.
+fn open_files_limits() -> (rlim_t, rlim_t) {
+    let limits: rlimit = vfs_getrlimit(RLIMIT_NOFILE).expect("getrlimit should succeed");
+    (limits.rlim_cur, limits.rlim_max)
+}
+
+/// Tests the rules that the limits on open files follow, their inheritance by a child of `fork()`,
+/// and that `exec()` keeps them.
+#[test]
+fn open_files_limits_follow_process_lifecycle() {
+    let _guard = FORK_TEST_GUARD.lock();
+    let (parent, child): (ProcessIdentifier, ProcessIdentifier) =
+        (ProcessIdentifier::from(0x7105), ProcessIdentifier::from(0x7106));
+    let max: rlim_t = MAX_OPEN_FDS as rlim_t;
+
+    set_current_process(parent);
+    assert_eq!(open_files_limits(), (max, max), "a process may open every descriptor");
+    assert_eq!(vfs_getrlimit(RLIMIT_CORE).unwrap_err(), ErrorCode::InvalidArgument);
+    assert_eq!(set_open_files_limits(9, 8), Err(ErrorCode::InvalidArgument), "soft above hard");
+    let raised: Result<(), ErrorCode> = set_open_files_limits(8, MAX_OPEN_FDS + 1);
+    assert_eq!(raised, Err(ErrorCode::OperationNotPermitted), "the hard limit cannot be raised");
+    assert_eq!(open_files_limits(), (max, max), "failed calls change nothing");
+    set_open_files_limits(8, 64).expect("limits can be lowered");
+
+    vfs_fork_clone(parent, child).expect("fork clone should succeed");
+    set_current_process(child);
+    assert_eq!(open_files_limits(), (8, 64), "a child inherits its parent's limits");
+    set_open_files_limits(64, 64).expect("the soft limit can be raised up to the hard limit");
+    let raised: Result<(), ErrorCode> = set_open_files_limits(64, 65);
+    assert_eq!(raised, Err(ErrorCode::OperationNotPermitted), "nor can a lowered hard limit");
+    drop(vfs_exec_cloexec(child));
+    assert_eq!(open_files_limits(), (64, 64), "exec keeps the limits");
+
+    set_current_process(parent);
+    assert_eq!(open_files_limits(), (8, 64), "the child's limit change is isolated");
+
+    forget_processes(&[parent, child]);
+}
+
+/// Tests that descriptors are allocated only below the soft limit on open files, which may be lower
+/// than descriptors that are open.
+#[test]
+fn descriptors_obey_the_soft_open_files_limit() {
+    let _guard = FORK_TEST_GUARD.lock();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7107);
+    set_current_process(pid);
+
+    let fd: c_int = vfs_alloc_hostfs(70, false, None, file_access_mode::O_RDONLY).expect("alloc");
+    let high: c_int = vfs_dup_from(fd, 8).expect("dup above the future limit");
+    set_open_files_limits(2, MAX_OPEN_FDS).expect("the soft limit can be lowered below it");
+
+    assert_eq!(vfs_dup(fd).expect("dup below the limit"), 1, "lowest free descriptor");
+    assert_eq!(vfs_dup(fd).unwrap_err(), Fat32Error::TooManyOpenFiles, "no free descriptor");
+    let opened: Result<c_int, Fat32Error> =
+        vfs_alloc_hostfs(71, false, None, file_access_mode::O_RDONLY);
+    assert_eq!(opened, Err(Fat32Error::TooManyOpenFiles), "opens obey the limit");
+    assert_eq!(vfs_dup_from(fd, 2).unwrap_err(), Fat32Error::InvalidArgument, "F_DUPFD at it");
+    assert_eq!(vfs_dup2(fd, 2).unwrap_err(), Fat32Error::InvalidFd, "dup2() onto the limit");
+    assert_eq!(vfs_dup2(fd, high).unwrap_err(), Fat32Error::InvalidFd, "dup2() above it");
+    assert_eq!(vfs_dup2(high, high), Ok(high), "dup2() of a descriptor onto itself is a no-op");
+    assert_eq!(vfs_hostfs_remote_fd(high), Some(70), "descriptors above the limit stay open");
+    vfs_close(high).expect("descriptors above the limit can be closed");
+
+    // Under a soft limit of zero, `dup()` finds no free descriptor, and `F_DUPFD` no valid minimum.
+    set_open_files_limits(0, MAX_OPEN_FDS).expect("the soft limit can be lowered to zero");
+    assert_eq!(vfs_dup(fd).unwrap_err(), Fat32Error::TooManyOpenFiles, "dup() under zero");
+    assert_eq!(vfs_dup_from(fd, 0).unwrap_err(), Fat32Error::InvalidArgument, "F_DUPFD under zero");
+
+    forget_processes(&[pid]);
 }
 
 /// Tests that the descriptor-table generation advances on every table mutation (open, flag

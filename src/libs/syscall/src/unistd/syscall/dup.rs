@@ -5,7 +5,10 @@
 // Imports
 //==================================================================================================
 
-use ::sys::error::Error;
+use ::sys::error::{
+    Error,
+    ErrorCode,
+};
 use ::sysapi::{
     fcntl::file_control_request::F_DUPFD,
     ffi::c_int,
@@ -24,5 +27,10 @@ use ::sysapi::{
 /// and works uniformly for console, file, pipe, and host-backed descriptors.
 pub fn dup(fd: c_int) -> Result<c_int, Error> {
     ::syslog::trace!("dup(): fd={:?}", fd);
-    crate::fcntl::fcntl(fd, F_DUPFD, Some(0))
+    // `F_DUPFD` fails with `EINVAL` from a minimum at or above the soft limit on open files, which
+    // zero is only if that limit is zero: then no descriptor is available to `dup()`.
+    crate::fcntl::fcntl(fd, F_DUPFD, Some(0)).map_err(|error| match error.code {
+        ErrorCode::InvalidArgument => Error::new(ErrorCode::TooManyOpenFiles, "no free descriptor"),
+        _ => error,
+    })
 }

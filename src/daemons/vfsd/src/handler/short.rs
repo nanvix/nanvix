@@ -271,6 +271,25 @@ pub(crate) fn handle_umask(source: ThreadIdentifier, msg: SystemCallMessage) -> 
     )
 }
 
+/// Handles a request on the limits of the caller on a resource: sets them if the request carries
+/// new ones, and replies with the limits in effect.
+pub(crate) fn handle_resource_limit(source: ThreadIdentifier, msg: SystemCallMessage) -> Message {
+    use ::sysapi::sys_resource::rlimit;
+    use ::syscall::sys::resource::message::ResourceLimitMessage;
+
+    let request: ResourceLimitMessage = ResourceLimitMessage::from_bytes(msg.payload);
+    let resource: i32 = request.resource();
+    let result: Result<rlimit, ErrorCode> = match request.limits() {
+        Some(limits) => ::vfs::fd::vfs_setrlimit(resource, limits)
+            .and_then(|()| ::vfs::fd::vfs_getrlimit(resource)),
+        None => ::vfs::fd::vfs_getrlimit(resource),
+    };
+    match result {
+        Ok(limits) => ResourceLimitMessage::new(resource, Some(limits)).response(source),
+        Err(code) => build_error(source, code),
+    }
+}
+
 pub(crate) fn handle_fchdir(source: ThreadIdentifier, msg: SystemCallMessage) -> Message {
     let req: FileChdirRequest = FileChdirRequest::from_bytes(msg.payload);
     let fd: i32 = req.fd;

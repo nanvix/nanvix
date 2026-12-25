@@ -31,6 +31,9 @@ pub mod mman;
 /// Mount/umount operations.
 pub mod mount;
 
+/// Resource limits.
+pub mod resource;
+
 /// Synchronous I/O multiplexing.
 pub mod select;
 

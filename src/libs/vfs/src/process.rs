@@ -20,6 +20,7 @@ use ::alloc::{
     string::String,
     sync::Arc,
 };
+use ::config::fds::MAX_OPEN_FDS;
 use ::core::sync::atomic::{
     AtomicBool,
     AtomicI32,
@@ -31,6 +32,10 @@ use ::sys::pm::ProcessIdentifier;
 use ::sysapi::{
     fcntl::file_access_mode::O_EXEC,
     ffi::c_int,
+    sys_resource::{
+        rlim_t,
+        rlimit,
+    },
     sys_types::{
         mode_t,
         off_t,
@@ -43,6 +48,13 @@ use ::sysapi::{
 
 /// Working directory assigned to a process that has no recorded directory of its own.
 pub(crate) const DEFAULT_CWD: &str = "/";
+
+/// Limits on open files of a process that has not changed them, which leave every descriptor of
+/// the flat namespace within reach.
+pub(crate) const DEFAULT_OPEN_FILES_LIMITS: rlimit = rlimit {
+    rlim_cur: MAX_OPEN_FDS as rlim_t,
+    rlim_max: MAX_OPEN_FDS as rlim_t,
+};
 
 //==================================================================================================
 // Structures
@@ -140,6 +152,9 @@ pub(crate) struct ProcessState {
     pub(crate) cwd: String,
     /// Explicit file mode creation mask, or `None` for the default mask.
     pub(crate) file_creation_mask: Option<mode_t>,
+    /// Soft and hard limits on open files (`RLIMIT_NOFILE`): the process allocates descriptors only
+    /// below the soft limit, which never exceeds the hard limit.
+    pub(crate) open_files_limits: rlimit,
     /// Whether the process has the system console as its controlling terminal.
     pub(crate) has_controlling_terminal: bool,
     /// Whether this state is active rather than a lazy placeholder.
@@ -155,6 +170,7 @@ impl ProcessState {
             slots: BTreeMap::new(),
             cwd: String::from(DEFAULT_CWD),
             file_creation_mask: None,
+            open_files_limits: DEFAULT_OPEN_FILES_LIMITS,
             has_controlling_terminal: false,
             initialized: false,
             generation: 0,
@@ -167,10 +183,18 @@ impl ProcessState {
             slots: self.slots.clone(),
             cwd: self.cwd.clone(),
             file_creation_mask: self.file_creation_mask,
+            open_files_limits: self.open_files_limits,
             has_controlling_terminal: self.has_controlling_terminal,
             initialized: true,
             generation: self.generation,
         }
+    }
+
+    /// Returns the bound (exclusive) of the descriptors that the process may allocate: its soft
+    /// limit on open files, which never exceeds `MAX_OPEN_FDS`.
+    pub(crate) fn descriptor_bound(&self) -> c_int {
+        c_int::try_from(self.open_files_limits.rlim_cur)
+            .map_or(MAX_OPEN_FDS, |soft_limit| soft_limit.min(MAX_OPEN_FDS))
     }
 
     /// Advances the descriptor-table coherence generation.

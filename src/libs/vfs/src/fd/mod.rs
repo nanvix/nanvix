@@ -67,6 +67,7 @@ use crate::{
         Slot,
         VfsEntry,
         DEFAULT_CWD,
+        DEFAULT_OPEN_FILES_LIMITS,
         PROCESSES,
         ROOT_CONSOLE_SEEDED,
     },
@@ -81,7 +82,6 @@ use ::alloc::{
     sync::Arc,
     vec::Vec,
 };
-use ::config::fds::MAX_OPEN_FDS;
 use ::core::sync::atomic::Ordering;
 use ::fat32::{
     Fat32Error,
@@ -90,10 +90,13 @@ use ::fat32::{
 };
 use ::hostfs_api::HostFileId;
 use ::spin::Mutex;
-use ::sys::pm::{
-    GroupIdentifier,
-    ProcessIdentifier,
-    UserIdentifier,
+use ::sys::{
+    error::ErrorCode,
+    pm::{
+        GroupIdentifier,
+        ProcessIdentifier,
+        UserIdentifier,
+    },
 };
 use ::sysapi::{
     fcntl::{
@@ -117,6 +120,10 @@ use ::sysapi::{
         POLLWRNORM,
     },
     sys_ioctl::Winsize,
+    sys_resource::{
+        rlimit,
+        RLIMIT_NOFILE,
+    },
     sys_stat::{
         file_mode,
         file_type,
@@ -264,7 +271,7 @@ pub(crate) fn entry_arc(fd: c_int) -> Result<OpenFile, Fat32Error> {
 /// that same table, so the first `open` in a fresh process returns `3`, and a number freed by
 /// `close` is reused before any higher one — matching POSIX.
 ///
-/// The search spans the whole flat namespace `[0, MAX_OPEN_FDS)`: sockets, files, pipes, and
+/// The search spans the flat namespace below the soft `RLIMIT_NOFILE`: sockets, files, pipes, and
 /// console streams all draw from this single range, with no carved-out sub-range. A socket's
 /// application-visible number is therefore the lowest free flat descriptor like any other object,
 /// while the `networkd` descriptor that backs it lives in `networkd`'s own space and is invisible
@@ -291,8 +298,8 @@ fn alloc_named_fd_with_flags(
     let mut procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
         PROCESSES.lock();
     let state: &mut ProcessState = procs.entry(current_pid()).or_insert_with(ProcessState::new);
-    // Lowest free descriptor across the whole flat namespace.
-    let fd: c_int = (0..MAX_OPEN_FDS)
+    // Lowest free descriptor below the soft limit on open files.
+    let fd: c_int = (0..state.descriptor_bound())
         .find(|candidate| !state.slots.contains_key(candidate))
         .ok_or(Fat32Error::TooManyOpenFiles)?;
     let file: OpenFile = Arc::new(Mutex::new(VfsEntry::new(handle, file, status_flags)));
@@ -363,7 +370,8 @@ pub fn vfs_fork_clone(
     // The placeholder can still carry a working directory: the racing child may have issued a
     // `chdir` before this notification arrived. Capture a directory that differs from the default
     // so the clone below keeps the child's own cwd instead of reverting it to the parent's. An
-    // explicit file creation mask is preserved for the same reason, including `umask(0)`.
+    // explicit file creation mask is preserved for the same reason, including `umask(0)`. The
+    // limits on open files are not: the child gets those of its parent, whose hard limit binds it.
     let mut child_cwd: Option<String> = None;
     let mut child_file_creation_mask: Option<mode_t> = None;
     if let Some(existing) = procs.get(&child) {
@@ -422,6 +430,45 @@ pub fn vfs_apply_umask(mode: mode_t) -> mode_t {
         .and_then(|state| state.file_creation_mask)
         .unwrap_or(DEFAULT_FILE_CREATION_MASK);
     mode & !mask
+}
+
+/// Gets the soft and hard limits of the current process on `resource`. The VFS keeps the limits on
+/// open files (`RLIMIT_NOFILE`) of each process, and allocates its descriptors below the soft one.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: `resource` is not `RLIMIT_NOFILE`.
+pub fn vfs_getrlimit(resource: c_int) -> Result<rlimit, ErrorCode> {
+    if resource != RLIMIT_NOFILE {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> = PROCESSES.lock();
+    Ok(procs
+        .get(&current_pid())
+        .map_or(DEFAULT_OPEN_FILES_LIMITS, |state| state.open_files_limits))
+}
+
+/// Sets the soft and hard limits of the current process on `resource` (see [`vfs_getrlimit()`]).
+/// Either limit may be lowered, also below descriptors that are open, which stay usable, and the
+/// soft limit may be raised up to the hard limit, which cannot be raised.
+///
+/// # Errors
+///
+/// - [`ErrorCode::InvalidArgument`]: `resource` is not `RLIMIT_NOFILE`, or the soft limit in
+///   `limits` exceeds its hard limit.
+/// - [`ErrorCode::OperationNotPermitted`]: the hard limit in `limits` exceeds the current one.
+pub fn vfs_setrlimit(resource: c_int, limits: rlimit) -> Result<(), ErrorCode> {
+    if resource != RLIMIT_NOFILE || limits.rlim_cur > limits.rlim_max {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let mut procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
+        PROCESSES.lock();
+    let state: &mut ProcessState = procs.entry(current_pid()).or_insert_with(ProcessState::new);
+    if limits.rlim_max > state.open_files_limits.rlim_max {
+        return Err(ErrorCode::OperationNotPermitted);
+    }
+    state.open_files_limits = limits;
+    Ok(())
 }
 
 /// Seeds the root process's standard console descriptors (`0`/`1`/`2`) and marks its state active.
@@ -1967,9 +2014,10 @@ pub fn vfs_close(fd: c_int) -> Result<(), Fat32Error> {
 /// # Errors
 ///
 /// - [`Fat32Error::InvalidFd`] if `oldfd` refers to no open descriptor in the current process.
-/// - [`Fat32Error::InvalidArgument`] if `min_fd` is negative.
-/// - [`Fat32Error::TooManyOpenFiles`] if no free descriptor at or above `min_fd` exists within the
-///   flat namespace.
+/// - [`Fat32Error::InvalidArgument`] if `min_fd` is negative, or at or above the soft limit on open
+///   files of the current process.
+/// - [`Fat32Error::TooManyOpenFiles`] if no free descriptor at or above `min_fd` exists below that
+///   limit.
 pub fn vfs_dup_from(oldfd: c_int, min_fd: c_int) -> Result<c_int, Fat32Error> {
     if min_fd < 0 {
         return Err(Fat32Error::InvalidArgument);
@@ -1984,6 +2032,9 @@ pub fn vfs_dup_from(oldfd: c_int, min_fd: c_int) -> Result<c_int, Fat32Error> {
         .get(&oldfd)
         .map(|slot| slot.file.clone())
         .ok_or(Fat32Error::InvalidFd)?;
+    if min_fd >= state.descriptor_bound() {
+        return Err(Fat32Error::InvalidArgument);
+    }
     // Default (empty) per-descriptor flags clear `FD_CLOEXEC` on the duplicate while the source
     // slot's flags are left untouched.
     install_duplicate(state, file, min_fd, FdFlags::default())
@@ -1999,8 +2050,8 @@ fn install_duplicate(
     min_fd: c_int,
     fd_flags: FdFlags,
 ) -> Result<c_int, Fat32Error> {
-    // Lowest free descriptor at or above `min_fd` within the flat namespace.
-    let fd: c_int = (min_fd..MAX_OPEN_FDS)
+    // Lowest free descriptor at or above `min_fd`, below the soft limit on open files.
+    let fd: c_int = (min_fd..state.descriptor_bound())
         .find(|candidate| !state.slots.contains_key(candidate))
         .ok_or(Fat32Error::TooManyOpenFiles)?;
     state.slots.insert(fd, Slot::with_fd_flags(file, fd_flags));
@@ -2015,9 +2066,12 @@ fn install_duplicate(
 ///
 /// Equivalent to [`vfs_dup_from`] with a minimum of `0`: the new descriptor is the lowest free
 /// number in the flat namespace and aliases `oldfd`'s open file description with `FD_CLOEXEC`
-/// cleared.
+/// cleared. Under a soft limit on open files of zero, no descriptor is free.
 pub fn vfs_dup(oldfd: c_int) -> Result<c_int, Fat32Error> {
-    vfs_dup_from(oldfd, 0)
+    vfs_dup_from(oldfd, 0).map_err(|error| match error {
+        Fat32Error::InvalidArgument => Fat32Error::TooManyOpenFiles,
+        error => error,
+    })
 }
 
 /// Re-points `newfd` at `oldfd`'s open file description (POSIX `dup2`).
@@ -2034,8 +2088,8 @@ pub fn vfs_dup(oldfd: c_int) -> Result<c_int, Fat32Error> {
 ///
 /// # Errors
 ///
-/// - [`Fat32Error::InvalidFd`] if `oldfd` refers to no open descriptor, or if `newfd` is negative
-///   or outside the flat namespace.
+/// - [`Fat32Error::InvalidFd`] if `oldfd` refers to no open descriptor, or if `newfd` is not
+///   `oldfd` and is negative or at or above the soft limit on open files of the current process.
 pub fn vfs_dup2(oldfd: c_int, newfd: c_int) -> Result<c_int, Fat32Error> {
     vfs_dup2_with_flags(oldfd, newfd, FdFlags::default())
 }
@@ -2051,17 +2105,13 @@ pub fn vfs_dup2(oldfd: c_int, newfd: c_int) -> Result<c_int, Fat32Error> {
 ///
 /// # Errors
 ///
-/// - [`Fat32Error::InvalidFd`] if `oldfd` refers to no open descriptor, or if `newfd` is negative
-///   or outside the flat namespace.
+/// - [`Fat32Error::InvalidFd`] if `oldfd` refers to no open descriptor, or if `newfd` is not
+///   `oldfd` and is negative or at or above the soft limit on open files of the current process.
 pub fn vfs_dup2_with_flags(
     oldfd: c_int,
     newfd: c_int,
     fd_flags: FdFlags,
 ) -> Result<c_int, Fat32Error> {
-    // `newfd` must be a legal descriptor number within the flat namespace.
-    if !(0..MAX_OPEN_FDS).contains(&newfd) {
-        return Err(Fat32Error::InvalidFd);
-    }
     // Re-point the slot while holding the registry lock, but defer dropping the displaced open file
     // description until the lock is released: its drop may run backend teardown (e.g. `File::drop`,
     // which takes a global VFS lock), and deferring keeps the registry lock from nesting with
@@ -2077,9 +2127,14 @@ pub fn vfs_dup2_with_flags(
             .get(&oldfd)
             .map(|slot| slot.file.clone())
             .ok_or(Fat32Error::InvalidFd)?;
-        // `dup2(fd, fd)` returns `fd` without disturbing the slot or the generation.
+        // `dup2(fd, fd)` returns `fd` without disturbing the slot or the generation, even if `fd`
+        // is at or above the soft limit on open files, as on Linux.
         if oldfd == newfd {
             return Ok(newfd);
+        }
+        // `newfd` must be a descriptor that the process may allocate.
+        if !(0..state.descriptor_bound()).contains(&newfd) {
+            return Err(Fat32Error::InvalidFd);
         }
         // Re-point `newfd` at `oldfd`'s description with the requested per-descriptor flags; the
         // previous occupant, if any, is returned for deferred drop.

@@ -470,6 +470,9 @@ pub enum SystemCallMessageKind {
     MessageQueueCancelResponse = 232,
     /// Internal VFSD request to retry the delivery of messages to waiting receivers.
     MessageQueueRetry = 233,
+    /// Request that gets, and may first set, the limits of the caller on a resource.
+    ResourceLimitRequest = 234,
+    ResourceLimitResponse = 235,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -722,6 +725,8 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == MessageQueueCancelRequest as u16 => Ok(MessageQueueCancelRequest),
             x if x == MessageQueueCancelResponse as u16 => Ok(MessageQueueCancelResponse),
             x if x == MessageQueueRetry as u16 => Ok(MessageQueueRetry),
+            x if x == ResourceLimitRequest as u16 => Ok(ResourceLimitRequest),
+            x if x == ResourceLimitResponse as u16 => Ok(ResourceLimitResponse),
             _ => Err(()),
         }
     }

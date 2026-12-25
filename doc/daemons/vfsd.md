@@ -136,7 +136,7 @@ The daemon keeps protocol state separate from filesystem object state:
 
 | State                 | Key               | Contents and purpose                                    |
 | :-------------------- | :---------------- | :------------------------------------------------------ |
-| VFS process registry  | PID               | Descriptor slots, cwd, umask, and table generation.     |
+| VFS process registry  | PID               | Descriptor slots and limits, cwd, umask, generation.    |
 | Request assemblers    | `(PID, TID, header, request ID)` | One multipart guest request.                |
 | HostFS pending queue  | `OperationId`     | Caller PID/TID, operation kind, and its buffered state. |
 | Pipe wait table       | Stable pipe ID    | FIFO readers, FIFO writers, and read-retry marker.      |
@@ -352,6 +352,14 @@ libposix derives from the `O_CLOEXEC`, `O_CLOFORK`, and `O_NONBLOCK` flags of `p
 the `O_CLOEXEC` and `O_CLOFORK` flags of `dup3()`, and which `dup2()` leaves clear. `vfsd` creates
 or re-points the slots with these flags in place, and rejects unknown flags with `EINVAL`. libposix
 rejects a `dup3()` of a descriptor onto itself with `EINVAL` before it sends a request.
+
+A `ResourceLimitRequest` gets the soft and hard limits of the caller on a resource, and sets them if
+it carries new ones. `vfsd` keeps the limits on open files (`RLIMIT_NOFILE`) of each process; the C
+library answers for the other resources, whose limits are fixed. A soft limit above the hard limit
+fails with `EINVAL`, and raising the hard limit with `EPERM`. Either limit may be lowered, also
+below descriptors that are open, which stay usable. Allocating a descriptor at or above the soft
+limit fails with `EMFILE`, `dup2()` and `dup3()` onto one with `EBADF`, and `F_DUPFD` from one with
+`EINVAL`. A child of `fork()` gets the limits of its parent, and `exec()` keeps them.
 
 `/dev/stdin`, `/dev/stdout`, and `/dev/stderr` name the caller's descriptors `0`, `1`, and `2`.
 Opening one duplicates the named descriptor as if by `dup`, rather than reopening the underlying
@@ -603,7 +611,7 @@ whose kernel-stamped source PID is `PROCD` can enter the state-mutating handler.
 | Message          | Effect in `vfsd`                                                                 |
 | :--------------- | :------------------------------------------------------------------------------- |
 | `SignupResponse` | Completes daemon registration during startup.                                    |
-| `ForkClone`      | Attempts to clone cwd, umask, and descriptors except `FD_CLOFORK`, then replies. |
+| `ForkClone`      | Clones cwd, umask, limits, and descriptors except `FD_CLOFORK`, then replies.    |
 | `Exec`           | Purges old-image waits and closes `FD_CLOEXEC` descriptors, then acknowledges.   |
 | `ProcessExit`    | Reclaims process state and backends, purges waits, then wakes peers.             |
 | `Shutdown`       | Leaves the receive loop and exits the daemon.                                    |
@@ -806,7 +814,7 @@ stateDiagram-v2
     Exited --> [*]
 ```
 
-Fork copies cwd, umask, and descriptor slots except those marked `FD_CLOFORK`, while sharing open
+Fork copies cwd, umask, limits, and descriptor slots except `FD_CLOFORK` ones, while sharing open
 file descriptions. Exec preserves the process table but removes close-on-exec slots. Both exec and
 exit drop parked console and pipe requests from threads that no longer exist; exit also removes the
 process table and performs last-reference backend cleanup. Both paths purge multipart assemblers
