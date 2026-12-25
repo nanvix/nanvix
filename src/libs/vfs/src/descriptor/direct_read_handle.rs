@@ -7,7 +7,10 @@
 // Imports
 //==================================================================================================
 
-use crate::mount::MountId;
+use crate::{
+    filesystem::Stat,
+    mount::MountId,
+};
 use ::fat32::Fat32Error;
 use ::sysapi::{
     ffi::c_int,
@@ -27,7 +30,9 @@ use ::sysapi::{
 ///
 /// The handle is not counted as an open file of the mount whose image it reads, so the VFS only
 /// creates one for a file of a permanent mount, whose image is never freed, see
-/// [`file_raw_region()`](crate::file::file_raw_region).
+/// [`file_raw_region()`](crate::file::file_raw_region), and only if the filesystem of the mount is
+/// read-only, as the data of a file of any other one can move, or be freed and reused, while it is
+/// read.
 pub struct DirectReadHandle {
     /// Pointer to the file's data within the filesystem image.
     data: *const u8,
@@ -37,6 +42,9 @@ pub struct DirectReadHandle {
     position: usize,
     /// The mount whose image holds the data, if it is known.
     mount_id: Option<MountId>,
+    /// Metadata of the file when it was opened, if they are known, which never change, as the
+    /// filesystem of the file is read-only.
+    metadata: Option<Stat>,
 }
 
 //==================================================================================================
@@ -68,7 +76,27 @@ impl DirectReadHandle {
             size,
             position: 0,
             mount_id: None,
+            metadata: None,
         }
+    }
+
+    /// Records the metadata of the file that the handle reads.
+    ///
+    /// # Parameters
+    ///
+    /// - `metadata`: The metadata of the file.
+    ///
+    /// # Returns
+    ///
+    /// The handle, which now knows the metadata of its file.
+    pub(crate) fn with_metadata(mut self, metadata: Stat) -> Self {
+        self.metadata = Some(metadata);
+        self
+    }
+
+    /// Returns the metadata of the file that the handle reads, if they are known.
+    pub(crate) fn metadata(&self) -> Option<Stat> {
+        self.metadata
     }
 
     /// Records the mount whose image holds the data that the handle reads.

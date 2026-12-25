@@ -63,8 +63,7 @@ use ::vfs::path::vfs_resolve_path;
 /// Encoded 8-byte "RAMFS   " tag exposed by the MicroVM RAMFS MMIO region.
 const RAMFS_MMIO_TAG: u64 = u64::from_be_bytes(*b"RAMFS   ");
 
-/// FAT epoch (1980-01-01) reported by `fstat`, which cannot reach the backing
-/// directory entry from an open handle.
+/// FAT epoch (1980-01-01), the earliest time that a FAT timestamp can hold.
 const FAT_EPOCH_FALLBACK: i64 = 315_532_800;
 
 //==================================================================================================
@@ -651,8 +650,9 @@ fn test_getdents() -> Result<(), Error> {
 // Test: Fstat Directory Mode and Timestamps
 //==================================================================================================
 
-/// Tests that `vfs_fstat()` returns `S_IFDIR` for directory handles and reports
-/// the FAT-epoch fallback (an open handle cannot reach its directory entry).
+/// Tests that `vfs_fstat()` returns `S_IFDIR` for directory handles, and that the
+/// descriptors of a file and of a directory report the times and the inode number
+/// that `vfs_stat()` reports for their paths.
 fn test_fstat_directory_and_timestamps() -> Result<(), Error> {
     ::syslog::info!("vfs-test: test_fstat_directory_and_timestamps begin");
 
@@ -679,12 +679,10 @@ fn test_fstat_directory_and_timestamps() -> Result<(), Error> {
     if st.st_mode & file_type::S_IFMT != file_type::S_IFREG {
         return Err(Error::new(ErrorCode::InvalidArgument, "file should be S_IFREG"));
     }
-    // fstat cannot reach the directory entry, so it reports the FAT epoch.
-    if st.st_atim.tv_sec != FAT_EPOCH_FALLBACK
-        || st.st_mtim.tv_sec != FAT_EPOCH_FALLBACK
-        || st.st_ctim.tv_sec != FAT_EPOCH_FALLBACK
-    {
-        return Err(Error::new(ErrorCode::InvalidArgument, "file fstat should report FAT epoch"));
+    let mut path_st: stat = unsafe { core::mem::zeroed() };
+    vfs::fd::vfs_stat("/fsd/test.txt", &mut path_st).map_err(|e| fat_err(e, "stat file"))?;
+    if !same_identity_and_times(&st, &path_st) {
+        return Err(Error::new(ErrorCode::InvalidArgument, "file fstat should match stat"));
     }
     vfs::fd::vfs_close(file_fd).map_err(|e| fat_err(e, "close file fd"))?;
 
@@ -700,11 +698,10 @@ fn test_fstat_directory_and_timestamps() -> Result<(), Error> {
     if dst.st_size != 0 {
         return Err(Error::new(ErrorCode::InvalidArgument, "dir size should be 0"));
     }
-    if dst.st_atim.tv_sec != FAT_EPOCH_FALLBACK
-        || dst.st_mtim.tv_sec != FAT_EPOCH_FALLBACK
-        || dst.st_ctim.tv_sec != FAT_EPOCH_FALLBACK
-    {
-        return Err(Error::new(ErrorCode::InvalidArgument, "dir fstat should report FAT epoch"));
+    let mut path_dst: stat = unsafe { core::mem::zeroed() };
+    vfs::fd::vfs_stat("/fsd", &mut path_dst).map_err(|e| fat_err(e, "stat dir"))?;
+    if !same_identity_and_times(&dst, &path_dst) {
+        return Err(Error::new(ErrorCode::InvalidArgument, "dir fstat should match stat"));
     }
     vfs::fd::vfs_close(dir_fd).map_err(|e| fat_err(e, "close dir fd"))?;
 
@@ -714,6 +711,14 @@ fn test_fstat_directory_and_timestamps() -> Result<(), Error> {
 
     ::syslog::info!("vfs-test: test_fstat_directory_and_timestamps passed");
     Ok(())
+}
+
+/// Returns whether two status buffers report the same inode number and times.
+fn same_identity_and_times(a: &stat, b: &stat) -> bool {
+    a.st_ino == b.st_ino
+        && a.st_atim.tv_sec == b.st_atim.tv_sec
+        && a.st_mtim.tv_sec == b.st_mtim.tv_sec
+        && a.st_ctim.tv_sec == b.st_ctim.tv_sec
 }
 
 //==================================================================================================

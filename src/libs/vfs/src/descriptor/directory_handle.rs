@@ -19,7 +19,10 @@ use ::alloc::{
     string::String,
     vec::Vec,
 };
-use ::fat32::Fat32Error;
+use ::fat32::{
+    Fat32Error,
+    FatNode,
+};
 use ::sysapi::fcntl::atflags::AT_FDCWD;
 
 //==================================================================================================
@@ -37,6 +40,8 @@ pub struct DirectoryHandle {
     path: String,
     /// The mount that the directory is opened from, if a mount serves it.
     mount_id: Option<MountId>,
+    /// The node of the directory in its mount, if a mount serves it.
+    node: Option<FatNode>,
     /// Cached directory entries (populated on first read).
     entries: Option<Vec<DirEntry>>,
     /// Cursor into `entries` for sequential reads.
@@ -53,6 +58,7 @@ impl DirectoryHandle {
         Self {
             path,
             mount_id: None,
+            node: None,
             entries: None,
             cursor: 0,
         }
@@ -75,6 +81,25 @@ impl DirectoryHandle {
     /// Returns the mount that the directory is opened from, or `None` for a directory of devfs.
     pub(crate) fn mount_id(&self) -> Option<MountId> {
         self.mount_id
+    }
+
+    /// Records the node of the directory in the mount that it is opened from.
+    ///
+    /// # Parameters
+    ///
+    /// - `node`: The node of the directory, which follows it whatever becomes of its path.
+    ///
+    /// # Returns
+    ///
+    /// The handle, which now knows its node.
+    pub(crate) fn with_node(mut self, node: FatNode) -> Self {
+        self.node = Some(node);
+        self
+    }
+
+    /// Returns the node of the directory in the mount that it is opened from, if it is known.
+    pub(crate) fn node(&self) -> Option<FatNode> {
+        self.node
     }
 
     /// Returns the absolute path of this directory.

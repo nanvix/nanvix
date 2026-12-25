@@ -127,20 +127,16 @@ fn normalize_relative_with_cwd() {
 ///
 /// The returned `Vec<u8>` must be kept alive for the lifetime of the Mount.
 fn make_mount(mount_path: &str) -> (Mount, Vec<u8>) {
-    use ::fat32::{
-        Fat,
-        RawMemoryStorage,
-    };
+    use ::fat32::Fat;
 
     let size: usize = 64 * 1024;
     let mut buf: Vec<u8> = alloc::vec![0u8; size];
     let ptr: *mut u8 = buf.as_mut_ptr();
 
     // Format the buffer as FAT.
-    let mut storage: RawMemoryStorage =
-        unsafe { RawMemoryStorage::new(ptr, size).expect("valid storage") };
-    let options = ::fatfs::FormatVolumeOptions::new();
-    ::fatfs::format_volume(&mut storage, options).expect("format should succeed");
+    // SAFETY: The buffer outlives the call, and nothing else accesses it meanwhile.
+    ::fat32::format_volume(unsafe { core::slice::from_raw_parts_mut(ptr, size) })
+        .expect("format should succeed");
 
     // Create a Fat from the formatted buffer.
     let fat: Fat = unsafe { Fat::from_memory(ptr, size).expect("valid fat") };
@@ -196,9 +192,8 @@ fn mount_rejects_relative_path() {
     let mut buf: Vec<u8> = alloc::vec![0u8; size];
     let ptr: *mut u8 = buf.as_mut_ptr();
 
-    let mut storage: ::fat32::RawMemoryStorage =
-        unsafe { ::fat32::RawMemoryStorage::new(ptr, size).expect("valid storage") };
-    ::fatfs::format_volume(&mut storage, ::fatfs::FormatVolumeOptions::new())
+    // SAFETY: The buffer outlives the call, and nothing else accesses it meanwhile.
+    ::fat32::format_volume(unsafe { core::slice::from_raw_parts_mut(ptr, size) })
         .expect("format should succeed");
     let fat: ::fat32::Fat = unsafe { ::fat32::Fat::from_memory(ptr, size).expect("valid fat") };
 
@@ -554,19 +549,14 @@ fn default_vfs() {
 
 /// Helper: creates a Fat image and returns a read-only Mount.
 fn make_readonly_mount(mount_path: &str) -> (Mount, Vec<u8>) {
-    use ::fat32::{
-        Fat,
-        RawMemoryStorage,
-    };
+    use ::fat32::Fat;
 
     let size: usize = 64 * 1024;
     let mut buf: Vec<u8> = alloc::vec![0u8; size];
     let ptr: *mut u8 = buf.as_mut_ptr();
-
-    let mut storage: RawMemoryStorage =
-        unsafe { RawMemoryStorage::new(ptr, size).expect("valid storage") };
-    let options = ::fatfs::FormatVolumeOptions::new();
-    ::fatfs::format_volume(&mut storage, options).expect("format should succeed");
+    // SAFETY: The buffer outlives the call, and nothing else accesses it meanwhile.
+    ::fat32::format_volume(unsafe { core::slice::from_raw_parts_mut(ptr, size) })
+        .expect("format should succeed");
 
     let fat: Fat = unsafe { Fat::from_memory(ptr, size).expect("valid fat") };
     let mount: Mount = Mount::new(String::from(mount_path), fat, true).expect("valid mount");
