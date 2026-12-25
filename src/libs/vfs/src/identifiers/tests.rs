@@ -20,6 +20,7 @@ fn fixed_identifiers_are_nonzero_and_unique() {
         FilesystemDeviceId::DevFs.into(),
         FilesystemDeviceId::HostFs.into(),
         FilesystemDeviceId::SockFs.into(),
+        FilesystemDeviceId::ShmFs.into(),
     ]);
     assert_valid_namespace(&[VfsInodeId::Fallback.into()]);
     assert_valid_namespace(&[HostFsInodeId::Fallback.into()]);
