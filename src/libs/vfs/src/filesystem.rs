@@ -813,18 +813,9 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
             Err(Fat32Error::NotFound) => false,
             Err(e) => return Err(e),
         };
-        // fatfs removes the entry of the source before it creates the new one, so the new one is
-        // reserved first, unless the source leaves room for it: no room fails before any move.
-        let reserved: Result<(), Fat32Error> =
-            if leaves_room(&old_open, src_stat.entries, &replaced_open) {
-                Ok(())
-            } else {
-                fat.create_new(&new_fat_path.path, false, false)
-                    .map(drop)
-                    .and_then(|()| fat.unlink(&new_fat_path.path))
-            };
-        let renamed: Result<(), Fat32Error> =
-            reserved.and_then(|()| fat.rename(&old_fat_path.path, &new_fat_path.path));
+        // The filesystem writes the new entry before it frees the old one, or takes the slots of the
+        // old one where they fit, so a rename that finds no room fails before the source moves.
+        let renamed: Result<(), Fat32Error> = fat.rename(&old_fat_path.path, &new_fat_path.path);
         if renamed.is_ok() {
             let new_open: FatResolvedPath = open_file_path(fat, &new_fat_path.path);
             open_files.renamed(fat, old_fat_path.mount_id, &old_open, &new_open);
@@ -1066,20 +1057,6 @@ pub(crate) fn open_locked(
     let id: OpenFileId =
         state.add_open_file(fat_file, fat_path.mount_id, canonical, writable, tracked_mount);
     Ok(File::new(id, fat_path.mount_id, read, write))
-}
-
-/// Tells whether fatfs, which removes the entry of `old` before it creates that of `new`, finds room
-/// for the latter where the former was: both canonical paths share a directory, and `new` takes
-/// fewer entries for its long name, of 13 characters each, than the `span` of the entry of `old`.
-fn leaves_room(old: &FatResolvedPath, span: usize, new: &FatResolvedPath) -> bool {
-    fn split(path: &FatResolvedPath) -> (&str, &str) {
-        path.as_str()
-            .rsplit_once('/')
-            .unwrap_or(("", path.as_str()))
-    }
-    let (new_dir, new_name): (&str, &str) = split(new);
-    split(old).0.eq_ignore_ascii_case(new_dir)
-        && new_name.encode_utf16().count().div_ceil(13) < span
 }
 
 /// Returns the path by which the table of the open files knows the file at `path` of a mount: its
