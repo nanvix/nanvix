@@ -15,19 +15,19 @@ crate-type = ["lib"]
 
 [dependencies]
 error = { workspace = true }
-fatfs = { workspace = true, features = ["alloc", "lfn"] }
 # Only used by `no_std` builds; `src/lib.rs` marks it as used in `std` builds.
 sys = { workspace = true }
 
-# Guest builds read the clock with a kernel call (`src/fat/time.rs`), which needs the `kcall`
+# Guest builds read the clock with a kernel call (`src/fat/timestamp.rs`), which needs the `kcall`
 # feature of `sys`. Host builds (`std`) do not use `sys`.
 [target.'cfg(target_os = "nanvix")'.dependencies]
 sys = { workspace = true, features = ["kcall"] }
 
 [features]
 default = []
-std = ["fatfs/std"]
+std = []
 
+# TODO (#3406): Test the native FAT implementation without rust-fatfs, its test oracle, and drop it.
 [dev-dependencies]
 fatfs = { workspace = true, features = ["std", "alloc", "lfn"] }
 

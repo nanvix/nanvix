@@ -11,11 +11,19 @@
 // Imports
 //==================================================================================================
 
-use crate::fat::time::FAT_EPOCH_SECS;
+#[cfg(not(feature = "std"))]
+use ::sys::{
+    kcall::pm::__kcall_gettime,
+    time::SystemTime,
+};
 
 //==================================================================================================
 // Constants
 //==================================================================================================
+
+/// Seconds between the Unix epoch (1970-01-01) and the FAT epoch (1980-01-01), the first second
+/// that a FAT timestamp can hold.
+pub const FAT_EPOCH_SECS: i64 = 315_532_800;
 
 /// Last second that a FAT timestamp can hold (2107-12-31T23:59:59Z).
 const MAX_SECS: i64 = 4_354_819_199;
@@ -95,6 +103,31 @@ impl Timestamp {
 /// or as [`FAT_EPOCH_SECS`] if it is not valid.
 pub(crate) fn date_to_unix(date: u16) -> i64 {
     decode_date(date).unwrap_or(FAT_EPOCH_SECS)
+}
+
+/// Returns the current time, in seconds since the Unix epoch, which the filesystem stamps the
+/// entries that it changes with.
+///
+/// The guest reads the clock of the kernel, and falls back to the FAT epoch when it cannot. Host
+/// builds stamp the FAT epoch, so that the images that the tools of the host build, and the results
+/// of the unit tests, do not depend on when they are made.
+#[cfg(not(feature = "std"))]
+pub(crate) fn now_secs() -> i64 {
+    let mut now: SystemTime = SystemTime::default();
+    match __kcall_gettime(&mut now) {
+        Ok(()) => now.seconds() as i64,
+        Err(_) => FAT_EPOCH_SECS,
+    }
+}
+
+/// Returns the current time, in seconds since the Unix epoch, which the filesystem stamps the
+/// entries that it changes with.
+///
+/// Host builds stamp the FAT epoch, so that the images that the tools of the host build, and the
+/// results of the unit tests, do not depend on when they are made.
+#[cfg(feature = "std")]
+pub(crate) fn now_secs() -> i64 {
+    FAT_EPOCH_SECS
 }
 
 /// Returns whether a FAT timestamp can hold a point in time, given in seconds since the Unix epoch.

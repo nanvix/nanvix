@@ -14,17 +14,10 @@
 //==================================================================================================
 
 mod epoch;
-// TODO (#3406): Remove the glue of rust-fatfs that nothing uses anymore, the time conversions,
-// `NanvixTimeProvider`, `MemoryIoError` and `map_fatfs_error()`, along with rust-fatfs, and drop
-// these attributes.
-#[allow(dead_code)]
-mod error;
 mod file;
 mod filesystem;
 mod name;
 mod readonly_file;
-#[allow(dead_code)]
-mod time;
 
 // The native FAT implementation.
 mod boot_sector;
@@ -63,7 +56,7 @@ pub use self::{
     },
     format::format_volume,
     readonly_file::ReadOnlyFatFile,
-    time::FAT_EPOCH_SECS,
+    timestamp::FAT_EPOCH_SECS,
 };
 
 //==================================================================================================

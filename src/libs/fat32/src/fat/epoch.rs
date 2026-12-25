@@ -17,8 +17,8 @@ use ::core::cell::Cell;
 ///
 /// # Description
 ///
-/// fatfs modifies a filesystem through shared references, and the file handles that a
-/// [`Fat`](super::Fat) hands out modify it without going through that [`Fat`](super::Fat) again.
+/// A [`Fat`](super::Fat) modifies its filesystem through shared references, and the file handles
+/// that it hands out modify it without going through that [`Fat`](super::Fat) again.
 /// The filesystem and every file handle opened from it therefore share one counter, and advance it
 /// before they modify anything.
 ///
