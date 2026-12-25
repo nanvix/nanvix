@@ -39,12 +39,15 @@ pub(crate) const BLOCK_DELAY: Duration = Duration::from_millis(200);
 /// Time that a call that should return promptly gets to return.
 pub(crate) const RETURN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Number of connections that fill the backlog of a TCP listener whose backlog is 1: Linux queues
-/// one more connection than the backlog, and Windows none.
+/// Number of connections that fill the backlog of a TCP listener whose backlog is 1, as Linux
+/// queues one more connection than the backlog (see [`silent_listener`]).
 #[cfg(target_os = "linux")]
 const QUEUED_CONNECTIONS: usize = 2;
+
+/// Socket option of Windows that leaves the connections to a listener unanswered until the
+/// listener accepts them with `WSAAccept()` (see [`silent_listener`]).
 #[cfg(windows)]
-const QUEUED_CONNECTIONS: usize = 1;
+const SO_CONDITIONAL_ACCEPT: libc::c_int = 0x3002;
 
 /// Returns the IPv4 loopback address with `port`.
 pub(crate) fn loopback(port: u16) -> SocketAddress {
@@ -86,24 +89,53 @@ pub(crate) fn listening_socket(backend: &NetBackend, backlog: i32) -> (i32, Sock
     (fd, addr)
 }
 
-/// Creates a TCP listener whose backlog is full of connections that it does not accept, and
-/// returns it with its address and these connections. The listener does not answer a new
-/// connection: Linux drops it until the backlog has room, and Windows refuses it after about two
-/// seconds.
-pub(crate) fn full_listener(backend: &NetBackend) -> (i32, SocketAddress, Vec<i32>) {
-    let (fd, addr): (i32, SocketAddress) = listening_socket(backend, 1);
-    let queued: Vec<i32> = (0..QUEUED_CONNECTIONS)
-        .map(|_| {
-            let client: i32 = backend
-                .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
-                .expect("create a socket");
-            backend
-                .connect(client, &addr, Some(&WAIT))
-                .expect("connect the socket");
-            client
-        })
-        .collect();
-    (fd, addr, queued)
+/// Creates a TCP listener that does not answer a new connection, and returns it with its address
+/// and the connections that keep it from answering, if any, which it never accepts. Linux drops a
+/// new connection while the backlog of the listener is full, which these connections fill. A
+/// Windows listener with a full backlog refuses a new connection only after about two seconds, but
+/// completes some at once under load, so on Windows the listener accepts connections conditionally
+/// (`SO_CONDITIONAL_ACCEPT`) instead: Windows does not answer a connection until the listener
+/// accepts it, which it never does, and the connection times out after about 21 seconds.
+pub(crate) fn silent_listener(backend: &NetBackend) -> (i32, SocketAddress, Vec<i32>) {
+    #[cfg(target_os = "linux")]
+    {
+        let (fd, addr): (i32, SocketAddress) = listening_socket(backend, 1);
+        let queued: Vec<i32> = (0..QUEUED_CONNECTIONS)
+            .map(|_| {
+                let client: i32 = backend
+                    .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+                    .expect("create a socket");
+                backend
+                    .connect(client, &addr, Some(&WAIT))
+                    .expect("connect the socket");
+                client
+            })
+            .collect();
+        (fd, addr, queued)
+    }
+    #[cfg(windows)]
+    {
+        let fd: i32 = backend
+            .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+            .expect("create a socket");
+        backend.bind(fd, &loopback(0)).expect("bind the socket");
+        let enable: u32 = 1;
+        // SAFETY: `enable` is valid for reads of its size, and the host reports an invalid socket
+        // as an error. The option applies only to a socket that does not listen yet.
+        let set: libc::c_int = unsafe {
+            crate::platform::raw_setsockopt(
+                crate::platform::i32_to_raw(fd),
+                crate::platform::SOL_SOCKET,
+                SO_CONDITIONAL_ACCEPT,
+                (&raw const enable).cast(),
+                size_of::<u32>() as crate::platform::SocklenT,
+            )
+        };
+        assert_eq!(set, 0, "the listener should accept connections conditionally");
+        backend.listen(fd, 1).expect("listen on the socket");
+        let addr: SocketAddress = backend.getsockname(fd).expect("get the address");
+        (fd, addr, Vec::new())
+    }
 }
 
 /// Runs `call` on another thread, and returns the receiver of its result.

@@ -368,12 +368,10 @@ fn close_cancels_blocked_calls() {
 // Cancellation
 //==================================================================================================
 
-/// Number of connections that fill the backlog of a TCP listener whose backlog is 1: Linux queues
-/// one more connection than the backlog, and Windows none.
+/// Number of connections that fill the backlog of a TCP listener whose backlog is 1, as Linux
+/// queues one more connection than the backlog.
 #[cfg(target_os = "linux")]
 const QUEUED_CONNECTIONS: usize = 2;
-#[cfg(windows)]
-const QUEUED_CONNECTIONS: usize = 1;
 
 /// Gives `request` the request identifier `request_id`.
 fn with_id(mut request: Message, request_id: u32) -> Message {
@@ -381,19 +379,26 @@ fn with_id(mut request: Message, request_id: u32) -> Message {
     request
 }
 
-/// Creates a TCP socket that listens on a loopback port with a backlog of 1 through `daemon`, and
-/// returns its guest descriptor and port.
-fn listening_socket(daemon: &NetworkDaemon) -> (i32, u16) {
-    let listener: i32 = socket(daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
-        .expect("create the listening socket");
-    call(daemon, BindSocketRequest::build(tid(), listener, &loopback(0))).expect("bind");
-    call(daemon, ListenSocketRequest::build(tid(), listener, 1)).expect("listen");
+/// Creates a TCP socket bound to a loopback port through `daemon`, and returns its guest descriptor
+/// and port.
+fn bound_socket(daemon: &NetworkDaemon) -> (i32, u16) {
+    let fd: i32 = socket(daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create the socket");
+    call(daemon, BindSocketRequest::build(tid(), fd, &loopback(0))).expect("bind");
     let response: SystemCallMessage =
-        call(daemon, GetSockNameRequest::build(tid(), listener)).expect("getsockname");
+        call(daemon, GetSockNameRequest::build(tid(), fd)).expect("getsockname");
     let addr: SocketAddress = GetSockNameResponse::from_bytes(response.payload)
         .address()
         .expect("the response should carry a valid address");
-    (listener, as_ipv4(&addr).port())
+    (fd, as_ipv4(&addr).port())
+}
+
+/// Creates a TCP socket that listens on a loopback port with a backlog of 1 through `daemon`, and
+/// returns its guest descriptor and port.
+fn listening_socket(daemon: &NetworkDaemon) -> (i32, u16) {
+    let (listener, port): (i32, u16) = bound_socket(daemon);
+    call(daemon, ListenSocketRequest::build(tid(), listener, 1)).expect("listen");
+    (listener, port)
 }
 
 /// Cancels the call `request_id` on `sockfd` through `daemon`, as the thread of the tests does when
@@ -447,12 +452,19 @@ fn cancel_ends_only_the_cancelled_accept() {
 #[test]
 fn cancel_ends_a_waiting_connect() {
     let daemon: Arc<NetworkDaemon> = Arc::new(unrestricted());
-    let (listener, port): (i32, u16) = listening_socket(&daemon);
-    // The listener does not answer a connection once its backlog is full: Linux drops it until the
-    // backlog has room, and Windows refuses it after about two seconds.
+    // The destination does not answer a connection for a while. On Linux, it listens with a full
+    // backlog, which drops a connection until the backlog has room. A Windows listener with a full
+    // backlog refuses a connection only after about two seconds, but completes some at once under
+    // load, so on Windows the destination does not listen, which Windows also refuses only after
+    // about two seconds, as it tries again meanwhile.
+    #[cfg(target_os = "linux")]
+    let (destination, port): (i32, u16) = listening_socket(&daemon);
+    #[cfg(target_os = "linux")]
     let _queued: Vec<TcpStream> = (0..QUEUED_CONNECTIONS)
         .map(|_| TcpStream::connect(("127.0.0.1", port)).expect("connect"))
         .collect();
+    #[cfg(windows)]
+    let (destination, port): (i32, u16) = bound_socket(&daemon);
     let client: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("create the client socket");
     let connected: mpsc::Receiver<Option<Message>> = spawn_call(&daemon, move |daemon| {
@@ -467,7 +479,7 @@ fn cancel_ends_a_waiting_connect() {
         .expect("the cancelled connect() should return promptly");
     assert!(answer.is_none(), "a cancelled connect() should not be answered");
     close(&daemon, client).expect("close the client socket");
-    close(&daemon, listener).expect("close the listening socket");
+    close(&daemon, destination).expect("close the destination socket");
 }
 
 /// Tests that a `connect()` that a cancellation reaches before it starts does not reach its socket,

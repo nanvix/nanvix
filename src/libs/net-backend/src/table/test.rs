@@ -4,9 +4,9 @@
 use super::*;
 use crate::test::{
     connected_socket,
-    full_listener,
     listening_socket,
     port,
+    silent_listener,
     spawn_call,
     BLOCK_DELAY,
     RETURN_TIMEOUT,
@@ -281,7 +281,7 @@ fn calls_that_start_after_close_do_not_wait() {
     let backend: NetBackend = NetBackend::new().expect("networking should initialize");
     let table: SocketTable<u8> = SocketTable::default();
     let (listener, _): (i32, SocketAddress) = listening_socket(&backend, 1);
-    let (full, addr, queued): (i32, SocketAddress, Vec<i32>) = full_listener(&backend);
+    let (silent, addr, queued): (i32, SocketAddress, Vec<i32>) = silent_listener(&backend);
     let client: i32 = backend
         .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("create a socket");
@@ -306,20 +306,18 @@ fn calls_that_start_after_close_do_not_wait() {
         assert!(matches!(result, Err(NetError::Errno(ErrorCode::BadFile))), "{result:?}");
     }
 
-    for fd in queued.into_iter().chain([full]) {
+    for fd in queued.into_iter().chain([silent]) {
         backend.close(fd).expect("close the socket");
     }
 }
 
 /// Tests that closing a socket cancels a `connect()` that waits on another thread for a listener
-/// that never answers, as a Linux listener with a full backlog does, which fails with `EBADF`
-/// promptly, and that its pin closes the descriptor.
-#[cfg(target_os = "linux")]
+/// that never answers, which fails with `EBADF` promptly, and that its pin closes the descriptor.
 #[test]
 fn close_cancels_blocked_connect() {
     let backend: NetBackend = NetBackend::new().expect("networking should initialize");
     let table: SocketTable<u8> = SocketTable::default();
-    let (full, addr, queued): (i32, SocketAddress, Vec<i32>) = full_listener(&backend);
+    let (silent, addr, queued): (i32, SocketAddress, Vec<i32>) = silent_listener(&backend);
     let client: i32 = backend
         .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
         .expect("create a socket");
@@ -333,7 +331,7 @@ fn close_cancels_blocked_connect() {
         spawn_pinned_call(&pinned, move |backend, fd, wait| backend.connect(fd, &addr, Some(wait)));
     assert_close_cancels(&backend, &table, (pinned, call), &client_addr);
 
-    for fd in queued.into_iter().chain([full]) {
+    for fd in queued.into_iter().chain([silent]) {
         backend.close(fd).expect("close the socket");
     }
 }
