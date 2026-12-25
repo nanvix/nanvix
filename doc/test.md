@@ -96,10 +96,12 @@ stops and reaps its `nanvixd`, and with it the User VM, and the terminal executo
 that it collected to the log files of the test. `nanvix-test` then reports the test
 (`main(): test timed out (name=...)`) and goes on with the other tests, which do not overwrite its
 logs (tests that share a program get a log directory each), and fails once they ran. The slowest
-test takes about 3.5 minutes, and most take seconds. Each default exceeds the stream collection
+tests take about 2 minutes, and most take seconds. Each default exceeds the stream collection
 timeout of the host, after which the terminal executor retries a run that wedged, by enough for
 most tests to run again, and leaves the other tests of a CI shard the time to run before their
-step times out.
+step times out. A test whose run would take most of the stream collection timeout runs in parts
+instead, as `posix/test-c-fork-locks` does (see below), so that a slower runner does not make it
+time out.
 
 Tests can specify `hosts = ["linux"]` or `hosts = ["windows"]`; omitting `hosts` runs the test
 on both. Host filtering happens before listing and sharding, and skipped entries are logged.
@@ -187,7 +189,11 @@ signal handler fork while its thread changes protections and maps pages, calls `
 locks a mutex, or uses the environment, `atexit()` and `dlerror()`, back to back. Children are
 polled until a deadline and killed if they hang, and `alarm()` fires if a case goes too long without
 starting a round, so that a child that inherits a held lock fails the suite, with a status that
-names the case, instead of hanging it. The
+names the case, instead of hanging it. Its cases run in two parts, `posix/test-c-fork-locks/1` and
+`posix/test-c-fork-locks/2`, which run the cases of odd and of even numbers: given an argument
+`<part>/<parts>`, the program runs only the cases whose number is congruent to `<part>` modulo
+`<parts>`, and without one, every case. Together, the cases take most of the 5 minutes of an attempt
+on Linux in debug builds, but each part takes about half of that. The
 `posix/test-c-dlfcn-init-concurrent` suite also forks while another thread runs the constructor of a
 library: the child must fail to `dlopen()` the library, instead of waiting forever for a constructor
 that no thread of the child finishes. Last, the constructor itself forks, from a signal handler that

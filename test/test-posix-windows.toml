@@ -292,12 +292,25 @@ expected_exit_code = 0
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
-name = "posix/test-c-fork-locks"
+name = "posix/test-c-fork-locks/1"
 program = "./bin/test-c-fork-locks.initrd"
+program_args = "1/2"
 extra_nanvixd_args = "-ramfs ./bin/posix-tests-ramfs.img"
 expected_exit_code = 0
-# The slowest suite (about 3.5 minutes): leave room for a retry after the stream collection timeout
-# of 10 minutes, which the default time limit does not.
+# The slowest suite runs in two parts, the cases of odd numbers and those of even numbers, which
+# take up to about 2 minutes each: leave room for a retry after the stream collection timeout of
+# 10 minutes, which the default time limit does not.
+time_limit_ms = 840000
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
+name = "posix/test-c-fork-locks/2"
+program = "./bin/test-c-fork-locks.initrd"
+program_args = "2/2"
+extra_nanvixd_args = "-ramfs ./bin/posix-tests-ramfs.img"
+expected_exit_code = 0
+# As the first part.
 time_limit_ms = 840000
 
 [[tests]]
