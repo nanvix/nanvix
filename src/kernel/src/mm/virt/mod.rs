@@ -9,8 +9,6 @@ mod boot_init;
 mod identity_map;
 mod kpage;
 mod manager;
-// TODO (#2850): drop this allowance once kernel calls use memory objects.
-#[cfg_attr(not(feature = "test"), allow(dead_code))]
 mod object;
 mod page_table_allocator;
 #[cfg(feature = "test")]
@@ -50,6 +48,7 @@ use ::core::ops::{
 pub use boot_init::init;
 pub use kpage::KernelPage;
 pub use manager::VirtMemoryManager;
+pub use object::MemoryObjectTable;
 #[cfg(feature = "test")]
 pub use test::test;
 pub use vmem::Vmem;

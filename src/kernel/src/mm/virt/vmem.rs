@@ -579,7 +579,9 @@ impl Vmem {
     /// neither a write fault nor a kernel write ever gives it a private copy.
     ///
     /// Every other page that maps the frame must be shared too, so that no address space that
-    /// expects a private copy of the frame sees the writes to it.
+    /// expects a private copy of the frame sees the writes to it, unless the frame belongs to a
+    /// memory object (see [`super::object`]), which holds a reference to it: a private page of the
+    /// object then copies it on write, even after its protection changes.
     ///
     /// # Parameters
     ///
@@ -2013,8 +2015,11 @@ impl Vmem {
     /// does.
     ///
     /// The source and the destination may overlap in physical memory, within an address space or
-    /// across address spaces that share frames (see [`Self::map_shared`]). The copy then runs as
-    /// `memmove()` does, so that the destination ends up with the bytes that the source held.
+    /// across address spaces that share frames (see [`Self::map_shared`]). Where they overlap at the
+    /// same virtual addresses, as the frames that `fork()` shares do, the copy runs as `memmove()`
+    /// does, so that the destination ends up with the bytes that the source held. Where frames of a
+    /// memory object alias them at different virtual addresses, the bytes of the destination are
+    /// unspecified, as `memcpy()` leaves them.
     ///
     /// # Parameters
     ///
@@ -2063,12 +2068,11 @@ impl Vmem {
             return Err(Error::new(ErrorCode::BadAddress, reason));
         }
 
-        // Within an address space, each page maps a frame of its own, and the address spaces that
-        // share a frame map it at the same virtual address, as `fork()` is the only way to share
-        // frames. So the source and the destination overlap in physical memory only where they
-        // overlap in virtual memory, and the copy runs backward when the destination starts within
-        // the source, so that it reads each byte of the source before it overwrites it.
-        // TODO (#2850): revisit this once address spaces can share frames at other addresses.
+        // The copy runs backward when the destination starts within the source, so that it reads
+        // each byte of the source before it overwrites it. Memory objects may map the same frames
+        // at other addresses too, so the two may overlap in physical memory elsewhere: the bytes of
+        // the destination are then unspecified, as `memcpy()` leaves them, but the copy still
+        // touches only the frames of the two ranges.
         let backward: bool = dst > src && dst.into_raw_value() - src.into_raw_value() < size;
 
         let copy_user_to_user_impl = |dry_run: bool| -> Result<(), Error> {

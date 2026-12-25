@@ -20,6 +20,7 @@ mod kill;
 mod lock_mutex;
 mod mcopy;
 mod mctrl;
+mod memory_object;
 mod mmap;
 mod munmap;
 mod munmap_range;
@@ -62,6 +63,13 @@ pub use kill::{
 pub use lock_mutex::lock_mutex;
 pub use mcopy::mcopy;
 pub use mctrl::mctrl;
+pub use memory_object::{
+    memory_object_create,
+    memory_object_destroy,
+    memory_object_grant,
+    memory_object_map,
+    memory_object_resize,
+};
 pub use mmap::mmap;
 pub use munmap::munmap;
 pub use munmap_range::munmap_range;
