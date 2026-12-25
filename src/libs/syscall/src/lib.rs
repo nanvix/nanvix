@@ -83,6 +83,9 @@ pub mod sched;
 /// Named semaphores.
 pub mod semaphore;
 
+/// POSIX shared-memory objects.
+pub mod shm;
+
 /// Signals.
 pub mod signal;
 
@@ -473,6 +476,15 @@ pub enum SystemCallMessageKind {
     /// Request that gets, and may first set, the limits of the caller on a resource.
     ResourceLimitRequest = 234,
     ResourceLimitResponse = 235,
+    /// Multi-part request of `shm_open()`.
+    SharedMemoryOpenRequestPart = 236,
+    SharedMemoryOpenResponse = 237,
+    /// Multi-part request of `shm_unlink()`.
+    SharedMemoryUnlinkRequestPart = 238,
+    SharedMemoryUnlinkResponse = 239,
+    /// Request of `mmap()` for the memory object of a shared-memory descriptor.
+    SharedMemoryMapRequest = 240,
+    SharedMemoryMapResponse = 241,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -727,6 +739,12 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == MessageQueueRetry as u16 => Ok(MessageQueueRetry),
             x if x == ResourceLimitRequest as u16 => Ok(ResourceLimitRequest),
             x if x == ResourceLimitResponse as u16 => Ok(ResourceLimitResponse),
+            x if x == SharedMemoryOpenRequestPart as u16 => Ok(SharedMemoryOpenRequestPart),
+            x if x == SharedMemoryOpenResponse as u16 => Ok(SharedMemoryOpenResponse),
+            x if x == SharedMemoryUnlinkRequestPart as u16 => Ok(SharedMemoryUnlinkRequestPart),
+            x if x == SharedMemoryUnlinkResponse as u16 => Ok(SharedMemoryUnlinkResponse),
+            x if x == SharedMemoryMapRequest as u16 => Ok(SharedMemoryMapRequest),
+            x if x == SharedMemoryMapResponse as u16 => Ok(SharedMemoryMapResponse),
             _ => Err(()),
         }
     }

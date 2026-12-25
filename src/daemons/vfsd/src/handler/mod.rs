@@ -13,6 +13,7 @@ pub(crate) mod pipe;
 mod poll;
 mod readwrite;
 pub(crate) mod semaphore;
+pub(crate) mod shm;
 mod short;
 
 //==================================================================================================

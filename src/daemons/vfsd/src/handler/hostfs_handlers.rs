@@ -490,6 +490,11 @@ pub(crate) fn handle_ftruncate_with_hostfs(
     let req: FileTruncateRequest = FileTruncateRequest::from_bytes(msg.payload);
     let fd: i32 = req.fd;
 
+    // A shared-memory object is resized through its memory object.
+    if ::vfs::shm::is_shared_memory(fd) {
+        return Some(super::shm::handle_truncate(source, fd, req.length));
+    }
+
     if let Some(remote_fd) = ::vfs::fd::vfs_hostfs_remote_fd(fd) {
         if req.length < 0 {
             return Some(build_error(source, ErrorCode::InvalidArgument));
