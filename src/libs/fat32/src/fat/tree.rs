@@ -357,6 +357,17 @@ impl Tree {
         }
     }
 
+    /// Returns true if closing a handle of a node frees the node: if the handle is the last one of a
+    /// file that was removed while it was open.
+    pub(crate) fn frees_on_close(&self, index: NodeIndex) -> bool {
+        let Ok(nodes) = self.nodes() else {
+            return false;
+        };
+        nodes
+            .get(index)
+            .is_ok_and(|node: &Node| node.opens == 1 && node.location.is_none() && index != ROOT)
+    }
+
     /// Borrows the nodes.
     fn nodes(&self) -> Result<RefMut<'_, NodeTable>, Fat32Error> {
         self.nodes.try_borrow_mut().map_err(|_| Fat32Error::IoError)
