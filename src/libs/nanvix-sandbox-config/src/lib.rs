@@ -69,6 +69,7 @@ pub use ::net_backend::{
     HostFilter,
     HostIngress,
     HostRule,
+    HostTarget,
     InvalidHostRule,
     Ipv4Cidr,
     Transport,

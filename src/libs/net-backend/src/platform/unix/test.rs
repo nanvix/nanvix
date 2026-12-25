@@ -39,3 +39,9 @@ fn handle_conversion_roundtrip() {
     let back: i32 = raw_to_i32(raw);
     assert_eq!(back, original, "handle roundtrip should be identity");
 }
+
+/// Tests that the listing keeps unicast addresses only: no multicast group or broadcast address.
+#[test]
+fn multicast_and_broadcast_addresses_are_not_unicast() {
+    assert!(is_unicast([10, 0, 0, 1]) && !is_unicast([224, 0, 0, 1]) && !is_unicast([255; 4]));
+}

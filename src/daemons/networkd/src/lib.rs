@@ -31,6 +31,8 @@ use crate::{
 use ::net_backend::{
     HostFilter,
     HostIngress,
+    HostRule,
+    HostTarget,
     NetBackend,
     error::NetError,
 };
@@ -94,6 +96,9 @@ impl NetworkDaemon {
     ///
     /// `filter` is the host egress policy enforced on guest `connect()`
     /// destinations. Pass [`HostFilter::allow_all`] for unrestricted networking.
+    /// Each of its deny rules that names a single address of the local host is
+    /// logged as a warning, since it does not block the other addresses of the
+    /// local host (see [`HostFilter::local_address_deny_rules`]).
     /// `ingress` is the host ingress policy enforced on guest `bind()` and
     /// `listen()` calls, which decides which guest endpoints the host reaches,
     /// and on the datagrams that UDP sockets receive (see the `destinations`
@@ -102,6 +107,9 @@ impl NetworkDaemon {
     /// Returns an error if platform networking initialization fails.
     ///
     pub fn new(filter: HostFilter, ingress: HostIngress) -> Result<Self, NetError> {
+        for warning in Self::startup_warnings(&filter) {
+            ::log::warn!("new(): {warning}");
+        }
         Ok(Self {
             backend: NetBackend::new()?,
             filter,
@@ -110,6 +118,22 @@ impl NetworkDaemon {
             destinations: DestinationTable::default(),
             calls: Arc::new(CallTable::default()),
         })
+    }
+
+    /// Returns the warnings that [`NetworkDaemon::new`] logs for the egress policy `filter`: one
+    /// for each of its deny rules that names a single address of the local host.
+    fn startup_warnings(filter: &HostFilter) -> Vec<String> {
+        let warning = |rule: HostRule| {
+            let local_host: HostRule =
+                HostRule::new(HostTarget::LocalHost, rule.transport(), rule.port());
+            format!(
+                "the block rule {rule} names one address of the local host, and a wildcard \
+                 listener of the host may stay reachable through the others; block {local_host}, \
+                 which covers 127.0.0.0/8 and the host's unicast IPv4 addresses"
+            )
+        };
+        let rules: Vec<HostRule> = filter.local_address_deny_rules();
+        rules.into_iter().map(warning).collect()
     }
 
     ///
