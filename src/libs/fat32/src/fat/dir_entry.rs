@@ -50,6 +50,8 @@ pub(crate) mod attributes {
     pub(crate) const VOLUME_ID: u8 = 0x08;
     /// The entry is a directory.
     pub(crate) const DIRECTORY: u8 = 0x10;
+    /// The file changed since it was last archived.
+    pub(crate) const ARCHIVE: u8 = 0x20;
 }
 
 /// Offsets of the UTF-16 units of a long name in a long entry, five, six and two in a row.

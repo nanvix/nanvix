@@ -53,12 +53,17 @@ use ::core::cell::{
 /// The methods of a tree take shared references, as handles of files share their tree. The tree
 /// keeps its nodes in a [`RefCell`], which its methods borrow for short spans that call nothing that
 /// borrows it again; a borrow that fails anyway fails with [`Fat32Error::IoError`].
+///
+/// A tree reads the time to stamp the entries that it writes from a clock, which returns the
+/// current time in seconds since the Unix epoch.
 #[derive(Debug)]
 pub(crate) struct Tree {
     /// Volume of the tree.
     volume: Volume,
     /// Nodes of the files and directories that were looked up.
     nodes: RefCell<NodeTable>,
+    /// Clock that stamps the entries that the tree writes.
+    clock: fn() -> i64,
 }
 
 /// Metadata of a file or directory.
@@ -93,6 +98,8 @@ pub(crate) struct Listing {
 pub(crate) struct Cursor {
     /// First cluster of the chain, or 0 if the cursor is not set.
     first: u32,
+    /// Generation of the node of the file when the cursor was set (see [`Node::generation`]).
+    generation: u32,
     /// Index of a cluster in the chain.
     index: u32,
     /// The cluster.
@@ -104,8 +111,8 @@ pub(crate) struct Cursor {
 //==================================================================================================
 
 impl Tree {
-    /// Creates the tree of a volume.
-    pub(crate) fn new(volume: Volume) -> Self {
+    /// Creates the tree of a volume, whose entries a clock stamps.
+    pub(crate) fn new(volume: Volume, clock: fn() -> i64) -> Self {
         let root: ShortEntry = ShortEntry {
             attributes: attributes::DIRECTORY,
             ..ShortEntry::default()
@@ -113,6 +120,7 @@ impl Tree {
         Self {
             volume,
             nodes: RefCell::new(NodeTable::new(root)),
+            clock,
         }
     }
 
@@ -235,10 +243,7 @@ impl Tree {
         buf: &mut [u8],
         cursor: &mut Cursor,
     ) -> Result<usize, Fat32Error> {
-        let entry: ShortEntry = self.entry(node)?;
-        if entry.is_dir() {
-            return Err(Fat32Error::NotAFile);
-        }
+        let (entry, generation): (ShortEntry, u32) = self.file(node)?;
         let size: u64 = u64::from(entry.size);
         if offset >= size {
             return Ok(0);
@@ -247,21 +252,18 @@ impl Tree {
         // the buffer.
         let len: usize =
             usize::try_from(size - offset).map_or(buf.len(), |rest| rest.min(buf.len()));
-        let cluster_size: u64 = u64::from(self.volume.boot().cluster_size());
         let first: u32 = entry.first_cluster(self.volume.boot().fat_type());
-        let mut done: usize = 0;
-        while done < len {
-            let position: u64 = offset + done as u64;
-            let index: u32 =
-                u32::try_from(position / cluster_size).map_err(|_| Fat32Error::IoError)?;
-            let within: usize = (position % cluster_size) as usize;
-            let cluster: u32 = self.cluster_at(first, index, cursor)?;
-            let count: usize = (cluster_size as usize - within).min(len - done);
-            let at: usize = self.volume.boot().cluster_offset(cluster)? + within;
-            self.volume.image().read(at, &mut buf[done..done + count])?;
-            done += count;
-        }
-        Ok(done)
+        self.pieces(
+            first,
+            generation,
+            offset,
+            len,
+            cursor,
+            |at: usize, done: usize, count: usize| {
+                self.volume.image().read(at, &mut buf[done..done + count])
+            },
+        )?;
+        Ok(len)
     }
 
     /// Returns where the data of a file is in the image, if it is contiguous.
@@ -338,6 +340,61 @@ impl Tree {
         Ok(self.nodes()?.get(node)?.entry)
     }
 
+    /// Returns a copy of the short entry of a file, and the generation of its node.
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::NotAFile`] if the node is a directory.
+    /// - [`Fat32Error::IoError`] if the node does not exist.
+    fn file(&self, node: NodeIndex) -> Result<(ShortEntry, u32), Fat32Error> {
+        let nodes: RefMut<'_, NodeTable> = self.nodes()?;
+        let node: &Node = nodes.get(node)?;
+        if node.entry.is_dir() {
+            return Err(Fat32Error::NotAFile);
+        }
+        Ok((node.entry, node.generation))
+    }
+
+    /// Calls a function on each piece of a range of a file that lies in one cluster, in order.
+    ///
+    /// # Parameters
+    ///
+    /// - `first`: First cluster of the file.
+    /// - `generation`: Generation of the node of the file.
+    /// - `offset`: Offset of the range in the file.
+    /// - `len`: Length of the range, whose clusters the chain of the file must have.
+    /// - `cursor`: Cursor of the caller, which ends at the last piece.
+    /// - `f`: Function called with the offset of the piece in the image, the offset of the piece in
+    ///   the range, and its length.
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::IoError`] if the chain is shorter than the range.
+    /// - Any error that `f` returns, which stops the walk.
+    fn pieces(
+        &self,
+        first: u32,
+        generation: u32,
+        offset: u64,
+        len: usize,
+        cursor: &mut Cursor,
+        mut f: impl FnMut(usize, usize, usize) -> Result<(), Fat32Error>,
+    ) -> Result<(), Fat32Error> {
+        let cluster_size: u64 = u64::from(self.volume.boot().cluster_size());
+        let mut done: usize = 0;
+        while done < len {
+            let position: u64 = offset + done as u64;
+            let index: u32 =
+                u32::try_from(position / cluster_size).map_err(|_| Fat32Error::IoError)?;
+            let within: usize = (position % cluster_size) as usize;
+            let cluster: u32 = self.cluster_at(first, generation, index, cursor)?;
+            let count: usize = (cluster_size as usize - within).min(len - done);
+            f(self.volume.boot().cluster_offset(cluster)? + within, done, count)?;
+            done += count;
+        }
+        Ok(())
+    }
+
     /// Returns the directory of a node.
     ///
     /// # Errors
@@ -365,11 +422,17 @@ impl Tree {
     ///
     /// - [`Fat32Error::IoError`] if the chain is shorter, or if the cluster is not in a chain, or if
     ///   the index is not below the number of clusters of the volume, which no chain reaches.
-    fn cluster_at(&self, first: u32, index: u32, cursor: &mut Cursor) -> Result<u32, Fat32Error> {
+    fn cluster_at(
+        &self,
+        first: u32,
+        generation: u32,
+        index: u32,
+        cursor: &mut Cursor,
+    ) -> Result<u32, Fat32Error> {
         if index >= self.volume.boot().cluster_count() {
             return Err(Fat32Error::IoError);
         }
-        let valid: bool = cursor.first == first && first != 0;
+        let valid: bool = cursor.first == first && cursor.generation == generation && first != 0;
         if valid && cursor.index == index {
             return Ok(cursor.cluster);
         }
@@ -391,6 +454,7 @@ impl Tree {
         }
         *cursor = Cursor {
             first,
+            generation,
             index,
             cluster,
         };
@@ -418,6 +482,12 @@ fn stat_of(node: &Node) -> NodeStat {
         created: node.entry.created.to_unix(),
     }
 }
+
+//==================================================================================================
+// Modules
+//==================================================================================================
+
+mod write;
 
 //==================================================================================================
 // Unit Tests
