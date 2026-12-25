@@ -7,6 +7,9 @@
 // Modules
 //==================================================================================================
 
+#[cfg(test)]
+mod tests;
+
 cfg_if::cfg_if! {
     if #[cfg(feature = "syscall")] {
         mod syscall;
@@ -35,7 +38,7 @@ cfg_if::cfg_if! {
 /// it. Only `ESPIPE` tells that it cannot, as for a pipe. Another error, such as `EBADF`, or `EBUSY`
 /// from a file system that cannot take the seek yet, is returned instead, so that the request fails
 /// with it, rather than transfer at the current position of the descriptor.
-#[cfg(feature = "syscall")]
+#[cfg(any(feature = "syscall", test))]
 fn seekable(
     position: Result<::sysapi::sys_types::off_t, ::sys::error::Error>,
 ) -> Result<bool, ::sys::error::Error> {

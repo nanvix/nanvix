@@ -47,6 +47,14 @@ expected_exit_code = 0
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
+name = "posix/test-c-aio"
+program = "./bin/test-c-aio.initrd"
+extra_nanvixd_args = "-ramfs ./bin/posix-tests-ramfs-test-c-aio.img"
+expected_exit_code = 0
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
 name = "posix/test-c-alarm"
 program = "./bin/test-c-alarm.initrd"
 expected_exit_code = 0

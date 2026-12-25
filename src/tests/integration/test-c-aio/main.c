@@ -1,0 +1,717 @@
+/*
+ * Copyright(c) The Maintainers of Nanvix.
+ * Licensed under the MIT License.
+ */
+
+/*
+ * Tests POSIX asynchronous I/O: aio_read(), aio_write(), aio_error(), and aio_return(). A worker
+ * thread of the C library runs the requests of a process one at a time, in the order in which they
+ * were queued. The suite covers reads and writes at offsets, many requests in progress at once,
+ * pipes and descriptors opened with O_APPEND, the errors that the calls report and those that end
+ * requests, the AIO_MAX limit, a signal that targets the process while the worker waits, fork()
+ * with requests in progress, and exec() with requests in progress, which must wait for them, also
+ * for a read into a shared mapping of a file, which exec() must then write back.
+ *
+ * The suite ELF is staged a second time in its RAMFS image as /bin/prog, which the exec() test
+ * runs with argv[1] == "aio-exec" to check that the requests of the previous image completed.
+ */
+
+//==================================================================================================
+// Imports
+//==================================================================================================
+
+#include <aio.h>
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/* Path at which the suite ELF is staged in the test RAMFS. */
+#define TARGET_PATH "/bin/prog"
+
+/* argv[1] sentinel that selects the role that checks the requests of the previous image. */
+#define EXEC_MARKER "aio-exec"
+
+/* File that the tests read and write. */
+#define FILE_PATH "aio.tmp"
+
+/* File that the requests of the image that calls exec() write. */
+#define EXEC_FILE_PATH "aio-exec.tmp"
+
+/* File that the image that calls exec() maps, and that a request of it reads into. */
+#define EXEC_MAP_PATH "aio-exec-map.tmp"
+
+/* Size of the blocks of the tests with many requests, in bytes. */
+#define BLOCK_SIZE 64
+
+/* Number of blocks of the tests with many requests. */
+#define NUM_BLOCKS 32
+
+/* Interval at which a test polls for the completion of a request, in milliseconds. */
+#define POLL_MS 1
+
+/* Number of polls after which a request that has not completed fails the suite. */
+#define POLL_LIMIT 10000
+
+/* Time that a test sleeps to let the worker wait for data, in milliseconds. */
+#define SETTLE_MS 100
+
+/* Time that the exec() test sleeps to let its child wait in exec() for its requests, in
+ * milliseconds. */
+#define EXEC_SETTLE_MS 1000
+
+/* Time after which SIGALRM ends a suite that hangs, in seconds. */
+#define ALARM_SECONDS 120
+
+//==================================================================================================
+// Helpers
+//==================================================================================================
+
+/* Thread that ran the handler of SIGUSR1. */
+static volatile pthread_t handler_thread;
+
+/* Whether the handler of SIGUSR1 ran. */
+static volatile sig_atomic_t caught = 0;
+
+/* Records the thread that runs it. */
+static void on_signal(int signum)
+{
+    (void)signum;
+    handler_thread = pthread_self();
+    caught = 1;
+}
+
+/* Sleeps for `ms` milliseconds. */
+static void sleep_ms(long ms)
+{
+    struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
+    while (nanosleep(&ts, &ts) == -1) {
+        assert(errno == EINTR);
+    }
+}
+
+/* Prepares `cb` for a request of `nbytes` bytes of `buf`, at `offset` of `fd`. */
+static void prepare(struct aiocb *cb, int fd, void *buf, size_t nbytes, off_t offset)
+{
+    memset(cb, 0, sizeof(*cb));
+    cb->aio_fildes = fd;
+    cb->aio_buf = buf;
+    cb->aio_nbytes = nbytes;
+    cb->aio_offset = offset;
+    cb->aio_sigevent.sigev_notify = SIGEV_NONE;
+}
+
+/* Waits until the request of `cb` completes, and returns its error status. */
+static int wait_for(const struct aiocb *cb)
+{
+    int error = 0;
+    for (int i = 0; (error = aio_error(cb)) == EINPROGRESS; i++) {
+        assert(i < POLL_LIMIT);
+        sleep_ms(POLL_MS);
+    }
+    return (error);
+}
+
+/* Waits until the request of `cb` completes, and checks that it transferred `nbytes` bytes. */
+static void expect_done(struct aiocb *cb, ssize_t nbytes)
+{
+    assert(wait_for(cb) == 0);
+    assert(aio_return(cb) == nbytes);
+}
+
+/* Creates the file `path`, empty, and opens it for reading and writing. */
+static int create(const char *path)
+{
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    assert(fd >= 0);
+    return (fd);
+}
+
+/* Waits for the child `pid`, which must exit with status zero. */
+static void join_child(pid_t pid)
+{
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && (WEXITSTATUS(status) == 0));
+}
+
+/* Returns the byte that fills block `i` of the exec() test. */
+static char exec_byte(int i)
+{
+    return ((char)('a' + (i % 26)));
+}
+
+//==================================================================================================
+// Tests
+//==================================================================================================
+
+/* Tests reads and writes at offsets. */
+static void test_read_write(void)
+{
+    fprintf(stderr, "testing aio_write()/aio_read() at offsets ... ");
+
+    // Two writes in progress at once, with a hole between them.
+    int fd = create(FILE_PATH);
+    char hello[] = "hello";
+    char world[] = "world";
+    struct aiocb first, second;
+    prepare(&first, fd, hello, 5, 0);
+    prepare(&second, fd, world, 5, 10);
+    assert(aio_write(&first) == 0);
+    assert(aio_write(&second) == 0);
+    expect_done(&first, 5);
+    expect_done(&second, 5);
+    char buffer[16];
+    memset(buffer, 'x', sizeof(buffer));
+    assert(pread(fd, buffer, sizeof(buffer), 0) == 15);
+    assert(memcmp(buffer, "hello\0\0\0\0\0world", 15) == 0);
+
+    // aio_return() retrieves the return status once, and aio_error() still reports the error status.
+    errno = 0;
+    assert((aio_return(&first) == -1) && (errno == EINVAL));
+    assert(aio_error(&first) == 0);
+
+    // Reads at offsets, and past the end of the file.
+    char out[3][8];
+    memset(out, 'x', sizeof(out));
+    struct aiocb reads[3];
+    prepare(&reads[0], fd, out[0], 5, 10);
+    prepare(&reads[1], fd, out[1], 3, 2);
+    prepare(&reads[2], fd, out[2], 8, 100);
+    for (int i = 0; i < 3; i++) {
+        assert(aio_read(&reads[i]) == 0);
+    }
+    expect_done(&reads[0], 5);
+    expect_done(&reads[1], 3);
+    expect_done(&reads[2], 0);
+    assert(memcmp(out[0], "world", 5) == 0);
+    assert(memcmp(out[1], "llo", 3) == 0);
+
+    // A control block whose return status was retrieved queues another request, which may be empty.
+    // Only its request members change, so that the request starts from the state that aio_return()
+    // left in the control block.
+    memset(out[0], 'x', sizeof(out[0]));
+    first.aio_buf = out[0];
+    first.aio_nbytes = 3;
+    first.aio_offset = 12;
+    assert(aio_read(&first) == 0);
+    expect_done(&first, 3);
+    assert(memcmp(out[0], "rldxx", 5) == 0);
+    first.aio_nbytes = 0;
+    assert(aio_read(&first) == 0);
+    expect_done(&first, 0);
+
+    assert(close(fd) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests many requests in progress at once. */
+static void test_many(void)
+{
+    fprintf(stderr, "testing many requests in progress at once ... ");
+
+    static char blocks[NUM_BLOCKS][BLOCK_SIZE];
+    static char copies[NUM_BLOCKS][BLOCK_SIZE];
+    static struct aiocb cbs[NUM_BLOCKS];
+
+    // Writes queued in the reverse order of their offsets.
+    int fd = create(FILE_PATH);
+    for (int i = 0; i < NUM_BLOCKS; i++) {
+        memset(blocks[i], 'A' + i, BLOCK_SIZE);
+        prepare(&cbs[i], fd, blocks[i], BLOCK_SIZE, (off_t)(NUM_BLOCKS - 1 - i) * BLOCK_SIZE);
+        assert(aio_write(&cbs[i]) == 0);
+    }
+    for (int i = 0; i < NUM_BLOCKS; i++) {
+        expect_done(&cbs[i], BLOCK_SIZE);
+    }
+
+    // Reads of every block.
+    memset(copies, 0, sizeof(copies));
+    for (int i = 0; i < NUM_BLOCKS; i++) {
+        prepare(&cbs[i], fd, copies[i], BLOCK_SIZE, (off_t)i * BLOCK_SIZE);
+        assert(aio_read(&cbs[i]) == 0);
+    }
+    for (int i = 0; i < NUM_BLOCKS; i++) {
+        expect_done(&cbs[i], BLOCK_SIZE);
+        assert(memcmp(copies[i], blocks[NUM_BLOCKS - 1 - i], BLOCK_SIZE) == 0);
+    }
+
+    assert(close(fd) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests a pipe, which cannot seek, and a description opened with O_APPEND. */
+static void test_streams(void)
+{
+    fprintf(stderr, "testing pipes and O_APPEND ... ");
+
+    // A pipe ignores the offsets of the requests. The write is queued first, as the read would
+    // otherwise hold the worker.
+    int fds[2];
+    assert(pipe(fds) == 0);
+    char data[] = "pipe";
+    char got[8] = {0};
+    struct aiocb rd, wr;
+    prepare(&wr, fds[1], data, 4, 1000);
+    prepare(&rd, fds[0], got, 4, 1000);
+    assert(aio_write(&wr) == 0);
+    assert(aio_read(&rd) == 0);
+    expect_done(&wr, 4);
+    expect_done(&rd, 4);
+    assert(memcmp(got, "pipe", 4) == 0);
+    assert(close(fds[0]) == 0);
+    assert(close(fds[1]) == 0);
+
+    // Writes to a description opened with O_APPEND append, in the order of their requests.
+    int fd = create(FILE_PATH);
+    assert(write(fd, "xy", 2) == 2);
+    assert(close(fd) == 0);
+    fd = open(FILE_PATH, O_WRONLY | O_APPEND);
+    assert(fd >= 0);
+    char ab[] = "ab";
+    char cd[] = "cd";
+    struct aiocb first, second;
+    prepare(&first, fd, ab, 2, 0);
+    prepare(&second, fd, cd, 2, 0);
+    assert(aio_write(&first) == 0);
+    assert(aio_write(&second) == 0);
+    expect_done(&first, 2);
+    expect_done(&second, 2);
+    // TODO (#3753): check the file whatever the file system, once the RAMFS keeps O_APPEND.
+    int appends = ((fcntl(fd, F_GETFL) & O_APPEND) != 0);
+    assert(close(fd) == 0);
+    if (appends) {
+        fd = open(FILE_PATH, O_RDONLY);
+        assert(fd >= 0);
+        char content[8] = {0};
+        assert(read(fd, content, sizeof(content)) == 6);
+        assert(memcmp(content, "xyabcd", 6) == 0);
+        assert(close(fd) == 0);
+    }
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests the errors that the calls report, and those that end requests. */
+static void test_errors(void)
+{
+    fprintf(stderr, "testing errors ... ");
+
+    // Null control blocks, and one that describes no request.
+    struct aiocb cb;
+    memset(&cb, 0, sizeof(cb));
+    errno = 0;
+    assert((aio_read(NULL) == -1) && (errno == EINVAL));
+    errno = 0;
+    assert((aio_write(NULL) == -1) && (errno == EINVAL));
+    errno = 0;
+    assert((aio_error(NULL) == -1) && (errno == EINVAL));
+    errno = 0;
+    assert((aio_return(NULL) == -1) && (errno == EINVAL));
+    errno = 0;
+    assert((aio_error(&cb) == -1) && (errno == EINVAL));
+    errno = 0;
+    assert((aio_return(&cb) == -1) && (errno == EINVAL));
+
+    // Invalid requests fail at once: a negative priority offset, a length beyond SSIZE_MAX, a null
+    // buffer, and notifications other than SIGEV_NONE.
+    int fd = create(FILE_PATH);
+    char byte = 'b';
+    prepare(&cb, fd, &byte, 1, 0);
+    cb.aio_reqprio = -1;
+    errno = 0;
+    assert((aio_write(&cb) == -1) && (errno == EINVAL));
+    prepare(&cb, fd, &byte, (size_t)SSIZE_MAX + 1, 0);
+    errno = 0;
+    assert((aio_read(&cb) == -1) && (errno == EINVAL));
+    prepare(&cb, fd, NULL, 1, 0);
+    errno = 0;
+    assert((aio_read(&cb) == -1) && (errno == EINVAL));
+    const int methods[] = {SIGEV_SIGNAL, SIGEV_THREAD, 99};
+    for (size_t i = 0; i < (sizeof(methods) / sizeof(methods[0])); i++) {
+        prepare(&cb, fd, &byte, 1, 0);
+        cb.aio_sigevent.sigev_notify = methods[i];
+        cb.aio_sigevent.sigev_signo = SIGUSR1;
+        errno = 0;
+        assert((aio_write(&cb) == -1) && (errno == EINVAL));
+    }
+
+    // Errors of the transfer end the request: a descriptor that is not open, and a negative offset.
+    int closed = dup(fd);
+    assert(closed >= 0);
+    assert(close(closed) == 0);
+    prepare(&cb, closed, &byte, 1, 0);
+    assert(aio_read(&cb) == 0);
+    assert(wait_for(&cb) == EBADF);
+    assert(aio_return(&cb) == -1);
+    prepare(&cb, fd, &byte, 1, -1);
+    assert(aio_write(&cb) == 0);
+    assert(wait_for(&cb) == EINVAL);
+    assert(aio_return(&cb) == -1);
+
+    // An empty request checks its descriptor too, as read() and write() do.
+    prepare(&cb, -1, NULL, 0, 0);
+    assert(aio_read(&cb) == 0);
+    assert(wait_for(&cb) == EBADF);
+    assert(aio_return(&cb) == -1);
+    prepare(&cb, -1, NULL, 0, 0);
+    assert(aio_write(&cb) == 0);
+    assert(wait_for(&cb) == EBADF);
+    assert(aio_return(&cb) == -1);
+
+    assert(close(fd) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests the AIO_MAX limit, and the order in which the requests run. */
+static void test_limit(void)
+{
+    fprintf(stderr, "testing AIO_MAX and the order of requests ... ");
+
+    assert(AIO_MAX >= _POSIX_AIO_MAX);
+    assert(sysconf(_SC_AIO_MAX) == AIO_MAX);
+
+    // The first read waits for data from the pipe, so the requests behind it stay queued.
+    static struct aiocb cbs[AIO_MAX];
+    static char bytes[AIO_MAX];
+    int fds[2];
+    assert(pipe(fds) == 0);
+    for (int i = 0; i < AIO_MAX; i++) {
+        prepare(&cbs[i], fds[0], &bytes[i], 1, 0);
+        assert(aio_read(&cbs[i]) == 0);
+    }
+    struct aiocb extra;
+    char byte = 0;
+    prepare(&extra, fds[0], &byte, 1, 0);
+    errno = 0;
+    assert((aio_read(&extra) == -1) && (errno == EAGAIN));
+    assert(aio_error(&cbs[AIO_MAX - 1]) == EINPROGRESS);
+    errno = 0;
+    assert((aio_return(&cbs[AIO_MAX - 1]) == -1) && (errno == EINVAL));
+
+    // The requests run in the order in which they were queued, so each reads the byte at its index.
+    char data[AIO_MAX];
+    for (int i = 0; i < AIO_MAX; i++) {
+        data[i] = (char)i;
+    }
+    assert(write(fds[1], data, AIO_MAX) == AIO_MAX);
+    for (int i = 0; i < AIO_MAX; i++) {
+        expect_done(&cbs[i], 1);
+        assert(bytes[i] == (char)i);
+    }
+
+    assert(close(fds[0]) == 0);
+    assert(close(fds[1]) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests that a signal that targets the process while the worker waits runs on the main thread. */
+static void test_signals(void)
+{
+    fprintf(stderr, "testing signals while the worker waits ... ");
+
+    struct sigaction action, previous;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_signal;
+    assert(sigemptyset(&action.sa_mask) == 0);
+    assert(sigaction(SIGUSR1, &action, &previous) == 0);
+
+    // The worker blocks the signals that it could catch: while the main thread blocks SIGUSR1 too,
+    // the signal stays pending, and once the main thread unblocks it, the main thread runs the
+    // handler. The read still completes afterwards.
+    int fds[2];
+    assert(pipe(fds) == 0);
+    char byte = 0;
+    struct aiocb cb;
+    prepare(&cb, fds[0], &byte, 1, 0);
+    assert(aio_read(&cb) == 0);
+    sleep_ms(SETTLE_MS);
+    sigset_t usr1, mask, pending;
+    assert(sigemptyset(&usr1) == 0);
+    assert(sigaddset(&usr1, SIGUSR1) == 0);
+    assert(sigprocmask(SIG_BLOCK, &usr1, &mask) == 0);
+    caught = 0;
+    assert(kill(getpid(), SIGUSR1) == 0);
+    sleep_ms(SETTLE_MS);
+    assert(!caught);
+    assert(sigpending(&pending) == 0);
+    assert(sigismember(&pending, SIGUSR1) == 1);
+    assert(sigprocmask(SIG_SETMASK, &mask, NULL) == 0);
+    for (int i = 0; !caught; i++) {
+        assert(i < POLL_LIMIT);
+        sleep_ms(POLL_MS);
+    }
+    assert(pthread_equal(handler_thread, pthread_self()));
+    assert(aio_error(&cb) == EINPROGRESS);
+    assert(write(fds[1], "s", 1) == 1);
+    expect_done(&cb, 1);
+    assert(byte == 's');
+
+    assert(close(fds[0]) == 0);
+    assert(close(fds[1]) == 0);
+    assert(sigaction(SIGUSR1, &previous, NULL) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests fork() while requests are in progress. */
+static void test_fork(void)
+{
+    fprintf(stderr, "testing fork() with requests in progress ... ");
+
+    // A read waits for data from a pipe, with a write queued behind it.
+    int fds[2];
+    assert(pipe(fds) == 0);
+    int fd = create(FILE_PATH);
+    char byte = 0;
+    char parent[] = "parent";
+    struct aiocb rd, wr;
+    prepare(&rd, fds[0], &byte, 1, 0);
+    prepare(&wr, fd, parent, 6, 0);
+    assert(aio_read(&rd) == 0);
+    assert(aio_write(&wr) == 0);
+    sleep_ms(SETTLE_MS);
+
+    // The child has no request in progress and no worker, and its requests run on a worker of its
+    // own.
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        char child[] = "child";
+        char got[8] = {0};
+        struct aiocb cw, cr;
+        prepare(&cw, fd, child, 5, 100);
+        prepare(&cr, fd, got, 5, 100);
+        if ((aio_write(&cw) != 0) || (aio_read(&cr) != 0)) {
+            _exit(1);
+        }
+        if ((wait_for(&cw) != 0) || (aio_return(&cw) != 5)) {
+            _exit(2);
+        }
+        if ((wait_for(&cr) != 0) || (aio_return(&cr) != 5) || (memcmp(got, "child", 5) != 0)) {
+            _exit(3);
+        }
+        _exit(0);
+    }
+    join_child(pid);
+
+    // The child ran none of the requests of the parent, whose write is still queued here.
+    const char zeros[6] = {0};
+    char buffer[8] = {0};
+    assert(pread(fd, buffer, 6, 0) == 6);
+    assert(memcmp(buffer, zeros, 6) == 0);
+
+    // The requests of the parent complete once data arrives.
+    assert(aio_error(&rd) == EINPROGRESS);
+    assert(aio_error(&wr) == EINPROGRESS);
+    assert(write(fds[1], "f", 1) == 1);
+    expect_done(&rd, 1);
+    expect_done(&wr, 6);
+    assert(byte == 'f');
+    assert(pread(fd, buffer, 6, 0) == 6);
+    assert(memcmp(buffer, "parent", 6) == 0);
+    assert(pread(fd, buffer, 5, 100) == 5);
+    assert(memcmp(buffer, "child", 5) == 0);
+
+    assert(close(fds[0]) == 0);
+    assert(close(fds[1]) == 0);
+    assert(close(fd) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests exec() while requests are in progress, which waits until the worker ran them. */
+static void test_exec(void)
+{
+    fprintf(stderr, "testing exec() with requests in progress ... ");
+
+    // The child queues writes behind a read that waits for data from `gate`, and a read into a
+    // shared mapping of a file behind them, reports through `ready` that they are queued, and calls
+    // exec(), which must wait for them, and then write back the mapping: the data arrives later.
+    int gate[2];
+    int ready[2];
+    assert(pipe(gate) == 0);
+    assert(pipe(ready) == 0);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        static char blocks[NUM_BLOCKS][BLOCK_SIZE];
+        static struct aiocb cbs[NUM_BLOCKS];
+        static char zeros[BLOCK_SIZE];
+        static struct aiocb into_map;
+        int fd = open(EXEC_FILE_PATH, O_CREAT | O_TRUNC | O_RDWR, 0644);
+        if (fd < 0) {
+            _exit(1);
+        }
+
+        // A request that completed leaves a worker that exited, which the next request joins.
+        char first[] = "first";
+        struct aiocb cb;
+        prepare(&cb, fd, first, 5, 0);
+        if ((aio_write(&cb) != 0) || (wait_for(&cb) != 0) || (aio_return(&cb) != 5)) {
+            _exit(2);
+        }
+
+        // Requests in progress, whose writes the next image checks.
+        char byte = 0;
+        prepare(&cb, gate[0], &byte, 1, 0);
+        if (aio_read(&cb) != 0) {
+            _exit(3);
+        }
+        for (int i = 0; i < NUM_BLOCKS; i++) {
+            memset(blocks[i], exec_byte(i), BLOCK_SIZE);
+            prepare(&cbs[i], fd, blocks[i], BLOCK_SIZE, 5 + ((off_t)i * BLOCK_SIZE));
+            if (aio_write(&cbs[i]) != 0) {
+                _exit(3);
+            }
+        }
+
+        // A read of the first block into a shared mapping of another file, which the next image
+        // checks too.
+        int mapped = open(EXEC_MAP_PATH, O_CREAT | O_TRUNC | O_RDWR, 0644);
+        if ((mapped < 0) || (write(mapped, zeros, BLOCK_SIZE) != BLOCK_SIZE)) {
+            _exit(6);
+        }
+        char *map = mmap(NULL, BLOCK_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, mapped, 0);
+        if (map == MAP_FAILED) {
+            _exit(6);
+        }
+        prepare(&into_map, fd, map, BLOCK_SIZE, 5);
+        if (aio_read(&into_map) != 0) {
+            _exit(6);
+        }
+
+        if (write(ready[1], "r", 1) != 1) {
+            _exit(4);
+        }
+        char *const argv[] = {(char *)"prog", (char *)EXEC_MARKER, NULL};
+        (void)execv(TARGET_PATH, argv);
+        _exit(5);
+    }
+    // A child that fails before it reports closes the last writer of `ready`, so that this read ends,
+    // and the exit status of the child tells why.
+    assert(close(ready[1]) == 0);
+    char byte = 0;
+    if (read(ready[0], &byte, 1) == 1) {
+        sleep_ms(EXEC_SETTLE_MS);
+        assert(write(gate[1], "g", 1) == 1);
+    }
+    join_child(pid);
+    assert(close(gate[0]) == 0);
+    assert(close(gate[1]) == 0);
+    assert(close(ready[0]) == 0);
+    assert(unlink(EXEC_FILE_PATH) == 0);
+    assert(unlink(EXEC_MAP_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/*
+ * Checks, in the image that exec() started, that the requests of the previous image completed, and
+ * that this image runs requests. Returns zero on success, and a distinct non-zero code otherwise.
+ */
+static int verify_exec(void)
+{
+    static char buffer[5 + (NUM_BLOCKS * BLOCK_SIZE)];
+    int fd = open(EXEC_FILE_PATH, O_RDONLY);
+    if (fd < 0) {
+        return (10);
+    }
+    if (read(fd, buffer, sizeof(buffer)) != (ssize_t)sizeof(buffer)) {
+        return (11);
+    }
+    if (memcmp(buffer, "first", 5) != 0) {
+        return (12);
+    }
+    for (int i = 0; i < NUM_BLOCKS; i++) {
+        for (int j = 0; j < BLOCK_SIZE; j++) {
+            if (buffer[5 + (i * BLOCK_SIZE) + j] != exec_byte(i)) {
+                return (13);
+            }
+        }
+    }
+
+    char byte = 0;
+    struct aiocb cb;
+    prepare(&cb, fd, &byte, 1, 0);
+    if ((aio_read(&cb) != 0) || (wait_for(&cb) != 0) || (aio_return(&cb) != 1) || (byte != 'f')) {
+        return (14);
+    }
+    if (close(fd) != 0) {
+        return (15);
+    }
+
+    // The read into the shared mapping completed before exec() wrote the mapping back.
+    static char block[BLOCK_SIZE];
+    int mapped = open(EXEC_MAP_PATH, O_RDONLY);
+    if (mapped < 0) {
+        return (16);
+    }
+    if (read(mapped, block, BLOCK_SIZE) != BLOCK_SIZE) {
+        return (17);
+    }
+    for (int j = 0; j < BLOCK_SIZE; j++) {
+        if (block[j] != exec_byte(0)) {
+            return (18);
+        }
+    }
+    if (close(mapped) != 0) {
+        return (19);
+    }
+    return (0);
+}
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+/**
+ * @brief Tests POSIX asynchronous I/O.
+ *
+ * @param argc Number of command-line arguments.
+ * @param argv List of command-line arguments: argv[1] is EXEC_MARKER in the image that the exec()
+ * test starts.
+ *
+ * @returns Zero on success. If a test fails, the program aborts, or returns a non-zero code.
+ */
+int main(int argc, char *argv[])
+{
+    if ((argc >= 2) && (strcmp(argv[1], EXEC_MARKER) == 0)) {
+        return (verify_exec());
+    }
+
+    alarm(ALARM_SECONDS);
+
+    test_read_write();
+    test_many();
+    test_streams();
+    test_errors();
+    test_limit();
+    test_signals();
+    test_fork();
+    test_exec();
+
+    return (0);
+}
