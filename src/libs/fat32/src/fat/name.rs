@@ -7,30 +7,25 @@
 // Constants
 //==================================================================================================
 
-/// Largest length of the name of a directory entry that fatfs writes, in bytes of UTF-8.
+/// Largest length of the name of a directory entry, in bytes of UTF-8.
 const MAX_ENTRY_NAME_LEN: usize = 255;
 
-/// ASCII characters other than letters and digits that fatfs allows in the name of a directory
-/// entry.
+/// ASCII characters other than letters and digits that the name of a directory entry may hold.
 const ENTRY_NAME_PUNCTUATION: &str = "$%'-_@~`!(){}. +,;=[]^#&";
 
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
 
-/// Returns whether fatfs can write a directory entry with the given name.
+/// Returns whether a directory entry can have the given name.
 ///
 /// # Description
 ///
-/// This makes the check that fatfs makes when it writes a directory entry (`validate_long_name()`
-/// in `src/dir.rs` of fatfs): the name must have 1 to [`MAX_ENTRY_NAME_LEN`] bytes, and its
-/// characters must be ASCII letters or digits, characters of the Basic Multilingual Plane beyond
-/// ASCII, or [`ENTRY_NAME_PUNCTUATION`]. Keep it in step with fatfs: the unit tests check that both
-/// accept the same names.
-///
-/// fatfs makes the check only once it has started to change the filesystem when it renames an entry
-/// or creates a directory, so [`Fat::rename()`](super::Fat::rename) and
-/// [`Fat::mkdir()`](super::Fat::mkdir) make it first.
+/// The name must have 1 to [`MAX_ENTRY_NAME_LEN`] bytes, and its characters must be ASCII letters or
+/// digits, characters of the Basic Multilingual Plane beyond ASCII, or [`ENTRY_NAME_PUNCTUATION`].
+/// These are the names that rust-fatfs, which wrote the images of Nanvix before, gave directory
+/// entries, so the names of the files of the images that it wrote stay valid: the unit tests check
+/// that the same names are accepted.
 ///
 /// # Parameters
 ///
@@ -38,7 +33,7 @@ const ENTRY_NAME_PUNCTUATION: &str = "$%'-_@~`!(){}. +,;=[]^#&";
 ///
 /// # Returns
 ///
-/// `true` if fatfs can write a directory entry named `name`, and `false` otherwise.
+/// `true` if a directory entry can be named `name`, and `false` otherwise.
 pub(crate) fn is_entry_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_ENTRY_NAME_LEN

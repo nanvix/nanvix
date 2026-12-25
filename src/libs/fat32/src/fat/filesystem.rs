@@ -15,8 +15,10 @@ use crate::{
         image::Image,
         node::NodeIndex,
         readonly_file::ReadOnlyFatFile,
-        time::now_secs,
-        timestamp::is_representable,
+        timestamp::{
+            is_representable,
+            now_secs,
+        },
         tree::{
             Cursor,
             Listing,
