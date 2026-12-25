@@ -54,6 +54,9 @@ pub(crate) struct Node {
     /// Offset of the short entry in the image, or `None` if the file has no entry: the root
     /// directory, and a file that was removed while it is open.
     pub(crate) location: Option<usize>,
+    /// Number of slots that the entry of the file takes in its directory, its long entries and its
+    /// short entry, which the walks of the directory tell, none for the root directory.
+    pub(crate) slots: u32,
     /// Number of open handles of the file.
     pub(crate) opens: u32,
     /// Number of times that the chain of the file was cut, which moves the readers of the file
@@ -86,6 +89,7 @@ impl NodeTable {
                 number: ROOT_NUMBER,
                 entry: root,
                 location: None,
+                slots: 0,
                 opens: 0,
                 generation: 0,
             })],
@@ -143,6 +147,7 @@ impl NodeTable {
             number: self.next_number,
             entry: *entry,
             location: Some(location),
+            slots: 0,
             opens: 0,
             generation: 0,
         };

@@ -3,7 +3,7 @@
 
 //! Read-only FAT file handle implementation.
 //!
-//! Provides a `ReadOnlyFatFile` type that wraps a `fatfs::File` of a read-only FAT filesystem.
+//! Provides a `ReadOnlyFatFile` type that reads a file of a read-only FAT filesystem in place.
 //! Unlike [`FatFile`](super::FatFile), it can only read: it has no write or truncate methods, and
 //! it needs neither permission flags nor a modification epoch to tell them apart. This type is
 //! deliberately marked `!Send + !Sync` to prevent accidental sharing across threads.
@@ -15,19 +15,20 @@
 use crate::{
     error::Fat32Error,
     fat::{
-        error::map_fatfs_error,
-        file::seek_len,
-        ReadOnlyInternalFatFile,
+        file::{
+            seek_target,
+            SeekFrom,
+        },
+        node::NodeIndex,
+        tree::{
+            Cursor,
+            Tree,
+        },
     },
 };
 use ::core::{
     fmt,
     marker::PhantomData,
-};
-use ::fatfs::{
-    Read,
-    Seek,
-    SeekFrom,
 };
 
 //==================================================================================================
@@ -36,22 +37,16 @@ use ::fatfs::{
 
 /// A file handle for a file on a read-only FAT filesystem.
 ///
-/// Wraps a `fatfs::File` over [`ReadOnlyMemoryStorage`](super::ReadOnlyMemoryStorage). Only a
-/// read-only [`Fat`](super::Fat) opens one, see
-/// [`Fat::open_readonly()`](super::Fat::open_readonly).
+/// Reads the file in place, from the image of the filesystem. Only a read-only
+/// [`Fat`](super::Fat) opens one, see [`Fat::open_readonly()`](super::Fat::open_readonly).
 ///
 /// # Read-Only
 ///
 /// Nothing can change a read-only filesystem, so this handle is always readable and never
 /// writable, and its type says so: it has no write or truncate methods, and it does not track
 /// permissions. This sets it apart from [`FatFile`](super::FatFile), which checks what the file
-/// was opened for on every read and write, and dispatches on whether its filesystem is read-write.
-///
-/// # File Size
-///
-/// fatfs exposes the size of an open file only through seeking, which walks the cluster chain of
-/// the file. This handle therefore queries the size once, the first time that it is needed, and
-/// caches it. The size cannot change afterwards, because the filesystem is read-only.
+/// was opened for on every read and write. Nothing can remove the file either, so the handle does
+/// not count itself as a handle of the file.
 ///
 /// # Thread Safety
 ///
@@ -60,10 +55,14 @@ use ::fatfs::{
 /// `PhantomData<*const ()>` marker ensures that if multi-threading is ever added to guests, code
 /// that tries to share file handles across threads will fail to compile.
 pub struct ReadOnlyFatFile<'a> {
-    /// The underlying fatfs file.
-    inner: ReadOnlyInternalFatFile<'a>,
-    /// Cached file size in bytes, or `None` if it must be queried by seeking.
-    cached_len: Option<u64>,
+    /// Files and directories of the filesystem of the file.
+    tree: &'a Tree,
+    /// Node of the file.
+    node: NodeIndex,
+    /// Position of the handle in the file.
+    position: u64,
+    /// Where the handle was last in the chain of the file.
+    cursor: Cursor,
     /// Marker to make this type `!Send + !Sync`.
     _not_send_sync: PhantomData<*const ()>,
 }
@@ -77,34 +76,29 @@ impl<'a> ReadOnlyFatFile<'a> {
     ///
     /// # Parameters
     ///
-    /// - `inner`: The underlying fatfs file handle of a read-only filesystem.
-    pub(super) fn new(inner: ReadOnlyInternalFatFile<'a>) -> Self {
+    /// - `tree`: Files and directories of the read-only filesystem of the file.
+    /// - `node`: Node of the file.
+    pub(super) fn new(tree: &'a Tree, node: NodeIndex) -> Self {
         Self {
-            inner,
-            cached_len: None,
+            tree,
+            node,
+            position: 0,
+            cursor: Cursor::default(),
             _not_send_sync: PhantomData,
         }
     }
 
     /// Gets the file size in bytes.
     ///
-    /// The first call queries the size by seeking and restores the position, and later calls
-    /// return the cached size without seeking.
-    ///
     /// # Returns
     ///
-    /// The file size, or an error if seeking fails.
+    /// The file size, which the node of the file keeps.
     ///
     /// # Errors
     ///
-    /// - [`Fat32Error::IoError`] if seeking fails.
+    /// - [`Fat32Error::IoError`] if the node of the file does not exist.
     pub fn len(&mut self) -> Result<u64, Fat32Error> {
-        if let Some(len) = self.cached_len {
-            return Ok(len);
-        }
-        let len: u64 = seek_len(&mut self.inner)?;
-        self.cached_len = Some(len);
-        Ok(len)
+        Ok(self.tree.stat(self.node)?.size)
     }
 
     /// Returns true if the file is empty.
@@ -130,7 +124,11 @@ impl<'a> ReadOnlyFatFile<'a> {
     ///
     /// - [`Fat32Error::IoError`] on read failure.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, Fat32Error> {
-        self.inner.read(buf).map_err(map_fatfs_error)
+        let count: usize = self
+            .tree
+            .read_at(self.node, self.position, buf, &mut self.cursor)?;
+        self.position += count as u64;
+        Ok(count)
     }
 
     /// Seeks to a position in the file.
@@ -147,11 +145,13 @@ impl<'a> ReadOnlyFatFile<'a> {
     ///
     /// # Errors
     ///
-    /// - [`Fat32Error::InvalidPath`] if the target position is negative or too large for a FAT
-    ///   file, which is limited to 4 GiB - 1 byte.
-    /// - [`Fat32Error::IoError`] if seeking fails.
+    /// - [`Fat32Error::InvalidPath`] if the target position is negative, or past the largest size
+    ///   of a file, [`MAX_FILE_SIZE`](super::MAX_FILE_SIZE).
+    /// - [`Fat32Error::IoError`] if the node of the file does not exist.
     pub fn seek(&mut self, pos: SeekFrom) -> Result<u64, Fat32Error> {
-        self.inner.seek(pos).map_err(map_fatfs_error)
+        let size: u64 = self.len()?;
+        self.position = seek_target(self.position, size, pos)?;
+        Ok(self.position)
     }
 }
 

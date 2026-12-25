@@ -1024,7 +1024,7 @@ pub(crate) fn open_locked(
         if truncate {
             let fat_file: &mut FatFile<'static> =
                 open_files.get_mut(id).ok_or(Fat32Error::IoError)?;
-            fat_file.seek(::fatfs::SeekFrom::Start(0))?;
+            fat_file.seek(::fat32::SeekFrom::Start(0))?;
             fat_file.truncate()?;
         }
         open_files.share(id);

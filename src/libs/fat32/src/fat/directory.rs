@@ -82,8 +82,12 @@ pub(crate) enum Directory {
 /// A file or directory of a directory: its short entry, its name, and where its slots are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NamedEntry {
-    /// Long name, or the short name as text if the entry has no valid long name.
+    /// Long name, or the short name as text if the entry has no valid long name. A long name that
+    /// holds UTF-16 that is not valid, such as an unpaired surrogate, shows U+FFFD in its place.
     pub(crate) name: String,
+    /// Whether `name` spells the name of the entry exactly, which it does not if the long name holds
+    /// UTF-16 that is not valid: no path spells such a long name, so lookups ignore it.
+    pub(crate) exact: bool,
     /// Short entry.
     pub(crate) entry: ShortEntry,
     /// Offset of the short entry in the image.
@@ -354,9 +358,10 @@ impl NamedEntry {
     }
 
     /// Returns whether a name is the long name or the short name of the entry, regardless of the
-    /// case of ASCII letters.
+    /// case of ASCII letters. A long name that is not spelled exactly names nothing (see
+    /// [`NamedEntry::exact`]).
     pub(crate) fn is_named(&self, name: &str) -> bool {
-        self.name.eq_ignore_ascii_case(name)
+        (self.exact && self.name.eq_ignore_ascii_case(name))
             || short_name::decode(&self.entry.name, self.entry.case).eq_ignore_ascii_case(name)
     }
 }
@@ -411,14 +416,15 @@ impl Entries<'_> {
                 Ok(Some(None))
             },
             Entry::Short(entry) => {
-                let long: Option<(String, u32)> = self
+                let long: Option<(String, bool, u32)> = self
                     .pending
                     .take()
                     .and_then(|pending: PendingName| pending.finish(checksum(&entry.name)));
-                let (name, first_slot): (String, u32) =
-                    long.unwrap_or_else(|| (short_name::decode(&entry.name, entry.case), index));
+                let (name, exact, first_slot): (String, bool, u32) = long
+                    .unwrap_or_else(|| (short_name::decode(&entry.name, entry.case), true, index));
                 Ok(Some(Some(NamedEntry {
                     name,
+                    exact,
                     entry,
                     offset,
                     first_slot,
@@ -482,10 +488,10 @@ impl PendingName {
         Some(pending)
     }
 
-    /// Returns the long name, and the index of the slot of its first long entry, if it is whole, has
-    /// 1 to 255 UTF-16 units, is neither `.` nor `..`, and belongs to the short name of the given
-    /// checksum.
-    fn finish(self, checksum: u8) -> Option<(String, u32)> {
+    /// Returns the long name, whether it is valid UTF-16, which it shows as U+FFFD where it is not,
+    /// and the index of the slot of its first long entry, if it is whole, has 1 to 255 UTF-16 units,
+    /// is neither `.` nor `..`, and belongs to the short name of the given checksum.
+    fn finish(self, checksum: u8) -> Option<(String, bool, u32)> {
         if self.position != 1 || self.checksum != checksum {
             return None;
         }
@@ -494,11 +500,15 @@ impl PendingName {
             .iter()
             .position(|&unit: &u16| unit == 0)
             .unwrap_or(self.units.len());
-        let name: String = String::from_utf16_lossy(&self.units[..len]);
+        let units: &[u16] = &self.units[..len];
+        let (name, exact): (String, bool) = match String::from_utf16(units) {
+            Ok(name) => (name, true),
+            Err(_) => (String::from_utf16_lossy(units), false),
+        };
         // A long name of `.` or `..` would pass a file for an entry of its directory.
         let valid: bool =
             (1..=MAX_LONG_NAME_UNITS).contains(&len) && !matches!(name.as_str(), "." | "..");
-        valid.then_some((name, self.first_slot))
+        valid.then_some((name, exact, self.first_slot))
     }
 }
 

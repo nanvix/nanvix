@@ -167,7 +167,7 @@ fn stat_follows_handle_writes() {
             .fat()
             .open(&path("file.txt"), false, true, false, false)
             .expect("open should succeed");
-        file.seek(::fatfs::SeekFrom::End(0))
+        file.seek(::fat32::SeekFrom::End(0))
             .expect("seek should succeed");
         file.write(b" world").expect("write should succeed");
     }
@@ -179,7 +179,7 @@ fn stat_follows_handle_writes() {
             .fat()
             .open(&path("file.txt"), false, true, false, false)
             .expect("open should succeed");
-        file.seek(::fatfs::SeekFrom::Start(3))
+        file.seek(::fat32::SeekFrom::Start(3))
             .expect("seek should succeed");
         file.truncate().expect("truncate should succeed");
     }
@@ -408,7 +408,7 @@ fn file_raw_region_follows_handle_writes() {
             .fat()
             .open(&path("file.txt"), false, true, false, false)
             .expect("open should succeed");
-        file.seek(::fatfs::SeekFrom::End(0))
+        file.seek(::fat32::SeekFrom::End(0))
             .expect("seek should succeed");
         file.write(b" world").expect("write should succeed");
     }
@@ -424,7 +424,7 @@ fn file_raw_region_follows_handle_writes() {
             .fat()
             .open(&path("file.txt"), false, true, false, false)
             .expect("open should succeed");
-        file.seek(::fatfs::SeekFrom::Start(2))
+        file.seek(::fat32::SeekFrom::Start(2))
             .expect("seek should succeed");
         file.truncate().expect("truncate should succeed");
     }
@@ -539,7 +539,7 @@ fn file_raw_region_follows_fragmentation() {
             .fat()
             .open(&path("first"), false, true, false, false)
             .expect("open should succeed");
-        file.seek(::fatfs::SeekFrom::End(0))
+        file.seek(::fat32::SeekFrom::End(0))
             .expect("seek should succeed");
         write_all(&mut file, &vec![b'x'; GROWTH]);
     }
