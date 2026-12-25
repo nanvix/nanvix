@@ -6,9 +6,9 @@ use crate::{
     error::NetError,
     test::{
         connected_socket,
-        full_listener,
         listening_socket,
         loopback,
+        silent_listener,
         spawn_call,
         BLOCK_DELAY,
         RETURN_TIMEOUT,
@@ -411,7 +411,7 @@ fn calls_that_do_not_wait_return_at_once() {
     let mut buffer: [u8; 1] = [0; 1];
     let received: Result<isize, NetError> = backend.recv(stream, &mut buffer, 1, 0, None);
     assert!(matches!(&received, Err(error) if error.is_would_block()), "recv(): {received:?}");
-    let (full, addr, queued): (i32, SocketAddress, Vec<i32>) = full_listener(&backend);
+    let (silent, addr, queued): (i32, SocketAddress, Vec<i32>) = silent_listener(&backend);
     let client: i32 = tcp_socket(&backend);
     let connected: CallResult = backend.connect(client, &addr, None);
     assert!(matches!(&connected, Err(error) if error.is_in_progress()), "connect(): {connected:?}");
@@ -422,7 +422,7 @@ fn calls_that_do_not_wait_return_at_once() {
         matches!(again, Err(NetError::Errno(ErrorCode::OperationAlreadyInProgress)));
     assert!(already, "connect() should fail with EALREADY, got {again:?}");
 
-    for fd in [listener, stream, full, client].into_iter().chain(queued) {
+    for fd in [listener, stream, silent, client].into_iter().chain(queued) {
         backend.close(fd).expect("close the socket");
     }
 }
@@ -454,7 +454,7 @@ fn cancel_ends_blocked_calls() {
     let cancellation: Arc<Cancellation> = Arc::new(Cancellation::new());
     let (listener, _): (i32, SocketAddress) = listening_socket(&backend, 1);
     let (stream, _peer): (i32, TcpStream) = connected_socket(&backend);
-    let (full, addr, queued): (i32, SocketAddress, Vec<i32>) = full_listener(&backend);
+    let (silent, addr, queued): (i32, SocketAddress, Vec<i32>) = silent_listener(&backend);
     let client: i32 = tcp_socket(&backend);
 
     let mut calls: Vec<mpsc::Receiver<CallResult>> = Vec::new();
@@ -467,12 +467,8 @@ fn cancel_ends_blocked_calls() {
             .recv(stream, &mut buffer, 1, 0, Some(&wait))
             .map(|_| ())
     }));
-    // A Linux listener does not answer while its backlog is full.
-    #[cfg(target_os = "linux")]
-    {
-        let wait: Arc<Cancellation> = Arc::clone(&cancellation);
-        calls.push(spawn_call(move |backend| backend.connect(client, &addr, Some(&wait))));
-    }
+    let wait: Arc<Cancellation> = Arc::clone(&cancellation);
+    calls.push(spawn_call(move |backend| backend.connect(client, &addr, Some(&wait))));
     thread::sleep(BLOCK_DELAY);
     cancellation.cancel().expect("cancel the calls");
     for call in calls {
@@ -495,7 +491,7 @@ fn cancel_ends_blocked_calls() {
         .map(|_| ());
     assert!(is_cancelled(&urgent), "recv() with MSG_OOB should be cancelled, got {urgent:?}");
 
-    for fd in [listener, stream, full, client].into_iter().chain(queued) {
+    for fd in [listener, stream, silent, client].into_iter().chain(queued) {
         backend.close(fd).expect("close the socket");
     }
 }
