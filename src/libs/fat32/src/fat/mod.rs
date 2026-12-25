@@ -33,6 +33,8 @@ mod boot_sector;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod dir_entry;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
+mod directory;
+#[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod image;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod short_name;
