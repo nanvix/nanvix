@@ -4,8 +4,6 @@
 //! FAT filesystem backend for guest memory regions.
 //!
 //! This module provides:
-//! - [`RawMemoryStorage`]: Low-level adapter implementing fatfs I/O traits
-//!   over raw memory.
 //! - [`Fat`]: High-level FAT filesystem wrapper for guest operations.
 //! - [`FatStats`]: Statistics of a FAT filesystem.
 //! - [`FatFile`]: File handle for FAT files.
@@ -17,14 +15,14 @@
 
 mod epoch;
 // TODO (#3406): Remove the glue of rust-fatfs that nothing uses anymore, the time conversions,
-// `NanvixTimeProvider` and `map_fatfs_error()`, along with rust-fatfs, and drop these attributes.
+// `NanvixTimeProvider`, `MemoryIoError` and `map_fatfs_error()`, along with rust-fatfs, and drop
+// these attributes.
 #[allow(dead_code)]
 mod error;
 mod file;
 mod filesystem;
 mod name;
 mod readonly_file;
-mod storage;
 #[allow(dead_code)]
 mod time;
 
@@ -65,10 +63,6 @@ pub use self::{
     },
     format::format_volume,
     readonly_file::ReadOnlyFatFile,
-    storage::{
-        RawMemoryStorage,
-        ReadOnlyMemoryStorage,
-    },
     time::FAT_EPOCH_SECS,
 };
 
