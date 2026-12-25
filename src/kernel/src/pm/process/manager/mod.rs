@@ -4532,6 +4532,10 @@ impl ProcessManager {
             );
         }
 
+        // Destroy the memory objects that the dying process owns. The pages that map their frames
+        // keep them.
+        mm.memory_objects_mut().release_process(state.pid());
+
         // Preserve termination metadata for shutdown detection and diagnostics. The lifecycle
         // record was already committed when this process first transitioned to zombie state.
         let pid: ProcessIdentifier = state.pid();
