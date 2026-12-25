@@ -32,8 +32,12 @@ mod time;
 mod boot_sector;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod image;
+#[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
+mod table;
 #[cfg(all(test, feature = "std"))]
 mod test_images;
+#[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
+mod volume;
 
 //==================================================================================================
 // Public Re-exports
