@@ -80,6 +80,9 @@ pub mod unistd;
 /// Execution scheduling.
 pub mod sched;
 
+/// Session-control protocol of the resident exec supervisor.
+pub mod session;
+
 /// Named semaphores.
 pub mod semaphore;
 
@@ -473,6 +476,15 @@ pub enum SystemCallMessageKind {
     /// Request that gets, and may first set, the limits of the caller on a resource.
     ResourceLimitRequest = 234,
     ResourceLimitResponse = 235,
+    /// Messages of the session-control protocol of the exec supervisor (see [`session`]).
+    SessionExecRequestPart = 236,
+    SessionCancelRequest = 237,
+    SessionShutdownRequest = 238,
+    SessionReady = 239,
+    SessionStarted = 240,
+    SessionExited = 241,
+    SessionFailed = 242,
+    SessionBusy = 243,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -727,12 +739,32 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == MessageQueueRetry as u16 => Ok(MessageQueueRetry),
             x if x == ResourceLimitRequest as u16 => Ok(ResourceLimitRequest),
             x if x == ResourceLimitResponse as u16 => Ok(ResourceLimitResponse),
+            x if x == SessionExecRequestPart as u16 => Ok(SessionExecRequestPart),
+            x if x == SessionCancelRequest as u16 => Ok(SessionCancelRequest),
+            x if x == SessionShutdownRequest as u16 => Ok(SessionShutdownRequest),
+            x if x == SessionReady as u16 => Ok(SessionReady),
+            x if x == SessionStarted as u16 => Ok(SessionStarted),
+            x if x == SessionExited as u16 => Ok(SessionExited),
+            x if x == SessionFailed as u16 => Ok(SessionFailed),
+            x if x == SessionBusy as u16 => Ok(SessionBusy),
             _ => Err(()),
         }
     }
 }
 
 impl SystemCallMessageKind {
+    /// Returns `true` if this header identifies an event of the session-control protocol.
+    pub fn is_session_event(&self) -> bool {
+        matches!(
+            self,
+            Self::SessionReady
+                | Self::SessionStarted
+                | Self::SessionExited
+                | Self::SessionFailed
+                | Self::SessionBusy
+        )
+    }
+
     /// Returns `true` if this header identifies a host filesystem operation.
     pub fn is_hostfs(&self) -> bool {
         matches!(
