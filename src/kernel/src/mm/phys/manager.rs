@@ -240,7 +240,7 @@ impl PhysMemoryManager {
     ///
     /// Rejects user allocations of `count` frames that would breach the kernel
     /// watermark, i.e. that would drop the number of free frames below
-    /// [`config::kernel::KERNEL_WATERMARK`].
+    /// [`config::kernel::KERNEL_WATERMARK`]. Callers count the page tables of user pages too.
     ///
     /// # Parameters
     ///
@@ -250,7 +250,7 @@ impl PhysMemoryManager {
     ///
     /// Upon success, `Ok(())` is returned. Upon failure, an error is returned instead.
     ///
-    fn check_user_watermark(count: usize) -> Result<(), Error> {
+    pub fn check_user_watermark(count: usize) -> Result<(), Error> {
         let watermark_threshold: usize = config::kernel::KERNEL_WATERMARK
             .checked_add(count)
             .ok_or_else(|| {

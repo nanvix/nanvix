@@ -38,6 +38,7 @@ use crate::{
         },
         virt::{
             kpage::KernelPage,
+            object::MemoryObjectTable,
             vmem::Vmem,
             PageTableStorage,
         },
@@ -113,7 +114,10 @@ static MEMORY_MANAGER_INIT: AtomicBool = AtomicBool::new(false);
 ///
 /// Memory manager.
 ///
-pub struct VirtMemoryManager;
+pub struct VirtMemoryManager {
+    /// Memory objects of the system.
+    objects: MemoryObjectTable,
+}
 
 impl VirtMemoryManager {
     ///
@@ -213,7 +217,17 @@ impl VirtMemoryManager {
         // Load root root address space.
         root.load()?;
 
-        Ok((root, Self))
+        Ok((
+            root,
+            Self {
+                objects: MemoryObjectTable::new(),
+            },
+        ))
+    }
+
+    /// Returns the table of the memory objects of the system.
+    pub fn memory_objects_mut(&mut self) -> &mut MemoryObjectTable {
+        &mut self.objects
     }
 
     ///

@@ -9,6 +9,9 @@ mod boot_init;
 mod identity_map;
 mod kpage;
 mod manager;
+// TODO (#2850): drop this allowance once kernel calls use memory objects.
+#[cfg_attr(not(feature = "test"), allow(dead_code))]
+mod object;
 mod page_table_allocator;
 #[cfg(feature = "test")]
 mod shared_test;

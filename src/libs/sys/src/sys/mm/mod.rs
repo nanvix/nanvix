@@ -9,6 +9,7 @@ mod access;
 mod address;
 mod alignment;
 mod mmio;
+mod object;
 
 //==================================================================================================
 // Exports
@@ -18,3 +19,4 @@ pub use access::*;
 pub use address::*;
 pub use alignment::*;
 pub use mmio::*;
+pub use object::*;
