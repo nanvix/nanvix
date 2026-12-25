@@ -43,21 +43,49 @@ Where `<stem>` is derived from the kernel filename (e.g., `kernel` from `bin/ker
 | Host file descriptors | Kernel fd table entries are per-process, not serialized   |
 | Network sockets       | Host kernel state; not captured                           |
 
+Because a snapshot cannot capture the host I/O state of the guest, the VMM refuses a snapshot
+while any of it is live (see §3.1).
+
 ## 3. Guidelines for Deterministic Snapshots
 
-### 3.1 Rule: Snapshot Before Mounting HostFS
+### 3.1 Rule: Snapshot While Host I/O Is Idle
 
-To guarantee deterministic restore, **take the snapshot before any host-mounted filesystem
-operations**:
+A restored guest gets a fresh host: the files, sockets, and requests that the previous host held
+for it are gone. So, before it writes the snapshot files, the VMM (`handle_snapshot()`, on KVM and
+WHP alike) checks that the host holds no I/O state of the guest:
+
+- The host handled every message that the guest sent before the snapshot request. The VMM waits
+  up to one second for the I/O handler to handle them.
+- No message of the host is in transit to the guest: it would be lost, and a restored guest would
+  wait for it.
+- No request waits in the I/O handler for the data that the guest sends after it.
+- No hostfs request is in progress, and the hostfs worker holds no file or directory open for the
+  guest.
+- No network call is in progress, and the network daemon holds no endpoint (socket) for the
+  guest.
+
+From this check until the snapshot files are written, the VMM also holds back the messages that
+the host sends to the guest of its own accord, such as a signal that `nanvixd` delivers: a message
+that reached the guest in between would be announced in the snapshot, but missing from the
+restored VM.
+
+Otherwise, the VMM refuses the snapshot with an error that names the live state, for example
+`snapshot refused: live host I/O (open hostfs descriptors: 1)`, and the VM ends with that error,
+as it does when the guest requests a snapshot without the `snapshot` kernel option: `nanvixd`
+logs the error and exits with status 255. The guest cannot catch the error, but a snapshot ends
+the VM anyway.
+
+A mounted hostfs does not prevent a snapshot: mounting hostfs only turns forwarding on in vfsd,
+as the host starts the hostfs worker before the VM boots. The guest may mount and use hostfs
+before the snapshot, provided that it closes the host files that it opened and that its hostfs
+operations completed:
 
 ```text
-boot → daemon init → [snapshot] → mount hostfs → workload
+boot → daemon init → [mount hostfs → open/read/close] → [snapshot] → workload
 ```
 
 This ensures:
 
-- `HOSTFS_ENABLED` is `false` in the snapshot — no hostfs routing occurs on restore until
-  explicitly re-mounted.
 - The vfsd pending queue is empty — no orphaned IKC operations waiting for responses that
   will never arrive.
 - The fd table contains no hostfs-backed descriptors — no stale `remote_fd` references to
@@ -83,8 +111,11 @@ thread. This worker has:
 - No knowledge of the guest's pre-snapshot hostfs state.
 - A clean mapping to the `-mount` directory (if provided).
 
-The guest must call `mount("", "/mnt", "hostfs", 0)` after restore to establish a new
-hostfs session.
+As the snapshot holds no hostfs descriptor and no hostfs operation in progress (§3.1), this fresh
+worker matches the restored guest. If hostfs was mounted when the snapshot was taken, it stays
+mounted after the restore, and the new worker serves it. Otherwise, the guest calls
+`mount("", "/mnt", "hostfs", 0)` after the restore to use hostfs. Either way, the restoring
+`nanvixd` must get `-mount` for hostfs operations to succeed.
 
 ### 3.4 Rule: One Snapshot Per VM Lifetime
 
@@ -113,14 +144,14 @@ assert(ret == 0);
 ```
 
 This issues a kernel call that writes to I/O port `0x604` with the snapshot command. The VMM
-intercepts the port-I/O exit, serializes guest memory and CPU state to disk, then allows the
-guest to continue (or exit).
+intercepts the port-I/O exit, checks that no host I/O of the guest is live (§3.1), serializes guest
+memory and CPU state to disk, and then ends the VM with exit status 0.
 
 **Prerequisites:**
 
 - The kernel must be booted with the `"snapshot"` kernel argument.
-- The `snapshots/` directory must exist.
 - Standalone build mode is required.
+- No host I/O of the guest is live (§3.1).
 
 ### 4.2 Restoring from a Snapshot (Warm Start)
 
@@ -169,7 +200,7 @@ re-triggering does not occur. The guard is present defensively.
 
 ## 5. Interaction with Host-Mounted Filesystem
 
-### 5.1 Safe Pattern: Snapshot Before Mount
+### 5.1 Safe Patterns: Snapshot Before Mount, or With HostFS Idle
 
 ```text
 [Cold boot]
@@ -185,33 +216,47 @@ In this pattern:
 - HostFS is mounted fresh after each restore with a clean hostfsd worker.
 - Each restore is deterministic regardless of host directory contents at snapshot time.
 
-### 5.2 Unsafe Pattern: Snapshot After Mount (Avoid)
+The guest may also mount and use hostfs before the snapshot, provided that hostfs is idle when it
+requests the snapshot (§3.1):
 
 ```text
 [Cold boot]
-  kernel boots → mount hostfs → open files → snapshot()  ← UNSAFE
+  kernel boots → mount hostfs → open/read/close on /mnt → snapshot()
 
 [Warm restore]
-  resume → use stale FDs → UNDEFINED BEHAVIOR
+  resume → open/read/write on /mnt (served by the new hostfsd worker) → exit
 ```
 
-Problems with this pattern:
+### 5.2 Refused Pattern: Snapshot With Host Files Open
+
+```text
+[Cold boot]
+  kernel boots → mount hostfs → open files → snapshot()  ← REFUSED
+
+[Warm restore]
+  (no snapshot to restore: the VM ended with the error)
+```
+
+The VMM refuses this snapshot (§3.1), as its restore would break the guest:
 
 - Guest FDs reference `remote_fd` values from the old hostfsd worker.
-- The new hostfsd worker has no mapping for those remote FDs.
-- Pending IKC operations in the queue will never receive responses.
-- Callers block indefinitely or receive unexpected errors.
+- The new hostfsd worker has no mapping for those remote FDs, and numbers the descriptors that it
+  opens from 1 again, so a stale FD could reach a file that the restored guest opens later.
+- Pending IKC operations in the queue will never receive responses: vfsd fails them with `EIO`
+  after 30 seconds, and then declares hostfs lost until it is mounted again (see §5.3).
 
 ### 5.3 Future: Hostfs-Aware Snapshots
 
-If hostfs-aware snapshots become necessary, the restore path would need to:
+Snapshots with host files open, or with hostfs operations in progress, would need restore-time
+recovery. On restore, the UserVM would tell vfsd that the host session changed, and vfsd would:
 
-1. Call `PendingQueue::drain_with_error()` to fail all in-flight operations.
-2. Invalidate all FDs marked as hostfs-backed (`is_hostfs_remote`).
-3. Signal the guest to re-mount hostfs, re-establishing the session.
+1. Declare hostfs lost at once, failing the operations in progress with `EIO`, as the stall
+   watchdog of its pending queue does (`BACKEND_STALL_TIMEOUT` in
+   `src/daemons/vfsd/src/pending.rs`) when callers get no reply from hostfsd for 30 seconds.
+2. Invalidate the hostfs and socket FDs opened before the snapshot.
+3. Require the guest to mount hostfs again, re-establishing the session.
 
-The `drain_with_error()` method exists in the codebase as recovery infrastructure but is
-not yet wired into the restore path.
+None of this is implemented: the VMM refuses such snapshots instead (§3.1).
 
 ## 6. Warm-Start Benchmark Pattern
 
@@ -251,12 +296,11 @@ latencies.push(start.elapsed());
 
 - [ ] Build Nanvix.
 - [ ] Pass `"snapshot"` as a kernel argument during the cold-boot phase.
-- [ ] Ensure `snapshots/` directory exists before taking the snapshot.
-- [ ] Take the snapshot **before** calling `mount("", "/mnt", "hostfs", 0)`.
-- [ ] Do not hold open hostfs file descriptors at snapshot time.
-- [ ] Ensure the vfsd pending queue is empty (no in-flight IKC operations).
+- [ ] Take the snapshot before mounting hostfs, or once hostfs is idle (§3.1).
+- [ ] Do not hold open hostfs file descriptors or sockets at snapshot time.
+- [ ] Ensure no hostfs operation or network call is in progress at snapshot time.
 - [ ] On restore, provide `-mount <dir>` if hostfs access is needed post-restore.
-- [ ] On restore, the guest must explicitly mount hostfs again.
+- [ ] On restore, mount hostfs if it was not mounted when the snapshot was taken.
 - [ ] RAMFS state from before the snapshot is available immediately on restore.
 - [ ] Use `CLOCK_MONOTONIC` for elapsed guest time and `CLOCK_REALTIME` for current host UTC.
 - [ ] Draw randomness that restores must not share with `getentropy()` after the restore.

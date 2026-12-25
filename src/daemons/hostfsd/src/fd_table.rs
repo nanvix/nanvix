@@ -222,6 +222,11 @@ impl FdTable {
         self.entries.remove(&fd).is_some()
     }
 
+    /// Returns the number of open remote FDs.
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Invalidates all cached directory listings.
     ///
     /// Must be called after any operation that mutates the directory tree

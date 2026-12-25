@@ -1003,3 +1003,26 @@ hosts = ["linux"]
 program = "./bin/test-rust-snapshot-test.elf"
 iterations = 1
 expected_exit_code = 0
+
+# A snapshot taken while hostfs is mounted but idle succeeds: the guest read a host file and closed
+# it before the snapshot, and the restored guest reads it again through the hostfs worker of the
+# restoring nanvixd.
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "snapshot-restore"
+program = "./bin/test-rust-snapshot-test.initrd"
+program_args = "--hostfs-idle"
+extra_nanvixd_args = "-mount ./bin/mount-test-data"
+iterations = 1
+expected_exit_code = 32
+
+# The VMM refuses a snapshot while the guest holds a host file open, which a restored guest could
+# not use, and the VM ends with that error, which nanvixd reports with exit status 255.
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
+program = "./bin/test-rust-snapshot-test.initrd"
+program_args = "--snapshot --hostfs-open"
+extra_nanvixd_args = "-mount ./bin/mount-test-data -kernel-args snapshot"
+expected_output = "hostfs file open"
+expected_exit_code = 255

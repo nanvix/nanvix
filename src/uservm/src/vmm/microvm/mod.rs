@@ -47,6 +47,10 @@ use crate::vmm::{
 };
 #[cfg(target_os = "linux")]
 use crate::{
+    host_io::{
+        HostIo,
+        SnapshotGuard,
+    },
     orchestrator::{
         VcpuControlCommand,
         VcpuControlResponse,
@@ -496,6 +500,8 @@ pub struct Vmm {
     interrupter: Arc<VcpuInterrupter>,
     /// Shutdown request, which also wakes the vCPU while the virtual machine is paused.
     shutdown: ShutdownRequest,
+    /// Host I/O state of the guest, if any, which must be idle for a snapshot.
+    host_io: Option<HostIo>,
     /// Performance timings collector for fine-grained startup breakdown.
     #[cfg(feature = "profile-time")]
     perf_timings: PerfTimings,
@@ -816,6 +822,7 @@ impl Vmm {
             ikc_notifier,
             interrupter: Arc::new(VcpuInterrupter::default()),
             shutdown: args.shutdown,
+            host_io: args.host_io,
             #[cfg(feature = "profile-time")]
             perf_timings,
             #[cfg(feature = "gdb")]
@@ -1446,7 +1453,8 @@ impl Vmm {
     /// On success, returns `Ok(true)` when a snapshot was actually written to disk (caller should
     /// treat this as a "save and exit" event), and `Ok(false)` when the snapshot OUT was silently
     /// absorbed via `skip_next_snapshot` (caller should continue running the restored guest).
-    /// Otherwise, returns an error.
+    /// Otherwise, returns an error, for instance when the host holds I/O state of the guest that
+    /// the snapshot cannot capture (see [`HostIo::check_snapshot`]).
     ///
     async fn handle_snapshot(&self) -> Result<bool> {
         // Locking: the lock is scoped tightly because `create_snapshot()` re-acquires
@@ -1466,6 +1474,11 @@ impl Vmm {
                 );
             }
             locked_inner.kernel_filename.clone()
+        };
+        // Hold back the messages for the guest from the check until the snapshot is taken.
+        let _host_io: Option<SnapshotGuard> = match &self.host_io {
+            Some(host_io) => Some(host_io.check_snapshot().await?),
+            None => None,
         };
         match self.create_snapshot(kernel_filename).await {
             Ok(()) => {
@@ -1499,6 +1512,11 @@ impl Vmm {
         let snapshot_creation_start: Instant = Instant::now();
 
         let (vmem_filepath, kvm_filepath) = Self::make_snapshot_paths(&filepath);
+
+        // Ensure snapshots directory exists, as on WHP.
+        if let Some(parent) = vmem_filepath.parent() {
+            ::std::fs::create_dir_all(parent)?;
+        }
 
         if let Err(e) = self.vmem.lock().await.save_snapshot(&vmem_filepath) {
             let reason: String = format!("failed creating virtual memory snapshot (error={e:?})");
