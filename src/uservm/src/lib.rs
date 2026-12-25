@@ -925,7 +925,7 @@ pub fn get_stderr_writer(vm_stderr: Option<String>) -> Result<Box<dyn Write + Se
 /// `true` if the path begins with a Windows named-pipe prefix, `false` otherwise.
 ///
 #[cfg(windows)]
-fn is_windows_named_pipe(path: &str) -> bool {
+pub fn is_windows_named_pipe(path: &str) -> bool {
     // Only inspect the prefix bytes: pipe names themselves should be passed verbatim to
     // `CreateFile`, and large paths should not allocate just to be classified.
     const PREFIX: &[u8] = br"\\.\pipe\";

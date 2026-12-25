@@ -46,8 +46,9 @@ pub struct New {
     pub program: String,
     /// Command-line arguments and environment variables to pass to the program.
     pub program_args: String,
-    /// Host endpoint from which the program reads its standard input, from its start: a file, or
-    /// none if absent or empty. A request that names any endpoint gets no gateway endpoint, and the
+    /// Host endpoint from which the program reads its standard input: a named pipe
+    /// (`\\.\pipe\...`) on Windows, a FIFO on Unix, or a file, read from its start; or none if
+    /// absent or empty. A request that names any endpoint gets no gateway endpoint, and the
     /// program then reads its standard input to its end at once if this one names none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdin: Option<String>,

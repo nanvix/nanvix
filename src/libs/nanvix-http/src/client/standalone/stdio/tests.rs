@@ -23,6 +23,13 @@ use ::std::{
     },
 };
 use ::tempfile::TempDir;
+#[cfg(windows)]
+use ::tokio::net::windows::named_pipe::{
+    NamedPipeServer,
+    ServerOptions,
+};
+#[cfg(unix)]
+use ::tokio::task::JoinHandle;
 use ::tokio::time::timeout;
 use ::user_vm_api::UserVmIdentifier;
 
@@ -136,9 +143,15 @@ async fn open(paths: StdioPaths<'_>) -> StdioEndpoints {
         .expect("failed to open endpoints")
 }
 
-/// Returns an output endpoint that writes to `writer`.
+/// Returns an output endpoint that writes to `writer`, as to a file.
 fn endpoint(writer: impl AsyncWrite + Send + Unpin + 'static) -> OutputEndpoint {
-    Box::new(writer)
+    OutputEndpoint {
+        writer: Box::new(writer),
+        pipe: false,
+        reader: None,
+        #[cfg(windows)]
+        thread: None,
+    }
 }
 
 /// Writes to an output stream of a fake guest, once the relay took what it wrote before.
@@ -167,6 +180,45 @@ fn path_in(directory: &TempDir, name: &str) -> String {
     directory.path().join(name).to_string_lossy().into_owned()
 }
 
+/// Creates the first instance of a named pipe, as its server.
+#[cfg(windows)]
+fn pipe_server(name: &str) -> NamedPipeServer {
+    ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(name)
+        .expect("failed to create named pipe")
+}
+
+/// Creates a FIFO in a directory, and returns its path.
+#[cfg(unix)]
+fn mkfifo(directory: &TempDir, name: &str) -> String {
+    let path: String = path_in(directory, name);
+    let c_path: ::std::ffi::CString =
+        ::std::ffi::CString::new(path.clone()).expect("path should have no NUL");
+    // SAFETY: `c_path` is a valid NUL-terminated string.
+    assert_eq!(unsafe { ::libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo failed");
+    path
+}
+
+/// Opens a FIFO for reading, without waiting for its writer.
+#[cfg(unix)]
+fn receiver(path: &str) -> pipe::Receiver {
+    pipe::OpenOptions::new()
+        .open_receiver(path)
+        .expect("failed to open FIFO for reading")
+}
+
+/// Reads a FIFO to its end, which must come within the time limit of the relay.
+#[cfg(unix)]
+async fn read_all(mut fifo: pipe::Receiver) -> Vec<u8> {
+    let mut received: Vec<u8> = Vec::new();
+    timeout(RELAY_TIMEOUT, fifo.read_to_end(&mut received))
+        .await
+        .expect("the FIFO should reach its end")
+        .expect("failed to read FIFO");
+    received
+}
+
 #[tokio::test]
 async fn relay_reads_and_appends_to_files() {
     let directory: TempDir = TempDir::new().expect("failed to create temporary directory");
@@ -189,9 +241,10 @@ async fn relay_reads_and_appends_to_files() {
 #[tokio::test]
 async fn relay_shares_files_and_discards_lost_output() {
     let directory: TempDir = TempDir::new().expect("failed to create temporary directory");
-    let log: String = path_in(&directory, "log");
-    let endpoints: StdioEndpoints = open(paths(None, Some(&log), Some(&log))).await;
-    assert!(endpoints.stderr.is_none(), "the same path should name one endpoint");
+    let (log, log_alias): (String, String) =
+        (path_in(&directory, "log"), path_in(&directory, "./log"));
+    let endpoints: StdioEndpoints = open(paths(None, Some(&log), Some(&log_alias))).await;
+    assert!(endpoints.stderr.is_none(), "paths of the same file should share one endpoint");
     let (mut guest, relay) = FakeGuest::relay(endpoints);
 
     // Without an endpoint, the standard input is at its end at once.
@@ -306,4 +359,202 @@ async fn serve_new_relays_to_endpoints_instead_of_gateway() {
         .expect("failed to wait for VM");
     assert_eq!(exit.exit_code, -1, "VM without a kernel should fail");
     state.cleanup().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_waits_for_fifo_peers_and_outlives_readers() {
+    let directory: TempDir = TempDir::new().expect("failed to create temporary directory");
+    let fifos: [String; 3] = ["in", "out", "err"].map(|name| mkfifo(&directory, name));
+    // The other ends of the FIFOs open in any order, while the endpoints open, and none of them
+    // blocks: a reader opens at once, and a writer once its reader did.
+    let [output, error]: [pipe::Receiver; 2] = [receiver(&fifos[1]), receiver(&fifos[2])];
+    let input = timeout(RELAY_TIMEOUT, async {
+        loop {
+            match pipe::OpenOptions::new().open_sender(&fifos[0]) {
+                Err(failed) if failed.raw_os_error() == Some(::libc::ENXIO) => {
+                    sleep(OPEN_RETRY_INTERVAL).await;
+                },
+                opened => break opened.expect("failed to open stdin FIFO"),
+            }
+        }
+    });
+    let (endpoints, input) =
+        ::tokio::join!(open(paths(Some(&fifos[0]), Some(&fifos[1]), Some(&fifos[2]))), input);
+    let mut input: pipe::Sender = input.expect("the stdin FIFO should open for writing");
+    let (mut guest, relay) = FakeGuest::relay(endpoints);
+
+    input.write_all(b"input").await.expect("stdin write failed");
+    drop(input);
+    assert_eq!(guest.read_stdin().await, b"input", "the guest should read stdin to its end");
+
+    // Output that nobody reads waits for the next reader, even once the guest exited.
+    drop(output);
+    write(&guest.stdout, "kept").await;
+    let exited: JoinHandle<()> = ::tokio::spawn(guest.exit("err", relay));
+    let errors: JoinHandle<Vec<u8>> = ::tokio::spawn(read_all(error));
+    ::tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!exited.is_finished(), "the relay should wait for a reader to take the rest");
+    assert_eq!(read_all(receiver(&fifos[1])).await, b"kept", "a new reader gets the rest");
+    exited
+        .await
+        .expect("relay should stop once a reader took the rest");
+    assert_eq!(errors.await.expect("stderr reader failed"), b"err");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fifo_opens_give_up_without_permission_for_the_other_end() {
+    use ::std::os::unix::fs::PermissionsExt;
+    let directory: TempDir = TempDir::new().expect("failed to create temporary directory");
+    let fifo: String = mkfifo(&directory, "fifo");
+    // nanvixd may open the FIFO only for reading, as stdin, or only for writing, as stdout.
+    for (mode, named) in [
+        (0o400, paths(Some(&fifo), None, None)),
+        (0o200, paths(None, Some(&fifo), None)),
+    ] {
+        ::std::fs::set_permissions(&fifo, ::std::fs::Permissions::from_mode(mode))
+            .expect("failed to set FIFO permissions");
+        let opened: Result<StdioEndpoints> =
+            StdioEndpoints::open(named, Duration::from_millis(100)).await;
+        assert!(opened.is_err(), "FIFO without a peer should not open (mode={mode:o})");
+    }
+    // No read end is left open, even by an open whose request stops waiting for it, as once another
+    // endpoint failed, which interrupts it at once: a writer that does not wait finds no reader.
+    ::std::fs::set_permissions(&fifo, ::std::fs::Permissions::from_mode(0o600))
+        .expect("failed to set FIFO permissions");
+    let deadline: Instant = Instant::now() + RELAY_TIMEOUT;
+    let (pinned, _): (File, bool) = pin(&fifo, deadline).await.expect("failed to pin FIFO");
+    let mut reading = Box::pin(open_fifo_reader(pinned, deadline));
+    assert!(timeout(PENDING_TIME, &mut reading).await.is_err(), "the open should wait");
+    drop(reading);
+    ::tokio::time::sleep(PENDING_TIME).await;
+    let writer: ::std::io::Result<pipe::Sender> = pipe::OpenOptions::new().open_sender(&fifo);
+    let error: Option<i32> = writer.err().and_then(|error| error.raw_os_error());
+    assert_eq!(error, Some(::libc::ENXIO), "a read end of the FIFO is still open");
+
+    // nanvixd must be allowed to read a FIFO for stdout, even once its reader opened it, unless it
+    // runs as root, which may read it all the same.
+    let _reader: pipe::Receiver = pipe::OpenOptions::new()
+        .open_receiver(&fifo)
+        .expect("failed to open FIFO reader");
+    ::std::fs::set_permissions(&fifo, ::std::fs::Permissions::from_mode(0o200))
+        .expect("failed to set FIFO permissions");
+    let opened: Result<StdioEndpoints> =
+        StdioEndpoints::open(paths(None, Some(&fifo), None), RELAY_TIMEOUT).await;
+    let error: Option<io::ErrorKind> = opened
+        .err()
+        .and_then(|error| error.downcast_ref::<io::Error>().map(io::Error::kind));
+    // SAFETY: `geteuid()` has no preconditions.
+    let denied: bool = unsafe { ::libc::geteuid() } != 0;
+    assert_eq!(error, denied.then_some(io::ErrorKind::PermissionDenied), "write-only FIFO opened");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fifo_open_gives_up_with_interrupt_signal_blocked() {
+    let directory: TempDir = TempDir::new().expect("failed to create temporary directory");
+    let fifo: String = mkfifo(&directory, "fifo");
+    // SAFETY: an all-zero `sigset_t` is a valid value, which `sigemptyset()` then initializes.
+    let (mut blocked, mut previous): (::libc::sigset_t, ::libc::sigset_t) =
+        unsafe { (::std::mem::zeroed(), ::std::mem::zeroed()) };
+    // The thread that opens the FIFO inherits the mask of this one, as it starts it.
+    // SAFETY: `blocked` and `previous` are valid signal sets.
+    unsafe {
+        ::libc::sigemptyset(&mut blocked);
+        ::libc::sigaddset(&mut blocked, INTERRUPT_SIGNAL);
+        ::libc::pthread_sigmask(::libc::SIG_BLOCK, &blocked, &mut previous);
+    }
+    let named: StdioPaths<'_> = paths(Some(&fifo), None, None);
+    let opened = timeout(RELAY_TIMEOUT, StdioEndpoints::open(named, Duration::from_millis(100)));
+    let opened: Option<Result<StdioEndpoints>> = opened.await.ok();
+    // SAFETY: `previous` holds the mask of this thread before this test.
+    unsafe { ::libc::pthread_sigmask(::libc::SIG_SETMASK, &previous, ::std::ptr::null_mut()) };
+    let opened: Result<StdioEndpoints> = opened.expect("the open should give up at its deadline");
+    assert!(opened.is_err(), "FIFO without a writer should not open");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn relay_uses_named_pipes_and_drops_broken_ones() {
+    let names: [String; 3] = ["in", "out", "err"]
+        .map(|name| format!(r"\\.\pipe\nanvix-http-stdio-{}-{name}", ::std::process::id()));
+    let mut servers: Vec<NamedPipeServer> = names.iter().map(|name| pipe_server(name)).collect();
+    let endpoints: StdioEndpoints =
+        open(paths(Some(&names[0]), Some(&names[1]), Some(&names[2]))).await;
+    for server in &servers {
+        server.connect().await.expect("client should be connected");
+    }
+    let mut error: NamedPipeServer = servers.pop().expect("no stderr pipe");
+    let mut output: NamedPipeServer = servers.pop().expect("no stdout pipe");
+    let mut input: NamedPipeServer = servers.pop().expect("no stdin pipe");
+    let (mut guest, relay) = FakeGuest::relay(endpoints);
+
+    input.write_all(b"input").await.expect("stdin write failed");
+    drop(input);
+    assert_eq!(guest.read_stdin().await, b"input", "the guest should read stdin to its end");
+
+    write(&guest.stdout, "out").await;
+    let mut received: [u8; 3] = [0u8; 3];
+    output
+        .read_exact(&mut received)
+        .await
+        .expect("failed to read stdout pipe");
+    assert_eq!(&received, b"out");
+    // Once the server of stdout goes away, the output of stdout is discarded, and stderr goes on.
+    drop(output);
+    for data in ["lost", "lost"] {
+        write(&guest.stdout, data).await;
+    }
+    guest.exit("err", relay).await;
+    let mut received: Vec<u8> = Vec::new();
+    error
+        .read_to_end(&mut received)
+        .await
+        .expect("failed to read stderr pipe");
+    assert_eq!(received, b"err", "stderr should get its output, and then EOF");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn named_pipe_spelled_twice_opens_once() {
+    let name: String = format!(r"\\.\pipe\nanvix-http-stdio-{}-shared-ä", ::std::process::id());
+    let alias: String = format!(r"\\?\PIPE\NANVIX-HTTP-STDIO-{}-SHARED-Ä", ::std::process::id());
+    // The named pipe has a single instance, which a second client would wait for in vain.
+    let _server: NamedPipeServer = pipe_server(&name);
+    let endpoints: StdioEndpoints =
+        StdioEndpoints::open(paths(None, Some(&name), Some(&alias)), Duration::from_secs(1))
+            .await
+            .expect("the named pipe should open once");
+    assert!(endpoints.stderr.is_none(), "two spellings of a named pipe should share one endpoint");
+    assert!(!endpoints.separates_stderr(), "stdout and stderr should go to the same endpoint");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn relay_cancels_named_pipe_write_once_stopped() {
+    const SIZE: usize = 1 << 20;
+    let name: String = format!(r"\\.\pipe\nanvix-http-stdio-{}-stalled", ::std::process::id());
+    let mut server: NamedPipeServer = pipe_server(&name);
+    let endpoints: StdioEndpoints = open(paths(None, Some(&name), None)).await;
+    server.connect().await.expect("client should be connected");
+    let (guest, relay) = FakeGuest::relay(endpoints);
+
+    // A write that the server does not read waits, until the relay stops, which cancels it.
+    write(&guest.stdout, vec![0u8; SIZE]).await;
+    let mut first: [u8; 1] = [0u8; 1];
+    server
+        .read_exact(&mut first)
+        .await
+        .expect("the write should start");
+    relay.stop.send_replace(true);
+    relay.join().await;
+    // The pipe is closed by then: the server reads what the pipe holds, and then EOF.
+    let mut received: Vec<u8> = Vec::new();
+    timeout(RELAY_TIMEOUT, server.read_to_end(&mut received))
+        .await
+        .expect("the pipe should be closed")
+        .expect("failed to read the pipe");
+    assert!(received.len() + 1 < SIZE, "the rest of the write should be dropped");
+    drop(guest);
 }
