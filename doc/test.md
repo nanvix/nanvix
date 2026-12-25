@@ -216,6 +216,12 @@ records the restart of an interrupted call with the deadline that the restart ke
 restart that `sigreturn()` arms gives its deadline only to the call that it restarts, once. The
 rendezvous tests check that a restarted timed push or pull keeps its deadline, and only probes for
 its counterpart once that deadline passed.
+The `test-rust-kernel`, `test-rust-fork-kcall`, `test-rust-fork-guestfs` and `test-rust-fork-hostfs`
+programs run their modules in order and stop at the first one that fails. Each exits with status 210
+once every module passed, a status that no error code, signal or failure of the kernel produces, so
+that a failing module cannot pass for success. A module that fails makes the program log its name
+and error, and exit with a status of its own: 211 for the first module, 212 for the second one, and
+so on.
 The `test-rust-kernel` signal-checkpoint tests verify caught-signal delivery alongside successful
 kernel calls, nested handlers, pending and ignored signals, unsigned kernel-call results, and
 independent per-thread epochs without requiring user-space TLS. They also verify that atomically

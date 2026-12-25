@@ -1,7 +1,7 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-use ::sys::error::Error;
+use crate::Module;
 
 //==================================================================================================
 // Modules
@@ -12,13 +12,12 @@ mod fork;
 mod peer_exit;
 
 //==================================================================================================
-// Standalone Functions
+// Constants
 //==================================================================================================
 
-/// Runs every `fork()` test.
-pub fn run_all() -> Result<(), Error> {
-    fork::run()?;
-    bulk_unaligned::run()?;
-    peer_exit::run()?;
-    Ok(())
-}
+/// The `fork()` test modules, in the order in which they run.
+pub const MODULES: &[Module] = &[
+    ("fork", fork::run),
+    ("bulk_unaligned", bulk_unaligned::run),
+    ("peer_exit", peer_exit::run),
+];

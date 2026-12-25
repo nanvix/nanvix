@@ -37,13 +37,15 @@ iterations = 2
 # HTTP Executor Tests (Non-Interactive Mode)
 #===================================================================================================
 
+# The kernel-interface test exits with 210 once all of its modules passed, a status that no failure
+# produces.
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "http"
 program = "./bin/test-rust-kernel.initrd"
 extra_nanvixd_args = "-ramfs ./bin/test-kernel-ramfs.img"
 expect_empty_output = true
-expected_exit_code = 13
+expected_exit_code = 210
 
 # The kernel-interface test also runs as a bare ELF, without procd.
 [[tests]]
@@ -52,7 +54,7 @@ executor = "http"
 program = "./bin/test-rust-kernel.elf"
 extra_nanvixd_args = "-ramfs ./bin/test-kernel-ramfs.img"
 expect_empty_output = true
-expected_exit_code = 13
+expected_exit_code = 210
 
 [[tests]]
 build_modes = ["debug", "release"]
@@ -125,12 +127,13 @@ program = "./bin/test-rust-dlfcn.initrd"
 extra_nanvixd_args = "-ramfs ./bin/standalone-rootfs.img"
 expected_output = "ok"
 
+# The fork tests exit with 210 once all of their modules passed, as the kernel-interface test does.
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "http"
 program = "./bin/test-rust-fork-kcall.initrd"
 expect_empty_output = true
-expected_exit_code = 13
+expected_exit_code = 210
 
 [[tests]]
 build_modes = ["debug", "release"]
@@ -138,7 +141,7 @@ executor = "http"
 program = "./bin/test-rust-fork-guestfs.initrd"
 extra_nanvixd_args = "-ramfs ./bin/test-rust-fork-guestfs.img"
 expect_empty_output = true
-expected_exit_code = 13
+expected_exit_code = 210
 
 [[tests]]
 build_modes = ["debug", "release"]
@@ -305,13 +308,15 @@ expected_exit_code = 137
 # Terminal Executor Tests (Interactive Mode)
 #===================================================================================================
 
+# The kernel-interface test exits with 210 once all of its modules passed, a status that no failure
+# produces.
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
 program = "./bin/test-rust-kernel.initrd"
 extra_nanvixd_args = "-ramfs ./bin/test-kernel-ramfs.img"
 expect_empty_output = true
-expected_exit_code = 13
+expected_exit_code = 210
 
 # The kernel-interface test also runs as a bare ELF, without procd.
 [[tests]]
@@ -320,7 +325,7 @@ executor = "terminal"
 program = "./bin/test-rust-kernel.elf"
 extra_nanvixd_args = "-ramfs ./bin/test-kernel-ramfs.img"
 expect_empty_output = true
-expected_exit_code = 13
+expected_exit_code = 210
 
 [[tests]]
 build_modes = ["debug", "release"]
@@ -393,12 +398,13 @@ program = "./bin/test-rust-dlfcn.initrd"
 extra_nanvixd_args = "-ramfs ./bin/standalone-rootfs.img"
 expected_output = "ok"
 
+# The fork tests exit with 210 once all of their modules passed, as the kernel-interface test does.
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
 program = "./bin/test-rust-fork-kcall.initrd"
 expect_empty_output = true
-expected_exit_code = 13
+expected_exit_code = 210
 
 [[tests]]
 build_modes = ["debug", "release"]
@@ -406,7 +412,7 @@ executor = "terminal"
 program = "./bin/test-rust-fork-guestfs.initrd"
 extra_nanvixd_args = "-ramfs ./bin/test-rust-fork-guestfs.img"
 expect_empty_output = true
-expected_exit_code = 13
+expected_exit_code = 210
 
 [[tests]]
 build_modes = ["debug", "release"]
@@ -507,13 +513,14 @@ expected_output = "ok"
 expected_exit_code = 0
 runs_on = ["microvm"]
 
+# Like the other fork tests, this one exits with 210 once all of its modules passed.
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
 program = "./bin/test-rust-fork-hostfs.initrd"
 extra_nanvixd_args = "-ramfs ./bin/standalone-rootfs.img -mount ./bin/test-fork-hostfs-data"
 expect_empty_output = true
-expected_exit_code = 13
+expected_exit_code = 210
 runs_on = ["microvm"]
 
 [[tests]]

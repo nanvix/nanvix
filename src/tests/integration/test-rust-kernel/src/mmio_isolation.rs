@@ -418,14 +418,7 @@ fn test_child_cannot_access_region() -> Result<(), Error> {
 pub fn run() -> Result<(), Error> {
     ::syslog::info!("test-kernel: mmio_isolation: starting MMIO isolation tests");
 
-    // The test program reports success with `EACCES`, so report this error as another one.
-    test_child_cannot_access_region().map_err(|error: Error| {
-        if error.code == ErrorCode::PermissionDenied {
-            Error::new(ErrorCode::OperationNotPermitted, error.reason)
-        } else {
-            error
-        }
-    })?;
+    test_child_cannot_access_region()?;
     ::syslog::info!("test-kernel: mmio_isolation: PASS - child_cannot_access_region");
 
     Ok(())

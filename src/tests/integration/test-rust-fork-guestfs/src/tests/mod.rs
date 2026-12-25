@@ -1,7 +1,7 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-use ::sys::error::Error;
+use crate::Module;
 
 //==================================================================================================
 // Modules
@@ -10,11 +10,8 @@ use ::sys::error::Error;
 mod fork_fds;
 
 //==================================================================================================
-// Standalone Functions
+// Constants
 //==================================================================================================
 
-/// Runs every file-descriptor duplication test.
-pub fn run_all() -> Result<(), Error> {
-    fork_fds::run()?;
-    Ok(())
-}
+/// The file-descriptor duplication test modules, in the order in which they run.
+pub const MODULES: &[Module] = &[("fork_fds", fork_fds::run)];
