@@ -205,12 +205,12 @@ fn file_len_follows_writes() {
     file.write(b" world").expect("write should succeed");
     assert_eq!(file.len().expect("len should succeed"), 11, "append should grow the file");
 
-    file.seek(::fatfs::SeekFrom::Start(0))
+    file.seek(crate::SeekFrom::Start(0))
         .expect("seek should succeed");
     file.write(b"J").expect("write should succeed");
     assert_eq!(file.len().expect("len should succeed"), 11, "overwrite should keep the size");
 
-    file.seek(::fatfs::SeekFrom::Start(0))
+    file.seek(crate::SeekFrom::Start(0))
         .expect("seek should succeed");
     let mut buf: [u8; 64] = [0u8; 64];
     let n: usize = file.read(&mut buf).expect("read should succeed");
@@ -246,12 +246,12 @@ fn file_len_follows_truncation() {
     file.write(b"hello world").expect("write should succeed");
     assert_eq!(file.len().expect("len should succeed"), 11, "write should grow the file");
 
-    file.seek(::fatfs::SeekFrom::Start(5))
+    file.seek(crate::SeekFrom::Start(5))
         .expect("seek should succeed");
     file.truncate().expect("truncate should succeed");
     assert_eq!(file.len().expect("len should succeed"), 5, "truncate should shrink the file");
 
-    file.seek(::fatfs::SeekFrom::Start(0))
+    file.seek(crate::SeekFrom::Start(0))
         .expect("seek should succeed");
     file.truncate().expect("truncate should succeed");
     assert_eq!(file.len().expect("len should succeed"), 0, "truncate should empty the file");
@@ -441,7 +441,7 @@ fn truncation_visible_to_new_handles() {
     let expectations: [(u64, &[u8]); 2] = [(5, b"hello"), (0, b"")];
     for (position, expected) in expectations {
         writer
-            .seek(::fatfs::SeekFrom::Start(position))
+            .seek(crate::SeekFrom::Start(position))
             .expect("seek should succeed");
         writer.truncate().expect("truncate should succeed");
         let mut reader: FatFile<'_> = fat
@@ -529,6 +529,17 @@ fn stat_nonexistent() {
     assert_eq!(result.unwrap_err(), Fat32Error::NotFound);
 }
 
+/// Tests that a path through a file names no directory.
+#[test]
+fn paths_through_files_fail() {
+    let fat: FatHandle = FatHandle::new();
+    fat.create_new(&test_path("file.txt"), false, true)
+        .expect("create should succeed");
+    let stat: Result<FatStat, Fat32Error> = fat.stat(&test_path("file.txt/child"));
+    assert_eq!(stat.unwrap_err(), Fat32Error::NotADirectory);
+    let listing: Result<Vec<FatDirEntry>, Fat32Error> = fat.read_dir(&test_path("file.txt"));
+    assert_eq!(listing.unwrap_err(), Fat32Error::NotADirectory);
+}
 /// Tests lookup through a long file name's short alias.
 #[test]
 fn stat_short_name_alias() {
@@ -1149,7 +1160,7 @@ fn epoch_advances_on_handle_changes() {
     assert_advances_epoch(&fat, "write()", || {
         file.write(b"hello world").expect("write should succeed");
     });
-    file.seek(::fatfs::SeekFrom::Start(5))
+    file.seek(crate::SeekFrom::Start(5))
         .expect("seek should succeed");
     assert_advances_epoch(&fat, "truncate()", || {
         file.truncate().expect("truncate should succeed");

@@ -71,7 +71,7 @@ impl TimeProvider for NanvixTimeProvider {
 ///
 /// Falls back to the FAT epoch when no clock is available.
 #[cfg(not(feature = "std"))]
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     let mut now: SystemTime = SystemTime::default();
     match __kcall_gettime(&mut now) {
         Ok(()) => now.seconds() as i64,
@@ -81,7 +81,7 @@ fn now_secs() -> i64 {
 
 /// Host test builds have no kernel clock; use the FAT epoch.
 #[cfg(feature = "std")]
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     FAT_EPOCH_SECS
 }
 
@@ -113,42 +113,6 @@ pub(crate) fn unix_to_datetime(secs: i64) -> DateTime {
     DateTime::new(Date::new(year as u16, month as u16, day as u16), Time::new(hour, min, sec, 0))
 }
 
-/// Converts a FAT `DateTime` back to Unix seconds.
-pub(crate) fn datetime_to_unix(dt: DateTime) -> i64 {
-    if !is_valid_date(dt.date) || dt.time.hour > 23 || dt.time.min > 59 || dt.time.sec > 59 {
-        return FAT_EPOCH_SECS;
-    }
-
-    let days: i64 =
-        days_from_civil(i64::from(dt.date.year), i64::from(dt.date.month), i64::from(dt.date.day));
-    days * SECS_PER_DAY
-        + i64::from(dt.time.hour) * 3600
-        + i64::from(dt.time.min) * 60
-        + i64::from(dt.time.sec)
-}
-
-/// Converts a FAT `Date` (no time part) to Unix seconds at midnight.
-pub(crate) fn date_to_unix(date: Date) -> i64 {
-    if !is_valid_date(date) {
-        return FAT_EPOCH_SECS;
-    }
-
-    days_from_civil(i64::from(date.year), i64::from(date.month), i64::from(date.day)) * SECS_PER_DAY
-}
-
-/// Returns whether a decoded FAT date has valid fields.
-fn is_valid_date(date: Date) -> bool {
-    let year: i64 = i64::from(date.year);
-    let max_day: u16 = match date.month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        _ => 0,
-    };
-    (MIN_FAT_YEAR..=MAX_FAT_YEAR).contains(&year) && date.day > 0 && date.day <= max_day
-}
-
 /// Civil (year, month, day) from days since the Unix epoch.
 ///
 /// Howard Hinnant, <http://howardhinnant.github.io/date_algorithms.html>.
@@ -163,18 +127,6 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let day: i64 = doy - (153 * mp + 2) / 5 + 1;
     let month: i64 = if mp < 10 { mp + 3 } else { mp - 9 };
     (year + i64::from(month <= 2), month, day)
-}
-
-/// Days since the Unix epoch from a civil (year, month, day).
-///
-/// Howard Hinnant, <http://howardhinnant.github.io/date_algorithms.html>.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year: i64 = year - i64::from(month <= 2);
-    let era: i64 = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe: i64 = year - era * 400;
-    let doy: i64 = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 //==================================================================================================

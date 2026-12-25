@@ -6,6 +6,7 @@ use crate::{
     fat::{
         Fat,
         RawMemoryStorage,
+        MAX_FILE_SIZE,
     },
     FatResolvedPath,
 };
@@ -218,6 +219,11 @@ fn seek_out_of_bounds() {
         file.seek(SeekFrom::Current(-1)).unwrap_err(),
         Fat32Error::InvalidPath,
         "seeking before the start should fail"
+    );
+    assert_eq!(
+        file.seek(SeekFrom::Start(MAX_FILE_SIZE + 1)).unwrap_err(),
+        Fat32Error::InvalidPath,
+        "seeking past the largest size of a file should fail"
     );
 }
 

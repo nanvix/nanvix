@@ -191,7 +191,7 @@ impl File {
     ///   negative for `SEEK_SET`.
     /// - [`Fat32Error::IoError`] if seeking to an invalid position.
     pub fn seek(&mut self, whence: i32, offset: i64) -> Result<u64, Fat32Error> {
-        let pos: ::fatfs::SeekFrom = seek_from(whence, offset)?;
+        let pos: ::fat32::SeekFrom = seek_from(whence, offset)?;
         state::with_storage_lock(|| self.inner.seek(pos))
     }
 
@@ -243,8 +243,8 @@ impl File {
                 return Err(Fat32Error::PermissionDenied);
             }
 
-            let file_size: u64 = self.inner.seek(::fatfs::SeekFrom::End(0))?;
-            self.inner.seek(::fatfs::SeekFrom::Start(0))?;
+            let file_size: u64 = self.inner.seek(::fat32::SeekFrom::End(0))?;
+            self.inner.seek(::fat32::SeekFrom::Start(0))?;
 
             let buf_size: usize =
                 usize::try_from(file_size).map_err(|_| Fat32Error::OutOfMemory)?;
@@ -343,7 +343,7 @@ impl ReadOnlyFile {
     ///   file.
     /// - [`Fat32Error::IoError`] if seeking fails.
     pub fn seek(&mut self, whence: i32, offset: i64) -> Result<u64, Fat32Error> {
-        let pos: ::fatfs::SeekFrom = seek_from(whence, offset)?;
+        let pos: ::fat32::SeekFrom = seek_from(whence, offset)?;
         state::with_storage_lock(|| self.inner.seek(pos))
     }
 
@@ -390,16 +390,16 @@ impl Drop for ReadOnlyFile {
 /// # Errors
 ///
 /// - [`Fat32Error::InvalidArgument`] if `whence` is invalid or offset is negative for `SEEK_SET`.
-fn seek_from(whence: i32, offset: i64) -> Result<::fatfs::SeekFrom, Fat32Error> {
+fn seek_from(whence: i32, offset: i64) -> Result<::fat32::SeekFrom, Fat32Error> {
     match whence {
         file_seek::SEEK_SET => {
             if offset < 0 {
                 return Err(Fat32Error::InvalidArgument);
             }
-            Ok(::fatfs::SeekFrom::Start(offset as u64))
+            Ok(::fat32::SeekFrom::Start(offset as u64))
         },
-        file_seek::SEEK_CUR => Ok(::fatfs::SeekFrom::Current(offset)),
-        file_seek::SEEK_END => Ok(::fatfs::SeekFrom::End(offset)),
+        file_seek::SEEK_CUR => Ok(::fat32::SeekFrom::Current(offset)),
+        file_seek::SEEK_END => Ok(::fat32::SeekFrom::End(offset)),
         _ => Err(Fat32Error::InvalidArgument),
     }
 }

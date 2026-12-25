@@ -16,26 +16,28 @@ use crate::{
             FatFile,
             IntoFileInner,
         },
+        image::Image,
         name::is_entry_name,
+        node::NodeIndex,
         readonly_file::ReadOnlyFatFile,
-        storage::{
-            RawMemoryStorage,
-            ReadOnlyMemoryStorage,
-        },
+        storage::RawMemoryStorage,
         time::{
-            date_to_unix,
-            datetime_to_unix,
             is_fat_timestamp,
+            now_secs,
             unix_to_datetime,
             NanvixTimeProvider,
-            FAT_EPOCH_SECS,
         },
+        tree::{
+            Listing,
+            NodeStat,
+            Tree,
+        },
+        volume::Volume,
         InternalFatFs,
-        ReadOnlyInternalFatFile,
-        ReadOnlyInternalFatFs,
     },
     FatResolvedPath,
 };
+use ::alloc::boxed::Box;
 use ::core::fmt;
 use ::fatfs::Write;
 
@@ -47,19 +49,17 @@ use ::fatfs::Write;
 enum FatInner {
     /// Read-write filesystem backed by [`RawMemoryStorage`].
     ReadWrite(InternalFatFs),
-    /// Read-only filesystem backed by [`ReadOnlyMemoryStorage`].
-    ReadOnly(ReadOnlyInternalFatFs),
+    /// Read-only filesystem, which the native FAT implementation reads in place.
+    ReadOnly(Box<Tree>),
 }
 
-/// Dispatches a closure over the inner filesystem, regardless of storage variant.
-///
-/// Both arms expand the same body textually. Each expansion is type-checked
-/// independently against the corresponding `fatfs::FileSystem<IO, …>` type.
-macro_rules! dispatch_fs {
+/// Runs a closure on the `fatfs::FileSystem` of a read-write filesystem, or returns
+/// [`Fat32Error::ReadOnly`] from the calling function on a read-only filesystem.
+macro_rules! read_write {
     ($self:expr, |$fs:ident| $body:expr) => {
         match &$self.inner {
             FatInner::ReadWrite($fs) => $body,
-            FatInner::ReadOnly($fs) => $body,
+            FatInner::ReadOnly(_) => return Err(Fat32Error::ReadOnly),
         }
     };
 }
@@ -70,9 +70,11 @@ macro_rules! dispatch_fs {
 
 /// High-level FAT filesystem wrapper.
 ///
-/// Wraps a `fatfs::FileSystem` over either [`RawMemoryStorage`] (read-write) or
-/// [`ReadOnlyMemoryStorage`] (read-only) and provides a clean API that returns
-/// [`Fat32Error`] instead of fatfs error types.
+/// Wraps a `fatfs::FileSystem` over [`RawMemoryStorage`] (read-write), or reads a read-only image in
+/// place with the native FAT implementation, and provides a clean API that returns [`Fat32Error`]
+/// instead of fatfs error types. The native FAT implementation also answers the queries of a
+/// read-write filesystem: metadata, listings, canonical paths and the data that can be read in
+/// place.
 ///
 /// # Description
 ///
@@ -81,8 +83,10 @@ macro_rules! dispatch_fs {
 pub struct Fat {
     /// The underlying fatfs FileSystem.
     inner: FatInner,
-    /// Base pointer to the FAT image in memory (for zero-copy file access).
+    /// Base pointer to the FAT image in memory.
     base_ptr: *const u8,
+    /// Size of the FAT image in bytes.
+    size: usize,
     /// Modification epoch, shared with the files opened from this filesystem.
     epoch: Epoch,
 }
@@ -143,15 +147,15 @@ impl Fat {
         Ok(Self {
             inner: FatInner::ReadWrite(fs),
             base_ptr: ptr as *const u8,
+            size,
             epoch: Epoch::new(),
         })
     }
 
     /// Opens an existing FAT filesystem from a read-only memory region.
     ///
-    /// Uses [`ReadOnlyMemoryStorage`] with an immutable `*const u8` pointer,
-    /// preventing mutation of the underlying memory. Write operations through
-    /// the returned [`Fat`] will fail at runtime.
+    /// The native FAT implementation reads the image in place, and never writes to it. Write
+    /// operations through the returned [`Fat`] will fail at runtime.
     ///
     /// # Parameters
     ///
@@ -175,14 +179,14 @@ impl Fat {
     /// The caller must also ensure that nothing modifies the memory region for the lifetime of
     /// this [`Fat`], because [`Fat::epoch()`] never changes for a read-only filesystem.
     pub unsafe fn from_memory_readonly(ptr: *const u8, size: usize) -> Result<Self, Fat32Error> {
-        // SAFETY: Caller guarantees memory region validity.
-        let storage: ReadOnlyMemoryStorage = unsafe { ReadOnlyMemoryStorage::new(ptr, size)? };
-        let options = ::fatfs::FsOptions::new().time_provider(NanvixTimeProvider);
-        let fs: ReadOnlyInternalFatFs =
-            ::fatfs::FileSystem::new(storage, options).map_err(map_fatfs_error)?;
+        // SAFETY: Caller guarantees memory region validity, and a read-only image never writes to
+        // the region, so the pointer need not allow writes.
+        let image: Image = unsafe { Image::new(ptr.cast_mut(), size, false)? };
+        let tree: Tree = Tree::new(Volume::new(image)?, now_secs);
         Ok(Self {
-            inner: FatInner::ReadOnly(fs),
+            inner: FatInner::ReadOnly(Box::new(tree)),
             base_ptr: ptr,
+            size,
             epoch: Epoch::new(),
         })
     }
@@ -229,7 +233,15 @@ impl Fat {
     ///
     /// - [`Fat32Error::IoError`] if the allocation table cannot be read.
     pub fn stats(&self) -> Result<FatStats, Fat32Error> {
-        dispatch_fs!(self, |fs| {
+        if let FatInner::ReadOnly(tree) = &self.inner {
+            let volume: &Volume = tree.volume();
+            return Ok(FatStats {
+                cluster_size: volume.boot().cluster_size(),
+                total_clusters: volume.boot().cluster_count(),
+                free_clusters: volume.free_clusters()?,
+            });
+        }
+        read_write!(self, |fs| {
             let stats: ::fatfs::FileSystemStats = fs.stats().map_err(map_fatfs_error)?;
             Ok(FatStats {
                 cluster_size: stats.cluster_size(),
@@ -270,7 +282,11 @@ impl Fat {
         if self.is_readonly() && (write || create || truncate) {
             return Err(Fat32Error::ReadOnly);
         }
-        dispatch_fs!(self, |fs| {
+        if let FatInner::ReadOnly(tree) = &self.inner {
+            let file: ReadOnlyFatFile<'_> = ReadOnlyFatFile::new(tree, file_node(tree, path)?);
+            return Ok(FatFile::new(file.into_file_inner(), read, write, &self.epoch));
+        }
+        read_write!(self, |fs| {
             let root = fs.root_dir();
 
             // fatfs writes the directory entry of a file back only when the file is flushed or
@@ -329,12 +345,8 @@ impl Fat {
     /// - [`Fat32Error::InvalidPath`] if the path refers to a directory.
     pub fn open_readonly(&self, path: &FatResolvedPath) -> Result<ReadOnlyFatFile<'_>, Fat32Error> {
         match &self.inner {
-            FatInner::ReadOnly(fs) => {
-                let file: ReadOnlyInternalFatFile<'_> = fs
-                    .root_dir()
-                    .open_file(path.as_str())
-                    .map_err(map_fatfs_error)?;
-                Ok(ReadOnlyFatFile::new(file))
+            FatInner::ReadOnly(tree) => {
+                Ok(ReadOnlyFatFile::new(tree, file_node(tree, path.as_str())?))
             },
             FatInner::ReadWrite(_) => Err(Fat32Error::NotSupported),
         }
@@ -368,7 +380,7 @@ impl Fat {
         if self.is_readonly() {
             return Err(Fat32Error::ReadOnly);
         }
-        dispatch_fs!(self, |fs| {
+        read_write!(self, |fs| {
             let root = fs.root_dir();
 
             // fatfs::Dir::create_file does NOT fail if file exists - it opens it.
@@ -418,7 +430,7 @@ impl Fat {
         if self.is_readonly() {
             return Err(Fat32Error::ReadOnly);
         }
-        dispatch_fs!(self, |fs| {
+        read_write!(self, |fs| {
             let root = fs.root_dir();
             let mut file = match root.open_file(path) {
                 Ok(file) => file,
@@ -452,59 +464,17 @@ impl Fat {
     /// # Errors
     ///
     /// - [`Fat32Error::NotFound`] if path doesn't exist.
+    /// - [`Fat32Error::NotADirectory`] if a component of the path other than the last is a file.
     pub fn stat(&self, path: &FatResolvedPath) -> Result<FatStat, Fat32Error> {
-        let path: &str = path.as_str();
-        dispatch_fs!(self, |fs| {
-            let root = fs.root_dir();
-
-            // POSIX pathname resolution requires a trailing slash to name a directory.
-            // https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap04.html#tag_04_16
-            let requires_dir: bool = path.ends_with('/');
-            let path: &str = path.trim_end_matches('/');
-
-            // Mount root has no directory entry; report FAT-epoch times.
-            if path.is_empty() || path == "." {
-                return Ok(FatStat {
-                    size: 0,
-                    is_dir: true,
-                    atime: FAT_EPOCH_SECS,
-                    mtime: FAT_EPOCH_SECS,
-                    ctime: FAT_EPOCH_SECS,
-                });
-            }
-
-            // Timestamps live on the directory entry, so scan the parent.
-            let (parent, name) = match path.rsplit_once('/') {
-                Some((parent, name)) => (parent, name),
-                None => ("", path),
-            };
-            let dir = if parent.is_empty() {
-                root
-            } else {
-                root.open_dir(parent).map_err(map_fatfs_error)?
-            };
-
-            for entry in dir.iter() {
-                let entry = entry.map_err(map_fatfs_error)?;
-                if !entry.file_name().eq_ignore_ascii_case(name)
-                    && !entry.short_file_name().eq_ignore_ascii_case(name)
-                {
-                    continue;
-                }
-                let is_dir: bool = entry.is_dir();
-                if requires_dir && !is_dir {
-                    return Err(Fat32Error::NotADirectory);
-                }
-                return Ok(FatStat {
-                    size: if is_dir { 0 } else { entry.len() },
-                    is_dir,
-                    atime: date_to_unix(entry.accessed()),
-                    mtime: datetime_to_unix(entry.modified()),
-                    ctime: datetime_to_unix(entry.created()),
-                });
-            }
-
-            Err(Fat32Error::NotFound)
+        self.with_tree(|tree: &Tree| {
+            let stat: NodeStat = tree.stat(tree.lookup(path.as_str())?)?;
+            Ok(FatStat {
+                size: stat.size,
+                is_dir: stat.is_dir,
+                atime: stat.accessed,
+                mtime: stat.modified,
+                ctime: stat.created,
+            })
         })
     }
 
@@ -526,30 +496,8 @@ impl Fat {
     /// The canonical path, relative to the FAT root.
     pub fn canonical_path(&self, path: &FatResolvedPath) -> alloc::string::String {
         let path: &str = path.as_str();
-        dispatch_fs!(self, |fs| {
-            let mut canonical: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
-            let mut components = path.split('/').filter(|component| !component.is_empty());
-            let mut dir = Some(fs.root_dir());
-            for component in components.by_ref() {
-                // Look the entry up as fatfs does: the first one that the name names.
-                let entry = dir.take().and_then(|dir| {
-                    dir.iter().filter_map(Result::ok).find(|entry| {
-                        let long: Option<&[u16]> = entry.long_file_name_as_ucs2_units();
-                        names_entry(long, entry.short_file_name_as_bytes(), component)
-                    })
-                });
-                let Some(entry) = entry else {
-                    canonical.push(alloc::string::String::from(component));
-                    break;
-                };
-                canonical.push(entry.file_name());
-                if entry.is_dir() {
-                    dir = Some(entry.to_dir());
-                }
-            }
-            canonical.extend(components.map(alloc::string::String::from));
-            canonical.join("/")
-        })
+        self.with_tree(|tree: &Tree| Ok(tree.canonical_path(path)))
+            .unwrap_or_else(|_| alloc::string::String::from(path))
     }
 
     /// Returns a pointer and size for zero-copy access to a file's data.
@@ -563,36 +511,9 @@ impl Fat {
     ///
     /// - `path`: Path relative to the FAT root.
     pub fn file_raw_region(&self, path: &FatResolvedPath) -> Option<(*const u8, usize)> {
-        let path: &str = path.as_str();
-        dispatch_fs!(self, |fs| {
-            let root = fs.root_dir();
-            let mut file = root.open_file(path).ok()?;
-
-            let mut first_offset: Option<u64> = None;
-            let mut total_size: usize = 0;
-            let mut next_expected: u64 = 0;
-
-            for (i, extent_result) in file.extents().enumerate() {
-                let extent: ::fatfs::Extent = extent_result.ok()?;
-                if i == 0 {
-                    first_offset = Some(extent.offset);
-                } else if extent.offset != next_expected {
-                    return None; // Not contiguous.
-                }
-                next_expected = extent.offset + extent.size as u64;
-                total_size += extent.size as usize;
-            }
-
-            let offset: u64 = first_offset?;
-            if total_size == 0 {
-                return None;
-            }
-
-            // SAFETY: base_ptr is valid for the lifetime of the Fat instance,
-            // and offset + total_size is within the FAT image bounds.
-            let data_ptr: *const u8 = unsafe { self.base_ptr.add(offset as usize) };
-            Some((data_ptr, total_size))
-        })
+        self.with_tree(|tree: &Tree| tree.raw_region(tree.lookup(path.as_str())?))
+            .ok()
+            .flatten()
     }
 
     /// Reads directory contents.
@@ -608,39 +529,21 @@ impl Fat {
     /// # Errors
     ///
     /// - [`Fat32Error::NotFound`] if directory doesn't exist.
-    /// - [`Fat32Error::IoError`] if path is a file.
+    /// - [`Fat32Error::NotADirectory`] if path is a file.
     pub fn read_dir(
         &self,
         path: &FatResolvedPath,
     ) -> Result<alloc::vec::Vec<FatDirEntry>, Fat32Error> {
-        let path: &str = path.as_str();
-        dispatch_fs!(self, |fs| {
-            let root = fs.root_dir();
-
-            let dir = if path.is_empty() || path == "/" || path == "." {
-                root
-            } else {
-                root.open_dir(path).map_err(map_fatfs_error)?
-            };
-
-            let mut entries: alloc::vec::Vec<FatDirEntry> = alloc::vec::Vec::new();
-            for entry in dir.iter() {
-                let entry = entry.map_err(map_fatfs_error)?;
-                let name: alloc::string::String = entry.file_name();
-
-                if name == "." || name == ".." {
-                    continue;
-                }
-
-                entries.push(FatDirEntry {
-                    name,
-                    is_dir: entry.is_dir(),
-                    size: entry.len(),
-                });
-            }
-
-            Ok(entries)
-        })
+        let listings: alloc::vec::Vec<Listing> =
+            self.with_tree(|tree: &Tree| tree.read_dir(tree.lookup(path.as_str())?))?;
+        Ok(listings
+            .into_iter()
+            .map(|listing: Listing| FatDirEntry {
+                name: listing.name,
+                is_dir: listing.stat.is_dir,
+                size: listing.stat.size,
+            })
+            .collect())
     }
 
     /// Returns `true` if any proper ancestor of `path` exists but is not a
@@ -665,6 +568,31 @@ impl Fat {
             end = slash;
         }
         false
+    }
+
+    /// Calls a function with the files and directories of this filesystem.
+    ///
+    /// A read-only filesystem keeps them. A read-write filesystem, which rust-fatfs modifies, has them
+    /// read afresh for each call, so that no node keeps an entry that rust-fatfs has changed since.
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::IoError`] if the FAT image is invalid or corrupted.
+    /// - Any error that `f` returns.
+    fn with_tree<T>(
+        &self,
+        f: impl FnOnce(&Tree) -> Result<T, Fat32Error>,
+    ) -> Result<T, Fat32Error> {
+        match &self.inner {
+            FatInner::ReadOnly(tree) => f(tree),
+            FatInner::ReadWrite(_) => {
+                // SAFETY: The image is valid for the lifetime of this filesystem, see
+                // `from_memory()`, and the tree only reads it, while rust-fatfs is not running.
+                let image: Image =
+                    unsafe { Image::new(self.base_ptr.cast_mut(), self.size, false)? };
+                f(&Tree::new(Volume::new(image)?, now_secs))
+            },
+        }
     }
 
     /// Checks that fatfs can give a new entry the name of the last component of `path`.
@@ -694,7 +622,7 @@ impl Fat {
             return Ok(());
         }
         if !parent.is_empty() {
-            dispatch_fs!(self, |fs| {
+            read_write!(self, |fs| {
                 fs.root_dir().open_dir(parent).map_err(map_fatfs_error)?;
             });
         }
@@ -723,7 +651,7 @@ impl Fat {
             return Err(Fat32Error::ReadOnly);
         }
 
-        dispatch_fs!(self, |fs| {
+        read_write!(self, |fs| {
             let root = fs.root_dir();
 
             // fatfs::Dir::create_dir does NOT fail if the directory exists — it
@@ -771,7 +699,7 @@ impl Fat {
             return Err(Fat32Error::ReadOnly);
         }
 
-        dispatch_fs!(self, |fs| {
+        read_write!(self, |fs| {
             let root = fs.root_dir();
 
             // Verify it is a directory, not a file.
@@ -808,7 +736,7 @@ impl Fat {
             return Err(Fat32Error::ReadOnly);
         }
 
-        dispatch_fs!(self, |fs| {
+        read_write!(self, |fs| {
             let root = fs.root_dir();
 
             // Verify it is a file, not a directory.
@@ -860,7 +788,7 @@ impl Fat {
             return Err(error);
         }
 
-        dispatch_fs!(self, |fs| {
+        read_write!(self, |fs| {
             let root = fs.root_dir();
             self.epoch.advance();
             root.rename(old_path_str, &root, new_path_str)
@@ -931,28 +859,19 @@ pub struct FatStats {
 // Standalone Functions
 //==================================================================================================
 
-/// Returns whether `name` names the entry whose long name, if any, is `long`, in UCS-2, and whose
-/// short name is `short`, in the OEM code page, as fatfs compares names: regardless of the case of
-/// ASCII letters, and with the OEM converter of the file system, which decodes each byte of a short
-/// name that is not ASCII as the replacement character (U+FFFD).
-fn names_entry(long: Option<&[u16]>, short: &[u8], name: &str) -> bool {
-    let converter: ::fatfs::LossyOemCpConverter = ::fatfs::LossyOemCpConverter::new();
-    let short = short
-        .iter()
-        .map(|&byte| Ok::<char, ()>(::fatfs::OemCpConverter::decode(&converter, byte)));
-    long.is_some_and(|long| spells(char::decode_utf16(long.iter().copied()), name))
-        || spells(short, name)
+/// Looks a file up.
+///
+/// # Errors
+///
+/// - [`Fat32Error::InvalidPath`] if the path names a directory, as rust-fatfs reports it.
+/// - Any error that [`Tree::lookup()`] returns.
+fn file_node(tree: &Tree, path: &str) -> Result<NodeIndex, Fat32Error> {
+    let node: NodeIndex = tree.lookup(path)?;
+    if tree.stat(node)?.is_dir {
+        return Err(Fat32Error::InvalidPath);
+    }
+    Ok(node)
 }
-
-/// Returns whether `chars` spell `name`, regardless of the case of ASCII letters. A character that
-/// could not be decoded spells nothing.
-fn spells<E>(mut chars: impl Iterator<Item = Result<char, E>>, name: &str) -> bool {
-    let mut name: ::core::str::Chars<'_> = name.chars();
-    chars
-        .all(|c| matches!((c, name.next()), (Ok(c), Some(other)) if c.eq_ignore_ascii_case(&other)))
-        && name.next().is_none()
-}
-
 //==================================================================================================
 // Unit Tests
 //==================================================================================================
