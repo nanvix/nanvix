@@ -97,6 +97,11 @@
  * fail. The cases run in turn, those whose signal handlers fork last, and the program exits with
  * the status of the first failure, whose tens tell the case and whose units tell the kind of
  * failure.
+ *
+ * Given an argument <part>/<parts>, the program runs only the cases whose number is congruent to
+ * <part> modulo <parts>, so that the test runner can run the cases in parts, which each end well
+ * within the time that the runner gives an attempt. Without an argument, it runs every case. A part
+ * without any case fails, as it would test nothing.
  */
 
 #include <dlfcn.h>
@@ -228,6 +233,13 @@ extern void __cxa_finalize(void *dso_handle);
 
 /* Number of the case that runs. */
 static volatile sig_atomic_t current_case;
+
+/* Part of the cases that the program runs, among part_count parts (see select_part()). */
+static int selected_part = 1;
+static int part_count = 1;
+
+/* Number of cases of the part that ran. */
+static int cases_run;
 
 /* Asks the busy thread to stop. */
 static atomic_int stop_busy_thread;
@@ -1595,6 +1607,11 @@ static int test_probing_in_handler(void)
  */
 static int run_case(int number, const char *name, int (*test)(void), int status)
 {
+    /* A case of another part of the cases runs in another run. */
+    if ((number % part_count) != (selected_part % part_count)) {
+        return (status);
+    }
+    cases_run++;
     current_case = number;
     report("case %d (%s): started\n", number, name);
     arm_watchdog();
@@ -1612,12 +1629,41 @@ static int run_case(int number, const char *name, int (*test)(void), int status)
     return (status);
 }
 
-int main(void)
+/*
+ * Selects the part of the cases that the program runs from its argument, <part>/<parts>, if it has
+ * one. Returns zero, or FAILURE_SETUP if the arguments are invalid.
+ */
+static int select_part(int argc, char *argv[])
+{
+    if (argc < 2) {
+        return (0);
+    }
+    /* A number too large for an int fails the check below, even past the range of strtoll(). */
+    char *end = argv[1];
+    long long part = strtoll(argv[1], &end, 10);
+    long long parts = 0;
+    if (*end == '/') {
+        parts = strtoll(end + 1, &end, 10);
+    }
+    if ((argc > 2) || (*end != '\0') || (part < 1) || (parts < part) || (parts > INT_MAX)) {
+        report("invalid arguments (expected <part>/<parts>, with 1 <= part <= parts)\n");
+        return (FAILURE_SETUP);
+    }
+    selected_part = (int)part;
+    part_count = (int)parts;
+    report("part %d of %d\n", selected_part, part_count);
+    return (0);
+}
+
+int main(int argc, char *argv[])
 {
     struct sigaction watchdog = {0};
     watchdog.sa_handler = expire;
     if ((sigemptyset(&watchdog.sa_mask) != 0) || (sigaction(SIGALRM, &watchdog, NULL) != 0)) {
         report("cannot install the watchdog (errno=%d)\n", errno);
+        return (FAILURE_SETUP);
+    }
+    if (select_part(argc, argv) != 0) {
         return (FAILURE_SETUP);
     }
 
@@ -1646,6 +1692,10 @@ int main(void)
     if (status != 0) {
         report("FAILED (status=%d)\n", status);
         _exit(status);
+    }
+    if (cases_run == 0) {
+        report("FAILED (no case in part %d of %d)\n", selected_part, part_count);
+        _exit(FAILURE_SETUP);
     }
     report("ok\n");
     return (0);

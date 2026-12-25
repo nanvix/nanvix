@@ -296,11 +296,23 @@ program = "./bin/test-c-file.initrd"
 extra_nanvixd_args = "-ramfs ./bin/posix-tests-ramfs.img -mount ./bin/posix-tests-ramfs-seed"
 expected_exit_code = 0
 
+# Together, the cases of test-c-fork-locks take most of the stream collection timeout of an attempt
+# in debug builds, so they run in two parts: those of odd numbers, and those of even numbers.
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
-name = "posix/test-c-fork-locks"
+name = "posix/test-c-fork-locks/1"
 program = "./bin/test-c-fork-locks.initrd"
+program_args = "1/2"
+extra_nanvixd_args = "-ramfs ./bin/posix-tests-ramfs.img"
+expected_exit_code = 0
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
+name = "posix/test-c-fork-locks/2"
+program = "./bin/test-c-fork-locks.initrd"
+program_args = "2/2"
 extra_nanvixd_args = "-ramfs ./bin/posix-tests-ramfs.img"
 expected_exit_code = 0
 
