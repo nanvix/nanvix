@@ -1,0 +1,167 @@
+// Copyright(c) The Maintainers of Nanvix.
+// Licensed under the MIT License.
+
+//==================================================================================================
+// Imports
+//==================================================================================================
+
+use crate::{
+    errno::__errno_location,
+    semaphore::bindings::to_status,
+};
+use ::sysapi::{
+    aio::aiocb,
+    ffi::c_int,
+    sys_types::c_ssize_t,
+};
+use ::syslog::trace_libcall;
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Queues an asynchronous read of `aio_nbytes` bytes from the file descriptor `aio_fildes` into the
+/// buffer `aio_buf`, at the offset `aio_offset` if the descriptor can seek. A worker thread runs the
+/// requests of the process one at a time, in the order in which they were queued. Until the request
+/// completes, `aio_error()` returns `EINPROGRESS`, and then `aio_return()` returns what `read()`
+/// would have.
+///
+/// # Parameters
+///
+/// - `aiocbp`: Control block of the request. Its notification method must be `SIGEV_NONE`, and its
+///   priority offset non-negative. Requests are not prioritized, and `aio_lio_opcode` is ignored.
+///
+/// # Returns
+///
+/// Upon successful completion, `0` is returned once the request is queued. Otherwise, `-1` is
+/// returned and `errno` is set to indicate the error: `EINVAL` if the control block is null or
+/// invalid, or `EAGAIN` if the process has `AIO_MAX` requests in progress already, or if the worker
+/// cannot start. Other errors, such as `EBADF`, end the request instead.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences raw pointers, and because the request accesses
+/// the control block and the buffer once it returns.
+///
+/// It is safe to call this function if `aiocbp` is null or points to a control block whose
+/// `aio_fildes`, `aio_offset`, `aio_buf`, `aio_nbytes`, `aio_reqprio`, and
+/// `aio_sigevent.sigev_notify` members are set, and if the control block and the buffer stay valid,
+/// and unused, until the request completes.
+///
+/// # References
+///
+/// - <https://pubs.opengroup.org/onlinepubs/9799919799/functions/aio_read.html>
+///
+#[unsafe(no_mangle)]
+#[trace_libcall]
+pub unsafe extern "C" fn aio_read(aiocbp: *mut aiocb) -> c_int {
+    // SAFETY: the caller guarantees the requirements of `aio_read()`.
+    to_status("aio_read", unsafe { crate::aio::aio_read(aiocbp) }.map_err(|error| error.code))
+}
+
+///
+/// # Description
+///
+/// Queues an asynchronous write of `aio_nbytes` bytes from the buffer `aio_buf` to the file
+/// descriptor `aio_fildes`, as `aio_read()` queues a read. It writes at the offset `aio_offset` if
+/// the descriptor can seek and its open file description was not opened with `O_APPEND`, in which
+/// case the writes append in the order of their requests. Once the request completes,
+/// `aio_return()` returns what `write()` would have.
+///
+/// # Parameters
+///
+/// - `aiocbp`: Control block of the request, as for `aio_read()`.
+///
+/// # Returns
+///
+/// As for `aio_read()`.
+///
+/// # Safety
+///
+/// As for `aio_read()`.
+///
+/// # References
+///
+/// - <https://pubs.opengroup.org/onlinepubs/9799919799/functions/aio_write.html>
+///
+#[unsafe(no_mangle)]
+#[trace_libcall]
+pub unsafe extern "C" fn aio_write(aiocbp: *mut aiocb) -> c_int {
+    // SAFETY: the caller guarantees the requirements of `aio_write()`.
+    to_status("aio_write", unsafe { crate::aio::aio_write(aiocbp) }.map_err(|error| error.code))
+}
+
+///
+/// # Description
+///
+/// Returns the error status of an asynchronous I/O request: `EINPROGRESS` until it completes, and
+/// then `0` if it succeeded, or the error that it failed with, also once `aio_return()` retrieved
+/// its return status. It is async-signal-safe. Programs poll it, so it is not traced.
+///
+/// # Parameters
+///
+/// - `aiocbp`: Control block of the request.
+///
+/// # Returns
+///
+/// Upon successful completion, the error status is returned. Otherwise, `-1` is returned and
+/// `errno` is set to `EINVAL`: the control block is null, or describes no request.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences a raw pointer. It is safe to call it if `aiocbp`
+/// is null or points to a valid control block.
+///
+/// # References
+///
+/// - <https://pubs.opengroup.org/onlinepubs/9799919799/functions/aio_error.html>
+///
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aio_error(aiocbp: *const aiocb) -> c_int {
+    // SAFETY: the caller guarantees that `aiocbp` is null or points to a valid control block.
+    unsafe { crate::aio::aio_error(aiocbp) }.unwrap_or_else(|error| {
+        // SAFETY: `__errno_location()` returns a valid pointer to the `errno` of the caller.
+        unsafe { *__errno_location() = error.code.get() };
+        -1
+    })
+}
+
+///
+/// # Description
+///
+/// Returns the return status of an asynchronous I/O request that completed: what `read()` or
+/// `write()` would have returned. It retrieves the return status of a request once, and then the
+/// control block may queue another request. It is async-signal-safe. Programs may poll it, so it is
+/// not traced.
+///
+/// # Parameters
+///
+/// - `aiocbp`: Control block of the request.
+///
+/// # Returns
+///
+/// Upon successful completion, the return status is returned. Otherwise, `-1` is returned and
+/// `errno` is set to `EINVAL`: the control block is null, describes no request, or describes a
+/// request that is in progress, or whose return status was retrieved already.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences a raw pointer. It is safe to call it if `aiocbp`
+/// is null or points to a valid control block.
+///
+/// # References
+///
+/// - <https://pubs.opengroup.org/onlinepubs/9799919799/functions/aio_return.html>
+///
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aio_return(aiocbp: *mut aiocb) -> c_ssize_t {
+    // SAFETY: the caller guarantees that `aiocbp` is null or points to a valid control block.
+    unsafe { crate::aio::aio_return(aiocbp) }.unwrap_or_else(|error| {
+        // SAFETY: `__errno_location()` returns a valid pointer to the `errno` of the caller.
+        unsafe { *__errno_location() = error.code.get() };
+        -1
+    })
+}

@@ -13,6 +13,9 @@
 // Modules
 //==================================================================================================
 
+/// Asynchronous input and output.
+pub mod aio;
+
 /// Definitions for Internet Operations
 pub mod arpa_inet;
 

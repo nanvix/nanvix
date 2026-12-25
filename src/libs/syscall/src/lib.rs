@@ -41,6 +41,9 @@ pub use ::sysalloc;
 
 pub mod errno;
 
+/// POSIX asynchronous I/O.
+pub mod aio;
+
 /// Definitions for internet operations.
 pub mod arpa;
 

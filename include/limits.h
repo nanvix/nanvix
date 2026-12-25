@@ -52,6 +52,7 @@ extern "C" {
 #define ULLONG_MAX (__LONG_LONG_MAX__ * 2ULL + 1ULL)
 
 /* POSIX path, name, and resource limits (sysapi/limits.rs). */
+#define AIO_MAX 64
 #define GETENTROPY_MAX 256
 #define HOST_NAME_MAX 255
 #define IOV_MAX 16
@@ -66,6 +67,7 @@ extern "C" {
 #define SSIZE_MAX INT_MAX
 
 /* Minimum values that POSIX requires (sysapi/limits.rs). */
+#define _POSIX_AIO_MAX 1
 #define _POSIX_MQ_OPEN_MAX 8
 #define _POSIX_MQ_PRIO_MAX 32
 
