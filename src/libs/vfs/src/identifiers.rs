@@ -32,6 +32,8 @@ pub enum FilesystemDeviceId {
     HostFs = 5,
     /// The socket filesystem.
     SockFs = 6,
+    /// The shared-memory filesystem.
+    ShmFs = 7,
 }
 
 /// Fixed inode identifiers in the regular VFS namespace.

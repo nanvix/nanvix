@@ -188,6 +188,9 @@ fn open_file_statistics(file: &OpenFile) -> Result<FileSystemStatistics, Fat32Er
                 DescriptorFileSystem::Synthetic(FilesystemDeviceId::Console)
             },
             VfsFileHandle::Socket(_) => DescriptorFileSystem::Synthetic(FilesystemDeviceId::SockFs),
+            VfsFileHandle::SharedMemory(_) => {
+                DescriptorFileSystem::Synthetic(FilesystemDeviceId::ShmFs)
+            },
         }
     };
     match file_system {

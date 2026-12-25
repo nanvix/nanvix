@@ -136,6 +136,7 @@ fn file_key(entry: &VfsEntry) -> Result<FileKey, Fat32Error> {
     let (device, inode): (FilesystemDeviceId, ino_t) = match &entry.handle {
         VfsFileHandle::Pipe(end) => (FilesystemDeviceId::PipeFs, end.pipe_id()),
         VfsFileHandle::Socket(handle) => (FilesystemDeviceId::SockFs, handle.socket_id()),
+        VfsFileHandle::SharedMemory(handle) => (FilesystemDeviceId::ShmFs, handle.id()),
         VfsFileHandle::Console(handle) => {
             let inode: ConsoleInodeId = match handle.stream() {
                 ConsoleStream::Stdin => ConsoleInodeId::Stdin,
