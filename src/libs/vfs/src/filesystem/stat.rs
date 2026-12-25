@@ -23,6 +23,8 @@ pub struct Stat {
     mtime: i64,
     /// Creation time (Unix seconds).
     ctime: i64,
+    /// Inode number, if the backing filesystem tells its files apart by number.
+    ino: Option<u64>,
 }
 
 //==================================================================================================
@@ -46,7 +48,20 @@ impl Stat {
             atime,
             mtime,
             ctime,
+            ino: None,
         }
+    }
+
+    /// Records the inode number of the entry.
+    ///
+    /// # Parameters
+    ///
+    /// - `ino`: The number, which no other file of the backing filesystem has while the file
+    ///   exists.
+    #[must_use]
+    pub fn with_ino(mut self, ino: u64) -> Self {
+        self.ino = Some(ino);
+        self
     }
 
     /// Returns the file size in bytes (0 for directories).
@@ -77,6 +92,13 @@ impl Stat {
     #[must_use]
     pub fn ctime(&self) -> i64 {
         self.ctime
+    }
+
+    /// Returns the inode number of the entry, if the backing filesystem tells its files apart by
+    /// number.
+    #[must_use]
+    pub fn ino(&self) -> Option<u64> {
+        self.ino
     }
 }
 

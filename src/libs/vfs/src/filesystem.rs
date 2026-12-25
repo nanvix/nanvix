@@ -56,9 +56,9 @@ use ::alloc::{
 use ::fat32::{
     Fat32Error,
     FatFile,
+    FatNode,
     FatResolvedPath,
     ReadOnlyFatFile,
-    FAT_EPOCH_SECS,
 };
 
 //==================================================================================================
@@ -329,6 +329,29 @@ pub(crate) fn file_raw_region_locked(
     mount.file_raw_region(&fat_path.path)
 }
 
+/// Returns a pointer and size for zero-copy access to the data of a file of a permanent mount of a
+/// read-only filesystem, in the critical section of the caller.
+///
+/// Unlike [`file_raw_region_locked()`], it serves no file of a filesystem that can be written, as
+/// the data of such a file can move, or be freed and reused, while it is read: only a [`File`]
+/// follows the file, through its node, which keeps the data of the file until the file is closed.
+///
+/// # Parameters
+///
+/// - `state`: The VFS state, whose lock the caller holds.
+/// - `path`: The path to the file.
+pub(crate) fn readonly_raw_region_locked(
+    state: &mut VfsState,
+    path: &VfsResolvedPath,
+) -> Option<(*const u8, usize)> {
+    let fat_path: &FatPath = path.fat().ok()?;
+    let mount: &crate::mount::Mount = state.vfs().get_mount_by_id(fat_path.mount_id)?;
+    if !mount.fat().is_readonly() {
+        return None;
+    }
+    file_raw_region_locked(state, path)
+}
+
 /// Opens a file of a permanent mount for reading, without counting it as open, in the critical
 /// section of the caller.
 ///
@@ -427,17 +450,52 @@ pub(crate) fn stat_locked(
         .get_mount_by_id_mut(fat_path.mount_id)
         .ok_or(Fat32Error::NotFound)?;
 
-    // Handle root of mount specially.
-    if fat_path.path.as_str().is_empty() {
-        return Ok(Stat::new(0, true, FAT_EPOCH_SECS, FAT_EPOCH_SECS, FAT_EPOCH_SECS));
-    }
-
     let stat: Stat = mount.stat(&fat_path.path)?;
     // POSIX treats a trailing slash as a directory requirement.
     if path.has_trailing_separator() && !stat.is_dir() {
         return Err(Fat32Error::NotADirectory);
     }
     Ok(stat)
+}
+
+/// Looks up the node of a file or a directory, in the critical section of the caller.
+///
+/// # Parameters
+///
+/// - `state`: The VFS state, whose lock the caller holds.
+/// - `path`: The path to look up.
+///
+/// # Returns
+///
+/// The node, which follows the file or the directory whatever becomes of its path, or `None` if no
+/// mount serves the path, or if it does not exist.
+pub(crate) fn node_locked(state: &mut VfsState, path: &VfsResolvedPath) -> Option<FatNode> {
+    let fat_path: &FatPath = path.fat().ok()?;
+    let mount: &crate::mount::Mount = state.vfs().get_mount_by_id(fat_path.mount_id)?;
+    mount.fat().node(&fat_path.path).ok()
+}
+
+/// Gets the metadata of a file or a directory of a mount from its node, whatever has become of its
+/// path.
+///
+/// # Parameters
+///
+/// - `mount_id`: The mount of the file or the directory.
+/// - `node`: The node of the file or the directory, see [`node_locked()`].
+///
+/// # Errors
+///
+/// - [`Fat32Error::NotInitialized`] if the filesystem hasn't been initialized.
+/// - [`Fat32Error::NotFound`] if the mount, or the file or the directory, no longer exists.
+pub(crate) fn stat_node(mount_id: MountId, node: FatNode) -> Result<Stat, Fat32Error> {
+    state::with_state(|state| {
+        let mount: &crate::mount::Mount = state
+            .vfs()
+            .get_mount_by_id(mount_id)
+            .ok_or(Fat32Error::NotFound)?;
+        let info = mount.fat().stat_node(node)?;
+        Ok(Stat::new(info.size, info.is_dir, info.atime, info.mtime, info.ctime).with_ino(info.ino))
+    })
 }
 
 /// Sets access and/or modification times on a path.
@@ -647,10 +705,7 @@ pub(crate) fn read_dir(path: AnchoredPath) -> Result<Vec<DirEntry>, Fat32Error> 
             let fat_entries = mount.fat().read_dir(&fat_path.path)?;
             Ok(fat_entries
                 .into_iter()
-                .enumerate()
-                .map(|(index, entry)| {
-                    DirEntry::new(entry.name, index as u64 + 1, entry.is_dir, entry.size)
-                })
+                .map(|entry| DirEntry::new(entry.name, entry.ino, entry.is_dir, entry.size))
                 .collect())
         })?,
         Err(Fat32Error::NotFound) if normalized == "/" => Vec::new(),

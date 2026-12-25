@@ -32,9 +32,6 @@ mod time;
 mod boot_sector;
 mod dir_entry;
 mod directory;
-// TODO (#3406): Format the volumes of the VFS and of the host tools with this, and drop this
-// attribute.
-#[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod format;
 mod image;
 mod node;
@@ -57,8 +54,10 @@ pub use self::{
     },
     filesystem::{
         Fat,
+        FatNode,
         FatStats,
     },
+    format::format_volume,
     readonly_file::ReadOnlyFatFile,
     storage::{
         RawMemoryStorage,

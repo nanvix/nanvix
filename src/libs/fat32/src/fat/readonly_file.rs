@@ -19,6 +19,10 @@ use crate::{
             seek_target,
             SeekFrom,
         },
+        filesystem::{
+            fat_stat,
+            FatStat,
+        },
         node::NodeIndex,
         tree::{
             Cursor,
@@ -99,6 +103,15 @@ impl<'a> ReadOnlyFatFile<'a> {
     /// - [`Fat32Error::IoError`] if the node of the file does not exist.
     pub fn len(&mut self) -> Result<u64, Fat32Error> {
         Ok(self.tree.stat(self.node)?.size)
+    }
+
+    /// Gets the metadata of the file.
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::IoError`] if the node of the file does not exist.
+    pub fn stat(&mut self) -> Result<FatStat, Fat32Error> {
+        Ok(fat_stat(self.tree.stat(self.node)?))
     }
 
     /// Returns true if the file is empty.

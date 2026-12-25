@@ -1313,6 +1313,33 @@ fn file_numbers_identify_files() {
     assert_ne!(ino("c.txt"), a, "a new file should get a new number");
 }
 
+/// Tests that the node of a directory reports its metadata whatever becomes of its path, and
+/// nothing once the directory is removed, even if another directory takes its place.
+#[test]
+fn nodes_follow_their_directory() {
+    let fat: FatHandle = FatHandle::new();
+    fat.mkdir(&test_path("dir")).expect("mkdir should succeed");
+    let node: FatNode = fat.node(&test_path("dir")).expect("node should exist");
+    let number: u64 = fat
+        .stat(&test_path("dir"))
+        .expect("stat should succeed")
+        .ino;
+    assert_eq!(node.number(), number, "the node should have the number of the directory");
+
+    fat.rename(&test_path("dir"), &test_path("moved"))
+        .expect("rename should succeed");
+    fat.create_new(&test_path("dir"), false, true)
+        .expect("create should succeed");
+    let info: FatStat = fat.stat_node(node).expect("stat_node should succeed");
+    assert!(info.is_dir && info.ino == number, "the node should report the moved directory");
+
+    fat.rmdir(&test_path("moved"))
+        .expect("rmdir should succeed");
+    fat.mkdir(&test_path("other"))
+        .expect("mkdir should succeed");
+    assert_eq!(fat.stat_node(node).unwrap_err(), Fat32Error::NotFound, "directory removed");
+}
+
 /// Tests that the handles of a file share it: they see each other's writes, keep writing the file
 /// when it is renamed, and keep its data when it is removed, until the last of them is dropped.
 #[test]

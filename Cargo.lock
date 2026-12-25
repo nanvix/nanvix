@@ -4319,7 +4319,6 @@ dependencies = [
  "config",
  "error",
  "fat32",
- "fatfs",
  "fs-core",
  "hostfs-api",
  "spin",

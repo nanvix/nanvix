@@ -126,8 +126,10 @@ impl Mount {
     pub(crate) fn stat(&mut self, path: &FatResolvedPath) -> Result<Stat, Fat32Error> {
         let fat: &Fat = &self.fat;
         self.cache.stat(fat.epoch(), path.as_str(), || {
-            fat.stat(path)
-                .map(|info| Stat::new(info.size, info.is_dir, info.atime, info.mtime, info.ctime))
+            fat.stat(path).map(|info| {
+                Stat::new(info.size, info.is_dir, info.atime, info.mtime, info.ctime)
+                    .with_ino(info.ino)
+            })
         })
     }
 

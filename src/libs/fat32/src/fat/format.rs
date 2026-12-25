@@ -415,6 +415,23 @@ pub(crate) fn format(image: &Image, options: &FormatOptions) -> Result<(), Fat32
     Layout::new(image.len(), options)?.write(image)
 }
 
+/// Formats a FAT volume that takes a whole image, laid out as rust-fatfs laid the volumes of Nanvix
+/// out by default: FAT12 below 4200 KiB, FAT16 below 512 MiB, and FAT32 above.
+///
+/// # Parameters
+///
+/// - `image`: The image, whose contents the volume replaces.
+///
+/// # Errors
+///
+/// - [`Fat32Error::InvalidArgument`] if the image is too small to hold a FAT volume.
+pub fn format_volume(image: &mut [u8]) -> Result<(), Fat32Error> {
+    // SAFETY: The slice is valid for reads and writes for the duration of the call, which accesses
+    // it only through the image.
+    let image: Image = unsafe { Image::new(image.as_mut_ptr(), image.len(), true)? };
+    format(&image, &FormatOptions::default())
+}
+
 /// Returns the size of the clusters that rust-fatfs gives a volume by default.
 fn default_cluster_size(
     fat_type: FatType,
