@@ -36,13 +36,17 @@ mod path;
 // Public Re-exports
 //==================================================================================================
 
+#[cfg(feature = "std")]
+pub use crate::fat::FatImage;
 pub use crate::{
     error::Fat32Error,
     fat::{
         format_volume,
         Fat,
+        FatDirEntry,
         FatFile,
         FatNode,
+        FatStat,
         FatStats,
         RawMemoryStorage,
         ReadOnlyFatFile,

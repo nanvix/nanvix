@@ -16,33 +16,23 @@ const TEST_IMAGE_SIZE: usize = 1024 * 1024;
 
 /// Creates a small FAT image in which the scratch directory sits next to regular content.
 fn create_test_image(path: &Path) {
-    std::fs::write(path, vec![0u8; TEST_IMAGE_SIZE]).expect("failed to create image file");
-    let file: std::fs::File = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .expect("failed to open image file");
-    let mut storage = fatfs::StdIoWrapper::new(file);
-    fatfs::format_volume(&mut storage, fatfs::FormatVolumeOptions::new())
-        .expect("failed to format image");
-
-    let fs = fatfs::FileSystem::new(storage, fatfs::FsOptions::new())
-        .expect("failed to open formatted image");
-    let root = fs.root_dir();
-    let scratch = root
-        .create_dir(SCRATCH_DIR.trim_start_matches('/'))
+    let image: FatImage = FatImage::format(TEST_IMAGE_SIZE).expect("failed to format image");
+    let scratch: &str = SCRATCH_DIR.trim_start_matches('/');
+    image
+        .create_dir(scratch)
         .expect("failed to create scratch directory");
-    let dir = root.create_dir("d0").expect("failed to create directory");
+    image.create_dir("d0").expect("failed to create directory");
 
-    for (parent, name, size) in [
-        (&root, "bulk0.dat", 4096),
-        (&dir, "f0.dat", 100),
-        (&scratch, "tmpfile.dat", 10),
+    for (name, size) in [
+        (String::from("bulk0.dat"), 4096),
+        (String::from("d0/f0.dat"), 100),
+        (format!("{scratch}/tmpfile.dat"), 10),
     ] {
-        let mut file = parent.create_file(name).expect("failed to create file");
-        fatfs::Write::write_all(&mut file, &vec![0x42u8; size]).expect("failed to write file");
-        fatfs::Write::flush(&mut file).expect("failed to flush file");
+        image
+            .create_file(&name, &vec![0x42u8; size])
+            .expect("failed to create file");
     }
+    std::fs::write(path, image.into_bytes()).expect("failed to write image");
 }
 
 #[test]

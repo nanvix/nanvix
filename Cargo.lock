@@ -1898,7 +1898,7 @@ name = "mkramfs"
 version = "0.24.519"
 dependencies = [
  "arch",
- "fatfs",
+ "fat32",
 ]
 
 [[package]]
@@ -1958,7 +1958,7 @@ version = "0.24.519"
 dependencies = [
  "anyhow",
  "build-utils",
- "fatfs",
+ "fat32",
  "indicatif",
  "koptions",
  "libc",
@@ -3483,7 +3483,7 @@ dependencies = [
 name = "test-rust-fork-guestfs"
 version = "0.24.519"
 dependencies = [
- "fatfs",
+ "fat32",
  "libc_string",
  "nvx",
  "nvx-crt0",
@@ -3903,7 +3903,7 @@ dependencies = [
 name = "test-rust-vfs-test"
 version = "0.24.519"
 dependencies = [
- "fatfs",
+ "fat32",
  "libc_string",
  "nvx",
  "nvx-crt0",
@@ -4371,9 +4371,8 @@ name = "vfs-bench-nostd"
 version = "0.24.519"
 dependencies = [
  "build-utils",
- "fatfs",
+ "fat32",
  "libc_string",
- "mkramfs",
  "nvx",
  "nvx-crt0",
  "rand 0.10.5",

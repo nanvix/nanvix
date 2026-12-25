@@ -25,8 +25,7 @@ vfs-bench-common = { workspace = true }
 
 [build-dependencies]
 build-utils = { workspace = true }
-fatfs = { workspace = true, features = ["std", "alloc", "lfn"] }
-mkramfs = { workspace = true }
+fat32 = { workspace = true, features = ["std"] }
 rand = { workspace = true }
 vfs-bench-common = { workspace = true }
 

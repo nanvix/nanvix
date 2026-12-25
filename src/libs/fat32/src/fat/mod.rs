@@ -33,6 +33,8 @@ mod boot_sector;
 mod dir_entry;
 mod directory;
 mod format;
+#[cfg(feature = "std")]
+mod host_image;
 mod image;
 mod node;
 mod short_name;
@@ -47,6 +49,8 @@ mod volume;
 // Public Re-exports
 //==================================================================================================
 
+#[cfg(feature = "std")]
+pub use self::host_image::FatImage;
 pub use self::{
     file::{
         FatFile,
@@ -54,7 +58,9 @@ pub use self::{
     },
     filesystem::{
         Fat,
+        FatDirEntry,
         FatNode,
+        FatStat,
         FatStats,
     },
     format::format_volume,

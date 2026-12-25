@@ -11,8 +11,15 @@
 // Imports
 //==================================================================================================
 
+use ::fat32::{
+    Fat,
+    Fat32Error,
+    FatImage,
+    FatResolvedPath,
+};
 use ::std::{
     fs,
+    io,
     path::{
         Path,
         PathBuf,
@@ -62,23 +69,15 @@ fn page_align(value: u64) -> u64 {
     (value + mask) & !mask
 }
 
-/// Creates a zeroed file of `size` bytes at `path` and formats it as a FAT filesystem.
+/// Formats an image of `size` bytes as a FAT filesystem, and writes it to `path`.
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be created, opened, or formatted.
-pub fn mkfatfs(path: &Path, size: usize) -> std::io::Result<()> {
-    let buf: Vec<u8> = vec![0u8; size];
-    std::fs::write(path, &buf)?;
-
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)?;
-    let mut storage = fatfs::StdIoWrapper::new(file);
-    fatfs::format_volume(&mut storage, fatfs::FormatVolumeOptions::new())
-        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
-    Ok(())
+/// Returns an error if the image cannot be formatted or written.
+pub fn mkfatfs(path: &Path, size: usize) -> io::Result<()> {
+    let image: FatImage = FatImage::format(size)
+        .map_err(|e| io::Error::other(format!("failed to format the image: {e}")))?;
+    fs::write(path, image.into_bytes())
 }
 
 /// Creates a FAT32 image at `output` populated with the contents of `source_dir`.
@@ -86,17 +85,11 @@ pub fn mkfatfs(path: &Path, size: usize) -> std::io::Result<()> {
 /// # Errors
 ///
 /// Returns an error if the image cannot be created, formatted, or populated.
-pub fn generate_image(output: &Path, source_dir: &Path, size: u64) -> std::io::Result<()> {
-    mkfatfs(output, size as usize)?;
-
-    let file = fs::OpenOptions::new().read(true).write(true).open(output)?;
-    let storage = fatfs::StdIoWrapper::new(file);
-    let filesystem = fatfs::FileSystem::new(storage, fatfs::FsOptions::new())
-        .map_err(|e| std::io::Error::other(format!("{e:?}")))?;
-    let root = filesystem.root_dir();
-
-    copy_dir_recursive(&root, source_dir, source_dir)?;
-    Ok(())
+pub fn generate_image(output: &Path, source_dir: &Path, size: u64) -> io::Result<()> {
+    let image: FatImage = FatImage::format(size as usize)
+        .map_err(|e| io::Error::other(format!("failed to format the image: {e}")))?;
+    copy_dir_recursive(&image, "", source_dir, source_dir)?;
+    fs::write(output, image.into_bytes())
 }
 
 /// Computes the total size of all files under `dir` (recursive).
@@ -115,23 +108,30 @@ pub fn dir_size(dir: &Path) -> u64 {
     total
 }
 
-/// Recursively copies the contents of `current` into the FAT directory `fat_dir`.
+/// Returns the path of the entry `name` of the directory at `dir` of a FAT image, both relative to
+/// the root of the image, which `dir` names if it is empty.
+pub fn fat_path(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        String::from(name)
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// Recursively copies the contents of `current` into the directory at `fat_dir` of `image`, which
+/// is relative to the root of the image, and empty for the root.
 ///
 /// `base` is the original source root, used to compute relative paths for error messages.
 ///
 /// # Errors
 ///
 /// Returns an error if any directory or file operation fails.
-pub fn copy_dir_recursive<IO, TP, OCC>(
-    fat_dir: &fatfs::Dir<IO, TP, OCC>,
+pub fn copy_dir_recursive(
+    image: &FatImage,
+    fat_dir: &str,
     current: &Path,
     base: &Path,
-) -> std::io::Result<()>
-where
-    IO: fatfs::ReadWriteSeek,
-    TP: fatfs::TimeProvider,
-    OCC: fatfs::OemCpConverter,
-{
+) -> io::Result<()> {
     let entries = fs::read_dir(current)?;
 
     for entry in entries {
@@ -139,82 +139,45 @@ where
         let path: PathBuf = entry.path();
         let name: String = entry.file_name().to_string_lossy().into_owned();
         let rel: PathBuf = path.strip_prefix(base).unwrap_or(&path).to_path_buf();
+        let target: String = fat_path(fat_dir, &name);
 
         if path.is_dir() {
-            fat_dir.create_dir(&name).map_err(|e| {
-                std::io::Error::other(format!(
-                    "failed to create directory {}: {e:?}",
-                    rel.display()
-                ))
+            image.create_dir(&target).map_err(|e| {
+                io::Error::other(format!("failed to create directory {}: {e}", rel.display()))
             })?;
-            let sub_dir = fat_dir.open_dir(&name).map_err(|e| {
-                std::io::Error::other(format!("failed to open directory {}: {e:?}", rel.display()))
-            })?;
-            copy_dir_recursive(&sub_dir, &path, base)?;
+            copy_dir_recursive(image, &target, &path, base)?;
         } else if path.is_file() {
             let data: Vec<u8> = fs::read(&path)?;
-            let mut fat_file = fat_dir.create_file(&name).map_err(|e| {
-                std::io::Error::other(format!("failed to create {}: {e:?}", rel.display()))
-            })?;
-            fatfs::Write::write_all(&mut fat_file, &data).map_err(|e| {
-                std::io::Error::other(format!("failed to write {}: {e:?}", rel.display()))
-            })?;
-            fatfs::Write::flush(&mut fat_file).map_err(|e| {
-                std::io::Error::other(format!("failed to flush {}: {e:?}", rel.display()))
-            })?;
-            check_one_extent(&mut fat_file, &rel)?;
+            image
+                .create_file(&target, &data)
+                .map_err(|e| io::Error::other(format!("failed to write {}: {e}", rel.display())))?;
+            check_one_extent(image.fat(), &target, &rel)?;
         }
     }
     Ok(())
 }
 
-/// Checks that the data of `file`, which `rel` names, is one extent: that its clusters follow each
-/// other in the image. The VFS reads a file in place, straight from the image, only if it is (see
-/// `Fat::file_raw_region()` in the `fat32` library), so every non-empty file of an image must be.
+/// Checks that the data of the file at `path` of `fat`, which `rel` names, is one extent: that its
+/// clusters follow each other in the image. The VFS reads a file in place, straight from the image,
+/// only if it is (see `Fat::file_raw_region()` in the `fat32` library), so every non-empty file of
+/// an image must be.
 ///
 /// # Errors
 ///
-/// Returns an error if the data of the file is split into several extents, or if its clusters
-/// cannot be read.
-pub fn check_one_extent<IO, TP, OCC>(
-    file: &mut fatfs::File<'_, IO, TP, OCC>,
-    rel: &Path,
-) -> std::io::Result<()>
-where
-    IO: fatfs::ReadWriteSeek,
-{
-    let extents: usize = extent_count(file).map_err(|e| {
-        std::io::Error::other(format!("failed to read the clusters of {}: {e:?}", rel.display()))
-    })?;
-    if extents > 1 {
-        return Err(std::io::Error::other(format!(
-            "{} is split into {extents} extents, but the VFS reads a file in place only if it is \
+/// Returns an error if the data of the file is split into several extents, or if the file cannot
+/// be found.
+pub fn check_one_extent(fat: &Fat, path: &str, rel: &Path) -> io::Result<()> {
+    let checked: Result<bool, Fat32Error> = FatResolvedPath::new(String::from(path))
+        .and_then(|path| Ok(fat.stat(&path)?.size == 0 || fat.file_raw_region(&path).is_some()));
+    match checked {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(io::Error::other(format!(
+            "{} is split into several extents, but the VFS reads a file in place only if it is \
              one extent",
             rel.display()
-        )));
+        ))),
+        Err(e) => Err(io::Error::other(format!("failed to look up {}: {e}", rel.display()))),
     }
-    Ok(())
-}
-
-/// Returns the number of extents of `file`: the runs of adjacent clusters that hold its data, none
-/// for an empty file. Like the VFS, it treats a cluster as adjacent to the previous one if it
-/// starts where the data of the previous one ends.
-fn extent_count<IO, TP, OCC>(
-    file: &mut fatfs::File<'_, IO, TP, OCC>,
-) -> Result<usize, fatfs::Error<IO::Error>>
-where
-    IO: fatfs::ReadWriteSeek,
-{
-    let mut count: usize = 0;
-    let mut end: Option<u64> = None;
-    for extent in file.extents() {
-        let extent: fatfs::Extent = extent?;
-        if end != Some(extent.offset) {
-            count += 1;
-        }
-        end = Some(extent.offset + u64::from(extent.size));
-    }
-    Ok(count)
 }
 
 //==================================================================================================
