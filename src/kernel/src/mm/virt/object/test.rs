@@ -38,6 +38,7 @@ use ::arch::mem::{
     paging::PageTableEntry,
     PAGE_SIZE,
 };
+use ::config::kernel::MAX_PROCESSES;
 use ::core::mem::ManuallyDrop;
 use ::sys::{
     error::{
@@ -57,6 +58,9 @@ const OWNER: ProcessIdentifier = ProcessIdentifier::VFSD;
 
 /// Process that does not own the memory objects of the tests.
 const OTHER: ProcessIdentifier = ProcessIdentifier::INIT;
+
+/// Process that maps the memory objects of the tests with read-only grants.
+const READER: ProcessIdentifier = ProcessIdentifier::PROCD;
 
 /// Access permissions of writable pages.
 const RDWR: AccessPermission = AccessPermission::RDWR;
@@ -350,6 +354,83 @@ fn test_ownership_and_limits(root: &Vmem) -> bool {
     true
 }
 
+/// Grants other processes the right to map an object. A writable grant maps it shared and writable,
+/// and a read-only one maps it shared and read-only, or private, and its pages never write the
+/// object, also after their protection changes. Grants get broader but never narrower, only the
+/// owner gives them, and releasing a process drops its grants.
+fn test_grants(root: &Vmem) -> bool {
+    // SAFETY: the memory manager is initialized and these tests run sequentially.
+    let mm: &mut VirtMemoryManager = unsafe { VirtMemoryManager::get_mut() };
+    let mut writer: Vmem = mm.new_vmem(root).expect("failed to create address space");
+    let mut reader: Vmem = mm.new_vmem(root).expect("failed to create address space");
+    let baseline: usize = free_frames();
+
+    let (mut table, id): (MemoryObjectTable, MemoryObjectIdentifier) = setup(PAGE_SIZE);
+    let denied: ErrorCode = ErrorCode::OperationNotPermitted;
+    assert_fails(table.grant(OTHER, id, OTHER, RDWR), denied, "grant of a non-owner");
+    let wronly: AccessPermission = AccessPermission::WRONLY;
+    assert_fails(table.grant(OWNER, id, OTHER, wronly), ErrorCode::InvalidArgument, "grant");
+    for (pid, access) in [
+        (OTHER, RDONLY),
+        (OTHER, RDWR),
+        (OTHER, RDONLY),
+        (READER, RDONLY),
+    ] {
+        table
+            .grant(OWNER, id, pid, access)
+            .expect("failed to grant object");
+    }
+    table
+        .map(OTHER, &mut writer, id, 0, 1, page(0), RDWR, true)
+        .expect("broader grant does not hold");
+    assert_fails(
+        table.map(READER, &mut reader, id, 0, 1, page(0), RDWR, true),
+        ErrorCode::PermissionDenied,
+        "shared writable mapping with a read-only grant",
+    );
+    table
+        .map(READER, &mut reader, id, 0, 1, page(0), RDONLY, true)
+        .expect("failed to map object with a read-only grant");
+    assert!(pte(&writer, 0).is_shared(), "page of a writable grant is not shared");
+    assert!(!pte(&reader, 0).is_shared(), "page of a read-only grant is shared");
+
+    write(&mut writer, 0, 0, 0x5a);
+    assert_eq!(read(&reader, 0, 0), 0x5a, "page of a read-only grant misses a write");
+    mm.ctrl_upage(&mut reader, page(0), RDWR)
+        .expect("failed to make page writable");
+    assert!(pte(&reader, 0).is_cow(), "page of a read-only grant became writable in place");
+    write(&mut reader, 0, 0, 0xa5);
+    assert_eq!(read(&writer, 0, 0), 0x5a, "a write of a read-only grant reached the object");
+
+    table.release_process(READER);
+    assert_fails(
+        table.map(READER, &mut reader, id, 0, 1, page(1), RDONLY, false),
+        denied,
+        "mapping after the release of the grant",
+    );
+
+    // An object holds a grant for each process that may exist.
+    let last: i32 = 0x1000 + i32::try_from(MAX_PROCESSES).expect("too many processes");
+    for raw in 0x1000..last {
+        table
+            .grant(OWNER, id, ProcessIdentifier::from(raw), RDONLY)
+            .expect("failed to grant object to many processes");
+    }
+    table
+        .map(ProcessIdentifier::from(last - 1), &mut reader, id, 0, 1, page(1), RDONLY, false)
+        .expect("failed to map object with the last grant");
+
+    drop(table);
+    for vmem in [&mut writer, &mut reader] {
+        vmem.clear_user_space()
+            .expect("failed to reclaim test pages");
+    }
+    assert_eq!(free_frames(), baseline, "test pages leaked frames");
+
+    info!("passed: test_grants");
+    true
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
@@ -361,5 +442,6 @@ pub fn test(root: &Vmem) -> bool {
     passed &= test_resize_zeroes_and_releases(root);
     passed &= test_index_allocation();
     passed &= test_ownership_and_limits(root);
+    passed &= test_grants(root);
     passed
 }

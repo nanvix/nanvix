@@ -161,6 +161,16 @@ pub enum KcallNumber {
     GetEntropy = KcallNumber::NR_GET_ENTROPY_SYSCALL,
     /// Receives a message unless a guard word of the caller is nonzero.
     RecvGuarded = KcallNumber::NR_RECV_GUARDED_SYSCALL,
+    /// Creates a memory object owned by the calling process.
+    MemoryObjectCreate = KcallNumber::NR_MEMORY_OBJECT_CREATE_SYSCALL,
+    /// Resizes a memory object that the calling process owns.
+    MemoryObjectResize = KcallNumber::NR_MEMORY_OBJECT_RESIZE_SYSCALL,
+    /// Grants a process the right to map a memory object that the calling process owns.
+    MemoryObjectGrant = KcallNumber::NR_MEMORY_OBJECT_GRANT_SYSCALL,
+    /// Maps pages of a memory object in the address space of the calling process.
+    MemoryObjectMap = KcallNumber::NR_MEMORY_OBJECT_MAP_SYSCALL,
+    /// Destroys a memory object that the calling process owns.
+    MemoryObjectDestroy = KcallNumber::NR_MEMORY_OBJECT_DESTROY_SYSCALL,
     /// Invalid kernel call.
     Invalid = KcallNumber::NR_INVALID_SYSCALL,
 }
@@ -231,6 +241,12 @@ impl KcallNumber {
     const NR_GET_ENTROPY_SYSCALL: u32 = 61;
     const NR_MEMORY_UNMAP_RANGE_SYSCALL: u32 = 62;
     const NR_RECV_GUARDED_SYSCALL: u32 = 63;
+    // NOTE: number 64 is reserved for the `timer_wait()` kernel call.
+    const NR_MEMORY_OBJECT_CREATE_SYSCALL: u32 = 65;
+    const NR_MEMORY_OBJECT_RESIZE_SYSCALL: u32 = 66;
+    const NR_MEMORY_OBJECT_GRANT_SYSCALL: u32 = 67;
+    const NR_MEMORY_OBJECT_MAP_SYSCALL: u32 = 68;
+    const NR_MEMORY_OBJECT_DESTROY_SYSCALL: u32 = 69;
     const NR_INVALID_SYSCALL: u32 = u32::MAX;
 }
 
@@ -302,6 +318,11 @@ impl From<u32> for KcallNumber {
             Self::NR_TIMER_GETOVERRUN_SYSCALL => KcallNumber::TimerGetoverrun,
             Self::NR_GET_ENTROPY_SYSCALL => KcallNumber::GetEntropy,
             Self::NR_RECV_GUARDED_SYSCALL => KcallNumber::RecvGuarded,
+            Self::NR_MEMORY_OBJECT_CREATE_SYSCALL => KcallNumber::MemoryObjectCreate,
+            Self::NR_MEMORY_OBJECT_RESIZE_SYSCALL => KcallNumber::MemoryObjectResize,
+            Self::NR_MEMORY_OBJECT_GRANT_SYSCALL => KcallNumber::MemoryObjectGrant,
+            Self::NR_MEMORY_OBJECT_MAP_SYSCALL => KcallNumber::MemoryObjectMap,
+            Self::NR_MEMORY_OBJECT_DESTROY_SYSCALL => KcallNumber::MemoryObjectDestroy,
             _ => KcallNumber::Invalid,
         }
     }
@@ -375,6 +396,11 @@ impl From<KcallNumber> for u32 {
             KcallNumber::TimerGetoverrun => KcallNumber::NR_TIMER_GETOVERRUN_SYSCALL,
             KcallNumber::GetEntropy => KcallNumber::NR_GET_ENTROPY_SYSCALL,
             KcallNumber::RecvGuarded => KcallNumber::NR_RECV_GUARDED_SYSCALL,
+            KcallNumber::MemoryObjectCreate => KcallNumber::NR_MEMORY_OBJECT_CREATE_SYSCALL,
+            KcallNumber::MemoryObjectResize => KcallNumber::NR_MEMORY_OBJECT_RESIZE_SYSCALL,
+            KcallNumber::MemoryObjectGrant => KcallNumber::NR_MEMORY_OBJECT_GRANT_SYSCALL,
+            KcallNumber::MemoryObjectMap => KcallNumber::NR_MEMORY_OBJECT_MAP_SYSCALL,
+            KcallNumber::MemoryObjectDestroy => KcallNumber::NR_MEMORY_OBJECT_DESTROY_SYSCALL,
             KcallNumber::Invalid => KcallNumber::NR_INVALID_SYSCALL,
         }
     }

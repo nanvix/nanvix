@@ -140,6 +140,7 @@ use ::sys::{
         Message,
         MessageReceiver,
     },
+    mm::MemoryObjectIdentifier,
     pm::{
         Capability,
         ConditionAddress,
@@ -4532,8 +4533,8 @@ impl ProcessManager {
             );
         }
 
-        // Destroy the memory objects that the dying process owns. The pages that map their frames
-        // keep them.
+        // Destroy the memory objects that the dying process owns, and drop its grants for the
+        // others. The pages that map the frames of these objects keep them.
         mm.memory_objects_mut().release_process(state.pid());
 
         // Preserve termination metadata for shutdown detection and diagnostics. The lifecycle
@@ -4685,6 +4686,81 @@ impl ProcessManager {
         let mut process: ProcessRefMut = self.find_process_mut(pid)?;
         let vmem: &mut Vmem = process.state_mut().vmem_mut();
         mm.ctrl_upage(vmem, vaddr, access)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Grants a process the right to map a memory object (see
+    /// [`MemoryObjectTable::grant()`](crate::mm::MemoryObjectTable::grant)).
+    ///
+    /// # Parameters
+    ///
+    /// - `mm`: Virtual memory manager.
+    /// - `caller`: Process that grants the right, which must own the object.
+    /// - `id`: Identifier of the object.
+    /// - `pid`: Process to which the right is granted.
+    /// - `access`: Access permissions of the grant.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Upon failure, an error is returned instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::NoSuchProcess`]: Process `pid` does not exist.
+    /// - Any error of [`MemoryObjectTable::grant()`](crate::mm::MemoryObjectTable::grant).
+    ///
+    pub fn grant_memory_object(
+        &self,
+        mm: &mut VirtMemoryManager,
+        caller: ProcessIdentifier,
+        id: MemoryObjectIdentifier,
+        pid: ProcessIdentifier,
+        access: AccessPermission,
+    ) -> Result<(), Error> {
+        // The grants of a process are dropped when it is harvested, so the process must exist.
+        self.find_process(pid)?;
+        mm.memory_objects_mut().grant(caller, id, pid, access)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Maps pages of a memory object in the address space of a process (see
+    /// [`MemoryObjectTable::map()`](crate::mm::MemoryObjectTable::map)).
+    ///
+    /// # Parameters
+    ///
+    /// - `mm`: Virtual memory manager.
+    /// - `pid`: Process that maps the pages, which must own the object or hold a grant for it.
+    /// - `id`: Identifier of the object.
+    /// - `offset`: Index of the first page of the object to map.
+    /// - `npages`: Number of pages to map.
+    /// - `vaddr`: Address of the first page of the mapping.
+    /// - `access`: Access permissions of the pages.
+    /// - `shared`: Whether the mapping is shared rather than private.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Upon failure, an error is returned instead.
+    ///
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_memory_object(
+        &mut self,
+        mm: &mut VirtMemoryManager,
+        pid: ProcessIdentifier,
+        id: MemoryObjectIdentifier,
+        offset: usize,
+        npages: usize,
+        vaddr: PageAligned<VirtualAddress>,
+        access: AccessPermission,
+        shared: bool,
+    ) -> Result<(), Error> {
+        let mut process: ProcessRefMut = self.find_process_mut(pid)?;
+        let vmem: &mut Vmem = process.state_mut().vmem_mut();
+        mm.memory_objects_mut()
+            .map(pid, vmem, id, offset, npages, vaddr, access, shared)
     }
 
     ///

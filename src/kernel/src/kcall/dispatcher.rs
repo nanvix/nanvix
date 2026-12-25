@@ -151,6 +151,12 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
         KcallNumber::MemoryCtrl => pm::mctrl(pid, arg0, arg1, arg2),
         // Handle `mcopy()` locally.
         KcallNumber::MemoryCopy => pm::mcopy(pid, arg0, arg1, arg2, arg3),
+        // Handle the memory-object kernel calls locally.
+        KcallNumber::MemoryObjectCreate => pm::memory_object_create(pid),
+        KcallNumber::MemoryObjectResize => pm::memory_object_resize(pid, arg0, arg1),
+        KcallNumber::MemoryObjectGrant => pm::memory_object_grant(pid, arg0, arg1, arg2),
+        KcallNumber::MemoryObjectMap => pm::memory_object_map(pid, arg0),
+        KcallNumber::MemoryObjectDestroy => pm::memory_object_destroy(pid, arg0),
         // Handle `create_thread()` locally.
         KcallNumber::CreateThread => pm::create_thread(pid, arg0),
         // Handle `detach_thread()` locally.
@@ -381,6 +387,11 @@ const fn polls_ikc_messages(kcall: KcallNumber) -> bool {
         | KcallNumber::MemoryUnmapRange
         | KcallNumber::MemoryCtrl
         | KcallNumber::MemoryCopy
+        | KcallNumber::MemoryObjectCreate
+        | KcallNumber::MemoryObjectResize
+        | KcallNumber::MemoryObjectGrant
+        | KcallNumber::MemoryObjectMap
+        | KcallNumber::MemoryObjectDestroy
         | KcallNumber::AllocMmio
         | KcallNumber::FreeMmio
         | KcallNumber::MmioInfo
