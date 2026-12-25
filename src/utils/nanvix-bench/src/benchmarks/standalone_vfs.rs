@@ -20,6 +20,11 @@
 
 use crate::benchmark::Benchmark;
 use ::anyhow::Result;
+use ::fat32::{
+    FatDirEntry,
+    FatImage,
+    FatResolvedPath,
+};
 use ::indicatif::{
     ProgressBar,
     ProgressStyle,
@@ -218,9 +223,7 @@ impl FatManifest {
 /// The scratch directory is left out: the write operations work in it, so its contents change
 /// while they run and the read operations must not pick it.
 fn scan_fat_image(image_path: &Path) -> Result<FatManifest> {
-    let file = std::fs::File::open(image_path)?;
-    let storage = fatfs::StdIoWrapper::new(file);
-    let fs = fatfs::FileSystem::new(storage, fatfs::FsOptions::new())
+    let image: FatImage = FatImage::open(std::fs::read(image_path)?)
         .map_err(|e| anyhow::anyhow!("failed to open FAT image: {e}"))?;
 
     let scratch_name: &str = SCRATCH_DIR.trim_start_matches('/');
@@ -229,23 +232,15 @@ fn scan_fat_image(image_path: &Path) -> Result<FatManifest> {
     let mut file_sizes: Vec<u64> = Vec::new();
     let mut dirs: Vec<String> = vec!["/".to_string()];
 
-    // Walk the directory tree with a stack of (Dir, absolute_path) pairs.
+    // Walk the directory tree with a stack of paths relative to the root of the image.
     let mut stack: Vec<String> = vec![String::new()];
     while let Some(dir_path) = stack.pop() {
-        let dir = if dir_path.is_empty() {
-            fs.root_dir()
-        } else {
-            fs.root_dir()
-                .open_dir(&dir_path)
-                .map_err(|e| anyhow::anyhow!("failed to open {dir_path}: {e}"))?
-        };
+        let entries: Vec<FatDirEntry> = FatResolvedPath::new(dir_path.clone())
+            .and_then(|path| image.fat().read_dir(&path))
+            .map_err(|e| anyhow::anyhow!("failed to read {dir_path}: {e}"))?;
 
-        for entry in dir.iter() {
-            let entry = entry.map_err(|e| anyhow::anyhow!("failed to read entry: {e}"))?;
-            let name: String = entry.file_name();
-            if name == "." || name == ".." {
-                continue;
-            }
+        for entry in entries {
+            let name: String = entry.name;
             if dir_path.is_empty() && name == scratch_name {
                 continue;
             }
@@ -256,7 +251,7 @@ fn scan_fat_image(image_path: &Path) -> Result<FatManifest> {
                 format!("/{dir_path}/{name}")
             };
 
-            if entry.is_dir() {
+            if entry.is_dir {
                 dirs.push(abs_path.clone());
                 let rel: String = if dir_path.is_empty() {
                     name
@@ -266,7 +261,7 @@ fn scan_fat_image(image_path: &Path) -> Result<FatManifest> {
                 stack.push(rel);
             } else {
                 files.push(abs_path);
-                file_sizes.push(entry.len());
+                file_sizes.push(entry.size);
             }
         }
     }

@@ -11,6 +11,7 @@
 // Imports
 //==================================================================================================
 
+use ::fat32::FatImage;
 use ::std::{
     env,
     path::Path,
@@ -84,43 +85,14 @@ fn main() {
 fn generate_fat_image(path: &Path) {
     let size: usize = 128 * 1024;
 
-    // Create zeroed file.
-    let buf: Vec<u8> = vec![0u8; size];
-    std::fs::write(path, &buf).expect("failed to create FAT image file");
-
-    // Format as FAT.
-    {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .expect("failed to open FAT image for formatting");
-        let mut storage = fatfs::StdIoWrapper::new(file);
-        fatfs::format_volume(&mut storage, fatfs::FormatVolumeOptions::new())
-            .expect("failed to format FAT volume");
+    let mut payload: Vec<u8> = vec![0u8; FIXTURE_LEN];
+    for (i, byte) in payload.iter_mut().enumerate() {
+        *byte = i as u8;
     }
 
-    // Write the fixture file into the FAT image.
-    {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .expect("failed to open FAT image for writing");
-        let storage = fatfs::StdIoWrapper::new(file);
-        let fs = fatfs::FileSystem::new(storage, fatfs::FsOptions::new())
-            .expect("failed to open FAT filesystem");
-        let root = fs.root_dir();
-
-        let mut payload: Vec<u8> = vec![0u8; FIXTURE_LEN];
-        for (i, byte) in payload.iter_mut().enumerate() {
-            *byte = i as u8;
-        }
-
-        let mut fixture = root
-            .create_file(FIXTURE_NAME)
-            .expect("failed to create fixture file");
-        fatfs::Write::write_all(&mut fixture, &payload).expect("failed to write fixture file");
-        fatfs::Write::flush(&mut fixture).expect("failed to flush fixture file");
-    }
+    let image: FatImage = FatImage::format(size).expect("failed to format FAT volume");
+    image
+        .create_file(FIXTURE_NAME, &payload)
+        .expect("failed to write fixture file");
+    std::fs::write(path, image.into_bytes()).expect("failed to write FAT image file");
 }

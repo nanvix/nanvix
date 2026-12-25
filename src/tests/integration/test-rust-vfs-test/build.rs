@@ -11,6 +11,7 @@
 // Imports
 //==================================================================================================
 
+use ::fat32::FatImage;
 use ::std::{
     env,
     path::Path,
@@ -70,50 +71,18 @@ fn main() {
 fn generate_fat_image(path: &Path) {
     let size: usize = 128 * 1024;
 
-    // Create zeroed file.
-    let buf: Vec<u8> = vec![0u8; size];
-    std::fs::write(path, &buf).expect("failed to create FAT image file");
+    let image: FatImage = FatImage::format(size).expect("failed to format FAT volume");
 
-    // Format as FAT.
-    {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .expect("failed to open FAT image for formatting");
-        let mut storage = fatfs::StdIoWrapper::new(file);
-        fatfs::format_volume(&mut storage, fatfs::FormatVolumeOptions::new())
-            .expect("failed to format FAT volume");
-    }
+    // Create hello.txt in root.
+    image
+        .create_file("hello.txt", b"Hello from FAT32 on Nanvix!\n")
+        .expect("failed to write hello.txt");
 
-    // Write test files into the FAT image.
-    {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .expect("failed to open FAT image for writing");
-        let storage = fatfs::StdIoWrapper::new(file);
-        let fs = fatfs::FileSystem::new(storage, fatfs::FsOptions::new())
-            .expect("failed to open FAT filesystem");
-        let root = fs.root_dir();
+    // Create a subdirectory with a nested file.
+    image.create_dir("subdir").expect("failed to create subdir");
+    image
+        .create_file("subdir/nested.txt", b"nested content\n")
+        .expect("failed to write nested.txt");
 
-        // Create hello.txt in root.
-        let mut hello = root
-            .create_file("hello.txt")
-            .expect("failed to create hello.txt");
-        fatfs::Write::write_all(&mut hello, b"Hello from FAT32 on Nanvix!\n")
-            .expect("failed to write hello.txt");
-        fatfs::Write::flush(&mut hello).expect("failed to flush hello.txt");
-
-        // Create a subdirectory with a nested file.
-        root.create_dir("subdir").expect("failed to create subdir");
-        let subdir = root.open_dir("subdir").expect("failed to open subdir");
-        let mut nested = subdir
-            .create_file("nested.txt")
-            .expect("failed to create nested.txt");
-        fatfs::Write::write_all(&mut nested, b"nested content\n")
-            .expect("failed to write nested.txt");
-        fatfs::Write::flush(&mut nested).expect("failed to flush nested.txt");
-    }
+    std::fs::write(path, image.into_bytes()).expect("failed to write FAT image file");
 }

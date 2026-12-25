@@ -228,7 +228,6 @@ libc = "0.2.186"
 log = "0.4.32"
 cmdline = { path = "src/libs/cmdline", default-features = false }
 koptions = { path = "src/libs/koptions", default-features = false }
-mkramfs = { path = "src/utils/mkramfs" }
 multibin = { path = "src/libs/multibin", default-features = false }
 multiimage = { path = "src/libs/multiimage", default-features = false }
 nanvix = { path = "src/libs/nanvix", default-features = false }
