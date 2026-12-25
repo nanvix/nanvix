@@ -397,8 +397,13 @@ fn no_interfaces() -> Option<Vec<[u8; 4]>> {
     None
 }
 
+/// Confirms that the local host delivers traffic to every address of its interfaces to itself.
+fn delivered_locally(_: [u8; 4]) -> Option<bool> {
+    Some(true)
+}
+
 /// Returns whether `f` permits traffic to `addr`:`port` over `transport`, with the interfaces of
-/// the local host that `interfaces` lists.
+/// the local host that `interfaces` lists, to which the host delivers traffic to itself.
 fn permits_with(
     f: &HostFilter,
     interfaces: InterfaceLookup<'_>,
@@ -406,7 +411,13 @@ fn permits_with(
     addr: [u8; 4],
     port: u16,
 ) -> bool {
-    f.evaluate(transport, addr, port, interfaces) == HostAction::Allow
+    f.evaluate(transport, addr, port, interfaces, &delivered_locally) == HostAction::Allow
+}
+
+/// Returns whether `f` permits TCP traffic to `addr`:8080, with the interface that
+/// [`one_interface`] lists, to which `delivery` tells whether the host delivers traffic to itself.
+fn permits_via(f: &HostFilter, delivery: DeliveryLookup<'_>, addr: [u8; 4]) -> bool {
+    f.evaluate(Some(Transport::Tcp), addr, 8080, &one_interface, delivery) == HostAction::Allow
 }
 
 /// Returns the address from which this host sends to a remote destination, an address of one of its
@@ -506,6 +517,47 @@ fn local_host_rule_fails_closed_without_interface_addresses() {
     // The loopback block needs no list.
     assert!(!permits_with(&blocklist, &no_interfaces, tcp, [127, 0, 0, 2], 8080));
     assert!(permits_with(&allowlist, &no_interfaces, tcp, [127, 0, 0, 2], 8080));
+}
+
+#[test]
+fn local_host_allow_rule_needs_local_delivery() {
+    /// Routes traffic to every address of an interface elsewhere, as for one of another VRF.
+    fn routed_elsewhere(_: [u8; 4]) -> Option<bool> {
+        Some(false)
+    }
+    /// Fails to find out whether the local host delivers traffic to an address to itself.
+    fn unknown(_: [u8; 4]) -> Option<bool> {
+        None
+    }
+    let allowlist = policy(HostAction::Deny, &["tcp:host:8080"], &[], false);
+    let blocklist = policy(HostAction::Allow, &[], &["tcp:host:8080"], false);
+    assert!(permits_via(&allowlist, &delivered_locally, INTERFACE));
+    for delivery in [&routed_elsewhere as DeliveryLookup<'_>, &unknown] {
+        // An allow rule fails closed, but the loopback block needs no route.
+        assert!(!permits_via(&allowlist, delivery, INTERFACE));
+        assert!(permits_via(&allowlist, delivery, [127, 0, 0, 2]));
+        // A deny rule does not need local delivery, since denying more traffic is safe.
+        assert!(!permits_via(&blocklist, delivery, INTERFACE));
+    }
+}
+
+#[test]
+fn local_delivery_is_looked_up_once_for_an_address_of_an_interface() {
+    let lookups: ::std::cell::Cell<usize> = ::std::cell::Cell::new(0);
+    let counting = |_: [u8; 4]| {
+        lookups.set(lookups.get() + 1);
+        Some(false)
+    };
+    // Two allow rules for the local host look up the route once.
+    let f = policy(HostAction::Deny, &["tcp:host:8080", "host"], &[], false);
+    assert!(!permits_via(&f, &counting, INTERFACE));
+    assert_eq!(lookups.get(), 1);
+    // Neither a deny rule, the loopback block, nor an address of no interface needs a route.
+    let blocklist = policy(HostAction::Allow, &[], &["tcp:host:8080"], false);
+    assert!(!permits_via(&blocklist, &counting, INTERFACE));
+    assert!(permits_via(&f, &counting, [127, 0, 0, 2]));
+    assert!(!permits_via(&f, &counting, NEIGHBOR));
+    assert_eq!(lookups.get(), 1);
 }
 
 #[test]

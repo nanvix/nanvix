@@ -864,6 +864,9 @@ fn local_host_allow_rule_covers_every_local_address() {
     let sent: Result<(), ErrorCode> = sendto(&daemon, datagram, b"ping", &loopback(other_port));
     assert_eq!(sent, Err(ErrorCode::PermissionDenied), "sendto() to another port");
     connect(&daemon, datagram, &loopback(port)).expect("connect() to the receiver");
+    // A connected socket that sends to an explicit destination is checked as well.
+    let sent: Result<(), ErrorCode> = sendto(&daemon, datagram, b"ping", &loopback(other_port));
+    assert_eq!(sent, Err(ErrorCode::PermissionDenied), "sendto() to another port, connected");
     // The policy permits the other addresses too. Another process may own the port at them, so the
     // socket connects to them, which sends nothing; the host may still fail such a connection.
     for octets in local_host_addresses() {

@@ -40,8 +40,42 @@ fn handle_conversion_roundtrip() {
     assert_eq!(back, original, "handle roundtrip should be identity");
 }
 
+// ---- Local host -----------------------------------------------------------------------------
+
 /// Tests that the listing keeps unicast addresses only: no multicast group or broadcast address.
 #[test]
 fn multicast_and_broadcast_addresses_are_not_unicast() {
     assert!(is_unicast([10, 0, 0, 1]) && !is_unicast([224, 0, 0, 1]) && !is_unicast([255; 4]));
+}
+
+/// Tests that the host notifies the changes of its addresses to a watch, which takes them without
+/// blocking.
+#[test]
+fn address_watch_takes_changes_without_blocking() {
+    let mut watch: AddressWatch = AddressWatch::new().expect("the host should watch its addresses");
+    // An address may change meanwhile, so whether one did is not checked.
+    let _: bool = watch.take();
+}
+
+/// Tests that the host delivers traffic to the loopback address and to the address from which it
+/// sends to a remote destination to itself, and not traffic to a multicast destination, and that it
+/// takes the protocol and the port of the traffic, which its routing rules may match.
+#[test]
+fn local_delivery_follows_the_routes_of_the_host() {
+    assert_eq!(delivers_locally([127, 0, 0, 1], None), Ok(true));
+    for transport in [Transport::Tcp, Transport::Udp] {
+        assert_eq!(delivers_locally([127, 0, 0, 1], Some((transport, 8080))), Ok(true));
+    }
+    // Connecting a UDP socket sends nothing: it only picks the route and the source address.
+    let socket: ::std::net::UdpSocket =
+        ::std::net::UdpSocket::bind("0.0.0.0:0").expect("the host should bind a UDP socket");
+    if let (Ok(()), Ok(::std::net::SocketAddr::V4(source))) =
+        (socket.connect("192.0.2.1:9"), socket.local_addr())
+    {
+        assert_eq!(delivers_locally(source.ip().octets(), None), Ok(true), "{source}");
+    }
+    // Whatever the routes of the host are, the route of Linux to a multicast destination, if any,
+    // has the multicast type, so it is not a local one. A unicast address may route locally on any
+    // host, even one that no interface has (`ip route add local 192.0.2.1 dev lo`).
+    assert_eq!(delivers_locally([224, 0, 0, 251], None), Ok(false));
 }

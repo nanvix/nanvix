@@ -84,3 +84,13 @@ fn owned_addresses_exclude_unconfirmed_ones() {
     ];
     assert_eq!(owned_ipv4_addresses(&rows), [[10, 0, 0, 1], [10, 0, 0, 4]]);
 }
+
+/// Tests that the host registers the callback of a watch of its addresses, which takes the changes
+/// without waiting, and that dropping the watch cancels the registration.
+#[test]
+fn address_watch_registers_its_callback() {
+    let mut watch: AddressWatch = AddressWatch::new().expect("the host should watch its addresses");
+    // An address may change meanwhile, so whether one did is not checked.
+    let _: bool = watch.take();
+    drop(watch);
+}

@@ -481,6 +481,251 @@ fn is_unicast(octets: [u8; 4]) -> bool {
     octets != [255; 4] && !::std::net::Ipv4Addr::from(octets).is_multicast()
 }
 
+use ::std::os::fd::{
+    AsRawFd,
+    FromRawFd,
+    OwnedFd,
+};
+
+/// Creates a socket that is closed on `exec()`, or returns the error of the host.
+fn new_socket(
+    domain: libc::c_int,
+    kind: libc::c_int,
+    protocol: libc::c_int,
+) -> Result<OwnedFd, i32> {
+    // SAFETY: the call takes no pointer.
+    let socket: RawSocket = unsafe { libc::socket(domain, kind | libc::SOCK_CLOEXEC, protocol) };
+    if socket_failed(socket) {
+        return Err(last_socket_error());
+    }
+    // SAFETY: the socket is new, and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(socket) })
+}
+
+/// Creates a routing socket of netlink that does not block, or returns the error of the host.
+fn routing_socket() -> Result<OwnedFd, i32> {
+    new_socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_NONBLOCK, libc::NETLINK_ROUTE)
+}
+
+/// Watch of the IPv4 addresses of the interfaces of the host: a netlink socket that receives a
+/// message each time one is added or removed, which Linux sends before the change takes effect.
+pub(crate) struct AddressWatch {
+    /// Netlink socket, which does not block.
+    socket: OwnedFd,
+}
+
+impl AddressWatch {
+    /// Creates a watch, or returns the error of creating its socket.
+    pub(crate) fn new() -> Result<Self, i32> {
+        let socket: OwnedFd = routing_socket()?;
+        // SAFETY: an all-zero `sockaddr_nl` is valid.
+        let mut address: libc::sockaddr_nl = unsafe { ::core::mem::zeroed() };
+        address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        address.nl_groups = libc::RTMGRP_IPV4_IFADDR as u32;
+        let length: SocklenT = size_of::<libc::sockaddr_nl>() as SocklenT;
+        // SAFETY: `address` is valid for reads of `length` bytes.
+        if unsafe { libc::bind(socket.as_raw_fd(), (&raw const address).cast(), length) } != 0 {
+            return Err(last_socket_error());
+        }
+        Ok(Self { socket })
+    }
+
+    /// Returns whether an address changed since the last call, or since the watch was created.
+    /// Lost messages and a failure to receive them may hide a change, so they count as one.
+    pub(crate) fn take(&mut self) -> bool {
+        let mut changed: bool = false;
+        // The content of a message does not matter, so a short buffer truncates it.
+        let mut buffer: [u8; 64] = [0; 64];
+        loop {
+            // SAFETY: `buffer` is valid for writes of its length.
+            let received: isize = unsafe {
+                libc::recv(self.socket.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len(), 0)
+            };
+            if received >= 0 {
+                changed = true;
+                continue;
+            }
+            match last_socket_error() {
+                libc::EAGAIN => return changed,
+                libc::EINTR => {},
+                libc::ENOBUFS => changed = true,
+                _ => return true,
+            }
+        }
+    }
+}
+
+//==================================================================================================
+// Local Delivery
+//==================================================================================================
+
+use crate::filter::Transport;
+
+/// Attribute of a route request with the IP protocol of the traffic, which the `libc` crate does
+/// not define.
+const RTA_IP_PROTO: libc::c_ushort = 27;
+
+/// Attribute of a route request with the destination port of the traffic, which the `libc` crate
+/// does not define.
+const RTA_DPORT: libc::c_ushort = 29;
+
+/// Header of a routing message (`struct rtmsg`), which the `libc` crate does not define.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+// The kernel reads the fields of a request.
+#[allow(dead_code)]
+struct RouteHeader {
+    family: u8,
+    destination_length: u8,
+    source_length: u8,
+    tos: u8,
+    table: u8,
+    protocol: u8,
+    scope: u8,
+    kind: u8,
+    flags: u32,
+}
+
+/// Attribute of a routing message with a value of at most 32 bits, which it pads.
+#[repr(C)]
+#[allow(dead_code)]
+struct RouteAttribute {
+    header: libc::rtattr,
+    value: [u8; 4],
+}
+
+impl RouteAttribute {
+    /// Creates the attribute `kind` with `value`.
+    fn new<const N: usize>(kind: libc::c_ushort, value: [u8; N]) -> Self {
+        const { assert!(N <= 4) };
+        let mut padded: [u8; 4] = [0; 4];
+        padded[..N].copy_from_slice(&value);
+        let header: libc::rtattr = libc::rtattr {
+            rta_len: (size_of::<libc::rtattr>() + N) as libc::c_ushort,
+            rta_type: kind,
+        };
+        Self {
+            header,
+            value: padded,
+        }
+    }
+}
+
+/// Request of the route that a socket takes to a destination (`RTM_GETROUTE`), for traffic of a
+/// protocol to a port, which its last two attributes give, if known.
+#[repr(C)]
+#[allow(dead_code)]
+struct RouteRequest {
+    header: libc::nlmsghdr,
+    route: RouteHeader,
+    destination: RouteAttribute,
+    device: RouteAttribute,
+    mark: RouteAttribute,
+    protocol: RouteAttribute,
+    port: RouteAttribute,
+}
+
+/// Sequence number of a route request, which has a socket of its own.
+const ROUTE_REQUEST_SEQUENCE: u32 = 1;
+
+/// Returns whether the host delivers traffic that a socket of the network daemon sends to `addr`
+/// (network-order octets) to itself: whether the route of the host to `addr` for that socket is a
+/// local one, for the traffic of `flow` (its transport and destination port), if known. An error
+/// reply, such as the one for a destination without a route, means that it is not. Returns the
+/// error of the host if the lookup fails, such as before Linux 5.1, which cannot tell the device of
+/// a socket (`SO_BINDTOIFINDEX`).
+pub(crate) fn delivers_locally(addr: [u8; 4], flow: Option<(Transport, u16)>) -> Result<bool, i32> {
+    // The guest cannot set the socket options that steer routing (the device, the mark, and the
+    // type of service), so the sockets of the daemon have the device and the mark that the host
+    // gives a new one, as `ip vrf exec` binds each to the device of a VRF.
+    let probe: OwnedFd = new_socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
+    let option = |name: libc::c_int| -> Result<libc::c_int, i32> {
+        let mut value: libc::c_int = 0;
+        let mut length: SocklenT = size_of::<libc::c_int>() as SocklenT;
+        let value_ptr: *mut libc::c_void = (&raw mut value).cast();
+        // SAFETY: `value` is valid for writes of `length` bytes, and the host reports an invalid
+        // socket as an error.
+        match unsafe {
+            raw_getsockopt(probe.as_raw_fd(), libc::SOL_SOCKET, name, value_ptr, &mut length)
+        } {
+            0 => Ok(value),
+            _ => Err(last_socket_error()),
+        }
+    };
+    let device: libc::c_int = option(libc::SO_BINDTOIFINDEX)?;
+    let mark: libc::c_int = option(libc::SO_MARK)?;
+    // Routing rules may match the protocol and the ports of the traffic. The request gives the
+    // protocol and the destination port, if known, and leaves out their attributes otherwise. The
+    // source address and port are not known: the host picks them when a socket connects or sends.
+    let (protocol, port, length): (libc::c_int, u16, usize) = match flow {
+        Some((Transport::Tcp, port)) => (libc::IPPROTO_TCP, port, size_of::<RouteRequest>()),
+        Some((Transport::Udp, port)) => (libc::IPPROTO_UDP, port, size_of::<RouteRequest>()),
+        None => (0, 0, size_of::<RouteRequest>() - 2 * size_of::<RouteAttribute>()),
+    };
+    let request: RouteRequest = RouteRequest {
+        header: libc::nlmsghdr {
+            nlmsg_len: length as u32,
+            nlmsg_type: libc::RTM_GETROUTE,
+            nlmsg_flags: libc::NLM_F_REQUEST as u16,
+            nlmsg_seq: ROUTE_REQUEST_SEQUENCE,
+            nlmsg_pid: 0,
+        },
+        route: RouteHeader {
+            family: libc::AF_INET as u8,
+            destination_length: 32,
+            ..RouteHeader::default()
+        },
+        destination: RouteAttribute::new(libc::RTA_DST, addr),
+        device: RouteAttribute::new(libc::RTA_OIF, device.to_ne_bytes()),
+        mark: RouteAttribute::new(libc::RTA_MARK, mark.to_ne_bytes()),
+        protocol: RouteAttribute::new(RTA_IP_PROTO, [protocol as u8]),
+        port: RouteAttribute::new(RTA_DPORT, port.to_be_bytes()),
+    };
+    let socket: OwnedFd = routing_socket()?;
+    // SAFETY: an all-zero `sockaddr_nl` is valid.
+    let mut kernel: libc::sockaddr_nl = unsafe { ::core::mem::zeroed() };
+    kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    // SAFETY: `request` and `kernel` are valid for reads of their sizes.
+    let sent: isize = unsafe {
+        libc::sendto(
+            socket.as_raw_fd(),
+            (&raw const request).cast(),
+            length,
+            0,
+            (&raw const kernel).cast(),
+            size_of::<libc::sockaddr_nl>() as SocklenT,
+        )
+    };
+    if sent < 0 {
+        return Err(last_socket_error());
+    }
+    // The kernel replies before `sendto()` returns, so the reply is not waited for. It holds a
+    // header, and a routing message or an error code, which the rest of the buffer may truncate.
+    let mut reply: [u32; 64] = [0; 64];
+    // SAFETY: `reply` is valid for writes of its size.
+    let received: isize = unsafe {
+        libc::recv(socket.as_raw_fd(), reply.as_mut_ptr().cast(), size_of_val(&reply), 0)
+    };
+    let received: usize = usize::try_from(received).map_err(|_| last_socket_error())?;
+    let message: *const libc::nlmsghdr = reply.as_ptr().cast();
+    // SAFETY: the header is in `reply`, and aligned like it.
+    let header: libc::nlmsghdr = unsafe { message.read() };
+    if received < size_of::<libc::nlmsghdr>() + size_of::<RouteHeader>()
+        || header.nlmsg_seq != ROUTE_REQUEST_SEQUENCE
+    {
+        return Err(libc::EBADMSG);
+    }
+    if libc::c_int::from(header.nlmsg_type) == libc::NLMSG_ERROR {
+        return Ok(false);
+    }
+    if header.nlmsg_type != libc::RTM_NEWROUTE {
+        return Err(libc::EBADMSG);
+    }
+    // SAFETY: the routing message follows the header in `reply`, aligned like it.
+    let route: RouteHeader = unsafe { message.add(1).cast::<RouteHeader>().read() };
+    Ok(route.kind == libc::RTN_LOCAL)
+}
+
 //==================================================================================================
 // Tests
 //==================================================================================================
