@@ -311,6 +311,9 @@ pub(crate) unsafe fn raw_accept(
     libc::accept4(fd, addr, addrlen, libc::SOCK_NONBLOCK)
 }
 
+/// Level of the options that apply to sockets of every protocol.
+pub(crate) const SOL_SOCKET: libc::c_int = libc::SOL_SOCKET;
+
 /// Option of the socket level that reports and clears the pending error of a socket.
 pub(crate) const SO_ERROR: libc::c_int = libc::SO_ERROR;
 
@@ -329,16 +332,69 @@ pub(crate) fn raw_at_mark(fd: RawSocket) -> bool {
     unsafe { libc::ioctl(fd, SIOCATMARK, &mut at_mark) == 0 && at_mark != 0 }
 }
 
-/// Raw operation to read the integer option `name` of the socket level into `value`. Returns 0 on
-/// success and -1 on failure, with the platform errno set.
+/// Raw operation to read the option `name` of the protocol level `level` into the `len` bytes at
+/// `value`, which it updates to the size of the value. Returns 0 on success and -1 on failure,
+/// with the platform errno set.
 #[inline]
-pub(crate) unsafe fn raw_socket_option(
+pub(crate) unsafe fn raw_getsockopt(
     fd: RawSocket,
+    level: libc::c_int,
     name: libc::c_int,
-    value: &mut libc::c_int,
+    value: *mut libc::c_void,
+    len: &mut SocklenT,
 ) -> libc::c_int {
-    let mut len: SocklenT = size_of::<libc::c_int>() as SocklenT;
-    libc::getsockopt(fd, libc::SOL_SOCKET, name, (value as *mut libc::c_int).cast(), &mut len)
+    libc::getsockopt(fd, level, name, value, len)
+}
+
+/// Raw operation to set the option `name` of the protocol level `level` to the `len` bytes at
+/// `value`. Returns 0 on success and -1 on failure, with the platform errno set.
+#[inline]
+pub(crate) unsafe fn raw_setsockopt(
+    fd: RawSocket,
+    level: libc::c_int,
+    name: libc::c_int,
+    value: *const libc::c_void,
+    len: SocklenT,
+) -> libc::c_int {
+    libc::setsockopt(fd, level, name, value, len)
+}
+
+//==================================================================================================
+// Socket Options
+//==================================================================================================
+
+use ::syscall::sys::socket::{
+    SocketOption,
+    SocketOptionValue,
+};
+
+/// Structure of the value of the host option `SO_LINGER`.
+pub(crate) type RawLinger = libc::linger;
+
+/// Returns the level and the name of the host option that implements `option`, or `None` if the
+/// host does not apply it: Linux applies every option.
+pub(crate) fn host_option(option: SocketOption) -> Option<(libc::c_int, libc::c_int)> {
+    Some(match option {
+        SocketOption::Broadcast => (libc::SOL_SOCKET, libc::SO_BROADCAST),
+        SocketOption::Error => (libc::SOL_SOCKET, libc::SO_ERROR),
+        SocketOption::KeepAlive => (libc::SOL_SOCKET, libc::SO_KEEPALIVE),
+        SocketOption::Linger => (libc::SOL_SOCKET, libc::SO_LINGER),
+        SocketOption::NoDelay => (libc::IPPROTO_TCP, libc::TCP_NODELAY),
+        SocketOption::ReceiveBuffer => (libc::SOL_SOCKET, libc::SO_RCVBUF),
+        SocketOption::ReuseAddress => (libc::SOL_SOCKET, libc::SO_REUSEADDR),
+        SocketOption::SendBuffer => (libc::SOL_SOCKET, libc::SO_SNDBUF),
+        SocketOption::Type => (libc::SOL_SOCKET, libc::SO_TYPE),
+        SocketOption::V6Only => (libc::IPPROTO_IPV6, libc::IPV6_V6ONLY),
+    })
+}
+
+/// Returns the host structure of the `SO_LINGER` value `[l_onoff, l_linger]`, or `None` if the host
+/// cannot represent it.
+pub(crate) fn raw_linger([on, seconds]: SocketOptionValue) -> Option<RawLinger> {
+    Some(libc::linger {
+        l_onoff: on,
+        l_linger: seconds,
+    })
 }
 
 //==================================================================================================

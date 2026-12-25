@@ -150,6 +150,29 @@ impl<T: Copy> SocketTable<T> {
     ///
     /// # Description
     ///
+    /// Updates the information recorded with the open socket of the descriptor `fd` with `update`,
+    /// which runs with the table locked, so that the updates of a socket are serialized: it must
+    /// not block, nor use the table. The calls that pinned the socket before keep the information
+    /// that they got.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns what `update` returns.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::BadFile`]: `fd` does not name an open socket of the table.
+    ///
+    pub fn update<R>(&self, fd: i32, update: impl FnOnce(&mut T) -> R) -> Result<R, ErrorCode> {
+        match self.entries().get_mut(&fd) {
+            Some(entry) if !entry.closed => Ok(update(&mut entry.info)),
+            _ => Err(ErrorCode::BadFile),
+        }
+    }
+
+    ///
+    /// # Description
+    ///
     /// Closes the socket of the descriptor `fd`, which leaves the table at once. If no call is in
     /// flight on the socket, `backend` closes the descriptor now. Otherwise, it cancels the calls
     /// in flight, so that they return promptly, and the last of them closes the descriptor when it

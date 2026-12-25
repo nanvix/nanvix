@@ -392,3 +392,29 @@ fn close_cancels_unix_calls_that_wait_for_their_peer() {
         backend.close(fd).expect("close the socket");
     }
 }
+
+/// Tests that an update changes the information of an open socket for the calls that pin it
+/// afterwards, but not for an earlier one, and that a closed socket cannot be updated.
+#[test]
+fn update_changes_the_information_of_open_sockets() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let table: SocketTable<u8> = SocketTable::default();
+    let fd: i32 = backend
+        .socket(AddressFamily::Inet, SocketType::Datagram, Protocol::Udp)
+        .expect("create a socket");
+    table.insert(fd, 7);
+
+    let earlier: PinnedSocket<'_, u8> = table.pin(&backend, fd).expect("pin the socket");
+    let updated: Result<u8, ErrorCode> = table.update(fd, |info| {
+        *info += 1;
+        *info
+    });
+    assert_eq!(updated, Ok(8), "the update should see the information of the socket");
+    assert_eq!(earlier.info(), 7, "an earlier pin should keep the information that it got");
+    let later: Option<u8> = table.pin(&backend, fd).map(|pinned| pinned.info()).ok();
+    assert_eq!(later, Some(8), "a later pin should get the updated information");
+
+    table.close(&backend, fd).expect("close the socket");
+    assert_eq!(table.update(fd, |info| *info), Err(ErrorCode::BadFile), "the socket is closed");
+    drop(earlier);
+}

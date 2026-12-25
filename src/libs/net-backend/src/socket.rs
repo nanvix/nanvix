@@ -21,7 +21,6 @@ use crate::{
         raw_poll,
         raw_shutdown,
         raw_socket,
-        raw_socket_option,
         raw_socketpair,
         raw_to_i32,
         socket_failed,
@@ -38,6 +37,7 @@ use crate::{
         PLATFORM_POLLWRBAND,
         PLATFORM_POLLWRNORM,
         SOCKETPAIR_SUPPORTED,
+        SOL_SOCKET,
         SO_ERROR,
     },
     types::{
@@ -461,16 +461,7 @@ impl NetBackend {
 
     /// Reads the integer option `name` of the socket level of a socket.
     pub(crate) fn socket_option(&self, sockfd: i32, name: libc::c_int) -> Result<i32, NetError> {
-        let mut value: libc::c_int = 0;
-        // SAFETY: `value` is a valid integer, and the host reports an invalid socket as an error.
-        match unsafe { raw_socket_option(i32_to_raw(sockfd), name, &mut value) } {
-            0 => Ok(value),
-            _ => {
-                let errno: i32 = last_socket_error();
-                error!("libc::getsockopt(): failed with errno={errno:?} (name={name})");
-                Err(NetError::Errno(errno_to_error_code(errno)))
-            },
-        }
+        self.int_option(sockfd, (SOL_SOCKET, name))
     }
 }
 
