@@ -10,9 +10,9 @@
  * @file sys/mman.h
  * @brief Memory management declarations.
  *
- * Declares the memory-mapping protection and flag constants and the mmap/munmap/mremap
- * interfaces. Constants mirror the Rust definitions in the sysapi crate
- * (sys_mman.rs).
+ * Declares the memory-mapping protection and flag constants, the mmap/munmap/mremap
+ * interfaces, and those of POSIX shared-memory objects. Constants mirror the Rust
+ * definitions in the sysapi crate (sys_mman.rs).
  */
 
 #include <sys/types.h>
@@ -85,6 +85,13 @@ extern int msync(void *addr, size_t length, int flags);
  *==================================================================================================*/
 
 extern int madvise(void *addr, size_t length, int advice);
+
+/*==================================================================================================
+ * Shared Memory Objects
+ *==================================================================================================*/
+
+extern int shm_open(const char *name, int oflag, mode_t mode);
+extern int shm_unlink(const char *name);
 
 #ifdef __cplusplus
 }

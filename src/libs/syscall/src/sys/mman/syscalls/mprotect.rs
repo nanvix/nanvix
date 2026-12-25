@@ -56,8 +56,8 @@ use ::sysapi::{
 ///
 /// On success, this function returns empty. On failure, it returns an `Error` indicating the reason
 /// for the failure. If a page of the range is not mapped, or if `prot` allows writes and the range
-/// holds pages of a shared mapping of a file that is not open for writing, no protection is
-/// changed.
+/// holds pages of a shared mapping of a file that is not open for writing, or shared pages of a
+/// shared-memory object that the process may not write, no protection is changed.
 ///
 pub fn mprotect(
     base: VirtualAddress,
@@ -130,6 +130,17 @@ pub fn mprotect(
         && overlapping(&segments.segments.files, base, end).any(|mapping| mapping.file().is_none())
     {
         let reason: &'static str = "shared mapping of a file is not open for writing";
+        ::syslog::warn!("mprotect(): {reason} (base={base:?}, len={len}, prot={prot:?})");
+        return Err(Error::new(ErrorCode::PermissionDenied, reason));
+    }
+
+    // Nor may the shared pages of a shared-memory object that the process may not write.
+    if (c_int::from(prot) & PROT_WRITE) != 0
+        && segments
+            .range(first..end)
+            .any(|(_, segment)| !segment.may_write())
+    {
+        let reason: &'static str = "shared-memory object is not open for writing";
         ::syslog::warn!("mprotect(): {reason} (base={base:?}, len={len}, prot={prot:?})");
         return Err(Error::new(ErrorCode::PermissionDenied, reason));
     }

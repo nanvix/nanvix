@@ -74,6 +74,7 @@ ALL_POSIX_TESTS := \
 	test-c-semaphore \
 	test-c-send \
 	test-c-setjmp \
+	test-c-shm \
 	test-c-signal-exec \
 	test-c-signal-locks \
 	test-c-signal-progress \

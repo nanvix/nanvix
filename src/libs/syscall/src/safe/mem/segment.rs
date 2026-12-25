@@ -21,6 +21,7 @@ use ::sys::{
     },
     kcall,
     kcall::mm::{
+        __kcall_memory_object_map,
         __kcall_mmap,
         __kcall_mmap_shared,
         __kcall_mprotect,
@@ -29,6 +30,7 @@ use ::sys::{
     mm::{
         AccessPermission,
         Address,
+        MemoryObjectIdentifier,
         VirtualAddress,
     },
     pm::ProcessIdentifier,
@@ -53,6 +55,9 @@ pub struct MemorySegment {
     access: AccessPermission,
     /// Whether the pages of the segment are shared rather than private (see [`Self::map`]).
     shared: bool,
+    /// Whether the pages of the segment may become writable: the shared pages of a shared-memory
+    /// object that the process may not write may not (see [`Self::map_object`]).
+    may_write: bool,
 }
 
 impl MemorySegment {
@@ -154,6 +159,59 @@ impl MemorySegment {
             capacity,
             access,
             shared,
+            may_write: true,
+        })
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Creates a memory segment that maps pages of a memory object, from page `first` on, shared or
+    /// private (see [`Self::map`]), with a kernel call. The memory object holds the memory of a
+    /// shared-memory object, whose descriptor gave the process the right to map it.
+    ///
+    /// # Parameters
+    ///
+    /// - `base`: Base address of the segment, which is page-aligned.
+    /// - `capacity`: Capacity of the segment in bytes, which is a multiple of the page size.
+    /// - `access`: Access permissions for the segment.
+    /// - `shared`: Whether the pages of the segment are shared rather than private.
+    /// - `object`: Memory object to map.
+    /// - `first`: First page of the memory object to map.
+    /// - `writable`: Whether the process may write the memory object, so that shared pages may become
+    ///   writable.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns the memory segment. On failure, it returns an `Error`
+    /// indicating the reason for the failure, and no page is mapped.
+    ///
+    pub fn map_object(
+        base: VirtualAddress,
+        capacity: usize,
+        access: AccessPermission,
+        shared: bool,
+        object: MemoryObjectIdentifier,
+        first: usize,
+        writable: bool,
+    ) -> Result<Self, Error> {
+        ::syslog::trace!(
+            "map_object(): base={base:?}, capacity={capacity}, access={access:?}, \
+             shared={shared}, object={object:?}, first={first}"
+        );
+        if !base.is_aligned(PAGE_ALIGNMENT) || capacity == 0 || !capacity.is_multiple_of(PAGE_SIZE)
+        {
+            let reason: &str = "unaligned or empty segment";
+            ::syslog::warn!("map_object(): {reason} (base={base:?}, capacity={capacity})");
+            return Err(Error::new(ErrorCode::BadAddress, reason));
+        }
+        __kcall_memory_object_map(object, first, capacity / PAGE_SIZE, base, access, shared)?;
+        Ok(MemorySegment {
+            base,
+            capacity,
+            access,
+            shared,
+            may_write: !shared || writable,
         })
     }
 
@@ -194,6 +252,20 @@ impl MemorySegment {
     ///
     pub fn is_shared(&self) -> bool {
         self.shared
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Tells whether the pages of the memory segment may become writable (see [`Self::map_object`]).
+    ///
+    /// # Returns
+    ///
+    /// `false` if the segment maps shared pages of a shared-memory object that the process may not
+    /// write, `true` otherwise.
+    ///
+    pub fn may_write(&self) -> bool {
+        self.may_write
     }
 
     ///
@@ -241,6 +313,7 @@ impl MemorySegment {
             capacity: tail,
             access: self.access,
             shared: self.shared,
+            may_write: self.may_write,
         })
     }
 
