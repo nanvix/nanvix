@@ -237,6 +237,12 @@ The `test-rust-kernel` thread-creation argument tests issue the create-thread an
 calls directly on arguments whose flag of the thread data area encodes neither its absence nor its
 presence: each call must fail with `EINVAL`, while a create-thread call on the same arguments with
 either valid flag must create a thread that runs.
+The `test-rust-kernel` MMIO isolation test forks two children, which cannot acquire the
+I/O-management capability, and then attaches the pvclock page, which no other process attaches.
+Each child installs a `SIGSEGV` handler and reads one byte: one at the address where the test
+process maps the page, which `mmio_info()` reports, and the other at the guest-physical address of
+the page. Both reads must fault, as a memory-mapped I/O region is mapped only into the process that
+attaches it.
 The `test-rust-network` pull-timeout cases issue the `recvfrom()` exchange by hand, so that they
 control the wait of the bulk pull of the datagram from the host, and send the datagram only after
 the pull ended: after its timeout expired, or after `SIGALRM` interrupted a pull without a timeout.
