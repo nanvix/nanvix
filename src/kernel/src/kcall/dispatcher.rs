@@ -437,7 +437,8 @@ fn handle_sleep_error(sleep_error: SleepError, restart: KcallRestart) -> KcallRe
                 panic!("failed to exit() (error={:?})", error);
             },
             InterruptReason::TimedOut => {
-                error!("failed to sleep: operation timed out");
+                // Callers set deadlines on purpose, so a wait that reaches one did not fail.
+                trace!("sleep timed out");
                 KcallResult::Error(ErrorCode::OperationTimedOut.into())
             },
             InterruptReason::Signaled => {

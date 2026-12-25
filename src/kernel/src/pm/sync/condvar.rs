@@ -16,6 +16,7 @@ mod test;
 use crate::pm::{
     clock,
     process::SleepError,
+    InterruptReason,
     ProcessManager,
 };
 use ::alloc::{
@@ -27,10 +28,7 @@ use ::core::{
     fmt,
 };
 use ::sys::{
-    error::{
-        Error,
-        ErrorCode,
-    },
+    error::Error,
     pm::{
         ProcessIdentifier,
         ThreadIdentifier,
@@ -219,7 +217,9 @@ impl Condvar {
     ///
     /// # Description
     ///
-    /// Waits on the condition variable.
+    /// Waits on the condition variable, until the calling thread is woken up or interrupted. Once
+    /// `alarm` passes, also if it passed before the call, the wait times out, with
+    /// [`InterruptReason::TimedOut`].
     ///
     /// # Parameters
     ///
@@ -247,18 +247,15 @@ impl Condvar {
 
         let tid: ThreadIdentifier = unsafe { ProcessManager::get() }.get_tid();
 
-        // Check if alarm has already expired.
+        // An alarm that has already expired times out the wait at once, as a later one does.
         if let Some(alarm) = alarm {
             let now: SystemTime = clock::now();
             if now >= alarm {
-                error!(
-                    "wait(): alarm has already expired (pid={:?}, tid={:?}, now={:?}, alarm={:?})",
-                    pid, tid, now, alarm
+                trace!(
+                    "wait(): alarm has already expired (pid={pid:?}, tid={tid:?}, now={now:?}, \
+                     alarm={alarm:?})"
                 );
-                return Err(SleepError::Generic(Error::new(
-                    ErrorCode::OperationTimedOut,
-                    "alarm has already expired",
-                )));
+                return Err(SleepError::Interrupted(InterruptReason::TimedOut));
             }
         }
 

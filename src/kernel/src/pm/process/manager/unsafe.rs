@@ -890,7 +890,13 @@ impl ProcessManager {
 
         // Check if the thread was interrupted.
         if let Some(reason) = interrupt_reason {
-            warn!("interrupted (reason={reason:?})");
+            match reason {
+                // The alarm that the caller set passed, which is not a failure.
+                InterruptReason::TimedOut => trace!("interrupted (reason={reason:?})"),
+                InterruptReason::Killed | InterruptReason::Signaled => {
+                    warn!("interrupted (reason={reason:?})")
+                },
+            }
             return Err(SleepError::Interrupted(reason));
         }
 
