@@ -246,6 +246,7 @@ impl NanvixdSession {
             app_name: format!("gateway-{app_id}"),
             program,
             program_args: String::new(),
+            ..New::default()
         };
         let response: ::reqwest::Response = self
             .client

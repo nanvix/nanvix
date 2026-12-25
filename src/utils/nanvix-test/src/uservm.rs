@@ -138,6 +138,7 @@ impl UserVm {
             app_name: uservm_args.app_name.clone(),
             program: uservm_args.program_path.clone(),
             program_args: uservm_args.combined_program_args(),
+            ..New::default()
         };
 
         let mut request_headers: HeaderMap = uservm_args.headers();

@@ -125,6 +125,7 @@ async fn run(
         NetworkingMode::Disabled,
         HostFilter::allow_all(),
         HostIngress::Deny,
+        false,
         #[cfg(feature = "gdb")]
         gdb_port,
     );

@@ -9,12 +9,24 @@
 //! VM to exit and returns its exit code. A KILL request that names `SIGKILL`, or no signal, stops
 //! the VM at once, waits for it to exit, releases its gateway endpoint, and returns its exit code. A
 //! KILL request that names any other signal delivers it to the guest, and returns once the guest
-//! acknowledges it. Guest stdout data is exposed via the I/O channels for gateway stream support.
+//! acknowledges it. Guest stdout data is exposed via the I/O channels for gateway stream support,
+//! or relayed to the host endpoints that the NEW request named (see [`stdio`]).
+
+//==================================================================================================
+// Modules
+//==================================================================================================
+
+mod stdio;
 
 //==================================================================================================
 // Imports
 //==================================================================================================
 
+use self::stdio::{
+    StdioEndpoints,
+    StdioPaths,
+    ENDPOINT_OPEN_TIMEOUT,
+};
 use crate::{
     message,
     message::{
@@ -112,6 +124,10 @@ const KILL_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// the KILL request fails afterwards.
 const KILL_SIGNAL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Time that the relay of the standard streams of a VM with host endpoints has to stop once it is
+/// released, which it does once it completes the write that it started: it is aborted afterwards.
+const RELAY_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
 //==================================================================================================
 // Structures
 //==================================================================================================
@@ -138,6 +154,9 @@ struct StandaloneVm {
     supervisor: JoinHandle<()>,
     /// Gateway endpoint of the VM, until it is released.
     gateway: Option<Gateway>,
+    /// Relay of the standard streams of the guest with the host endpoints that the NEW request
+    /// named instead of the gateway endpoint, until it is released.
+    endpoints: Option<EndpointRelay>,
 }
 
 ///
@@ -174,6 +193,25 @@ struct Gateway {
     /// rest of the gateway endpoint, removes the gateway socket file on Unix
     /// (see [`GatewayEndpointPath`]).
     _path: GatewayEndpointPath,
+}
+
+///
+/// # Description
+///
+/// Relay of the standard streams of the guest of a VM with the host endpoints that the NEW request
+/// named, along with the task that runs it.
+///
+/// The relay writes the output of the guest to the endpoints until the guest exits, and then
+/// closes them: WAIT requests reply once it did. It is released as a [`Gateway`] is, which drops the
+/// output that the endpoints did not get yet.
+///
+struct EndpointRelay {
+    /// Task that relays the standard streams of the guest.
+    task: JoinHandle<()>,
+    /// Closes once the task stops: once it closed the endpoints, or once it is released.
+    stopped: watch::Receiver<()>,
+    /// Asks the task to stop, which drops the output that it did not write yet.
+    stop: watch::Sender<bool>,
 }
 
 ///
@@ -270,13 +308,19 @@ impl StandaloneVm {
     ///
     /// - `id`: Identifier of the VM.
     /// - `handle`: Handle of the VM.
-    /// - `gateway`: Gateway endpoint of the VM.
+    /// - `gateway`: Gateway endpoint of the VM, if any.
+    /// - `endpoints`: Relay of the standard streams of the guest with host endpoints, if any.
     ///
     /// # Returns
     ///
     /// The supervised VM.
     ///
-    fn supervise(id: UserVmIdentifier, handle: StandaloneVmHandle, gateway: Gateway) -> Self {
+    fn supervise(
+        id: UserVmIdentifier,
+        handle: StandaloneVmHandle,
+        gateway: Option<Gateway>,
+        endpoints: Option<EndpointRelay>,
+    ) -> Self {
         let controller: StandaloneVmController = handle.controller();
         let stopper: StandaloneVmController = controller.clone();
         let aborter: StandaloneVmController = controller.clone();
@@ -300,7 +344,8 @@ impl StandaloneVm {
             kills: kills_tx,
             exit_code: exit_code_rx,
             supervisor,
-            gateway: Some(gateway),
+            gateway,
+            endpoints,
         }
     }
 
@@ -318,7 +363,7 @@ impl StandaloneVm {
     /// # Description
     ///
     /// Tears the VM down: aborts it if it still runs, waits for its supervisor to settle, and then
-    /// releases its gateway endpoint, which removes its gateway socket.
+    /// releases its gateway endpoint, which removes its gateway socket, or its endpoint relay.
     ///
     async fn tear_down(mut self) {
         // Aborting a VM that already exited has no effect.
@@ -326,7 +371,78 @@ impl StandaloneVm {
         if let Err(error) = (&mut self.supervisor).await {
             warn!("tear_down(): VM supervisor failed (error={error:?})");
         }
+        self.release_stdio().await;
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Releases the gateway endpoint of the VM, or the relay of its standard streams with host
+    /// endpoints.
+    ///
+    async fn release_stdio(&mut self) {
         Gateway::release(&mut self.gateway).await;
+        EndpointRelay::release(&mut self.endpoints).await;
+    }
+}
+
+impl EndpointRelay {
+    ///
+    /// # Description
+    ///
+    /// Starts relaying the standard streams of a guest with host endpoints.
+    ///
+    /// # Parameters
+    ///
+    /// - `endpoints`: Host endpoints of the standard streams of the guest.
+    /// - `io`: I/O channels of the guest.
+    ///
+    /// # Returns
+    ///
+    /// The relay.
+    ///
+    fn spawn(endpoints: StdioEndpoints, io: StandaloneVmIo) -> Self {
+        let (stopped_tx, stopped): (watch::Sender<()>, watch::Receiver<()>) = watch::channel(());
+        let (stop, stop_rx): (watch::Sender<bool>, watch::Receiver<bool>) = watch::channel(false);
+        let task: JoinHandle<()> = tokio::spawn(async move {
+            endpoints.relay(io, stop_rx).await;
+            // The channel closes once the task stops, even if it is aborted.
+            drop(stopped_tx);
+        });
+        Self {
+            task,
+            stopped,
+            stop,
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Releases a relay, unless it was released already, as [`Gateway::release`] does: asks its
+    /// task to stop, which closes the endpoints, so that a NEW request may open them again, and
+    /// waits for it. The task completes the write that it started, so that no write of the VM lands
+    /// once the relay is released, unless it does not stop within [`RELAY_STOP_TIMEOUT`].
+    ///
+    async fn release(relay: &mut Option<Self>) {
+        if let Some(Self { task, stop, .. }) = relay.as_mut() {
+            stop.send_replace(true);
+            let stopped: Result<(), ::tokio::task::JoinError> =
+                match timeout(RELAY_STOP_TIMEOUT, &mut *task).await {
+                    Ok(stopped) => stopped,
+                    Err(_) => {
+                        warn!(
+                            "release(): relay did not stop in {RELAY_STOP_TIMEOUT:?}, aborting it"
+                        );
+                        task.abort();
+                        (&mut *task).await
+                    },
+                };
+            if let Some(error) = stopped.err().filter(|error| !error.is_cancelled()) {
+                warn!("release(): endpoint relay failed (error={error:?})");
+            }
+            *relay = None;
+        }
     }
 }
 
@@ -472,7 +588,9 @@ impl super::HttpClient {
     ///
     /// Channels are created locally and the VM's stdout/stdin are bridged through the
     /// [`StandaloneVmIo`] channels. No system VM, control-plane, or gateway connections are
-    /// established. The request fails while a VM runs, and it replaces a VM that exited.
+    /// established. The request fails while a VM runs, and it replaces a VM that exited. If the
+    /// request names host endpoints for the standard streams of the guest, they replace the gateway
+    /// endpoint: the request opens them before it starts the VM, and fails if it cannot.
     ///
     /// # Parameters
     ///
@@ -497,9 +615,20 @@ impl super::HttpClient {
                 error!("serve_new(): {reason}");
                 anyhow::bail!(reason);
             }
-            // The gateway endpoint of the new VM may be bound at the same path.
-            Gateway::release(&mut vm.gateway).await;
+            // The new VM may use the same gateway endpoint path, or the same host endpoints.
+            vm.release_stdio().await;
         }
+
+        let endpoints: Option<StdioEndpoints> = match StdioPaths::of(message) {
+            Some(paths) => match StdioEndpoints::open(paths, ENDPOINT_OPEN_TIMEOUT).await {
+                Ok(endpoints) => Some(endpoints),
+                Err(error) => {
+                    error!("serve_new(): {error:#}");
+                    return Err(error);
+                },
+            },
+            None => None,
+        };
 
         info!("serve_new(): spawning VM in standalone mode");
 
@@ -521,9 +650,27 @@ impl super::HttpClient {
             state.config.networking_mode(),
             state.config.host_filter(),
             state.config.host_ingress(),
+            endpoints
+                .as_ref()
+                .is_some_and(StdioEndpoints::separates_stderr),
             #[cfg(feature = "gdb")]
             state.config.gdb_port(),
         );
+
+        // Each VM gets an identifier of its own, so that a request for the VM that this one
+        // replaces fails instead of reaching this one.
+        let user_vm_id: UserVmIdentifier = guard
+            .as_ref()
+            .map_or(STANDALONE_VM_ID, |vm| UserVmIdentifier::new(u32::from(vm.id).wrapping_add(1)));
+
+        if let Some(endpoints) = endpoints {
+            let relay: EndpointRelay = EndpointRelay::spawn(endpoints, io);
+            *guard = Some(StandaloneVm::supervise(user_vm_id, handle, None, Some(relay)));
+            return Ok(message::NewResponse {
+                user_vm_id,
+                gateway_sockaddr: String::new(),
+            });
+        }
 
         // Cross-platform gateway endpoint: a single point at which a
         // host-side consumer (typically the containerd shim) connects to
@@ -558,19 +705,11 @@ impl super::HttpClient {
         let gateway_bridge: JoinHandle<()> = tokio::spawn(gateway_bridge_task(endpoint, io));
         let gateway_sockaddr: String = gateway_path.as_str().to_string();
 
-        // Each VM gets an identifier of its own, so that a request for the VM that this one
-        // replaces fails instead of reaching this one.
-        let user_vm_id: UserVmIdentifier = guard
-            .as_ref()
-            .map_or(STANDALONE_VM_ID, |vm| UserVmIdentifier::new(u32::from(vm.id).wrapping_add(1)));
-        *guard = Some(StandaloneVm::supervise(
-            user_vm_id,
-            handle,
-            Gateway {
-                bridge: gateway_bridge,
-                _path: gateway_path,
-            },
-        ));
+        let gateway: Gateway = Gateway {
+            bridge: gateway_bridge,
+            _path: gateway_path,
+        };
+        *guard = Some(StandaloneVm::supervise(user_vm_id, handle, Some(gateway), None));
 
         Ok(message::NewResponse {
             user_vm_id,
@@ -585,7 +724,8 @@ impl super::HttpClient {
     ///
     /// Any number of requests may wait for the VM at the same time, and they all get its exit code.
     /// Once the VM exited, a WAIT request gets its exit code at once, until a NEW request replaces
-    /// the VM.
+    /// the VM. If the VM relays the standard streams of its guest with host endpoints, the request
+    /// also waits for the relay to write the last output of the guest and to close the endpoints.
     ///
     /// # Parameters
     ///
@@ -604,6 +744,16 @@ impl super::HttpClient {
     ) -> Result<message::WaitResponse> {
         let (exit_code, _, _) = Self::vm_of(&state, message.user_vm_id).await?;
         let exit_code: i32 = Self::wait_for_exit(exit_code).await?.code;
+        let relay_stopped: Option<watch::Receiver<()>> = match state.vm.lock().await.as_ref() {
+            Some(vm) if vm.id == message.user_vm_id => {
+                vm.endpoints.as_ref().map(|relay| relay.stopped.clone())
+            },
+            _ => None,
+        };
+        if let Some(mut stopped) = relay_stopped {
+            // Nothing is sent through the channel, which only closes, once the relay stops.
+            let _ = stopped.changed().await;
+        }
         debug!("serve_wait(): VM exited (exit_code={exit_code})");
         Ok(message::WaitResponse { exit_code })
     }
@@ -613,7 +763,8 @@ impl super::HttpClient {
     ///
     /// Handles a KILL request. A request that names `SIGKILL`, or no signal, stops the VM at once,
     /// through the shutdown path of its orchestrator, waits for the VM to exit, and releases its
-    /// gateway endpoint, which removes its gateway socket before the exit code is returned. A
+    /// gateway endpoint, which removes its gateway socket before the exit code is returned, or its
+    /// endpoint relay, which drops the output that its host endpoints did not get yet. A
     /// request that names any other signal delivers it to the initial process of the guest, which
     /// may handle it, and returns once the guest acknowledges it, without an exit code: the guest
     /// keeps running, and so does its gateway endpoint.
@@ -669,7 +820,7 @@ impl super::HttpClient {
         let mut guard = state.vm.lock().await;
         if let Some(vm) = guard.as_mut() {
             if vm.exit_code.same_channel(&exit_code_rx) {
-                Gateway::release(&mut vm.gateway).await;
+                vm.release_stdio().await;
             }
         }
         drop(guard);
@@ -1273,6 +1424,7 @@ async fn gateway_bridge_task(endpoint: GatewayEndpoint, io: StandaloneVmIo) {
     let StandaloneVmIo {
         output_rx,
         input_tx,
+        ..
     } = io;
 
     // Accept exactly one connection. On Unix this is a UDS accept; on

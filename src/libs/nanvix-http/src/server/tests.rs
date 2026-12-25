@@ -86,7 +86,7 @@ impl TestServer {
 }
 
 /// Builds a configuration whose VMs fail to boot right away, as their kernel does not exist.
-fn test_config(tmp_dir: &Path, gateway_sockaddr: Option<String>) -> StandaloneConfig {
+pub(crate) fn test_config(tmp_dir: &Path, gateway_sockaddr: Option<String>) -> StandaloneConfig {
     let kernel_binary_path: PathBuf = tmp_dir.join("missing-kernel.elf");
     StandaloneConfig::new(
         kernel_binary_path.to_string_lossy().into_owned(),
@@ -163,6 +163,7 @@ async fn serve_removes_gateway_socket_on_shutdown() {
             .to_string_lossy()
             .into_owned(),
         program_args: String::new(),
+        ..message::New::default()
     };
     let body: String = ::serde_json::to_string(&new_message).expect("failed to encode NEW");
     let request: String = format!(

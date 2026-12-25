@@ -322,7 +322,8 @@ const PULL_LEN: u32 = 16;
 struct IoHandlerHarness {
     guest_tx: mpsc::Sender<IkcFrame>,
     guest_rx: mpsc::Receiver<IkcFrame>,
-    _output_rx: mpsc::Receiver<Vec<u8>>,
+    output_rx: mpsc::Receiver<Vec<u8>>,
+    error_rx: Option<mpsc::Receiver<Vec<u8>>>,
     _input_tx: mpsc::Sender<Vec<u8>>,
     counters: MessageCounters,
     signal_requests: Arc<SignalRequests>,
@@ -331,11 +332,18 @@ struct IoHandlerHarness {
 
 impl IoHandlerHarness {
     fn spawn() -> Self {
+        Self::spawn_with_stderr(false)
+    }
+
+    /// Spawns an I/O handler that keeps the guest's stderr apart from its stdout, if asked to.
+    fn spawn_with_stderr(separate_stderr: bool) -> Self {
         let (guest_tx, vm_stdout_rx): (mpsc::Sender<IkcFrame>, mpsc::Receiver<IkcFrame>) =
             mpsc::channel(CHANNEL_CAPACITY);
         let (vm_stdin_tx, guest_rx): (mpsc::Sender<IkcFrame>, mpsc::Receiver<IkcFrame>) =
             mpsc::channel(CHANNEL_CAPACITY);
         let (output_tx, output_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
+            mpsc::channel(CHANNEL_CAPACITY);
+        let (error_tx, error_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
             mpsc::channel(CHANNEL_CAPACITY);
         let (input_tx, input_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
             mpsc::channel(CHANNEL_CAPACITY);
@@ -346,6 +354,7 @@ impl IoHandlerHarness {
             vm_stdout_rx,
             vm_stdin_tx,
             output_tx,
+            separate_stderr.then_some(error_tx),
             input_rx,
             counters.clone(),
             NetworkingMode::Disabled,
@@ -357,7 +366,8 @@ impl IoHandlerHarness {
         Self {
             guest_tx,
             guest_rx,
-            _output_rx: output_rx,
+            output_rx,
+            error_rx: separate_stderr.then_some(error_rx),
             _input_tx: input_tx,
             counters,
             signal_requests,
@@ -539,4 +549,38 @@ async fn rejected_write_drops_late_data_without_reply() {
     harness.send(pull_header(tid, 2, 0x300)).await;
     assert_empty_pull_completion(harness.recv().await, tid, 2, 0x300);
     harness.shutdown().await;
+}
+
+/// The guest's writes to stderr share the channel of stdout, unless they are kept apart on request.
+#[tokio::test]
+async fn io_handler_keeps_stderr_apart_on_request() {
+    let tid: ThreadIdentifier = ThreadIdentifier::from(21);
+    for separate_stderr in [false, true] {
+        let mut harness: IoHandlerHarness = IoHandlerHarness::spawn_with_stderr(separate_stderr);
+        for (request_id, (fd, data)) in [(STDERR_FILENO, b"err"), (STDOUT_FILENO, b"out")]
+            .into_iter()
+            .enumerate()
+        {
+            let request_id: u32 = u32::try_from(request_id).expect("request id should fit u32");
+            let write: Message = WriteRequest::build(
+                tid,
+                fd,
+                3,
+                [0u8; WriteRequest::BUFFER_SIZE],
+                ProcessIdentifier::KERNEL,
+                MessageType::Ikc,
+            );
+            harness.send(guest_request(write, tid, request_id)).await;
+            harness.send(push_data(tid, request_id, data)).await;
+            // The handler replies to the guest once it forwarded the data.
+            let _reply: IkcFrame = harness.recv().await;
+        }
+        let stderr_rx: &mut mpsc::Receiver<Vec<u8>> = match harness.error_rx.as_mut() {
+            Some(error_rx) => error_rx,
+            None => &mut harness.output_rx,
+        };
+        assert_eq!(stderr_rx.recv().await.as_deref(), Some(&b"err"[..]), "{separate_stderr}");
+        assert_eq!(harness.output_rx.recv().await.as_deref(), Some(&b"out"[..]));
+        harness.shutdown().await;
+    }
 }
