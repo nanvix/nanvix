@@ -27,9 +27,5 @@ sys = { workspace = true, features = ["kcall"] }
 default = []
 std = []
 
-# TODO (#3406): Test the native FAT implementation without rust-fatfs, its test oracle, and drop it.
-[dev-dependencies]
-fatfs = { workspace = true, features = ["std", "alloc", "lfn"] }
-
 [lints]
 workspace = true
