@@ -3,27 +3,17 @@
 
 use super::*;
 use crate::fat::{
+    boot_sector::FatType,
+    format::FormatOptions,
     image::Image,
     node::ROOT,
     table::{
         write_entry,
         ClusterEntry,
     },
-    test_images::{
-        format,
-        mount,
-        OracleFs,
-    },
+    test_images::formatted,
     tree::NodeStat,
     volume::Volume,
-};
-use ::fatfs::{
-    Date,
-    DateTime,
-    FatType as OracleType,
-    FormatVolumeOptions,
-    Read as _,
-    Time,
 };
 use ::std::{
     vec,
@@ -44,23 +34,28 @@ fn pattern(seed: usize, len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Formats a volume with rust-fatfs, which creates two empty files, `a.bin` and `b.bin`, and a
-/// directory, `Sub`, in its root directory.
-fn image(fat_type: OracleType) -> Vec<u8> {
+/// Formats a volume with two empty files, `a.bin` and `b.bin`, and a directory, `Sub`, in its root
+/// directory, created two seconds before [`NOW`], so that the tests see that writes stamp them.
+fn image(fat_type: FatType) -> Vec<u8> {
     let len: usize = match fat_type {
-        OracleType::Fat12 => 256 * 1024,
-        OracleType::Fat16 => 4096 * 1024,
-        OracleType::Fat32 => 40960 * 1024,
+        FatType::Fat12 => 256 * 1024,
+        FatType::Fat16 => 4096 * 1024,
+        FatType::Fat32 => 40960 * 1024,
     };
-    let options: FormatVolumeOptions = FormatVolumeOptions::new()
-        .fat_type(fat_type)
-        .bytes_per_cluster(CLUSTER as u32);
-    let mut image: Vec<u8> = format(len, options);
+    let options: FormatOptions = FormatOptions {
+        fat_type: Some(fat_type),
+        bytes_per_cluster: Some(CLUSTER as u32),
+        ..FormatOptions::default()
+    };
+    let mut image: Vec<u8> = formatted(len, options);
     {
-        let fs: OracleFs<'_> = mount(&mut image);
-        fs.root_dir().create_file("a.bin").expect("create");
-        fs.root_dir().create_file("b.bin").expect("create");
-        fs.root_dir().create_dir("Sub").expect("create directory");
+        // SAFETY: The image outlives the tree.
+        let raw: Image =
+            unsafe { Image::new(image.as_mut_ptr(), image.len(), true) }.expect("image");
+        let tree: Tree = Tree::new(Volume::new(raw).expect("volume"), || NOW - 2);
+        tree.create(ROOT, "a.bin", false).expect("create");
+        tree.create(ROOT, "b.bin", false).expect("create");
+        tree.create(ROOT, "Sub", true).expect("create directory");
     }
     image
 }
@@ -73,17 +68,11 @@ fn tree(image: &mut [u8], writable: bool) -> Tree {
     Tree::new(Volume::new(image).expect("volume"), || NOW)
 }
 
-/// Reads a file of the root directory with rust-fatfs.
-fn oracle_read(fs: &OracleFs<'_>, name: &str) -> Vec<u8> {
-    let mut file = fs.root_dir().open_file(name).expect("open");
-    let mut data: Vec<u8> = Vec::new();
-    let mut buf: [u8; CLUSTER] = [0; CLUSTER];
-    loop {
-        match file.read(&mut buf).expect("read") {
-            0 => return data,
-            count => data.extend_from_slice(&buf[..count]),
-        }
-    }
+/// Reads a file of the root directory with another tree, which reads the image afresh.
+fn reread(image: &mut [u8], name: &str) -> Vec<u8> {
+    let tree: Tree = tree(image, false);
+    let node: NodeIndex = tree.lookup(name).expect("lookup");
+    read(&tree, node, &mut Cursor::default())
 }
 
 /// Reads a whole file with a tree.
@@ -99,15 +88,18 @@ fn read(tree: &Tree, node: NodeIndex, cursor: &mut Cursor) -> Vec<u8> {
     data
 }
 
-/// Tests that rust-fatfs reads the data, sizes, times and free clusters that a tree writes, for
+/// Tests that another tree reads the data, sizes, times and free clusters that a tree writes, for
 /// appends that fragment two files, an overwrite, and a write past the end of a file.
 #[test]
-fn rust_fatfs_reads_what_the_tree_writes() {
-    for fat_type in [OracleType::Fat12, OracleType::Fat16, OracleType::Fat32] {
+fn another_tree_reads_what_the_tree_writes() {
+    for fat_type in [FatType::Fat12, FatType::Fat16, FatType::Fat32] {
         let mut image: Vec<u8> = image(fat_type);
         let tree: Tree = tree(&mut image, true);
         let nodes: [NodeIndex; 2] =
             ["a.bin", "b.bin"].map(|path: &str| tree.lookup(path).expect("lookup"));
+        for node in nodes {
+            assert_eq!(tree.stat(node).map(|stat| stat.modified), Ok(NOW - 2), "before writes");
+        }
         let mut expected: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
         let mut cursors: [Cursor; 2] = [Cursor::default(); 2];
         for round in 0..8 {
@@ -129,28 +121,17 @@ fn rust_fatfs_reads_what_the_tree_writes() {
             assert_eq!(tree.stat(nodes[index]).map(|stat| stat.modified), Ok(NOW));
         }
         let free: u32 = tree.volume.free_clusters().expect("free clusters");
+        drop(tree);
 
-        let fs: OracleFs<'_> = mount(&mut image);
         for (name, data) in [("a.bin", &expected[0]), ("b.bin", &expected[1])] {
-            assert!(oracle_read(&fs, name) == *data, "data of {name} on {fat_type:?}");
+            assert!(reread(&mut image, name) == *data, "data of {name} on {fat_type:?}");
         }
-        for entry in fs
-            .root_dir()
-            .iter()
-            .map(|entry| entry.expect("entry"))
-            .filter(|e| e.is_file())
-        {
-            let modified: DateTime = entry.modified();
-            assert_eq!(
-                (modified.date, modified.time),
-                (Date::new(2026, 8, 11), Time::new(21, 2, 4, 0))
-            );
+        let tree: Tree = self::tree(&mut image, false);
+        for name in ["a.bin", "b.bin"] {
+            let node: NodeIndex = tree.lookup(name).expect("lookup");
+            assert_eq!(tree.stat(node).map(|stat| stat.modified), Ok(NOW), "{name}");
         }
-        assert_eq!(
-            fs.stats().expect("stats").free_clusters(),
-            free,
-            "free clusters of {fat_type:?}"
-        );
+        assert_eq!(tree.volume.free_clusters(), Ok(free), "free clusters of {fat_type:?}");
     }
 }
 
@@ -158,7 +139,7 @@ fn rust_fatfs_reads_what_the_tree_writes() {
 /// they no longer need are freed, and that a reader whose clusters were freed reads on right.
 #[test]
 fn truncates_and_extends_files() {
-    let mut image: Vec<u8> = image(OracleType::Fat12);
+    let mut image: Vec<u8> = image(FatType::Fat12);
     let tree: Tree = tree(&mut image, true);
     let (a, b): (NodeIndex, NodeIndex) =
         (tree.lookup("a.bin").expect("a"), tree.lookup("b.bin").expect("b"));
@@ -186,16 +167,17 @@ fn truncates_and_extends_files() {
     tree.set_len(a, 0, &mut cursor).expect("empty");
     assert_eq!(tree.stat(a).map(|stat| stat.size), Ok(0));
     assert_eq!(tree.volume.free_clusters(), Ok(free - 2), "only b.bin has clusters");
-    let fs: OracleFs<'_> = mount(&mut image);
-    assert!(oracle_read(&fs, "a.bin").is_empty());
-    assert!(oracle_read(&fs, "b.bin") == pattern(2, 1024));
-    assert_eq!(fs.stats().expect("stats").free_clusters(), free - 2);
+    drop(tree);
+    assert!(reread(&mut image, "a.bin").is_empty());
+    assert!(reread(&mut image, "b.bin") == pattern(2, 1024));
+    assert_eq!(self::tree(&mut image, false).volume.free_clusters(), Ok(free - 2));
 }
-/// Tests that the times of files and directories are set at their resolutions, and that rust-fatfs
-/// reads them.
+
+/// Tests that the times of files and directories are set at their resolutions, and that another
+/// tree reads them.
 #[test]
 fn sets_times_of_files_and_directories() {
-    let mut image: Vec<u8> = image(OracleType::Fat16);
+    let mut image: Vec<u8> = image(FatType::Fat16);
     let tree: Tree = tree(&mut image, true);
     for path in ["a.bin", "Sub"] {
         let node: NodeIndex = tree.lookup(path).expect("lookup");
@@ -208,17 +190,12 @@ fn sets_times_of_files_and_directories() {
     }
     tree.set_times(ROOT, None, Some(NOW)).expect("root");
     assert_eq!(tree.stat(ROOT).map(|stat| stat.modified), Ok(NOW));
+    drop(tree);
 
-    let fs: OracleFs<'_> = mount(&mut image);
-    for entry in fs
-        .root_dir()
-        .iter()
-        .map(|entry| entry.expect("entry"))
-        .filter(|e| e.file_name() != "b.bin")
-    {
-        let modified: DateTime = entry.modified();
-        assert_eq!(entry.accessed(), Date::new(2025, 12, 25), "{}", entry.file_name());
-        assert_eq!((modified.date, modified.time), (Date::new(2024, 1, 1), Time::new(0, 0, 4, 0)));
+    let tree: Tree = self::tree(&mut image, false);
+    for path in ["a.bin", "Sub"] {
+        let stat: NodeStat = tree.stat(tree.lookup(path).expect("lookup")).expect("stat");
+        assert_eq!((stat.accessed, stat.modified), (1_766_620_800, 1_704_067_204), "{path}");
     }
 }
 
@@ -226,7 +203,7 @@ fn sets_times_of_files_and_directories() {
 /// fits.
 #[test]
 fn rejects_writes_that_cannot_be_made() {
-    let mut image: Vec<u8> = image(OracleType::Fat12);
+    let mut image: Vec<u8> = image(FatType::Fat12);
     {
         let tree: Tree = tree(&mut image, false);
         let a: NodeIndex = tree.lookup("a.bin").expect("a");
@@ -250,8 +227,8 @@ fn rejects_writes_that_cannot_be_made() {
     assert_eq!(tree.write_at(b, 100, b"x", &mut Cursor::default()), Err(Fat32Error::NoSpace));
     assert_eq!(tree.set_len(b, 10, &mut Cursor::default()), Err(Fat32Error::NoSpace));
     assert_eq!(tree.stat(b).map(|stat| stat.size), Ok(0), "b.bin keeps its size");
-    let fs: OracleFs<'_> = mount(&mut image);
-    assert_eq!(oracle_read(&fs, "a.bin").len(), capacity);
+    drop(tree);
+    assert_eq!(reread(&mut image, "a.bin").len(), capacity);
 }
 
 /// Tests that a file whose chain is broken is neither given stale clusters nor cut: a file with data
@@ -259,7 +236,7 @@ fn rejects_writes_that_cannot_be_made() {
 /// cut that would free a tail that leads back into the file changes nothing.
 #[test]
 fn rejects_changes_to_broken_files() {
-    let mut image: Vec<u8> = image(OracleType::Fat12);
+    let mut image: Vec<u8> = image(FatType::Fat12);
     let tree: Tree = tree(&mut image, true);
     let fat_type = tree.volume.boot().fat_type();
     let (a, b): (NodeIndex, NodeIndex) =

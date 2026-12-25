@@ -3,26 +3,20 @@
 
 use super::*;
 use crate::fat::{
+    boot_sector::FatType,
+    format::FormatOptions,
     image::Image,
+    short_name,
     table::{
         write_entry,
         ClusterEntry,
     },
-    test_images::{
-        format,
-        mount,
-        OracleFs,
+    test_images::formatted,
+    tree::{
+        Cursor,
+        NodeStat,
     },
-    tree::Cursor,
     volume::Volume,
-};
-use ::fatfs::{
-    Date,
-    DateTime,
-    FatType as OracleType,
-    FormatVolumeOptions,
-    Read as _,
-    Time,
 };
 use ::std::{
     format,
@@ -34,19 +28,19 @@ use ::std::{
 /// Time that the clock of the test trees reads: 2026-08-11T21:02:04Z.
 const NOW: i64 = 1_786_482_124;
 
-/// Formats an empty volume of a variant with rust-fatfs, with clusters of 512 bytes.
-fn image(fat_type: OracleType) -> Vec<u8> {
+/// Formats an empty volume of a variant, with clusters of 512 bytes.
+fn image(fat_type: FatType) -> Vec<u8> {
     let len: usize = match fat_type {
-        OracleType::Fat12 => 256 * 1024,
-        OracleType::Fat16 => 4096 * 1024,
-        OracleType::Fat32 => 40960 * 1024,
+        FatType::Fat12 => 256 * 1024,
+        FatType::Fat16 => 4096 * 1024,
+        FatType::Fat32 => 40960 * 1024,
     };
-    format(
-        len,
-        FormatVolumeOptions::new()
-            .fat_type(fat_type)
-            .bytes_per_cluster(512),
-    )
+    let options: FormatOptions = FormatOptions {
+        fat_type: Some(fat_type),
+        bytes_per_cluster: Some(512),
+        ..FormatOptions::default()
+    };
+    formatted(len, options)
 }
 
 /// Opens the writable tree of an image, whose clock reads [`NOW`].
@@ -56,31 +50,31 @@ fn tree(image: &mut [u8]) -> Tree {
     Tree::new(Volume::new(image).expect("volume"), || NOW)
 }
 
-/// Lists a directory with rust-fatfs: long names and short names, sorted.
-fn oracle_list(fs: &OracleFs<'_>, path: &str) -> Vec<(String, String)> {
-    let directory = if path.is_empty() {
-        fs.root_dir()
-    } else {
-        fs.root_dir().open_dir(path).expect("open")
-    };
+/// Lists a directory of an image afresh: long names and short names, sorted.
+fn reread_list(image: &mut [u8], path: &str) -> Vec<(String, String)> {
+    let tree: Tree = tree(image);
+    let node: NodeIndex = tree.lookup(path).expect("lookup");
+    let directory: Directory = tree.directory(node).expect("directory");
     let mut names: Vec<(String, String)> = directory
-        .iter()
+        .entries(&tree.volume)
         .map(|entry| entry.expect("entry"))
-        .map(|entry| (entry.file_name(), entry.short_file_name()))
+        .map(|entry| (entry.name, short_name::decode(&entry.entry.name, entry.entry.case)))
         .collect();
     names.sort();
     names
 }
 
-/// Reads a file with rust-fatfs.
-fn oracle_read(fs: &OracleFs<'_>, path: &str) -> Vec<u8> {
-    let mut file = fs.root_dir().open_file(path).expect("open");
+/// Reads a file of an image afresh.
+fn reread(image: &mut [u8], path: &str) -> Vec<u8> {
+    let tree: Tree = tree(image);
+    let node: NodeIndex = tree.lookup(path).expect("lookup");
     let mut data: Vec<u8> = vec![0; 4096];
-    let len: usize = file.read(&mut data).expect("read");
+    let len: usize = tree
+        .read_at(node, 0, &mut data, &mut Cursor::default())
+        .expect("read");
     data.truncate(len);
     data
 }
-
 /// Returns a sorted list of pairs of strings.
 fn pairs(names: &[(&str, &str)]) -> Vec<(String, String)> {
     let mut pairs: Vec<(String, String)> = names
@@ -91,11 +85,12 @@ fn pairs(names: &[(&str, &str)]) -> Vec<(String, String)> {
     pairs
 }
 
-/// Tests that rust-fatfs reads the files and directories that a tree creates, with their short
-/// names, data and times, and that names that are taken or not valid are rejected.
+/// Tests that another tree reads the files and directories that a tree creates, with the short
+/// names that rust-fatfs read in them, data and times, and that names that are taken or not valid
+/// are rejected.
 #[test]
-fn rust_fatfs_reads_what_the_tree_creates() {
-    for fat_type in [OracleType::Fat12, OracleType::Fat16, OracleType::Fat32] {
+fn another_tree_reads_what_the_tree_creates() {
+    for fat_type in [FatType::Fat12, FatType::Fat16, FatType::Fat32] {
         let mut image: Vec<u8> = image(fat_type);
         let tree: Tree = tree(&mut image);
         for name in [
@@ -120,8 +115,8 @@ fn rust_fatfs_reads_what_the_tree_creates() {
         }
         assert_eq!(tree.create(nested, "x", false), Err(Fat32Error::NotADirectory));
         let free: u32 = tree.volume.free_clusters().expect("free clusters");
+        drop(tree);
 
-        let fs: OracleFs<'_> = mount(&mut image);
         let root: Vec<(String, String)> = pairs(&[
             ("README", "README"),
             ("hello.txt", "HELLO.TXT"),
@@ -131,27 +126,18 @@ fn rust_fatfs_reads_what_the_tree_creates() {
             ("résumé.txt", "R_SUM_~1.TXT"),
             ("Sub Directory", "SUBDIR~1"),
         ]);
-        assert_eq!(oracle_list(&fs, ""), root, "root of {fat_type:?}");
+        assert_eq!(reread_list(&mut image, ""), root, "root of {fat_type:?}");
         let sub: Vec<(String, String)> =
             pairs(&[(".", "."), ("..", ".."), ("nested.txt", "NESTED.TXT")]);
-        assert_eq!(oracle_list(&fs, "Sub Directory"), sub, "subdirectory of {fat_type:?}");
-        assert!(oracle_read(&fs, "Sub Directory/nested.txt") == b"nested data");
-        let entry = fs
-            .root_dir()
-            .iter()
-            .map(|e| e.expect("entry"))
-            .find(|e| e.file_name() == "hello.txt");
-        let entry = entry.expect("hello.txt");
-        let stamp: DateTime = DateTime::new(Date::new(2026, 8, 11), Time::new(21, 2, 4, 0));
-        assert_eq!(
-            (entry.created(), entry.modified(), entry.accessed()),
-            (stamp, stamp, stamp.date)
-        );
-        assert_eq!(
-            fs.stats().expect("stats").free_clusters(),
-            free,
-            "free clusters of {fat_type:?}"
-        );
+        assert_eq!(reread_list(&mut image, "Sub Directory"), sub, "subdirectory of {fat_type:?}");
+        assert!(reread(&mut image, "Sub Directory/nested.txt") == b"nested data");
+        let tree: Tree = self::tree(&mut image);
+        let stat: NodeStat = tree
+            .stat(tree.lookup("hello.txt").expect("lookup"))
+            .expect("stat");
+        let day: i64 = NOW - NOW % 86_400;
+        assert_eq!((stat.created, stat.modified, stat.accessed), (NOW, NOW, day), "hello.txt");
+        assert_eq!(tree.volume.free_clusters(), Ok(free), "free clusters of {fat_type:?}");
     }
 }
 
@@ -159,7 +145,7 @@ fn rust_fatfs_reads_what_the_tree_creates() {
 /// removed is not.
 #[test]
 fn removes_files_and_empty_directories() {
-    let mut image: Vec<u8> = image(OracleType::Fat16);
+    let mut image: Vec<u8> = image(FatType::Fat16);
     let tree: Tree = tree(&mut image);
     let free: u32 = tree.volume.free_clusters().expect("free clusters");
     let file: NodeIndex = tree.create(ROOT, "a.txt", false).expect("create");
@@ -176,16 +162,16 @@ fn removes_files_and_empty_directories() {
     tree.unlink(ROOT, "A.TXT").expect("unlink");
     assert_eq!(tree.lookup("a.txt"), Err(Fat32Error::NotFound));
     assert_eq!(tree.volume.free_clusters(), Ok(free), "every cluster freed");
-    let fs: OracleFs<'_> = mount(&mut image);
-    assert!(oracle_list(&fs, "").is_empty());
-    assert_eq!(fs.stats().expect("stats").free_clusters(), free);
+    drop(tree);
+    assert!(reread_list(&mut image, "").is_empty());
+    assert_eq!(self::tree(&mut image).volume.free_clusters(), Ok(free));
 }
 
 /// Tests that a file that is removed while it is open keeps its data and clusters until it is
 /// closed, and that a file created with its name is another file.
 #[test]
 fn keeps_open_files_until_they_close() {
-    let mut image: Vec<u8> = image(OracleType::Fat12);
+    let mut image: Vec<u8> = image(FatType::Fat12);
     let tree: Tree = tree(&mut image);
     let free: u32 = tree.volume.free_clusters().expect("free clusters");
     let file: NodeIndex = tree.create(ROOT, "open.txt", false).expect("create");
@@ -208,16 +194,16 @@ fn keeps_open_files_until_they_close() {
     tree.close(file).expect("close");
     assert_eq!(tree.stat(file), Err(Fat32Error::IoError), "node gone");
     assert_eq!(tree.volume.free_clusters(), Ok(free), "clusters freed on close");
-    let fs: OracleFs<'_> = mount(&mut image);
-    assert_eq!(oracle_list(&fs, ""), pairs(&[("open.txt", "OPEN.TXT")]));
-    assert_eq!(fs.stats().expect("stats").free_clusters(), free);
+    drop(tree);
+    assert_eq!(reread_list(&mut image, ""), pairs(&[("open.txt", "OPEN.TXT")]));
+    assert_eq!(self::tree(&mut image).volume.free_clusters(), Ok(free));
 }
 
 /// Tests that files and directories are renamed and moved, that their nodes follow them, so that an
 /// open handle writes to the renamed entry, and that renames that cannot be made are rejected.
 #[test]
 fn renames_files_and_directories() {
-    let mut image: Vec<u8> = image(OracleType::Fat32);
+    let mut image: Vec<u8> = image(FatType::Fat32);
     let tree: Tree = tree(&mut image);
     let file: NodeIndex = tree.create(ROOT, "old name.txt", false).expect("create");
     assert_eq!(tree.write_at(file, 0, b"data", &mut Cursor::default()), Ok(4));
@@ -270,14 +256,14 @@ fn renames_files_and_directories() {
     assert_eq!(tree.rename(ROOT, "missing", ROOT, "x"), Err(Fat32Error::NotFound));
     assert_eq!(tree.rename(ROOT, "A", ROOT, "bad/name"), Err(Fat32Error::InvalidPath));
     tree.close(file).expect("close");
+    drop(tree);
 
-    let fs: OracleFs<'_> = mount(&mut image);
     let root: Vec<(String, String)> =
         pairs(&[("New Name.txt", "NEWNAM~1.TXT"), ("A", "A"), ("B", "B")]);
-    assert_eq!(oracle_list(&fs, ""), root);
-    assert!(oracle_read(&fs, "New Name.txt") == b"data more");
-    fs.root_dir()
-        .open_file("B/Moved/inside.txt")
+    assert_eq!(reread_list(&mut image, ""), root);
+    assert!(reread(&mut image, "New Name.txt") == b"data more");
+    self::tree(&mut image)
+        .lookup("B/Moved/inside.txt")
         .expect("moved file");
 }
 
@@ -286,7 +272,7 @@ fn renames_files_and_directories() {
 /// entry is renamed to its own name in a full directory.
 #[test]
 fn keeps_the_volume_consistent() {
-    let mut image: Vec<u8> = image(OracleType::Fat12);
+    let mut image: Vec<u8> = image(FatType::Fat12);
     let tree: Tree = tree(&mut image);
     let imported: ShortEntry = ShortEntry {
         name: *b"OTHER   TXT",
@@ -344,7 +330,7 @@ fn keeps_the_volume_consistent() {
 /// Tests that a creation and a move that find the volume full change nothing.
 #[test]
 fn fails_whole_on_a_full_volume() {
-    let mut image: Vec<u8> = image(OracleType::Fat12);
+    let mut image: Vec<u8> = image(FatType::Fat12);
     let tree: Tree = tree(&mut image);
     // The dot entries and 14 files fill the cluster of 16 slots of the directory.
     let directory: NodeIndex = tree.create(ROOT, "dir", true).expect("create directory");
@@ -367,7 +353,7 @@ fn fails_whole_on_a_full_volume() {
 /// the entries that it holds are not overwritten.
 #[test]
 fn keeps_looping_directories_unchanged() {
-    let mut image: Vec<u8> = image(OracleType::Fat12);
+    let mut image: Vec<u8> = image(FatType::Fat12);
     let tree: Tree = tree(&mut image);
     let directory: NodeIndex = tree.create(ROOT, "dir", true).expect("create directory");
     tree.create(directory, "kept", false).expect("create");

@@ -798,11 +798,11 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
         }
 
         // POSIX rename(2): if destination exists, replace it.
-        // rust-fatfs returns AlreadyExists instead, so we must remove the
-        // target first after validating type compatibility.
+        // The FAT filesystem returns AlreadyExists instead, so we must remove
+        // the target first after validating type compatibility.
         // NOTE: unlink + rename is not atomic — if rename fails after
-        // unlink, the destination is lost. Fixing this requires upstream
-        // rust-fatfs changes.
+        // unlink, the destination is lost. Fixing this requires the FAT
+        // filesystem to replace the destination itself.
         let replaced: bool = match fat.stat(&new_fat_path.path) {
             Ok(dst_stat) => {
                 if src_stat.is_dir && !dst_stat.is_dir {

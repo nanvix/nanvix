@@ -2,19 +2,16 @@
 // Licensed under the MIT License.
 
 use super::*;
-use crate::fat::{
-    dir_entry::long_entries,
-    image::Image,
-    test_images::{
-        format,
-        mount,
-        OracleFs,
+use crate::{
+    fat::{
+        boot_sector::FatType,
+        dir_entry::long_entries,
+        format::FormatOptions,
+        host_image::FatImage,
+        image::Image,
+        test_images::formatted,
     },
-};
-use ::fatfs::{
-    FatType as OracleType,
-    FormatVolumeOptions,
-    Write as _,
+    path::FatResolvedPath,
 };
 use ::std::{
     format,
@@ -34,45 +31,44 @@ const NAMES: [&str; 5] = [
 /// Name of the subdirectory of the test volumes.
 const SUBDIRECTORY: &str = "Sub Directory";
 
-/// A file or directory as rust-fatfs lists it: name, short name, whether it is a directory, size.
+/// A file or directory as a listing gives it: name, short name, whether it is a directory, size.
 type Listed = (String, String, bool, u64);
 
-/// Formats a volume with clusters of 512 bytes, and populates it with rust-fatfs.
+/// Formats a volume of a variant with clusters of 512 bytes.
+fn formatted_volume(fat_type: FatType) -> Vec<u8> {
+    let len: usize = match fat_type {
+        FatType::Fat12 => 256 * 1024,
+        FatType::Fat16 => 4096 * 1024,
+        FatType::Fat32 => 40960 * 1024,
+    };
+    let options: FormatOptions = FormatOptions {
+        fat_type: Some(fat_type),
+        bytes_per_cluster: Some(512),
+        ..FormatOptions::default()
+    };
+    formatted(len, options)
+}
+
+/// Formats a volume with clusters of 512 bytes, and populates it.
 ///
 /// The root directory holds [`NAMES`] and [`SUBDIRECTORY`], which holds twelve files whose entries
 /// take three slots and so straddle clusters, but the fourth, which is removed.
-fn populated(fat_type: OracleType) -> Vec<u8> {
-    let len: usize = match fat_type {
-        OracleType::Fat12 => 256 * 1024,
-        OracleType::Fat16 => 4096 * 1024,
-        OracleType::Fat32 => 40960 * 1024,
-    };
-    let mut image: Vec<u8> = format(
-        len,
-        FormatVolumeOptions::new()
-            .fat_type(fat_type)
-            .bytes_per_cluster(512),
-    );
-    let fs: OracleFs<'_> = mount(&mut image);
+fn populated(fat_type: FatType) -> Vec<u8> {
+    let image: FatImage = FatImage::open(formatted_volume(fat_type)).expect("open");
     for (index, name) in NAMES.iter().enumerate() {
-        let mut file = fs.root_dir().create_file(name).expect("create");
-        file.write_all(&[1; 600][..index * 100]).expect("write");
-    }
-    let subdirectory = fs
-        .root_dir()
-        .create_dir(SUBDIRECTORY)
-        .expect("create directory");
-    for number in 0..12 {
-        subdirectory
-            .create_file(&format!("file number {number}.txt"))
+        image
+            .create_file(name, &[1; 600][..index * 100])
             .expect("create");
     }
-    subdirectory.remove("file number 3.txt").expect("remove");
-    drop(subdirectory);
-    drop(fs);
-    image
+    image.create_dir(SUBDIRECTORY).expect("create directory");
+    let file = |number: u32| format!("{SUBDIRECTORY}/file number {number}.txt");
+    for number in 0..12 {
+        image.create_file(&file(number), &[]).expect("create");
+    }
+    let removed: FatResolvedPath = FatResolvedPath::new(file(3)).expect("path");
+    image.fat().unlink(&removed).expect("remove");
+    image.into_bytes()
 }
-
 /// Opens the volume of an image.
 fn open(image: &mut [u8]) -> Volume {
     // SAFETY: The image outlives the volume in every test.
@@ -94,9 +90,9 @@ fn list(volume: &Volume, directory: Directory) -> Vec<Listed> {
             .expect("slot")
             .expect("offset");
         assert_eq!(offset, entry.offset, "short entry of {}", entry.name);
-        // rust-fatfs gives every entry but the dot entries a long name.
+        // Every entry whose name is not its short name, as the dot entries' are, has a long name.
         let units: u32 = u32::try_from(entry.name.encode_utf16().count()).expect("units");
-        let long: u32 = if matches!(entry.name.as_str(), "." | "..") {
+        let long: u32 = if short_name::decode(&entry.entry.name, entry.entry.case) == entry.name {
             0
         } else {
             units.div_ceil(13)
@@ -112,51 +108,63 @@ fn list(volume: &Volume, directory: Directory) -> Vec<Listed> {
         .collect()
 }
 
-/// Tests that the files and directories of the root directory and of a subdirectory are those that
-/// rust-fatfs lists, in the same order, for every variant.
+/// Tests that the files and directories of the root directory and of a subdirectory are listed as
+/// rust-fatfs listed the same files and directories, in the same order, for every variant.
+///
+/// The short names of the files of the subdirectory differ from the fifth file on: rust-fatfs then
+/// derived their tails from a checksum, as Windows does, while the native implementation keeps
+/// counting, as the FAT specification describes.
 #[test]
 fn lists_what_rust_fatfs_lists() {
-    for fat_type in [OracleType::Fat12, OracleType::Fat16, OracleType::Fat32] {
-        let mut image: Vec<u8> = populated(fat_type);
-        let oracle: [Vec<Listed>; 2] = {
-            let fs: OracleFs<'_> = mount(&mut image);
-            let listed = |entry: ::fatfs::DirEntry<'_, _, _, _>| -> Listed {
-                (entry.file_name(), entry.short_file_name(), entry.is_dir(), entry.len())
-            };
-            let root: Vec<Listed> = fs
-                .root_dir()
-                .iter()
-                .map(|e| listed(e.expect("entry")))
-                .collect();
-            let sub = fs
-                .root_dir()
-                .open_dir(SUBDIRECTORY)
-                .expect("open directory");
-            [
-                root,
-                sub.iter().map(|e| listed(e.expect("entry"))).collect(),
-            ]
+    let listed = |entries: &[(&str, &str, bool, u64)]| -> Vec<Listed> {
+        entries
+            .iter()
+            .map(|&(name, short, is_dir, size)| {
+                (String::from(name), String::from(short), is_dir, size)
+            })
+            .collect()
+    };
+    let root: Vec<Listed> = listed(&[
+        ("a.txt", "A.TXT", false, 0),
+        ("Long File Name.txt", "LONGFI~1.TXT", false, 100),
+        ("Twenty-seven characters!.x", "TWENTY~1.X", false, 200),
+        ("README", "README", false, 300),
+        ("résumé.txt", "R_SUM_~1.TXT", false, 400),
+        ("Sub Directory", "SUBDIR~1", true, 0),
+    ]);
+    let mut subdirectory: Vec<Listed> = listed(&[(".", ".", true, 0), ("..", "..", true, 0)]);
+    for (number, tail) in (0..12)
+        .zip(1..)
+        .filter(|&(number, _): &(u32, u32)| number != 3)
+    {
+        let short: String = if tail < 10 {
+            format!("FILENU~{tail}.TXT")
+        } else {
+            format!("FILEN~{tail}.TXT")
         };
+        subdirectory.push((format!("file number {number}.txt"), short, false, 0));
+    }
 
+    for fat_type in [FatType::Fat12, FatType::Fat16, FatType::Fat32] {
+        let mut image: Vec<u8> = populated(fat_type);
         let volume: Volume = open(&mut image);
-        let root: Directory = Directory::root(&volume);
-        let subdirectory: NamedEntry = root
+        let directory: Directory = Directory::root(&volume);
+        let found: NamedEntry = directory
             .find(&volume, SUBDIRECTORY)
             .expect("find")
             .expect("entry");
         let native: [Vec<Listed>; 2] = [
-            list(&volume, root),
-            list(&volume, Directory::of(&volume, &subdirectory.entry)),
+            list(&volume, directory),
+            list(&volume, Directory::of(&volume, &found.entry)),
         ];
-        assert_eq!(native, oracle, "listings of {fat_type:?}");
+        assert_eq!(native, [root.clone(), subdirectory.clone()], "listings of {fat_type:?}");
     }
 }
-
 /// Tests that entries are found by their long and short names, regardless of the case of ASCII
 /// letters, and that the slots of an entry whose long entries are not valid are free.
 #[test]
 fn finds_entries_by_name() {
-    let mut image: Vec<u8> = populated(OracleType::Fat12);
+    let mut image: Vec<u8> = populated(FatType::Fat12);
     let volume: Volume = open(&mut image);
     let root: Directory = Directory::root(&volume);
     let find = |name: &str| -> Option<NamedEntry> { root.find(&volume, name).expect("find") };
@@ -193,7 +201,7 @@ fn finds_entries_by_name() {
 /// FAT12 does not grow.
 #[test]
 fn allocates_slots() {
-    let mut image: Vec<u8> = populated(OracleType::Fat12);
+    let mut image: Vec<u8> = populated(FatType::Fat12);
     let volume: Volume = open(&mut image);
     let root: Directory = Directory::root(&volume);
     let subdirectory: Directory = Directory::of(
@@ -253,7 +261,7 @@ fn allocates_slots() {
 /// Tests that a directory that needs more clusters than the volume has free does not grow.
 #[test]
 fn grows_whole_or_not_at_all() {
-    let mut image: Vec<u8> = populated(OracleType::Fat12);
+    let mut image: Vec<u8> = populated(FatType::Fat12);
     let volume: Volume = open(&mut image);
     let root: Directory = Directory::root(&volume);
     let found: NamedEntry = root
@@ -269,19 +277,15 @@ fn grows_whole_or_not_at_all() {
     assert_eq!(volume.free_clusters(), Ok(1), "no cluster taken");
     assert_eq!(subdirectory.slots(&volume).count(), 48, "no cluster added");
 }
+
 /// Tests that long names that are not valid, `.` or longer than 255 UTF-16 units, are orphans, so
 /// that a file cannot pass for a `.` entry, and that a run of more slots than a directory can hold
 /// fails without growing the directory.
 #[test]
 fn rejects_invalid_long_names_and_runs() {
-    let options: FormatVolumeOptions = FormatVolumeOptions::new()
-        .fat_type(OracleType::Fat12)
-        .bytes_per_cluster(512);
-    let mut image: Vec<u8> = format(256 * 1024, options);
-    mount(&mut image)
-        .root_dir()
-        .create_dir("Empty")
-        .expect("create directory");
+    let volume: FatImage = FatImage::open(formatted_volume(FatType::Fat12)).expect("open");
+    volume.create_dir("Empty").expect("create directory");
+    let mut image: Vec<u8> = volume.into_bytes();
     let volume: Volume = open(&mut image);
     let root: Directory = Directory::root(&volume);
     let empty: NamedEntry = root

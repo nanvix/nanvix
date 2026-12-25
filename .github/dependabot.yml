@@ -22,7 +22,6 @@ updates:
     pull-request-branch-name:
       separator: "-"
     ignore:
-      - dependency-name: "fatfs"
       - dependency-name: "spin"
       - dependency-name: "talc"
       - dependency-name: "vstd"
