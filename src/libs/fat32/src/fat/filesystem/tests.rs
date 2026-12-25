@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use super::*;
-use crate::fat::RawMemoryStorage;
+use crate::fat::format_volume;
 use ::alloc::{
     vec,
     vec::Vec,
@@ -17,27 +17,20 @@ pub(super) fn test_path(path: &str) -> FatResolvedPath {
 
 /// Helper: creates formatted FAT image in a heap buffer and returns a `Fat`.
 ///
-/// The returned `Vec<u8>` must be kept alive for the lifetime of the `Fat`.
-/// Drop the `Fat` before the `Vec` to avoid use-after-free during
-/// fatfs `FileSystem::drop()`.
+/// The returned `Vec<u8>` must be kept alive for the lifetime of the `Fat`, which reads and writes
+/// it through a pointer: drop the `Fat` before the `Vec`.
 fn make_fat(size: usize) -> (Fat, Vec<u8>) {
     let mut buf: Vec<u8> = vec![0u8; size];
-    let ptr: *mut u8 = buf.as_mut_ptr();
+    format_volume(&mut buf).expect("format should succeed");
 
-    let mut storage: RawMemoryStorage =
-        unsafe { RawMemoryStorage::new(ptr, size).expect("valid storage") };
-    ::fatfs::format_volume(&mut storage, ::fatfs::FormatVolumeOptions::new())
-        .expect("format should succeed");
-
-    let fat: Fat = unsafe { Fat::from_memory(ptr, size).expect("valid fat") };
+    let fat: Fat = unsafe { Fat::from_memory(buf.as_mut_ptr(), size).expect("valid fat") };
     (fat, buf)
 }
 
 /// Wrapper that ensures `Fat` is dropped before its backing buffer.
 ///
-/// When `Fat` is dropped, fatfs `FileSystem::drop()` flushes dirty metadata
-/// back to `RawMemoryStorage`. The buffer must remain valid during that flush.
-/// This wrapper enforces the correct drop order.
+/// `Fat` reads and writes the buffer through a pointer, so the buffer must outlive it. This wrapper
+/// enforces the correct drop order.
 struct FatHandle {
     /// Fat filesystem — dropped first.
     fat: core::mem::ManuallyDrop<Fat>,

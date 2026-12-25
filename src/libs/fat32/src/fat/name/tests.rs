@@ -2,11 +2,13 @@
 // Licensed under the MIT license.
 
 use super::*;
-use crate::fat::RawMemoryStorage;
+use crate::fat::test_images::{
+    self,
+    OracleFs,
+};
 use ::alloc::{
     format,
     string::String,
-    vec,
     vec::Vec,
 };
 
@@ -32,15 +34,8 @@ fn entry_names_match_fatfs() {
         "é".repeat(128),
     ]);
 
-    // Declared first, so that it is dropped after the filesystem, which flushes to it.
-    let mut image: Vec<u8> = vec![0u8; IMG_SIZE];
-    let mut storage: RawMemoryStorage =
-        unsafe { RawMemoryStorage::new(image.as_mut_ptr(), IMG_SIZE).expect("valid storage") };
-    ::fatfs::format_volume(&mut storage, ::fatfs::FormatVolumeOptions::new())
-        .expect("format should succeed");
-    let storage: RawMemoryStorage =
-        unsafe { RawMemoryStorage::new(image.as_mut_ptr(), IMG_SIZE).expect("valid storage") };
-    let fs = ::fatfs::FileSystem::new(storage, ::fatfs::FsOptions::new()).expect("valid fat");
+    let mut image: Vec<u8> = test_images::format(IMG_SIZE, ::fatfs::FormatVolumeOptions::new());
+    let fs: OracleFs<'_> = test_images::mount(&mut image);
     let root = fs.root_dir();
 
     for name in &names {
