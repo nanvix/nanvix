@@ -39,6 +39,7 @@ cmdline = { workspace = true, features = ["std"] }
 default = ["microvm"]
 microvm = ["nanvix/microvm", "nanvixd/microvm"]
 whp = ["nanvix/whp", "nanvixd/whp"]
+gdb = ["nanvix/gdb", "nanvixd/gdb"]
 
 [lints]
 workspace = true

@@ -1026,3 +1026,14 @@ program_args = "--snapshot --hostfs-open"
 extra_nanvixd_args = "-mount ./bin/mount-test-data -kernel-args snapshot"
 expected_output = "hostfs file open"
 expected_exit_code = 255
+
+#===================================================================================================
+# Session Tests
+#===================================================================================================
+
+# The exec supervisor of a session image runs the programs of a ramfs image in one boot.
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "session"
+program = "./bin/session-init.initrd"
+extra_nanvixd_args = "-ramfs ./bin/session-init-test.img"

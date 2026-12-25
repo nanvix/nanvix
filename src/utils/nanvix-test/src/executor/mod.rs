@@ -8,6 +8,7 @@
 mod common;
 pub mod empty;
 pub mod http;
+pub mod session;
 pub mod signal;
 pub mod snapshot_restore;
 pub mod snapshot_save_exit;
@@ -219,6 +220,8 @@ pub enum ExecutorName {
     Empty,
     /// HTTP executor.
     Http,
+    /// Session executor.
+    Session,
     /// Signal executor.
     Signal,
     /// Snapshot save / restore executor.
@@ -247,6 +250,7 @@ impl ExecutorName {
         match identifier {
             "empty" => Ok(Self::Empty),
             "http" => Ok(Self::Http),
+            "session" => Ok(Self::Session),
             "signal" => Ok(Self::Signal),
             "snapshot-restore" => Ok(Self::SnapshotRestore),
             "snapshot-save-exit" => Ok(Self::SnapshotSaveExit),
@@ -269,6 +273,7 @@ impl ExecutorName {
         match self {
             Self::Empty => "empty",
             Self::Http => "http",
+            Self::Session => "session",
             Self::Signal => "signal",
             Self::SnapshotRestore => "snapshot-restore",
             Self::SnapshotSaveExit => "snapshot-save-exit",

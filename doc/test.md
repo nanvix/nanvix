@@ -106,6 +106,9 @@ on both. Host filtering happens before listing and sharding, and skipped entries
 Empty lists and unknown host names are errors. Only the Unix signal tests and the KVM-specific
 snapshot-save-exit test are Linux-only; HTTP and terminal tests have no host restrictions.
 
+The `session` executor boots its program, a `session-init` image, in a User VM of `nanvix-test` with
+`extra_nanvixd_args = "-ramfs <image>"` only, and runs a fixed scenario of its `/hello` and `/target`.
+
 In CI, the Windows test jobs do not get the whole `bin/` directory of the build: they get
 `nanvix-test.exe`, `nanvixd.exe`, `kernel.elf`, `hello-rust-nostd.elf`, and the files and
 directories that `test-standalone.toml` and `test-posix-windows.toml` name as `./bin/<name>`. Name

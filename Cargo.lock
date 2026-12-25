@@ -2803,6 +2803,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "session-init"
+version = "0.24.437"
+dependencies = [
+ "config",
+ "libc_string",
+ "nvx",
+ "nvx-crt0",
+ "proc",
+ "sys",
+ "sysalloc",
+ "sysapi",
+ "syscall",
+ "syslog",
+]
+
+[[package]]
 name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3709,6 +3725,20 @@ name = "test-rust-pipe-write-drop"
 version = "0.24.437"
 dependencies = [
  "config",
+ "libc_string",
+ "nvx",
+ "nvx-crt0",
+ "sys",
+ "sysalloc",
+ "sysapi",
+ "syscall",
+ "syslog",
+]
+
+[[package]]
+name = "test-rust-session-target"
+version = "0.24.437"
+dependencies = [
  "libc_string",
  "nvx",
  "nvx-crt0",
