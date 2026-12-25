@@ -30,6 +30,7 @@ mod direction_flag;
 mod duplicate;
 mod getppid;
 mod lifecycle;
+mod memory_object;
 mod message_type;
 mod mmio_isolation;
 mod mmio_ramfs;
@@ -77,6 +78,7 @@ const MODULES: &[Module] = &[
     ("copy_to_user", copy_to_user::run),
     ("transfer_buffers", transfer_buffers::run),
     ("timer_wait", timer_wait::run),
+    ("memory_object", memory_object::run),
     ("debug", debug::run),
 ];
 
