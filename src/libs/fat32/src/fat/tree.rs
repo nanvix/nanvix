@@ -302,15 +302,21 @@ impl Tree {
         Ok(Some((self.volume.image().as_ptr(offset, size)?, size)))
     }
 
-    /// Counts a handle that opens a node.
+    /// Counts a handle that opens a file.
+    ///
+    /// Only files have handles: removing a directory does not wait for any.
     ///
     /// # Errors
     ///
     /// - [`Fat32Error::IoError`] if the node does not exist.
+    /// - [`Fat32Error::NotAFile`] if the node is a directory.
     /// - [`Fat32Error::TooManyOpenFiles`] if the node has as many handles as it can count.
     pub(crate) fn open(&self, node: NodeIndex) -> Result<(), Fat32Error> {
         let mut nodes: RefMut<'_, NodeTable> = self.nodes()?;
         let node: &mut Node = nodes.get_mut(node)?;
+        if node.entry.is_dir() {
+            return Err(Fat32Error::NotAFile);
+        }
         node.opens = node
             .opens
             .checked_add(1)
@@ -320,14 +326,30 @@ impl Tree {
 
     /// Stops counting a handle that opened a node.
     ///
+    /// The last handle of a file that was removed while it was open frees the file: its node and its
+    /// clusters.
+    ///
     /// # Errors
     ///
-    /// - [`Fat32Error::IoError`] if the node does not exist, or has no handle.
-    pub(crate) fn close(&self, node: NodeIndex) -> Result<(), Fat32Error> {
-        let mut nodes: RefMut<'_, NodeTable> = self.nodes()?;
-        let node: &mut Node = nodes.get_mut(node)?;
-        node.opens = node.opens.checked_sub(1).ok_or(Fat32Error::IoError)?;
-        Ok(())
+    /// - [`Fat32Error::IoError`] if the node does not exist, or has no handle, or if the chain of a
+    ///   removed file is broken.
+    pub(crate) fn close(&self, index: NodeIndex) -> Result<(), Fat32Error> {
+        let removed: Option<u32> = {
+            let mut nodes: RefMut<'_, NodeTable> = self.nodes()?;
+            let node: &mut Node = nodes.get_mut(index)?;
+            node.opens = node.opens.checked_sub(1).ok_or(Fat32Error::IoError)?;
+            if node.opens > 0 || node.location.is_some() || index == ROOT {
+                None
+            } else {
+                let first: u32 = node.entry.first_cluster(self.volume.boot().fat_type());
+                nodes.remove(index)?;
+                Some(first)
+            }
+        };
+        match removed {
+            Some(first) if first != 0 => self.volume.free_chain(first),
+            _ => Ok(()),
+        }
     }
 
     /// Borrows the nodes.
@@ -487,6 +509,7 @@ fn stat_of(node: &Node) -> NodeStat {
 // Modules
 //==================================================================================================
 
+mod namespace;
 mod write;
 
 //==================================================================================================
