@@ -30,6 +30,7 @@ mod direction_flag;
 mod duplicate;
 mod getppid;
 mod lifecycle;
+mod memory_object;
 mod message_type;
 mod mmio_isolation;
 mod mmio_ramfs;
@@ -101,6 +102,8 @@ pub fn main() -> Result<(), Error> {
     copy_to_user::run()?;
 
     transfer_buffers::run()?;
+
+    memory_object::run()?;
 
     debug::run()?;
 

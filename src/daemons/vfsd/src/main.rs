@@ -203,8 +203,10 @@ pub fn main() {
         ::hostfs_api::OperationId,
     )> = None;
 
-    // Process any messages that were buffered during the signup phase.
+    // Process any messages that were buffered during the signup phase, destroying the memory
+    // objects that the previous one released, as the event loop does.
     while let Some(message) = buffered_messages.pop_front() {
+        handler::shm::destroy_released();
         if message.message_type == MessageType::ThreadTerminationEvent {
             if let Err(e) = thread_exit::handle_thread_termination(
                 &message,
@@ -239,6 +241,9 @@ pub fn main() {
     // Single event loop: processes both IPC messages from guest apps and IKC responses
     // from hostfsd without nesting or blocking waits.
     loop {
+        // Destroy the memory objects of the shared-memory objects that the last request released,
+        // whichever request it was: closes, `dup2()`, `exec()`, and process exit drop descriptions.
+        handler::shm::destroy_released();
         match ::sys::kcall::ipc::__kcall_recv() {
             Ok(message) => match message.message_type {
                 MessageType::Ipc => {

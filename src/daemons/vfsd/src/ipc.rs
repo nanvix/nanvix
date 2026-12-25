@@ -584,6 +584,14 @@ pub(crate) fn handle_ipc_message(
         },
 
         //==========================================================================================
+        // Shared-memory objects: single message request, single message response.
+        //==========================================================================================
+        SystemCallMessageKind::SharedMemoryMapRequest => {
+            let response: Message = handler::shm::handle_map(response_context, syscall_msg);
+            response_context.send(&response);
+        },
+
+        //==========================================================================================
         // Named semaphores: single message request, single message response, except that a
         // blocking `sem_wait()` is answered when the caller acquires the semaphore.
         //==========================================================================================
@@ -731,7 +739,9 @@ pub(crate) fn handle_ipc_message(
         | SystemCallMessageKind::SemaphoreOpenRequestPart
         | SystemCallMessageKind::SemaphoreUnlinkRequestPart
         | SystemCallMessageKind::MessageQueueOpenRequestPart
-        | SystemCallMessageKind::MessageQueueUnlinkRequestPart => {
+        | SystemCallMessageKind::MessageQueueUnlinkRequestPart
+        | SystemCallMessageKind::SharedMemoryOpenRequestPart
+        | SystemCallMessageKind::SharedMemoryUnlinkRequestPart => {
             let part: SystemCallMessagePart =
                 SystemCallMessagePart::from_bytes(syscall_msg.payload);
             if let Some((response_context, responses)) = assemble_and_dispatch(

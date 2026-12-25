@@ -46,6 +46,10 @@ use ::syscall::{
         SemaphoreOpenRequest,
         SemaphoreUnlinkRequest,
     },
+    shm::message::{
+        SharedMemoryOpenRequest,
+        SharedMemoryUnlinkRequest,
+    },
     sys::{
         mount::message::{
             MountRequest,
@@ -287,6 +291,12 @@ fn max_capacity_for_header(header: SystemCallMessageKind) -> usize {
         SystemCallMessageKind::MessageQueueUnlinkRequestPart => {
             MessageQueueUnlinkRequest::MAX_SIZE.div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)
         },
+        SystemCallMessageKind::SharedMemoryOpenRequestPart => {
+            SharedMemoryOpenRequest::MAX_SIZE.div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)
+        },
+        SystemCallMessageKind::SharedMemoryUnlinkRequestPart => {
+            SharedMemoryUnlinkRequest::MAX_SIZE.div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)
+        },
         // Fallback: generous capacity.
         _ => 64,
     }
@@ -503,6 +513,24 @@ fn dispatch_assembled_request(
                 Ok(request) => vec![handler::mqueue::handle_unlink(response_context, request)],
                 Err(error) => {
                     ::syslog::error!("dispatch: mq_unlink from_parts failed (error={:?})", error);
+                    vec![build_error(source, ErrorCode::InvalidMessage)]
+                },
+            }
+        },
+        SystemCallMessageKind::SharedMemoryOpenRequestPart => {
+            match SharedMemoryOpenRequest::from_parts(parts) {
+                Ok(request) => vec![handler::shm::handle_open(response_context, request)],
+                Err(error) => {
+                    ::syslog::error!("dispatch: shm_open from_parts failed (error={:?})", error);
+                    vec![build_error(source, ErrorCode::InvalidMessage)]
+                },
+            }
+        },
+        SystemCallMessageKind::SharedMemoryUnlinkRequestPart => {
+            match SharedMemoryUnlinkRequest::from_parts(parts) {
+                Ok(request) => vec![handler::shm::handle_unlink(response_context, request)],
+                Err(error) => {
+                    ::syslog::error!("dispatch: shm_unlink from_parts failed (error={:?})", error);
                     vec![build_error(source, ErrorCode::InvalidMessage)]
                 },
             }
