@@ -110,6 +110,9 @@ pub mod pipe;
 /// Namespace of POSIX named semaphores.
 pub mod semaphore;
 
+/// Namespace of POSIX shared-memory objects.
+pub mod shm;
+
 /// Global VFS state management.
 pub mod state;
 
