@@ -64,7 +64,9 @@ use ::syslog::trace_syscall;
 /// - `EINVAL`: `length` is zero, `prot` or `flags` is invalid or not supported, or `offset` is
 ///   negative or not a multiple of the page size.
 /// - `EBADF`: `flags` does not hold `MAP_ANONYMOUS`, and `fd` is not an open descriptor.
-/// - `ENODEV`: `fd` does not refer to a regular file, or the file shrank while `mmap()` read it.
+/// - `ENODEV`: `fd` refers to neither a regular file nor a shared-memory object, or the file shrank
+///   while `mmap()` read it.
+/// - `ENXIO`: the mapping of a shared-memory object extends past its last page.
 /// - `EACCES`: `fd` is not open for reading, or `flags` holds `MAP_SHARED`, `prot` holds
 ///   `PROT_WRITE`, and `fd` is not open for writing.
 /// - `EOVERFLOW`: the mapping ends past the largest offset of a file.
@@ -107,6 +109,10 @@ use ::syslog::trace_syscall;
 ///   `open()` to return.
 ///   The child of a `fork()` that ran while another thread mapped the file, or unmapped the last
 ///   page of the mapping, keeps the duplicate open until it exits or replaces its image.
+/// - A mapping of a shared-memory object maps its memory: a shared one shares it with every process
+///   that maps it shared, and a private one copies it on write. Its pages past the end of an object
+///   that shrinks keep their memory rather than raising `SIGBUS` when touched. `mremap()` grows a
+///   private one with zeroed pages, and fails to grow a shared one with `EINVAL`.
 /// - A shared anonymous mapping is shared only with the children of `fork()`, which inherit it:
 ///   other processes cannot map its pages. `mremap()` cannot grow it, and fails with `EINVAL`.
 /// - `MAP_FIXED` is not supported.

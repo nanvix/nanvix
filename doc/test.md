@@ -566,6 +566,19 @@ or delivers the notification once it fails as another thread remains; and that a
 notifications, which a function that queues an empty list with itself as its notification keeps
 up, also when it exits each time, and a periodic `SIGEV_THREAD` timer whose function runs longer
 than its period both keep calling their functions. `SIGEV_SIGNAL` still fails with `EINVAL`.
+The `posix/test-c-shm` suite covers shared-memory objects: creating, reopening, and unlinking them,
+also while they are open and mapped, the mode, `fstat()`, and `FD_CLOEXEC` of their descriptors,
+`O_EXCL` and `O_TRUNC`, names of `NAME_MAX` bytes, invalid names and access modes, reads and writes,
+which fail with `ENOTSUP`, `ftruncate()`, which grows and shrinks them and zeroes what they gain,
+shared mappings in one process, in a child of `fork()` that maps the object anew by name, and
+through the mappings that `fork()` copies, private copy-on-write mappings, also after `mprotect()`,
+the `EACCES` of a shared writable mapping or `mprotect()` through a descriptor open for reading
+only, also once another descriptor lets the process write the object, and the limits: `EMFILE`,
+which creates nothing, `EFBIG`, which changes nothing, for a size of 4 GiB, `ENXIO` past the end of
+an object, also from an offset of 4 GiB, `ENOMEM` once the frame of a page holds as many references
+as it may, and `ENFILE` once there are too many objects: a child reaches it twice, as exit destroys
+the objects that it left unlinked and open, and creates one more object once it closes the last
+descriptor of an unlinked object that it keeps mapped.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges

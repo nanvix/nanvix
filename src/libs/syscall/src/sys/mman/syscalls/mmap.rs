@@ -24,7 +24,10 @@ use ::sys::{
         Error,
         ErrorCode,
     },
-    mm::VirtualAddress,
+    mm::{
+        MemoryObjectIdentifier,
+        VirtualAddress,
+    },
 };
 use ::sysalloc::vaddr;
 
@@ -59,7 +62,7 @@ use ::sysalloc::vaddr;
 /// that it reserved for the segment, so that later mappings can reuse it.
 ///
 pub fn mmap(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddress, Error> {
-    map(length, prot, false)
+    map(length, prot, |base, size| MemorySegment::map(base, size, prot.into(), false))
 }
 
 ///
@@ -85,14 +88,48 @@ pub fn mmap(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddr
 /// failure, it returns an `Error` indicating the reason for the failure, as [`mmap()`] does.
 ///
 pub fn mmap_shared(length: usize, prot: MemoryMapProtectionFlags) -> Result<VirtualAddress, Error> {
-    map(length, prot, true)
+    map(length, prot, |base, size| MemorySegment::map(base, size, prot.into(), true))
 }
 
-/// Maps a new memory segment of private or shared pages, for [`mmap()`] and [`mmap_shared()`].
-fn map(
+///
+/// # Description
+///
+/// Maps a new memory segment of the pages of a memory object, from page `first` on, shared or
+/// private (see [`MemorySegment::map_object()`]), as [`mmap()`] maps one of new pages.
+///
+/// # Parameters
+///
+/// - `length`: Length of the memory segment to be mapped.
+/// - `prot`: Protection flags for the memory segment.
+/// - `shared`: Whether the pages of the segment are shared rather than private.
+/// - `object`: Memory object to map, which the process has the right to map.
+/// - `first`: First page of the memory object to map.
+/// - `writable`: Whether the process may write the memory object.
+///
+/// # Returns
+///
+/// On success, this function returns the base address of the newly mapped memory segment. On
+/// failure, it returns an `Error` indicating the reason for the failure, as [`mmap()`] does.
+///
+pub fn mmap_object(
     length: usize,
     prot: MemoryMapProtectionFlags,
     shared: bool,
+    object: MemoryObjectIdentifier,
+    first: usize,
+    writable: bool,
+) -> Result<VirtualAddress, Error> {
+    map(length, prot, |base, size| {
+        MemorySegment::map_object(base, size, prot.into(), shared, object, first, writable)
+    })
+}
+
+/// Maps a new memory segment, whose pages `map_pages` maps at a base address, for [`mmap()`],
+/// [`mmap_shared()`], and [`mmap_object()`].
+fn map(
+    length: usize,
+    prot: MemoryMapProtectionFlags,
+    map_pages: impl FnOnce(VirtualAddress, usize) -> Result<MemorySegment, Error>,
 ) -> Result<VirtualAddress, Error> {
     ::syslog::trace!("mmap(): length={length}, prot={prot:?}");
 
@@ -122,8 +159,7 @@ fn map(
         _signal_mask: signal_mask,
     } = locked;
     drop(segments);
-    let mapped: Result<MemorySegment, Error> =
-        MemorySegment::map(segment_base, aligned_length, prot.into(), shared);
+    let mapped: Result<MemorySegment, Error> = map_pages(segment_base, aligned_length);
 
     // Add the new segment to the map, or release its range, and remove the record.
     let mut segments: MutexGuard<'static, Segments> = relock_segments();
