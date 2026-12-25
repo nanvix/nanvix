@@ -8,9 +8,9 @@
 file = "sys/mman.h"
 brief = "Memory management declarations."
 description = """
-Declares the memory-mapping protection and flag constants and the mmap/munmap/mremap
-interfaces. Constants mirror the Rust definitions in the sysapi crate
-(sys_mman.rs)."""
+Declares the memory-mapping protection and flag constants, the mmap/munmap/mremap
+interfaces, and those of POSIX shared-memory objects. Constants mirror the Rust
+definitions in the sysapi crate (sys_mman.rs)."""
 includes = ["sys/types.h"]
 guard = "_NANVIX_SYS_MMAN_H"
 scan_crates = ["syscall"]
@@ -21,6 +21,7 @@ content_order = [
     "section:2",
     "section:3",
     "section:4",
+    "section:5",
 ]
 
 [[rust_constants]]
@@ -153,6 +154,8 @@ mlockall = "extern int mlockall(int flags);"
 munlockall = "extern int munlockall(void);"
 msync = "extern int msync(void *addr, size_t length, int flags);"
 madvise = "extern int madvise(void *addr, size_t length, int advice);"
+shm_open = "extern int shm_open(const char *name, int oflag, mode_t mode);"
+shm_unlink = "extern int shm_unlink(const char *name);"
 
 [[sections]]
 title = "Memory Protection"
@@ -169,3 +172,7 @@ functions = ["msync"]
 [[sections]]
 title = "Memory Advice"
 functions = ["madvise"]
+
+[[sections]]
+title = "Shared Memory Objects"
+functions = ["shm_open", "shm_unlink"]

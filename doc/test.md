@@ -385,6 +385,18 @@ once their deadlines passed, and end within a second of them, as the `sem_timedw
 uninitialized: attributes with only `mq_maxmsg` and `mq_msgsize` set for `mq_open()`, or only
 `mq_flags` for `mq_setattr()`, a message with the padding of a structure, which is read back member
 by member, and the storage for a received message and its priority.
+The `posix/test-c-shm` suite covers shared-memory objects: creating, reopening, and unlinking them,
+also while they are open and mapped, the mode, `fstat()`, and `FD_CLOEXEC` of their descriptors,
+`O_EXCL` and `O_TRUNC`, names of `NAME_MAX` bytes, invalid names and access modes, reads and writes,
+which fail with `ENOTSUP`, `ftruncate()`, which grows and shrinks them and zeroes what they gain,
+shared mappings in one process, in a child of `fork()` that maps the object anew by name, and
+through the mappings that `fork()` copies, private copy-on-write mappings, also after `mprotect()`,
+the `EACCES` of a shared writable mapping or `mprotect()` through a descriptor open for reading
+only, also once another descriptor lets the process write the object, and the limits: `EMFILE`,
+which creates nothing, `EFBIG`, which changes nothing, for a size of 4 GiB, `ENXIO` past the end of
+an object, also from an offset of 4 GiB, `ENOMEM` once the frame of a page holds as many references
+as it may, and `ENFILE` once there are too many objects, which a child reaches twice, as exit
+destroys the objects that it left unlinked and open.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges

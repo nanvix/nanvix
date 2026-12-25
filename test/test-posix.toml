@@ -443,6 +443,13 @@ expected_exit_code = 0
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
+name = "posix/test-c-shm"
+program = "./bin/test-c-shm.initrd"
+expected_exit_code = 0
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
 name = "posix/test-c-pthread-kill"
 program = "./bin/test-c-pthread-kill.initrd"
 expected_exit_code = 0
