@@ -16,10 +16,12 @@ cfg_if::cfg_if! {
         pub use self::syscall::{
             aio_cancel,
             aio_error,
+            aio_fsync,
             aio_read,
             aio_return,
             aio_suspend,
             aio_write,
+            lio_listio,
         };
         pub(crate) use self::syscall::{
             drain_for_exec,

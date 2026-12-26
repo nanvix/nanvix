@@ -9,13 +9,11 @@ description = '''
 Declares the POSIX asynchronous I/O control block, constants, and operations. A
 worker thread of the C library runs the operations of a process one at a time,
 in the order in which they were queued. Completions are notified with SIGEV_NONE
-only, and aio_fsync() and lio_listio() are not provided, nor are their
-constants. The aiocb layout mirrors the Rust definition in the sysapi crate
-(aio.rs).'''
+only. The aiocb layout mirrors the Rust definition in the sysapi crate (aio.rs).'''
 includes = ["signal.h", "sys/types.h", "time.h"]
 guard = "_NANVIX_AIO_H"
 scan_crates = ["syscall"]
-content_order = ["rust_constants:cancel", "rust_types", "section:0"]
+content_order = ["rust_constants:cancel", "rust_constants:lio", "rust_types", "section:0"]
 
 [[rust_constants]]
 path = "aio::AIO_CANCELED"
@@ -29,6 +27,27 @@ group = "cancel"
 [[rust_constants]]
 path = "aio::AIO_ALLDONE"
 group = "cancel"
+
+[[rust_constants]]
+path = "aio::LIO_READ"
+group = "lio"
+section_title = "Operations and Modes of lio_listio()"
+
+[[rust_constants]]
+path = "aio::LIO_WRITE"
+group = "lio"
+
+[[rust_constants]]
+path = "aio::LIO_NOP"
+group = "lio"
+
+[[rust_constants]]
+path = "aio::LIO_WAIT"
+group = "lio"
+
+[[rust_constants]]
+path = "aio::LIO_NOWAIT"
+group = "lio"
 
 [[rust_types]]
 path = "aio::aiocb"
@@ -44,8 +63,15 @@ functions = [
     "aio_return",
     "aio_suspend",
     "aio_cancel",
+    "aio_fsync",
+    "lio_listio",
 ]
 
 [overrides]
 aio_suspend = '''
 extern int aio_suspend(const struct aiocb *const list[], int nent, const struct timespec *timeout);'''
+lio_listio = '''
+extern int lio_listio(int mode,
+                      struct aiocb *restrict const list[restrict],
+                      int nent,
+                      struct sigevent *restrict sig);'''

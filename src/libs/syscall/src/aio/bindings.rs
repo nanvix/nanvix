@@ -13,6 +13,7 @@ use ::sys::error::Error;
 use ::sysapi::{
     aio::aiocb,
     ffi::c_int,
+    signal::sigevent,
     sys_types::c_ssize_t,
     time::timespec,
 };
@@ -251,4 +252,100 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
         unsafe { *__errno_location() = error.code.get() };
         -1
     })
+}
+
+///
+/// # Description
+///
+/// Queues an asynchronous synchronization of the file of the descriptor `aio_fildes`, as `fsync()`
+/// does, behind the asynchronous I/O requests queued before, which complete first. Until it
+/// completes, `aio_error()` returns `EINPROGRESS`, and then `aio_return()` returns `0`, or `-1` if it
+/// failed.
+///
+/// # Parameters
+///
+/// - `op`: `O_SYNC` or `O_DSYNC`, which are the same flag.
+/// - `aiocbp`: Control block of the request. Its notification method must be `SIGEV_NONE`. Its
+///   other members than `aio_fildes` and `aio_sigevent` are ignored.
+///
+/// # Returns
+///
+/// Upon successful completion, `0` is returned once the request is queued. Otherwise, `-1` is
+/// returned and `errno` is set to indicate the error: `EINVAL` if `op` is invalid, or if the control
+/// block is null or invalid, `EBADF` if `aio_fildes` is not open, or `EAGAIN` if the process has
+/// `AIO_MAX` requests in progress already, or if the worker thread cannot start.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences a raw pointer, and because the request accesses
+/// the control block once it returns.
+///
+/// It is safe to call this function if `aiocbp` is null or points to a control block whose
+/// `aio_fildes` and `aio_sigevent.sigev_notify` members are set, and if the control block stays
+/// valid, and unused, until the request completes.
+///
+/// # References
+///
+/// - <https://pubs.opengroup.org/onlinepubs/9799919799/functions/aio_fsync.html>
+///
+#[unsafe(no_mangle)]
+#[trace_libcall]
+pub unsafe extern "C" fn aio_fsync(op: c_int, aiocbp: *mut aiocb) -> c_int {
+    // SAFETY: the caller guarantees the requirements of `aio_fsync()`.
+    to_status("aio_fsync", unsafe { crate::aio::aio_fsync(op, aiocbp) }.map_err(|error| error.code))
+}
+
+///
+/// # Description
+///
+/// Queues the asynchronous I/O requests of a list: a read (`LIO_READ`) or a write (`LIO_WRITE`), as
+/// `aio_read()` and `aio_write()` queue them, as the `aio_lio_opcode` member of each control block
+/// selects, but nothing for a null entry or `LIO_NOP`. It checks the whole list first, so that it
+/// queues all of its requests, or none. With `LIO_WAIT`, it then waits until they all completed. It
+/// is not traced, as a handler that ran on return from the kernel call of the trace, before the wait
+/// counts the handlers, would not interrupt the wait.
+///
+/// # Parameters
+///
+/// - `mode`: `LIO_WAIT` to wait until the requests completed, or `LIO_NOWAIT` to return once they
+///   are queued.
+/// - `list`: Control blocks of the requests.
+/// - `nent`: Number of entries of `list`, at most `AIO_LISTIO_MAX`.
+/// - `sig`: Notification of the completion of the list with `LIO_NOWAIT`, which must be null or
+///   `SIGEV_NONE`. `LIO_WAIT` ignores it.
+///
+/// # Returns
+///
+/// Upon successful completion, `0` is returned. Otherwise, `-1` is returned and `errno` is set to
+/// indicate the error: `EINVAL` if an argument or a control block is invalid, in which case no
+/// request was queued, `EAGAIN` if the process cannot have all the requests in progress, in which
+/// case their control blocks report `EAGAIN`, or, with `LIO_WAIT`, `EIO` if one of the requests
+/// failed, or `EINTR` if the handler of a caught signal ran, in which case the requests stay in
+/// progress.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences raw pointers, and because the requests access
+/// the control blocks and the buffers once it returns.
+///
+/// It is safe to call this function if `list` is null or points to `nent` entries, each of which is
+/// null or points to a control block whose `aio_lio_opcode` member is set, and also the members that
+/// `aio_read()` requires, unless it is `LIO_NOP`, if `sig` is null or points to a notification whose
+/// `sigev_notify` member is set, and if the control blocks and the buffers stay valid, and unused,
+/// until the requests complete.
+///
+/// # References
+///
+/// - <https://pubs.opengroup.org/onlinepubs/9799919799/functions/lio_listio.html>
+///
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lio_listio(
+    mode: c_int,
+    list: *const *mut aiocb,
+    nent: c_int,
+    sig: *mut sigevent,
+) -> c_int {
+    // SAFETY: the caller guarantees the requirements of `lio_listio()`.
+    let result: Result<(), Error> = unsafe { crate::aio::lio_listio(mode, list, nent, sig) };
+    to_status("lio_listio", result.map_err(|error| error.code))
 }

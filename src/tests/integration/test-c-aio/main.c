@@ -5,14 +5,14 @@
 
 /*
  * Tests POSIX asynchronous I/O: aio_read(), aio_write(), aio_error(), aio_return(), aio_suspend(),
- * and aio_cancel(). A worker thread of the C library runs the requests of a process one at a time,
- * in the order in which they were queued. The suite covers reads and writes at offsets, many
- * requests in progress at once, pipes and descriptors opened with O_APPEND, the errors that the
- * calls report and those that end requests, the AIO_MAX limit, a signal that targets the process
- * while the worker waits, fork() with requests in progress, exec() with requests in progress, which
- * must wait for them, also for a read into a shared mapping of a file, which exec() must then write
- * back, waits for requests, their cancellation, and close() and dup2() on descriptors with requests
- * in progress.
+ * aio_cancel(), aio_fsync(), and lio_listio(). A worker thread of the C library runs the requests of
+ * a process one at a time, in the order in which they were queued. The suite covers reads and writes
+ * at offsets, many requests in progress at once, pipes and descriptors opened with O_APPEND, the
+ * errors that the calls report and those that end requests, the AIO_MAX limit, a signal that
+ * targets the process while the worker waits, fork() with requests in progress, exec() with
+ * requests in progress, which must wait for them, also for a read into a shared mapping of a file,
+ * which exec() must then write back, waits for requests, their cancellation, close() and dup2() on
+ * descriptors with requests in progress, synchronizations, and lists of requests.
  *
  * The suite ELF is staged a second time in its RAMFS image as /bin/prog, which the exec() test
  * runs with argv[1] == "aio-exec" to check that the requests of the previous image completed.
@@ -882,6 +882,229 @@ static void test_close(void)
     fprintf(stderr, "passed\n");
 }
 
+/* Tests aio_fsync(). */
+static void test_fsync(void)
+{
+    fprintf(stderr, "testing aio_fsync() ... ");
+
+    // Errors: an invalid operation, a null control block, a descriptor that is not open, and a
+    // notification other than SIGEV_NONE.
+    int fd = create(FILE_PATH);
+    struct aiocb sync;
+    prepare(&sync, fd, NULL, 0, 0);
+    errno = 0;
+    assert((aio_fsync(O_RDWR, &sync) == -1) && (errno == EINVAL));
+    errno = 0;
+    assert((aio_fsync(O_SYNC, NULL) == -1) && (errno == EINVAL));
+    sync.aio_fildes = closed_fd(fd);
+    errno = 0;
+    assert((aio_fsync(O_SYNC, &sync) == -1) && (errno == EBADF));
+    sync.aio_fildes = fd;
+    sync.aio_sigevent.sigev_notify = SIGEV_SIGNAL;
+    sync.aio_sigevent.sigev_signo = SIGUSR1;
+    errno = 0;
+    assert((aio_fsync(O_SYNC, &sync) == -1) && (errno == EINVAL));
+    errno = 0;
+    assert((aio_error(&sync) == -1) && (errno == EINVAL));
+
+    // A synchronization completes once the requests queued before it completed. It ignores the
+    // members that describe a transfer.
+    static char blocks[NUM_BLOCKS][BLOCK_SIZE];
+    static struct aiocb cbs[NUM_BLOCKS];
+    for (int i = 0; i < NUM_BLOCKS; i++) {
+        memset(blocks[i], 'A' + i, BLOCK_SIZE);
+        prepare(&cbs[i], fd, blocks[i], BLOCK_SIZE, (off_t)i * BLOCK_SIZE);
+        assert(aio_write(&cbs[i]) == 0);
+    }
+    prepare(&sync, fd, NULL, (size_t)SSIZE_MAX + 1, -1);
+    sync.aio_reqprio = -1;
+    assert(aio_fsync(O_SYNC, &sync) == 0);
+    expect_done(&sync, 0);
+    for (int i = 0; i < NUM_BLOCKS; i++) {
+        assert(aio_error(&cbs[i]) == 0);
+        assert(aio_return(&cbs[i]) == BLOCK_SIZE);
+    }
+    assert(aio_fsync(O_DSYNC, &sync) == 0);
+    expect_done(&sync, 0);
+
+    // A synchronization fails as a request queued before it on its descriptor did, which a read
+    // from an empty pipe holds in the queue, and the next one succeeds.
+    int gate[2];
+    assert(pipe(gate) == 0);
+    char byte = 0;
+    struct aiocb rd, failing;
+    prepare(&rd, gate[0], &byte, 1, 0);
+    assert(aio_read(&rd) == 0);
+    prepare(&failing, fd, blocks[0], 1, -1);
+    assert(aio_write(&failing) == 0);
+    assert(aio_fsync(O_SYNC, &sync) == 0);
+    assert(write(gate[1], "g", 1) == 1);
+    expect_done(&rd, 1);
+    assert(wait_for(&failing) == EINVAL);
+    assert(aio_return(&failing) == -1);
+    assert(wait_for(&sync) == EINVAL);
+    assert(aio_return(&sync) == -1);
+    assert(aio_fsync(O_SYNC, &sync) == 0);
+    expect_done(&sync, 0);
+    assert(close(gate[0]) == 0);
+    assert(close(gate[1]) == 0);
+
+    assert(close(fd) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests lio_listio(), and the options and limits of asynchronous I/O. */
+static void test_listio(void)
+{
+    fprintf(stderr, "testing lio_listio() ... ");
+
+#if !defined(_POSIX_ASYNCHRONOUS_IO) || (_POSIX_ASYNCHRONOUS_IO < 200809L)
+#error "<unistd.h> must define _POSIX_ASYNCHRONOUS_IO"
+#endif
+    assert(sysconf(_SC_ASYNCHRONOUS_IO) == 200809L);
+    assert(AIO_LISTIO_MAX >= _POSIX_AIO_LISTIO_MAX);
+    assert(sysconf(_SC_AIO_LISTIO_MAX) == AIO_LISTIO_MAX);
+
+    // LIO_WAIT waits until the writes completed. Null entries and LIO_NOP are skipped.
+    int fd = create(FILE_PATH);
+    char data[] = "01234567";
+    struct aiocb cbs[4];
+    for (int i = 0; i < 4; i++) {
+        prepare(&cbs[i], fd, &data[2 * i], 2, 2 * i);
+        cbs[i].aio_lio_opcode = (i == 2) ? LIO_NOP : LIO_WRITE;
+    }
+    struct aiocb *writes[] = {&cbs[0], NULL, &cbs[1], &cbs[2], &cbs[3]};
+    assert(lio_listio(LIO_WAIT, writes, 5, NULL) == 0);
+    for (int i = 0; i < 4; i += (i == 1) ? 2 : 1) {
+        assert(aio_error(&cbs[i]) == 0);
+        assert(aio_return(&cbs[i]) == 2);
+    }
+    errno = 0;
+    assert((aio_error(&cbs[2]) == -1) && (errno == EINVAL));
+    const char expected[8] = {'0', '1', '2', '3', 0, 0, '6', '7'};
+    char buffer[16];
+    assert(pread(fd, buffer, sizeof(buffer), 0) == 8);
+    assert(memcmp(buffer, expected, 8) == 0);
+
+    // LIO_NOWAIT returns once the reads are queued, without a notification, or with SIGEV_NONE.
+    char got[4][2];
+    struct sigevent sig;
+    memset(&sig, 0, sizeof(sig));
+    sig.sigev_notify = SIGEV_NONE;
+    for (int i = 0; i < 4; i++) {
+        prepare(&cbs[i], fd, got[i], 2, 2 * i);
+        cbs[i].aio_lio_opcode = LIO_READ;
+    }
+    struct aiocb *reads[] = {&cbs[0], &cbs[1], &cbs[2], &cbs[3]};
+    assert(lio_listio(LIO_NOWAIT, reads, 2, NULL) == 0);
+    assert(lio_listio(LIO_NOWAIT, &reads[2], 2, &sig) == 0);
+    for (int i = 0; i < 4; i++) {
+        expect_done(&cbs[i], 2);
+        assert(memcmp(got[i], &expected[2 * i], 2) == 0);
+    }
+
+    // LIO_WAIT fails with EIO if a request fails, which reports its own error.
+    prepare(&cbs[0], fd, got[0], 1, 0);
+    cbs[0].aio_lio_opcode = LIO_READ;
+    prepare(&cbs[1], closed_fd(fd), got[1], 1, 0);
+    cbs[1].aio_lio_opcode = LIO_READ;
+    struct aiocb *pair[] = {&cbs[0], &cbs[1]};
+    errno = 0;
+    assert((lio_listio(LIO_WAIT, pair, 2, NULL) == -1) && (errno == EIO));
+    expect_done(&cbs[0], 1);
+    assert(aio_error(&cbs[1]) == EBADF);
+    assert(aio_return(&cbs[1]) == -1);
+
+    // The handler of a caught signal interrupts LIO_WAIT, which leaves the requests in progress.
+    int fds[2];
+    assert(pipe(fds) == 0);
+    char byte = 0;
+    prepare(&cbs[0], fds[0], &byte, 1, 0);
+    cbs[0].aio_lio_opcode = LIO_READ;
+    struct aiocb *held[] = {&cbs[0]};
+    struct sigaction action, previous;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_signal;
+    assert(sigaction(SIGUSR1, &action, &previous) == 0);
+    caught = 0;
+    pthread_t self = pthread_self(), helper;
+    assert(pthread_create(&helper, NULL, signal_later, &self) == 0);
+    errno = 0;
+    assert((lio_listio(LIO_WAIT, held, 1, NULL) == -1) && (errno == EINTR));
+    assert(caught && pthread_equal(handler_thread, self));
+    assert(pthread_join(helper, NULL) == 0);
+    assert(sigaction(SIGUSR1, &previous, NULL) == 0);
+    assert(aio_error(&cbs[0]) == EINPROGRESS);
+    assert(write(fds[1], "l", 1) == 1);
+    expect_done(&cbs[0], 1);
+    assert(close(fds[0]) == 0);
+    assert(close(fds[1]) == 0);
+
+    // An invalid list queues no request: an invalid mode, length, operation, or notification, of
+    // the list or of a request. LIO_WAIT ignores the notification of the list.
+    static struct aiocb *many[AIO_LISTIO_MAX + 1];
+    for (int i = 0; i < 2; i++) {
+        prepare(&cbs[i], fd, got[i], 1, 0);
+        cbs[i].aio_lio_opcode = LIO_READ;
+    }
+    errno = 0;
+    assert((lio_listio(LIO_NOP, pair, 2, NULL) == -1) && (errno == EINVAL));
+    errno = 0;
+    assert((lio_listio(LIO_WAIT, pair, -1, NULL) == -1) && (errno == EINVAL));
+    errno = 0;
+    assert((lio_listio(LIO_WAIT, many, AIO_LISTIO_MAX + 1, NULL) == -1) && (errno == EINVAL));
+    cbs[1].aio_lio_opcode = 99;
+    errno = 0;
+    assert((lio_listio(LIO_WAIT, pair, 2, NULL) == -1) && (errno == EINVAL));
+    cbs[1].aio_lio_opcode = LIO_READ;
+    sig.sigev_notify = SIGEV_SIGNAL;
+    sig.sigev_signo = SIGUSR1;
+    errno = 0;
+    assert((lio_listio(LIO_NOWAIT, pair, 2, &sig) == -1) && (errno == EINVAL));
+    cbs[1].aio_sigevent = sig;
+    errno = 0;
+    assert((lio_listio(LIO_WAIT, pair, 2, NULL) == -1) && (errno == EINVAL));
+    for (int i = 0; i < 2; i++) {
+        errno = 0;
+        assert((aio_error(&cbs[i]) == -1) && (errno == EINVAL));
+    }
+    cbs[1].aio_sigevent.sigev_notify = SIGEV_NONE;
+    assert(lio_listio(LIO_WAIT, pair, 2, &sig) == 0);
+    expect_done(&cbs[0], 1);
+    expect_done(&cbs[1], 1);
+
+    // A list that does not fit in AIO_MAX queues no request, and its requests report EAGAIN.
+    static struct aiocb queued[AIO_MAX - 1];
+    static char bytes[AIO_MAX - 1];
+    int gate[2];
+    assert(pipe(gate) == 0);
+    for (int i = 0; i < (AIO_MAX - 1); i++) {
+        prepare(&queued[i], gate[0], &bytes[i], 1, 0);
+        assert(aio_read(&queued[i]) == 0);
+    }
+    errno = 0;
+    assert((lio_listio(LIO_NOWAIT, pair, 2, NULL) == -1) && (errno == EAGAIN));
+    for (int i = 0; i < 2; i++) {
+        assert(aio_error(&cbs[i]) == EAGAIN);
+        assert(aio_return(&cbs[i]) == -1);
+    }
+    char fill[AIO_MAX - 1];
+    memset(fill, 'q', sizeof(fill));
+    assert(write(gate[1], fill, sizeof(fill)) == (ssize_t)sizeof(fill));
+    for (int i = 0; i < (AIO_MAX - 1); i++) {
+        expect_done(&queued[i], 1);
+    }
+
+    assert(close(gate[0]) == 0);
+    assert(close(gate[1]) == 0);
+    assert(close(fd) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
 /*
  * Checks, in the image that exec() started, that the requests of the previous image completed, and
  * that this image runs requests. Returns zero on success, and a distinct non-zero code otherwise.
@@ -969,6 +1192,8 @@ int main(int argc, char *argv[])
     test_suspend();
     test_cancel();
     test_close();
+    test_fsync();
+    test_listio();
 
     return (0);
 }
