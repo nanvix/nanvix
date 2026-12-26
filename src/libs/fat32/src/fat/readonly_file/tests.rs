@@ -4,8 +4,8 @@
 use super::*;
 use crate::{
     fat::{
+        format_volume,
         Fat,
-        RawMemoryStorage,
         MAX_FILE_SIZE,
     },
     FatResolvedPath,
@@ -40,12 +40,8 @@ fn test_path(path: &str) -> FatResolvedPath {
 /// The image holds `hello.txt`, an empty `empty.txt`, a multi-cluster `big.bin`, and `subdir/`.
 fn make_image() -> Vec<u8> {
     let mut buf: Vec<u8> = vec![0u8; IMG_SIZE];
+    format_volume(&mut buf).expect("format should succeed");
     let ptr: *mut u8 = buf.as_mut_ptr();
-
-    let mut storage: RawMemoryStorage =
-        unsafe { RawMemoryStorage::new(ptr, IMG_SIZE).expect("valid storage") };
-    ::fatfs::format_volume(&mut storage, ::fatfs::FormatVolumeOptions::new())
-        .expect("format should succeed");
 
     // Drop `fat` to flush all metadata before the image is used again.
     {

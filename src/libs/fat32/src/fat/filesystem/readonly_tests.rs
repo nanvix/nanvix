@@ -5,7 +5,7 @@ use super::{
     tests::test_path,
     *,
 };
-use crate::fat::RawMemoryStorage;
+use crate::fat::format_volume;
 use ::alloc::{
     vec,
     vec::Vec,
@@ -19,15 +19,11 @@ const IMG_SIZE: usize = 128 * 1024;
 /// Returns the read-only `Fat` and the backing buffer (which must outlive `Fat`).
 fn make_readonly_fat() -> (Fat, Vec<u8>) {
     let mut buf: Vec<u8> = vec![0u8; IMG_SIZE];
+    format_volume(&mut buf).expect("format should succeed");
     let ptr: *mut u8 = buf.as_mut_ptr();
 
-    // Format and seed with content using the read-write path.
+    // Seed with content using the read-write path.
     {
-        let mut storage: RawMemoryStorage =
-            unsafe { RawMemoryStorage::new(ptr, IMG_SIZE).expect("valid storage") };
-        ::fatfs::format_volume(&mut storage, ::fatfs::FormatVolumeOptions::new())
-            .expect("format should succeed");
-
         let fat: Fat = unsafe { Fat::from_memory(ptr, IMG_SIZE).expect("valid fat") };
         {
             let mut file = fat
