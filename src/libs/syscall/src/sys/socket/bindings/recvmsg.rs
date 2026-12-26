@@ -15,20 +15,19 @@ use crate::{
 use ::alloc::vec::Vec;
 use ::core::{
     cmp,
-    mem,
     ptr,
 };
-use ::sys::error::ErrorCode;
+use ::sys::error::{
+    Error,
+    ErrorCode,
+};
 use ::sysapi::{
     ffi::{
         c_int,
         c_void,
     },
     netinet_in::message_flags::MSG_WAITALL,
-    sys_socket::{
-        sockaddr,
-        socklen_t,
-    },
+    sys_socket::sockaddr,
     sys_types::{
         c_ssize_t,
         msghdr,
@@ -56,7 +55,8 @@ use ::syslog::trace_syscall;
 /// - `sockfd`: File descriptor of the socket from which to receive the message.
 /// - `msg`: Pointer to a `msghdr` structure that describes the message buffers, source address, and
 ///   ancillary data. The structure contains scatter-gather buffers, address information, and control
-///   message space.
+///   message space. A source address larger than `msg_namelen` bytes is truncated to that size, and
+///   `msg_namelen` receives its actual size, which then exceeds the size of its buffer.
 /// - `flags`: Flags that modify the behavior of the receive operation (e.g., MSG_PEEK,
 ///   MSG_WAITALL).
 ///
@@ -137,20 +137,9 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
             return -1;
         }
 
-        // When a source address is requested, the buffer must fit a full `sockaddr`.
+        // When a source address is requested, it is truncated to the size of its buffer.
         let msg_name: *mut c_void = (*msg).msg_name;
         let want_source: bool = !msg_name.is_null();
-        if want_source {
-            let msg_namelen: socklen_t = (*msg).msg_namelen;
-            if (msg_namelen as usize) < mem::size_of::<sockaddr>() {
-                ::syslog::warn!(
-                    "recvmsg(): invalid socket address length (sockfd={sockfd:?}, \
-                     msg_namelen={msg_namelen:?})"
-                );
-                *__errno_location() = ErrorCode::InvalidArgument.get();
-                return -1;
-            }
-        }
 
         // Compute the total capacity of the scatter-gather buffers.
         let mut total: usize = 0;
@@ -218,9 +207,15 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
 
         // Store the source address if the caller requested it.
         if let Some(source) = source {
-            let (source_addr, source_len): (sockaddr, socklen_t) = source.into();
-            unsafe { *msg_name.cast::<sockaddr>() = source_addr };
-            (*msg).msg_namelen = source_len;
+            // SAFETY: the caller ensures that `msg_name` is valid for writes of `msg_namelen` bytes.
+            let stored: Result<(), Error> = unsafe {
+                source.store_raw(msg_name.cast::<sockaddr>(), &raw mut (*msg).msg_namelen)
+            };
+            if let Err(error) = stored {
+                ::syslog::warn!("recvmsg(): {error:?} (sockfd={sockfd:?}, flags={flags:?})");
+                *__errno_location() = error.code.get();
+                return -1;
+            }
         }
 
         // No ancillary data is delivered by this implementation.

@@ -7,10 +7,15 @@
 
 use crate::{
     errno::__errno_location,
-    sys::socket,
+    sys::socket::{
+        self,
+        SocketAddr,
+    },
 };
-use ::core::mem;
-use ::sys::error::ErrorCode;
+use ::sys::error::{
+    Error,
+    ErrorCode,
+};
 use ::sysapi::{
     ffi::{
         c_int,
@@ -52,7 +57,9 @@ use ::syslog::trace_syscall;
 ///   Can be NULL if the source address is not needed.
 /// - `addrlen`: Pointer to the size of the socket address structure. On input, it specifies the
 ///   size of the structure pointed to by `sockaddr`. On output, it contains the actual size of
-///   the address returned. Can be NULL if `sockaddr` is NULL.
+///   the address returned. Can be NULL if `sockaddr` is NULL. An address larger than the structure
+///   is truncated to its size, and its actual size, which then exceeds the size of the structure,
+///   is still returned.
 ///
 /// # Returns
 ///
@@ -152,7 +159,7 @@ pub unsafe extern "C" fn recvfrom(
         }
 
         // A source address was requested, so `addrlen` must be valid too.
-        if addrlen.is_null() || *addrlen < mem::size_of::<sockaddr>() as socklen_t {
+        if addrlen.is_null() {
             ::syslog::warn!(
                 "recvfrom(): invalid socket address length (sockfd={sockfd:?}, \
                  sockaddr={sockaddr:?}, addrlen={addrlen:?})"
@@ -161,14 +168,18 @@ pub unsafe extern "C" fn recvfrom(
             return -1;
         }
 
-        match unsafe { socket::syscall::recvfrom_raw(sockfd, buf, len, flags) } {
-            Ok((bytes_received, source)) => match bytes_received.try_into() {
-                Ok(bytes_received) => {
-                    let (source, source_len): (sockaddr, socklen_t) = source.into();
-                    *sockaddr = source;
-                    *addrlen = source_len;
-                    bytes_received
+        // Receive, and store the source address, truncated to the size of its buffer.
+        let received: Result<usize, Error> =
+            unsafe { socket::syscall::recvfrom_raw(sockfd, buf, len, flags) }.and_then(
+                |(bytes_received, source): (usize, SocketAddr)| {
+                    // SAFETY: the caller ensures that `addrlen` is valid, and that the first
+                    // `*addrlen` bytes at `sockaddr` are valid for writes.
+                    unsafe { source.store_raw(sockaddr, addrlen) }.map(|()| bytes_received)
                 },
+            );
+        match received {
+            Ok(bytes_received) => match bytes_received.try_into() {
+                Ok(bytes_received) => bytes_received,
                 Err(_error) => {
                     *__errno_location() = ErrorCode::ValueOutOfRange.get();
                     -1

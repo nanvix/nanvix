@@ -6,7 +6,10 @@
 //==================================================================================================
 
 use crate::{
-    netinet::in_::SocketAddrV4,
+    netinet::in_::{
+        SocketAddrV4,
+        SocketAddrV6,
+    },
     sys::{
         socket::SocketAddr,
         un::SocketAddrUnix,
@@ -431,6 +434,7 @@ impl TryFrom<&SocketAddr> for SocketAddress {
     fn try_from(addr: &SocketAddr) -> Result<Self, Self::Error> {
         match addr {
             SocketAddr::V4(addr) => Ok(Self::from(&sockaddr_in::try_from(addr)?)),
+            SocketAddr::V6(addr) => Ok(Self::from(&sockaddr_in6::from(addr))),
             SocketAddr::Unix(addr) => Ok(Self::try_from(&sockaddr_un::try_from(addr)?)?),
         }
     }
@@ -442,6 +446,7 @@ impl TryFrom<&SocketAddress> for SocketAddr {
     fn try_from(address: &SocketAddress) -> Result<Self, Self::Error> {
         match c_int::from(address.family) {
             AF_INET => Ok(SocketAddr::V4(SocketAddrV4::from(&sockaddr_in::try_from(address)?))),
+            AF_INET6 => Ok(SocketAddr::V6(SocketAddrV6::from(&sockaddr_in6::try_from(address)?))),
             AF_UNIX => {
                 Ok(SocketAddr::Unix(SocketAddrUnix::try_from(&sockaddr_un::try_from(address)?)?))
             },

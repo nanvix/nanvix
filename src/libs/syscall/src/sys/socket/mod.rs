@@ -14,11 +14,14 @@
 use crate::{
     netinet::in_::{
         Ipv4Addr,
+        Ipv6Addr,
         SocketAddrV4,
+        SocketAddrV6,
     },
     sys::{
         socket::socket_address_family::{
             AF_INET,
+            AF_INET6,
             AF_UNIX,
         },
         un::SocketAddrUnix,
@@ -31,6 +34,7 @@ use ::alloc::string::{
 use ::core::{
     cmp::min,
     mem,
+    ptr,
 };
 use ::sys::error::{
     Error,
@@ -49,8 +53,10 @@ use ::sysapi::{
         c_uchar,
     },
     netinet_in::{
+        in6_addr,
         in_addr,
         sockaddr_in,
+        sockaddr_in6,
         socket_flags::{
             SOCK_CLOEXEC,
             SOCK_CLOFORK,
@@ -355,6 +361,33 @@ impl From<&sockaddr_in> for SocketAddrV4 {
     }
 }
 
+impl From<&SocketAddrV6> for sockaddr_in6 {
+    fn from(addr: &SocketAddrV6) -> Self {
+        Self {
+            sin6_len: mem::size_of::<sockaddr_in6>() as u8,
+            sin6_family: AF_INET6 as sa_family_t,
+            sin6_port: addr.port().to_be(),
+            sin6_flowinfo: addr.flowinfo().to_be(),
+            sin6_addr: in6_addr {
+                s6_addr: addr.addr().octets(),
+            },
+            // The scope identifier is in host byte order.
+            sin6_scope_id: addr.scope_id(),
+        }
+    }
+}
+
+impl From<&sockaddr_in6> for SocketAddrV6 {
+    fn from(addr: &sockaddr_in6) -> Self {
+        SocketAddrV6::new(
+            Ipv6Addr::new(addr.sin6_addr.s6_addr),
+            u16::from_be(addr.sin6_port),
+            u32::from_be(addr.sin6_flowinfo),
+            addr.sin6_scope_id,
+        )
+    }
+}
+
 impl From<SocketAddrV4> for sockaddr {
     fn from(sockaddr: SocketAddrV4) -> Self {
         Self::from(&sockaddr)
@@ -458,6 +491,8 @@ impl TryFrom<&sockaddr> for SocketAddrUnix {
 pub enum SocketAddr {
     /// IPv4 socket address.
     V4(SocketAddrV4),
+    /// IPv6 socket address.
+    V6(SocketAddrV6),
     /// Unix socket address.
     Unix(SocketAddrUnix),
 }
@@ -496,8 +531,12 @@ impl SocketAddr {
     /// such as the length and the padding of a `sockaddr_in` (`sin_len` and `sin_zero`), or the
     /// bytes that follow the path of a `sockaddr_un`, and reading them is undefined behavior in
     /// Rust. So, within the first `len` bytes, this function reads only the family of the address
-    /// and the members that this family requires: the port and the address of an Internet address,
-    /// and the path of a Unix address, up to its terminating null byte.
+    /// and the members that this family requires: the port and the address of an IPv4 address, the
+    /// port, the flow information, the address, and the scope identifier of an IPv6 address, and
+    /// the path of a Unix address, up to its terminating null byte.
+    ///
+    /// As on Linux, an IPv6 address may also have the size that RFC 2133 defined, which ends before
+    /// the scope identifier: it then has no scope (0).
     ///
     /// # Parameters
     ///
@@ -517,12 +556,13 @@ impl SocketAddr {
     ///
     /// # Safety
     ///
-    /// The first `len` bytes at `addr`, up to the size of a `sockaddr`, must be valid for reads,
-    /// and the members of the address that this function reads must be initialized.
+    /// The first `len` bytes at `addr`, up to the size of the structure of the family of the address
+    /// (a `sockaddr_in`, a `sockaddr_in6`, or a `sockaddr_un`), must be valid for reads, and the
+    /// members of the address that this function reads must be initialized.
     ///
     pub unsafe fn try_from_raw(addr: *const sockaddr, len: socklen_t) -> Result<Self, Error> {
-        // No supported address is larger than a `sockaddr`, so no byte past it is read.
-        let len: usize = min(len as usize, mem::size_of::<sockaddr>());
+        // No supported address is larger than a `sockaddr_in6`, so no byte past it is read.
+        let len: usize = min(len as usize, mem::size_of::<sockaddr_in6>());
         let bytes: *const u8 = addr.cast::<u8>();
 
         // The address must cover its family.
@@ -553,6 +593,47 @@ impl SocketAddr {
                 let port: u16 = u16::from_be_bytes(port);
                 Ok(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(octets), port)))
             },
+            socket_address_family::AF_INET6 => {
+                // Read the port, the flow information, and the address, and the scope identifier if
+                // the address covers it.
+                let scope_offset: usize = mem::offset_of!(sockaddr_in6, sin6_scope_id);
+                if len < scope_offset {
+                    let reason: &str = "invalid socket address length";
+                    return Err(Error::new(ErrorCode::InvalidArgument, reason));
+                }
+                // SAFETY: the port, the flow information, and the address are within the first
+                // `len` bytes at `addr`, and they are members that the caller must initialize. Byte
+                // arrays need no alignment.
+                let (port, flowinfo, octets): ([u8; 2], [u8; 4], [u8; 16]) = unsafe {
+                    (
+                        bytes
+                            .add(mem::offset_of!(sockaddr_in6, sin6_port))
+                            .cast::<[u8; 2]>()
+                            .read(),
+                        bytes
+                            .add(mem::offset_of!(sockaddr_in6, sin6_flowinfo))
+                            .cast::<[u8; 4]>()
+                            .read(),
+                        bytes
+                            .add(mem::offset_of!(sockaddr_in6, sin6_addr))
+                            .cast::<[u8; 16]>()
+                            .read(),
+                    )
+                };
+                let scope_id: u32 = if len >= mem::size_of::<sockaddr_in6>() {
+                    // SAFETY: the scope identifier is within the first `len` bytes at `addr`, and
+                    // it is a member that the caller must initialize.
+                    u32::from_ne_bytes(unsafe { bytes.add(scope_offset).cast::<[u8; 4]>().read() })
+                } else {
+                    0
+                };
+                Ok(SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::new(octets),
+                    u16::from_be_bytes(port),
+                    u32::from_be_bytes(flowinfo),
+                    scope_id,
+                )))
+            },
             socket_address_family::AF_UNIX => {
                 // Read the path up to its terminating null byte, or up to the end of the address,
                 // but not the bytes that follow it.
@@ -580,38 +661,67 @@ impl SocketAddr {
             },
         }
     }
-}
 
-impl From<SocketAddr> for sockaddr {
-    fn from(addr: SocketAddr) -> Self {
-        (&addr).into()
+    ///
+    /// # Description
+    ///
+    /// Stores the socket address in the buffer of `*len` bytes at `addr` that a C caller passes,
+    /// as the calls that return an address do: the address is truncated to the size of the buffer
+    /// if it does not fit, and `*len` receives the length of the address, which then exceeds the
+    /// size of the buffer.
+    ///
+    /// The address takes the layout of the structure of its family, with its length in its first
+    /// byte: a `sockaddr_in`, a `sockaddr_in6`, or a whole `sockaddr_un`.
+    ///
+    /// # Parameters
+    ///
+    /// - `addr`: Buffer of the caller.
+    /// - `len`: Size of the buffer, in bytes, which receives the length of the address.
+    ///
+    /// # Returns
+    ///
+    /// On success, this function returns empty. On failure, it returns an error instead, and
+    /// changes neither the buffer nor its size.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::NameTooLong`]: the path of a Unix address does not fit in a `sockaddr_un`.
+    ///
+    /// # Safety
+    ///
+    /// `len` must be valid for reads and writes, and the first `*len` bytes at `addr`, up to the
+    /// length of the address, must be valid for writes.
+    ///
+    pub unsafe fn store_raw(&self, addr: *mut sockaddr, len: *mut socklen_t) -> Result<(), Error> {
+        let address: SocketAddress = SocketAddress::try_from(self)?;
+        let bytes: [u8; SocketAddress::SIZE] = address.to_bytes();
+        // SAFETY: the caller ensures that `len` is valid for reads.
+        let size: usize = unsafe { len.read() } as usize;
+        // SAFETY: the caller ensures that the first `size` bytes at `addr` are valid for writes, and
+        // at most these bytes are written. Bytes need no alignment.
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), addr.cast::<u8>(), min(size, address.length()))
+        };
+        // SAFETY: the caller ensures that `len` is valid for writes. The length of an address fits in
+        // its first byte.
+        unsafe { len.write(address.length() as socklen_t) };
+        Ok(())
     }
 }
 
-impl From<&SocketAddr> for sockaddr {
-    fn from(addr: &SocketAddr) -> Self {
+impl TryFrom<&SocketAddr> for sockaddr {
+    type Error = Error;
+
+    /// Converts a socket address to a generic socket address, which holds an IPv4 or a Unix
+    /// address, but not an IPv6 one, which is larger.
+    fn try_from(addr: &SocketAddr) -> Result<Self, Self::Error> {
         match addr {
-            SocketAddr::V4(addr) => sockaddr::from(addr),
-            SocketAddr::Unix(addr) => sockaddr::from(addr),
-        }
-    }
-}
-
-impl From<SocketAddr> for (sockaddr, self::socklen_t) {
-    fn from(addr: SocketAddr) -> (sockaddr, self::socklen_t) {
-        (&addr).into()
-    }
-}
-
-impl From<&SocketAddr> for (sockaddr, self::socklen_t) {
-    fn from(addr: &SocketAddr) -> (sockaddr, self::socklen_t) {
-        match addr {
-            SocketAddr::V4(sockaddr) => {
-                (sockaddr::from(sockaddr), mem::size_of::<sockaddr>() as self::socklen_t)
-            },
-            SocketAddr::Unix(sockaddr) => {
-                (sockaddr::from(sockaddr), mem::size_of::<sockaddr>() as self::socklen_t)
-            },
+            SocketAddr::V4(addr) => Ok(sockaddr::from(addr)),
+            SocketAddr::Unix(addr) => Ok(sockaddr::from(addr)),
+            SocketAddr::V6(_) => Err(Error::new(
+                ErrorCode::AddressFamilyNotSupported,
+                "an IPv6 socket address does not fit in a sockaddr",
+            )),
         }
     }
 }
