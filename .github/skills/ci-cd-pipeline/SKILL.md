@@ -147,6 +147,17 @@ the `benchmark-hosted-linux` and `benchmark-hosted-windows` artifacts hold the C
 Benchmarks in CI and Hosted Trends sections of `doc/benchmark.md`; the first also explains how the
 threshold was chosen).
 
+The `Coverage` workflow (`coverage.yml`) runs `./z build -- coverage` (see the Measuring Coverage
+section of `doc/test.md`) nightly and on manual dispatch only, never on pull requests nor in the
+merge queue: it builds the unit tests again, with coverage instrumentation, which the other builds
+cannot reuse. Its single job runs in the CI container, installs the version of `cargo-llvm-cov`
+that it pins with `taiki-e/install-action` (keep `doc/test.md` in sync when bumping it), shows the
+line and function coverage in its job summary, and uploads the HTML report and the lcov file as the
+`coverage-report` artifact (kept for 30 days). `Required status check` does not need it. To try a
+change to it before it merges, dispatch it on the branch (`gh workflow run coverage.yml --ref
+<branch>`): GitHub dispatches only the workflows of the default branch, so this works once
+`coverage.yml` is on `dev`, and runs the version of the branch.
+
 Pull requests that only change documentation (Markdown files other than the root `README.md`, or
 files under `doc/`) skip the build, test, and benchmark jobs; source checks, lint, and verify still
 run. The root `README.md` does not count as documentation because it is copied into the guest root
