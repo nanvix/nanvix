@@ -297,7 +297,9 @@ fails with `EMFILE` at the soft limit on open files, also once it is below open 
 stay usable, while `dup2()` and `F_DUPFD` fail with `EBADF` and `EINVAL` at it. A child of `fork()`,
 and one that runs the suite again with `execv()`, check the limits that they inherited. A shared
 mapping of a file still works under a low limit, and fails with `EMFILE` under a limit of zero.
-The `posix/test-c-file` suite checks that one `read()` returns every byte of a regular file that
+The `posix/test-c-file` suite checks that a `rename()` between two spellings of the name of a file,
+in another case or by its short (8.3) name, which name one entry, succeeds and keeps the file.
+It also checks that one `read()` returns every byte of a regular file that
 fits in its buffer, from a contiguous, a fragmented, and a read-write descriptor, and that a read
 that fails after it transferred bytes returns them. It also checks that a `read()` returns at once
 the whole pages that a pipe holds, in blocking mode under an `alarm()` and with `O_NONBLOCK`, and
