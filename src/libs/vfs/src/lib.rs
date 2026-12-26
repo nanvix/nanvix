@@ -86,7 +86,7 @@ pub mod fd;
 /// High-level file handle and OpenOptions builder.
 pub mod file;
 
-/// Files and owners of the `flock()` locks.
+/// Files, owners, and table of the `flock()` locks.
 pub mod flock;
 
 /// Terminal line discipline backing the vfsd console device.
