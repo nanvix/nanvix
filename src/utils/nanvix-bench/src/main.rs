@@ -14,6 +14,7 @@
 mod args;
 mod benchmark;
 mod benchmarks;
+mod counters;
 mod environment;
 
 //==================================================================================================
@@ -27,6 +28,10 @@ use crate::{
         BenchmarkFlavour,
         checkout_binary_directory,
         resolve_binary_directory,
+    },
+    counters::{
+        Config,
+        Recorder,
     },
     environment::EnvironmentReport,
 };
@@ -112,8 +117,15 @@ fn main() -> Result<()> {
         anyhow::bail!(reason);
     }
 
+    // Count this process, which hosts the VMs of boot-time, before it starts other threads, so that
+    // they all inherit its counters.
+    let mut counters: Recorder = Recorder::new(args.counters().then(Config::probe));
+    if matches!(args.benchmark(), BenchmarkFlavour::BootTime) {
+        counters.count_current_process();
+    }
+
     let runtime: Runtime = start_runtime(&args)?;
-    runtime.block_on(run(args))
+    runtime.block_on(run(args, counters))
 }
 
 ///
@@ -187,14 +199,15 @@ fn pin_to_client_cpus(hwloc_file_path: &str) -> Result<()> {
 /// # Parameters
 ///
 /// - `args`: Parsed command-line arguments.
+/// - `counters`: Recorder of the performance counters of the benchmark.
 ///
 /// # Returns
 ///
 /// On success, returns empty. On failure, returns an error: the directory of the Nanvix binaries
-/// could not be resolved, the environment report could not be printed, an environment check
+/// could not be resolved, a report could not be printed, an environment check
 /// reported a warning and `-strict` is set, or the benchmark failed.
 ///
-async fn run(args: Args) -> Result<()> {
+async fn run(args: Args, counters: Recorder) -> Result<()> {
     let binary_directory: PathBuf = resolve_binary_directory(
         args.bin_directory(),
         ::std::env::current_exe().ok().as_deref(),
@@ -210,6 +223,9 @@ async fn run(args: Args) -> Result<()> {
     environment.print(&mut ::std::io::stderr())?;
     environment.enforce(args.strict())?;
 
+    // Unavailable counters do not stop the benchmark, even with -strict.
+    counters.print_report(&mut ::std::io::stderr())?;
+
     let mut benchmark: Benchmark = Benchmark {
         iterations: args.iterations(),
         payload_size_override: args.payload_size_override(),
@@ -219,9 +235,9 @@ async fn run(args: Args) -> Result<()> {
 
     let flavour: BenchmarkFlavour = benchmark.flavour.clone();
     let result: Result<()> = match flavour {
-        BenchmarkFlavour::BootTime => benchmark.run_boot_time().await,
-        BenchmarkFlavour::ColdStart => benchmark.run_cold_start_standalone().await,
-        BenchmarkFlavour::ColdStartUvm => benchmark.run_cold_start_uvm().await,
+        BenchmarkFlavour::BootTime => benchmark.run_boot_time(counters).await,
+        BenchmarkFlavour::ColdStart => benchmark.run_cold_start_standalone(counters).await,
+        BenchmarkFlavour::ColdStartUvm => benchmark.run_cold_start_uvm(counters).await,
         BenchmarkFlavour::Density => benchmark.run_density(args.vm_count()).await,
         BenchmarkFlavour::SnapshotRestore => benchmark.run_snapshot_restore().await,
         BenchmarkFlavour::SyscallBench => benchmark.run_syscall_bench_standalone().await,

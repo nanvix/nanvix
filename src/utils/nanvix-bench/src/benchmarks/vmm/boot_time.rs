@@ -5,7 +5,10 @@ use super::super::{
     CHANNEL_CAPACITY,
     CLEANUP_SLEEP_DURATION,
 };
-use crate::benchmark::Benchmark;
+use crate::{
+    benchmark::Benchmark,
+    counters::Recorder,
+};
 use ::anyhow::Result;
 use ::indicatif::{
     ProgressBar,
@@ -38,7 +41,8 @@ impl Benchmark {
     /// This function runs the boot-time experiment, where we measure the time to start a user VM
     /// with a noop application and exit. To properly isolate just the time to start a user VM, we
     /// do not make use of nanvixd here. Instead, we start the user VM manually.
-    pub async fn run_boot_time(&mut self) -> Result<()> {
+    /// The `recorder`, which counts this process, collects its performance counters per iteration.
+    pub async fn run_boot_time(&mut self, mut recorder: Recorder) -> Result<()> {
         // Display a progress bar
         let pb = ProgressBar::new(self.iterations.try_into().unwrap());
         pb.set_style(
@@ -76,6 +80,7 @@ impl Benchmark {
             // Create shared counters for tracking message flow across threads.
             let counters: MessageCounters = MessageCounters::new();
 
+            recorder.start();
             let start = Instant::now();
             let user_vm_handle = UserVm::spawn(UserVmArgs {
                 kernel_filename,
@@ -132,6 +137,7 @@ impl Benchmark {
             }
 
             latencies.push(start.elapsed().as_micros());
+            recorder.stop();
 
             pb.inc(1);
 
@@ -144,6 +150,7 @@ impl Benchmark {
         println!("p50: {} us", latencies[(self.iterations as f32 * 0.5) as usize]);
         println!("p95: {} us", latencies[(self.iterations as f32 * 0.95) as usize]);
         println!("p99: {} us", latencies[(self.iterations as f32 * 0.99) as usize]);
+        recorder.print("nanvix-bench, per iteration")?;
 
         Ok(())
     }

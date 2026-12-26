@@ -25,6 +25,7 @@ use ::std::{
 pub struct Args {
     benchmark: BenchmarkFlavour,
     bin_directory: Option<PathBuf>,
+    counters: bool,
     hwloc_file: Option<String>,
     iterations: usize,
     payload_size_override: Option<usize>,
@@ -40,6 +41,7 @@ impl Args {
     const OPT_HELP: &'static str = "-help";
     const OPT_BENCHMARK: &'static str = "-benchmark";
     pub const OPT_BIN_DIRECTORY: &'static str = "-bin-dir";
+    const OPT_COUNTERS: &'static str = "-counters";
     const OPT_HWLOC: &'static str = "-hwloc";
     const OPT_ITERATIONS: &'static str = "-iterations";
     const OPT_PAYLOAD_SIZE: &'static str = "-payload-size";
@@ -83,6 +85,9 @@ Options:
   {bin_dir} <dir>                     Directory of the Nanvix binaries to run: the kernel, the \
              guest programs, and nanvixd (default: the directory of this program if it holds \
              {kernel}, or else the bin directory of the checkout in which it was built).
+  {counters}                          Collect performance counters of the processes that host the \
+             user VMs, and print their statistics to stderr (boot-time, cold-start, and \
+             cold-start-uvm only).
   {hwloc} <hwloc.json>                Hardware locality configuration file for CPU \
              affinity/topology.
   {iterations} <num>                  Number of iterations to run (default: 100).
@@ -114,6 +119,7 @@ Examples:
             benchmark = Self::OPT_BENCHMARK,
             bin_dir = Self::OPT_BIN_DIRECTORY,
             kernel = KERNEL_FILENAME,
+            counters = Self::OPT_COUNTERS,
             hwloc = Self::OPT_HWLOC,
             iterations = Self::OPT_ITERATIONS,
             payload_size = Self::OPT_PAYLOAD_SIZE,
@@ -128,6 +134,7 @@ Examples:
     pub fn parse(args: Vec<String>) -> Result<Self> {
         let mut benchmark_str: String = String::new();
         let mut bin_directory: Option<PathBuf> = None;
+        let mut counters: bool = false;
         let mut hwloc_file: Option<String> = None;
         let mut iterations: usize = 100;
         let mut payload_size: Option<usize> = None;
@@ -160,6 +167,7 @@ Examples:
                     }
                     bin_directory = Some(PathBuf::from(&args[i]));
                 },
+                Self::OPT_COUNTERS => counters = true,
                 Self::OPT_HWLOC => {
                     i += 1;
                     if i >= args.len() {
@@ -262,9 +270,26 @@ Examples:
                     ));
                 }
 
+                // Reject -counters for the benchmarks that do not collect them.
+                if counters
+                    && !matches!(
+                        benchmark,
+                        BenchmarkFlavour::BootTime
+                            | BenchmarkFlavour::ColdStart
+                            | BenchmarkFlavour::ColdStartUvm
+                    )
+                {
+                    Self::usage(args[0].as_str());
+                    return Err(anyhow::anyhow!(
+                        "{benchmark} benchmark does not accept {}",
+                        Self::OPT_COUNTERS,
+                    ));
+                }
+
                 Ok(Self {
                     benchmark,
                     bin_directory,
+                    counters,
                     hwloc_file,
                     iterations,
                     payload_size_override: payload_size,
@@ -286,6 +311,11 @@ Examples:
     /// Returns the directory of the Nanvix binaries given with `-bin-dir`, if any.
     pub fn bin_directory(&self) -> Option<&Path> {
         self.bin_directory.as_deref()
+    }
+
+    /// Returns whether to collect performance counters.
+    pub fn counters(&self) -> bool {
+        self.counters
     }
 
     pub fn hwloc_file(&self) -> Option<String> {
