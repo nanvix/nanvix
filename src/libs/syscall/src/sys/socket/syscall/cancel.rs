@@ -139,6 +139,8 @@ unsafe fn call_pushing(
             )
         }?;
     }
+    // TODO (#3904): a call that has a timeout should fail with `EINTR` after a handler installed
+    // with `SA_RESTART`, as on Linux, instead of going on.
     match crate::rpc::recv_response_interruptible_after(&token, signal_mask, &mut initial_epoch) {
         Err(error) if error.code == ErrorCode::Interrupted => {
             if cancel(tid, sockfd, token.identifier())? {

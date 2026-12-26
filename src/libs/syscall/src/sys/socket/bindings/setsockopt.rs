@@ -23,6 +23,7 @@ use ::sysapi::{
         c_int,
         c_void,
     },
+    sys_select::timeval,
     sys_socket::socklen_t,
 };
 use ::syslog::trace_syscall;
@@ -36,10 +37,12 @@ use ::syslog::trace_syscall;
 ///
 /// Sets options on sockets. The `setsockopt()` function sets the option `optname` at the protocol
 /// level `level` of the socket `sockfd` to the value pointed to by `optval`. The supported options
-/// are `SO_BROADCAST`, `SO_KEEPALIVE`, `SO_LINGER`, `SO_RCVBUF`, `SO_REUSEADDR`, and `SO_SNDBUF` at
-/// the `SOL_SOCKET` level, `TCP_NODELAY` at the `IPPROTO_TCP` level, and `IPV6_V6ONLY` at the
-/// `IPPROTO_IPV6` level. Each value is an `int`, except that of `SO_LINGER`, which is a
-/// `struct linger`.
+/// are `SO_BROADCAST`, `SO_KEEPALIVE`, `SO_LINGER`, `SO_RCVBUF`, `SO_RCVTIMEO`, `SO_REUSEADDR`,
+/// `SO_SNDBUF`, and `SO_SNDTIMEO` at the `SOL_SOCKET` level, `TCP_NODELAY` at the `IPPROTO_TCP`
+/// level, and `IPV6_V6ONLY` at the `IPPROTO_IPV6` level. Each value is an `int`, except that of
+/// `SO_LINGER`, which is a `struct linger`, and those of `SO_RCVTIMEO` and `SO_SNDTIMEO`, which are
+/// `struct timeval`s: a zero timeout lets calls wait for as long as they need, and so does one too
+/// long to represent, as on Linux.
 ///
 /// # Parameters
 ///
@@ -56,8 +59,9 @@ use ::syslog::trace_syscall;
 /// The `setsockopt()` function returns `0` on success. On error, it returns `-1` and sets `errno`
 /// to indicate the error: `ENOPROTOOPT` if the option is not supported, does not apply to the
 /// socket, or is read-only, `EINVAL` if `optlen` is smaller than the size of the value, or if the
-/// value is a negative size or timeout, `EFAULT` if `optval` is NULL, `EBADF` if `sockfd` is not a
-/// valid descriptor, and `ENOTSOCK` if it is not a socket.
+/// value is a negative size or timeout, or a timeout whose microseconds are not less than a
+/// second, `EFAULT` if `optval` is NULL, `EBADF` if `sockfd` is not a valid descriptor, and
+/// `ENOTSOCK` if it is not a socket.
 ///
 /// # Safety
 ///
@@ -84,6 +88,12 @@ pub unsafe extern "C" fn setsockopt(
         }
         if optval.is_null() {
             return Err(Error::new(ErrorCode::BadAddress, "option value is NULL"));
+        }
+        if let SocketOption::ReceiveTimeout | SocketOption::SendTimeout = option {
+            // SAFETY: the caller ensures that `optval` is valid for reads of `optlen` bytes, at
+            // least `size`, which is the size of a `timeval` structure.
+            let timeout: timeval = unsafe { ptr::read_unaligned(optval.cast::<timeval>()) };
+            return SocketOption::timeout_value(&timeout);
         }
         let mut value: SocketOptionValue = [0; 2];
         // SAFETY: the caller ensures that `optval` is valid for reads of `optlen` bytes, at least

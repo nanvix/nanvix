@@ -495,7 +495,9 @@ pub(crate) type RawLinger = winsock::LINGER;
 
 /// Returns the level and the name of the host option that implements `option`, or `None` if the
 /// host does not apply it: Windows does not apply `SO_REUSEADDR`, which lets a socket bind a port
-/// that another socket uses, while Windows reuses the addresses of closed connections anyway.
+/// that another socket uses, while Windows reuses the addresses of closed connections anyway, nor
+/// the timeouts, which bound the waits of the calls instead, since the host sockets do not block
+/// (see [`crate::cancel`]).
 pub(crate) fn host_option(option: SocketOption) -> Option<(libc::c_int, libc::c_int)> {
     match option {
         SocketOption::Broadcast => Some((SOL_SOCKET, winsock::SO_BROADCAST)),
@@ -504,7 +506,9 @@ pub(crate) fn host_option(option: SocketOption) -> Option<(libc::c_int, libc::c_
         SocketOption::Linger => Some((SOL_SOCKET, winsock::SO_LINGER)),
         SocketOption::NoDelay => Some((IPPROTO_TCP, winsock::TCP_NODELAY)),
         SocketOption::ReceiveBuffer => Some((SOL_SOCKET, winsock::SO_RCVBUF)),
-        SocketOption::ReuseAddress => None,
+        SocketOption::ReceiveTimeout | SocketOption::ReuseAddress | SocketOption::SendTimeout => {
+            None
+        },
         SocketOption::SendBuffer => Some((SOL_SOCKET, winsock::SO_SNDBUF)),
         SocketOption::Type => Some((SOL_SOCKET, SO_TYPE)),
         SocketOption::V6Only => Some((winsock::IPPROTO_IPV6, winsock::IPV6_V6ONLY)),

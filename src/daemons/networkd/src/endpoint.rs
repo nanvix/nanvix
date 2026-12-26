@@ -60,6 +60,12 @@ pub struct EndpointInfo {
     reuse_address: bool,
     /// Members of the `linger` structure that the guest set with `SO_LINGER`.
     linger: SocketOptionValue,
+    /// Seconds and microseconds of the timeout that the guest set with `SO_RCVTIMEO`, zero for
+    /// none.
+    receive_timeout: SocketOptionValue,
+    /// Seconds and microseconds of the timeout that the guest set with `SO_SNDTIMEO`, zero for
+    /// none.
+    send_timeout: SocketOptionValue,
 }
 
 impl EndpointInfo {
@@ -97,6 +103,8 @@ impl EndpointInfo {
             protocol,
             reuse_address: false,
             linger: [0, 0],
+            receive_timeout: [0, 0],
+            send_timeout: [0, 0],
         }
     }
 
@@ -128,6 +136,30 @@ impl EndpointInfo {
     /// Records the members of the `linger` structure that the guest set with `SO_LINGER`.
     pub fn set_linger(&mut self, linger: SocketOptionValue) {
         self.linger = linger;
+    }
+
+    /// Returns the seconds and the microseconds of the timeout that the guest set with
+    /// `SO_RCVTIMEO`, zero for none.
+    pub fn receive_timeout(&self) -> SocketOptionValue {
+        self.receive_timeout
+    }
+
+    /// Records the seconds and the microseconds of the timeout that the guest set with
+    /// `SO_RCVTIMEO`, zero for none.
+    pub fn set_receive_timeout(&mut self, timeout: SocketOptionValue) {
+        self.receive_timeout = timeout;
+    }
+
+    /// Returns the seconds and the microseconds of the timeout that the guest set with
+    /// `SO_SNDTIMEO`, zero for none.
+    pub fn send_timeout(&self) -> SocketOptionValue {
+        self.send_timeout
+    }
+
+    /// Records the seconds and the microseconds of the timeout that the guest set with
+    /// `SO_SNDTIMEO`, zero for none.
+    pub fn set_send_timeout(&mut self, timeout: SocketOptionValue) {
+        self.send_timeout = timeout;
     }
 
     ///

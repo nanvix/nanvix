@@ -11,11 +11,11 @@
  * sent nothing, and with the count that it sent otherwise, so that the peer receives exactly the
  * bytes that the sends reported. A blocking recv(), recvfrom() or recvmsg() must fail with EINTR
  * promptly, without losing the data that arrives afterwards, nor writing into the buffer of the
- * interrupted call. A recv() with MSG_WAITALL that got some bytes must return them, and one whose
- * buffer takes several transfers must fill it. With SA_RESTART, accept(), send() and recv() must
- * go on waiting, also after a handler that let an accept() or a recv() complete and then called
- * networkd again, which received the response of the interrupted call before its own. The final
- * fork() detects a response left in the mailbox of the caller.
+ * interrupted call, even if it has a receive timeout. A recv() with MSG_WAITALL that got some bytes
+ * must return them, and one whose buffer takes several transfers must fill it. With SA_RESTART,
+ * accept(), send() and recv() must go on waiting, also after a handler that let an accept() or a
+ * recv() complete and then called networkd again, which received the response of the interrupted
+ * call before its own. The final fork() detects a response left in the mailbox of the caller.
  */
 
 #include <arpa/inet.h>
@@ -27,6 +27,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -824,6 +825,30 @@ static void test_recv_restarted_nested_rpc(void)
     assert(close(sockets[1]) == 0);
 }
 
+// A receive with a receive timeout longer than the watchdog fails with EINTR when a signal
+// interrupts it, before the timeout expires.
+static void test_recv_timeout_interrupted(void)
+{
+    install_handler(0);
+    int sockets[2];
+    new_datagram_pair(sockets);
+    const struct timeval timeout = {.tv_sec = 2 * WATCHDOG_SECONDS, .tv_usec = 0};
+    assert(setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+
+    struct interrupter interrupter;
+    start_interrupter(&interrupter, 0);
+    char buffer[8] = {0};
+    errno = 0;
+    ssize_t count = recv(sockets[0], buffer, sizeof(buffer), 0);
+    int error = errno;
+    stop_interrupter(&interrupter);
+    assert(count == -1);
+    assert(error == EINTR);
+    assert(signals >= 1);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+}
+
 int main(void)
 {
     main_thread = pthread_self();
@@ -865,6 +890,8 @@ int main(void)
     test_accept_restarted_nested_rpc();
     alarm(WATCHDOG_SECONDS);
     test_recv_restarted_nested_rpc();
+    alarm(WATCHDOG_SECONDS);
+    test_recv_timeout_interrupted();
     alarm(0);
 
     // A response left in the mailbox of the caller makes fork() fail.
