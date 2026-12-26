@@ -12,7 +12,9 @@
  * targets the process while the worker waits, fork() with requests in progress, exec() with
  * requests in progress, which must wait for them, also for a read into a shared mapping of a file,
  * which exec() must then write back, waits for requests, their cancellation, close() and dup2() on
- * descriptors with requests in progress, synchronizations, and lists of requests.
+ * descriptors with requests in progress, also with a handler that forks while close() waits,
+ * requests on a descriptor that closes, and whose number open() then reuses, before they run, the
+ * duplicates of their descriptors that requests hold, synchronizations, and lists of requests.
  *
  * The suite ELF is staged a second time in its RAMFS image as /bin/prog, which the exec() test
  * runs with argv[1] == "aio-exec" to check that the requests of the previous image completed.
@@ -95,6 +97,16 @@ static void on_signal(int signum)
     (void)signum;
     handler_thread = pthread_self();
     caught = 1;
+}
+
+/* Value that fork() returned in fork_on_signal(), or -1 before it ran. */
+static volatile sig_atomic_t forked = -1;
+
+/* Forks, so that the child returns from the handler too. */
+static void fork_on_signal(int signum)
+{
+    (void)signum;
+    forked = (sig_atomic_t)fork();
 }
 
 /* Sleeps for `ms` milliseconds. */
@@ -188,6 +200,20 @@ static int closed_fd(int fd)
     assert(closed >= 0);
     assert(close(closed) == 0);
     return (closed);
+}
+
+/* Requests that queue_during_close() queues: a read from a gate pipe, and a read behind it. */
+static struct aiocb gated, late;
+
+/* Queues `gated` and `late` after SETTLE_MS, and then writes two bytes to the descriptor that `arg`
+ * points to. */
+static void *queue_during_close(void *arg)
+{
+    sleep_ms(SETTLE_MS);
+    assert(aio_read(&gated) == 0);
+    assert(aio_read(&late) == 0);
+    assert(write(*(const int *)arg, "od", 2) == 2);
+    return (NULL);
 }
 
 //==================================================================================================
@@ -874,9 +900,170 @@ static void test_close(void)
     assert(pread(other, buffer, sizeof(buffer), 0) == 8);
     assert(memcmp(buffer, expected, 8) == 0);
 
+    // A handler forks while close() waits for a read: the child, which has no worker, does not wait,
+    // and writes the byte that the read waits for in its parent.
+    int fds[2];
+    assert(pipe(fds) == 0);
+    prepare(&rd, fds[0], &byte, 1, 0);
+    assert(aio_read(&rd) == 0);
+    sleep_ms(SETTLE_MS);
+    struct sigaction action, previous;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = fork_on_signal;
+    assert(sigemptyset(&action.sa_mask) == 0);
+    assert(sigaction(SIGUSR1, &action, &previous) == 0);
+    pthread_t self = pthread_self();
+    assert(pthread_create(&helper, NULL, signal_later, &self) == 0);
+    int closed = close(fds[0]);
+    if (forked == 0) {
+        _exit(((closed == 0) && (write(fds[1], "f", 1) == 1)) ? 0 : 1);
+    }
+    assert(closed == 0);
+    assert(forked > 0);
+    join_child((pid_t)forked);
+    assert(pthread_join(helper, NULL) == 0);
+    assert(sigaction(SIGUSR1, &previous, NULL) == 0);
+    assert(aio_error(&rd) == 0);
+    assert(aio_return(&rd) == 1);
+    assert(byte == 'f');
+    assert(close(fds[1]) == 0);
+
     assert(close(gate[1]) == 0);
     assert(close(other) == 0);
     assert(close(target) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests requests on a descriptor that closes, and whose number open() then gives to a file, before
+ * the worker runs them. */
+static void test_reuse(void)
+{
+    fprintf(stderr, "testing requests on reused descriptor numbers ... ");
+
+    // The worker runs a read from a pipe, which close() on its read end waits for. Meanwhile, a
+    // helper queues a read from a gate pipe, which then holds the worker, and another read from the
+    // pipe, and writes two bytes to the pipe, the first of which ends the first read.
+    int gate[2], fds[2];
+    assert(pipe(gate) == 0);
+    assert(pipe(fds) == 0);
+    char first = 0, gated_byte = 0, late_byte = 0;
+    struct aiocb rd;
+    prepare(&rd, fds[0], &first, 1, 0);
+    assert(aio_read(&rd) == 0);
+    sleep_ms(SETTLE_MS);
+    prepare(&gated, gate[0], &gated_byte, 1, 0);
+    prepare(&late, fds[0], &late_byte, 1, 0);
+    pthread_t helper;
+    assert(pthread_create(&helper, NULL, queue_during_close, &fds[1]) == 0);
+    int number = fds[0];
+    assert(close(fds[0]) == 0);
+    assert(aio_error(&rd) == 0);
+    assert(pthread_join(helper, NULL) == 0);
+    assert(aio_return(&rd) == 1);
+    assert(first == 'o');
+
+    // A read on the number while it is not open, and then a file that open() gives the number, and a
+    // read from the file, all before the worker runs the other read from the pipe.
+    char stale_byte = 0;
+    struct aiocb stale;
+    prepare(&stale, number, &stale_byte, 1, 0);
+    assert(aio_read(&stale) == 0);
+    int fd = create(FILE_PATH);
+    assert(fd == number);
+    assert(write(fd, "new", 3) == 3);
+    char got[3] = {0};
+    struct aiocb now;
+    prepare(&now, fd, got, 3, 0);
+    assert(aio_read(&now) == 0);
+    assert(aio_error(&late) == EINPROGRESS);
+
+    // The other read from the pipe reads from it rather than the file, the read on the number that
+    // was not open fails, and the read from the file reads from it.
+    assert(write(gate[1], "g", 1) == 1);
+    expect_done(&gated, 1);
+    expect_done(&late, 1);
+    assert(late_byte == 'd');
+    assert(wait_for(&stale) == EBADF);
+    assert(aio_return(&stale) == -1);
+    expect_done(&now, 3);
+    assert(memcmp(got, "new", 3) == 0);
+
+    assert(close(gate[0]) == 0);
+    assert(close(gate[1]) == 0);
+    assert(close(fds[1]) == 0);
+    assert(close(fd) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests the duplicates of their descriptors that requests hold until they complete. */
+static void test_held(void)
+{
+    fprintf(stderr, "testing the descriptors that requests hold ... ");
+
+    // A read waits for data from a pipe, so the write behind it stays queued.
+    int gate[2];
+    assert(pipe(gate) == 0);
+    char byte = 0;
+    struct aiocb rd;
+    prepare(&rd, gate[0], &byte, 1, 0);
+    assert(aio_read(&rd) == 0);
+    int fd = create(FILE_PATH);
+    char data[] = "held";
+    struct aiocb wr;
+    prepare(&wr, fd, data, 4, 0);
+
+    // No descriptor is free below the soft limit on open files for the duplicate of the write.
+    int spare = closed_fd(fd);
+    struct rlimit limits;
+    assert(getrlimit(RLIMIT_NOFILE, &limits) == 0);
+    struct rlimit lowered = {.rlim_cur = (rlim_t)spare, .rlim_max = limits.rlim_max};
+    assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
+    errno = 0;
+    assert((aio_write(&wr) == -1) && (errno == EAGAIN));
+
+    // One descriptor is free. A list of two writes does not hold it, as the second write finds none
+    // free, and is not queued, and a write holds it until it is canceled, or completes, but not in
+    // the child of fork().
+    lowered.rlim_cur = (rlim_t)spare + 1;
+    assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
+    struct aiocb second;
+    prepare(&second, fd, data, 4, 4);
+    wr.aio_lio_opcode = LIO_WRITE;
+    second.aio_lio_opcode = LIO_WRITE;
+    struct aiocb *writes[] = {&wr, &second};
+    errno = 0;
+    assert((lio_listio(LIO_NOWAIT, writes, 2, NULL) == -1) && (errno == EAGAIN));
+    assert(aio_error(&wr) == EAGAIN);
+    assert(aio_return(&wr) == -1);
+    assert(dup(fd) == spare);
+    assert(close(spare) == 0);
+    assert(aio_write(&wr) == 0);
+    errno = 0;
+    assert((dup(fd) == -1) && (errno == EMFILE));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        _exit((dup(fd) == spare) ? 0 : 1);
+    }
+    join_child(pid);
+    assert(aio_cancel(fd, &wr) == AIO_CANCELED);
+    assert(dup(fd) == spare);
+    assert(close(spare) == 0);
+    assert(aio_write(&wr) == 0);
+    assert(write(gate[1], "h", 1) == 1);
+    expect_done(&rd, 1);
+    expect_done(&wr, 4);
+    assert(dup(fd) == spare);
+    assert(close(spare) == 0);
+    assert(setrlimit(RLIMIT_NOFILE, &limits) == 0);
+
+    assert(close(gate[0]) == 0);
+    assert(close(gate[1]) == 0);
+    assert(close(fd) == 0);
     assert(unlink(FILE_PATH) == 0);
 
     fprintf(stderr, "passed\n");
@@ -1192,6 +1379,8 @@ int main(int argc, char *argv[])
     test_suspend();
     test_cancel();
     test_close();
+    test_reuse();
+    test_held();
     test_fsync();
     test_listio();
 

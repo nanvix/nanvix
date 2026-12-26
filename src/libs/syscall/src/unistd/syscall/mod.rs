@@ -73,6 +73,7 @@ pub use self::getopt::{
 cfg_if::cfg_if! {
     if #[cfg(feature = "syscall")] {
         pub(crate) use self::cancel::cancel_pipe_operation;
+        pub(crate) use self::close::close_internal;
         pub use self::{
             _exit::_exit,
             chdir::chdir,
