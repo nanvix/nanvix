@@ -101,8 +101,9 @@ pub struct UserVm {
     /// Address of the gateway endpoint of the User VM, as reported by the Nanvix Daemon.
     #[cfg_attr(not(unix), allow(dead_code))]
     gateway_sockaddr: String,
-    /// Socket stream wired to the User VM gateway for I/O.
-    gateway_stream: GatewayStream,
+    /// Socket stream wired to the User VM gateway for I/O, unless the User VM has host endpoints
+    /// for its standard streams instead.
+    gateway_stream: Option<GatewayStream>,
     /// Milliseconds to wait after shutting down a User VM.
     cleanup_uservm_sleep_duration_ms: u64,
     /// Indicates whether the User VM has been explicitly terminated.
@@ -138,7 +139,9 @@ impl UserVm {
             app_name: uservm_args.app_name.clone(),
             program: uservm_args.program_path.clone(),
             program_args: uservm_args.combined_program_args(),
-            ..New::default()
+            stdin: uservm_args.stdio[0].clone(),
+            stdout: uservm_args.stdio[1].clone(),
+            stderr: uservm_args.stdio[2].clone(),
         };
 
         let mut request_headers: HeaderMap = uservm_args.headers();
@@ -185,13 +188,17 @@ impl UserVm {
 
         debug!("spawn(): uservm id={}, gateway={}", response.user_vm_id, response.gateway_sockaddr);
 
-        let gateway_socktype: SocketType = SocketType::Unix;
-
-        let gateway_stream: GatewayStream =
-            Self::connect_to_gateway(config, response.gateway_sockaddr.as_str(), gateway_socktype)
-                .await?;
-
-        debug!("spawn(): connected to uservm gateway stream");
+        // Host endpoints replace the gateway endpoint.
+        let gateway_stream: Option<GatewayStream> = if response.gateway_sockaddr.is_empty() {
+            None
+        } else {
+            let gateway_socktype: SocketType = SocketType::Unix;
+            let address: &str = response.gateway_sockaddr.as_str();
+            let stream: GatewayStream =
+                Self::connect_to_gateway(config, address, gateway_socktype).await?;
+            debug!("spawn(): connected to uservm gateway stream");
+            Some(stream)
+        };
 
         Ok(Self {
             request_url,
@@ -304,10 +311,15 @@ impl UserVm {
     ///
     /// # Return Value
     ///
-    /// Returns a mutable reference to the socket stream connected to the User VM gateway.
+    /// Returns a mutable reference to the socket stream connected to the User VM gateway; returns
+    /// an error if the User VM has host endpoints for its standard streams instead.
     ///
-    pub fn gateway_stream(&mut self) -> &mut GatewayStream {
-        &mut self.gateway_stream
+    pub fn gateway_stream(&mut self) -> Result<&mut GatewayStream> {
+        self.gateway_stream.as_mut().ok_or_else(|| {
+            let reason: &str = "user VM has no gateway stream, as it has host endpoints";
+            error!("gateway_stream(): {reason}");
+            ::anyhow::anyhow!(reason)
+        })
     }
 
     ///
@@ -964,6 +976,8 @@ pub struct UserVmArgs {
     /// Optional environment variables forwarded to the workload (combined into program_args
     /// using the documented `<args>;<env>` format before sending to nanvixd).
     program_env: Option<String>,
+    /// Host endpoints of the standard input, output, and error of the workload, if any.
+    stdio: [Option<String>; 3],
 }
 
 impl UserVmArgs {
@@ -1015,7 +1029,27 @@ impl UserVmArgs {
             program_path: program_path.to_string(),
             program_args: program_args.map(|value| value.to_string()),
             program_env: program_env.map(|value| value.to_string()),
+            stdio: [None, None, None],
         })
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Names host endpoints for the standard input, output, and error of the workload, which then
+    /// gets no gateway endpoint.
+    ///
+    /// # Parameters
+    ///
+    /// - `stdio`: Paths of the endpoints of the standard input, output, and error.
+    ///
+    /// # Return Value
+    ///
+    /// Returns the argument bundle with the endpoints.
+    ///
+    pub fn with_stdio(mut self, stdio: [&str; 3]) -> Self {
+        self.stdio = stdio.map(|path| Some(path.to_string()));
+        self
     }
 
     ///

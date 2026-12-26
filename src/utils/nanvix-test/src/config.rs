@@ -595,6 +595,12 @@ pub struct TestCaseConfig {
     /// included, before the runner stops it and fails it. Absent means the default of the host
     /// and build mode (see [`TestCaseConfig::time_limit()`]).
     pub time_limit_ms: Option<u64>,
+    /// Non-empty text that the standard error of the workload must be. The `http` executor then
+    /// names host endpoints for the standard streams of the workload instead of using the gateway:
+    /// FIFOs on Unix, named pipes on Windows. As they carry nothing but these streams, the standard
+    /// output must then be exactly `expected_output`, or empty without it. Only supported by the
+    /// `http` executor, without `kill_signal`.
+    pub expected_error: Option<String>,
 }
 
 impl TestCaseConfig {
@@ -648,6 +654,7 @@ impl TestCaseConfig {
         let kill_signal_field: String = format!("{entry_prefix}.kill_signal");
         let distinct_output_field: String = format!("{entry_prefix}.distinct_output");
         let time_limit_ms_field: String = format!("{entry_prefix}.time_limit_ms");
+        let expected_error_field: String = format!("{entry_prefix}.expected_error");
 
         Ok(Self {
             executor: read_required_string(table, "executor", executor_field.as_str())?,
@@ -718,6 +725,11 @@ impl TestCaseConfig {
                 .get("time_limit_ms")
                 .map(|value| parse_non_negative_integer(value, time_limit_ms_field.as_str()))
                 .transpose()?,
+            expected_error: read_optional_string(
+                table,
+                "expected_error",
+                expected_error_field.as_str(),
+            )?,
         })
     }
 
@@ -816,6 +828,19 @@ impl TestCaseConfig {
             let reason: String = format!(
                 "tests[{index}] cannot set 'distinct_output' when executor is '{}' (only the \
                  'snapshot-restore' executor supports it)",
+                self.executor
+            );
+            return Err(::anyhow::anyhow!(reason));
+        }
+
+        // An expected error must name some error, which tells the standard error apart from the
+        // standard output.
+        if let Some(expected_error) = &self.expected_error
+            && (expected_error.is_empty() || self.executor != "http" || self.kill_signal.is_some())
+        {
+            let reason: String = format!(
+                "tests[{index}] can set a non-empty 'expected_error' only when executor is \
+                 'http', without 'kill_signal' (executor={})",
                 self.executor
             );
             return Err(::anyhow::anyhow!(reason));

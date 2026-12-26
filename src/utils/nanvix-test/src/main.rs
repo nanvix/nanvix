@@ -516,6 +516,7 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             kill_signal,
             distinct_output,
             time_limit_ms: _,
+            expected_error,
         } = test_config;
 
         // When program_args_padding_len is set, generate a synthetic argument string.
@@ -625,7 +626,8 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                     expected_output.as_deref(),
                     expect_empty_output,
                     expected_exit_code,
-                );
+                )
+                .with_expected_error(expected_error.as_deref());
 
                 test_with_http_executor(
                     &runner_config,

@@ -97,6 +97,7 @@ fn validate_accepts_expected_exit_code() -> Result<()> {
         kill_signal: None,
         distinct_output: false,
         time_limit_ms: None,
+        expected_error: None,
     };
     config.validate(0)?;
     Ok(())
@@ -126,6 +127,7 @@ fn validate_accepts_absent_expected_exit_code() -> Result<()> {
         kill_signal: None,
         distinct_output: false,
         time_limit_ms: None,
+        expected_error: None,
     };
     config.validate(0)?;
     Ok(())
@@ -223,6 +225,7 @@ fn validate_rejects_both_program_args_and_padding_len() {
         kill_signal: None,
         distinct_output: false,
         time_limit_ms: None,
+        expected_error: None,
     };
     let result = config.validate(0);
     assert!(
@@ -255,6 +258,7 @@ fn config_with_build_modes(build_modes: Vec<String>) -> TestCaseConfig {
         kill_signal: None,
         distinct_output: false,
         time_limit_ms: None,
+        expected_error: None,
     }
 }
 
@@ -546,6 +550,23 @@ fn validate_rejects_distinct_output_for_other_executors() {
     config.distinct_output = true;
     let result: Result<()> = config.validate(0);
     assert!(result.is_err(), "validate() must reject 'distinct_output' for other executors");
+}
+
+#[test]
+fn validate_rejects_empty_or_misplaced_expected_error() -> Result<()> {
+    let mut config: TestCaseConfig = config_with_signal("http", None);
+    config.expected_error = Some("error".to_string());
+    config.validate(0)?;
+    config.expected_error = Some(String::new());
+    assert!(config.validate(0).is_err(), "validate() must reject an empty 'expected_error'");
+    config.expected_error = Some("error".to_string());
+    config.kill_signal = Some(15);
+    config.expected_output = Some("hello".to_string());
+    assert!(config.validate(0).is_err(), "validate() must reject it along with 'kill_signal'");
+    let mut config: TestCaseConfig = config_with_signal("terminal", None);
+    config.expected_error = Some("error".to_string());
+    assert!(config.validate(0).is_err(), "validate() must reject it for other executors");
+    Ok(())
 }
 
 #[test]

@@ -21,6 +21,7 @@ ALL_GUEST_TESTS := \
 	test-rust-mmio-revoke \
 	test-rust-sigsegv \
 	test-rust-sigterm \
+	test-rust-stdio \
 	test-rust-linux-app \
 	test-rust-arch \
 	test-rust-vfs-test \

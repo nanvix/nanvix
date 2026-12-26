@@ -77,6 +77,13 @@ pub struct WorkloadSpec<'a> {
     /// Optional expected exit code that the workload must produce.
     ///
     expected_exit_code: Option<i32>,
+    ///
+    /// # Description
+    ///
+    /// Optional text that the stderr payload must be, which the workload writes to a host endpoint
+    /// of its own, as it does its stdout payload, which must then be the expected output.
+    ///
+    expected_error: Option<&'a str>,
 }
 
 impl<'a> WorkloadSpec<'a> {
@@ -116,7 +123,38 @@ impl<'a> WorkloadSpec<'a> {
             expected_output,
             expect_empty_output,
             expected_exit_code,
+            expected_error: None,
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Sets the text that the stderr payload must be, which the workload writes to a host endpoint
+    /// of its own.
+    ///
+    /// # Parameters
+    ///
+    /// - `expected_error`: Text that the stderr payload must be, if any.
+    ///
+    /// # Return Value
+    ///
+    /// Returns the workload specification with the expected stderr payload.
+    pub const fn with_expected_error(mut self, expected_error: Option<&'a str>) -> Self {
+        self.expected_error = expected_error;
+        self
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Retrieves the optional text that the stderr payload must be.
+    ///
+    /// # Return Value
+    ///
+    /// Returns the optional expected stderr payload, when provided.
+    pub const fn expected_error(&self) -> Option<&'a str> {
+        self.expected_error
     }
 
     ///

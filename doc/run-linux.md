@@ -392,6 +392,15 @@ nc -U ${GATEWAY_SOCKADDR}
 echo "Hello World!" | nc -U -q 0 ${GATEWAY_SOCKADDR}
 ```
 
+A `NEW` request may name files for the standard streams of the application instead (see
+[NEW](#new--spawn-an-application)), for example to append its output and errors to one file:
+
+```bash
+NEW_JSON=$(jq -n --arg program "./bin/hello-rust-nostd.elf" --arg log "${PWD}/app.log" \
+    '{tenant_id: "foo", app_name: "bar", program: $program, program_args: "",
+      stdout: $log, stderr: $log}')
+```
+
 ### Waiting for an Application (WAIT)
 
 Send a `POST` request with `X-NVX-Message-Type: WAIT` to wait for an application to exit, without
@@ -461,6 +470,9 @@ All requests are `POST` to `http://<host:port>/`. The message type is specified 
 | `app_name`     | string | yes      | Application name for identification.      |
 | `program`      | string | yes      | Path to the program binary to execute.    |
 | `program_args` | string | yes      | Arguments and environment variables.      |
+| `stdin`        | string | no       | Host endpoint of the standard input.      |
+| `stdout`       | string | no       | Host endpoint of the standard output.     |
+| `stderr`       | string | no       | Host endpoint of the standard error.      |
 
 Arguments and environment variables are packed into a single string separated by `;`. The format
 is `<app args>;<env vars>`. Everything before the first unescaped semicolon becomes command-line
@@ -469,12 +481,36 @@ space-separated `KEY=VALUE` pairs (e.g., `"arg1 arg2;VAR1=foo VAR2=bar"`).
 Use an empty string when neither is needed. To pass only environment variables, start the string
 with `;`. To include a literal `;` in any section, escape it as `\;`.
 
+`stdin`, `stdout`, and `stderr` name host endpoints for the standard streams of the application,
+instead of the gateway socket: FIFOs or files (named pipes or files on Windows), which `nanvixd`
+opens before it starts the application, and an absent or empty field names none. A `NEW` request
+that names any endpoint gets no gateway socket, and a stream that it does not name behaves as
+`/dev/null`. The application reads `stdin` to its end, and `nanvixd` passes each write of the
+application to `stdout` or `stderr` as it is, without buffering. It opens a FIFO for reading
+(`stdin`) or for writing, waiting for its other end, and a file for reading from its start, or for
+appending, creating it if missing. `stdout` and `stderr` may name the same endpoint, even through
+two paths of the same file, which then gets both streams, in the order in which the application
+wrote them. The request fails (`NEW_REQUEST_FAILED`) and starts no application if an endpoint does
+not open within 10 seconds.
+
+The application does not notice the reader of an output endpoint going away. `nanvixd` holds a read
+end of each output FIFO, which it must be allowed to read (a request whose output FIFO it may only
+write fails), so that the writes of the application wait until a reader opens the FIFO again, which
+then gets the rest. An endpoint that fails, such as a named pipe whose server went away on Windows,
+gets no more output: `nanvixd` logs it once, and discards the rest of the stream.
+
+The application still reads `stdin` through its console, which stays a terminal with line editing,
+echo, and terminal-generated signals, as with the gateway socket: its input may be edited, or echoed
+to `stdout`, and control bytes, such as `^C`, may raise signals instead of reaching it. An
+application that needs its input byte for byte clears these modes (`tcsetattr()`), as the
+`test-rust-stdio` test program does.
+
 **Success response (200):**
 
-| Field              | Type   | Description                                            |
-| ------------------ | ------ | ------------------------------------------------------ |
-| `user_vm_id`       | object | Identifier of the application, such as `{"value": 1}`. |
-| `gateway_sockaddr` | string | Socket address for the application's I/O.              |
+| Field              | Type   | Description                                                      |
+| ------------------ | ------ | ---------------------------------------------------------------- |
+| `user_vm_id`       | object | Identifier of the application, such as `{"value": 1}`.           |
+| `gateway_sockaddr` | string | Socket address for the application's I/O (empty, for endpoints). |
 
 `nanvixd` runs one application at a time: a `NEW` request fails while an application runs, and it
 replaces an application that exited. `WAIT` and `KILL` requests name the application with the
@@ -501,7 +537,10 @@ fails, instead of reaching its replacement.
 Any number of `WAIT` requests may wait for an application at the same time. Once the application
 exited, `nanvixd` keeps its exit status until a `NEW` request replaces it, so later `WAIT` and `KILL`
 requests reply with it at once. A `WAIT` request leaves the gateway socket of the application in
-place, so that a consumer can still read the output of the application.
+place, so that a consumer can still read the output of the application. For an application whose
+`NEW` request named endpoints, `nanvixd` replies once it wrote the last output of the application
+to them and closed them, so that a file is complete when `WAIT` replies: it then also waits for a
+reader of an output FIFO to take the rest of the output, unless a `KILL` request drops it.
 
 #### KILL — Terminate an Application
 
@@ -524,7 +563,8 @@ For `SIGKILL`, or no signal, `KILL` is a hard stop: `nanvixd` stops the User VM 
 for it to exit. If the User VM does not stop within 10 seconds, `nanvixd` aborts it, even if the
 client closed the connection meanwhile, and every `KILL` request for it fails, as the abort does not
 confirm that the User VM stopped (`WAIT` requests reply with `-1`). `nanvixd` removes the gateway
-socket of the application before it replies.
+socket of the application before it replies, or closes its endpoints, dropping the output that they
+did not get yet.
 
 `nanvixd` delivers any other signal to the application, the program that `NEW` started, as `kill(2)`
 does: the application may catch it, ignore it, or take its default action. `SIGSTOP` and `SIGCONT`
