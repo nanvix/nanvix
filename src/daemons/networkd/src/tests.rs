@@ -653,22 +653,18 @@ fn allowed_udp_endpoint_is_reachable_over_udp_only() {
     close(&daemon, stream).expect("close the stream socket");
 }
 
-/// Tests that raw sockets reach a destination only through an address-only rule, and that sockets
-/// other than IPv4 ones, Unix sockets included, are denied with `EACCES` under any restriction.
+/// Tests that raw sockets reach a destination only through an address-only rule, and that Unix
+/// sockets, and `AF_UNIX` destinations, are denied with `EACCES` under any restriction.
 #[test]
-fn sockets_without_ports_or_ipv4_are_restricted() {
+fn sockets_without_ports_or_ip_are_restricted() {
     let listener: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
     let port: u16 = listener.local_addr().expect("listener address").port();
     let raw: EndpointInfo = EndpointInfo::new(AddressFamily::Inet, SocketType::Raw, Protocol::Ip);
 
     // A rule with a port names TCP and UDP only.
     let daemon: NetworkDaemon = daemon_allowing(&format!("127.0.0.1:{port}"));
-    let sockets: [i32; 3] = [
+    let sockets: [i32; 2] = [
         socket_recorded_as(&daemon, raw),
-        socket_recorded_as(
-            &daemon,
-            EndpointInfo::new(AddressFamily::Inet6, SocketType::Stream, Protocol::Tcp),
-        ),
         socket_recorded_as(
             &daemon,
             EndpointInfo::new(AddressFamily::Unix, SocketType::Stream, Protocol::Ip),
@@ -685,7 +681,7 @@ fn sockets_without_ports_or_ipv4_are_restricted() {
     // An AF_UNIX destination would lead to host-local sockets.
     let path: SocketAddress = SocketAddress::try_from(&SocketAddr::Unix(SocketAddrUnix::new("s")))
         .expect("a Unix address should encode");
-    for sockfd in [sockets[2], stream] {
+    for sockfd in [sockets[1], stream] {
         assert_eq!(connect(&daemon, sockfd, &path), Err(ErrorCode::PermissionDenied));
     }
     for sockfd in sockets.into_iter().chain([stream]) {
@@ -769,28 +765,109 @@ fn unspecified_udp_destination_is_denied_under_restrictions() {
     }
 }
 
-/// Tests that IPv6 destinations, which the IPv4 rules do not name, are denied with `EACCES` under
-/// any restriction, even to IPv4 sockets.
+/// IPv6 loopback address.
+const LOOPBACK6: [u8; 16] = ::std::net::Ipv6Addr::LOCALHOST.octets();
+
+/// Returns the IPv4-mapped IPv6 address of the IPv4 address `octets`.
+fn mapped(octets: [u8; 4]) -> [u8; 16] {
+    ::std::net::Ipv4Addr::from(octets).to_ipv6_mapped().octets()
+}
+
+/// Tests that IPv6 rules govern IPv6 destinations: an allow rule for a TCP port of `::1` permits a
+/// connection to it, but not to another port of `::1`, nor to the same port of `127.0.0.1`, and a
+/// block rule for a UDP port of `::1` denies datagrams and connections to it with `EACCES`, but not
+/// datagrams to another port. The test does nothing on a host without IPv6.
 #[test]
-fn ipv6_destinations_are_denied_under_restrictions() {
-    let mut loopback6: [u8; 16] = [0; 16];
-    loopback6[15] = 1;
-    let destination: SocketAddress = ipv6(loopback6, 8080);
+fn ipv6_destinations_follow_ipv6_rules() {
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        eprintln!("skipping the test: the host has no IPv6 loopback address");
+        return;
+    };
+    let port: u16 = listener.local_addr().expect("listener address").port();
+    let other_port: u16 = port.checked_add(1).unwrap_or(port - 1);
     let denied: Result<(), ErrorCode> = Err(ErrorCode::PermissionDenied);
-    for daemon in [
-        daemon_allowing("tcp:127.0.0.1:8080"),
-        daemon_blocking("tcp:127.0.0.2:8080"),
-    ] {
-        for (domain, typ) in [
-            (AddressFamily::Inet, SocketType::Stream),
-            (AddressFamily::Inet, SocketType::Datagram),
-            (AddressFamily::Inet6, SocketType::Datagram),
-        ] {
-            let sockfd: i32 =
-                socket_recorded_as(&daemon, EndpointInfo::new(domain, typ, Protocol::Ip));
-            assert_eq!(connect(&daemon, sockfd, &destination), denied, "connect() on {domain:?}");
-            assert_eq!(sendto(&daemon, sockfd, b"ping", &destination), denied, "sendto()");
-            close(&daemon, sockfd).expect("close the socket");
+    let daemon: NetworkDaemon = daemon_allowing(&format!("tcp:[::1]:{port}"));
+    let stream: i32 = socket(&daemon, AddressFamily::Inet6, SocketType::Stream, Protocol::Tcp)
+        .expect("create an IPv6 stream socket");
+    assert_eq!(connect(&daemon, stream, &ipv6(LOOPBACK6, other_port)), denied, "another port");
+    connect(&daemon, stream, &ipv6(LOOPBACK6, port)).expect("connect to the allowed endpoint");
+    close(&daemon, stream).expect("close the stream socket");
+    let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create an IPv4 stream socket");
+    assert_eq!(connect(&daemon, stream, &loopback(port)), denied, "127.0.0.1 is another address");
+    close(&daemon, stream).expect("close the stream socket");
+
+    let blocked: UdpSocket = UdpSocket::bind("[::1]:0").expect("bind a receiver");
+    let open: UdpSocket = UdpSocket::bind("[::1]:0").expect("bind another receiver");
+    open.set_read_timeout(Some(RETURN_TIMEOUT))
+        .expect("set the read timeout");
+    let blocked_port: u16 = blocked.local_addr().expect("receiver address").port();
+    let open_port: u16 = open.local_addr().expect("receiver address").port();
+    let daemon: NetworkDaemon = daemon_blocking(&format!("udp:[::1]:{blocked_port}"));
+    let datagram: i32 = socket(&daemon, AddressFamily::Inet6, SocketType::Datagram, Protocol::Udp)
+        .expect("create an IPv6 datagram socket");
+    let destination: SocketAddress = ipv6(LOOPBACK6, blocked_port);
+    assert_eq!(sendto(&daemon, datagram, b"ping", &destination), denied, "sendto()");
+    assert_eq!(connect(&daemon, datagram, &destination), denied, "connect()");
+    sendto(&daemon, datagram, b"ping", &ipv6(LOOPBACK6, open_port)).expect("send to another port");
+    let mut buffer: [u8; 8] = [0; 8];
+    let count: usize = open.recv(&mut buffer).expect("receive the datagram");
+    assert_eq!(&buffer[..count], b"ping", "the other receiver should get the datagram");
+    close(&daemon, datagram).expect("close the datagram socket");
+}
+
+/// Tests that an IPv6 socket cannot bypass the rules for an IPv4 destination: a block rule for a
+/// TCP port of `127.0.0.1` denies a connection of an IPv6 socket to it with `EACCES`, through its
+/// IPv4-mapped address `::ffff:127.0.0.1` as through its IPv4 address, while an allow rule for it
+/// lets the connection reach the host.
+#[test]
+fn ipv6_sockets_match_the_ipv4_rules_of_ipv4_destinations() {
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let port: u16 = listener.local_addr().expect("listener address").port();
+    let rule: String = format!("tcp:127.0.0.1:{port}");
+    let destinations: [SocketAddress; 2] = [ipv6(mapped([127, 0, 0, 1]), port), loopback(port)];
+    let denied: Result<(), ErrorCode> = Err(ErrorCode::PermissionDenied);
+    let daemon: NetworkDaemon = daemon_blocking(&rule);
+    for destination in &destinations {
+        let Ok(stream) = socket(&daemon, AddressFamily::Inet6, SocketType::Stream, Protocol::Tcp)
+        else {
+            eprintln!("skipping the test: the host has no IPv6 sockets");
+            return;
+        };
+        assert_eq!(connect(&daemon, stream, destination), denied, "connect() to {destination:?}");
+        close(&daemon, stream).expect("close the stream socket");
+    }
+    // Whether the IPv6 socket then reaches the IPv4 destination is up to the host.
+    let daemon: NetworkDaemon = daemon_allowing(&rule);
+    let stream: i32 = socket(&daemon, AddressFamily::Inet6, SocketType::Stream, Protocol::Tcp)
+        .expect("create an IPv6 stream socket");
+    let connected: Result<(), ErrorCode> = connect(&daemon, stream, &destinations[0]);
+    assert_ne!(connected, denied, "connect() to the allowed endpoint through its mapped address");
+    close(&daemon, stream).expect("close the stream socket");
+}
+
+/// Tests that the unspecified IPv6 address `::`, which Linux sends to `::1`, its IPv4-mapped form
+/// `::ffff:0.0.0.0`, which it sends to `127.0.0.1`, and an `AF_UNIX` destination are denied to IPv6
+/// sockets with `EACCES` under any restriction, even one that permits the endpoint, as `0.0.0.0` is.
+#[test]
+fn unspecified_and_unix_destinations_of_ipv6_sockets_are_denied_under_restrictions() {
+    let path: SocketAddress = SocketAddress::try_from(&SocketAddr::Unix(SocketAddrUnix::new("s")))
+        .expect("a Unix address should encode");
+    let destinations: [SocketAddress; 3] = [ipv6([0; 16], 8080), ipv6(mapped([0; 4]), 8080), path];
+    let denied: Result<(), ErrorCode> = Err(ErrorCode::PermissionDenied);
+    for rule in ["tcp:[::1]:8080", "tcp:127.0.0.1:8080", "[::/0]"] {
+        for daemon in [daemon_allowing(rule), daemon_blocking(rule)] {
+            for typ in [SocketType::Stream, SocketType::Datagram] {
+                let info: EndpointInfo = EndpointInfo::new(AddressFamily::Inet6, typ, Protocol::Ip);
+                let sockfd: i32 = socket_recorded_as(&daemon, info);
+                for destination in &destinations {
+                    let connected: Result<(), ErrorCode> = connect(&daemon, sockfd, destination);
+                    assert_eq!(connected, denied, "connect() to {destination:?} under {rule}");
+                    let sent: Result<(), ErrorCode> = sendto(&daemon, sockfd, b"ping", destination);
+                    assert_eq!(sent, denied, "sendto() to {destination:?} under {rule}");
+                }
+                close(&daemon, sockfd).expect("close the socket");
+            }
         }
     }
 }
@@ -877,6 +954,30 @@ fn local_host_allow_rule_covers_every_local_address() {
         assert_ne!(connected, Err(ErrorCode::PermissionDenied), "connect() to {octets:?}");
     }
     close(&daemon, datagram).expect("close the datagram socket");
+}
+
+/// Tests that a block rule for the local host denies a service of the host to IPv6 sockets with
+/// `EACCES` through every IPv6 address of the local host: `::1`, the IPv6 addresses of its
+/// interfaces, and the IPv4-mapped addresses of its IPv4 ones.
+#[test]
+fn local_host_block_rule_covers_every_ipv6_local_address() {
+    let daemon: NetworkDaemon = daemon_blocking("tcp:host:8080");
+    let mut destinations: Vec<[u8; 16]> = vec![LOOPBACK6];
+    destinations.extend(local_host_addresses().into_iter().map(mapped));
+    let interfaces: Vec<::std::net::IpAddr> = ::net_backend::filter::interface_addresses()
+        .expect("the host should list the addresses of its interfaces");
+    destinations.extend(interfaces.into_iter().filter_map(|addr| match addr {
+        ::std::net::IpAddr::V6(addr) => Some(addr.octets()),
+        ::std::net::IpAddr::V4(_) => None,
+    }));
+    let info: EndpointInfo =
+        EndpointInfo::new(AddressFamily::Inet6, SocketType::Stream, Protocol::Tcp);
+    for octets in destinations {
+        let stream: i32 = socket_recorded_as(&daemon, info);
+        let connected: Result<(), ErrorCode> = connect(&daemon, stream, &ipv6(octets, 8080));
+        assert_eq!(connected, Err(ErrorCode::PermissionDenied), "connect() to {octets:?}");
+        close(&daemon, stream).expect("close the stream socket");
+    }
 }
 
 /// Tests the startup warning of a block rule for one loopback address, with its rule for `host`.

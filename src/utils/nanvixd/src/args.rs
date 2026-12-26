@@ -637,11 +637,14 @@ Options:
              Without {allow_host}, all other egress is permitted.
     {allow_dns}                               With {allow_host}, also permit DNS (port 53 over TCP \
              and UDP) to every destination (requires {allow_host_networking}).
-      A host rule has the form {host_rule}. Without a transport and a port, it covers every port \
-             over every transport. For example, tcp:127.0.0.1:8080 permits TCP port 8080 only. \
-             The target host covers 127.0.0.0/8 and the unicast IPv4 addresses of the host's \
-             interfaces (on Windows, not anycast ones): block a service of the host with a rule \
-             such as tcp:host:8080, since a rule for one of these addresses does not cover others.
+      A host rule has the form {host_rule}, with an IPv6 address or block in brackets. Without a \
+             transport and a port, it covers every port over every transport. For example, \
+             tcp:127.0.0.1:8080 permits TCP port 8080 only, and tcp:[::1]:8080 that port of the \
+             IPv6 loopback address. An IPv4-mapped IPv6 destination (::ffff:a.b.c.d) matches the \
+             rules for its IPv4 address. The target host covers 127.0.0.0/8, ::1, and the unicast \
+             IPv4 and IPv6 addresses of the host's interfaces (on Windows, not anycast ones): \
+             block a service of the host with a rule such as tcp:host:8080, since a rule for one \
+             of these addresses does not cover others.
     {allow_ingress} <{ingress_modes}>       Guest endpoints that the host can reach (requires \
              {allow_host_networking}): none (deny, the default), the TCP listeners and UDP \
              sockets bound to a loopback address (loopback), or every one, wildcard, LAN, and \
