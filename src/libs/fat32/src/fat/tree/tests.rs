@@ -97,7 +97,7 @@ fn tree(image: &mut [u8]) -> Tree {
     // SAFETY: The image outlives the tree in every test.
     let image: Image =
         unsafe { Image::new(image.as_mut_ptr(), image.len(), false) }.expect("image");
-    Tree::new(Volume::new(image).expect("volume"))
+    Tree::new(Volume::new(image).expect("volume"), || FAT_EPOCH_SECS)
 }
 
 /// Tests that paths are looked up, by long and short names, to nodes whose metadata is what

@@ -256,6 +256,32 @@ impl Volume {
         Ok(cluster)
     }
 
+    /// Ends a chain at a cluster, and frees the clusters that followed it.
+    ///
+    /// The clusters that follow are checked before anything changes, so that a chain whose tail is
+    /// not valid, or leads back to the cluster, is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::ReadOnly`] if the image is read-only.
+    /// - [`Fat32Error::IoError`] if the cluster is not in a chain, or if the clusters that followed
+    ///   it are not a valid chain.
+    pub(crate) fn cut_chain(&self, last: u32) -> Result<(), Fat32Error> {
+        if !self.image.is_writable() {
+            return Err(Fat32Error::ReadOnly);
+        }
+        if let Some(next) = self.next_cluster(last)? {
+            for cluster in self.chain(next) {
+                if cluster? == last {
+                    return Err(Fat32Error::IoError);
+                }
+            }
+            self.set_entry(last, ClusterEntry::End)?;
+            self.free_chain(next)?;
+        }
+        Ok(())
+    }
+
     /// Frees the clusters of the chain that starts with a cluster.
     ///
     /// # Description

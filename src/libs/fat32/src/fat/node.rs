@@ -56,6 +56,9 @@ pub(crate) struct Node {
     pub(crate) location: Option<usize>,
     /// Number of open handles of the file.
     pub(crate) opens: u32,
+    /// Number of times that the chain of the file was cut, which moves the readers of the file
+    /// back to the start of the chain.
+    pub(crate) generation: u32,
 }
 
 /// The nodes of a file system.
@@ -84,6 +87,7 @@ impl NodeTable {
                 entry: root,
                 location: None,
                 opens: 0,
+                generation: 0,
             })],
             free: Vec::new(),
             by_location: BTreeMap::new(),
@@ -135,6 +139,7 @@ impl NodeTable {
             entry: *entry,
             location: Some(location),
             opens: 0,
+            generation: 0,
         };
         self.next_number += 1;
         let index: NodeIndex = match self.free.pop() {
