@@ -1585,7 +1585,6 @@ dependencies = [
 name = "libc_netdb"
 version = "0.24.521"
 dependencies = [
- "sys",
  "sysapi",
  "syslog",
 ]
