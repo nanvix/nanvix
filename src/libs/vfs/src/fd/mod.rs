@@ -2452,7 +2452,7 @@ pub fn vfs_fallocate(fd: c_int, offset: off_t, len: off_t) -> Result<(), Fat32Er
             // Save the current offset.
             let saved: u64 = file.seek(file_seek::SEEK_CUR, 0)?;
 
-            // Seek to end and write zeros in a loop (fatfs writes per-cluster). The target size is
+            // Seek to end and write zeros in a loop, 512 bytes at a time. The target size is
             // at most `MAX_FILE_SIZE`, so what remains to write fits in a `usize`.
             file.seek(file_seek::SEEK_END, 0)?;
             let mut remaining: usize = (target_size - current_size) as usize;
