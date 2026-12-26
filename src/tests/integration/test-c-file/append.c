@@ -50,7 +50,8 @@ static void write_all(int fd, const char *data)
 // Tests whether every write() through a descriptor with O_APPEND appends, whatever its offset,
 // after the bytes that the file held when it was opened, also through a duplicate and through a
 // descriptor that a child inherits, whether pwrite() still writes at its offset, whether fcntl()
-// reports, sets and clears O_APPEND, and whether a write that fails leaves the offset unchanged.
+// reports, sets and clears O_APPEND, whether a write that fails leaves the offset unchanged, and
+// whether descriptors opened separately append after each other's bytes.
 void test_append(void)
 {
     fprintf(stderr, "testing O_APPEND ... ");
@@ -145,6 +146,18 @@ void test_append(void)
     assert(lseek(fd, 0, SEEK_CUR) == 3);
     assert(read(fd, buffer, sizeof(buffer)) == 0);
     assert(lseek(fd, 0, SEEK_END) == 0);
+    assert(close(other) == 0);
+    assert(close(fd) == 0);
+
+    // Descriptors opened separately see each other's bytes, past the end that they knew of, and
+    // append after them.
+    fd = open(FILE_NAME, O_RDWR | O_APPEND);
+    other = open(FILE_NAME, O_RDWR | O_APPEND);
+    assert(fd != -1 && other != -1);
+    write_all(fd, "ab");
+    write_all(other, "cd");
+    write_all(fd, "ef");
+    assert(pread(other, buffer, sizeof(buffer), 0) == 6 && memcmp(buffer, "abcdef", 6) == 0);
     assert(close(other) == 0);
     assert(close(fd) == 0);
     assert(unlink(FILE_NAME) == 0);

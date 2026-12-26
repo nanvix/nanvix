@@ -109,7 +109,7 @@ impl Drop for VfsEntry {
 }
 
 // SAFETY: `VfsEntry` is private and every shared instance is accessed through its `spin::Mutex`.
-// The `Fat32` and `Fat32ReadOnly` variants' `FatFile` and `ReadOnlyFatFile` are intentionally not
+// The `FatFile` behind the `Fat32` variant and the `ReadOnlyFatFile` of `Fat32ReadOnly` are not
 // `Send`; all operations on them, including destruction, acquire the global storage lock also used
 // for mount-level FAT operations. The `DirectRead` variant points into the image of a permanent
 // mount, which is never freed, so its pointer stays valid on any thread, and it dereferences the

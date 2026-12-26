@@ -21,8 +21,9 @@
 //! # Thread Safety
 //!
 //! A single lock, [`VFS_STATE`], guards the whole [`VfsState`]: the mount table, the memory of the
-//! mounts that [`create_mount()`] adds, and the number of open files of each of those mounts. Each
-//! change that involves more than one of them is made in one critical section:
+//! mounts that [`create_mount()`] adds, the number of open files of each of those mounts, and the
+//! files of the mounts that are open, which their open file descriptions share. Each change that
+//! involves more than one of them is made in one critical section:
 //!
 //! - Opening a file counts it as open, see [`crate::filesystem::File`], and closing it stops
 //!   counting it, see [`close_file()`].
@@ -60,9 +61,14 @@
 //==================================================================================================
 
 use crate::{
+    filesystem::{
+        OpenFileId,
+        OpenFiles,
+    },
     identity::FileIdentities,
     mount::{
         Mount,
+        MountId,
         Vfs,
     },
 };
@@ -74,6 +80,8 @@ use ::alloc::{
 use ::fat32::{
     Fat,
     Fat32Error,
+    FatFile,
+    FatResolvedPath,
     RawMemoryStorage,
 };
 use ::spin::{
@@ -116,6 +124,8 @@ pub(crate) struct VfsState {
     /// Identities of the named files that are open, which follow the renames and removals that the
     /// VFS makes in the critical sections that make them.
     identities: FileIdentities,
+    /// Files of the mounts that are open, which their open file descriptions share.
+    open_files: OpenFiles,
 }
 
 /// Information about a guest-created mount.
@@ -191,6 +201,7 @@ impl VfsState {
             guest_mounts: Vec::new(),
             open_file_counts: Vec::new(),
             identities: FileIdentities::new(),
+            open_files: OpenFiles::new(),
         }
     }
 
@@ -207,6 +218,34 @@ impl VfsState {
     /// Returns the identities of the named files that are open.
     pub(crate) fn identities_mut(&mut self) -> &mut FileIdentities {
         &mut self.identities
+    }
+
+    /// Returns the mount table and the table of the open files, for an operation that changes the
+    /// files of a mount that may be open.
+    pub(crate) fn mounts_and_open_files(&mut self) -> (&mut Vfs, &mut OpenFiles) {
+        (&mut self.vfs, &mut self.open_files)
+    }
+
+    /// Returns the table of the open files.
+    pub(crate) fn open_files_mut(&mut self) -> &mut OpenFiles {
+        &mut self.open_files
+    }
+
+    /// Adds a file that was just opened to the table of the open files, see [`OpenFiles::insert()`],
+    /// and counts it as open on its mount if the mount can be unmounted.
+    pub(crate) fn add_open_file(
+        &mut self,
+        inner: FatFile<'static>,
+        mount_id: MountId,
+        path: FatResolvedPath,
+        writable: bool,
+        tracked_mount: Option<String>,
+    ) -> OpenFileId {
+        if let Some(mount_path) = &tracked_mount {
+            self.increment_open_count(mount_path);
+        }
+        self.open_files
+            .insert(inner, mount_id, path, writable, tracked_mount)
     }
 
     /// Counts a file as open on a mount that can be unmounted.
@@ -543,27 +582,53 @@ where
     f(state)
 }
 
-/// Closes a file that was opened from a mount.
-///
-/// Runs `close`, which drops the FAT file, and stops counting the file as open on `tracked_mount`
-/// in one critical section, so that [`unmount()`] never finds the file counted once it is closed.
-///
-/// Like [`with_storage_lock()`], this helper does not require the VFS to be initialized, because an
-/// open file handle already proves that its backing filesystem was initialized.
+/// Executes a closure on the FAT file of an open file, in one critical section.
 ///
 /// # Parameters
 ///
-/// - `tracked_mount`: The path of the mount that counts the file as open, if the mount can be
-///   unmounted.
-/// - `close`: Drops the FAT file.
-pub(crate) fn close_file<F>(tracked_mount: Option<&str>, close: F)
+/// - `id`: The open file, see [`OpenFiles`].
+/// - `f`: The operation on the FAT file.
+///
+/// # Errors
+///
+/// Returns [`Fat32Error::IoError`] if the FAT file could not follow its directory entry after a
+/// rename, see [`OpenFiles::renamed()`], and the error of `f` otherwise.
+pub(crate) fn with_open_file<F, R>(id: OpenFileId, f: F) -> Result<R, Fat32Error>
 where
-    F: FnOnce(),
+    F: FnOnce(&mut FatFile<'static>) -> Result<R, Fat32Error>,
 {
+    let mut state = lock_state();
+    let state: &mut VfsState = state.as_mut().ok_or(Fat32Error::NotInitialized)?;
+    let file: &mut FatFile<'static> = state.open_files.get_mut(id).ok_or(Fat32Error::IoError)?;
+    f(file)
+}
+
+/// Closes a handle of an open file.
+///
+/// Once the last handle of the file is closed, it drops the FAT file, removes the file if it was
+/// unlinked while it was open, and stops counting it as open on its mount, in one critical section,
+/// so that [`unmount()`] never finds the file counted once it is closed.
+///
+/// # Parameters
+///
+/// - `id`: The open file, see [`OpenFiles`].
+pub(crate) fn close_file(id: OpenFileId) {
     let mut guard = lock_state();
-    close();
-    if let (Some(state), Some(mount_path)) = (guard.as_mut(), tracked_mount) {
-        state.decrement_open_count(mount_path);
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    let Some(closed) = state.open_files.release(id) else {
+        return;
+    };
+    if let Some(path) = closed.unlinked_path {
+        if let Some(mount) = state.vfs.get_mount_by_id(closed.mount_id) {
+            // The file left the namespace when it was unlinked, so a failure here only leaves its
+            // data under its hidden name, which no listing shows.
+            let _ = mount.fat().unlink(&path);
+        }
+    }
+    if let Some(mount_path) = closed.tracked_mount {
+        state.decrement_open_count(&mount_path);
     }
 }
 

@@ -2421,6 +2421,205 @@ fn failed_append_keeps_offset() {
     forget_processes(&[pid]);
 }
 
+/// Tests that descriptors opened separately on one local file, also by names that differ in case or
+/// by its short (8.3) name, share it: each sees what the others write, a descriptor opened
+/// afterwards reads it all, and an open with `O_TRUNC` truncates the file for all of them. A
+/// descriptor opened for reading still cannot write, names that differ in the case of other than
+/// ASCII letters name other files, and descriptors opened separately with `O_APPEND` append after
+/// each other's bytes.
+#[test]
+fn separate_opens_share_the_file() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7439);
+    set_current_process(pid);
+    let mount: &str = "/shared-open";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+
+    let flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let first: c_int = vfs_open("/shared-open/Long File Name.txt", flags).expect("open the file");
+    let second: c_int = vfs_open("/shared-open/longfi~1.txt", flags).expect("open its short name");
+    assert_eq!(vfs_write(first, b"ab"), Ok(2));
+    assert_eq!(vfs_pwrite(second, b"cd", 2), Ok(2));
+    let mut contents: [u8; 8] = [0; 8];
+    assert_eq!(vfs_pread(first, &mut contents, 0), Ok(4));
+    assert_eq!(&contents[..4], b"abcd", "the first descriptor sees the bytes of the second");
+
+    let reader: c_int = vfs_open("/shared-open/LONG FILE NAME.TXT", file_access_mode::O_RDONLY)
+        .expect("open to read");
+    assert_eq!(vfs_read(reader, &mut contents), Ok(4));
+    assert_eq!(&contents[..4], b"abcd", "a later descriptor reads all the bytes");
+    assert_eq!(vfs_write(reader, b"x"), Err(Fat32Error::ReadOnly));
+
+    let truncating: c_int = file_access_mode::O_WRONLY | file_creation_flags::O_TRUNC;
+    let third: c_int =
+        vfs_open("/shared-open/Long File Name.txt", truncating).expect("open to truncate");
+    assert_eq!(vfs_lseek(first, 0, file_seek::SEEK_END), Ok(0), "the file is empty for all");
+
+    let lower: c_int = vfs_open("/shared-open/\u{e9}", flags).expect("open the lower-case name");
+    let upper: c_int = vfs_open("/shared-open/\u{c9}", flags).expect("open the upper-case name");
+    assert_eq!(vfs_write(lower, b"x"), Ok(1));
+    assert_eq!(vfs_lseek(upper, 0, file_seek::SEEK_END), Ok(0), "the names name other files");
+
+    // Descriptors opened separately with `O_APPEND` append after each other's bytes.
+    let append: c_int = flags | file_status_flags::O_APPEND;
+    let fourth: c_int = vfs_open("/shared-open/log", append).expect("open the log");
+    let fifth: c_int = vfs_open("/shared-open/log", append).expect("open the log again");
+    assert_eq!(vfs_write(fourth, b"ab"), Ok(2));
+    assert_eq!(vfs_write(fifth, b"cd"), Ok(2));
+    assert_eq!(vfs_write(fourth, b"ef"), Ok(2));
+    assert_eq!(vfs_lseek(fourth, 0, file_seek::SEEK_CUR), Ok(6), "offset of the last append");
+    assert_eq!(vfs_lseek(fifth, 0, file_seek::SEEK_CUR), Ok(4), "offset of its own append");
+    assert_eq!(vfs_pread(fifth, &mut contents, 0), Ok(6));
+    assert_eq!(&contents[..6], b"abcdef");
+    let mut log: crate::File = crate::file::open("/shared-open/log").expect("open the log to read");
+    assert_eq!(log.seek(file_seek::SEEK_SET, 4), Ok(4));
+    vfs_ftruncate(fourth, 2).expect("shrink the log");
+    assert_eq!(log.read(&mut contents), Ok(0), "nothing is read past the end");
+    assert_eq!(log.seek(file_seek::SEEK_CUR, -3), Ok(1), "a relative seek starts at the handle");
+    drop(log);
+    // Times set on an open file stay once a descriptor of the file grows it.
+    let day: i64 = 19_675 * 86_400;
+    filesystem::set_times(&resolve("/shared-open/log"), Some(day), None).expect("set the times");
+    assert_eq!(vfs_write(fourth, b"gh"), Ok(2));
+    assert_eq!(crate::file::stat("/shared-open/log").map(|stat| stat.atime()), Ok(day));
+
+    for fd in [fifth, fourth, upper, lower, third, reader, second, first] {
+        vfs_close(fd).expect("close descriptor");
+    }
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
+/// Tests that an open file keeps its data for its descriptors, which keep writing it, when it is
+/// renamed, when its directory is renamed, also by short (8.3) names, when it is unlinked, and when
+/// another file replaces it, that an unlinked file is not listed, and that it is removed once it is
+/// closed, while its unlink, or its rename into a full root, fails before it moves the file.
+#[test]
+fn open_files_follow_renames_and_unlinks() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x743b);
+    set_current_process(pid);
+    let mount: &str = "/open-moves";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    vfs_mkdir("/open-moves/Long Directory").expect("create directory");
+
+    let flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let fd: c_int = vfs_open("/open-moves/Long Directory/file", flags).expect("open the file");
+    assert_eq!(vfs_write(fd, b"ab"), Ok(2));
+    vfs_rename("/open-moves/LONGDI~1/file", "/open-moves/Long Directory/moved")
+        .expect("rename the file");
+    assert_eq!(vfs_write(fd, b"cd"), Ok(2));
+    vfs_rename("/open-moves/LONGDI~1", "/open-moves/renamed").expect("rename the directory");
+    vfs_unlink("/open-moves/renamed/moved").expect("unlink the file");
+    assert_eq!(crate::file::stat("/open-moves/renamed/moved"), Err(Fat32Error::NotFound));
+    assert_eq!(vfs_write(fd, b"ef"), Ok(2));
+    let mut contents: [u8; 8] = [0; 8];
+    assert_eq!(vfs_pread(fd, &mut contents, 0), Ok(6));
+    assert_eq!(&contents[..6], b"abcdef", "the unlinked file keeps its data");
+
+    // A file that replaces an open one leaves the data of the open one to its descriptors.
+    let target: c_int = vfs_open("/open-moves/target", flags).expect("open the target");
+    assert_eq!(vfs_write(target, b"old"), Ok(3));
+    let source: c_int = vfs_open("/open-moves/source", flags).expect("create the source");
+    assert_eq!(vfs_write(source, b"new"), Ok(3));
+    vfs_rename("/open-moves/source", "/open-moves/target").expect("replace the target");
+    assert_eq!(vfs_pread(target, &mut contents, 0), Ok(3));
+    assert_eq!(&contents[..3], b"old", "the replaced file keeps its data");
+    let mut names: Vec<String> = vfs_readdir(mount)
+        .expect("list the mount")
+        .iter()
+        .map(|entry| String::from(entry.name()))
+        .collect();
+    names.sort();
+    assert_eq!(names, ["renamed", "target"], "unlinked files are not listed");
+
+    // Their hidden entries are the table's alone, while a file of a user named alike is listed.
+    let fat_root = || -> Vec<String> {
+        crate::state::with_state(|state| {
+            let mount = state.vfs().mounts().find(|entry| entry.path() == mount);
+            let root: ::fat32::FatResolvedPath = ::fat32::FatResolvedPath::new(String::new())?;
+            let entries = mount.ok_or(Fat32Error::NotFound)?.fat().read_dir(&root)?;
+            Ok(entries.into_iter().map(|entry| entry.name).collect())
+        })
+        .expect("list the root of the mount")
+    };
+    let hidden: Option<String> = fat_root()
+        .into_iter()
+        .find(|name| name.starts_with(".nanvix-"));
+    let hidden: String = format!("{mount}/{}", hidden.expect("find a hidden entry"));
+    assert_eq!(vfs_open(&hidden, flags), Err(Fat32Error::PermissionDenied));
+    assert_eq!(vfs_rename(&hidden, "/open-moves/saved"), Err(Fat32Error::PermissionDenied));
+    vfs_close(vfs_open("/open-moves/renamed/.nanvix-unlinked-0", flags).expect("alike"))
+        .expect("close the file");
+    assert_eq!(
+        vfs_readdir("/open-moves/renamed")
+            .expect("list the directory")
+            .len(),
+        1
+    );
+
+    for fd in [source, target, fd] {
+        vfs_close(fd).expect("close descriptor");
+    }
+    assert_eq!(fat_root().len(), 2, "closing the unlinked files removes them");
+
+    // With the root full, whose size is fixed on FAT12, the unlink of an open file and its rename
+    // into the root fail before they move it.
+    let fd: c_int = vfs_open("/open-moves/renamed/file", flags).expect("open a file");
+    let mut count: usize = 0;
+    while let Ok(filler) = vfs_open(&format!("/open-moves/{count}"), flags) {
+        vfs_close(filler).expect("close a filler");
+        count += 1;
+    }
+    assert!(vfs_unlink("/open-moves/renamed/file").is_err(), "the root has no room left");
+    assert!(vfs_rename("/open-moves/renamed/file", "/open-moves/moved").is_err());
+    vfs_rename("/open-moves/0", "/open-moves/z").expect("rename in place, in the full root");
+    // Hiding an open file that a rename replaces can take the room that the rename needs.
+    for filler in [7, 6, 5, 3, 2] {
+        vfs_unlink(&format!("/open-moves/{}", count - filler)).expect("unlink a filler");
+    }
+    let long: String = format!("/open-moves/{}", "t".repeat(40));
+    let replaced: c_int = vfs_open(&long, flags).expect("open a file with a long name");
+    assert!(vfs_rename("/open-moves/renamed/file", &long).is_err(), "the root has no room left");
+    assert!(crate::file::stat("/open-moves/renamed/file").is_ok(), "the file stays in place");
+    vfs_close(replaced).expect("close descriptor");
+    vfs_close(fd).expect("close descriptor");
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
+/// Tests that a file whose entry has no long name, as other tools write, stays in place when its
+/// rename to a name that needs one fails, in the full root of its mount.
+#[test]
+fn rename_of_short_entry_into_full_root_keeps_it() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x743d);
+    set_current_process(pid);
+    let (ptr, size): (*mut u8, usize) = leak_image_with_data_file();
+    // SAFETY: The image is leaked, and nothing else uses it.
+    let image: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(ptr, size) };
+    let entry: usize = image
+        .windows(11)
+        .position(|name| name == b"DATA    TXT")
+        .expect("entry");
+    // fatfs ignores a long name whose checksum is wrong, but its slot stays in use.
+    image[entry - 19] ^= 0xff;
+    // SAFETY: The image is leaked, and nothing else uses it.
+    unsafe { crate::state::mount_image("/short-entry", ptr, size, false) }.expect("mount image");
+    let flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let mut count: usize = 0;
+    while let Ok(filler) = vfs_open(&format!("/short-entry/{count}"), flags) {
+        vfs_close(filler).expect("close a filler");
+        count += 1;
+    }
+    assert!(vfs_rename("/short-entry/data.txt", "/short-entry/b.txt").is_err(), "no room is left");
+    assert!(crate::file::stat("/short-entry/data.txt").is_ok(), "the file stays in place");
+    forget_processes(&[pid]);
+}
+
 // -- Standard descriptor alias tests ----------------------------------------
 
 /// Tests that opening a standard-descriptor alias duplicates the descriptor it names: the new
