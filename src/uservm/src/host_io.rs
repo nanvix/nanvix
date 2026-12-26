@@ -95,6 +95,8 @@ struct State {
     network_calls: Arc<AtomicUsize>,
     /// Network daemon of the VM, whose endpoints are host sockets.
     network: OnceLock<Weak<NetworkDaemon>>,
+    /// Whether the exec supervisor of a session image takes the commands of the host.
+    session: AtomicBool,
     /// Lock that the host holds for reading while it delivers a message to the guest, and that a
     /// snapshot holds for writing from its check until it is taken.
     deliveries: Arc<RwLock<()>>,
@@ -152,6 +154,7 @@ impl HostIo {
                 hostfs_descriptors: AtomicUsize::new(0),
                 network_calls: Arc::new(AtomicUsize::new(0)),
                 network: OnceLock::new(),
+                session: AtomicBool::new(false),
                 deliveries: Arc::new(RwLock::new(())),
             }),
         }
@@ -228,6 +231,12 @@ impl HostIo {
         }
     }
 
+    /// Records that the exec supervisor of a session image takes the commands of the host, which
+    /// the host that restores a snapshot of the guest could not send it.
+    pub fn open_session(&self) {
+        self.state.session.store(true, Ordering::SeqCst);
+    }
+
     ///
     /// # Description
     ///
@@ -291,6 +300,7 @@ impl HostIo {
                     .and_then(Weak::upgrade)
                     .map_or(0, |network_daemon| network_daemon.endpoint_count()),
             ),
+            ("open exec sessions", usize::from(state.session.load(Ordering::SeqCst))),
         ]);
         live.retain(|(_, count)| *count > 0);
 

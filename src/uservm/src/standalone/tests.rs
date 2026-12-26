@@ -4,6 +4,12 @@
 use super::*;
 use ::syscall::{
     netinet::in_::Protocol,
+    session::{
+        SessionCommand,
+        SessionEvent,
+        SessionExecAssembler,
+        SessionExecRequest,
+    },
     sys::socket::{
         AddressFamily,
         SocketType,
@@ -33,6 +39,7 @@ async fn shutdown_requests_vcpu_stop_and_waits_for_completion() {
         _io_cmd_tx: io_cmd_tx,
         _io_resp_rx: io_resp_rx,
         signal_requests: closed_signal_requests(),
+        session: None,
         #[cfg(feature = "profile-time")]
         perf_timings: PerfTimings::new(),
     };
@@ -64,6 +71,7 @@ async fn controller_aborts_vm_while_handle_waits() {
         _io_cmd_tx: io_cmd_tx,
         _io_resp_rx: io_resp_rx,
         signal_requests: closed_signal_requests(),
+        session: None,
         #[cfg(feature = "profile-time")]
         perf_timings: PerfTimings::new(),
     };
@@ -90,6 +98,7 @@ async fn controller_stop_is_acknowledged_only_while_orchestrator_runs() {
         _io_cmd_tx: io_cmd_tx,
         _io_resp_rx: io_resp_rx,
         signal_requests: closed_signal_requests(),
+        session: None,
         #[cfg(feature = "profile-time")]
         perf_timings: PerfTimings::new(),
     };
@@ -340,6 +349,7 @@ struct IoHandlerHarness {
     counters: MessageCounters,
     signal_requests: Arc<SignalRequests>,
     host_io: HostIo,
+    session: StandaloneVmSession,
     handler: JoinHandle<()>,
 }
 
@@ -364,6 +374,8 @@ impl IoHandlerHarness {
         let signal_requests: Arc<SignalRequests> =
             Arc::new(SignalRequests::new(vm_stdin_tx.downgrade(), counters.clone()));
         let host_io: HostIo = HostIo::new(counters.clone());
+        let (session_relay, session): (SessionRelay, StandaloneVmSession) =
+            StandaloneVmSession::channel(vm_stdin_tx.downgrade(), counters.clone());
         let handler: JoinHandle<()> = tokio::spawn(standalone_io_handler(
             vm_stdout_rx,
             vm_stdin_tx,
@@ -377,6 +389,7 @@ impl IoHandlerHarness {
             Vec::new(),
             IoSignalRequests(signal_requests.clone()),
             host_io.clone(),
+            session_relay,
         ));
         Self {
             guest_tx,
@@ -387,6 +400,7 @@ impl IoHandlerHarness {
             counters,
             signal_requests,
             host_io,
+            session,
             handler,
         }
     }
@@ -710,4 +724,85 @@ async fn snapshot_follows_the_network_calls_of_the_guest() {
         .check_snapshot()
         .await
         .expect("a VM whose sockets are closed and whose calls replied can take a snapshot");
+}
+
+/// Returns the frame of a session event that thread 7 of process `pid` reports.
+fn session_event(event: SessionEvent, pid: ProcessIdentifier) -> IkcFrame {
+    let mut message: Message = event.into_message();
+    message.source = MessageSender::new(pid, ThreadIdentifier::from(7));
+    IkcFrame::Message(message)
+}
+
+/// Receives the next command of the host, and checks that it goes to `receiver`.
+async fn next_session_command(
+    harness: &mut IoHandlerHarness,
+    receiver: MessageReceiver,
+) -> SystemCallMessage {
+    let message: Option<Message> = match harness.recv().await {
+        IkcFrame::Message(message) => Some(message),
+        IkcFrame::Bulk(_) => None,
+    };
+    let message: Message = message.expect("session commands are messages");
+    let destination: MessageReceiver = message.destination;
+    assert_eq!(destination, receiver, "commands go to the thread that reported READY");
+    SystemCallMessage::try_from_bytes(message.payload).expect("command should decode")
+}
+
+#[tokio::test]
+async fn io_handler_routes_session_messages() {
+    let mut harness: IoHandlerHarness = IoHandlerHarness::spawn();
+    let (init, other): (ProcessIdentifier, ProcessIdentifier) =
+        (ProcessIdentifier::INIT, ProcessIdentifier::from(9));
+
+    // Commands fail until the exec supervisor reports READY, and only the init process reports.
+    assert!(harness.session.shutdown().await.is_err(), "commands need READY");
+    for (event, pid) in [
+        (SessionEvent::Ready, other),
+        (SessionEvent::Ready, init),
+        (SessionEvent::Busy { op: 1 }, other),
+        (SessionEvent::Exited { op: 2, status: 3 }, init),
+    ] {
+        harness.send(session_event(event, pid)).await;
+    }
+    for expected in [
+        SessionEvent::Ready,
+        SessionEvent::Exited { op: 2, status: 3 },
+    ] {
+        let event: Option<SessionEvent> =
+            tokio::time::timeout(REPLY_TIMEOUT, harness.session.next_event())
+                .await
+                .expect("the session should get its events");
+        assert_eq!(event, Some(expected));
+    }
+    // The host cannot address a restored supervisor, so a snapshot is refused once it is ready.
+    let error: ::anyhow::Error = harness
+        .host_io
+        .check_snapshot()
+        .await
+        .expect_err("a supervisor that takes commands must prevent a snapshot");
+    assert_eq!(error.to_string(), snapshot_refusal("open exec sessions: 1"));
+
+    // Commands go to the thread that reported READY, the parts of a request in order.
+    let receiver: MessageReceiver = MessageReceiver::new(init, ThreadIdentifier::from(7));
+    let request: SessionExecRequest =
+        SessionExecRequest::new(4, String::from("/a"), vec!["x".repeat(64)], Vec::new())
+            .expect("request should be valid");
+    harness.session.exec(&request).await.expect("exec");
+    harness.session.cancel(4, 9).await.expect("cancel");
+    let (mut assembler, mut frames): (SessionExecAssembler, usize) = Default::default();
+    let assembled: SessionExecRequest = loop {
+        let part: SystemCallMessage = next_session_command(&mut harness, receiver).await;
+        frames += 1;
+        if let Some(request) = assembler.push(&part).expect("part should be valid") {
+            break request;
+        }
+    };
+    assert_eq!(assembled, request);
+    let cancel: SystemCallMessage = next_session_command(&mut harness, receiver).await;
+    let cancel: Option<SessionCommand> = SessionCommand::decode(&cancel).expect("cancel");
+    assert_eq!(cancel, Some(SessionCommand::Cancel { op: 4, signal: 9 }));
+
+    // Each frame that the guest gets counts as such.
+    assert_eq!(harness.counters.get_io_handler_messages_sent(), frames + 1);
+    harness.shutdown().await;
 }
