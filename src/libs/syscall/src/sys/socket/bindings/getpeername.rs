@@ -12,8 +12,10 @@ use crate::{
         socket::SocketAddr,
     },
 };
-use ::core::mem;
-use ::sys::error::ErrorCode;
+use ::sys::error::{
+    Error,
+    ErrorCode,
+};
 use ::sysapi::{
     ffi::c_int,
     sys_socket::{
@@ -42,7 +44,8 @@ use ::syslog::trace_syscall;
 /// - `sockaddr`: Pointer to a socket address structure where the peer address will be stored.
 /// - `len`: Pointer to the size of the socket address structure. On input, it specifies the size
 ///   of the structure pointed to by `sockaddr`. On output, it contains the actual size of the
-///   address returned.
+///   address returned. An address larger than the structure is truncated to its size, and its
+///   actual size, which then exceeds the size of the structure, is still returned.
 ///
 /// # Returns
 ///
@@ -78,7 +81,7 @@ pub unsafe extern "C" fn getpeername(
     }
 
     // Check if the length is valid.
-    if len.is_null() || (*len as usize) < mem::size_of::<sockaddr>() {
+    if len.is_null() {
         ::syslog::warn!(
             "getpeername(): invalid length (sockfd={sockfd:?}, sockaddr={sockaddr:?}, len={len:?})"
         );
@@ -89,13 +92,12 @@ pub unsafe extern "C" fn getpeername(
     let mut sockaddr_: SocketAddr = SocketAddr::V4(Default::default());
 
     // Attempt to get the peer name and check for errors.
-    match socket::syscall::getpeername(sockfd, &mut sockaddr_) {
-        Ok(()) => {
-            let (sockaddr_, len_): (sockaddr, socklen_t) = sockaddr_.into();
-            *sockaddr = sockaddr_;
-            *len = len_;
-            0
-        },
+    let result: Result<(), Error> = socket::syscall::getpeername(sockfd, &mut sockaddr_)
+        // SAFETY: the caller ensures that `len` is valid, and that the first `*len` bytes at
+        // `sockaddr` are valid for writes.
+        .and_then(|()| unsafe { sockaddr_.store_raw(sockaddr, len) });
+    match result {
+        Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!(
                 "getpeername(): {error:?} (sockfd={sockfd:?}, sockaddr={sockaddr:?}, len={len:?})"

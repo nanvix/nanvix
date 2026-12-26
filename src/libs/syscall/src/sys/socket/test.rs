@@ -56,8 +56,41 @@ fn test_ipv4_sockaddr_into_socket_addr() {
 #[test]
 fn test_socket_addr_into_sockaddr() {
     let expected_addr: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new([192, 168, 1, 1]), 80);
-    let test_addr: sockaddr = sockaddr::from(&SocketAddr::V4(expected_addr));
+    let test_addr: sockaddr = sockaddr::try_from(&SocketAddr::V4(expected_addr))
+        .expect("an IPv4 address should fit in a sockaddr");
     assert_eq!(expected_addr, SocketAddrV4::from(&test_addr));
+}
+
+/// Returns an IPv6 socket address with every field set.
+fn ipv6_socket_addr() -> SocketAddrV6 {
+    let octets: [u8; 16] = [
+        0x20, 0x01, 0x0d, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    ];
+    SocketAddrV6::new(Ipv6Addr::new(octets), 8080, 0x000a_bcde, 0x0102_0304)
+}
+
+/// Tests that an IPv6 socket address converts to a `sockaddr_in6` with its port and its flow
+/// information in network byte order, and its scope identifier in host byte order, and back.
+#[test]
+fn test_ipv6_socket_addr_conversion() {
+    let expected_addr: SocketAddrV6 = ipv6_socket_addr();
+    let test_addr: sockaddr_in6 = sockaddr_in6::from(&expected_addr);
+    assert_eq!(usize::from(test_addr.sin6_len), mem::size_of::<sockaddr_in6>());
+    assert_eq!(c_int::from(test_addr.sin6_family), AF_INET6);
+    assert_eq!(test_addr.sin6_port, 8080u16.to_be(), "the port should be in network byte order");
+    assert_eq!(test_addr.sin6_flowinfo, 0x000a_bcdeu32.to_be(), "so should the flow information");
+    assert_eq!(test_addr.sin6_addr.s6_addr, expected_addr.addr().octets());
+    assert_eq!(test_addr.sin6_scope_id, 0x0102_0304, "the scope should be in host byte order");
+    assert_eq!(expected_addr, SocketAddrV6::from(&test_addr), "the address should round trip");
+}
+
+/// Tests that an IPv6 socket address does not convert to a generic `sockaddr`, which is too small
+/// to hold it.
+#[test]
+fn test_ipv6_socket_addr_does_not_fit_in_sockaddr() {
+    let error: Error = sockaddr::try_from(&SocketAddr::V6(ipv6_socket_addr()))
+        .expect_err("an IPv6 address should not fit in a sockaddr");
+    assert_eq!(error.code, ErrorCode::AddressFamilyNotSupported);
 }
 
 /// Tests conversion for `SockAddrUnix` to `sockaddr_un`.
@@ -180,6 +213,91 @@ fn test_raw_sockaddr_is_read_up_to_its_length() {
         let result: Result<SocketAddr, Error> = unsafe { SocketAddr::try_from_raw(&unix, len) };
         let expected: SocketAddr = SocketAddr::Unix(SocketAddrUnix::new(path));
         assert_eq!(result.ok(), Some(expected), "length {len}");
+    }
+}
+
+/// Size of a buffer that holds any socket address (`sockaddr_storage`).
+const STORAGE_SIZE: usize = mem::size_of::<sockaddr_storage>();
+
+/// Tests that an IPv6 address read through a raw pointer keeps its port, its flow information, its
+/// address, and its scope identifier, ignores its length and the bytes past it, and is read up to
+/// its length: an address too short for its address is rejected with `EINVAL`, and one of the size
+/// that RFC 2133 defined has no scope.
+#[test]
+fn test_raw_ipv6_sockaddr_is_read_up_to_its_length() {
+    let addr: SocketAddrV6 = ipv6_socket_addr();
+    let mut bytes: [u8; STORAGE_SIZE] = [0xff; STORAGE_SIZE];
+    let image: [u8; SocketAddress::SIZE] =
+        SocketAddress::from(&sockaddr_in6::from(&addr)).to_bytes();
+    bytes[1..SocketAddress::SIZE].copy_from_slice(&image[1..]);
+    let raw: *const sockaddr = bytes.as_ptr().cast::<sockaddr>();
+
+    for len in [2, 8, 23] {
+        // SAFETY: `bytes` is valid for reads of `len` bytes.
+        let result: Result<SocketAddr, Error> = unsafe { SocketAddr::try_from_raw(raw, len) };
+        let error: Error = result.expect_err("the address should be too short");
+        assert_eq!(error.code, ErrorCode::InvalidArgument, "length {len}");
+    }
+    let unscoped: SocketAddrV6 = SocketAddrV6::new(addr.addr(), addr.port(), addr.flowinfo(), 0);
+    let cases: [(socklen_t, SocketAddrV6); 5] = [
+        (24, unscoped),
+        (27, unscoped),
+        (28, addr),
+        (STORAGE_SIZE as socklen_t, addr),
+        (socklen_t::MAX, addr),
+    ];
+    for (len, expected) in cases {
+        // SAFETY: `bytes` is valid for reads of `len` bytes, up to the size of a `sockaddr_in6`.
+        let result: Result<SocketAddr, Error> = unsafe { SocketAddr::try_from_raw(raw, len) };
+        assert_eq!(result.ok(), Some(SocketAddr::V6(expected)), "length {len}");
+    }
+}
+
+/// Tests that a socket address stored for a C caller is truncated to the size of the buffer, which
+/// leaves the bytes past the buffer and past the address unchanged, and that the caller gets the
+/// length of the address.
+#[test]
+fn test_store_raw_truncates_to_the_buffer() {
+    let addr: SocketAddr = SocketAddr::V6(ipv6_socket_addr());
+    let image: [u8; SocketAddress::SIZE] = SocketAddress::try_from(&addr)
+        .expect("the address should encode")
+        .to_bytes();
+    for size in [
+        0,
+        1,
+        mem::size_of::<sockaddr>(),
+        SocketAddress::SIZE - 1,
+        SocketAddress::SIZE,
+        64,
+    ] {
+        let mut buffer: [u8; 64] = [0xa5; 64];
+        let mut len: socklen_t = size as socklen_t;
+        // SAFETY: `buffer` is valid for writes of `len` bytes, and `len` is valid.
+        unsafe { addr.store_raw(buffer.as_mut_ptr().cast::<sockaddr>(), &mut len) }
+            .expect("the address should be stored");
+        assert_eq!(len as usize, SocketAddress::SIZE, "size {size}: the length of the address");
+        let stored: usize = min(size, SocketAddress::SIZE);
+        assert_eq!(buffer[..stored], image[..stored], "size {size}: the address should be stored");
+        assert!(buffer[stored..].iter().all(|byte| *byte == 0xa5), "size {size}: nothing else");
+    }
+}
+
+/// Tests that IPv4 and Unix socket addresses are stored for a C caller as they were before, as a
+/// generic `sockaddr` whose size is their length.
+#[test]
+fn test_store_raw_keeps_ipv4_and_unix_layouts() {
+    let addrs: [SocketAddr; 2] = [
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new([192, 168, 1, 1]), 80)),
+        SocketAddr::Unix(SocketAddrUnix::new("/tmp/s")),
+    ];
+    for addr in addrs {
+        let expected: sockaddr = sockaddr::try_from(&addr).expect("the address should fit");
+        let mut stored: sockaddr = garbage_sockaddr(socket_address_family::AF_UNSPEC, &[]);
+        let mut len: socklen_t = mem::size_of::<sockaddr>() as socklen_t;
+        // SAFETY: `stored` is valid for writes of `len` bytes, and `len` is valid.
+        unsafe { addr.store_raw(&mut stored, &mut len) }.expect("the address should be stored");
+        assert_eq!(len as usize, mem::size_of::<sockaddr>(), "the length of {addr:?}");
+        assert_eq!(stored, expected, "the layout of {addr:?}");
     }
 }
 
