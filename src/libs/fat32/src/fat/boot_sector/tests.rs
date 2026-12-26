@@ -2,12 +2,11 @@
 // Licensed under the MIT License.
 
 use super::*;
-use crate::fat::test_images::{
-    format,
-    mount,
-    OracleFs,
+use crate::fat::{
+    format::FormatOptions,
+    host_image::FatImage,
+    test_images::formatted,
 };
-use ::fatfs::FormatVolumeOptions;
 use ::std::vec::Vec;
 
 /// One kibibyte.
@@ -30,12 +29,16 @@ fn parse(image: &[u8]) -> Result<BootSector, Fat32Error> {
     BootSector::parse(&sector, image.len())
 }
 
-/// Returns the variant of FAT that rust-fatfs reads, as a native one.
-fn oracle_type(fs: &OracleFs<'_>) -> FatType {
-    match fs.fat_type() {
-        ::fatfs::FatType::Fat12 => FatType::Fat12,
-        ::fatfs::FatType::Fat16 => FatType::Fat16,
-        ::fatfs::FatType::Fat32 => FatType::Fat32,
+/// Layout of a volume as rust-fatfs read it: its variant, the size and the number of its clusters,
+/// and the offset of the data of its first file.
+type ReadLayout = (FatType, u32, u32, usize);
+
+/// Returns the options of the formatter that choose a variant of FAT and a size of clusters.
+fn variant_options(fat_type: FatType, bytes_per_cluster: u32) -> FormatOptions {
+    FormatOptions {
+        fat_type: Some(fat_type),
+        bytes_per_cluster: Some(bytes_per_cluster),
+        ..FormatOptions::default()
     }
 }
 
@@ -56,44 +59,35 @@ fn first_file_cluster(image: &[u8], boot: &BootSector) -> u32 {
     (u32::from(high) << 16) | u32::from(low)
 }
 
-/// Tests that the volumes that rust-fatfs formats have the layouts that rust-fatfs reads.
+/// Tests that the volumes that rust-fatfs formatted have the layouts that rust-fatfs read: the
+/// variant, the size of the clusters, the number of clusters, and the offset of the data of the
+/// first file of the volume.
 #[test]
 fn parses_the_layouts_that_rust_fatfs_formats() {
-    let cases: [(usize, FormatVolumeOptions); 5] = [
-        (128 * KIB, FormatVolumeOptions::new()),
-        (2 * MIB, FormatVolumeOptions::new().bytes_per_sector(4096)),
-        (
-            4 * MIB,
-            FormatVolumeOptions::new()
-                .fat_type(::fatfs::FatType::Fat16)
-                .bytes_per_cluster(512),
-        ),
-        (8 * MIB, FormatVolumeOptions::new()),
-        (
-            40 * MIB,
-            FormatVolumeOptions::new()
-                .fat_type(::fatfs::FatType::Fat32)
-                .bytes_per_cluster(512),
-        ),
+    let sectors_4096: FormatOptions = FormatOptions {
+        bytes_per_sector: Some(4096),
+        ..FormatOptions::default()
+    };
+    let cases: [(usize, FormatOptions, ReadLayout); 5] = [
+        (128 * KIB, FormatOptions::default(), (FatType::Fat12, 512, 221, 17920)),
+        (2 * MIB, sectors_4096, (FatType::Fat12, 4096, 505, 28672)),
+        (4 * MIB, variant_options(FatType::Fat16, 512), (FatType::Fat16, 512, 8095, 49664)),
+        (8 * MIB, FormatOptions::default(), (FatType::Fat16, 1024, 8143, 49664)),
+        (40 * MIB, variant_options(FatType::Fat32, 512), (FatType::Fat32, 512, 80650, 650752)),
     ];
-    for (len, options) in cases {
-        let mut image: Vec<u8> = format(len, options);
+    for (len, options, (fat_type, cluster_size, clusters, data_offset)) in cases {
+        let image: Vec<u8> = formatted(len, options);
         let boot: BootSector = parse(&image).expect("boot sector should parse");
-        let data_offset: u64 = {
-            let fs: OracleFs<'_> = mount(&mut image);
-            assert_eq!(boot.fat_type(), oracle_type(&fs), "variant of {len} bytes");
-            assert_eq!(boot.cluster_size(), fs.cluster_size(), "cluster of {len} bytes");
-            let stats: ::fatfs::FileSystemStats = fs.stats().expect("stats");
-            assert_eq!(boot.cluster_count(), stats.total_clusters(), "clusters of {len} bytes");
-            let mut file = fs.root_dir().create_file("A.TXT").expect("create");
-            ::fatfs::Write::write_all(&mut file, b"x").expect("write");
-            let extent: ::fatfs::Extent = file.extents().next().expect("extent").expect("extent");
-            extent.offset
-        };
+        assert_eq!(boot.fat_type(), fat_type, "variant of {len} bytes");
+        assert_eq!(boot.cluster_size(), cluster_size, "cluster of {len} bytes");
+        assert_eq!(boot.cluster_count(), clusters, "clusters of {len} bytes");
+        let volume: FatImage = FatImage::open(image).expect("open");
+        volume.create_file("A.TXT", b"x").expect("create");
+        let image: Vec<u8> = volume.into_bytes();
 
         let cluster: u32 = first_file_cluster(&image, &boot);
         let offset: usize = boot.cluster_offset(cluster).expect("data offset");
-        assert_eq!(offset as u64, data_offset, "data of {len} bytes");
+        assert_eq!(offset, data_offset, "data of {len} bytes");
         assert_eq!(image[offset], b'x', "data of {len} bytes");
         let fats: Vec<usize> = boot.written_fat_offsets().collect();
         assert_eq!(fats.len(), 2, "allocation tables of {len} bytes");
@@ -112,10 +106,7 @@ fn parses_the_layouts_that_rust_fatfs_formats() {
 /// use only.
 #[test]
 fn honors_the_active_allocation_table() {
-    let options: FormatVolumeOptions = FormatVolumeOptions::new()
-        .fat_type(::fatfs::FatType::Fat32)
-        .bytes_per_cluster(512);
-    let mut image: Vec<u8> = format(40 * MIB, options);
+    let mut image: Vec<u8> = formatted(40 * MIB, variant_options(FatType::Fat32, 512));
     let fats: Vec<usize> = parse(&image)
         .expect("mirrored")
         .written_fat_offsets()
@@ -129,19 +120,9 @@ fn honors_the_active_allocation_table() {
 /// Tests that boot sectors that do not describe a valid volume are rejected.
 #[test]
 fn rejects_invalid_boot_sectors() {
-    let fat12: Vec<u8> = format(128 * KIB, FormatVolumeOptions::new());
-    let fat16: Vec<u8> = format(
-        4 * MIB,
-        FormatVolumeOptions::new()
-            .fat_type(::fatfs::FatType::Fat16)
-            .bytes_per_cluster(512),
-    );
-    let fat32: Vec<u8> = format(
-        40 * MIB,
-        FormatVolumeOptions::new()
-            .fat_type(::fatfs::FatType::Fat32)
-            .bytes_per_cluster(512),
-    );
+    let fat12: Vec<u8> = formatted(128 * KIB, FormatOptions::default());
+    let fat16: Vec<u8> = formatted(4 * MIB, variant_options(FatType::Fat16, 512));
+    let fat32: Vec<u8> = formatted(40 * MIB, variant_options(FatType::Fat32, 512));
     let cases: [(&str, &[u8], usize, &[u8]); 13] = [
         ("signature", &fat12, 510, &[0x55, 0x00]),
         ("sector size", &fat12, 11, &[0x00, 0x03]),
@@ -168,7 +149,7 @@ fn rejects_invalid_boot_sectors() {
 /// Tests that only the clusters of the data region have offsets.
 #[test]
 fn cluster_offsets_cover_the_data_region() {
-    let boot: BootSector = parse(&format(128 * KIB, FormatVolumeOptions::new())).expect("parse");
+    let boot: BootSector = parse(&formatted(128 * KIB, FormatOptions::default())).expect("parse");
     let last: usize = boot
         .cluster_offset(boot.max_cluster())
         .expect("last cluster");

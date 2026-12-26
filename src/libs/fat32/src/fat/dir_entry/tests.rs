@@ -3,66 +3,51 @@
 
 use super::*;
 use crate::fat::{
-    boot_sector::{
-        FatType,
-        RootDirectory,
-    },
-    image::Image,
-    test_images::{
-        format,
-        mount,
-        OracleFs,
-    },
+    boot_sector::FatType,
     timestamp::date_to_unix,
-    volume::Volume,
-};
-use ::fatfs::{
-    Date,
-    DateTime,
-    FormatVolumeOptions,
-    Time,
-    Write as _,
 };
 use ::std::vec::Vec;
 
 /// Long name of the file of the test volume.
 const LONG_NAME: &str = "Long File Name.txt";
 
-/// Returns the first entries of the root directory of a FAT12 volume.
-fn root_entries(image: &mut [u8], count: usize) -> Vec<[u8; ENTRY_SIZE]> {
-    // SAFETY: The image outlives the volume.
-    let image: Image =
-        unsafe { Image::new(image.as_mut_ptr(), image.len(), false) }.expect("image");
-    let volume: Volume = Volume::new(image).expect("volume");
-    let RootDirectory::Region { offset, .. } = volume.boot().root() else {
-        panic!("a FAT12 volume should have a root directory region");
-    };
-    (0..count)
-        .map(|index: usize| {
-            volume
-                .image()
-                .read_array(offset + index * ENTRY_SIZE)
-                .expect("entry")
-        })
-        .collect()
-}
+/// First slots of the root directory of a FAT12 volume in which rust-fatfs created a file named
+/// [`LONG_NAME`], of 600 bytes, created on 2026-08-11 at 21:02:05.37, modified on 2024-01-01 at
+/// 00:00:04 and accessed on 2025-12-25, and then a directory named `Sub`.
+const SLOTS: [[u8; ENTRY_SIZE]; 6] = [
+    [
+        0x42, 0x65, 0x00, 0x2E, 0x00, 0x74, 0x00, 0x78, 0x00, 0x74, 0x00, 0x0F, 0x00, 0xD4, 0x00,
+        0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF,
+        0xFF, 0xFF,
+    ],
+    [
+        0x01, 0x4C, 0x00, 0x6F, 0x00, 0x6E, 0x00, 0x67, 0x00, 0x20, 0x00, 0x0F, 0x00, 0xD4, 0x46,
+        0x00, 0x69, 0x00, 0x6C, 0x00, 0x65, 0x00, 0x20, 0x00, 0x4E, 0x00, 0x00, 0x00, 0x61, 0x00,
+        0x6D, 0x00,
+    ],
+    [
+        0x4C, 0x4F, 0x4E, 0x47, 0x46, 0x49, 0x7E, 0x31, 0x54, 0x58, 0x54, 0x00, 0x00, 0x89, 0x42,
+        0xA8, 0x0B, 0x5D, 0x99, 0x5B, 0x00, 0x00, 0x02, 0x00, 0x21, 0x58, 0x02, 0x00, 0x58, 0x02,
+        0x00, 0x00,
+    ],
+    [
+        0x41, 0x53, 0x00, 0x75, 0x00, 0x62, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x0F, 0x00, 0xBF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF,
+        0xFF, 0xFF,
+    ],
+    [
+        0x53, 0x55, 0x42, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x10, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ],
+    [0; ENTRY_SIZE],
+];
 
-/// Tests that the entries that rust-fatfs writes decode to what it wrote, and that the native
+/// Tests that the entries that rust-fatfs wrote decode to what it wrote, and that the native
 /// encoders write the same bytes.
 #[test]
 fn decodes_the_entries_that_rust_fatfs_writes() {
-    let mut image: Vec<u8> = format(128 * 1024, FormatVolumeOptions::new());
-    {
-        let fs: OracleFs<'_> = mount(&mut image);
-        let mut file = fs.root_dir().create_file(LONG_NAME).expect("create");
-        file.write_all(&[7; 600]).expect("write");
-        file.set_created(DateTime::new(Date::new(2026, 8, 11), Time::new(21, 2, 5, 370)));
-        file.set_modified(DateTime::new(Date::new(2024, 1, 1), Time::new(0, 0, 4, 0)));
-        file.set_accessed(Date::new(2025, 12, 25));
-        drop(file);
-        fs.root_dir().create_dir("Sub").expect("create directory");
-    }
-    let slots: Vec<[u8; ENTRY_SIZE]> = root_entries(&mut image, 6);
+    let slots: &[[u8; ENTRY_SIZE]] = &SLOTS;
     let entries: Vec<Entry> = slots.iter().map(Entry::decode).collect();
 
     let Entry::Short(file) = entries[2] else {
