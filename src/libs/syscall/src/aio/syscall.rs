@@ -972,12 +972,12 @@ pub(crate) unsafe fn unlock_in_child() {
 }
 
 /// Queues the requests of `batch`, all of them or none, each of which holds a duplicate of its
-/// descriptor (see [`hold()`]), starts a worker if none runs, and notifies the completion of the
-/// whole batch with `notice`, if any, as `lio_listio()` requires. The helper thread of the timers
-/// calls the functions of the notifications, so it starts first, as the lock of the timers comes
-/// before that of the requests. It fails with [`ErrorCode::TryAgain`] if the process would have
-/// more than `AIO_MAX` requests in progress, if no descriptor is free for a duplicate, or if the
-/// queue cannot grow, the worker cannot start, or the helper cannot expect the notifications.
+/// descriptor (see [`hold_all()`]), starts a worker if none runs, and notifies the completion of
+/// the whole batch with `notice`, if any, as `lio_listio()` requires. The helper thread of the
+/// timers calls the functions of the notifications, so it starts first, as the lock of the timers
+/// comes before that of the requests. It fails with [`ErrorCode::TryAgain`] if the process would
+/// have more than `AIO_MAX` requests in progress, if no descriptor is free for a duplicate, or if
+/// the queue cannot grow, the worker cannot start, or the helper cannot expect the notifications.
 ///
 /// # Safety
 ///
@@ -996,26 +996,13 @@ unsafe fn submit(batch: &mut [Request], notice: Option<Notice>) -> Result<(), Er
     timer_thread::expect(notices)?;
     // Duplicating a descriptor takes the descriptor cache, which `fork()` takes before the lock of
     // the requests, so the requests hold their descriptors before this thread takes that lock.
-    let mut held: usize = 0;
-    let mut result: Result<(), Error> = Ok(());
-    for request in batch.iter_mut() {
-        match hold(request.fildes) {
-            Ok(handle) => {
-                request.handle = handle;
-                held += 1;
-            },
-            Err(error) => {
-                result = Err(error);
-                break;
-            },
-        }
-    }
+    let mut result: Result<(), Error> = hold_all(batch);
     if result.is_ok() {
         // SAFETY: the caller guarantees the requirements of `enqueue()`.
         result = unsafe { enqueue(batch, notice) };
     }
     if result.is_err() {
-        batch.iter().take(held).for_each(Request::release);
+        batch.iter().for_each(Request::release);
         timer_thread::forget_expected(notices);
     }
     result
@@ -1385,6 +1372,49 @@ unsafe fn read_notice(event: *const sigevent) -> Result<Option<Notice>, Error> {
         // its value.
         _ => Err(invalid("notification is not supported")),
     }
+}
+
+/// Makes each request of `batch` hold a duplicate of its descriptor, as [`hold()`] does. It finds
+/// first which of the descriptors are not open, as a duplicate may take the number of one of them,
+/// which would then look open, and a request whose number a duplicate takes then fails as on a
+/// descriptor that is not open (see [`super::hold_list()`]). It fails as [`hold()`] does, and leaves
+/// the duplicates that it made to their requests.
+fn hold_all(batch: &mut [Request]) -> Result<(), Error> {
+    // A batch is a list of `lio_listio()`, which has at most `AIO_LISTIO_MAX` requests, or a single
+    // request.
+    let count: usize = batch.len();
+    let mut fds: [c_int; AIO_LISTIO_MAX] = [-1; AIO_LISTIO_MAX];
+    let mut open: [bool; AIO_LISTIO_MAX] = [false; AIO_LISTIO_MAX];
+    if count > AIO_LISTIO_MAX {
+        let reason: &str = "too many requests in a batch";
+        ::syslog::warn!("hold_all(): {reason} (count={count})");
+        return Err(Error::new(ErrorCode::TryAgain, reason));
+    }
+    // Mark the requests whose descriptors are open, which `hold()` then duplicates.
+    for ((request, fd), open) in batch.iter_mut().zip(fds.iter_mut()).zip(open.iter_mut()) {
+        request.handle = Handle::Closed;
+        *fd = request.fildes;
+        *open = match crate::fdtable::resolve_result(request.fildes) {
+            Ok(resolution) => resolution.is_some(),
+            Err(_error) => {
+                let reason: &str = "cannot resolve descriptor";
+                ::syslog::warn!("hold_all(): {reason} (fd={}, error={_error:?})", request.fildes);
+                return Err(Error::new(ErrorCode::TryAgain, reason));
+            },
+        };
+    }
+    let fds: &[c_int] = fds.get(..count).unwrap_or_default();
+    let open: &mut [bool] = open.get_mut(..count).unwrap_or_default();
+    super::hold_list(fds, open, |index| {
+        let Some(request) = batch.get_mut(index) else {
+            return Ok(None);
+        };
+        request.handle = hold(request.fildes)?;
+        Ok(match request.handle {
+            Handle::Duplicate(duplicate) => Some(duplicate),
+            Handle::Descriptor | Handle::Closed => None,
+        })
+    })
 }
 
 /// Returns the descriptor that the worker runs a request on the descriptor `fd` through: a duplicate

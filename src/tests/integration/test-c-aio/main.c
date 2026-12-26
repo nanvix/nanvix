@@ -100,6 +100,10 @@
 /* Time after which the test of a stream of notifications fails, in milliseconds. */
 #define STREAM_TIMEOUT_MS 10000
 
+/* Lowest descriptor that the C library takes for the duplicate of the descriptor of a request
+ * (MAX_OPEN_FDS / 2), unless none is free from it below the soft limit on open files. */
+#define HELD_MIN_FD 1024
+
 //==================================================================================================
 // Helpers
 //==================================================================================================
@@ -371,6 +375,24 @@ static int closed_fd(int fd)
     assert(closed >= 0);
     assert(close(closed) == 0);
     return (closed);
+}
+
+/* Checks that the second read of a list, on the descriptor number `closed`, which is not open, fails
+ * with EBADF, although the duplicate of the descriptor `fd` of the first read takes that number. */
+static void expect_unopened(int fd, int closed)
+{
+    char got[2] = {0};
+    struct aiocb cbs[2];
+    prepare(&cbs[0], fd, &got[0], 1, 0);
+    prepare(&cbs[1], closed, &got[1], 1, 0);
+    cbs[0].aio_lio_opcode = LIO_READ;
+    cbs[1].aio_lio_opcode = LIO_READ;
+    struct aiocb *reads[] = {&cbs[0], &cbs[1]};
+    errno = 0;
+    assert((lio_listio(LIO_WAIT, reads, 2, NULL) == -1) && (errno == EIO));
+    expect_done(&cbs[0], 1);
+    assert(aio_error(&cbs[1]) == EBADF);
+    assert(aio_return(&cbs[1]) == -1);
 }
 
 /* Requests that queue_during_close() queues: a read from a gate pipe, and a read behind it. */
@@ -1231,7 +1253,17 @@ static void test_held(void)
     expect_done(&wr, 4);
     assert(dup(fd) == spare);
     assert(close(spare) == 0);
+
+    // The duplicate of the first read of a list takes the number of the descriptor of the second
+    // read, which is not open: below the soft limit on open files, and from HELD_MIN_FD up.
+    lowered.rlim_cur = (rlim_t)spare + 2;
+    assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
+    expect_unopened(fd, spare);
     assert(setrlimit(RLIMIT_NOFILE, &limits) == 0);
+    int high = fcntl(fd, F_DUPFD, HELD_MIN_FD);
+    assert(high >= HELD_MIN_FD);
+    assert(close(high) == 0);
+    expect_unopened(fd, high);
 
     assert(close(gate[0]) == 0);
     assert(close(gate[1]) == 0);
