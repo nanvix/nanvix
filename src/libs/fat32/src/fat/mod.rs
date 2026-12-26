@@ -25,9 +25,11 @@ mod readonly_file;
 mod storage;
 mod time;
 
-// The native FAT implementation, which is to replace rust-fatfs.
+// The native FAT implementation, which reads read-only filesystems, and answers the queries of
+// read-write ones, and is to replace rust-fatfs.
 //
-// TODO (#3406): Use the native FAT implementation instead of rust-fatfs, and drop these attributes.
+// TODO (#3406): Modify read-write filesystems with the native FAT implementation too, instead of
+// rust-fatfs, and drop these attributes.
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod boot_sector;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
@@ -58,7 +60,10 @@ mod volume;
 //==================================================================================================
 
 pub use self::{
-    file::FatFile,
+    file::{
+        FatFile,
+        SeekFrom,
+    },
     filesystem::{
         Fat,
         FatStats,
@@ -91,18 +96,3 @@ pub(crate) type InternalFatFs =
 /// Type alias for a FAT file handle.
 pub(crate) type InternalFatFile<'a> =
     ::fatfs::File<'a, RawMemoryStorage, time::NanvixTimeProvider, ::fatfs::LossyOemCpConverter>;
-
-/// Type alias for the read-only FAT filesystem.
-pub(crate) type ReadOnlyInternalFatFs = ::fatfs::FileSystem<
-    ReadOnlyMemoryStorage,
-    time::NanvixTimeProvider,
-    ::fatfs::LossyOemCpConverter,
->;
-
-/// Type alias for a read-only FAT file handle.
-pub(crate) type ReadOnlyInternalFatFile<'a> = ::fatfs::File<
-    'a,
-    ReadOnlyMemoryStorage,
-    time::NanvixTimeProvider,
-    ::fatfs::LossyOemCpConverter,
->;

@@ -45,6 +45,7 @@ pub use crate::{
         RawMemoryStorage,
         ReadOnlyFatFile,
         ReadOnlyMemoryStorage,
+        SeekFrom,
         FAT_EPOCH_SECS,
         MAX_FILE_SIZE,
     },

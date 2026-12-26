@@ -124,6 +124,11 @@ impl Tree {
         }
     }
 
+    /// Returns the volume of the tree.
+    pub(crate) fn volume(&self) -> &Volume {
+        &self.volume
+    }
+
     /// Looks a path up.
     ///
     /// # Parameters
