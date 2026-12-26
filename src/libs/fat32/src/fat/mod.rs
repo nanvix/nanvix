@@ -37,6 +37,8 @@ mod directory;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod image;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
+mod node;
+#[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod short_name;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod table;
@@ -44,6 +46,8 @@ mod table;
 mod test_images;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod timestamp;
+#[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
+mod tree;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod volume;
 
