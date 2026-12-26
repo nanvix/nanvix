@@ -58,6 +58,9 @@ extern void test_unix_pathname_sockets(const char sun_path[], const char unlink_
 extern void test_unix_socket_pairs(void);
 extern void test_inet_sockets(in_port_t sin_port, struct in_addr sin_addr);
 
+// Tests IPv6 sockets over the IPv6 loopback address, unless the host has none.
+extern void test_inet6_sockets(void);
+
 // Tests poll() routing through hostfsd, networkd, VFSD, and all three services together.
 extern void test_poll_services(struct in_addr sin_addr);
 

@@ -38,14 +38,17 @@ use ::syslog::trace_syscall;
 ///   will be stored. If this is `NULL`, no address information is returned.
 /// - `len`: Pointer to the size of the socket address structure. On input, it specifies the size
 ///   of the structure pointed to by `sockaddr`. On output, it contains the actual size of the
-///   address returned. If `sockaddr` is `NULL`, this parameter is ignored and may be `NULL`.
+///   address returned. If `sockaddr` is `NULL`, this parameter is ignored and may be `NULL`. An
+///   address larger than the structure is truncated to its size, and its actual size, which then
+///   exceeds the size of the structure, is still returned.
 /// - `flags`: Bitwise OR of zero or more of `SOCK_CLOEXEC`, `SOCK_CLOFORK`, and `SOCK_NONBLOCK`.
 ///
 /// # Returns
 ///
 /// The `accept4()` function returns a non-negative file descriptor for the new socket on success.
 /// On error, it returns `-1` and sets `errno` to indicate the error. If `flags` has another bit set,
-/// it fails with `EINVAL` before it accepts a connection.
+/// or if `sockaddr` is not `NULL` but `len` is, it fails with `EINVAL` before it accepts a
+/// connection.
 ///
 /// # Safety
 ///

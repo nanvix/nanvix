@@ -7,11 +7,9 @@
 
 use crate::{
     errno::__errno_location,
-    sys::socket::{
-        SocketAddr,
-        SocketFlags,
-    },
+    sys::socket::SocketFlags,
 };
+use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::c_int,
     sys_socket::{
@@ -40,7 +38,9 @@ use ::syslog::trace_syscall;
 ///   will be stored. If this is `NULL`, no address information is returned.
 /// - `len`: Pointer to the size of the socket address structure. On input, it specifies the size
 ///   of the structure pointed to by `sockaddr`. On output, it contains the actual size of the
-///   address returned. If `sockaddr` is `NULL`, this parameter is ignored and may be `NULL`.
+///   address returned. If `sockaddr` is `NULL`, this parameter is ignored and may be `NULL`. An
+///   address larger than the structure is truncated to its size, and its actual size, which then
+///   exceeds the size of the structure, is still returned.
 ///
 /// # Returns
 ///
@@ -48,7 +48,8 @@ use ::syslog::trace_syscall;
 /// On error, it returns `-1` and sets `errno` to indicate the error. A caught signal that interrupts
 /// the wait for a connection makes it fail with `EINTR`, unless its handler was installed with
 /// `SA_RESTART`, which resumes the wait; a connection accepted before the interruption took effect
-/// is returned instead.
+/// is returned instead. If `sockaddr` is not `NULL` but `len` is, it fails with `EINVAL` before it
+/// accepts a connection.
 ///
 /// # Safety
 ///
@@ -93,28 +94,36 @@ pub(super) unsafe fn accept_with_flags(
     len: *mut socklen_t,
     flags: SocketFlags,
 ) -> c_int {
-    // Check if sockaddr and len is invalid.
+    // The address of the peer is stored only with the size of its buffer, so check it before a
+    // connection is accepted.
     if !sockaddr.is_null() && len.is_null() {
         ::syslog::warn!(
             "accept(): invalid length pointer (sockfd={sockfd:?}, sockaddr={sockaddr:?}, \
              len={len:?})"
         );
+        *__errno_location() = ErrorCode::InvalidArgument.get();
+        return -1;
     }
 
     // Accept connection and check for errors.
     match crate::sys::socket::syscall::accept_with_flags(sockfd, flags) {
-        Ok((sockfd, sockaddr_)) => {
-            // Store socket address, if requested.
-            let (sockaddr_, len_) = From::<&SocketAddr>::from(&sockaddr_);
+        Ok((fd, peer)) => {
+            // Store the address of the peer, if requested, truncated to the size of the buffer.
             if !sockaddr.is_null() {
-                *sockaddr = sockaddr_;
+                // SAFETY: the caller ensures that `len` is valid, and that the first `*len` bytes
+                // at `sockaddr` are valid for writes.
+                if let Err(error) = unsafe { peer.store_raw(sockaddr, len) } {
+                    ::syslog::warn!("accept(): {error:?} (sockfd={sockfd:?}, fd={fd:?})");
+                    // The connection cannot be returned without the address of its peer.
+                    if let Err(error) = crate::unistd::syscall::close(fd) {
+                        ::syslog::warn!("accept(): {error:?} (fd={fd:?})");
+                    }
+                    *__errno_location() = error.code.get();
+                    return -1;
+                }
             }
 
-            if !len.is_null() {
-                *len = len_;
-            }
-
-            sockfd
+            fd
         },
         Err(error) => {
             ::syslog::warn!(

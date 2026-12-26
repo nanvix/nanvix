@@ -3,7 +3,10 @@
 
 use super::*;
 use crate::{
-    netinet::in_::Ipv4Addr,
+    netinet::in_::{
+        Ipv4Addr,
+        Ipv6Addr,
+    },
     sys::socket::sockaddr,
 };
 
@@ -89,7 +92,7 @@ fn ipv6_round_trips_without_truncation() {
 fn ipv4_keeps_its_encoding_and_round_trips() {
     let addr: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new([192, 168, 1, 1]), 80));
     let address: SocketAddress = SocketAddress::try_from(&addr).expect("the address should encode");
-    let legacy: sockaddr = sockaddr::from(&addr);
+    let legacy: sockaddr = sockaddr::try_from(&addr).expect("the address should fit");
 
     let bytes: [u8; SocketAddress::SIZE] = address.to_bytes();
     assert_eq!(bytes[..2], [legacy.sa_len, legacy.sa_family], "the header should be unchanged");
@@ -107,7 +110,7 @@ fn ipv4_keeps_its_encoding_and_round_trips() {
 fn unix_keeps_its_encoding_and_round_trips() {
     let addr: SocketAddr = SocketAddr::Unix(SocketAddrUnix::new("/tmp/socket"));
     let address: SocketAddress = SocketAddress::try_from(&addr).expect("the address should encode");
-    let legacy: sockaddr = sockaddr::from(&addr);
+    let legacy: sockaddr = sockaddr::try_from(&addr).expect("the address should fit");
 
     let bytes: [u8; SocketAddress::SIZE] = address.to_bytes();
     assert_eq!(bytes[..2], [legacy.sa_len, legacy.sa_family], "the header should be unchanged");
@@ -178,13 +181,22 @@ fn unspecified_address_decodes_but_is_not_interpreted() {
     assert_eq!(error.code, ErrorCode::AddressFamilyNotSupported);
 }
 
-/// Tests that the guest does not interpret IPv6 addresses yet, and that an address does not convert
-/// to the structure of another family.
+/// Tests that the guest interprets an IPv6 address with every field, and that the address
+/// round-trips through its interpretation.
+#[test]
+fn ipv6_is_interpreted_with_every_field() {
+    let address: SocketAddress = SocketAddress::from(&ipv6());
+    let addr: SocketAddr = SocketAddr::try_from(&address).expect("IPv6 should be interpreted");
+    let expected: SocketAddrV6 =
+        SocketAddrV6::new(Ipv6Addr::new(ipv6().sin6_addr.s6_addr), 8080, 0x000a_bcde, 0x0102_0304);
+    assert_eq!(addr, SocketAddr::V6(expected), "every field should be interpreted");
+    assert_eq!(SocketAddress::try_from(&addr).ok(), Some(address), "the address should round trip");
+}
+
+/// Tests that an address does not convert to the structure of another family.
 #[test]
 fn addresses_do_not_convert_to_other_families() {
     let address: SocketAddress = SocketAddress::from(&ipv6());
-    let error: Error = SocketAddr::try_from(&address).expect_err("IPv6 is not interpreted");
-    assert_eq!(error.code, ErrorCode::AddressFamilyNotSupported);
     let unsupported: SocketAddressError =
         SocketAddressError::UnsupportedFamily(AF_INET6 as sa_family_t);
     assert_eq!(sockaddr_in::try_from(&address).err(), Some(unsupported));
