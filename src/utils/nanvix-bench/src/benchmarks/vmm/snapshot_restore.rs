@@ -5,7 +5,10 @@ use super::super::{
     CHANNEL_CAPACITY,
     CLEANUP_SLEEP_DURATION,
 };
-use crate::benchmark::Benchmark;
+use crate::{
+    benchmark::Benchmark,
+    counters::Recorder,
+};
 use ::anyhow::{
     Context,
     Result,
@@ -77,9 +80,10 @@ impl Benchmark {
     /// that snapshot, measuring the time for each restore-and-exit cycle.
     ///
     /// Requires the `profile-time` feature to be enabled; all reported per-phase numbers are
-    /// taken from the VMM's `PerfTimings` counters.
+    /// taken from the VMM's `PerfTimings` counters. The `recorder`, which counts this process,
+    /// collects its performance counters per cold start and per restore.
     ///
-    pub async fn run_snapshot_restore(&mut self) -> Result<()> {
+    pub async fn run_snapshot_restore(&mut self, mut recorder: Recorder) -> Result<()> {
         if self.iterations == 0 {
             anyhow::bail!("run_snapshot_restore(): iterations must be at least 1");
         }
@@ -107,6 +111,7 @@ impl Benchmark {
 
         let mut cold_start_latencies: Vec<u128> = Vec::with_capacity(self.iterations);
 
+        recorder.group("cold start");
         for _ in 0..self.iterations {
             let (vcpu_thread_stdout_tx, mut vcpu_thread_stdout_rx) =
                 mpsc::channel::<IkcFrame>(CHANNEL_CAPACITY);
@@ -129,6 +134,7 @@ impl Benchmark {
 
             let counters: MessageCounters = MessageCounters::new();
 
+            recorder.start();
             let cold_start = Instant::now();
             let user_vm_handle = UserVm::spawn(UserVmArgs {
                 kernel_filename: kernel_filename.clone(),
@@ -182,6 +188,7 @@ impl Benchmark {
                     return Err(anyhow::anyhow!(reason));
                 },
             }
+            recorder.stop();
 
             pb_cold.inc(1);
 
@@ -357,6 +364,7 @@ impl Benchmark {
             m
         };
 
+        recorder.group("restore");
         for _ in 0..self.iterations {
             let (vcpu_thread_stdout_tx, mut vcpu_thread_stdout_rx) =
                 mpsc::channel::<IkcFrame>(CHANNEL_CAPACITY);
@@ -382,6 +390,7 @@ impl Benchmark {
             let perf_timings = ::nanvix::uservm::perf::PerfTimings::new();
             let perf_reader = perf_timings.clone();
 
+            recorder.start();
             let user_vm_handle = UserVm::spawn(UserVmArgs {
                 kernel_filename: kernel_filename.clone(),
                 initrd_filename: None,
@@ -433,6 +442,7 @@ impl Benchmark {
                     return Err(anyhow::anyhow!(reason));
                 },
             }
+            recorder.stop();
 
             // Parse the per-phase breakdown and report
             // `snapshot_restore + guest_exec + exit_handling` as the headline latency.
@@ -528,6 +538,7 @@ impl Benchmark {
                 println!("{:<22} {:>10} {:>10} {:>10}", label, p50, p95, p99);
             }
         }
+        recorder.print("nanvix-bench, per VM run")?;
 
         Ok(())
     }

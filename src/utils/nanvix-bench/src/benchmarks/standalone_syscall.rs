@@ -14,7 +14,10 @@
 // Imports
 //==================================================================================================
 
-use crate::benchmark::Benchmark;
+use crate::{
+    benchmark::Benchmark,
+    counters::Recorder,
+};
 use ::anyhow::Result;
 use ::indicatif::{
     ProgressBar,
@@ -124,9 +127,10 @@ impl Benchmark {
     /// Runs the standalone system call benchmark.
     ///
     /// Boots the guest program once, measures the latency of every system call in
-    /// [`SYSCALL_GROUPS`], and prints one percentile latency table per group.
+    /// [`SYSCALL_GROUPS`], and prints one percentile latency table per group. The `recorder`
+    /// collects the performance counters of the `nanvixd` process per batch of calls.
     ///
-    pub async fn run_syscall_bench_standalone(&mut self) -> Result<()> {
+    pub async fn run_syscall_bench_standalone(&mut self, mut recorder: Recorder) -> Result<()> {
         let nanvixd_bin: PathBuf = self.standalone_nanvixd_path();
         if !nanvixd_bin.exists() {
             let reason: String = format!("nanvixd binary not found at {}", nanvixd_bin.display());
@@ -143,15 +147,16 @@ impl Benchmark {
 
         // Boot the guest. Its stderr is inherited so that boot failures remain visible, and
         // `kill_on_drop` tears the VM down even on an early return.
-        let mut child: Child = Command::new(&nanvixd_bin)
+        let mut command: Command = Command::new(&nanvixd_bin);
+        command
             .arg(::nanvixd::args::Args::OPT_SEPARATOR)
             .arg(&program)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .current_dir(self.working_directory())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        let mut child: Child = recorder.spawn(&mut command)?;
         let mut stdin: ChildStdin = child
             .stdin
             .take()
@@ -161,8 +166,9 @@ impl Benchmark {
             .take()
             .ok_or_else(|| anyhow::anyhow!("failed to take nanvixd stdout"))?;
 
-        let result: Result<Vec<(&str, Vec<SyscallSamples>)>> =
-            self.measure_syscalls(&mut stdin, &mut stdout).await;
+        let result: Result<Vec<(&str, Vec<SyscallSamples>)>> = self
+            .measure_syscalls(&mut stdin, &mut stdout, &mut recorder)
+            .await;
 
         // Tear down the VM regardless of the measurement outcome.
         let teardown_result: Result<()> =
@@ -177,6 +183,7 @@ impl Benchmark {
         };
 
         Self::print_syscall_bench_results(groups);
+        recorder.print("nanvixd, per batch request")?;
 
         Ok(())
     }
@@ -186,6 +193,7 @@ impl Benchmark {
         &self,
         stdin: &mut ChildStdin,
         stdout: &mut ChildStdout,
+        recorder: &mut Recorder,
     ) -> Result<Vec<(&'static str, Vec<SyscallSamples>)>> {
         Self::wait_for_syscall_bench_guest(stdout).await?;
 
@@ -207,11 +215,14 @@ impl Benchmark {
             for &(name, op) in syscalls {
                 let batch_size: u32 = Self::calibrate_syscall_batch_size(stdin, stdout, op).await?;
 
+                recorder.group(format!("{name}, {batch_size} calls"));
                 let mut latencies: Vec<u128> = Vec::with_capacity(self.iterations);
                 for i in 0..self.iterations {
+                    recorder.start();
                     // Alternate which request of the pair goes first to cancel ordering bias.
                     let elapsed: Duration =
                         Self::time_syscall_batch(stdin, stdout, op, batch_size, i % 2 == 0).await?;
+                    recorder.stop();
                     latencies.push(elapsed.as_nanos() / u128::from(batch_size));
                     pb.inc(1);
                 }

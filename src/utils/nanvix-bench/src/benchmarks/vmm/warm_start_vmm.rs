@@ -6,7 +6,10 @@ use super::super::{
     CLEANUP_SLEEP_DURATION,
     WARMUP_SLEEP_DURATION,
 };
-use crate::benchmark::Benchmark;
+use crate::{
+    benchmark::Benchmark,
+    counters::Recorder,
+};
 use ::anyhow::Result;
 use ::indicatif::{
     ProgressBar,
@@ -344,7 +347,8 @@ impl Benchmark {
     /// In this micro-benchmark we measure the time for a message to travel
     /// all the way from the VMM to the guest application and back. To achieve
     /// this, we connect the user VM to a gateway that handles guest I/O.
-    pub async fn run_warm_start_vmm(&mut self) -> Result<()> {
+    /// The `recorder`, which counts this process, collects its counters per round trip.
+    pub async fn run_warm_start_vmm(&mut self, mut recorder: Recorder) -> Result<()> {
         let payloads: Vec<(String, Vec<u8>)> = message_payloads(self.payload_size_override)?;
         let total_iterations: usize = self
             .iterations
@@ -423,10 +427,12 @@ impl Benchmark {
 
         let mut latencies: HashMap<String, Vec<u128>> = HashMap::new();
         for (label, payload) in &payloads {
+            recorder.group(label.clone());
             for _ in 0..self.iterations {
                 let first_request: GuestRequest =
                     receive_guest_request(&mut vcpu_thread_stdout_rx, "run_warm_start_vmm()")
                         .await?;
+                recorder.start();
                 let start = Instant::now();
                 let (tid, request_id, count): (ThreadIdentifier, RequestIdentifier, usize) =
                     run_echo_cycle(
@@ -441,6 +447,7 @@ impl Benchmark {
                     .entry(label.clone())
                     .or_default()
                     .push(start.elapsed().as_micros());
+                recorder.stop();
 
                 send_write_response(
                     &io_handler_data_tx,
@@ -512,6 +519,7 @@ impl Benchmark {
                 warn!("No latencies recorded for {label}");
             }
         }
+        recorder.print("nanvix-bench, per round trip")?;
 
         Ok(())
     }

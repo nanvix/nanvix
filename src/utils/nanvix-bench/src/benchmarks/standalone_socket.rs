@@ -15,7 +15,10 @@
 //==================================================================================================
 
 use super::socket_echo::GUEST_ECHO_PORT;
-use crate::benchmark::Benchmark;
+use crate::{
+    benchmark::Benchmark,
+    counters::Recorder,
+};
 use ::anyhow::Result;
 use ::std::{
     net::TcpListener,
@@ -49,8 +52,12 @@ const GUEST_ECHO_INGRESS: &str = "loopback";
 //==================================================================================================
 
 impl Benchmark {
-    /// Runs the `warm-start-socket` benchmark in standalone mode.
-    pub(crate) async fn run_warm_start_socket_standalone(&mut self) -> Result<()> {
+    /// Runs the `warm-start-socket` benchmark in standalone mode. The `recorder` collects the
+    /// performance counters of the `nanvixd` process per round trip.
+    pub(crate) async fn run_warm_start_socket_standalone(
+        &mut self,
+        mut recorder: Recorder,
+    ) -> Result<()> {
         let nanvixd_bin = self.standalone_nanvixd_path();
         if !nanvixd_bin.exists() {
             anyhow::bail!(
@@ -83,9 +90,9 @@ impl Benchmark {
             .current_dir(self.working_directory())
             .kill_on_drop(true);
 
-        let mut child: Child = cmd.spawn()?;
+        let mut child: Child = recorder.spawn(&mut cmd)?;
 
-        let result: Result<()> = self.run_socket_echo_client().await;
+        let result: Result<()> = self.run_socket_echo_client(&mut recorder).await;
 
         // Tear down the VM regardless of the client outcome.
         let teardown_result: Result<()> = Self::teardown_socket_nanvixd(&mut child).await;

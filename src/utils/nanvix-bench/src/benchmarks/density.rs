@@ -23,7 +23,10 @@ use super::{
     CLEANUP_SLEEP_DURATION,
     print_latency_table,
 };
-use crate::benchmark::Benchmark;
+use crate::{
+    benchmark::Benchmark,
+    counters::Recorder,
+};
 use ::anyhow::Result;
 use ::indicatif::{
     ProgressBar,
@@ -144,13 +147,15 @@ impl Benchmark {
     /// # Parameters
     ///
     /// - `vm_count`: Number of VMs in each batch.
+    /// - `recorder`: Recorder of the performance counters of each VM, from the start of its
+    ///   `nanvixd` process to the echo of its first request.
     ///
     /// # Returns
     ///
     /// On success, returns empty, once it printed the results. On failure, returns an error: a
     /// binary is missing, or a VM failed to start, to reach a steady state, or to exit cleanly.
     ///
-    pub async fn run_density(&mut self, vm_count: usize) -> Result<()> {
+    pub async fn run_density(&mut self, vm_count: usize, mut recorder: Recorder) -> Result<()> {
         let nanvixd_bin: PathBuf = self.standalone_nanvixd_path();
         if !nanvixd_bin.exists() {
             let reason: String = format!("nanvixd binary not found at {}", nanvixd_bin.display());
@@ -175,7 +180,7 @@ impl Benchmark {
 
         let mut samples: DensitySamples = DensitySamples::default();
         for _ in 0..self.iterations {
-            self.run_density_batch(&nanvixd_bin, &program, vm_count, &mut samples)
+            self.run_density_batch(&nanvixd_bin, &program, vm_count, &mut samples, &mut recorder)
                 .await?;
             progress.inc(1);
             sleep(Duration::from_millis(CLEANUP_SLEEP_DURATION)).await;
@@ -183,26 +188,30 @@ impl Benchmark {
         progress.finish();
 
         samples.print(vm_count);
+        recorder.print("the nanvixd of each VM, from its start to its first echo")?;
 
         Ok(())
     }
 
     /// Runs a batch of `vm_count` VMs that run `program` in `nanvixd_bin`, and adds its samples to
-    /// `samples`. Every VM of the batch is shut down, even on failure.
+    /// `samples`, and the counters of each VM to `recorder`. Every VM of the batch is shut down,
+    /// even on failure.
     async fn run_density_batch(
         &self,
         nanvixd_bin: &Path,
         program: &str,
         vm_count: usize,
         samples: &mut DensitySamples,
+        recorder: &mut Recorder,
     ) -> Result<()> {
         let start: Instant = Instant::now();
-        let mut starting: JoinSet<Result<(IdleVm, u128)>> = JoinSet::new();
+        let mut starting: JoinSet<Result<(IdleVm, u128, Instant, Recorder)>> = JoinSet::new();
         for _ in 0..vm_count {
             starting.spawn(start_vm(
                 nanvixd_bin.to_path_buf(),
                 program.to_string(),
                 self.working_directory().to_path_buf(),
+                recorder.fork(),
             ));
         }
 
@@ -210,14 +219,19 @@ impl Benchmark {
         // kills its nanvixd process.
         let mut vms: Vec<IdleVm> = Vec::with_capacity(vm_count);
         let mut vm_ready_us: Vec<u128> = Vec::with_capacity(vm_count);
+        let mut last_echo: Instant = start;
         while let Some(started) = starting.join_next().await {
-            let (vm, ready_us): (IdleVm, u128) = started.map_err(|error: JoinError| {
-                logged_error(format!("failed to join the start of a VM: {error}"))
-            })??;
+            let (vm, ready_us, echoed, counters): (IdleVm, u128, Instant, Recorder) = started
+                .map_err(|error: JoinError| {
+                    logged_error(format!("failed to join the start of a VM: {error}"))
+                })??;
             vms.push(vm);
             vm_ready_us.push(ready_us);
+            last_echo = last_echo.max(echoed);
+            recorder.merge(counters);
         }
-        let batch_ready_us: u128 = start.elapsed().as_micros();
+        // The batch is ready at the echo of its last VM, before its counters are read and merged.
+        let batch_ready_us: u128 = last_echo.duration_since(start).as_micros();
 
         let rss_result: Result<Vec<u64>> = sample_steady_state_rss(&mut vms).await;
         let teardown_result: Result<()> = stop_vms(vms).await;
@@ -279,26 +293,28 @@ impl DensitySamples {
 //==================================================================================================
 
 /// Starts a VM that runs `program` in a `nanvixd` process of its own, and waits until it echoes a
-/// first request. Returns the idle VM and the time from the start of `nanvixd` to the echo, in
-/// microseconds. On failure, the `nanvixd` process is killed.
+/// first request. Returns the idle VM, the time from the start of `nanvixd` to the echo, in
+/// microseconds, the instant of the echo, and the `counters` of that process over the same span.
+/// On failure, the `nanvixd` process is killed.
 async fn start_vm(
     nanvixd_bin: PathBuf,
     program: String,
     working_directory: PathBuf,
-) -> Result<(IdleVm, u128)> {
+    mut counters: Recorder,
+) -> Result<(IdleVm, u128, Instant, Recorder)> {
     let start: Instant = Instant::now();
-    let mut nanvixd: Child = Command::new(&nanvixd_bin)
+    let mut command: Command = Command::new(&nanvixd_bin);
+    command
         .arg(::nanvixd::args::Args::OPT_SEPARATOR)
         .arg(&program)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .current_dir(&working_directory)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| {
-            logged_error(format!("failed to start {}: {error}", nanvixd_bin.display()))
-        })?;
+        .kill_on_drop(true);
+    let mut nanvixd: Child = counters.spawn(&mut command).map_err(|error| {
+        logged_error(format!("failed to start {}: {error}", nanvixd_bin.display()))
+    })?;
     let mut stdin: ChildStdin = nanvixd
         .stdin
         .take()
@@ -324,7 +340,9 @@ async fn start_vm(
         ))
     })?
     .map_err(|error| logged_error(format!("failed to echo the first request of a VM: {error}")))?;
-    let ready_us: u128 = start.elapsed().as_micros();
+    let echoed: Instant = Instant::now();
+    let ready_us: u128 = echoed.duration_since(start).as_micros();
+    counters.stop();
     if echo != READY_REQUEST {
         return Err(logged_error(format!("VM echoed {echo:?} instead of {READY_REQUEST:?}")));
     }
@@ -336,6 +354,8 @@ async fn start_vm(
             stdout,
         },
         ready_us,
+        echoed,
+        counters,
     ))
 }
 
