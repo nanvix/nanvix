@@ -22,6 +22,7 @@ the protocols used at its boundaries, and the state machines observed by clients
 - Parking and reviving blocking console and pipe operations.
 - Keeping the namespace of POSIX named semaphores and parking blocked `sem_wait()` calls.
 - Keeping the POSIX message queues and parking blocked `mq_send()` and `mq_receive()` calls.
+- Keeping the `flock()` locks of open file descriptions and parking blocked `flock()` calls.
 - Cloning and reclaiming filesystem state on fork, exec, and process exit.
 - Reclaiming the requests of client threads that terminate while their siblings keep running.
 - Tracking socket descriptors in the flat descriptor table and forwarding final endpoint closes to
@@ -144,23 +145,24 @@ The daemon keeps protocol state separate from filesystem object state:
 | Long HostFS responses | One slot per kind | In-progress readlink or readdir response stream.        |
 | Named semaphores      | Name, or PID and `sem_t` address | Value, FIFO waiters, and references.        |
 | Message queues        | Name, or PID and descriptor | Messages, FIFO senders and receivers.            |
+| `flock()` locks       | File identity, host file ID, or device and inode | Lock of each description, FIFO waiters. |
 
 Pipe bytes and endpoint reference counts live in the VFS library, not in the wait table. File
 descriptor slots reference shared open-file descriptions, so duplicated and inherited descriptors
 share offsets and backend objects. The caller PID selects the process table; the caller TID selects
 the exact thread mailbox and bulk-transfer endpoint.
 
-The pipe, console, named semaphore, and message queue wait tables each hold at most four requests
-of a thread (`MAX_ACTIVE_REQUESTS`), each under its own request ID, so a process parks at most four
-requests per thread in each of them, whatever it sends. The C library keeps at most that many
-requests of a thread active, one for each blocking call nested through signal handlers, and a
+The pipe, console, named semaphore, message queue, and `flock()` wait tables each hold at most four
+requests of a thread (`MAX_ACTIVE_REQUESTS`), each under its own request ID, so a process parks at
+most four requests per thread in each of them, whatever it sends. The C library keeps at most that
+many requests of a thread active, one for each blocking call nested through signal handlers, and a
 parked request keeps its ID active until `vfsd` answers or withdraws it, so the bound never refuses
 a request of the C library. A request beyond the bound of its table, or with the PID, TID, and
-request ID of one that the table holds, fails with `ResourceBusy`. As for any failed read, a caller
-that waits in a tagged pull is released with a deferred empty push before the response, while a
-pipe writer, which waits for the response, gets it at once. Refusals are not logged, and neither are
-deferred empty pushes that the kernel refuses because the thread holds as many unpulled ones as it
-allows, so that a client cannot flood the log.
+request ID of one that the table holds, fails with `ResourceBusy` (`ENOLCK` for `flock()`). As for
+any failed read, a caller that waits in a tagged pull is released with a deferred empty push before
+the response, while a pipe writer, which waits for the response, gets it at once. Refusals are not
+logged, and neither are deferred empty pushes that the kernel refuses because the thread holds as
+many unpulled ones as it allows, so that a client cannot flood the log.
 
 Before dispatching most guest requests, `vfsd` binds the VFS library to the kernel-stamped caller
 PID. Deferred HostFS completions and parked console or pipe revivals restore their saved PID because
@@ -603,6 +605,56 @@ and the termination of a thread drops its own waits and keeps the descriptors of
 (see [Thread Termination](#thread-termination)). A thread that still waits for a queue when it is
 destroyed fails with `EBADF`. `mq_notify()` is not supported.
 
+### File Lock Protocol
+
+`vfsd` keeps the `flock()` locks in the `FileLockTable` of the VFS library. A lock belongs to an
+open file description: the descriptors that `dup()` and `fork()` make share it, and it lasts until
+the description gives it up or loses its last descriptor. Locks apply to files, which the VFS
+library tells apart as follows. A pipe, socket, or device is known by the `(st_dev, st_ino)` that
+`fstat()` reports. A file of a mount has no inode number to tell it by, so the VFS library gives
+each named file that is open an identity, which the descriptions that open it by the same name share
+until the last of them is dropped. Names are canonical: in upper case, as FAT names ignore case, and
+with the long names of the entries that a path names by their short (8.3) names. `rename()` carries
+the identity over to the new name, while `unlink()`, `rmdir()`, and a `rename()` that replaces its
+destination detach it from the name. A file of the host mounts is known by the identifier that
+`hostfsd` reports in its open response: the device and inode numbers of the file on a Linux host, or
+its volume serial number and file identifier on a Windows host, which identify it whatever names
+reach it, as it moves, for as long as it exists; a synthetic directory of the mount tree is known by
+its node. A host file that the host cannot identify cannot be locked: `flock()` fails with
+`EOPNOTSUPP`. Locks on `/mnt` files are taken in the guest only: other VMs and host processes do not
+see them.
+
+`flock()` sends a single `FileLockRequest` with the descriptor and the operation. A description
+holds at most one lock, shared (`LOCK_SH`) or exclusive (`LOCK_EX`). `vfsd` grants a lock at once
+unless it conflicts with the lock of another description, whatever requests wait, as Linux does. A
+request for the other kind of lock than the one that its description holds gives that lock up
+first, so a waiting request may get the file in between, and a request that fails leaves the
+description without a lock. `LOCK_UN` gives the lock up. A request that conflicts fails with
+`EWOULDBLOCK` if it has `LOCK_NB`, and otherwise follows the pipe-style parking:
+
+1. The client blocks catchable signals, sends `FileLockRequest`, and calls a tagged pull that
+   restores its signal mask.
+2. `vfsd` grants the lock, fails the request, or queues the caller in the FIFO of the file.
+3. Each time a lock is given up, by `LOCK_UN`, by a conversion, or by a description that loses its
+   last descriptor to `close()`, `dup2()`, `exec()`, or exit, which the VFS library reports after
+   the event that dropped it, `vfsd` grants the queued requests that no longer conflict, in arrival
+   order: it registers a deferred empty push for the waiter, then sends `FileLockResponse`. A
+   waiter whose thread is gone is skipped, and so is one whose thread terminates before the
+   response reaches it: `vfsd` takes its lock back, as no thread would know of it.
+4. The client completes its pull and receives the response.
+
+`vfsd` also takes back a lock that it grants at once if the thread of the request terminates before
+the response reaches it.
+
+If a signal whose handler was installed without `SA_RESTART` ends the pull, the client sends
+`FileLockCancelRequest`. If `vfsd` still has the request queued, it removes it and `flock()` fails
+with `EINTR`. Otherwise the lock was granted first: the client completes its pull and takes the
+response. A handler installed with `SA_RESTART` makes the kernel restart the pull. `exec()` and
+process exit drop the queued requests of the process, and the termination of a thread drops its own
+(see [Thread Termination](#thread-termination)). A request whose description loses its last
+descriptor while it waits fails with `EBADF`, before `vfsd` grants any request a lock that the same
+event gave up.
+
 ### Process-Management Protocol
 
 Process-management messages are nested under `SystemMessageHeader::ProcessManagement`. Only IPC
@@ -626,7 +678,8 @@ barrier for the same process.
 
 Exec and process exit purge incomplete request assemblers, pending HostFS operations, and parked
 console and pipe operations for the affected process. They also close its named semaphores and its
-message queue descriptors, and a successful fork clone gives the child those of its parent.
+message queue descriptors and drop its queued `flock()` requests, and a successful fork clone gives
+the child the semaphores and descriptors of its parent.
 
 `vfsd` also sends fire-and-forget terminal-access and terminal-signal notifications to `procd` for
 job-control policy and delivery.
@@ -643,16 +696,17 @@ every message that the thread sent before it terminated, so `vfsd` has handled t
 accepted only from the kernel sender.
 
 On such an event, `vfsd` drops what the terminated thread left behind: its incomplete multipart
-requests, its parked console reads, its queued semaphore waits, its waiting message queue sends and
-receives, its parked pipe reads, and its parked pipe writes, whose bytes that the pipe did not
-accept yet are discarded as on cancellation, as is the message of a dropped send. Its pending
-HostFS operations become tombstones, so a late reply completes no operation of another thread, and
-a successful late open is closed remotely. The requests of sibling threads are kept, and the pipes
-and the console queue that lost a request are serviced again, so that a request that waited behind
-a dropped one proceeds as soon as it can. A dropped semaphore wait holds up no other request: a
-semaphore that has waiters has the value zero. Neither does a dropped message queue send, which
-made no room, and a message that was reserved for a dropped receive is already being retried, so
-that it goes to the next receive.
+requests, its parked console reads, its queued semaphore and `flock()` waits, its waiting message
+queue sends and receives, its parked pipe reads, and its parked pipe writes, whose bytes that the
+pipe did not accept yet are discarded as on cancellation, as is the message of a dropped send. Its
+pending HostFS operations become tombstones, so a late reply completes no operation of another
+thread, and a successful late open is closed remotely. The requests of sibling threads are kept, and
+the pipes and the console queue that lost a request are serviced again, so that a request that
+waited behind a dropped one proceeds as soon as it can. A dropped semaphore wait holds up no other
+request: a semaphore that has waiters has the value zero. Neither does a dropped `flock()` wait, as
+every waiting request conflicts with a lock, nor a dropped message queue send, which made no room,
+and a message that was reserved for a dropped receive is already being retried, so that it goes to
+the next receive.
 
 ### Network Descriptor Protocol
 

@@ -6,9 +6,9 @@
 //! The kernel sends vfsd a copy of every thread-termination record, ordered after every message that
 //! the thread sent before it terminated. Once the record arrives, the thread can send no further
 //! request and no response can reach it, so vfsd drops the requests that the thread left behind:
-//! incomplete multipart requests, parked console and pipe requests, queued semaphore waits, the
-//! sends and receives that wait for message queues, and pending hostfs operations, which become
-//! tombstones until their late replies drain. The requests of sibling threads stay.
+//! incomplete multipart requests, parked console and pipe requests, queued semaphore and `flock()`
+//! waits, the sends and receives that wait for message queues, and pending hostfs operations, which
+//! become tombstones until their late replies drain. The requests of sibling threads stay.
 
 //==================================================================================================
 // Imports
@@ -102,6 +102,7 @@ fn purge_thread_requests(
     // which then goes to the next receive.
     handler::semaphore::purge_tid(pid, tid);
     handler::mqueue::purge_tid(pid, tid);
+    handler::flock::purge_tid(pid, tid);
     (pipe_wait.purge_tid(pid, tid), console_wait.purge_tid(pid, tid))
 }
 
