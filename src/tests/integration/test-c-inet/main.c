@@ -356,6 +356,66 @@ static void test_round_trip(void)
     }
 }
 
+// Tests the IPv6 wildcard and loopback addresses, and the IPv6 address-test macros, of
+// <netinet/in.h>.
+static void test_in6_addresses(void)
+{
+    const struct in6_addr any = IN6ADDR_ANY_INIT;
+    const struct in6_addr loopback = IN6ADDR_LOOPBACK_INIT;
+    assert(memcmp(&in6addr_any, &any, sizeof(any)) == 0);
+    assert(memcmp(&in6addr_loopback, &loopback, sizeof(loopback)) == 0);
+    assert(IN6_IS_ADDR_UNSPECIFIED(&in6addr_any) && !IN6_IS_ADDR_LOOPBACK(&in6addr_any));
+    assert(IN6_IS_ADDR_LOOPBACK(&in6addr_loopback) && !IN6_IS_ADDR_UNSPECIFIED(&in6addr_loopback));
+
+    // Expected results of the address-test macros, as a bit mask of the macros that hold.
+    enum {
+        V4MAPPED = 1,
+        V4COMPAT = 2,
+        LINKLOCAL = 4,
+        SITELOCAL = 8,
+        MULTICAST = 16,
+        MC_NODELOCAL = 32,
+        MC_LINKLOCAL = 64,
+        MC_SITELOCAL = 128,
+        MC_ORGLOCAL = 256,
+        MC_GLOBAL = 512,
+    };
+    const struct {
+        const char *text;
+        int expected;
+    } cases[] = {
+        {"::", 0},
+        {"::1", 0},
+        {"::ffff:127.0.0.1", V4MAPPED},
+        {"::192.0.2.1", V4COMPAT},
+        {"::2", V4COMPAT},
+        {"fe80::1", LINKLOCAL},
+        {"febf::1", LINKLOCAL},
+        {"fec0::1", SITELOCAL},
+        {"2001:db8::1", 0},
+        {"ff01::1", MULTICAST | MC_NODELOCAL},
+        {"ff02::1", MULTICAST | MC_LINKLOCAL},
+        {"ff05::1", MULTICAST | MC_SITELOCAL},
+        {"ff08::1", MULTICAST | MC_ORGLOCAL},
+        {"ff0e::1", MULTICAST | MC_GLOBAL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct in6_addr a;
+        assert(inet_pton(AF_INET6, cases[i].text, &a) == 1);
+        const int found = (IN6_IS_ADDR_V4MAPPED(&a) ? V4MAPPED : 0) |
+                          (IN6_IS_ADDR_V4COMPAT(&a) ? V4COMPAT : 0) |
+                          (IN6_IS_ADDR_LINKLOCAL(&a) ? LINKLOCAL : 0) |
+                          (IN6_IS_ADDR_SITELOCAL(&a) ? SITELOCAL : 0) |
+                          (IN6_IS_ADDR_MULTICAST(&a) ? MULTICAST : 0) |
+                          (IN6_IS_ADDR_MC_NODELOCAL(&a) ? MC_NODELOCAL : 0) |
+                          (IN6_IS_ADDR_MC_LINKLOCAL(&a) ? MC_LINKLOCAL : 0) |
+                          (IN6_IS_ADDR_MC_SITELOCAL(&a) ? MC_SITELOCAL : 0) |
+                          (IN6_IS_ADDR_MC_ORGLOCAL(&a) ? MC_ORGLOCAL : 0) |
+                          (IN6_IS_ADDR_MC_GLOBAL(&a) ? MC_GLOBAL : 0);
+        assert(found == cases[i].expected);
+    }
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
@@ -388,6 +448,7 @@ int main(int argc, const char *argv[])
     test_unsupported_family();
     test_pton_no_overflow();
     test_round_trip();
+    test_in6_addresses();
 
     // Write magic string to signal that the test passed.
     {
