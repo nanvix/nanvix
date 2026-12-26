@@ -5,7 +5,19 @@
 // Imports
 //==================================================================================================
 
-use crate::errno::__errno_location;
+use crate::{
+    errno::__errno_location,
+    sys::socket::{
+        self,
+        SocketOption,
+        SocketOptionValue,
+    },
+};
+use ::core::ptr;
+use ::sys::error::{
+    Error,
+    ErrorCode,
+};
 use ::sysapi::{
     ffi::{
         c_int,
@@ -22,12 +34,12 @@ use ::syslog::trace_syscall;
 ///
 /// # Description
 ///
-/// Sets options on sockets. The `setsockopt()` function provides an application program with the
-/// means to control socket behavior. An application program can use `setsockopt()` to allocate
-/// buffer space, control timeouts, or permit socket data broadcasts. The `level` argument specifies
-/// the protocol level at which the option resides. To set options at the socket level, specify
-/// `level` as `SOL_SOCKET`. To set options at other levels, supply the appropriate protocol number
-/// for the protocol controlling the option.
+/// Sets options on sockets. The `setsockopt()` function sets the option `optname` at the protocol
+/// level `level` of the socket `sockfd` to the value pointed to by `optval`. The supported options
+/// are `SO_BROADCAST`, `SO_KEEPALIVE`, `SO_LINGER`, `SO_RCVBUF`, `SO_REUSEADDR`, and `SO_SNDBUF` at
+/// the `SOL_SOCKET` level, `TCP_NODELAY` at the `IPPROTO_TCP` level, and `IPV6_V6ONLY` at the
+/// `IPPROTO_IPV6` level. Each value is an `int`, except that of `SO_LINGER`, which is a
+/// `struct linger`.
 ///
 /// # Parameters
 ///
@@ -42,8 +54,10 @@ use ::syslog::trace_syscall;
 /// # Returns
 ///
 /// The `setsockopt()` function returns `0` on success. On error, it returns `-1` and sets `errno`
-/// to indicate the error. Common error conditions include invalid socket descriptor, unsupported
-/// option, or invalid option value.
+/// to indicate the error: `ENOPROTOOPT` if the option is not supported, does not apply to the
+/// socket, or is read-only, `EINVAL` if `optlen` is smaller than the size of the value, or if the
+/// value is a negative size or timeout, `EFAULT` if `optval` is NULL, `EBADF` if `sockfd` is not a
+/// valid descriptor, and `ENOTSOCK` if it is not a socket.
 ///
 /// # Safety
 ///
@@ -52,7 +66,6 @@ use ::syslog::trace_syscall;
 /// It is safe to call this function if and only if all the following conditions are met:
 /// - `optval` points to a valid buffer containing at least `optlen` bytes of data.
 /// - `optval` remains valid for the duration of the function call.
-/// - The option value pointed to by `optval` is appropriate for the specified `level` and `optname`.
 /// - Access to `errno` is synchronized with other threads that may modify it.
 ///
 #[unsafe(no_mangle)]
@@ -64,7 +77,29 @@ pub unsafe extern "C" fn setsockopt(
     optval: *const c_void,
     optlen: socklen_t,
 ) -> c_int {
-    let _ = (sockfd, level, optname, optval, optlen);
-    *__errno_location() = ::sys::error::ErrorCode::OperationNotSupported.get();
-    -1
+    let read = |option: SocketOption| -> Result<SocketOptionValue, Error> {
+        let size: usize = option.size();
+        if (optlen as usize) < size {
+            return Err(Error::new(ErrorCode::InvalidArgument, "option value is too short"));
+        }
+        if optval.is_null() {
+            return Err(Error::new(ErrorCode::BadAddress, "option value is NULL"));
+        }
+        let mut value: SocketOptionValue = [0; 2];
+        // SAFETY: the caller ensures that `optval` is valid for reads of `optlen` bytes, at least
+        // `size`, and `value` holds `size` bytes.
+        unsafe { ptr::copy_nonoverlapping(optval.cast::<u8>(), value.as_mut_ptr().cast(), size) };
+        Ok(value)
+    };
+
+    match socket::syscall::setsockopt(sockfd, level, optname, read) {
+        Ok(()) => 0,
+        Err(error) => {
+            ::syslog::warn!(
+                "setsockopt(): {error:?} (sockfd={sockfd:?}, level={level:?}, optname={optname:?})"
+            );
+            *__errno_location() = error.code.get();
+            -1
+        },
+    }
 }
