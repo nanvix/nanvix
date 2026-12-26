@@ -12,11 +12,20 @@ pub(super) mod test;
 // Imports
 //==================================================================================================
 
-use crate::hal::mem::{
-    Address,
-    VirtualAddress,
+use crate::{
+    hal::mem::{
+        AccessPermission,
+        Address,
+        PageAligned,
+        VirtualAddress,
+    },
+    mm::{
+        VirtMemoryManager,
+        Vmem,
+    },
 };
 use ::alloc::vec::Vec;
+use ::arch::mem::PAGE_SIZE;
 use ::config::memory_layout::{
     USER_STACK_SIZE,
     USER_STACK_TOP_RAW,
@@ -58,8 +67,9 @@ struct ThreadStack {
 /// Stacks of the threads of a process, whose pages the kernel maps on demand: the stack region of
 /// the main thread, and the stack range that each thread that `create_thread()` or `duplicate()`
 /// created got, until the thread exits. A page of a stack is mapped, zeroed, when a user access to
-/// it faults, or when a signal frame is built on it. No other page is mapped this way, so that an
-/// access to the guard area below a stack still faults.
+/// it faults, when a signal frame is built on it, or when a kernel call copies data to or from it.
+/// No other page is mapped this way, so that an access to the guard area below a stack still
+/// faults.
 ///
 pub struct ThreadStacks {
     /// Stack ranges of the threads.
@@ -228,6 +238,56 @@ impl ThreadStacks {
     ///
     /// # Description
     ///
+    /// Maps, zeroed, the pages of a user region that lie on a stack but are not mapped yet. Only the
+    /// parts of the region that lie on a stack are scanned. This is best effort: a page that cannot
+    /// be mapped is logged and ends the scan, and the caller's check of the region then fails.
+    ///
+    /// # Parameters
+    ///
+    /// - `vmem`: Address space of the process.
+    /// - `start`: Start address of the region.
+    /// - `size`: Size of the region in bytes.
+    ///
+    /// # Returns
+    ///
+    /// `true` if a page was mapped, `false` otherwise.
+    ///
+    pub fn back(&self, vmem: &mut Vmem, start: VirtualAddress, size: usize) -> bool {
+        let start: usize = start.into_raw_value();
+        let end: usize = match start.checked_add(size) {
+            Some(end) => end,
+            None => return false,
+        };
+
+        let mut backed: bool = false;
+        for stack in self.spans() {
+            let first: usize = start.max(stack.start);
+            let last: usize = end.min(stack.end);
+            if first >= last {
+                continue;
+            }
+            let mut page: usize = first & !(PAGE_SIZE - 1);
+            while page < last {
+                match Self::back_page(vmem, page) {
+                    Ok(mapped) => backed |= mapped,
+                    Err(error) => {
+                        error!("failed to map stack page (page={page:#x}, error={error:?})");
+                        return backed;
+                    },
+                }
+                page = match page.checked_add(PAGE_SIZE) {
+                    Some(next) => next,
+                    None => break,
+                };
+            }
+        }
+
+        backed
+    }
+
+    ///
+    /// # Description
+    ///
     /// Returns the address ranges of the stacks: the stack region of the main thread first, and
     /// then the stack ranges of the threads.
     ///
@@ -242,5 +302,30 @@ impl ThreadStacks {
                 .iter()
                 .map(|range: &ThreadStack| range.start..range.end),
         )
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Maps a zeroed page, unless the page is mapped already.
+    ///
+    /// # Parameters
+    ///
+    /// - `vmem`: Address space of the process.
+    /// - `page`: Address of the page.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, `true` is returned if the page was mapped, and `false` if it was mapped
+    /// already. Upon failure, an error is returned instead.
+    ///
+    fn back_page(vmem: &mut Vmem, page: usize) -> Result<bool, Error> {
+        let vaddr: PageAligned<VirtualAddress> = PageAligned::from_raw_value(page)?;
+        if vmem.try_find_user_pte(vaddr)?.is_some() {
+            return Ok(false);
+        }
+        // A caller may hold the memory manager, so the page is allocated without a reference to it.
+        VirtMemoryManager::alloc_upages_in(vmem, vaddr, AccessPermission::RDWR, true, 1)?;
+        Ok(true)
     }
 }

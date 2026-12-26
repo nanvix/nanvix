@@ -207,6 +207,15 @@ enum SleepingThreadLocation {
     Interrupted(usize),
 }
 
+/// Region of a copy between user spaces that is not mapped (see
+/// [`ProcessManager::vmcopy_user_to_user`]).
+enum UnmappedRegion {
+    /// A page of the source is not mapped.
+    Source,
+    /// A page of the destination is not mapped and writable.
+    Destination,
+}
+
 //==================================================================================================
 // Process Manager
 //==================================================================================================
@@ -3894,7 +3903,9 @@ impl ProcessManager {
     /// # Description
     ///
     /// Asserts whether a memory region lies entirely in the user space of a process, and every page
-    /// that backs it is mapped and writable (see [`Vmem::is_user_region_writable`]).
+    /// that backs it is mapped and writable (see [`Vmem::is_user_region_writable`]), once the pages
+    /// of the region that lie on a stack and are not mapped yet are mapped (see
+    /// [`ProcessState::check_user_region_writable`]).
     ///
     /// # Parameters
     ///
@@ -3908,13 +3919,18 @@ impl ProcessManager {
     /// otherwise, including when the process does not exist.
     ///
     pub fn is_user_region_writable(
-        &self,
+        &mut self,
         pid: ProcessIdentifier,
         start: VirtualAddress,
         size: usize,
     ) -> bool {
-        self.find_process(pid)
-            .map(|process| process.state().vmem().is_user_region_writable(start, size))
+        self.find_process_mut(pid)
+            .map(|mut process: ProcessRefMut<'_>| {
+                process
+                    .state_mut()
+                    .check_user_region_writable(start, size)
+                    .is_some()
+            })
             .unwrap_or(false)
     }
 
@@ -3923,9 +3939,10 @@ impl ProcessManager {
     ///
     /// Prepares a memory region in the user space of a process to be written by the kernel, as the
     /// host I/O backend writes the reply of a bulk pull, or a kernel call writes an output buffer:
-    /// checks that the region is mapped and writable (see [`Vmem::is_user_region_writable`]), and
-    /// gives its copy-on-write pages frames of their own, so that the write changes neither a
-    /// read-only page nor a page that the process shares with another one.
+    /// checks that the region is mapped and writable (see [`Vmem::is_user_region_writable`]), once
+    /// the pages of the region that lie on a stack and are not mapped yet are mapped, and gives its
+    /// copy-on-write pages frames of their own, so that the write changes neither a read-only page
+    /// nor a page that the process shares with another one.
     ///
     /// # Parameters
     ///
@@ -3952,9 +3969,9 @@ impl ProcessManager {
         size: usize,
     ) -> Result<(), Error> {
         let mut process: ProcessRefMut<'_> = self.find_process_mut(pid)?;
-        let vmem: &mut Vmem = process.state_mut().vmem_mut();
-        match vmem.check_user_region_writable(start, size) {
-            Some(true) => vmem.resolve_cow_for_region(start, size),
+        let state: &mut ProcessState = process.state_mut();
+        match state.check_user_region_writable(start, size) {
+            Some(true) => state.vmem_mut().resolve_cow_for_region(start, size),
             Some(false) => Ok(()),
             None => {
                 let reason: &str = "memory region is not mapped and writable";
@@ -3967,6 +3984,42 @@ impl ProcessManager {
     ///
     /// # Description
     ///
+    /// Prepares a memory region in the user space of a process to be read through its frames, as
+    /// the host I/O backend reads the buffer of a bulk push: maps the pages of the region that lie
+    /// on a stack and are not mapped yet (see [`ProcessState::back_stack_pages`]), so that the
+    /// translation of the region does not fail on a page that its thread never touched. The
+    /// region itself is not checked, as its translation does that. For a region that lies on no
+    /// stack, this costs a comparison per stack.
+    ///
+    /// # Parameters
+    ///
+    /// - `pid`: Process identifier.
+    /// - `start`: Starting virtual address of the region.
+    /// - `size`: Size of the region in bytes.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::NoSuchProcess`]: The process does not exist.
+    ///
+    pub fn prepare_user_region_for_read(
+        &mut self,
+        pid: ProcessIdentifier,
+        start: VirtualAddress,
+        size: usize,
+    ) -> Result<(), Error> {
+        self.find_process_mut(pid)?
+            .state_mut()
+            .back_stack_pages(start, size);
+        Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
     /// Copies data directly between the user spaces of two processes.
     ///
     /// The copy writes the destination through the physical alias of its frames, which bypasses
@@ -3974,7 +4027,9 @@ impl ProcessManager {
     /// too: every page of it must be mapped and writable, or copy-on-write (see
     /// [`Vmem::is_user_region_writable`]), and every page of the source must be mapped. Both are
     /// checked before anything is written. The copy-on-write pages of the destination then get
-    /// frames of their own, so that the copy does not change the process that shares them.
+    /// frames of their own, so that the copy does not change the process that shares them. A page
+    /// of either region that lies on a stack but is not mapped yet is mapped first (see
+    /// [`ProcessState::back_stack_pages`]).
     ///
     /// # Parameters
     ///
@@ -4008,6 +4063,62 @@ impl ProcessManager {
         dst: VirtualAddress,
         size: usize,
     ) -> Result<(), Error> {
+        // Stacks are looked up only once a region turns out not to be mapped, so that copies
+        // between mapped pages cost nothing more. A retry follows only a mapped page, so the
+        // retries end.
+        loop {
+            let (pid, start, reason): (ProcessIdentifier, VirtualAddress, &str) =
+                match self.try_vmcopy_user_to_user(src_pid, src, dst_pid, dst, size)? {
+                    None => return Ok(()),
+                    Some(UnmappedRegion::Source) => {
+                        (src_pid, src, "source memory region is not mapped")
+                    },
+                    Some(UnmappedRegion::Destination) => {
+                        (dst_pid, dst, "destination memory region is not mapped and writable")
+                    },
+                };
+            if !self
+                .find_process_mut(pid)?
+                .state_mut()
+                .back_stack_pages(start, size)
+            {
+                error!(
+                    "{reason} (src_pid={src_pid:?}, src={src:?}, dst_pid={dst_pid:?}, \
+                     dst={dst:?}, size={size:?})"
+                );
+                return Err(Error::new(ErrorCode::BadAddress, reason));
+            }
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Copies data directly between the user spaces of two processes, as
+    /// [`Self::vmcopy_user_to_user`] does, but reports a region that is not mapped instead of
+    /// failing, before it writes anything.
+    ///
+    /// # Parameters
+    ///
+    /// - `src_pid`: Source process identifier.
+    /// - `src`: Source address in `src_pid`'s user space.
+    /// - `dst_pid`: Destination process identifier.
+    /// - `dst`: Destination address in `dst_pid`'s user space.
+    /// - `size`: Number of bytes to copy.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, `None` is returned if the data was copied, or the region that is
+    /// not mapped. On failure, an error is returned instead.
+    ///
+    fn try_vmcopy_user_to_user(
+        &mut self,
+        src_pid: ProcessIdentifier,
+        src: VirtualAddress,
+        dst_pid: ProcessIdentifier,
+        dst: VirtualAddress,
+        size: usize,
+    ) -> Result<Option<UnmappedRegion>, Error> {
         {
             let src_proc: ProcessRef<'_> = self.find_process(src_pid)?;
             let dst_proc: ProcessRef<'_> = self.find_process(dst_pid)?;
@@ -4017,7 +4128,7 @@ impl ProcessManager {
             // A zero-length copy is left to the copy itself, which rejects it as an invalid
             // argument.
             if size == 0 {
-                return Vmem::copy_user_to_user(src_vmem, src, dst_vmem, dst, size);
+                return Vmem::copy_user_to_user(src_vmem, src, dst_vmem, dst, size).map(|()| None);
             }
 
             // The copy looks up the page of a source that lies in a single page before it writes
@@ -4025,12 +4136,7 @@ impl ProcessManager {
             // keeps small transfers as cheap as they were.
             let src_offset: usize = src.into_raw_value() % PAGE_SIZE;
             if size > PAGE_SIZE - src_offset && !src_vmem.is_user_region_mapped(src, size) {
-                let reason: &str = "source memory region is not mapped";
-                error!(
-                    "{reason} (src_pid={src_pid:?}, src={src:?}, dst_pid={dst_pid:?}, \
-                     dst={dst:?}, size={size:?})"
-                );
-                return Err(Error::new(ErrorCode::BadAddress, reason));
+                return Ok(Some(UnmappedRegion::Source));
             }
 
             // The walk of the page tables that checks the destination also finds out whether it
@@ -4041,14 +4147,7 @@ impl ProcessManager {
                     return Self::copy_to_checked_destination(src_vmem, src, dst_vmem, dst, size)
                 },
                 Some(true) => {},
-                None => {
-                    let reason: &str = "destination memory region is not mapped and writable";
-                    error!(
-                        "{reason} (src_pid={src_pid:?}, src={src:?}, dst_pid={dst_pid:?}, \
-                         dst={dst:?}, size={size:?})"
-                    );
-                    return Err(Error::new(ErrorCode::BadAddress, reason));
-                },
+                None => return Ok(Some(UnmappedRegion::Destination)),
             }
         }
 
@@ -4072,9 +4171,9 @@ impl ProcessManager {
     ///
     /// # Description
     ///
-    /// Copies data between the user spaces of two processes, once [`Self::vmcopy_user_to_user`]
-    /// has checked the destination: a page that the copy does not find then belongs to the source,
-    /// and fails the copy with [`ErrorCode::BadAddress`] rather than [`ErrorCode::NoSuchEntry`].
+    /// Copies data between the user spaces of two processes, once
+    /// [`Self::try_vmcopy_user_to_user`] has checked the destination: a page that the copy does not
+    /// find then belongs to the source, which is reported as not mapped.
     ///
     fn copy_to_checked_destination(
         src_vmem: &Vmem,
@@ -4082,14 +4181,11 @@ impl ProcessManager {
         dst_vmem: &Vmem,
         dst: VirtualAddress,
         size: usize,
-    ) -> Result<(), Error> {
-        Vmem::copy_user_to_user(src_vmem, src, dst_vmem, dst, size).map_err(|error: Error| {
-            if error.code == ErrorCode::NoSuchEntry {
-                Error::new(ErrorCode::BadAddress, "source memory region is not mapped")
-            } else {
-                error
-            }
-        })
+    ) -> Result<Option<UnmappedRegion>, Error> {
+        match Vmem::try_copy_user_to_user(src_vmem, src, dst_vmem, dst, size)? {
+            None => Ok(None),
+            Some(_) => Ok(Some(UnmappedRegion::Source)),
+        }
     }
 
     ///

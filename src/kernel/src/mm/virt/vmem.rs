@@ -101,6 +101,14 @@ use ::sys::error::{
 // TODO: `USER_BASE` should be aligned to a page table boundary.
 
 //==================================================================================================
+// Types
+//==================================================================================================
+
+/// First page of the user source of a copy that is not mapped, if any, which a copy that does not
+/// fail on such a page reports instead.
+type UnmappedPage = Option<PageAligned<VirtualAddress>>;
+
+//==================================================================================================
 // Virtual Memory Space
 //==================================================================================================
 
@@ -1641,6 +1649,7 @@ impl Vmem {
     /// - [`ErrorCode::InvalidArgument`]: The size of the copy is zero.
     /// - [`ErrorCode::BadAddress`]: The source memory region does not lie in user space.
     /// - [`ErrorCode::BadAddress`]: The destination memory region does not lie in kernel space.
+    /// - [`ErrorCode::NoSuchEntry`]: A page of the source memory region is not mapped.
     ///
     pub fn copy_from_user_unaligned(
         &self,
@@ -1648,6 +1657,73 @@ impl Vmem {
         src: VirtualAddress,
         size: usize,
     ) -> Result<(), Error> {
+        match self.try_copy_from_user_unaligned(dst, src, size)? {
+            None => Ok(()),
+            Some(vaddr) => Err(Self::source_page_not_mapped(vaddr, dst, src, size)),
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Copies data from user space to kernel space, as [`Self::copy_from_user_unaligned`] does, but
+    /// if a page of the source is not mapped, it calls `back` first, and copies again if `back`
+    /// mapped a page.
+    ///
+    /// # Parameters
+    ///
+    /// - `dst`: Destination address in kernel space.
+    /// - `src`: Source address in user space.
+    /// - `size`: Number of bytes to copy.
+    /// - `back`: Maps pages of the source on demand. Returns whether it mapped a page.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, this function returns empty. Upon failure, this function returns
+    /// an error that indicates the reason for the failure (see [`Self::copy_from_user_unaligned`]).
+    ///
+    pub(crate) fn copy_from_user_unaligned_or_else(
+        &mut self,
+        dst: VirtualAddress,
+        src: VirtualAddress,
+        size: usize,
+        back: impl FnOnce(&mut Self) -> bool,
+    ) -> Result<(), Error> {
+        let mut unmapped: UnmappedPage = self.try_copy_from_user_unaligned(dst, src, size)?;
+        if unmapped.is_some() && back(self) {
+            unmapped = self.try_copy_from_user_unaligned(dst, src, size)?;
+        }
+        match unmapped {
+            None => Ok(()),
+            Some(vaddr) => Err(Self::source_page_not_mapped(vaddr, dst, src, size)),
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Copies data from user space to kernel space, as [`Self::copy_from_user_unaligned`] does, but
+    /// reports a page of the source that is not mapped instead of failing. Unless performance
+    /// optimizations are enabled, nothing is copied then.
+    ///
+    /// # Parameters
+    ///
+    /// - `dst`: Destination address in kernel space.
+    /// - `src`: Source address in user space.
+    /// - `size`: Number of bytes to copy.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, this function returns `None` if it copied the data, or the
+    /// address of the first page of the source that is not mapped. Upon failure, this function
+    /// returns an error that indicates the reason for the failure.
+    ///
+    fn try_copy_from_user_unaligned(
+        &self,
+        dst: VirtualAddress,
+        src: VirtualAddress,
+        size: usize,
+    ) -> Result<UnmappedPage, Error> {
         // Check if size is invalid.
         if size == 0 {
             let reason: &str = "zero-length copy";
@@ -1683,14 +1759,17 @@ impl Vmem {
                                              mut src: VirtualAddress,
                                              mut dst: VirtualAddress,
                                              mut size: usize|
-         -> Result<(), Error> {
+         -> Result<UnmappedPage, Error> {
             while size > 0 {
                 let vaddr: PageAligned<VirtualAddress> =
                     PageAligned::from_address(src.align_down(PAGE_ALIGNMENT))?;
                 let offset: usize = src.into_raw_value() - vaddr.into_raw_value();
                 let copy_size: usize = usize::min(size, mem::PAGE_SIZE - offset);
 
-                let src_frame: FrameAddress = self.find_user_frame(vaddr)?;
+                let src_frame: FrameAddress = match self.try_find_user_pte(vaddr)? {
+                    Some(pte) => FrameAddress::from_frame_number(pte.frame_number())?,
+                    None => return Ok(Some(vaddr)),
+                };
 
                 if !dry_run {
                     // Copy memory from user space to kernel space.
@@ -1707,18 +1786,48 @@ impl Vmem {
                 dst = VirtualAddress::new(dst.into_raw_value() + copy_size);
             }
 
-            Ok(())
+            Ok(None)
         };
 
         if cfg!(feature = "nightly-performance-optimizations") {
-            copy_from_user_unaligned_impl(false, src, dst, size)?;
+            copy_from_user_unaligned_impl(false, src, dst, size)
         } else {
             // Two-pass: first validate with a dry run, then copy.
-            copy_from_user_unaligned_impl(true, src, dst, size)?;
-            copy_from_user_unaligned_impl(false, src, dst, size)?;
+            match copy_from_user_unaligned_impl(true, src, dst, size)? {
+                None => copy_from_user_unaligned_impl(false, src, dst, size),
+                unmapped => Ok(unmapped),
+            }
         }
+    }
 
-        Ok(())
+    ///
+    /// # Description
+    ///
+    /// Logs that a copy from user space found a page of its source that is not mapped.
+    ///
+    /// # Parameters
+    ///
+    /// - `vaddr`: Address of the page that is not mapped.
+    /// - `dst`: Destination address of the copy, in kernel space.
+    /// - `src`: Source address of the copy, in user space.
+    /// - `size`: Number of bytes of the copy.
+    ///
+    /// # Returns
+    ///
+    /// The error that the copy fails with.
+    ///
+    fn source_page_not_mapped(
+        vaddr: PageAligned<VirtualAddress>,
+        dst: VirtualAddress,
+        src: VirtualAddress,
+        size: usize,
+    ) -> Error {
+        let reason: &str = "source page is not mapped";
+        error!(
+            "copy_from_user_unaligned(): {reason} (vaddr={vaddr:?}, dst={dst:?}, src={src:?}, \
+             size={size:?})"
+        );
+        Error::new(ErrorCode::NoSuchEntry, reason)
     }
 
     ///
@@ -1974,11 +2083,44 @@ impl Vmem {
         src: VirtualAddress,
         size: usize,
     ) -> Result<(), Error> {
+        self.copy_to_user_unaligned_or_else(dst, src, size, |_: &mut Self| false)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Copies data from kernel space to user space, as [`Self::copy_to_user_unaligned`] does, but
+    /// if a page of the destination is not mapped, it calls `back` first, and checks the
+    /// destination again if `back` mapped a page.
+    ///
+    /// # Parameters
+    ///
+    /// - `dst`: Destination address in user space.
+    /// - `src`: Source address in kernel space.
+    /// - `size`: Number of bytes to copy.
+    /// - `back`: Maps pages of the destination on demand. Returns whether it mapped a page.
+    ///
+    /// # Return Value
+    ///
+    /// Upon successful completion, this function returns empty. Upon failure, this function returns
+    /// an error that indicates the reason for the failure (see [`Self::copy_to_user_unaligned`]).
+    ///
+    pub(crate) fn copy_to_user_unaligned_or_else(
+        &mut self,
+        dst: VirtualAddress,
+        src: VirtualAddress,
+        size: usize,
+        back: impl FnOnce(&mut Self) -> bool,
+    ) -> Result<(), Error> {
         // A zero-length copy is left to the copy itself, which rejects it as an invalid argument.
         let resolve_cow: bool = if size == 0 {
             false
         } else {
-            match self.check_user_region_writable(dst, size) {
+            let mut checked: Option<bool> = self.check_user_region_writable(dst, size);
+            if checked.is_none() && back(self) {
+                checked = self.check_user_region_writable(dst, size);
+            }
+            match checked {
                 Some(cow) => cow,
                 None => {
                     let reason: &str = "destination memory region is not mapped and writable";
@@ -2042,6 +2184,47 @@ impl Vmem {
         dst: VirtualAddress,
         size: usize,
     ) -> Result<(), Error> {
+        match Self::try_copy_user_to_user(src_vmem, src, dst_vmem, dst, size)? {
+            None => Ok(()),
+            Some(vaddr) => {
+                let reason: &str = "source page is not mapped";
+                error!(
+                    "copy_user_to_user(): {reason} (vaddr={vaddr:?}, src={src:?}, dst={dst:?}, \
+                     size={size:?})"
+                );
+                Err(Error::new(ErrorCode::NoSuchEntry, reason))
+            },
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Copies data directly between the user spaces of two processes, as
+    /// [`Self::copy_user_to_user`] does, but reports a page of the source that is not mapped
+    /// instead of failing. Unless performance optimizations are enabled, nothing is copied then.
+    ///
+    /// # Parameters
+    ///
+    /// - `src_vmem`: Source process's virtual memory space.
+    /// - `src`: Source address in `src_vmem`'s user space.
+    /// - `dst_vmem`: Destination process's virtual memory space.
+    /// - `dst`: Destination address in `dst_vmem`'s user space.
+    /// - `size`: Number of bytes to copy.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, this function returns `None` if it copied the data, or the
+    /// address of the first page of the source that is not mapped. Upon failure, this function
+    /// returns an error that indicates the reason for the failure.
+    ///
+    pub(crate) fn try_copy_user_to_user(
+        src_vmem: &Vmem,
+        src: VirtualAddress,
+        dst_vmem: &Vmem,
+        dst: VirtualAddress,
+        size: usize,
+    ) -> Result<UnmappedPage, Error> {
         // Check if size is invalid.
         if size == 0 {
             let reason: &str = "zero-length copy";
@@ -2071,7 +2254,7 @@ impl Vmem {
         // TODO (#2850): revisit this once address spaces can share frames at other addresses.
         let backward: bool = dst > src && dst.into_raw_value() - src.into_raw_value() < size;
 
-        let copy_user_to_user_impl = |dry_run: bool| -> Result<(), Error> {
+        let copy_user_to_user_impl = |dry_run: bool| -> Result<UnmappedPage, Error> {
             let mut remaining: usize = size;
             while remaining > 0 {
                 // Each iteration copies the part of the remaining bytes that lies at their start,
@@ -2104,7 +2287,10 @@ impl Vmem {
                     PageAligned::from_address(cur_dst.align_down(PAGE_ALIGNMENT))?;
                 let dst_offset: usize = cur_dst.into_raw_value() - dst_page.into_raw_value();
 
-                let src_frame: FrameAddress = src_vmem.find_user_frame(src_page)?;
+                let src_frame: FrameAddress = match src_vmem.try_find_user_pte(src_page)? {
+                    Some(pte) => FrameAddress::from_frame_number(pte.frame_number())?,
+                    None => return Ok(Some(src_page)),
+                };
                 let dst_frame: FrameAddress = dst_vmem.find_user_frame(dst_page)?;
 
                 if !dry_run {
@@ -2123,21 +2309,21 @@ impl Vmem {
                 remaining -= copy_size;
             }
 
-            Ok(())
+            Ok(None)
         };
 
         if cfg!(feature = "nightly-performance-optimizations") {
-            copy_user_to_user_impl(false)?;
+            copy_user_to_user_impl(false)
         } else {
             // Two-pass: the dry run walks all page tables to verify that every source and
             // destination page is mapped before any bytes are copied. This prevents partial
             // transfers that would leave the destination in an inconsistent state if a page
             // fault were encountered mid-copy.
-            copy_user_to_user_impl(true)?;
-            copy_user_to_user_impl(false)?;
+            match copy_user_to_user_impl(true)? {
+                None => copy_user_to_user_impl(false),
+                unmapped => Ok(unmapped),
+            }
         }
-
-        Ok(())
     }
 
     ///

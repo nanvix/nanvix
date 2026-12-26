@@ -3837,6 +3837,7 @@ dependencies = [
 name = "test-rust-thread"
 version = "0.24.449"
 dependencies = [
+ "arch",
  "config",
  "libc_string",
  "nvx",
