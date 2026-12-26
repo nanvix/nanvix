@@ -54,3 +54,71 @@ fn statistics_print_percentiles_ipc_and_failures() {
     }
     assert!(out.ends_with("some iterations have no counts: cannot read the counters\n"), "{out}");
 }
+
+#[test]
+fn recorder_prints_each_group_with_the_samples_of_its_forks() {
+    let mut recorder: Recorder = Recorder::with_names(None, vec!["task-clock (ns)"]);
+    recorder.group("32B");
+    recorder.statistics().record(&[Some(10)]);
+    let mut fork: Recorder = recorder.fork();
+    fork.group("32B");
+    fork.statistics().record(&[Some(30)]);
+    fork.group("1KiB");
+    fork.statistics().record(&[Some(20)]);
+    recorder.merge(fork);
+    // The merge keeps the current group.
+    recorder.statistics().record(&[Some(50)]);
+    let mut out: Vec<u8> = Vec::new();
+
+    recorder
+        .write(&mut out, "test", "mode")
+        .expect("failed to print the statistics");
+
+    // The default group has no sample, so it gets no table.
+    let out: String = String::from_utf8(out).expect("the statistics are not UTF-8");
+    let titles: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with("Counters of"))
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "Counters of test, 32B (mode)",
+            "Counters of test, 1KiB (mode)"
+        ]
+    );
+    let rows: Vec<Vec<&str>> = out
+        .lines()
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    for row in [
+        ["task-clock", "(ns)", "3", "30", "50", "50"],
+        ["task-clock", "(ns)", "1", "20", "20", "20"],
+    ] {
+        assert!(rows.iter().any(|fields| fields == &row), "no row {row:?} in:\n{out}");
+    }
+}
+
+#[test]
+fn recorder_prints_a_group_whose_iterations_have_no_valid_counts() {
+    let mut recorder: Recorder = Recorder::with_names(None, vec!["task-clock (ns)"]);
+    let mut fork: Recorder = recorder.fork();
+    fork.group("32B");
+    // The counter was enabled, but never counted.
+    fork.statistics().record(&[None]);
+    recorder.merge(fork);
+    let mut out: Vec<u8> = Vec::new();
+
+    recorder
+        .write(&mut out, "test", "mode")
+        .expect("failed to print the statistics");
+
+    let out: String = String::from_utf8(out).expect("the statistics are not UTF-8");
+    let titles: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with("Counters of"))
+        .collect();
+    assert_eq!(titles, ["Counters of test, 32B (mode)"]);
+    let row: [&str; 6] = ["task-clock", "(ns)", "0", "-", "-", "-"];
+    assert!(out.lines().any(|line| line.split_whitespace().eq(row)), "no row {row:?} in:\n{out}");
+}

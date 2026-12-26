@@ -18,7 +18,10 @@
 // Imports
 //==================================================================================================
 
-use crate::benchmark::Benchmark;
+use crate::{
+    benchmark::Benchmark,
+    counters::Recorder,
+};
 use ::anyhow::Result;
 use ::indicatif::{
     ProgressBar,
@@ -36,6 +39,7 @@ use ::rand::{
     rngs::StdRng,
 };
 use ::std::{
+    mem,
     path::{
         Path,
         PathBuf,
@@ -377,18 +381,23 @@ struct VfsBenchVm {
     stdout: ChildStdout,
     /// Collector of what `nanvixd` writes to its standard error stream.
     stderr: StderrCollector,
+    /// Performance counters of the `nanvixd` process.
+    counters: Recorder,
 }
 
 impl VfsBenchVm {
     /// Boots the guest `program` on a fresh `nanvixd` process that serves `ramfs` and runs in
-    /// `working_directory`, and waits for the guest to report that it is ready.
+    /// `working_directory`, and waits for the guest to report that it is ready. The `counters`
+    /// count that process.
     async fn boot(
         nanvixd_bin: &Path,
         ramfs: &Path,
         program: &str,
         working_directory: &Path,
+        mut counters: Recorder,
     ) -> Result<Self> {
-        let mut child: Child = Command::new(nanvixd_bin)
+        let mut command: Command = Command::new(nanvixd_bin);
+        command
             .arg(::nanvixd::args::Args::OPT_RAMFS_FILENAME)
             .arg(ramfs)
             .arg(::nanvixd::args::Args::OPT_SEPARATOR)
@@ -397,8 +406,8 @@ impl VfsBenchVm {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .current_dir(working_directory)
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        let mut child: Child = counters.spawn(&mut command)?;
 
         let stdin: ChildStdin = child
             .stdin
@@ -418,6 +427,7 @@ impl VfsBenchVm {
             stdin,
             stdout,
             stderr: StderrCollector::spawn(stderr),
+            counters,
         };
         if let Err(error) = vm.wait_until_ready().await {
             vm.abort().await;
@@ -425,6 +435,11 @@ impl VfsBenchVm {
         }
 
         Ok(vm)
+    }
+
+    /// Takes the performance counters of the `nanvixd` process, once the measurements are done.
+    fn take_counters(&mut self) -> Recorder {
+        mem::replace(&mut self.counters, Recorder::new(None))
     }
 
     /// Waits for the guest to report that it is ready to serve requests.
@@ -480,6 +495,16 @@ impl VfsBenchVm {
         Ok(elapsed.as_micros())
     }
 
+    /// Runs one operation on the guest, as [`VfsBenchVm::run_op()`] does, and records the
+    /// performance counters of the request.
+    async fn run_counted_op(&mut self, op: VfsOp, path: &str) -> Result<u128> {
+        self.counters.start();
+        let latency: u128 = self.run_op(op, path).await?;
+        self.counters.stop();
+
+        Ok(latency)
+    }
+
     /// Checks that `vfsd` mounted the image with the requested mode.
     ///
     /// Runs a write operation, which must succeed on a writable mount and be rejected as
@@ -520,6 +545,7 @@ impl VfsBenchVm {
             stdin,
             mut stdout,
             stderr,
+            ..
         } = self;
 
         drop(stdin);
@@ -591,9 +617,10 @@ impl Benchmark {
     ///
     /// Each phase measures all applicable VFS operations via paired decomposition and prints a
     /// percentile latency table. The host controls the mount mode by wrapping the image in a
-    /// multi-image container before booting each nanvixd process.
+    /// multi-image container before booting each nanvixd process. The `recorder` collects the
+    /// performance counters of the `nanvixd` process of each operation per request.
     ///
-    pub async fn run_vfs_bench_standalone(&mut self) -> Result<()> {
+    pub async fn run_vfs_bench_standalone(&mut self, mut recorder: Recorder) -> Result<()> {
         let nanvixd_bin: PathBuf = self.standalone_nanvixd_path();
         let program: String = self.flavour.get_program(&self.binary_directory);
         let ramfs: String = self
@@ -643,11 +670,11 @@ impl Benchmark {
         let mut writable_deltas: Vec<(&str, Vec<u128>)> = self
             .run_vfs_bench_section(
                 false,
-                "VFS (writable):",
                 &manifest,
                 &nanvixd_bin,
                 &ramfs_path,
                 &program,
+                &mut recorder,
             )
             .await?;
         super::print_latency_table("Writable mount", "us", &mut writable_deltas);
@@ -656,14 +683,15 @@ impl Benchmark {
         let mut readonly_deltas: Vec<(&str, Vec<u128>)> = self
             .run_vfs_bench_section(
                 true,
-                "VFS (readonly):",
                 &manifest,
                 &nanvixd_bin,
                 &ramfs_path,
                 &program,
+                &mut recorder,
             )
             .await?;
         super::print_latency_table("Read-only mount", "us", &mut readonly_deltas);
+        recorder.print("nanvixd, per request")?;
 
         Ok(())
     }
@@ -676,12 +704,17 @@ impl Benchmark {
     async fn run_vfs_bench_section(
         &self,
         readonly: bool,
-        progress_label: &str,
         manifest: &FatManifest,
         nanvixd_bin: &Path,
         image: &Path,
         program: &str,
+        recorder: &mut Recorder,
     ) -> Result<Vec<(&'static str, Vec<u128>)>> {
+        let (section, progress_label): (&str, &str) = if readonly {
+            ("read-only", "VFS (readonly):")
+        } else {
+            ("writable", "VFS (writable):")
+        };
         // Wrap the image in a container that makes vfsd mount it in the requested mode. Every VM of
         // the section boots with the same container, which is removed once the section ends.
         let container_dir: TempDir = ::tempfile::tempdir()?;
@@ -712,9 +745,15 @@ impl Benchmark {
         // Measure the NOOP (protocol overhead) first. The first VM of the section also checks the
         // mount mode, which is the same for all the VMs of the section.
         let noop_latencies: Vec<u128> = {
-            let mut vm: VfsBenchVm =
-                VfsBenchVm::boot(nanvixd_bin, &container, program, self.working_directory())
-                    .await?;
+            let mut vm: VfsBenchVm = VfsBenchVm::boot(
+                nanvixd_bin,
+                &container,
+                program,
+                self.working_directory(),
+                recorder.fork(),
+            )
+            .await?;
+            vm.counters.group(format!("{section}, protocol"));
 
             let measured: Result<Vec<u128>> = async {
                 vm.check_mount_mode(readonly).await?;
@@ -730,6 +769,7 @@ impl Benchmark {
             }
             .await;
 
+            recorder.merge(vm.take_counters());
             let (latencies, timings): (Vec<u128>, Option<PhaseTimings>) =
                 vm.finish(measured).await?;
             ramfs_load_samples.extend(ramfs_load_us(timings));
@@ -749,9 +789,15 @@ impl Benchmark {
                 },
             };
 
-            let mut vm: VfsBenchVm =
-                VfsBenchVm::boot(nanvixd_bin, &container, program, self.working_directory())
-                    .await?;
+            let mut vm: VfsBenchVm = VfsBenchVm::boot(
+                nanvixd_bin,
+                &container,
+                program,
+                self.working_directory(),
+                recorder.fork(),
+            )
+            .await?;
+            vm.counters.group(format!("{section}, {label}"));
 
             let measured: Result<Vec<u128>> = Self::measure_paired_iterations(
                 &mut vm,
@@ -764,6 +810,7 @@ impl Benchmark {
             )
             .await;
 
+            recorder.merge(vm.take_counters());
             let (deltas, timings): (Vec<u128>, Option<PhaseTimings>) = vm.finish(measured).await?;
             paired_deltas.push((label, deltas));
             ramfs_load_samples.extend(ramfs_load_us(timings));
@@ -815,7 +862,7 @@ impl Benchmark {
         let mut latencies: Vec<u128> = Vec::with_capacity(count);
         for _ in 0..count {
             let path: &str = Self::pick_path(opcode, manifest, rng);
-            latencies.push(vm.run_op(opcode, path).await?);
+            latencies.push(vm.run_counted_op(opcode, path).await?);
             pb.inc(1);
         }
         Ok(latencies)
@@ -848,11 +895,11 @@ impl Benchmark {
             let (t_min, t_sub): (u128, u128) = if i % 2 == 0 {
                 // Subtrahend first.
                 let t_sub: u128 = vm.run_op(subtrahend, sub_path).await?;
-                let t_min: u128 = vm.run_op(minuend, min_path).await?;
+                let t_min: u128 = vm.run_counted_op(minuend, min_path).await?;
                 (t_min, t_sub)
             } else {
                 // Minuend first.
-                let t_min: u128 = vm.run_op(minuend, min_path).await?;
+                let t_min: u128 = vm.run_counted_op(minuend, min_path).await?;
                 let t_sub: u128 = vm.run_op(subtrahend, sub_path).await?;
                 (t_min, t_sub)
             };
