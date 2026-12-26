@@ -2614,6 +2614,12 @@ pub fn vfs_console_device_push_eof() {
     console_device().lock().push_eof();
 }
 
+/// Makes the shared console device behave as a pipe instead of as a terminal (see
+/// [`LineDiscipline::set_pipe_mode()`]), as for a guest whose host console is not a terminal.
+pub fn vfs_console_device_set_pipe_mode() {
+    console_device().lock().set_pipe_mode();
+}
+
 /// Attempts a non-blocking read from the console line discipline.
 pub fn vfs_console_read(fd: c_int, buf: &mut [u8]) -> Result<ConsoleReadOutcome, TtyError> {
     let terminal: Arc<Mutex<LineDiscipline>> = console_terminal(fd)?;

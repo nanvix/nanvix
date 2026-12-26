@@ -163,6 +163,54 @@ impl PollInputResponse {
     }
 }
 
+/// Mode of the host console, which the host sends VFSD once VFSD subscribes to console input,
+/// before any input notification: whether the console is a terminal, or behaves as a pipe. The
+/// first byte of its payload holds the mode, and the others are zero.
+#[derive(Debug)]
+pub struct ConsoleMode {
+    terminal: bool,
+}
+
+impl ConsoleMode {
+    /// Creates a console mode notification.
+    pub fn new(terminal: bool) -> Self {
+        Self { terminal }
+    }
+
+    /// Deserializes a console mode notification.
+    pub fn from_bytes(bytes: [u8; SystemCallMessage::PAYLOAD_SIZE]) -> Self {
+        Self {
+            terminal: bytes[0] != 0,
+        }
+    }
+
+    /// Returns whether the console is a terminal.
+    pub fn terminal(&self) -> bool {
+        self.terminal
+    }
+
+    fn into_bytes(self) -> [u8; SystemCallMessage::PAYLOAD_SIZE] {
+        let mut bytes: [u8; SystemCallMessage::PAYLOAD_SIZE] = [0; SystemCallMessage::PAYLOAD_SIZE];
+        bytes[0] = u8::from(self.terminal);
+        bytes
+    }
+
+    /// Builds the host-to-VFSD notification of the mode of the console.
+    pub fn build(terminal: bool) -> Message {
+        let message: SystemCallMessage = SystemCallMessage::new(
+            SystemCallMessageKind::ConsoleMode,
+            Self::new(terminal).into_bytes(),
+        );
+        Message::new(
+            MessageSender::KERNEL,
+            MessageReceiver::VFSD,
+            MessageType::Ikc,
+            None,
+            message.into_bytes(),
+        )
+    }
+}
+
 /// Builds VFSD's private console-read retry event.
 pub struct ConsoleReadRetry;
 

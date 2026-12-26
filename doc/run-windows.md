@@ -320,7 +320,8 @@ Clients then create, drive, and tear down User VMs through the REST API (this is
 gateway (`\\.\pipe\nanvix-standalone-gw-<pid>`) rather than the Unix-domain socket used on Linux,
 unless a `NEW` request names host endpoints for it instead: named pipes, which `nanvixd` opens as
 a client, for reading only for `stdin` and for writing only for `stdout` and `stderr`, or files (see
-the [HTTP API reference](run-linux.md#new--spawn-an-application)).
+the [HTTP API reference](run-linux.md#new--spawn-an-application)). As on Linux, `terminal` decides
+whether the console of the guest is a terminal, or behaves as a pipe (the default).
 
 ### Limitations vs. Linux HTTP Mode
 

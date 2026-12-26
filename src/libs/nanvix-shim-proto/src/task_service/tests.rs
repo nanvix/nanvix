@@ -25,6 +25,7 @@ use nanvix_shim_core::{
 use std::{
     sync::{
         atomic::{
+            AtomicBool,
             AtomicUsize,
             Ordering,
         },
@@ -44,17 +45,22 @@ struct GatedRuntime {
     preparing: Notify,
     /// Notified by the test to let `prepare()` complete.
     release: Notify,
+    /// Whether the last task that `prepare()` got has a terminal.
+    terminal: AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl WorkloadRuntime for GatedRuntime {
     async fn prepare(
         &self,
-        _config: &SandboxConfig,
+        config: &SandboxConfig,
         _cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
         self.preparing.notify_one();
         self.release.notified().await;
+        self.terminal.store(config.terminal, Ordering::SeqCst);
+        // A task whose stdout is `fail` fails to prepare, as one whose streams a runtime rejects.
+        anyhow::ensure!(config.stdout.as_os_str() != "fail", "unsupported stdout");
         Ok(())
     }
 
@@ -356,5 +362,113 @@ async fn create_fails_once_terminated() {
             ttrpc::Error::RpcStatus(status) if status.code() == ttrpc::Code::FAILED_PRECONDITION
         ),
         "Create failed with an unexpected error: {error:?}"
+    );
+}
+
+/// `State` reports the standard streams of the task and its terminal, as `Create` names them, as
+/// containerd expects, and only for that task, until `Delete` cleans up after it: neither for
+/// another task, nor for an exec process. A `Create` that fails, in the runtime or as the shim
+/// already has a task, changes none of them.
+#[tokio::test]
+async fn state_reports_stdio_of_create() {
+    let runtime: Arc<GatedRuntime> = Arc::new(GatedRuntime::default());
+    let service: NanvixTaskService =
+        NanvixTaskService::new(runtime.clone(), Arc::new(Notify::new()));
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("failed to create a directory");
+
+    // A task whose preparation fails is not reported, and containerd deletes it.
+    let mut failed: api::CreateTaskRequest = create_request(&dir);
+    failed.stdout = "fail".to_string();
+    runtime.release.notify_one();
+    assert!(service
+        .create(&TtrpcContext::default(), failed)
+        .await
+        .is_err());
+    assert_not_found(state(&service, "test", "").await);
+    assert_not_found(state(&service, "", "").await);
+    delete(&service).await;
+
+    let mut request: api::CreateTaskRequest = create_request(&dir);
+    request.stdin = "in".to_string();
+    request.stdout = "out".to_string();
+    // `State` reports what containerd named, even the stderr of a terminal, which goes to stdout.
+    request.stderr = "err".to_string();
+    request.terminal = true;
+    runtime.release.notify_one();
+    service
+        .create(&TtrpcContext::default(), request)
+        .await
+        .expect("Create failed");
+    assert!(runtime.terminal.load(Ordering::SeqCst), "Create did not pass the terminal on");
+    let expected: (String, String, String, bool) =
+        ("in".to_string(), "out".to_string(), "err".to_string(), true);
+    assert_eq!(state_io(&service).await, expected);
+    let bundle: String = state(&service, "test", "")
+        .await
+        .expect("State failed")
+        .bundle;
+    assert_eq!(bundle, dir.path().display().to_string(), "State should report the bundle");
+    assert_not_found(state(&service, "other", "").await);
+    assert_not_found(state(&service, "test", "exec").await);
+
+    // Another `Create`, even with other valid streams, is rejected until `Delete`. Its `prepare()`
+    // would complete at once, so that it would fail the test rather than hang it.
+    let mut again: api::CreateTaskRequest = create_request(&dir);
+    again.stdout = "other".to_string();
+    runtime.release.notify_one();
+    let error: ttrpc::Error = service
+        .create(&TtrpcContext::default(), again)
+        .await
+        .expect_err("a second Create succeeded");
+    assert!(
+        matches!(
+            &error,
+            ttrpc::Error::RpcStatus(status) if status.code() == ttrpc::Code::ALREADY_EXISTS
+        ),
+        "Create failed with an unexpected error: {error:?}"
+    );
+    assert_eq!(state_io(&service).await, expected);
+
+    delete(&service).await;
+    assert_not_found(state(&service, "test", "").await);
+}
+
+/// Deletes the task of `service`.
+async fn delete(service: &NanvixTaskService) {
+    let mut request: api::DeleteRequest = api::DeleteRequest::new();
+    request.id = "test".to_string();
+    service
+        .delete(&TtrpcContext::default(), request)
+        .await
+        .expect("Delete failed");
+}
+
+/// Asks `service` for the state of the task `id`, or of its exec process `exec_id`.
+async fn state(
+    service: &NanvixTaskService,
+    id: &str,
+    exec_id: &str,
+) -> ttrpc::Result<api::StateResponse> {
+    let mut request: api::StateRequest = api::StateRequest::new();
+    request.id = id.to_string();
+    request.exec_id = exec_id.to_string();
+    service.state(&TtrpcContext::default(), request).await
+}
+
+/// Returns the standard streams and the terminal that `State` reports for the task of `service`.
+async fn state_io(service: &NanvixTaskService) -> (String, String, String, bool) {
+    let state: api::StateResponse = state(service, "test", "").await.expect("State failed");
+    (state.stdin, state.stdout, state.stderr, state.terminal)
+}
+
+/// Asserts that a request failed as it named nothing that the shim runs.
+fn assert_not_found<T: std::fmt::Debug>(result: ttrpc::Result<T>) {
+    let error: ttrpc::Error = result.expect_err("the request should name nothing");
+    assert!(
+        matches!(
+            &error,
+            ttrpc::Error::RpcStatus(status) if status.code() == ttrpc::Code::NOT_FOUND
+        ),
+        "the request failed with an unexpected error: {error:?}"
     );
 }

@@ -336,7 +336,7 @@ struct IoHandlerHarness {
     guest_rx: mpsc::Receiver<IkcFrame>,
     output_rx: mpsc::Receiver<Vec<u8>>,
     error_rx: Option<mpsc::Receiver<Vec<u8>>>,
-    _input_tx: mpsc::Sender<Vec<u8>>,
+    input_tx: mpsc::Sender<Vec<u8>>,
     counters: MessageCounters,
     signal_requests: Arc<SignalRequests>,
     host_io: HostIo,
@@ -345,11 +345,17 @@ struct IoHandlerHarness {
 
 impl IoHandlerHarness {
     fn spawn() -> Self {
-        Self::spawn_with_stderr(false)
+        Self::spawn_with(false, true)
     }
 
     /// Spawns an I/O handler that keeps the guest's stderr apart from its stdout, if asked to.
     fn spawn_with_stderr(separate_stderr: bool) -> Self {
+        Self::spawn_with(separate_stderr, true)
+    }
+
+    /// Spawns an I/O handler that keeps the guest's stderr apart from its stdout, if asked to, and
+    /// whose console is a terminal, or a pipe.
+    fn spawn_with(separate_stderr: bool, terminal: bool) -> Self {
         let (guest_tx, vm_stdout_rx): (mpsc::Sender<IkcFrame>, mpsc::Receiver<IkcFrame>) =
             mpsc::channel(CHANNEL_CAPACITY);
         let (vm_stdin_tx, guest_rx): (mpsc::Sender<IkcFrame>, mpsc::Receiver<IkcFrame>) =
@@ -370,6 +376,7 @@ impl IoHandlerHarness {
             output_tx,
             separate_stderr.then_some(error_tx),
             input_rx,
+            terminal,
             counters.clone(),
             NetworkingMode::Disabled,
             HostFilter::default(),
@@ -383,7 +390,7 @@ impl IoHandlerHarness {
             guest_rx,
             output_rx,
             error_rx: separate_stderr.then_some(error_rx),
-            _input_tx: input_tx,
+            input_tx,
             counters,
             signal_requests,
             host_io,
@@ -710,4 +717,47 @@ async fn snapshot_follows_the_network_calls_of_the_guest() {
         .check_snapshot()
         .await
         .expect("a VM whose sockets are closed and whose calls replied can take a snapshot");
+}
+
+/// Returns the system-call message that a frame of the I/O handler carries.
+fn system_call_message(frame: IkcFrame) -> SystemCallMessage {
+    let message: Message = match frame {
+        IkcFrame::Message(message) => Some(message),
+        IkcFrame::Bulk(_) => None,
+    }
+    .expect("expected a message, received a bulk frame");
+    SystemCallMessage::try_from_bytes(message.payload).expect("message should carry a system call")
+}
+
+/// The I/O handler tells vfsd the mode of the console once vfsd subscribes to console input, before
+/// it notifies vfsd of any input, even of input that its console input broker took before the
+/// subscription, of which the broker notifies vfsd at once: the broker sends the mode first.
+#[tokio::test]
+async fn console_subscription_gets_mode_before_input() {
+    let tid: ThreadIdentifier = ThreadIdentifier::from(21);
+    for terminal in [false, true] {
+        let mut harness: IoHandlerHarness = IoHandlerHarness::spawn_with(false, terminal);
+        harness
+            .input_tx
+            .send(b"input".to_vec())
+            .await
+            .expect("I/O handler should take input");
+        // A poll of the status of the input makes the broker take the input.
+        harness
+            .send(guest_request(PollInputRequest::build(tid, 0), tid, 1))
+            .await;
+        let status: SystemCallMessage = system_call_message(harness.recv().await);
+        let status: u8 = PollInputResponse::from_bytes(status.payload).status();
+        assert_eq!(status, PollInputRequest::STATUS_DATA, "the broker should hold the input");
+        harness
+            .send(IkcFrame::Message(PollInputRequest::build_subscription(tid)))
+            .await;
+
+        let mode: SystemCallMessage = system_call_message(harness.recv().await);
+        assert_eq!(mode.kind(), SystemCallMessageKind::ConsoleMode, "terminal={terminal}");
+        assert_eq!(ConsoleMode::from_bytes(mode.payload).terminal(), terminal);
+        let available: SystemCallMessage = system_call_message(harness.recv().await);
+        assert_eq!(available.kind(), SystemCallMessageKind::ConsoleInputAvailable);
+        harness.shutdown().await;
+    }
 }

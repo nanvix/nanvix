@@ -310,8 +310,9 @@ expected_exit_code = 137
 
 # The NEW request names host endpoints for the standard streams of the program instead of the
 # gateway: FIFOs on Linux, named pipes on Windows, which then must carry exactly the expected
-# output and error. The program echoes its input to its standard output, and then reports on its
-# standard error how many bytes it echoed.
+# output and error. The program echoes its input to its standard output, without configuring its
+# console, and then reports on its standard error how many bytes it echoed. Without a terminal (the
+# default of NEW), the console passes the input as it is, as a pipe.
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "http"
@@ -320,6 +321,27 @@ program = "./bin/test-rust-stdio.initrd"
 input = "hello world!\n"
 expected_output = "hello world!\n"
 expected_error = "echoed 13 bytes\n"
+
+# With a terminal, the console also echoes the line as it comes, ending it with CR-LF.
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "http"
+name = "http/stdio-terminal"
+program = "./bin/test-rust-stdio.initrd"
+terminal = true
+input = "hello world!\n"
+expected_output = "hello world!\r\nhello world!\n"
+expected_error = "echoed 13 bytes\n"
+
+# Through the gateway too, the console passes the input as it is by default: a CR stays a CR,
+# which a terminal would turn into a newline (ICRNL).
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "http"
+name = "http/stdio-gateway"
+program = "./bin/test-rust-stdio.initrd"
+input = "hello\rworld!\n"
+expected_output = "hello\rworld!\n"
 
 #===================================================================================================
 # Terminal Executor Tests (Interactive Mode)
@@ -579,10 +601,12 @@ program = "./bin/test-rust-network.initrd"
 extra_nanvixd_args = "-allow-host-networking -allow-ingress loopback"
 expected_output = "ok"
 
+# The test checks the default attributes of a terminal, which NEW asks for.
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "http"
 program = "./bin/test-rust-pipe-dup2.initrd"
+terminal = true
 expected_output = "ok"
 
 # Pipe writes whose payload vfsd never receives (abandoned and dropped requests).

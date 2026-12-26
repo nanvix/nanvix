@@ -473,6 +473,8 @@ pub enum SystemCallMessageKind {
     /// Request that gets, and may first set, the limits of the caller on a resource.
     ResourceLimitRequest = 234,
     ResourceLimitResponse = 235,
+    /// Host notification of the mode of the console (see `poll::input_message::ConsoleMode`).
+    ConsoleMode = 236,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -727,6 +729,7 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == MessageQueueRetry as u16 => Ok(MessageQueueRetry),
             x if x == ResourceLimitRequest as u16 => Ok(ResourceLimitRequest),
             x if x == ResourceLimitResponse as u16 => Ok(ResourceLimitResponse),
+            x if x == ConsoleMode as u16 => Ok(ConsoleMode),
             _ => Err(()),
         }
     }
