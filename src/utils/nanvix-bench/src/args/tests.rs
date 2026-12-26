@@ -137,26 +137,31 @@ fn parse_makes_environment_warnings_fatal_only_with_strict() {
 }
 
 #[test]
-fn parse_accepts_counters_only_for_benchmarks_that_collect_them() {
-    let cases: [(&str, bool); 4] = [
-        ("boot-time", true),
-        ("cold-start", true),
-        ("cold-start-uvm", true),
-        ("warm-start-vmm", false),
+fn parse_accepts_counters_for_every_benchmark() {
+    let benchmarks: [&str; 10] = [
+        "boot-time",
+        "cold-start",
+        "cold-start-uvm",
+        "density",
+        "snapshot-restore",
+        "syscall-bench",
+        "vfs-bench",
+        "warm-start-gateway",
+        "warm-start-vmm",
+        "warm-start-socket",
     ];
 
-    for (benchmark, accepted) in cases {
+    for benchmark in benchmarks {
         let args: Vec<String> = ["nanvix-bench", "-benchmark", benchmark, "-counters"]
             .map(String::from)
             .to_vec();
 
-        match Args::parse(args) {
-            Ok(args) => assert!(accepted && args.counters(), "unexpected success for {benchmark}"),
-            Err(error) => assert!(
-                !accepted && error.to_string().contains("does not accept -counters"),
-                "unexpected error for {benchmark}: {error}"
-            ),
-        }
+        let given: Args = Args::parse(args.clone())
+            .unwrap_or_else(|error| panic!("{benchmark} rejected -counters: {error}"));
+        let omitted: Args = Args::parse(args[..3].to_vec())
+            .unwrap_or_else(|error| panic!("{benchmark} failed to parse: {error}"));
+
+        assert!(given.counters() && !omitted.counters(), "{benchmark} mistook -counters");
     }
 }
 

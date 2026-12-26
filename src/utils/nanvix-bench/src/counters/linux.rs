@@ -28,10 +28,17 @@ use ::std::{
         FromRawFd,
         OwnedFd,
     },
+    thread,
 };
-use ::tokio::process::{
-    Child,
-    Command,
+use ::tokio::{
+    process::{
+        Child,
+        Command,
+    },
+    runtime::{
+        EnterGuard,
+        Handle,
+    },
 };
 
 /// Size of the first version of `struct perf_event_attr` (`PERF_ATTR_SIZE_VER0`), which has every
@@ -243,12 +250,20 @@ pub(super) fn spawn(
     config: &Config,
     command: &mut Command,
 ) -> io::Result<(Child, Result<Counters, String>)> {
-    // The child inherits the counters of the calling thread, which count nothing until it calls
-    // exec(), and thus none of the work of the benchmark. Nothing awaits between their opening
-    // and the spawn, so both happen on the same thread.
-    let counters: Result<Counters, String> = Counters::open(config, true);
-    let child: Child = command.spawn()?;
-    Ok((child, counters))
+    // The child inherits the counters of the thread that spawns it, which count nothing until it
+    // calls exec(), and thus none of the work of the benchmark. Every process that this thread
+    // spawned later would inherit them too, so it is a thread of their own, which exits at once.
+    let runtime: Handle = Handle::try_current().map_err(io::Error::other)?;
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .spawn_scoped(scope, || {
+                let _runtime: EnterGuard = runtime.enter();
+                let counters: Result<Counters, String> = Counters::open(config, true);
+                command.spawn().map(|child| (child, counters))
+            })?
+            .join()
+            .map_err(|_| io::Error::other("the thread that spawns the process panicked"))?
+    })
 }
 
 /// Returns a hint on how to make a counter available, given why it is not.

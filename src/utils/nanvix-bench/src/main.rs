@@ -117,10 +117,15 @@ fn main() -> Result<()> {
         anyhow::bail!(reason);
     }
 
-    // Count this process, which hosts the VMs of boot-time, before it starts other threads, so that
-    // they all inherit its counters.
+    // Count this process, which hosts the VMs of the benchmarks that run no nanvixd, before it
+    // starts other threads, so that they all inherit its counters.
     let mut counters: Recorder = Recorder::new(args.counters().then(Config::probe));
-    if matches!(args.benchmark(), BenchmarkFlavour::BootTime) {
+    if matches!(
+        args.benchmark(),
+        BenchmarkFlavour::BootTime
+            | BenchmarkFlavour::SnapshotRestore
+            | BenchmarkFlavour::WarmStartVMM
+    ) {
         counters.count_current_process();
     }
 
@@ -238,13 +243,15 @@ async fn run(args: Args, counters: Recorder) -> Result<()> {
         BenchmarkFlavour::BootTime => benchmark.run_boot_time(counters).await,
         BenchmarkFlavour::ColdStart => benchmark.run_cold_start_standalone(counters).await,
         BenchmarkFlavour::ColdStartUvm => benchmark.run_cold_start_uvm(counters).await,
-        BenchmarkFlavour::Density => benchmark.run_density(args.vm_count()).await,
-        BenchmarkFlavour::SnapshotRestore => benchmark.run_snapshot_restore().await,
-        BenchmarkFlavour::SyscallBench => benchmark.run_syscall_bench_standalone().await,
-        BenchmarkFlavour::VfsBench => benchmark.run_vfs_bench_standalone().await,
-        BenchmarkFlavour::WarmStartGateway => benchmark.run_warm_start_gateway().await,
-        BenchmarkFlavour::WarmStartVMM => benchmark.run_warm_start_vmm().await,
-        BenchmarkFlavour::WarmStartSocket => benchmark.run_warm_start_socket_standalone().await,
+        BenchmarkFlavour::Density => benchmark.run_density(args.vm_count(), counters).await,
+        BenchmarkFlavour::SnapshotRestore => benchmark.run_snapshot_restore(counters).await,
+        BenchmarkFlavour::SyscallBench => benchmark.run_syscall_bench_standalone(counters).await,
+        BenchmarkFlavour::VfsBench => benchmark.run_vfs_bench_standalone(counters).await,
+        BenchmarkFlavour::WarmStartGateway => benchmark.run_warm_start_gateway(counters).await,
+        BenchmarkFlavour::WarmStartVMM => benchmark.run_warm_start_vmm(counters).await,
+        BenchmarkFlavour::WarmStartSocket => {
+            benchmark.run_warm_start_socket_standalone(counters).await
+        },
     };
 
     result.map_err(|error| {

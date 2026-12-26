@@ -16,7 +16,10 @@ use super::{
     CLEANUP_SLEEP_DURATION,
     WARMUP_SLEEP_DURATION,
 };
-use crate::benchmark::Benchmark;
+use crate::{
+    benchmark::Benchmark,
+    counters::Recorder,
+};
 use ::anyhow::Result;
 use ::indicatif::{
     ProgressBar,
@@ -134,8 +137,9 @@ impl Benchmark {
     /// (or will shortly be) bound to [`GUEST_ECHO_PORT`] on loopback.
     ///
     /// The caller is responsible for booting and tearing down the VM. Round-trip latency is
-    /// measured entirely over the real standalone `networkd` path.
-    pub(crate) async fn run_socket_echo_client(&self) -> Result<()> {
+    /// measured entirely over the real standalone `networkd` path, and the `recorder` collects the
+    /// performance counters of the VM per round trip.
+    pub(crate) async fn run_socket_echo_client(&self, recorder: &mut Recorder) -> Result<()> {
         let payloads: Vec<(String, Vec<u8>)> = socket_payloads(self.payload_size_override)?;
 
         let total_iterations: u64 = u64::try_from(
@@ -170,11 +174,14 @@ impl Benchmark {
             echo_round_trip(&mut stream, payload, &mut buffer).await?;
             sleep(Duration::from_millis(WARMUP_SLEEP_DURATION)).await;
 
+            recorder.group(label.clone());
             let mut samples: Vec<u128> = Vec::with_capacity(self.iterations);
             for _ in 0..self.iterations {
+                recorder.start();
                 let start: Instant = Instant::now();
                 echo_round_trip(&mut stream, payload, &mut buffer).await?;
                 samples.push(start.elapsed().as_micros());
+                recorder.stop();
 
                 sleep(Duration::from_millis(CLEANUP_SLEEP_DURATION)).await;
                 pb.inc(1);
@@ -202,6 +209,7 @@ impl Benchmark {
                 warn!("No latencies recorded for {label}");
             }
         }
+        recorder.print("nanvixd, per round trip")?;
 
         Ok(())
     }

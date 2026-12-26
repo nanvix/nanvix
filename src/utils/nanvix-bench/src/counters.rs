@@ -68,19 +68,26 @@ struct Statistics {
     ipc: Vec<f64>,
     /// Reason of the first failure to open or read the counters.
     failure: Option<String>,
+    /// Whether an iteration recorded counts, even if none of them is valid.
+    recorded: bool,
 }
 
 /// Collects the counters of the processes that host the User VMs of a benchmark, iteration by
-/// iteration, and prints their statistics. Without a configuration, it collects nothing.
+/// iteration, in groups (e.g., one per payload size), and prints their statistics. Without a
+/// configuration, it collects nothing.
 pub struct Recorder {
     /// Counters to collect, if any.
     config: Option<Config>,
+    /// Names of the supported counters, in the order in which they are read.
+    names: Vec<&'static str>,
     /// Open counters of the counted processes.
     counters: Option<platform::Counters>,
     /// Values of the counters at the start of the current iteration.
     start: Option<Result<Vec<Value>, String>>,
-    /// Samples of the counters.
-    statistics: Statistics,
+    /// Label and samples of each group, in the order in which the groups started.
+    groups: Vec<(String, Statistics)>,
+    /// Index of the group of the next samples.
+    current: usize,
 }
 
 impl Value {
@@ -128,6 +135,7 @@ impl Statistics {
 
     /// Records the counts of an iteration, and its IPC if it counted cycles and instructions.
     fn record(&mut self, counts: &[Option<u64>]) {
+        self.recorded = true;
         for (samples, count) in self.samples.iter_mut().zip(counts) {
             samples.extend(*count);
         }
@@ -145,6 +153,23 @@ impl Statistics {
     /// Records a failure to open or read the counters, of which the iteration gets no sample.
     fn fail(&mut self, reason: String) {
         self.failure.get_or_insert(reason);
+    }
+
+    /// Adds the samples and the first failure of other statistics of the same counters.
+    fn absorb(&mut self, other: Self) {
+        for (samples, other) in self.samples.iter_mut().zip(other.samples) {
+            samples.extend(other);
+        }
+        self.ipc.extend(other.ipc);
+        self.recorded |= other.recorded;
+        if let Some(failure) = other.failure {
+            self.fail(failure);
+        }
+    }
+
+    /// Checks whether there is nothing to print: no iteration recorded counts, and none failed.
+    fn is_empty(&self) -> bool {
+        !self.recorded && self.failure.is_none()
     }
 
     /// Prints the number of samples and the p50, p95, and p99 of each counter, and of the IPC.
@@ -175,25 +200,64 @@ impl Recorder {
     /// Creates a recorder of the counters of `config`, or one that collects nothing, which is also
     /// the case if the host supports none of them.
     pub fn new(config: Option<Config>) -> Self {
-        // The supported counters, in the order in which they are read.
         let names: Vec<&'static str> = config
             .iter()
             .flat_map(|config| &config.statuses)
             .filter_map(|Status(name, result)| result.is_ok().then_some(*name))
             .collect();
+        Self::with_names(config, names)
+    }
+
+    /// Creates a recorder of the counters `names` of `config`, without samples.
+    fn with_names(config: Option<Config>, names: Vec<&'static str>) -> Self {
         Self {
+            groups: vec![(String::new(), Statistics::new(names.clone()))],
+            current: 0,
+            names,
             config,
             counters: None,
             start: None,
-            statistics: Statistics::new(names),
         }
+    }
+
+    /// Returns a recorder of the same counters, without samples, for a task that spawns a process
+    /// of its own. [`Recorder::merge()`] then adds its samples to this recorder.
+    pub fn fork(&self) -> Self {
+        Self::with_names(self.config.clone(), self.names.clone())
+    }
+
+    /// Adds the samples of a fork (see [`Recorder::fork()`]) to this recorder, group by group.
+    pub fn merge(&mut self, fork: Self) {
+        let current: usize = self.current;
+        for (label, statistics) in fork.groups {
+            self.group(label);
+            self.statistics().absorb(statistics);
+        }
+        self.current = current;
+    }
+
+    /// Makes the next samples part of the group `label` (e.g., a payload size), which starts if it
+    /// is new. Each group gets a table of its own.
+    pub fn group(&mut self, label: impl Into<String>) {
+        let label: String = label.into();
+        self.current = match self.groups.iter().position(|(group, _)| *group == label) {
+            Some(index) => index,
+            None => {
+                self.groups
+                    .push((label, Statistics::new(self.names.clone())));
+                self.groups.len() - 1
+            },
+        };
+    }
+
+    /// Returns the statistics of the current group.
+    fn statistics(&mut self) -> &mut Statistics {
+        &mut self.groups[self.current].1
     }
 
     /// Returns the configuration of the counters, if the host supports any.
     fn supported(&self) -> Option<&Config> {
-        self.config
-            .as_ref()
-            .filter(|_| !self.statistics.names.is_empty())
+        self.config.as_ref().filter(|_| !self.names.is_empty())
     }
 
     /// Prints whether the host supports each counter, with a hint below each unavailable one.
@@ -223,7 +287,9 @@ impl Recorder {
         if let Some(config) = self.supported() {
             let counters: Result<platform::Counters, String> =
                 platform::Counters::current_process(&config.platform);
-            self.counters = counters.map_err(|reason| self.statistics.fail(reason)).ok();
+            self.counters = counters
+                .map_err(|reason| self.statistics().fail(reason))
+                .ok();
         }
     }
 
@@ -237,7 +303,9 @@ impl Recorder {
         };
         let (child, counters): (Child, Result<platform::Counters, String>) =
             platform::spawn(&config.platform, command)?;
-        self.counters = counters.map_err(|reason| self.statistics.fail(reason)).ok();
+        self.counters = counters
+            .map_err(|reason| self.statistics().fail(reason))
+            .ok();
         Ok(child)
     }
 
@@ -263,18 +331,35 @@ impl Recorder {
                 .collect())
         });
         match counts {
-            Ok(counts) => self.statistics.record(&counts),
-            Err(reason) => self.statistics.fail(reason),
+            Ok(counts) => self.statistics().record(&counts),
+            Err(reason) => self.statistics().fail(reason),
         }
     }
 
-    /// Prints the statistics of the counters of `scope` to stderr, unless it collects nothing.
+    /// Prints the statistics of each group to stderr, titled with `scope` and the label of the
+    /// group, unless it collects nothing.
     pub fn print(&mut self, scope: &str) -> io::Result<()> {
         let Some(config) = self.supported() else {
             return Ok(());
         };
-        let title: String = format!("{scope} ({})", config.mode);
-        self.statistics.print(&mut io::stderr(), &title)
+        let mode: &'static str = config.mode;
+        self.write(&mut io::stderr(), scope, mode)
+    }
+
+    /// Prints the statistics of each group that has samples or a failure.
+    fn write(&mut self, out: &mut dyn Write, scope: &str, mode: &str) -> io::Result<()> {
+        for (label, statistics) in &mut self.groups {
+            if statistics.is_empty() {
+                continue;
+            }
+            let title: String = if label.is_empty() {
+                format!("{scope} ({mode})")
+            } else {
+                format!("{scope}, {label} ({mode})")
+            };
+            statistics.print(out, &title)?;
+        }
+        Ok(())
     }
 }
 

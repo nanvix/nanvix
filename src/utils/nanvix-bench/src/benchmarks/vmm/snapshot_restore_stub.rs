@@ -10,11 +10,14 @@
 //! stub keeps the other benchmarks usable and surfaces a runtime error if someone invokes
 //! `snapshot-restore` without the required feature.
 
-use crate::benchmark::Benchmark;
+use crate::{
+    benchmark::Benchmark,
+    counters::Recorder,
+};
 use ::anyhow::Result;
 
 impl Benchmark {
-    pub async fn run_snapshot_restore(&mut self) -> Result<()> {
+    pub async fn run_snapshot_restore(&mut self, _recorder: Recorder) -> Result<()> {
         anyhow::bail!(
             "the snapshot-restore benchmark requires the `profile-time` feature to be enabled at \
              compile time"

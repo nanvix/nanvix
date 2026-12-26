@@ -86,8 +86,7 @@ Options:
              guest programs, and nanvixd (default: the directory of this program if it holds \
              {kernel}, or else the bin directory of the checkout in which it was built).
   {counters}                          Collect performance counters of the processes that host the \
-             user VMs, and print their statistics to stderr (boot-time, cold-start, and \
-             cold-start-uvm only).
+             user VMs, and print their statistics to stderr.
   {hwloc} <hwloc.json>                Hardware locality configuration file for CPU \
              affinity/topology.
   {iterations} <num>                  Number of iterations to run (default: 100).
@@ -267,22 +266,6 @@ Examples:
                     return Err(anyhow::anyhow!(
                         "{benchmark} benchmark does not accept {}",
                         Self::OPT_VMS,
-                    ));
-                }
-
-                // Reject -counters for the benchmarks that do not collect them.
-                if counters
-                    && !matches!(
-                        benchmark,
-                        BenchmarkFlavour::BootTime
-                            | BenchmarkFlavour::ColdStart
-                            | BenchmarkFlavour::ColdStartUvm
-                    )
-                {
-                    Self::usage(args[0].as_str());
-                    return Err(anyhow::anyhow!(
-                        "{benchmark} benchmark does not accept {}",
-                        Self::OPT_COUNTERS,
                     ));
                 }
 

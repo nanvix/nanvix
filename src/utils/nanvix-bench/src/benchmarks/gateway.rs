@@ -535,8 +535,9 @@ impl Benchmark {
         combine_results(run_result, shutdown_result)
     }
 
-    /// Runs steady-state round-trip measurements through the standalone gateway.
-    pub async fn run_warm_start_gateway(&mut self) -> Result<()> {
+    /// Runs steady-state round-trip measurements through the standalone gateway. The `recorder`
+    /// collects the performance counters of the daemon per round trip.
+    pub async fn run_warm_start_gateway(&mut self, mut recorder: Recorder) -> Result<()> {
         let payloads: Vec<(String, Vec<u8>)> = gateway_payloads(self.payload_size_override)?;
         let total_iterations: u64 = u64::try_from(
             self.iterations
@@ -554,8 +555,7 @@ impl Benchmark {
         );
         progress.set_message("Benchmark progress:");
 
-        let mut nanvixd: NanvixdSession =
-            NanvixdSession::spawn(self, &mut Recorder::new(None)).await?;
+        let mut nanvixd: NanvixdSession = NanvixdSession::spawn(self, &mut recorder).await?;
         let run_result: Result<()> = async {
             let mut session: GatewaySession = nanvixd.spawn_vm(self).await?;
             let measurement_result: Result<()> = async {
@@ -564,11 +564,14 @@ impl Benchmark {
                     session.round_trip(payload).await?;
                     sleep(Duration::from_millis(WARMUP_SLEEP_DURATION)).await;
 
+                    recorder.group(label.clone());
                     let mut samples: Vec<u128> = Vec::with_capacity(self.iterations);
                     for _ in 0..self.iterations {
+                        recorder.start();
                         let start: Instant = Instant::now();
                         session.round_trip(payload).await?;
                         samples.push(start.elapsed().as_micros());
+                        recorder.stop();
 
                         sleep(Duration::from_millis(CLEANUP_SLEEP_DURATION)).await;
                         progress.inc(1);
@@ -590,6 +593,7 @@ impl Benchmark {
                         warn!("no latencies recorded for {label}");
                     }
                 }
+                recorder.print("the persistent nanvixd, per round trip")?;
 
                 Ok(())
             }
