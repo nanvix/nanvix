@@ -108,9 +108,10 @@ When the containerd shim (`containerd-shim-nanvix-v1`) receives an OCI bundle:
 5. Shim launches nanvixd in HTTP mode and spawns the application via the NEW API.
 ```
 
-On Windows, containerd cannot unpack a Nanvix image into a directory that the shim can read, and
-the shim rejects the rootfs mounts that it passes instead. There, you unpack the image yourself and
-run the task from an OCI runtime spec whose `root.path` names it, with `ctr run --config` (see
+On Windows, containerd unpacks a Nanvix image for the shim with its `windows-lcow` snapshotter, into
+an ext4 file system per layer, from which the shim extracts the initrd binary and the ramfs
+directory as overlayfs would stack the layers; or you unpack the image yourself, and run the task
+from an OCI runtime spec whose `root.path` names it (see
 [Running Containers](run-windows.md#running-containers)).
 
 ## Layer Deduplication
@@ -138,3 +139,8 @@ Pulling `my-python-app:v2` on a machine that already has `v1` downloads only Lay
 | `com.nanvix.initrd.args` | No       | Arguments passed to the application (space-separated)         |
 | `com.nanvix.initrd.env`  | No       | Environment variables (`"KEY1=val1 KEY2=val2"`)               |
 | `com.nanvix.version`     | No       | Nanvix version compatibility hint                             |
+
+The shim reads these keys from the annotations of the OCI runtime spec of a task. A spec without
+`com.nanvix.*` annotations, such as the one that `ctr run` writes on Windows, gets them from the
+environment of its process instead (`com.nanvix.initrd.path=/initrd/app.elf`), which
+`ctr run --env` and the `ENV` instruction of the image set.

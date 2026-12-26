@@ -167,8 +167,8 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
         // overlayfs combining all image layers). Both the resolved path and the
         // Mount instructions are forwarded through SandboxConfig so the standalone runtime can
         // mount the overlayfs and pass initrd and ramfs files to the user VM. On Windows, the
-        // standalone runtime rejects any mount: a task runs there from an unpacked image that
-        // `root.path` names, without mounts (`ctr run --config`).
+        // standalone runtime extracts these files from the image layers of the `lcow-layer` mount
+        // of the `windows-lcow` snapshotter, and rejects any other mount.
         let rootfs_path: std::path::PathBuf = {
             let root_path: std::path::PathBuf = match spec.root().as_ref() {
                 Some(root) => root.path().clone(),

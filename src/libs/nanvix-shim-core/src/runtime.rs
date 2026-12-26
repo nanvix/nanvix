@@ -42,8 +42,9 @@ pub struct SandboxConfig {
     ///
     /// On Linux, this is typically an overlayfs mount combining all OCI image layers. The runtime
     /// mounts these to make rootfs contents accessible. Each entry contains
-    /// `(mount_type, source, options)`. On Windows, the runtime rejects any mount: a task runs
-    /// there from an unpacked image that `rootfs_path` names, without mounts (`ctr run --config`).
+    /// `(mount_type, source, options)`. On Windows, the runtime takes only the `lcow-layer` mount
+    /// of the `windows-lcow` snapshotter, from whose image layers it extracts the files of the
+    /// task, or no mount, for a rootfs that `rootfs_path` names (`ctr run --config`).
     pub rootfs_mounts: Vec<(String, String, Vec<String>)>,
 }
 

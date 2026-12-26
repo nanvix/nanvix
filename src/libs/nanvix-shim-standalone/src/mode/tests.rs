@@ -5,6 +5,7 @@ use super::{
     binary_directory,
     delivered_signal,
     exit_request,
+    extract_lcow_rootfs,
     http_request,
     kill_exit_status,
     new_request_body,
@@ -681,9 +682,9 @@ async fn cancelled_prepare_leaves_nothing_after_cleanup() {
     }
 }
 
-/// On Windows, where the shim cannot read the rootfs mounts of containerd, `prepare()` fails when
-/// containerd gives it mounts, before it starts nanvixd. The error names the type of the mount and
-/// the way to run a task without mounts.
+/// On Windows, `prepare()` fails when containerd gives it a rootfs mount other than the
+/// `lcow-layer` mount of the `windows-lcow` snapshotter, before it starts nanvixd. The error names
+/// the type of the mount and the ways to run a task.
 #[cfg(windows)]
 #[tokio::test]
 async fn prepare_rejects_rootfs_mounts() {
@@ -704,10 +705,10 @@ async fn prepare_rejects_rootfs_mounts() {
         stdin: PathBuf::new(),
         stdout: PathBuf::new(),
         stderr: PathBuf::new(),
-        // The mount of the windows-lcow snapshotter: the scratch snapshot of the container, on its
-        // image layers.
+        // The mount of the default snapshotter (windows): the scratch snapshot of the container, on
+        // its image layers.
         rootfs_mounts: vec![(
-            "lcow-layer".to_string(),
+            "windows-layer".to_string(),
             r"C:\containerd\snapshots\2".to_string(),
             vec![
                 "rw".to_string(),
@@ -723,8 +724,98 @@ async fn prepare_rejects_rootfs_mounts() {
         .expect_err("prepare() succeeded");
     let message: String = error.to_string();
     assert!(message.contains("not supported on Windows"), "unexpected error: {error:#}");
-    assert!(message.contains("(type: \"lcow-layer\")"), "no mount type: {error:#}");
+    assert!(message.contains("(type: \"windows-layer\")"), "no mount type: {error:#}");
+    assert!(message.contains("windows-lcow snapshotter"), "no supported way: {error:#}");
     assert!(message.contains("root.path"), "no supported way: {error:#}");
     assert!(message.contains("ctr run --config"), "no supported way: {error:#}");
     assert!(runtime.daemon.lock().await.is_none(), "prepare() started nanvixd");
+}
+
+/// Returns the configuration of an image that runs `initrd_path` with the ramfs directory
+/// `ramfs_root`.
+fn image_config(initrd_path: &str, ramfs_root: Option<&str>) -> NanvixImageConfig {
+    NanvixImageConfig {
+        initrd_path: initrd_path.to_string(),
+        initrd_args: Vec::new(),
+        initrd_env: Vec::new(),
+        ramfs_root: ramfs_root.map(String::from),
+        arch: "x86".to_string(),
+        version: None,
+    }
+}
+
+/// On Windows, `prepare()` extracts the initrd and the ramfs directory of the task from the image
+/// layers that an `lcow-layer` mount names, to a directory of the bundle that `cleanup()` removes,
+/// even if `prepare()` fails afterwards, as it does here, without mkramfs.
+#[cfg(windows)]
+#[tokio::test]
+async fn prepare_extracts_lcow_rootfs_until_cleanup() {
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("failed to create a directory");
+    let config: NanvixRuntimeConfig = NanvixRuntimeConfig {
+        kernel_path: dir.path().join("nanvixd.exe"),
+        mkramfs_path: dir.path().join("mkramfs.exe"),
+        temp_dir: dir.path().to_path_buf(),
+        extra_args: Vec::new(),
+    };
+    let sandbox: SandboxConfig = SandboxConfig {
+        id: "test".to_string(),
+        bundle_path: dir.path().to_path_buf(),
+        rootfs_path: PathBuf::new(),
+        image_config: image_config("/initrd/app.elf", Some("/ramfs/lib")),
+        runtime_config: config.clone(),
+        stdin: PathBuf::new(),
+        stdout: PathBuf::new(),
+        stderr: PathBuf::new(),
+        rootfs_mounts: vec![(
+            "lcow-layer".to_string(),
+            dir.path().join("scratch").display().to_string(),
+            crate::lcow::tests::options(&["layer2", "layer1", "layer0"]),
+        )],
+    };
+    let runtime: StandaloneRuntime = StandaloneRuntime::new("test".to_string(), config);
+
+    runtime
+        .prepare(&sandbox, &CancellationToken::new())
+        .await
+        .expect_err("prepare() succeeded without mkramfs");
+    let rootfs: PathBuf = dir.path().join("lcow-rootfs");
+    let initrd: Vec<u8> = std::fs::read(rootfs.join(r"initrd\initrd\app.elf")).expect("no initrd");
+    assert_eq!(initrd, b"app v1");
+    assert!(rootfs.join(r"ramfs\ramfs\lib\libc.so").is_file(), "no ramfs directory");
+    runtime.cleanup().await.expect("cleanup() failed");
+    assert!(!rootfs.exists(), "cleanup() left the extracted rootfs");
+}
+
+/// The rootfs that a task extracts from an `lcow-layer` mount replaces the files left in its
+/// directory, and keeps the initrd binary apart from the ramfs directory, even one that holds it:
+/// an initrd path that differs from a ramfs path only in case is not found, as in the image, on
+/// case-insensitive file systems too. Image paths that lead out of the directory are rejected.
+#[test]
+fn extract_lcow_rootfs_replaces_stale_files() {
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("failed to create a directory");
+    let rootfs: PathBuf = dir.path().join("lcow-rootfs");
+    std::fs::create_dir_all(rootfs.join("stale")).expect("failed to create a directory");
+    let image: NanvixImageConfig = image_config("/ramfs/data/new.txt", Some("/ramfs/data"));
+    let options: Vec<String> = crate::lcow::tests::options(&["layer2", "layer1", "layer0"]);
+
+    let (initrd_rootfs, ramfs_rootfs): (PathBuf, PathBuf) =
+        extract_lcow_rootfs("scratch", &options, &image, &rootfs).expect("failed to extract");
+    let initrd: Vec<u8> =
+        std::fs::read(initrd_rootfs.join("ramfs/data/new.txt")).expect("no initrd");
+    assert_eq!(initrd, b"new");
+    assert!(ramfs_rootfs.join("ramfs/data/new.txt").is_file(), "no ramfs directory");
+    assert!(!rootfs.join("stale").exists(), "the files of the previous task are left");
+    let image: NanvixImageConfig = image_config("/RAMFS/data/new.txt", Some("/ramfs/data"));
+    let error: anyhow::Error = extract_lcow_rootfs("scratch", &options, &image, &rootfs)
+        .expect_err("extracted an initrd binary that is not in the image");
+    assert!(error.to_string().contains("not found in the image"), "unexpected error: {error:#}");
+    for (initrd, ramfs) in [
+        ("/ramfs/../app.elf", Some("/ramfs")),
+        ("/app.elf", Some("/x/../y")),
+    ] {
+        let image: NanvixImageConfig = image_config(initrd, ramfs);
+        let error: anyhow::Error = extract_lcow_rootfs("scratch", &options, &image, &rootfs)
+            .expect_err("extracted a path out of the rootfs");
+        assert!(error.to_string().contains("invalid path"), "unexpected error: {error:#}");
+    }
 }

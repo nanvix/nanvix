@@ -37,6 +37,7 @@
 
 use std::{
     path::{
+        Component,
         Path,
         PathBuf,
     },
@@ -54,6 +55,7 @@ use tokio::sync::{
     Mutex,
 };
 
+use nanvix_oci::NanvixImageConfig;
 use nanvix_shim_core::{
     config::NanvixRuntimeConfig,
     runtime::{
@@ -64,7 +66,13 @@ use nanvix_shim_core::{
     state::WorkloadState,
 };
 
-use crate::process::NanvixProcess;
+use crate::{
+    lcow::{
+        self,
+        Layers,
+    },
+    process::NanvixProcess,
+};
 
 //==================================================================================================
 // Constants
@@ -96,6 +104,9 @@ const SERVER_READY_TIMEOUT_SECS: u64 = 30;
 /// whose exit status it cannot determine (`UnknownExitStatus`).
 const UNKNOWN_EXIT_STATUS: u32 = 255;
 
+/// Directory of the bundle of a task, which no other task shares, for its files from `lcow-layer`.
+const LCOW_ROOTFS: &str = "lcow-rootfs";
+
 //==================================================================================================
 // Types
 //==================================================================================================
@@ -121,6 +132,8 @@ pub struct StandaloneRuntime {
     /// The user_vm_id returned by nanvixd's NEW response.
     user_vm_id: Mutex<Option<u64>>,
     ramfs_image: Mutex<Option<PathBuf>>,
+    /// Directory to which `prepare()` extracts the files of the task from an `lcow-layer` mount.
+    rootfs_directory: Mutex<Option<PathBuf>>,
     exit_result: tokio::sync::watch::Sender<ExitState>,
     exit_rx: Mutex<tokio::sync::watch::Receiver<ExitState>>,
 }
@@ -213,6 +226,7 @@ impl StandaloneRuntime {
             http_addr: Mutex::new(None),
             user_vm_id: Mutex::new(None),
             ramfs_image: Mutex::new(None),
+            rootfs_directory: Mutex::new(None),
             exit_result: exit_tx,
             exit_rx: Mutex::new(exit_rx),
         }
@@ -241,6 +255,26 @@ impl StandaloneRuntime {
         }
 
         Ok(())
+    }
+
+    /// Extracts the initrd binary and the ramfs directory of the task from the `lcow-layer` mount
+    /// of containerd on Windows (see [`crate::lcow`]) to a directory of its bundle, which
+    /// `cleanup()` removes, and returns the directories in which they are (see
+    /// [`extract_lcow_rootfs()`]). It runs in place, as nothing may write there once `prepare()`
+    /// returns or is dropped. Fails for any other mount.
+    async fn extract_rootfs(&self, config: &SandboxConfig) -> anyhow::Result<(PathBuf, PathBuf)> {
+        let [(mount_type, source, options)] = config.rootfs_mounts.as_slice() else {
+            return Err(unsupported_rootfs_mounts(&config.rootfs_mounts));
+        };
+        if mount_type != lcow::MOUNT_TYPE {
+            return Err(unsupported_rootfs_mounts(&config.rootfs_mounts));
+        }
+
+        let directory: PathBuf = config.bundle_path.join(LCOW_ROOTFS);
+        log::info!("[{}] extracting the rootfs to {:?}", self.id, directory);
+        // Record the directory before extracting to it, so that cleanup() removes it in any case.
+        *self.rootfs_directory.lock().await = Some(directory.clone());
+        extract_lcow_rootfs(source, options, &config.image_config, &directory)
     }
 
     /// Send an HTTP POST request to nanvixd and return the body of its reply.
@@ -330,11 +364,13 @@ impl WorkloadRuntime for StandaloneRuntime {
     ) -> anyhow::Result<()> {
         log::info!("[{}] preparing standalone sandbox", self.id);
 
-        // 0. Mount rootfs if containerd provided mount instructions.
-        if !config.rootfs_mounts.is_empty() {
-            if cfg!(windows) {
-                return Err(unsupported_rootfs_mounts(&config.rootfs_mounts));
-            }
+        // 0. Mount rootfs if containerd provided mount instructions. Nothing on Windows mounts the
+        // image layers that an lcow-layer mount names: extract the files of the task instead.
+        let (mut initrd_rootfs, mut ramfs_rootfs): (PathBuf, PathBuf) =
+            (config.rootfs_path.clone(), config.rootfs_path.clone());
+        if !config.rootfs_mounts.is_empty() && cfg!(windows) {
+            (initrd_rootfs, ramfs_rootfs) = self.extract_rootfs(config).await?;
+        } else if !config.rootfs_mounts.is_empty() {
             std::fs::create_dir_all(&config.rootfs_path)?;
             for (mount_type, source, options) in &config.rootfs_mounts {
                 log::info!(
@@ -359,13 +395,8 @@ impl WorkloadRuntime for StandaloneRuntime {
         }
 
         // 1. Resolve initrd path against rootfs.
-        let initrd_path: PathBuf = config.rootfs_path.join(
-            config
-                .image_config
-                .initrd_path
-                .strip_prefix('/')
-                .unwrap_or(&config.image_config.initrd_path),
-        );
+        let initrd_path: PathBuf =
+            initrd_rootfs.join(config.image_config.initrd_path.trim_start_matches('/'));
 
         if !initrd_path.exists() {
             anyhow::bail!("initrd binary not found: {:?}", initrd_path);
@@ -374,9 +405,7 @@ impl WorkloadRuntime for StandaloneRuntime {
         // 2. If ramfs_root is set, build the FAT32 image.
         let ramfs_image: Option<PathBuf> =
             if let Some(ref ramfs_root) = config.image_config.ramfs_root {
-                let ramfs_dir: PathBuf = config
-                    .rootfs_path
-                    .join(ramfs_root.strip_prefix('/').unwrap_or(ramfs_root));
+                let ramfs_dir: PathBuf = ramfs_rootfs.join(ramfs_root.trim_start_matches('/'));
 
                 if !ramfs_dir.exists() {
                     anyhow::bail!("ramfs directory not found: {:?}", ramfs_dir);
@@ -662,6 +691,14 @@ impl WorkloadRuntime for StandaloneRuntime {
             }
         }
 
+        // Remove the files that prepare() extracted from an lcow-layer mount.
+        if let Some(path) = self.rootfs_directory.lock().await.take() {
+            if path.exists() {
+                std::fs::remove_dir_all(&path)?;
+                log::info!("[{}] removed extracted rootfs: {:?}", self.id, path);
+            }
+        }
+
         *self.sandbox.lock().await = None;
 
         Ok(())
@@ -837,11 +874,8 @@ fn binary_directory(kernel_path: &Path) -> Option<&Path> {
 }
 
 /// Return the error with which `prepare()` rejects the rootfs `mounts` that containerd passes on
-/// Windows, where the shim cannot read them: the default snapshotter passes a `windows-layer` mount,
-/// which only Windows-format layers back, and the `windows-lcow` one an `lcow-layer` mount, whose
-/// ext4 layers nothing on the host mounts. The error names the type of each mount and the supported
-/// way to run a task, which takes no mounts: an OCI spec whose `root.path` names an unpacked Nanvix
-/// image (`ctr run --config`).
+/// Windows, but for the single `lcow-layer` mount of the `windows-lcow` snapshotter: it names the
+/// type of each mount, and the supported ways to run a task.
 fn unsupported_rootfs_mounts(mounts: &[(String, String, Vec<String>)]) -> anyhow::Error {
     let types: Vec<String> = mounts
         .iter()
@@ -849,11 +883,45 @@ fn unsupported_rootfs_mounts(mounts: &[(String, String, Vec<String>)]) -> anyhow
         .collect();
     let label: &str = if types.len() == 1 { "type" } else { "types" };
     anyhow::anyhow!(
-        "rootfs mounts are not supported on Windows ({label}: {}): run the task from an OCI spec \
-         whose root.path names an unpacked Nanvix image, which needs no mounts (ctr run --config \
+        "rootfs mounts are not supported on Windows ({label}: {}), but for the single {:?} mount \
+         of the windows-lcow snapshotter: run the task with it, or from an OCI spec whose \
+         root.path names an unpacked Nanvix image, which needs no mounts (ctr run --config \
          <spec>; see doc/run-windows.md)",
-        types.join(", ")
+        types.join(", "),
+        lcow::MOUNT_TYPE
     )
+}
+
+/// Extract the initrd binary and the ramfs directory of `image` from the layers of the
+/// `lcow-layer` mount whose source is `source` and whose options are `options` to the `initrd` and
+/// `ramfs` directories of `directory`, which is created anew, at their paths in the image, and
+/// return these directories. Apart, a path of one cannot name a file of the other on a
+/// case-insensitive file system. The paths must stay in these directories once joined to them.
+fn extract_lcow_rootfs(
+    source: &str,
+    options: &[String],
+    image: &NanvixImageConfig,
+    directory: &Path,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
+    for path in std::iter::once(&image.initrd_path).chain(&image.ramfs_root) {
+        let relative: &Path = Path::new(path.trim_start_matches('/'));
+        let valid: bool = relative
+            .components()
+            .all(|name: Component<'_>| matches!(name, Component::Normal(_) | Component::CurDir));
+        anyhow::ensure!(valid, "invalid path in the image: {path}");
+    }
+    if directory.exists() {
+        std::fs::remove_dir_all(directory)?;
+    }
+    let (initrd, ramfs): (PathBuf, PathBuf) = (directory.join("initrd"), directory.join("ramfs"));
+    std::fs::create_dir_all(&initrd)?;
+    std::fs::create_dir(&ramfs)?;
+    let mut layers: Layers = Layers::from_mount(source, options)?;
+    layers.extract(&image.initrd_path, &initrd)?;
+    if let Some(ref ramfs_root) = image.ramfs_root {
+        layers.extract(ramfs_root, &ramfs)?;
+    }
+    Ok((initrd, ramfs))
 }
 
 /// Build the body of the NEW request, which asks nanvixd to spawn `program` with `program_args` in a
