@@ -1136,16 +1136,19 @@ fn epoch_advances_on_rename_and_unlink() {
     });
 }
 
-/// Tests that setting the times of a file advances the epoch.
+/// Tests that setting the times of a file or a directory advances the epoch.
 #[test]
 fn epoch_advances_on_set_times() {
     let fat: FatHandle = FatHandle::new();
     fat.create_new(&test_path("times.txt"), false, true)
         .expect("create should succeed");
-    assert_advances_epoch(&fat, "set_times()", || {
-        fat.set_times(&test_path("times.txt"), Some(EPOCH_TEST_TIME), Some(EPOCH_TEST_TIME))
-            .expect("set_times should succeed");
-    });
+    fat.mkdir(&test_path("dir")).expect("mkdir should succeed");
+    for path in ["times.txt", "dir"] {
+        assert_advances_epoch(&fat, path, || {
+            fat.set_times(&test_path(path), Some(EPOCH_TEST_TIME), Some(EPOCH_TEST_TIME))
+                .expect("set_times should succeed");
+        });
+    }
 }
 
 /// Tests that writing and truncating through a handle advance the epoch, even though they do not go
@@ -1165,6 +1168,27 @@ fn epoch_advances_on_handle_changes() {
     assert_advances_epoch(&fat, "truncate()", || {
         file.truncate().expect("truncate should succeed");
     });
+}
+
+/// Tests that dropping the last handle of a removed file advances the epoch, as it frees the data of
+/// the file, and that dropping another handle does not.
+#[test]
+fn epoch_advances_on_freeing_close() {
+    let fat: FatHandle = FatHandle::new();
+    let mut writer: FatFile<'_> = fat
+        .create_new(&test_path("removed.txt"), false, true)
+        .expect("create should succeed");
+    write_all(&mut writer, b"data");
+    let reader: FatFile<'_> = fat
+        .open(&test_path("removed.txt"), true, false, false, false)
+        .expect("open should succeed");
+    fat.unlink(&test_path("removed.txt"))
+        .expect("unlink should succeed");
+
+    let before: u64 = fat.epoch();
+    drop(writer);
+    assert_eq!(fat.epoch(), before, "a close that frees nothing should not advance the epoch");
+    assert_advances_epoch(&fat, "the last close of a removed file", || drop(reader));
 }
 
 /// Tests that operations that only read the filesystem leave its epoch unchanged.
@@ -1204,11 +1228,9 @@ fn epoch_unchanged_by_reads() {
         file.len().expect("len should succeed");
         file.flush().expect("flush should succeed");
     }
-    // Setting nothing, or setting the times of a directory, which fatfs cannot do, changes nothing.
+    // Setting nothing changes nothing.
     fat.set_times(&test_path("data.txt"), None, None)
         .expect("set_times should succeed");
-    fat.set_times(&test_path("dir"), Some(EPOCH_TEST_TIME), Some(EPOCH_TEST_TIME))
-        .expect("set_times on a directory should succeed");
 
     assert_eq!(fat.epoch(), before, "reads should not advance the epoch");
 }
@@ -1253,4 +1275,72 @@ fn stats_follow_allocations() {
         .expect("unlink should succeed");
     let removed: FatStats = fat.stats().expect("stats should succeed");
     assert_eq!(removed, empty, "unlink should give the clusters back");
+}
+
+// -- node tests --------------------------------------------------------------
+
+/// Tests that the times of a directory are set.
+#[test]
+fn set_times_on_directory() {
+    let fat: FatHandle = FatHandle::new();
+    fat.mkdir(&test_path("dir")).expect("mkdir should succeed");
+    fat.set_times(&test_path("dir"), Some(EPOCH_TEST_TIME), Some(EPOCH_TEST_TIME))
+        .expect("set_times should succeed");
+    let info: FatStat = fat.stat(&test_path("dir")).expect("stat should succeed");
+    let day: i64 = EPOCH_TEST_TIME - EPOCH_TEST_TIME % 86_400;
+    assert_eq!((info.mtime, info.atime), (EPOCH_TEST_TIME, day), "times of the directory");
+}
+
+/// Tests that the number of a file tells it apart from other files, follows it when it is renamed,
+/// and goes with it when it is removed.
+#[test]
+fn file_numbers_identify_files() {
+    let fat: FatHandle = FatHandle::new();
+    let ino = |path: &str| fat.stat(&test_path(path)).expect("stat should succeed").ino;
+    for path in ["a.txt", "b.txt"] {
+        fat.create_new(&test_path(path), false, true)
+            .expect("create should succeed");
+    }
+    let a: u64 = ino("a.txt");
+    assert!(a != ino("b.txt") && a != ino(""), "files should have their own numbers");
+    fat.rename(&test_path("a.txt"), &test_path("c.txt"))
+        .expect("rename should succeed");
+    assert_eq!(ino("c.txt"), a, "a renamed file should keep its number");
+    fat.unlink(&test_path("c.txt"))
+        .expect("unlink should succeed");
+    fat.create_new(&test_path("c.txt"), false, true)
+        .expect("create should succeed");
+    assert_ne!(ino("c.txt"), a, "a new file should get a new number");
+}
+
+/// Tests that the handles of a file share it: they see each other's writes, keep writing the file
+/// when it is renamed, and keep its data when it is removed, until the last of them is dropped.
+#[test]
+fn handles_share_their_file() {
+    let fat: FatHandle = FatHandle::new();
+    fat.mkdir(&test_path("dir")).expect("mkdir should succeed");
+    let free: u32 = fat.stats().expect("stats should succeed").free_clusters;
+    let mut writer: FatFile<'_> = fat
+        .create_new(&test_path("file.txt"), false, true)
+        .expect("create should succeed");
+    let mut reader: FatFile<'_> = fat
+        .open(&test_path("file.txt"), true, false, false, false)
+        .expect("open should succeed");
+    write_all(&mut writer, b"data");
+    assert_eq!(read_to_end(&mut reader), b"data", "the reader should see the write");
+    fat.rename(&test_path("file.txt"), &test_path("dir/moved.txt"))
+        .expect("rename should succeed");
+    write_all(&mut writer, b" more");
+    let info: FatStat = fat
+        .stat(&test_path("dir/moved.txt"))
+        .expect("stat should succeed");
+    assert_eq!(info.size, 9, "the renamed file should be written");
+    fat.unlink(&test_path("dir/moved.txt"))
+        .expect("unlink should succeed");
+    write_all(&mut writer, b"!");
+    assert_eq!(read_to_end(&mut reader), b" more!", "the removed file should keep its data");
+    assert_eq!(fat.stats().expect("stats").free_clusters, free - 1, "data kept");
+    drop(writer);
+    drop(reader);
+    assert_eq!(fat.stats().expect("stats").free_clusters, free, "data freed on the last close");
 }
