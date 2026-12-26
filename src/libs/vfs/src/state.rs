@@ -74,7 +74,6 @@ use ::alloc::{
 use ::fat32::{
     Fat,
     Fat32Error,
-    RawMemoryStorage,
 };
 use ::spin::{
     Mutex,
@@ -575,13 +574,9 @@ where
 /// - `ptr` points to valid, writable memory of at least `size` bytes.
 /// - The memory is not accessed by other code during formatting.
 unsafe fn format_fat_in_memory(ptr: *mut u8, size: usize) -> Result<(), Fat32Error> {
-    // SAFETY: Caller guarantees ptr/size validity.
-    let mut storage: RawMemoryStorage = unsafe { RawMemoryStorage::new(ptr, size)? };
-
-    let options = ::fatfs::FormatVolumeOptions::new();
-    ::fatfs::format_volume(&mut storage, options).map_err(|_| Fat32Error::IoError)?;
-
-    Ok(())
+    // SAFETY: Caller guarantees ptr/size validity, and that nothing else accesses the memory.
+    let image: &mut [u8] = unsafe { core::slice::from_raw_parts_mut(ptr, size) };
+    ::fat32::format_volume(image)
 }
 
 //==================================================================================================

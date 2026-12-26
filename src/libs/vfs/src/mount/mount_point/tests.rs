@@ -6,10 +6,7 @@ use ::alloc::{
     vec,
     vec::Vec,
 };
-use ::fat32::{
-    FatFile,
-    RawMemoryStorage,
-};
+use ::fat32::FatFile;
 
 /// Size of the image that backs the filesystem of a test mount.
 const IMAGE_SIZE: usize = 64 * 1024;
@@ -33,12 +30,10 @@ impl TestMount {
         let mut image: Vec<u8> = vec![0u8; IMAGE_SIZE];
         let ptr: *mut u8 = image.as_mut_ptr();
 
-        let mut storage: RawMemoryStorage =
-            unsafe { RawMemoryStorage::new(ptr, IMAGE_SIZE).expect("valid storage") };
-        ::fatfs::format_volume(&mut storage, ::fatfs::FormatVolumeOptions::new())
+        // SAFETY: The image outlives the call, and nothing else accesses it meanwhile.
+        ::fat32::format_volume(unsafe { core::slice::from_raw_parts_mut(ptr, IMAGE_SIZE) })
             .expect("format should succeed");
         {
-            // Dropping the filesystem flushes it to the image.
             let fat: Fat = unsafe { Fat::from_memory(ptr, IMAGE_SIZE).expect("valid fat") };
             let mut file = fat
                 .create_new(&path("file.txt"), false, true)
@@ -68,10 +63,9 @@ fn path(path: &str) -> FatResolvedPath {
 
 /// Asks the filesystem of a mount for the metadata of a path, without going through the cache.
 fn uncached(mount: &Mount, path: &FatResolvedPath) -> Result<Stat, Fat32Error> {
-    mount
-        .fat()
-        .stat(path)
-        .map(|info| Stat::new(info.size, info.is_dir, info.atime, info.mtime, info.ctime))
+    mount.fat().stat(path).map(|info| {
+        Stat::new(info.size, info.is_dir, info.atime, info.mtime, info.ctime).with_ino(info.ino)
+    })
 }
 
 /// Asserts that a mount answers for each path like its filesystem does.

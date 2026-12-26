@@ -373,15 +373,41 @@ impl Fat {
     /// - [`Fat32Error::NotADirectory`] if a component of the path other than the last is a file.
     pub fn stat(&self, path: &FatResolvedPath) -> Result<FatStat, Fat32Error> {
         let node: NodeIndex = self.tree.lookup(path.as_str())?;
-        let stat: NodeStat = self.tree.stat(node)?;
-        Ok(FatStat {
-            size: stat.size,
-            is_dir: stat.is_dir,
-            atime: stat.accessed,
-            mtime: stat.modified,
-            ctime: stat.created,
-            ino: stat.number,
+        Ok(fat_stat(self.tree.stat(node)?))
+    }
+
+    /// Looks up the node of a file or a directory, which identifies it for as long as it exists.
+    ///
+    /// # Parameters
+    ///
+    /// - `path`: Checked path relative to the FAT root.
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::NotFound`] if path doesn't exist.
+    /// - [`Fat32Error::NotADirectory`] if a component of the path other than the last is a file.
+    pub fn node(&self, path: &FatResolvedPath) -> Result<FatNode, Fat32Error> {
+        let index: NodeIndex = self.tree.lookup(path.as_str())?;
+        Ok(FatNode {
+            index,
+            number: self.tree.stat(index)?.number,
         })
+    }
+
+    /// Gets the metadata of a file or a directory from its node, whatever has become of its path.
+    ///
+    /// # Parameters
+    ///
+    /// - `node`: Node of the file or the directory, see [`Fat::node()`].
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::NotFound`] if the file or the directory no longer exists.
+    pub fn stat_node(&self, node: FatNode) -> Result<FatStat, Fat32Error> {
+        match self.tree.stat(node.index) {
+            Ok(stat) if stat.number == node.number => Ok(fat_stat(stat)),
+            _ => Err(Fat32Error::NotFound),
+        }
     }
 
     /// Returns the canonical spelling of `path`, in which each component that names an entry is
@@ -445,6 +471,7 @@ impl Fat {
                 name: listing.name,
                 is_dir: listing.stat.is_dir,
                 size: listing.stat.size,
+                ino: listing.stat.number,
             })
             .collect())
     }
@@ -680,6 +707,28 @@ pub struct FatDirEntry {
     pub is_dir: bool,
     /// Size in bytes (0 for directories).
     pub size: u64,
+    /// Number of the file, see [`FatStat::ino`].
+    pub ino: u64,
+}
+
+/// Node of a file or a directory, which identifies it for as long as it exists, whatever becomes
+/// of its path.
+///
+/// Returned by [`Fat::node()`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FatNode {
+    /// Index of the node in the tree.
+    index: NodeIndex,
+    /// Number of the node, which tells it apart from a node that takes its index once it is gone.
+    number: u64,
+}
+
+impl FatNode {
+    /// Returns the number of the file or the directory, see [`FatStat::ino`].
+    #[must_use]
+    pub fn number(&self) -> u64 {
+        self.number
+    }
 }
 
 /// Statistics of a FAT filesystem.
@@ -698,6 +747,18 @@ pub struct FatStats {
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+/// Returns the metadata of a file, from that of its node.
+pub(super) fn fat_stat(stat: NodeStat) -> FatStat {
+    FatStat {
+        size: stat.size,
+        is_dir: stat.is_dir,
+        atime: stat.accessed,
+        mtime: stat.modified,
+        ctime: stat.created,
+        ino: stat.number,
+    }
+}
 
 /// Splits a path into the path of its parent directory and its last component.
 fn split(path: &str) -> (&str, &str) {

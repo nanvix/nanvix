@@ -602,12 +602,10 @@ fn unmount_flushes_fat_before_freeing_image() {
 fn leak_image_with_data_file() -> (*mut u8, usize) {
     let size: usize = crate::state::MIN_FAT_SIZE;
     let ptr: *mut u8 = Box::leak(alloc::vec![0u8; size].into_boxed_slice()).as_mut_ptr();
-    let mut storage: ::fat32::RawMemoryStorage =
-        unsafe { ::fat32::RawMemoryStorage::new(ptr, size).expect("valid storage") };
-    ::fatfs::format_volume(&mut storage, ::fatfs::FormatVolumeOptions::new())
+    // SAFETY: The image is leaked, and nothing else accesses it meanwhile.
+    ::fat32::format_volume(unsafe { core::slice::from_raw_parts_mut(ptr, size) })
         .expect("format image");
 
-    // Dropping the filesystem flushes it to the image.
     let fat: ::fat32::Fat = unsafe { ::fat32::Fat::from_memory(ptr, size).expect("valid fat") };
     let path: ::fat32::FatResolvedPath =
         ::fat32::FatResolvedPath::new(String::from("data.txt")).expect("valid path");
@@ -856,9 +854,9 @@ fn open_readonly_serves_only_permanent_read_only_mounts() {
     forget_processes(&[pid]);
 }
 
-/// Tests that a file that is opened only for reading gets a handle that cannot write, and that is
-/// not counted as open, only if it is a file of a permanent mount of a read-only filesystem that
-/// cannot be read in place. Every other file gets the handle that it got before.
+/// Tests that a file that is opened only for reading is read in place, or gets a handle that cannot
+/// write and that is not counted as open, only if it is a file of a permanent mount of a read-only
+/// filesystem. Every other file gets a handle of its node.
 #[test]
 fn read_only_opens_pick_the_handle_by_mount() {
     let _guard = FORK_TEST_GUARD.lock();
@@ -881,7 +879,7 @@ fn read_only_opens_pick_the_handle_by_mount() {
         ("/pick-ro/data.txt", "DirectRead"),
         ("/pick-ro/empty.txt", "Fat32ReadOnly"),
         ("/pick-ro/fragmented.bin", "Fat32ReadOnly"),
-        ("/pick-rw/data.txt", "DirectRead"),
+        ("/pick-rw/data.txt", "Fat32"),
         ("/pick-rw/empty.txt", "Fat32"),
         ("/pick-rw/fragmented.bin", "Fat32"),
         ("/pick-removable/empty.txt", "Fat32"),
@@ -1645,8 +1643,137 @@ fn stat_follows_rename_and_times() {
     forget_processes(&[pid]);
 }
 
-/// Tests that files that are read in place follow renames, removals and the creation of another
-/// file at the path of a removed one, although a mount answers repeated queries from its cache.
+/// Tests that the files of a mount report inode numbers that tell them apart and follow them, the
+/// same through `stat()`, `fstat()` and the entries of their directory, and that `fstat()` reports
+/// the times of an open file, whatever has become of its path.
+#[test]
+fn files_report_inode_numbers_and_times() {
+    // A timestamp within the FAT range (2024-06-15T12:30:00Z).
+    const TIME: i64 = 1_718_454_600;
+
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7440);
+    set_current_process(pid);
+    let mount: &str = "/inodes";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    let stat = |path: &str| -> ::sysapi::sys_stat::stat {
+        let mut buf: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+        vfs_stat(path, &mut buf).expect("stat");
+        buf
+    };
+
+    vfs_mkdir("/inodes/dir").expect("create directory");
+    let create_flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let fd: c_int = vfs_open("/inodes/a", create_flags).expect("create file");
+    vfs_close(vfs_open("/inodes/b", create_flags).expect("create file")).expect("close file");
+    let (a, b, dir): (u64, u64, u64) =
+        (stat("/inodes/a").st_ino, stat("/inodes/b").st_ino, stat("/inodes/dir").st_ino);
+    assert!(a != b && a != dir && b != dir, "files should have their own numbers");
+    let entries: Vec<filesystem::DirEntry> = vfs_readdir("/inodes").expect("read directory");
+    let numbers: Vec<(&str, u64)> = entries.iter().map(|e| (e.name(), e.inode())).collect();
+    assert_eq!(numbers, [("dir", dir), ("a", a), ("b", b)], "entries should report the numbers");
+
+    vfs_rename("/inodes/a", "/inodes/dir/moved").expect("rename file");
+    let times: [timespec; 2] = [
+        timespec {
+            tv_sec: TIME,
+            tv_nsec: 0,
+        },
+        timespec {
+            tv_sec: TIME,
+            tv_nsec: 0,
+        },
+    ];
+    vfs_utimensat(::sysapi::fcntl::atflags::AT_FDCWD, "/inodes/dir/moved", &times, 0)
+        .expect("set timestamps");
+    let mut opened: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+    vfs_fstat(fd, &mut opened).expect("fstat");
+    assert_eq!(opened.st_ino, a, "a renamed file should keep its number");
+    assert_eq!(opened.st_mtim.tv_sec, TIME, "fstat should report the times of the file");
+    assert_eq!(stat("/inodes/dir/moved").st_ino, a, "stat should report the same number");
+    vfs_close(fd).expect("close file");
+
+    let dir_fd: c_int = vfs_open("/inodes/dir", file_access_mode::O_RDONLY).expect("open dir");
+    vfs_fstat(dir_fd, &mut opened).expect("fstat directory");
+    assert_eq!(opened.st_ino, dir, "a directory should report its number");
+    vfs_close(dir_fd).expect("close directory");
+
+    vfs_unlink("/inodes/dir/moved").expect("unlink file");
+    vfs_unlink("/inodes/b").expect("unlink file");
+    vfs_rmdir("/inodes/dir").expect("remove directory");
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
+/// Tests that the descriptors of a permanent mount that can be written follow their files and
+/// directories: a file opened only for reading reports the size and times that other descriptors
+/// give it, and keeps its data once it is removed, and a directory reports its own metadata
+/// whatever becomes of its path, and its number once it is removed.
+#[test]
+fn descriptors_follow_their_files_on_writable_mounts() {
+    // A timestamp within the FAT range (2024-06-15T12:30:00Z).
+    const TIME: i64 = 1_718_454_600;
+
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7441);
+    set_current_process(pid);
+    mount_image_with_files("/follow-rw", false);
+    let fstat = |fd: c_int| -> ::sysapi::sys_stat::stat {
+        let mut buf: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+        vfs_fstat(fd, &mut buf).expect("fstat");
+        buf
+    };
+
+    let reader: c_int =
+        vfs_open("/follow-rw/data.txt", file_access_mode::O_RDONLY).expect("open file");
+    assert_eq!(handle_kind(reader), "Fat32");
+    let writer: c_int =
+        vfs_open("/follow-rw/data.txt", file_access_mode::O_WRONLY).expect("open file for writing");
+    assert_eq!(vfs_lseek(writer, 0, file_seek::SEEK_END), Ok(9));
+    write_all(writer, b" data");
+    vfs_close(writer).expect("close file");
+    let times: [timespec; 2] = [
+        timespec {
+            tv_sec: TIME,
+            tv_nsec: 0,
+        },
+        timespec {
+            tv_sec: TIME,
+            tv_nsec: 0,
+        },
+    ];
+    vfs_utimensat(::sysapi::fcntl::atflags::AT_FDCWD, "/follow-rw/data.txt", &times, 0)
+        .expect("set timestamps");
+    let info: ::sysapi::sys_stat::stat = fstat(reader);
+    assert_eq!((info.st_size, info.st_mtim.tv_sec), (14, TIME), "fstat should follow the file");
+    vfs_unlink("/follow-rw/data.txt").expect("unlink file");
+    assert_eq!(read_to_end(reader), b"permanent data", "a removed file should keep its data");
+    vfs_close(reader).expect("close file");
+
+    vfs_mkdir("/follow-rw/d").expect("create directory");
+    let dir_fd: c_int = vfs_open("/follow-rw/d", file_access_mode::O_RDONLY).expect("open dir");
+    let number: u64 = fstat(dir_fd).st_ino;
+    vfs_rename("/follow-rw/d", "/follow-rw/e").expect("rename directory");
+    let create_flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    vfs_close(vfs_open("/follow-rw/d", create_flags).expect("create file")).expect("close file");
+    let identity = |fd: c_int| -> (u64, u32) {
+        let info: ::sysapi::sys_stat::stat = fstat(fd);
+        (info.st_ino, info.st_mode & file_type::S_IFMT)
+    };
+    let directory: (u64, u32) = (number, file_type::S_IFDIR);
+    assert_eq!(identity(dir_fd), directory, "a renamed directory should report itself");
+    vfs_rmdir("/follow-rw/e").expect("remove directory");
+    assert_eq!(identity(dir_fd), directory, "a removed directory should keep its number");
+    vfs_close(dir_fd).expect("close directory");
+    vfs_unlink("/follow-rw/d").expect("unlink file");
+    forget_processes(&[pid]);
+}
+
+/// Tests that the data of files that can be read in place follows renames, removals and the creation
+/// of another file at the path of a removed one, although a mount answers repeated queries from its
+/// cache, and that the files of a filesystem that can be written are read through their nodes.
 #[test]
 fn direct_reads_follow_renames_and_removal() {
     let _guard = FORK_TEST_GUARD.lock();
@@ -1672,7 +1799,7 @@ fn direct_reads_follow_renames_and_removal() {
     assert_eq!(crate::file::file_raw_region(first), Some(region), "queries should agree");
     assert_eq!(crate::file::file_raw_region(moved), None, "missing path should have no data");
     let fd: c_int = vfs_open(first, file_access_mode::O_RDONLY).expect("open file for reading");
-    assert_eq!(handle_kind(fd), "DirectRead");
+    assert_eq!(handle_kind(fd), "Fat32");
     assert_eq!(read_to_end(fd), b"first contents");
     vfs_close(fd).expect("close file");
 
@@ -1685,7 +1812,7 @@ fn direct_reads_follow_renames_and_removal() {
         "new name should have the data of the file, which did not move"
     );
     let fd: c_int = vfs_open(moved, file_access_mode::O_RDONLY).expect("open renamed file");
-    assert_eq!(handle_kind(fd), "DirectRead");
+    assert_eq!(handle_kind(fd), "Fat32");
     assert_eq!(read_to_end(fd), b"first contents");
     vfs_close(fd).expect("close file");
 
@@ -1704,7 +1831,7 @@ fn direct_reads_follow_renames_and_removal() {
         "new file should have its own data"
     );
     let fd: c_int = vfs_open(moved, file_access_mode::O_RDONLY).expect("open new file");
-    assert_eq!(handle_kind(fd), "DirectRead");
+    assert_eq!(handle_kind(fd), "Fat32");
     assert_eq!(read_to_end(fd), b"second");
     vfs_close(fd).expect("close file");
 

@@ -85,6 +85,7 @@ use ::alloc::{
 use ::core::sync::atomic::Ordering;
 use ::fat32::{
     Fat32Error,
+    FatNode,
     FAT_EPOCH_SECS,
     MAX_FILE_SIZE,
 };
@@ -1353,12 +1354,13 @@ pub fn vfs_open(path: &str, flags: c_int) -> Result<c_int, Fat32Error> {
 /// descriptor that it names; if the open requires a directory, that descriptor must refer to one,
 /// whatever its handle is. A successful open of any other directory gets a
 /// [`VfsFileHandle::Directory`] handle; `/dev` cannot be opened for writing, truncated, or created
-/// exclusively. A file of a permanent mount that is opened with `O_RDONLY`, and without `O_CREAT`,
-/// `O_EXCL`, or `O_TRUNC`, gets a zero-copy [`VfsFileHandle::DirectRead`] handle if it is not empty
-/// and its data is contiguous, and otherwise a [`VfsFileHandle::Fat32ReadOnly`] handle if the mount
-/// is read-only. Neither handle is counted as an open file, so only a permanent mount, which is
-/// never unmounted, serves them. Any other open of a file of a local mount gets a
-/// [`VfsFileHandle::Fat32`] handle, which a mount that can be unmounted counts as open.
+/// exclusively. A file of a permanent mount of a read-only filesystem that is opened with
+/// `O_RDONLY`, and without `O_CREAT`, `O_EXCL`, or `O_TRUNC`, gets a zero-copy
+/// [`VfsFileHandle::DirectRead`] handle if it is not empty and its data is contiguous, and otherwise
+/// a [`VfsFileHandle::Fat32ReadOnly`] handle. Neither handle is counted as an open file, so only a
+/// permanent mount, which is never unmounted, serves them. Any other open of a file of a local
+/// mount gets a [`VfsFileHandle::Fat32`] handle, which follows the file through its node, and which
+/// a mount that can be unmounted counts as open.
 ///
 /// Whatever the file, `O_CLOEXEC` and `O_CLOFORK` set `FD_CLOEXEC` and `FD_CLOFORK` on the new
 /// descriptor as its slot is allocated, so no `fork` or `exec` can observe the descriptor without
@@ -1506,12 +1508,18 @@ fn open_local_file(
     // This is the only place that tells a directory of a local mount from its files.
     let metadata: Result<filesystem::Stat, Fat32Error> = filesystem::stat_locked(state, &path);
     if metadata.is_ok_and(|info| info.is_dir()) {
-        // The directory keeps reporting its mount even if another mount covers its path later.
+        // The directory keeps reporting its mount even if another mount covers its path later, and
+        // its node follows it whatever becomes of its path.
         let mount_id: Result<MountId, Fat32Error> = path.mount_id();
+        let node: Option<FatNode> = filesystem::node_locked(state, &path);
         let handle: DirectoryHandle = DirectoryHandle::new(path.into_normalized());
         let handle: DirectoryHandle = match mount_id {
             Ok(mount_id) => handle.on_mount(mount_id),
             Err(_) => handle,
+        };
+        let handle: DirectoryHandle = match node {
+            Some(node) => handle.with_node(node),
+            None => handle,
         };
         return Ok(VfsFileHandle::Directory(handle));
     }
@@ -1536,7 +1544,7 @@ fn open_local_file(
     let creation_flags: c_int =
         file_creation_flags::O_CREAT | file_creation_flags::O_TRUNC | file_creation_flags::O_EXCL;
     if access_mode == file_access_mode::O_RDONLY && (flags & creation_flags) == 0 {
-        if let Some((data_ptr, size)) = filesystem::file_raw_region_locked(state, &path) {
+        if let Some((data_ptr, size)) = filesystem::readonly_raw_region_locked(state, &path) {
             // SAFETY: The data lies in the image of a permanent mount, which is never freed, see
             // `filesystem::file_raw_region()`. The descriptor only reads the handle through
             // `VfsFileHandle::read()`, which holds the lock under which the VFS writes the image.
@@ -1544,6 +1552,10 @@ fn open_local_file(
             // A path that has data to read in place is served by a mount.
             let handle: DirectReadHandle = match path.mount_id() {
                 Ok(mount_id) => handle.on_mount(mount_id),
+                Err(_) => handle,
+            };
+            let handle: DirectReadHandle = match metadata {
+                Ok(info) => handle.with_metadata(info),
                 Err(_) => handle,
             };
             return Ok(VfsFileHandle::DirectRead(handle));
@@ -1755,7 +1767,7 @@ impl StatExt for ::sysapi::sys_stat::stat {
         self.update_from_synthetic(
             info,
             FilesystemDeviceId::Vfs.into(),
-            VfsInodeId::Fallback.into(),
+            info.ino().unwrap_or(VfsInodeId::Fallback.into()),
         );
     }
 
@@ -1912,30 +1924,42 @@ pub fn vfs_fstat(fd: c_int, buf: &mut ::sysapi::sys_stat::stat) -> Result<(), Fa
 
     match &mut entry.handle {
         VfsFileHandle::Directory(directory) => {
-            let path = AnchoredPath::new(AT_FDCWD, String::from(directory.path()))?;
-            if let Some(device) = devfs::resolve_anchored(path)? {
-                *buf = devfs::posix_stat(device)?;
-            } else {
-                let info: filesystem::Stat =
-                    filesystem::Stat::new(0, true, FAT_EPOCH_SECS, FAT_EPOCH_SECS, FAT_EPOCH_SECS);
+            if let (Some(mount_id), Some(node)) = (directory.mount_id(), directory.node()) {
+                // A directory of a mount reports the metadata that its node keeps, whatever has
+                // become of its path, and only its number once it is removed.
+                let info: filesystem::Stat = filesystem::stat_node(mount_id, node).unwrap_or(
+                    filesystem::Stat::new(0, true, FAT_EPOCH_SECS, FAT_EPOCH_SECS, FAT_EPOCH_SECS)
+                        .with_ino(node.number()),
+                );
                 buf.update_from_vfs(&info);
+            } else {
+                let path = AnchoredPath::new(AT_FDCWD, String::from(directory.path()))?;
+                if let Some(device) = devfs::resolve_anchored(path)? {
+                    *buf = devfs::posix_stat(device)?;
+                } else {
+                    let info: filesystem::Stat = filesystem::Stat::new(
+                        0,
+                        true,
+                        FAT_EPOCH_SECS,
+                        FAT_EPOCH_SECS,
+                        FAT_EPOCH_SECS,
+                    );
+                    buf.update_from_vfs(&info);
+                }
             }
         },
-        handle @ (VfsFileHandle::Fat32(_)
-        | VfsFileHandle::Fat32ReadOnly(_)
-        | VfsFileHandle::DirectRead(_)) => {
-            // upstream exposes timestamps through directory entries, not open
-            // files. Re-querying by path can identify a different file after
-            // rename or unlink, so retain the epoch
-            // fallback until the backend exposes metadata through open handles.
-            let size: u64 = handle.size()?;
-            let info: filesystem::Stat = filesystem::Stat::new(
+        // A file reports the metadata that its node keeps, whatever has become of its path.
+        VfsFileHandle::Fat32(file) => buf.update_from_vfs(&file.stat()?),
+        VfsFileHandle::Fat32ReadOnly(file) => buf.update_from_vfs(&file.stat()?),
+        VfsFileHandle::DirectRead(handle) => {
+            let size: u64 = handle.size() as u64;
+            let info: filesystem::Stat = handle.metadata().unwrap_or(filesystem::Stat::new(
                 size,
-                handle.is_dir(),
+                false,
                 FAT_EPOCH_SECS,
                 FAT_EPOCH_SECS,
                 FAT_EPOCH_SECS,
-            );
+            ));
             buf.update_from_vfs(&info);
         },
         VfsFileHandle::HostFs(handle) => {
@@ -2469,7 +2493,7 @@ pub fn vfs_fallocate(fd: c_int, offset: off_t, len: off_t) -> Result<(), Fat32Er
 
 /// Syncs a VFS file descriptor (flush buffered data).
 ///
-/// For in-memory FAT, this flushes the fatfs buffers.
+/// FAT files write through to their in-memory image, so there is nothing to flush for them.
 pub fn vfs_fsync(fd: c_int) -> Result<(), Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let mut guard = file.lock();

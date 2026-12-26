@@ -19,7 +19,6 @@ cache = { workspace = true }
 config = { workspace = true }
 error = { workspace = true }
 fat32 = { workspace = true }
-fatfs = { workspace = true, features = ["alloc", "lfn"] }
 fs-core = { workspace = true }
 hostfs-api = { workspace = true }
 spin = { workspace = true, features = ["lazy", "spin_mutex"] }
@@ -29,9 +28,6 @@ sysapi = { workspace = true }
 [features]
 default = []
 std = ["fat32/std"]
-
-[dev-dependencies]
-fatfs = { workspace = true, features = ["std", "alloc", "lfn"] }
 
 [lints]
 workspace = true

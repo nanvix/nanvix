@@ -10,6 +10,7 @@
 // Imports
 //==================================================================================================
 
+use super::Stat;
 use crate::{
     mount::MountId,
     state::{
@@ -213,6 +214,16 @@ impl File {
         state::with_storage_lock(|| self.inner.len())
     }
 
+    /// Gets the metadata of the file, which follow the file whatever has become of its path.
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::IoError`] if the filesystem lost track of the file.
+    pub fn stat(&mut self) -> Result<Stat, Fat32Error> {
+        let info = state::with_storage_lock(|| self.inner.stat())?;
+        Ok(Stat::new(info.size, info.is_dir, info.atime, info.mtime, info.ctime).with_ino(info.ino))
+    }
+
     /// Truncates the file at the current position.
     ///
     /// # Errors
@@ -349,13 +360,21 @@ impl ReadOnlyFile {
 
     /// Gets the file size in bytes.
     ///
-    /// The first call finds the size by seeking, and later calls return the size that it found.
+    /// # Errors
+    ///
+    /// - [`Fat32Error::IoError`] if the filesystem lost track of the file.
+    pub fn size(&mut self) -> Result<u64, Fat32Error> {
+        state::with_storage_lock(|| self.inner.len())
+    }
+
+    /// Gets the metadata of the file.
     ///
     /// # Errors
     ///
-    /// - [`Fat32Error::IoError`] if seeking fails.
-    pub fn size(&mut self) -> Result<u64, Fat32Error> {
-        state::with_storage_lock(|| self.inner.len())
+    /// - [`Fat32Error::IoError`] if the filesystem lost track of the file.
+    pub fn stat(&mut self) -> Result<Stat, Fat32Error> {
+        let info = state::with_storage_lock(|| self.inner.stat())?;
+        Ok(Stat::new(info.size, info.is_dir, info.atime, info.mtime, info.ctime).with_ino(info.ino))
     }
 }
 
