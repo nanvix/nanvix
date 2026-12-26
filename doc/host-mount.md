@@ -16,13 +16,15 @@ is via a pre-built RAMFS image passed with the `-ramfs` CLI flag. There is no me
 
 ### User Interface
 
-The feature is exposed through two CLI options of `nanvixd`, which combine:
+The feature is exposed through three CLI options of `nanvixd`, which combine:
 
 - `-mount <host-dir>` makes the contents of a host directory appear under `/mnt` inside the guest,
   read-write.
 - `-host-mount <rw|ro> <host-dir> <guest-dir>`, which may be repeated, makes the contents of a host
   directory appear under `<guest-dir>`, which is `/mnt` or a directory beneath it, read-only (`ro`)
   or read-write (`rw`). `-mount <host-dir>` is a shorthand for `-host-mount rw <host-dir> /mnt`.
+- `-host-deny <guest-path>`, which may be repeated, denies the guest a path in or above a host
+  mount (see [Denied Paths](#denied-paths)).
 
 ```shell
 nanvixd -kernel K -initrd I -mount /path/to/host/dir -- guest.elf
@@ -211,6 +213,25 @@ the wire protocol carries no mount identifier:
 - Reads and writes go directly to the host directories, without staging copies: a change that a
   mount or a host process makes is visible at once through every mount of the same directory,
   subject only to the directory listing cache of each descriptor.
+
+#### Denied Paths
+
+hostfsd denies the guest the paths that `-host-deny` names, each of which must lie in or above a host
+mount: nanvixd refuses to start otherwise, as no host entry would give the path a type.
+
+- The listing of the directory that holds a denied path shows its name and type, as the host lists
+  them, or as a directory above a mount, with a size of zero; hostfsd reads nothing else of it.
+- Every operation on a denied path, or on a path beneath it, fails with `EACCES`, even one that would
+  create it: `stat()`, `lstat()`, `open()`, `readlink()`, listing it, and every change. So does
+  `rename()` of a directory from or to a path that a denied path extends.
+- hostfsd checks each path that a walk reaches, after the `..` and the links met so far, so no link,
+  junction, or other alias of a denied entry reaches it, nor, on Windows, its short name or the name
+  of one of its streams. Names compare as for host mounts. As for mount points, hostfsd tells the
+  other names of a denied path apart from the records of the directory that holds it, which it
+  must therefore be able to list, unless a name spells all the denied paths and mount points there.
+- A host mount beneath a denied path carves an allowed subtree out of it: the guest may pass through
+  the denied directory to that mount, and to nothing else. A denied path at the guest directory of a
+  mount denies the mount, whatever the order of the options.
 
 #### File Descriptor Management
 

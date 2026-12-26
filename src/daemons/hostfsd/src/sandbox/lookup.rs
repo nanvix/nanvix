@@ -17,9 +17,12 @@ use super::{
         kind,
     },
 };
+#[cfg(windows)]
+use crate::namespace::Namespace;
 use crate::namespace::{
     MountId,
     NodeId,
+    RuleId,
 };
 use ::fs_core::path::EntryKind;
 #[cfg(windows)]
@@ -62,6 +65,9 @@ pub(crate) struct Lookup<'a> {
     pub(super) frames: Vec<Frame<'a>>,
     /// The final entry, or `None` when the path names the innermost directory itself.
     pub(super) entry: Option<Entry>,
+    /// The namespace that the lookup walked, or `None` for a lookup of one sandbox.
+    #[cfg(windows)]
+    pub(super) namespace: Option<&'a Namespace>,
 }
 
 impl Lookup<'_> {
@@ -69,6 +75,23 @@ impl Lookup<'_> {
     fn top(&self) -> &Frame<'_> {
         // A lookup always holds the directory that its walk started from.
         &self.frames[self.frames.len() - 1]
+    }
+
+    /// Returns whether the path that the lookup reached is denied, which no operation may access.
+    pub(super) fn denied(&self) -> bool {
+        match &self.entry {
+            Some(entry) => entry.denied,
+            None => self.top().denied,
+        }
+    }
+
+    /// Returns the nodes of the tree of denied paths that the path leads to, if any: denied paths,
+    /// or ancestors of denied paths.
+    pub(crate) fn rules(&self) -> &[RuleId] {
+        match &self.entry {
+            Some(entry) => &entry.rules,
+            None => &self.top().rules,
+        }
     }
 
     /// Returns the host directory that holds the final entry, or that the path names, or `None` if

@@ -13,11 +13,13 @@ use hostfs_api::{
     *,
 };
 use hostfsd::{
+    DeniedPath,
     HostFsHandler,
     HostMount,
 };
 use std::{
     fs,
+    io,
     path::Path,
 };
 use sys::ipc::Message;
@@ -56,13 +58,22 @@ const OP_ID: OperationId = OperationId::from_le_bytes([7, 0, 0, 0]);
 
 /// Creates a handler that serves `mounts`, given as access, host directory, and guest directory.
 fn handler(mounts: &[(&str, &Path, &str)]) -> HostFsHandler {
+    denying(mounts, &[]).expect("create handler")
+}
+
+/// Creates a handler that serves `mounts`, as [`handler`] does, and denies the `denied` paths.
+fn denying(mounts: &[(&str, &Path, &str)], denied: &[&str]) -> io::Result<HostFsHandler> {
     let mounts: Vec<HostMount> = mounts
         .iter()
         .map(|(access, host, guest)| {
             HostMount::parse(access, &host.to_string_lossy(), guest).expect("valid mount")
         })
         .collect();
-    HostFsHandler::with_mounts(mounts).expect("create handler")
+    let denied: Vec<DeniedPath> = denied
+        .iter()
+        .map(|path| DeniedPath::new(path).expect("valid denied path"))
+        .collect();
+    HostFsHandler::with_mounts(mounts, denied)
 }
 
 /// Sends `data`, a serialized long request, in parts of `kind`, and returns the response.
@@ -144,9 +155,28 @@ fn list(handler: &mut HostFsHandler, path: &str) -> Vec<String> {
     names
 }
 
+/// Lists the directory `path`, and returns the name, the directory flag, and the size of each entry,
+/// sorted by name.
+fn entries(handler: &mut HostFsHandler, path: &str) -> Vec<(String, bool, u64)> {
+    let fd: i32 = open(handler, path, O_RDONLY | O_DIRECTORY);
+    assert!(fd > 0, "open {path:?}: {fd}");
+    let entries: Vec<(String, bool, u64)> = open_entries(handler, fd);
+    close(handler, fd);
+    entries
+}
+
 /// Lists the open directory `fd`, and returns the sorted names.
 fn list_open(handler: &mut HostFsHandler, fd: i32) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
+    open_entries(handler, fd)
+        .into_iter()
+        .map(|(name, ..)| name)
+        .collect()
+}
+
+/// Lists the open directory `fd`, and returns the name, the directory flag, and the size of each
+/// entry, sorted by name.
+fn open_entries(handler: &mut HostFsHandler, fd: i32) -> Vec<(String, bool, u64)> {
+    let mut entries: Vec<(String, bool, u64)> = Vec::new();
     for offset in 0u32.. {
         let payload: [u8; Message::PAYLOAD_SIZE] = ReadDirRequest {
             fd,
@@ -160,10 +190,11 @@ fn list_open(handler: &mut HostFsHandler, fd: i32) -> Vec<String> {
             break;
         }
         let name: &[u8] = &entry.name[..entry.name_len as usize];
-        names.push(String::from_utf8(name.to_vec()).expect("UTF-8 name"));
+        let name: String = String::from_utf8(name.to_vec()).expect("UTF-8 name");
+        entries.push((name, entry.is_dir != 0, entry.size));
     }
-    names.sort();
-    names
+    entries.sort();
+    entries
 }
 
 /// Reads up to 64 bytes from the start of the file `path`.
@@ -277,6 +308,17 @@ impl Drop for Unlisted<'_> {
             .stdout(std::process::Stdio::null())
             .status();
     }
+}
+
+/// Makes `link` a symbolic link to `target`, and returns whether the host lets this process create
+/// symbolic links, which Windows reserves to Developer Mode and administrators. hostfsd follows a
+/// link itself, whether Windows takes it for a link to a file or to a directory.
+fn symlink(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let result: io::Result<()> = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let result: io::Result<()> = std::os::windows::fs::symlink_file(target, link);
+    result.is_ok()
 }
 
 //==================================================================================================
@@ -410,15 +452,17 @@ fn hidden_files_get_no_streams() {
 /// On Windows, hostfsd tells the other names of a mount point apart from the records of the host
 /// directory that holds it, which a path that spells the mount point, or a stream of it, does not
 /// need, but a path that spells another entry there does: it fails if hostfsd may not list them.
+/// The same goes for denied paths, so a mount still carves its subtree out of a denied directory.
 #[cfg(windows)]
 #[test]
 fn unlisted_directories_lead_to_mount_points() {
     let root: TempDir = host_directory(&[("private/key.txt", b"key"), ("other.txt", b"other")]);
     let public: TempDir = host_directory(&[("file.txt", b"public")]);
-    let mut handler: HostFsHandler = handler(&[
+    let mounts: [(&str, &Path, &str); 2] = [
         ("rw", root.path(), "/mnt"),
         ("ro", public.path(), "/mnt/private/public"),
-    ]);
+    ];
+    let mut handler: HostFsHandler = denying(&mounts, &["/mnt/private"]).expect("create handler");
     let Some(_unlisted) = Unlisted::new(root.path()) else {
         println!("skipping: the host lets this user list any directory");
         return;
@@ -430,6 +474,7 @@ fn unlisted_directories_lead_to_mount_points() {
     ] {
         assert_eq!(read(&mut handler, path), b"public", "{path}");
     }
+    assert_eq!(open(&mut handler, "private/key.txt", O_RDONLY), HOSTFS_ERR_PERMISSION);
     assert_eq!(stat_path(&mut handler, "other.txt").status, HOSTFS_ERR_PERMISSION);
 }
 
@@ -665,4 +710,262 @@ fn opens_identify_synthetic_directories_and_files() {
     assert!(matches!(file, Some(HostFileId::File { .. })), "the file should be identified");
     assert_eq!(open_id(&mut handler, "x/b/../a/file"), file, "another path to the file");
     assert_ne!(open_id(&mut handler, "x/b/file"), file, "the file of b is another file");
+}
+
+/// A denied file or directory keeps its name and type in the listing of its directory, without its
+/// size, but every operation on it, or on a path beneath it, fails with `EACCES`, even one that
+/// would create it, however long the path or the name, and the host keeps it unchanged. Moving a
+/// directory from or to a path that a denied path extends fails too, unlike moving a file there.
+#[test]
+fn denied_paths_are_listed_but_not_accessible() {
+    use SystemCallMessageKind::*;
+    use hostfs_api::long_msg::*;
+    let repo: String = format!("{}/{}", "d".repeat(100), "e".repeat(100));
+    let public: String = format!("{repo}/public");
+    let root: TempDir = host_directory(&[
+        (&format!("{repo}/secrets/key"), b"key"),
+        (&format!("{repo}/token"), b"token"),
+        (&public, b"public"),
+        ("source/secret", b"secret"),
+    ]);
+    // On Windows, a name too long for the host fails a lookup of the host, but not the denial.
+    let long: String = "n".repeat(300);
+    let rules: [String; 6] = [
+        "secrets",
+        "token",
+        "missing",
+        "public/inner",
+        "gone/inner",
+        long.as_str(),
+    ]
+    .map(|name| format!("/mnt/{repo}/{name}"));
+    let denied: Vec<&str> = rules
+        .iter()
+        .map(String::as_str)
+        .chain(["/mnt/guarded/secret"])
+        .collect();
+    let mut handler: HostFsHandler =
+        denying(&[("rw", root.path(), "/mnt")], &denied).expect("create handler");
+    let now: [timespec; 2] = [timespec {
+        tv_sec: 0,
+        tv_nsec: UTIME_NOW,
+    }; 2];
+
+    let expected: [(&str, bool, u64); 3] = [
+        ("public", false, 6),
+        ("secrets", true, 0),
+        ("token", false, 0),
+    ];
+    let expected: [(String, bool, u64); 3] =
+        expected.map(|(name, dir, size)| (name.into(), dir, size));
+    assert_eq!(entries(&mut handler, &repo), expected);
+    let source: &[u8] = public.as_bytes();
+    for name in [
+        "secrets",
+        "token",
+        "missing",
+        "secrets/key",
+        "secrets/new",
+        long.as_str(),
+    ] {
+        let path: String = format!("{repo}/{name}");
+        let bytes: &[u8] = path.as_bytes();
+        let operations: [(SystemCallMessageKind, Option<Vec<u8>>); 16] = [
+            (HostFsLstatRequestPart, serialize_long_lstat_request(OP_ID, bytes)),
+            (HostFsPathStatRequestPart, serialize_long_lstat_request(OP_ID, bytes)),
+            (HostFsStatVfsRequestPart, serialize_long_lstat_request(OP_ID, bytes)),
+            (HostFsReadlinkRequestPart, serialize_long_readlink_request(OP_ID, bytes)),
+            (HostFsAccessRequestPart, serialize_long_mode_path_request(OP_ID, R_OK, 0, bytes)),
+            (HostFsChmodRequestPart, serialize_long_mode_path_request(OP_ID, 0o600, 0, bytes)),
+            (HostFsChownAtRequestPart, serialize_long_chownat_request(OP_ID, 0, 0, 0, bytes)),
+            (
+                HostFsUpdateTimesAtRequestPart,
+                serialize_long_update_times_request(OP_ID, 0, &now, bytes),
+            ),
+            (HostFsMkdirRequestPart, serialize_long_mkdir_request(OP_ID, 0o755, bytes)),
+            (HostFsRmdirRequestPart, serialize_long_rmdir_request(OP_ID, bytes)),
+            (HostFsUnlinkRequestPart, serialize_long_unlink_request(OP_ID, bytes)),
+            (HostFsSymlinkRequestPart, serialize_long_symlink_request(OP_ID, b"public", bytes)),
+            (HostFsRenameRequestPart, serialize_long_rename_request(OP_ID, bytes, b"moved")),
+            (HostFsRenameRequestPart, serialize_long_rename_request(OP_ID, source, bytes)),
+            (HostFsLinkRequestPart, serialize_long_link_request(OP_ID, 0, bytes, b"linked")),
+            (HostFsLinkRequestPart, serialize_long_link_request(OP_ID, 0, source, bytes)),
+        ];
+        for (kind, data) in operations {
+            let status: i32 = path_status(&mut handler, kind, data);
+            assert_eq!(status, HOSTFS_ERR_PERMISSION, "{kind:?} {name}");
+        }
+        for flags in [O_RDONLY, O_DIRECTORY, O_RDWR, O_WRONLY | O_CREAT] {
+            assert_eq!(open(&mut handler, &path, flags), HOSTFS_ERR_PERMISSION, "{name} {flags}");
+        }
+    }
+    let rename = |from: &str, to: &[u8]| serialize_long_rename_request(OP_ID, from.as_bytes(), to);
+    let moved: i32 = path_status(&mut handler, HostFsRenameRequestPart, rename(&repo, b"moved"));
+    assert_eq!(moved, HOSTFS_ERR_PERMISSION, "a directory that holds denied paths moved");
+    let moved: i32 =
+        path_status(&mut handler, HostFsRenameRequestPart, rename("source", b"guarded"));
+    assert_eq!(moved, HOSTFS_ERR_PERMISSION, "a directory moved where denied paths extend");
+    let gone: String = format!("{repo}/gone");
+    let moved: i32 = path_status(&mut handler, HostFsRenameRequestPart, rename(&gone, b"moved"));
+    assert_eq!(moved, HOSTFS_ERR_NOT_FOUND, "a missing entry moved");
+    let moved: i32 =
+        path_status(&mut handler, HostFsRenameRequestPart, rename(&public, b"guarded"));
+    assert_eq!(moved, 0, "a file did not move where denied paths extend");
+
+    let host: std::path::PathBuf = root.path().join(&repo);
+    assert_eq!(fs::read(host.join("secrets").join("key")).expect("key"), b"key");
+    assert_eq!(fs::read(host.join("token")).expect("token"), b"token");
+    assert!(!host.join("missing").exists() && !host.join("secrets").join("new").exists());
+    assert!(!root.path().join("linked").exists(), "a denied entry was linked");
+}
+
+/// A deeper mount carves an allowed subtree out of a denied directory, which the guest may pass
+/// through to that mount but neither list nor access otherwise, and a denied path prevails over a
+/// mount at the same place, whatever the order of the mounts and of the denied paths. A denied path
+/// must lie in or above a mount.
+#[test]
+fn deeper_mounts_carve_subtrees_out_of_denied_paths() {
+    let root: TempDir = host_directory(&[("a/inner.txt", b"inner"), ("same.txt", b"root")]);
+    let b: TempDir = host_directory(&[("file.txt", b"b")]);
+    let c: TempDir = host_directory(&[("file.txt", b"c")]);
+    let mounts: [(&str, &Path, &str); 3] = [
+        ("rw", root.path(), "/mnt"),
+        ("rw", b.path(), "/mnt/a/b"),
+        ("ro", c.path(), "/mnt/a/c"),
+    ];
+    let reversed: [(&str, &Path, &str); 3] = [mounts[2], mounts[1], mounts[0]];
+    for (mounts, denied) in [
+        (mounts, ["/mnt/a", "/mnt/a/c"]),
+        (reversed, ["/mnt/a/c", "/mnt/a"]),
+    ] {
+        let mut handler: HostFsHandler = denying(&mounts, &denied).expect("create handler");
+        let listed: Vec<(String, bool, u64)> = entries(&mut handler, "");
+        assert_eq!(
+            listed,
+            [
+                ("a".to_string(), true, 0),
+                ("same.txt".to_string(), false, 4)
+            ]
+        );
+        assert_eq!(read(&mut handler, "a/b/file.txt"), b"b");
+        assert_eq!(list(&mut handler, "a/b"), ["file.txt"]);
+        assert_eq!(read(&mut handler, "a/b/../../same.txt"), b"root");
+        for path in [
+            "a",
+            "a/inner.txt",
+            "a/missing",
+            "a/c",
+            "a/c/file.txt",
+            "a/b/..",
+        ] {
+            assert_eq!(open(&mut handler, path, O_RDONLY), HOSTFS_ERR_PERMISSION, "{path}");
+            assert_eq!(stat_path(&mut handler, path).status, HOSTFS_ERR_PERMISSION, "{path}");
+        }
+    }
+
+    let error: io::Error = denying(&[("rw", b.path(), "/mnt/a/b")], &["/mnt/a/c"])
+        .err()
+        .expect("a denied path beside the only mount");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+/// Links lead to denied paths no more than the paths themselves do, from any mount, whether their
+/// targets are relative or absolute, but they may still be inspected themselves.
+#[test]
+fn links_cannot_reach_denied_paths() {
+    let root: TempDir = host_directory(&[("secrets/key.txt", b"key")]);
+    let other: TempDir = host_directory(&[]);
+    let key: std::path::PathBuf = Path::new("secrets").join("key.txt");
+    let absolute: std::path::PathBuf = root.path().canonicalize().expect("canonical").join(&key);
+    let links: [(&Path, std::path::PathBuf, &str); 4] = [
+        (root.path(), "secrets".into(), "dir"),
+        (root.path(), key.clone(), "file"),
+        (root.path(), absolute, "absolute"),
+        (other.path(), Path::new("..").join(&key), "up"),
+    ];
+    for (dir, target, name) in links {
+        if !symlink(&target, &dir.join(name)) {
+            println!("skipping: host cannot create symlinks");
+            return;
+        }
+    }
+    let mounts: [(&str, &Path, &str); 2] = [
+        ("rw", root.path(), "/mnt"),
+        ("rw", other.path(), "/mnt/other"),
+    ];
+    let mut handler: HostFsHandler = denying(&mounts, &["/mnt/secrets"]).expect("create handler");
+
+    for path in ["dir", "dir/key.txt", "file", "absolute", "other/up"] {
+        assert_eq!(open(&mut handler, path, O_RDONLY), HOSTFS_ERR_PERMISSION, "{path}");
+    }
+    let lstat: Option<Vec<u8>> = long_msg::serialize_long_lstat_request(OP_ID, b"file");
+    assert_eq!(path_status(&mut handler, SystemCallMessageKind::HostFsLstatRequestPart, lstat), 0);
+}
+
+/// On Windows, neither another spelling of the name of a denied entry, such as its short name, nor
+/// the name of one of its streams reaches the entry. The denied paths that spell the name of an
+/// entry differently all apply to it, and its listing has no size, whichever spelling they use.
+/// Every spelling of the name of a denied directory still leads to the mounts beneath it.
+#[cfg(windows)]
+#[test]
+fn denied_paths_have_no_aliases() {
+    let root: TempDir = host_directory(&[
+        ("SecretFolder/key.txt", b"key"),
+        ("PrivateFolder/key.txt", b"key"),
+        ("token.txt", b"token"),
+        ("LongTokenFile.txt", b"long"),
+        ("Documents/private.txt", b"private"),
+        ("Documents/public.txt", b"public"),
+    ]);
+    let public: TempDir = host_directory(&[("file.txt", b"carved")]);
+    let short: bool = ["SECRET~1", "PRIVAT~1", "LONGTO~1.TXT", "DOCUME~1"]
+        .iter()
+        .all(|name| root.path().join(name).exists());
+    // The denied paths spelled with short names come first, so that the walk must combine the paths
+    // that apply to an entry, whatever their order.
+    let mut denied: Vec<&str> = Vec::new();
+    let mut paths: Vec<&str> = vec![
+        "SECRETFOLDER/key.txt",
+        "SecretFolder::$INDEX_ALLOCATION/key.txt",
+        "PrivateFolder/key.txt",
+        "TOKEN.TXT",
+        "token.txt::$DATA",
+        "token.txt:stream",
+    ];
+    let mut carved: Vec<&str> = vec!["PrivateFolder/public/file.txt"];
+    if short {
+        denied.extend([
+            "/mnt/SECRET~1/other",
+            "/mnt/LONGTO~1.TXT",
+            "/mnt/DOCUME~1/private.txt",
+        ]);
+        paths.extend([
+            "SECRET~1/key.txt",
+            "PRIVAT~1/key.txt",
+            "LongTokenFile.txt",
+            "Documents/private.txt",
+        ]);
+        carved.push("PRIVAT~1/public/file.txt");
+    } else {
+        println!("skipping short names: the volume creates none");
+    }
+    denied.extend(["/mnt/secretfolder", "/mnt/PrivateFolder", "/mnt/token.txt"]);
+    let mounts: [(&str, &Path, &str); 2] = [
+        ("rw", root.path(), "/mnt"),
+        ("ro", public.path(), "/mnt/PrivateFolder/public"),
+    ];
+    let mut handler: HostFsHandler = denying(&mounts, &denied).expect("create handler");
+
+    for path in paths {
+        assert_eq!(open(&mut handler, path, O_RDONLY), HOSTFS_ERR_PERMISSION, "{path}");
+    }
+    for path in carved {
+        assert_eq!(read(&mut handler, path), b"carved", "{path}");
+    }
+    assert_eq!(open(&mut handler, "token.txt:new", O_WRONLY | O_CREAT), HOSTFS_ERR_PERMISSION);
+    assert!(fs::metadata(root.path().join("token.txt:new")).is_err(), "a stream was created");
+    assert_eq!(read(&mut handler, "Documents/public.txt"), b"public");
+    let listed: Vec<(String, bool, u64)> = entries(&mut handler, "");
+    let size: u64 = if short { 0 } else { 4 };
+    assert!(listed.contains(&("LongTokenFile.txt".to_string(), false, size)), "{listed:?}");
 }

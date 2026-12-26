@@ -20,6 +20,7 @@ use ::anyhow::Result;
 use ::nanvix::{
     log::DEFAULT_LOG_DIRECTORY,
     sandbox_config::{
+        DeniedPath,
         HostFilter,
         HostIngress,
         HostMount,
@@ -68,6 +69,8 @@ pub struct Args {
     snapshot_path: Option<String>,
     /// Host directories that the guest sees at distinct directories of `/mnt`.
     host_mounts: Vec<HostMount>,
+    /// Guest paths in or above the host mounts that the guest may not access.
+    denied_paths: Vec<DeniedPath>,
     /// Optional kernel arguments written to guest control registers.
     kernel_args: Option<String>,
     /// Optional GDB server port: when set, the uservm starts a GDB RSP server on this TCP port.
@@ -122,6 +125,8 @@ impl Args {
     /// Command-line option (repeatable) that mounts a host directory on the guest at `/mnt` or at a
     /// directory beneath it, read-only or read-write.
     pub const OPT_HOST_MOUNT: &'static str = "-host-mount";
+    /// Command-line option (repeatable) that denies the guest a path in or above a host mount.
+    pub const OPT_HOST_DENY: &'static str = "-host-deny";
     /// Command-line option for kernel arguments.
     pub const OPT_KERNEL_ARGS: &'static str = "-kernel-args";
     /// Command-line option for GDB server port.
@@ -188,6 +193,7 @@ impl Args {
         let mut snapshot_path: Option<String> = None;
         let mut mount_directory: Option<String> = None;
         let mut host_mounts: Vec<HostMount> = Vec::new();
+        let mut denied_paths: Vec<DeniedPath> = Vec::new();
         let mut kernel_args: Option<String> = None;
         #[cfg(feature = "gdb")]
         let mut gdb_port: Option<u16> = None;
@@ -301,6 +307,17 @@ impl Args {
                             })?;
                     host_mounts.push(mount);
                     i += 3;
+                },
+                Self::OPT_HOST_DENY => {
+                    i += 1;
+                    if i >= args.len() {
+                        Self::usage(args[0].as_str());
+                        return Err(anyhow::anyhow!("missing value for: {}", Self::OPT_HOST_DENY));
+                    }
+                    let path: DeniedPath = DeniedPath::new(&args[i]).map_err(|error| {
+                        anyhow::anyhow!("invalid {} value: {error}", Self::OPT_HOST_DENY)
+                    })?;
+                    denied_paths.push(path);
                 },
                 Self::OPT_KERNEL_ARGS => {
                     i += 1;
@@ -526,6 +543,12 @@ impl Args {
             anyhow::bail!("host mounts share the guest directory {}", mount.guest_directory());
         }
 
+        // Each denied path must lie in or above a host mount, which gives it a type in the listing of
+        // its directory.
+        for path in &denied_paths {
+            path.check(&host_mounts)?;
+        }
+
         // Build the policy only after every rule has been validated above. Any
         // allow rule (`-allow-host` or `allow_hosts`) selects deny-by-default,
         // otherwise the default is allow; block rules (`-block-host` or
@@ -576,6 +599,7 @@ impl Args {
             program_args,
             snapshot_path,
             host_mounts,
+            denied_paths,
             kernel_args,
             #[cfg(feature = "gdb")]
             gdb_port,
@@ -626,6 +650,9 @@ Options:
              <guest-dir>, which is /mnt or a directory beneath it, read-only (ro) or read-write \
              (rw). The directories between /mnt and <guest-dir> that no other host mount provides \
              are read-only and list only the mounts beneath them.
+  {host_deny} <guest-path>                  (Repeatable) Deny the guest <guest-path>, which lies \
+             in or above a host mount: the listing of its directory shows it, but accessing it, \
+             or a path beneath it, fails with EACCES, except in the host mounts beneath it.
   {kernel_args} <args>                      Pass kernel arguments to guest control registers .
   {allow_host_networking}                   Enable host networking for the guest (disabled when \
              omitted).
@@ -664,6 +691,7 @@ Options:
             snapshot = Self::OPT_SNAPSHOT,
             mount = Self::OPT_MOUNT_DIRECTORY,
             host_mount = Self::OPT_HOST_MOUNT,
+            host_deny = Self::OPT_HOST_DENY,
             kernel_args = Self::OPT_KERNEL_ARGS,
             allow_host_networking = Self::OPT_ALLOW_HOST_NETWORKING,
             allow_host = Self::OPT_ALLOW_HOST,
@@ -783,6 +811,20 @@ Options:
     ///
     pub fn host_mounts(&self) -> &[HostMount] {
         &self.host_mounts
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the guest paths in or above the host mounts that the guest may not access, which
+    /// [`Self::OPT_HOST_DENY`] sets.
+    ///
+    /// # Returns
+    ///
+    /// The denied paths.
+    ///
+    pub fn denied_paths(&self) -> &[DeniedPath] {
+        &self.denied_paths
     }
 
     ///

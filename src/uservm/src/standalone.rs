@@ -29,6 +29,7 @@ use crate::{
 };
 use ::anyhow::Result;
 use ::hostfsd::{
+    DeniedPath,
     HostFsHandler,
     HostMount,
 };
@@ -527,6 +528,7 @@ impl StandaloneVmHandle {
     ///   cold-booting.
     /// - `host_mounts`: Host directories that the guest sees at distinct directories of the hostfs
     ///   mount point. Without any, hostfs requests fail.
+    /// - `denied_paths`: Guest paths in or above the host mounts that the guest may not access.
     /// - `networking_mode`: Whether the guest has host networking.
     /// - `host_filter`: Host egress filter applied to guest connections.
     /// - `host_ingress`: Host ingress policy, which decides which guest endpoints the host reaches.
@@ -548,6 +550,7 @@ impl StandaloneVmHandle {
         stderr: Option<String>,
         snapshot_path: Option<String>,
         host_mounts: Vec<HostMount>,
+        denied_paths: Vec<DeniedPath>,
         networking_mode: NetworkingMode,
         host_filter: HostFilter,
         host_ingress: HostIngress,
@@ -619,6 +622,7 @@ impl StandaloneVmHandle {
                 host_filter,
                 host_ingress,
                 host_mounts,
+                denied_paths,
                 io_signal_requests,
                 host_io,
             )
@@ -906,6 +910,7 @@ async fn standalone_io_handler(
     host_filter: HostFilter,
     host_ingress: HostIngress,
     host_mounts: Vec<HostMount>,
+    denied_paths: Vec<DeniedPath>,
     signal_requests: IoSignalRequests,
     host_io: HostIo,
 ) {
@@ -983,7 +988,7 @@ async fn standalone_io_handler(
                 match std::thread::Builder::new()
                     .name("hostfsd-worker".into())
                     .spawn(move || {
-                        let mut handler = match HostFsHandler::with_mounts(mounts) {
+                        let mut handler = match HostFsHandler::with_mounts(mounts, denied_paths) {
                             Ok(h) => {
                                 let _ = init_tx.send(true);
                                 h

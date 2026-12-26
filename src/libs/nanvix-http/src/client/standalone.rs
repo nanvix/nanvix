@@ -647,6 +647,7 @@ impl super::HttpClient {
             state.config.console_file().map(|s| s.to_string()),
             state.config.snapshot_path().map(|s| s.to_string()),
             state.config.host_mounts().to_vec(),
+            state.config.denied_paths().to_vec(),
             state.config.networking_mode(),
             state.config.host_filter(),
             state.config.host_ingress(),

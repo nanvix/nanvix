@@ -1,7 +1,8 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-//! Host directories that the guest sees at directories of the hostfs mount point.
+//! Host directories that the guest sees at directories of the hostfs mount point, and guest paths
+//! that it may not access there.
 
 use crate::sandbox::same_name;
 use ::hostfs_api::HOSTFS_MOUNT_PATH;
@@ -208,9 +209,93 @@ impl HostMount {
 
     /// Returns the components of the guest directory below the hostfs mount point, outermost first.
     pub(crate) fn target(&self) -> impl Iterator<Item = &str> {
-        self.guest_directory[HOSTFS_MOUNT_PATH.len()..]
-            .split('/')
-            .filter(|component| !component.is_empty())
+        components(&self.guest_directory)
+    }
+}
+
+//==================================================================================================
+// DeniedPath
+//==================================================================================================
+
+///
+/// # Description
+///
+/// A guest path that hostfsd denies: the hostfs mount point, or a path beneath it. The listing of
+/// the directory that holds it shows its name and its type, but every access to it, or to a path
+/// beneath it, fails with `EACCES`, except to the host mounts beneath it, which carve allowed
+/// subtrees out of it.
+///
+/// The path is kept normalized as the guest directory of a [`HostMount`] is.
+///
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeniedPath {
+    /// Normalized guest path.
+    guest_path: String,
+}
+
+impl DeniedPath {
+    ///
+    /// # Description
+    ///
+    /// Parses a denied path.
+    ///
+    /// # Parameters
+    ///
+    /// - `guest_path`: Absolute guest path to deny.
+    ///
+    /// # Returns
+    ///
+    /// The denied path, normalized.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidHostMount::DeniedPath`] if `guest_path` is not the hostfs mount point or a
+    /// path beneath it, or if it has a `.` or `..` component, a backslash, or a colon.
+    ///
+    pub fn new(guest_path: &str) -> Result<Self, InvalidHostMount> {
+        let normalized: String = normalize_guest_directory(guest_path)
+            .map_err(|_| InvalidHostMount::DeniedPath(guest_path.to_string()))?;
+        Ok(Self {
+            guest_path: normalized,
+        })
+    }
+
+    /// Returns the normalized guest path.
+    pub fn guest_path(&self) -> &str {
+        &self.guest_path
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Checks that one of `mounts` serves the path or a path beneath it: that the guest directory of
+    /// one of them is the path, one of its ancestors, or one of its descendants. Names compare as
+    /// hostfsd compares the names of entries.
+    ///
+    /// # Parameters
+    ///
+    /// - `mounts`: The host mounts of the namespace that the path belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidHostMount::UnmappedDeniedPath`] otherwise: no host entry would give the
+    /// path a type, and no listing would show it.
+    ///
+    pub fn check(&self, mounts: &[HostMount]) -> Result<(), InvalidHostMount> {
+        let nested = |mount: &HostMount| {
+            self.target()
+                .zip(mount.target())
+                .all(|(name, other)| same_name(OsStr::new(name), OsStr::new(other)))
+        };
+        if !mounts.iter().any(nested) {
+            return Err(InvalidHostMount::UnmappedDeniedPath(self.guest_path.clone()));
+        }
+        Ok(())
+    }
+
+    /// Returns the components of the path below the hostfs mount point, outermost first.
+    pub(crate) fn target(&self) -> impl Iterator<Item = &str> {
+        components(&self.guest_path)
     }
 }
 
@@ -218,13 +303,18 @@ impl HostMount {
 // InvalidHostMount
 //==================================================================================================
 
-/// Error returned when a host mount is not of the form [`HostMount::SYNTAX`].
+/// Error returned when a host mount is not of the form [`HostMount::SYNTAX`], or when a denied path
+/// is invalid.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InvalidHostMount {
     /// The access, verbatim, is neither `ro` nor `rw`.
     Access(String),
     /// The guest directory, verbatim, is not a valid guest directory of a host mount.
     GuestDirectory(String),
+    /// The denied path, verbatim, is not a valid guest path.
+    DeniedPath(String),
+    /// The denied path, normalized, is neither in nor above a host mount.
+    UnmappedDeniedPath(String),
 }
 
 impl fmt::Display for InvalidHostMount {
@@ -238,6 +328,14 @@ impl fmt::Display for InvalidHostMount {
                 "invalid guest directory (expected {HOSTFS_MOUNT_PATH} or an absolute directory \
                  beneath it, without . or .. components, backslashes, or colons): {directory}"
             ),
+            Self::DeniedPath(path) => write!(
+                f,
+                "invalid denied path (expected {HOSTFS_MOUNT_PATH} or an absolute path beneath \
+                 it, without . or .. components, backslashes, or colons): {path}"
+            ),
+            Self::UnmappedDeniedPath(path) => {
+                write!(f, "denied path neither in nor above a host mount: {path}")
+            },
         }
     }
 }
@@ -266,6 +364,13 @@ fn normalize_guest_directory(directory: &str) -> Result<String, InvalidHostMount
         normalized.push_str(component);
     }
     Ok(normalized)
+}
+
+/// Returns the components of a normalized guest path below the hostfs mount point, outermost first.
+fn components(path: &str) -> impl Iterator<Item = &str> {
+    path[HOSTFS_MOUNT_PATH.len()..]
+        .split('/')
+        .filter(|component| !component.is_empty())
 }
 
 //==================================================================================================

@@ -60,3 +60,31 @@ fn access_is_ro_or_rw() {
     assert_eq!(MountAccess::ReadOnly.to_string(), "ro");
     assert_eq!(MountAccess::ReadWrite.to_string(), "rw");
 }
+
+/// Denied paths are normalized and checked as guest directories are, and must lie in or above a
+/// host mount, compared component by component.
+#[test]
+fn denied_paths_lie_in_or_above_a_mount() {
+    let denied: DeniedPath = DeniedPath::new("/mnt//a/b/").expect("valid denied path");
+    assert_eq!(denied.guest_path(), "/mnt/a/b");
+    for path in ["/tmp", "/mnt/..", "/mnt/a:b"] {
+        assert_eq!(DeniedPath::new(path), Err(InvalidHostMount::DeniedPath(path.to_string())));
+    }
+    let mounts: [HostMount; 1] = [HostMount::parse("rw", "host", "/mnt/a/b").expect("valid mount")];
+    for (path, mapped) in [
+        ("/mnt", true),
+        ("/mnt/a", true),
+        ("/mnt/a/b", true),
+        ("/mnt/a/b/c", true),
+        ("/mnt/a/bc", false),
+        ("/mnt/a/c", false),
+        ("/mnt/c", false),
+    ] {
+        let denied: DeniedPath = DeniedPath::new(path).expect("valid denied path");
+        let expected: Result<(), InvalidHostMount> = match mapped {
+            true => Ok(()),
+            false => Err(InvalidHostMount::UnmappedDeniedPath(path.to_string())),
+        };
+        assert_eq!(denied.check(&mounts), expected, "{path}");
+    }
+}

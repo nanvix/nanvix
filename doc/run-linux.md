@@ -290,6 +290,10 @@ read-only mount fails with `EROFS`, whatever the permissions of the host directo
 a link between two mounts fails with `EXDEV`. The directories between `/mnt` and a guest directory
 that no host mount provides, such as `/mnt` itself in the example above, are read-only and list only
 the mounts beneath them. No two host mounts may share a guest directory.
+
+To deny the guest a path in or above a host mount, repeat the `-host-deny <guest-path>` option, for
+example `-host-deny /mnt/output/secrets`: the listing of its directory still shows it, but
+accessing it, or a path beneath it, fails with `EACCES`, except in the host mounts beneath it.
 See [host-mount.md](host-mount.md) for the design and protocol details.
 
 ### Passing Kernel Arguments
