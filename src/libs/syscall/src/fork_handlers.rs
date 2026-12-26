@@ -27,6 +27,8 @@
 //! takes the locks in the reverse order, which is the lock order of the library: a thread that
 //! holds one of these locks only takes locks that come after it.
 //!
+//! 0. The timers that call a function and their helper thread (see `crate::time::timer_thread`),
+//!    whose holders create the helper thread and timers. The child does not inherit them.
 //! 1. The dynamic loader: its fork gate, which is not a lock (see `crate::fork_gate`), then the
 //!    registry of libraries, then the libraries pinned in the global scope, then the global symbol
 //!    table, then the search paths, then the error that `dlerror()` reports. `fork()` announces
@@ -249,6 +251,11 @@ static REGISTRY: &[ForkHandlers] = &[
         prepare: crate::dlfcn::lock_for_fork,
         parent: crate::dlfcn::unlock_in_parent,
         child: crate::dlfcn::unlock_in_child,
+    },
+    ForkHandlers {
+        prepare: crate::time::timer_thread::lock_for_fork,
+        parent: crate::time::timer_thread::unlock_after_fork,
+        child: crate::time::timer_thread::reset_in_child,
     },
 ];
 
