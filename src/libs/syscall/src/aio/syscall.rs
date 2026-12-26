@@ -22,23 +22,35 @@
 //! of the application runs on it, and the signals that target the process go to the threads of the
 //! application.
 //!
+//! `aio_suspend()` and `close()` check whether the requests that they wait for completed at
+//! intervals that grow from [`POLL_MIN`] to [`POLL_MAX`], and sleep in between, as the kernel
+//! provides no other wait that a caught signal interrupts: a condition variable would have to be
+//! waited for with the signals blocked, as a handler that waits too would otherwise deadlock on its
+//! mutex. They hold no lock while they sleep, so the handlers of caught signals run, and interrupt
+//! the waits of `aio_suspend()`, which is async-signal-safe.
+//!
+//! `aio_cancel()` cancels the requests that are queued, which complete with `ECANCELED`, but not
+//! the request that the worker runs, which it reports as `AIO_NOTCANCELED`. `close()`, and `dup2()`
+//! and `dup3()`, which close their target, cancel the queued requests on the descriptor in the same
+//! way, and then wait until the worker completed the request that it runs on the descriptor, if any,
+//! so that no request reaches the file that a later `open()` gives the same descriptor. A request
+//! that another thread queues on the descriptor while it closes is not ended, as using a descriptor
+//! that another thread closes is a race of the application, also with `read()` and `write()`: the
+//! request runs once the descriptor is closed, and fails with `EBADF`, unless its number was reused.
+//!
 //! - The child of `fork()` has no request in progress and no worker. The copies of the control
 //!   blocks of the requests that were in progress in its parent stay in progress in the child, as
 //!   POSIX leaves them undefined there.
 //! - The kernel replaces the image of a process with a single thread only, so `exec()` first waits
 //!   until the worker ran every request and exited, before it writes back the shared mappings of
 //!   files and reads the executable, which the requests may change. A request that never completes,
-//!   such as a read from a pipe that its writers leave empty, thus blocks `exec()`.
+//!   such as a read from a pipe that its writers leave empty, thus blocks `exec()`, and `close()` on
+//!   its descriptor.
 //! - When the process exits, the requests in progress are dropped, and the request that the worker
 //!   runs completes or not, as POSIX allows.
 //!
 //! A process has at most `AIO_MAX` requests in progress, and further ones fail with `EAGAIN`. The
-//! completions are not notified: only `SIGEV_NONE` is supported. `close()` neither cancels the
-//! requests on its descriptor nor waits for them, as POSIX requires it to do: a request that the
-//! worker runs once the descriptor is closed fails with `EBADF`, or accesses the file that a later
-//! `open()` gave the same descriptor.
-
-// TODO (#3800): cancel the requests on a descriptor that `close()` closes, as `aio_cancel()` would.
+//! completions are not notified: only `SIGEV_NONE` is supported.
 
 //==================================================================================================
 // Imports
@@ -46,25 +58,47 @@
 
 use crate::rpc::SignalMaskGuard;
 use ::alloc::collections::VecDeque;
-use ::config::memory_layout::USER_THREAD_STACK_SIZE;
+use ::config::{
+    fds::MAX_OPEN_FDS,
+    memory_layout::USER_THREAD_STACK_SIZE,
+};
 use ::core::{
     ptr,
+    slice,
     sync::atomic::{
         AtomicI32,
         AtomicU32,
+        AtomicUsize,
         Ordering,
     },
+    time::Duration,
 };
 use ::spin::{
     Mutex,
     MutexGuard,
 };
-use ::sys::error::{
-    Error,
-    ErrorCode,
+use ::sys::{
+    error::{
+        Error,
+        ErrorCode,
+    },
+    kcall::pm::{
+        __kcall_getmonotonic,
+        __kcall_sigcheckpoint,
+        __kcall_sleep,
+    },
+    time::{
+        SystemTime,
+        NANOSECONDS_PER_SECOND,
+    },
 };
 use ::sysapi::{
-    aio::aiocb,
+    aio::{
+        aiocb,
+        AIO_ALLDONE,
+        AIO_CANCELED,
+        AIO_NOTCANCELED,
+    },
     fcntl::{
         file_control_request::F_GETFL,
         file_status_flags::O_APPEND,
@@ -75,12 +109,18 @@ use ::sysapi::{
     },
     limits::AIO_MAX,
     signal::SIGEV_NONE,
+    sys_resource::{
+        rlim_t,
+        rlimit,
+        RLIMIT_NOFILE,
+    },
     sys_types::{
         c_size_t,
         c_ssize_t,
         off_t,
         pthread_t,
     },
+    time::timespec,
     unistd::file_seek::SEEK_CUR,
 };
 
@@ -103,6 +143,12 @@ const STATE_RETURNED: c_int = 3;
 /// Value of [`WORKER`] when no worker is left to join.
 const NO_WORKER: pthread_t = pthread_t::MAX;
 
+/// Shortest interval at which a thread that waits for requests checks whether they completed.
+const POLL_MIN: Duration = Duration::from_millis(1);
+
+/// Longest interval at which a thread that waits for requests checks whether they completed.
+const POLL_MAX: Duration = Duration::from_millis(10);
+
 //==================================================================================================
 // Structures
 //==================================================================================================
@@ -117,6 +163,7 @@ enum Operation {
 }
 
 /// Request that a control block describes, as it was queued.
+#[derive(Clone, Copy)]
 struct Request {
     /// Control block, which receives the status of the request.
     control: *mut aiocb,
@@ -136,9 +183,17 @@ struct Request {
 struct Requests {
     /// Requests that wait for the worker, in the order in which they were queued.
     queue: VecDeque<Request>,
-    /// Number of requests in progress: queued, or run by the worker.
-    in_progress: usize,
+    /// Request that the worker runs, if any.
+    current: Option<Request>,
     /// Whether a worker runs the requests. It stops once the queue is empty.
+    running: bool,
+}
+
+/// Outcome of [`cancel()`].
+struct Cancellation {
+    /// Whether some requests were canceled.
+    canceled: bool,
+    /// Whether the worker runs a request that was to be canceled, which it cannot cancel.
     running: bool,
 }
 
@@ -151,9 +206,15 @@ struct Requests {
 /// its whole life.
 static REQUESTS: Mutex<Requests> = Mutex::new(Requests {
     queue: VecDeque::new(),
-    in_progress: 0,
+    current: None,
     running: false,
 });
+
+/// Number of requests in progress: queued, or run by the worker. Only the threads that hold the lock
+/// of the requests change it, and they lower it with release ordering once they completed the
+/// requests. `close()`, `dup2()`, and `dup3()` read it with acquire ordering, without the lock, to
+/// return at once while no request is in progress, so they observe the completions.
+static IN_PROGRESS: AtomicUsize = AtomicUsize::new(0);
 
 /// Worker that runs, or that exited and that no thread joined yet, or [`NO_WORKER`]. The thread that
 /// swaps a worker out of it joins the worker.
@@ -263,8 +324,8 @@ impl Request {
     ///
     /// # Safety
     ///
-    /// The control block of the request must be valid, and the request must be in progress.
-    unsafe fn complete(self, result: Result<c_size_t, Error>) {
+    /// The control block of the request must be valid, and no other thread may complete the request.
+    unsafe fn complete(&self, result: Result<c_size_t, Error>) {
         let (return_value, error_code): (c_ssize_t, c_int) = match result {
             // The length of a request does not exceed `SSIZE_MAX` (see `read()`), so neither does
             // the number of bytes that it transferred.
@@ -377,6 +438,161 @@ pub unsafe fn aio_return(control: *mut aiocb) -> Result<c_ssize_t, Error> {
     Ok(return_value)
 }
 
+/// Waits until one of the requests of the control blocks of `list`, which has `nent` entries,
+/// completed, or until the monotonic clock measured `timeout`, unless it is null. It returns at once
+/// if one of them, null entries aside, is not in progress, or if none is listed. It fails with
+/// [`ErrorCode::TryAgain`] once the timeout passed, with [`ErrorCode::Interrupted`] once the handler
+/// of a caught signal ran on the calling thread, and with [`ErrorCode::InvalidArgument`] if `nent`
+/// is negative, if `list` is null and `nent` is not zero, or if `timeout` is invalid. It takes no
+/// lock, so it is async-signal-safe.
+///
+/// # Safety
+///
+/// `list` must be null or point to `nent` entries, each of which is null or points to a valid
+/// control block, and `timeout` must be null or point to a valid time interval.
+pub unsafe fn aio_suspend(
+    list: *const *const aiocb,
+    nent: c_int,
+    timeout: *const timespec,
+) -> Result<(), Error> {
+    // SAFETY: the caller guarantees that `list` is null or points to `nent` entries.
+    let entries: &[*const aiocb] = unsafe { entries(list, nent) }?;
+    // A handler may run on return from any kernel call, so take the epoch of the handlers that ran
+    // on this thread first, which the kernel reports from before its own return.
+    let epoch: u32 = __kcall_sigcheckpoint(None, None)?;
+    let deadline: Option<SystemTime> = if timeout.is_null() {
+        None
+    } else {
+        // SAFETY: the caller guarantees that `timeout` points to a valid time interval.
+        let timeout: timespec = unsafe { timeout.read() };
+        let interval: Duration =
+            match (u64::try_from(timeout.tv_sec), u32::try_from(timeout.tv_nsec)) {
+                (Ok(seconds), Ok(nanoseconds)) if nanoseconds < NANOSECONDS_PER_SECOND => {
+                    Duration::new(seconds, nanoseconds)
+                },
+                _ => return Err(invalid("timeout is invalid")),
+            };
+        let mut now: SystemTime = SystemTime::default();
+        __kcall_getmonotonic(&mut now)?;
+        // The clock never reaches a deadline beyond its range.
+        now.checked_add_duration(&interval)
+    };
+
+    let done = || {
+        let mut listed: bool = false;
+        for &control in entries.iter().filter(|control| !control.is_null()) {
+            // SAFETY: the caller guarantees that a non-null entry points to a valid control block.
+            if unsafe { state(control) }.load(Ordering::Acquire) != STATE_IN_PROGRESS {
+                return true;
+            }
+            listed = true;
+        }
+        // No request is in progress to wait for.
+        !listed
+    };
+    wait_until(done, deadline, Some(epoch)).map_err(|error| match error.code {
+        ErrorCode::OperationTimedOut => {
+            Error::new(ErrorCode::TryAgain, "no request completed before the timeout")
+        },
+        _ => error,
+    })
+}
+
+/// Cancels the queued requests on the descriptor `fildes`, or only the request of the control block
+/// `control` unless it is null, which then complete with `ECANCELED`. It returns `AIO_NOTCANCELED`
+/// if the worker runs one of these requests, which it cannot cancel, `AIO_CANCELED` if it canceled
+/// them all, and `AIO_ALLDONE` if none was in progress. It fails with [`ErrorCode::BadFile`] if
+/// `fildes` is not open, and with [`ErrorCode::InvalidArgument`] if `control` is not null and
+/// describes a request on another descriptor.
+///
+/// # Safety
+///
+/// `control` must be null or point to a control block whose descriptor is set.
+pub unsafe fn aio_cancel(fildes: c_int, control: *mut aiocb) -> Result<c_int, Error> {
+    // The descriptor must be open, even if no request is on it.
+    if crate::fdtable::resolve_result(fildes)?.is_none() {
+        let reason: &str = "descriptor is not open";
+        ::syslog::warn!("aio_cancel(): {reason} (fildes={fildes})");
+        return Err(Error::new(ErrorCode::BadFile, reason));
+    }
+    if !control.is_null() {
+        // SAFETY: the caller guarantees that `control` points to a control block whose descriptor
+        // is set.
+        let target: c_int = unsafe { ptr::addr_of!((*control).aio_fildes).read() };
+        if target != fildes {
+            return Err(invalid("control block describes a request on another descriptor"));
+        }
+    }
+
+    let cancellation: Cancellation = cancel(fildes, control);
+    Ok(if cancellation.running {
+        AIO_NOTCANCELED
+    } else if cancellation.canceled {
+        AIO_CANCELED
+    } else {
+        AIO_ALLDONE
+    })
+}
+
+/// Ends the requests on the descriptor `fd`, which `close()` is about to close: cancels the queued
+/// ones, and waits until the worker completed the one that it runs on the descriptor, if any, so
+/// that no request reaches the file that a later `open()` gives the same descriptor. The handlers
+/// of caught signals run meanwhile, but do not end the wait.
+pub(crate) fn end_requests(fd: c_int) {
+    // TODO (#3883): end the requests that other threads queue on the descriptor while it closes.
+    // Keep `close()` fast while no request is in progress.
+    if IN_PROGRESS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    // Cancel again the requests that other threads queue meanwhile on the descriptor.
+    while cancel(fd, ptr::null()).running {
+        let left = || {
+            // `fork()` takes the lock of the requests.
+            let _signal_mask: Option<SignalMaskGuard> = block_signals("end_requests");
+            let requests: MutexGuard<'_, Requests> = REQUESTS.lock();
+            requests.current.is_none_or(|request| request.fildes != fd)
+        };
+        if let Err(_error) = wait_until(left, None, None) {
+            ::syslog::warn!(
+                "end_requests(): failed to wait for request (fd={fd}, error={_error:?})"
+            );
+            return;
+        }
+    }
+}
+
+/// Ends the requests on the descriptor `newfd`, as [`end_requests()`] does, before `dup2()` or
+/// `dup3()` makes it a duplicate of `oldfd`, which closes it, unless `newfd` is `oldfd`. While
+/// requests are in progress, it fails with [`ErrorCode::BadFile`], as `dup2()` and `dup3()` do,
+/// without ending them, if `oldfd` is not open, or if `newfd` is not a descriptor that the process
+/// may allocate, so that `dup2()` and `dup3()` fail without forwarding the duplication.
+///
+/// # Errors
+///
+/// [`ErrorCode::BadFile`] as above, and the errors of resolving `oldfd`, and of getting the limits
+/// on open files.
+pub(crate) fn end_requests_for_dup(oldfd: c_int, newfd: c_int) -> Result<(), Error> {
+    if (oldfd == newfd) || (IN_PROGRESS.load(Ordering::Acquire) == 0) {
+        return Ok(());
+    }
+    if crate::fdtable::resolve_result(oldfd)?.is_none() {
+        let reason: &str = "source descriptor is not open";
+        ::syslog::warn!("end_requests_for_dup(): {reason} (oldfd={oldfd})");
+        return Err(Error::new(ErrorCode::BadFile, reason));
+    }
+    // The VFS daemon bounds the descriptors that the process may allocate in the same way.
+    let limits: rlimit = crate::sys::resource::getrlimit(RLIMIT_NOFILE)?;
+    let bound: rlim_t =
+        rlim_t::try_from(MAX_OPEN_FDS).map_or(limits.rlim_cur, |max| limits.rlim_cur.min(max));
+    if !rlim_t::try_from(newfd).is_ok_and(|newfd| newfd < bound) {
+        let reason: &str = "target descriptor is out of range";
+        ::syslog::warn!("end_requests_for_dup(): {reason} (newfd={newfd})");
+        return Err(Error::new(ErrorCode::BadFile, reason));
+    }
+    end_requests(newfd);
+    Ok(())
+}
+
 /// Waits until the worker ran every request in progress and exited. The kernel replaces the image of
 /// a process with a single thread only, so `exec()` calls it before it writes back the shared
 /// mappings of files and reads the executable, which the requests may change.
@@ -419,8 +635,9 @@ pub(crate) unsafe fn unlock_in_child() {
     // `fork()` blocks the signals that the calling thread could catch until it runs this handler.
     let mut requests: MutexGuard<'_, Requests> = REQUESTS.lock();
     requests.queue.clear();
-    requests.in_progress = 0;
+    requests.current = None;
     requests.running = false;
+    IN_PROGRESS.store(0, Ordering::Relaxed);
     WORKER.store(NO_WORKER, Ordering::Relaxed);
 }
 
@@ -440,9 +657,10 @@ unsafe fn submit(control: *mut aiocb, operation: Operation) -> Result<(), Error>
     loop {
         let previous: pthread_t = {
             let mut requests: MutexGuard<'_, Requests> = REQUESTS.lock();
-            if requests.in_progress >= AIO_MAX {
+            let in_progress: usize = IN_PROGRESS.load(Ordering::Relaxed);
+            if in_progress >= AIO_MAX {
                 let reason: &str = "too many requests in progress";
-                ::syslog::warn!("submit(): {reason} (in_progress={})", requests.in_progress);
+                ::syslog::warn!("submit(): {reason} (in_progress={in_progress})");
                 return Err(Error::new(ErrorCode::TryAgain, reason));
             }
             // Make room for the request first, so that queueing it cannot fail once a worker runs.
@@ -468,13 +686,45 @@ unsafe fn submit(control: *mut aiocb, operation: Operation) -> Result<(), Error>
                 // SAFETY: the caller guarantees that `control` points to a valid control block.
                 unsafe { state(control) }.store(STATE_IN_PROGRESS, Ordering::Relaxed);
                 requests.queue.push_back(request);
-                requests.in_progress += 1;
+                IN_PROGRESS.store(in_progress + 1, Ordering::Relaxed);
                 return Ok(());
             }
             previous
         };
         // Join it once the lock is released, so that other threads do not wait for it to exit.
         join(previous);
+    }
+}
+
+/// Cancels the queued requests on the descriptor `fildes`, or only the request of the control block
+/// `control` unless it is null, which complete with `ECANCELED`, and reports whether the worker runs
+/// one of these requests.
+fn cancel(fildes: c_int, control: *const aiocb) -> Cancellation {
+    let selected = |request: &Request| {
+        (request.fildes == fildes)
+            && (control.is_null() || (request.control.cast_const() == control))
+    };
+    // `fork()` takes the lock of the requests.
+    let _signal_mask: Option<SignalMaskGuard> = block_signals("cancel");
+    let mut requests: MutexGuard<'_, Requests> = REQUESTS.lock();
+    let queued: usize = requests.queue.len();
+    requests.queue.retain(|request| {
+        if !selected(request) {
+            return true;
+        }
+        let error: Error = Error::new(ErrorCode::OperationCanceled, "request was canceled");
+        // SAFETY: the application keeps the control block of a request valid until the request
+        // completes, and only the worker completes the requests, once it dequeued them.
+        unsafe { request.complete(Err(error)) };
+        false
+    });
+    let canceled: usize = queued - requests.queue.len();
+    // The release ordering publishes the completions above before the count drops.
+    let in_progress: usize = IN_PROGRESS.load(Ordering::Relaxed);
+    IN_PROGRESS.store(in_progress.saturating_sub(canceled), Ordering::Release);
+    Cancellation {
+        canceled: canceled != 0,
+        running: requests.current.as_ref().is_some_and(selected),
     }
 }
 
@@ -502,25 +752,81 @@ extern "C" fn run_worker(_arg: usize) -> usize {
     // them again.
     ::core::mem::forget(block_signals("run_worker"));
 
+    let mut finished: Option<(Request, Result<c_size_t, Error>)> = None;
     loop {
         let request: Request = {
             let mut requests: MutexGuard<'_, Requests> = REQUESTS.lock();
-            let Some(request) = requests.queue.pop_front() else {
+            if let Some((request, result)) = finished.take() {
+                // SAFETY: the application keeps the control block of a request valid until the
+                // request completes, and only the worker completes the request that it ran.
+                unsafe { request.complete(result) };
+                // The release ordering publishes the completion before the count drops, as
+                // `close()` reads the count without the lock.
+                let in_progress: usize = IN_PROGRESS.load(Ordering::Relaxed);
+                IN_PROGRESS.store(in_progress.saturating_sub(1), Ordering::Release);
+            }
+            requests.current = requests.queue.pop_front();
+            let Some(request) = requests.current else {
                 requests.running = false;
                 return 0;
             };
             request
         };
-
         // SAFETY: the application keeps the buffer of a request valid until the request completes.
-        let result: Result<c_size_t, Error> = unsafe { request.run() };
-
-        let mut requests: MutexGuard<'_, Requests> = REQUESTS.lock();
-        requests.in_progress = requests.in_progress.saturating_sub(1);
-        // SAFETY: the application keeps the control block of a request valid until the request
-        // completes, and the request is in progress.
-        unsafe { request.complete(result) };
+        finished = Some((request, unsafe { request.run() }));
     }
+}
+
+/// Waits until `done()` holds, which the calling thread checks at intervals that grow from
+/// [`POLL_MIN`] to [`POLL_MAX`], and until the monotonic clock reaches `deadline`, if any. It holds
+/// no lock while it sleeps, so the handlers of caught signals run.
+///
+/// # Errors
+///
+/// - [`ErrorCode::Interrupted`]: `since` is the epoch of the handlers of caught signals that ran on
+///   the calling thread, as `__kcall_sigcheckpoint()` returned it, and a handler ran since.
+/// - [`ErrorCode::OperationTimedOut`]: the monotonic clock reached `deadline`.
+fn wait_until(
+    done: impl Fn() -> bool,
+    deadline: Option<SystemTime>,
+    since: Option<u32>,
+) -> Result<(), Error> {
+    // The epoch of the calling thread tells whether the handler of a caught signal ran since.
+    let interrupted = || -> Result<bool, Error> {
+        match since {
+            Some(epoch) => Ok(__kcall_sigcheckpoint(None, None)? != epoch),
+            None => Ok(false),
+        }
+    };
+    let mut interval: Duration = POLL_MIN;
+    while !done() {
+        if interrupted()? {
+            return Err(Error::new(ErrorCode::Interrupted, "handler of caught signal ran"));
+        }
+        let mut sleep: Duration = interval;
+        if let Some(deadline) = deadline {
+            let mut now: SystemTime = SystemTime::default();
+            __kcall_getmonotonic(&mut now)?;
+            match deadline.checked_sub(&now) {
+                Ok(left) if !left.is_zero() => sleep = sleep.min(left),
+                // A request may have completed, or a handler run, since the checks above.
+                _ if done() => return Ok(()),
+                _ if interrupted()? => {
+                    return Err(Error::new(ErrorCode::Interrupted, "handler of caught signal ran"));
+                },
+                _ => return Err(Error::new(ErrorCode::OperationTimedOut, "deadline passed")),
+            }
+        }
+        let slept: Result<(), Error> = __kcall_sleep(sleep, None);
+        if slept
+            .as_ref()
+            .is_err_and(|error| error.code != ErrorCode::Interrupted)
+        {
+            return slept;
+        }
+        interval = interval.saturating_mul(2).min(POLL_MAX);
+    }
+    Ok(())
 }
 
 /// Joins `worker` unless it is [`NO_WORKER`], which waits until it emptied the queue and exited.
@@ -539,6 +845,24 @@ fn join(worker: pthread_t) {
             },
         }
     }
+}
+
+/// Returns the entries of `list`, which has `nent` entries. It fails with
+/// [`ErrorCode::InvalidArgument`] if `nent` is negative, or if `list` is null and `nent` is not zero.
+///
+/// # Safety
+///
+/// `list` must be null or point to `nent` entries, which stay valid for `'a`.
+unsafe fn entries<'a, T>(list: *const T, nent: c_int) -> Result<&'a [T], Error> {
+    let count: usize = usize::try_from(nent).map_err(|_| invalid("list length is negative"))?;
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if list.is_null() {
+        return Err(invalid("list is null"));
+    }
+    // SAFETY: the caller guarantees that `list` points to `nent` entries, which stay valid for `'a`.
+    Ok(unsafe { slice::from_raw_parts(list, count) })
 }
 
 /// Returns whether the open file description of the descriptor `fd` appends writes (`O_APPEND`).

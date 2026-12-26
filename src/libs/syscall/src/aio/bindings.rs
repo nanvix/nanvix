@@ -9,10 +9,12 @@ use crate::{
     errno::__errno_location,
     semaphore::bindings::to_status,
 };
+use ::sys::error::Error;
 use ::sysapi::{
     aio::aiocb,
     ffi::c_int,
     sys_types::c_ssize_t,
+    time::timespec,
 };
 use ::syslog::trace_libcall;
 
@@ -160,6 +162,91 @@ pub unsafe extern "C" fn aio_error(aiocbp: *const aiocb) -> c_int {
 pub unsafe extern "C" fn aio_return(aiocbp: *mut aiocb) -> c_ssize_t {
     // SAFETY: the caller guarantees that `aiocbp` is null or points to a valid control block.
     unsafe { crate::aio::aio_return(aiocbp) }.unwrap_or_else(|error| {
+        // SAFETY: `__errno_location()` returns a valid pointer to the `errno` of the caller.
+        unsafe { *__errno_location() = error.code.get() };
+        -1
+    })
+}
+
+///
+/// # Description
+///
+/// Waits until one of the asynchronous I/O requests of a list completed, or until a timeout passes.
+/// It returns at once if one of them, null entries aside, is not in progress, or if none is listed.
+/// It checks the requests at intervals of up to ten milliseconds. It is async-signal-safe. It is not
+/// traced, as a handler that ran on return from the kernel call of the trace, before the wait
+/// counts the handlers, would not interrupt the wait.
+///
+/// # Parameters
+///
+/// - `list`: Control blocks of the requests. Null entries are ignored.
+/// - `nent`: Number of entries of `list`.
+/// - `timeout`: Longest time to wait, which the monotonic clock measures, or null to wait without a
+///   limit.
+///
+/// # Returns
+///
+/// Upon successful completion, `0` is returned. Otherwise, `-1` is returned and `errno` is set to
+/// indicate the error: `EAGAIN` if no request completed before the timeout passed, `EINTR` if the
+/// handler of a caught signal ran, or `EINVAL` if `nent` is negative, if `list` is null and `nent`
+/// is not zero, or if `timeout` is invalid.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences raw pointers. It is safe to call it if `list` is
+/// null or points to `nent` entries, each of which is null or points to a valid control block, and
+/// if `timeout` is null or points to a valid time interval.
+///
+/// # References
+///
+/// - <https://pubs.opengroup.org/onlinepubs/9799919799/functions/aio_suspend.html>
+///
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aio_suspend(
+    list: *const *const aiocb,
+    nent: c_int,
+    timeout: *const timespec,
+) -> c_int {
+    // SAFETY: the caller guarantees the requirements of `aio_suspend()`.
+    let result: Result<(), Error> = unsafe { crate::aio::aio_suspend(list, nent, timeout) };
+    to_status("aio_suspend", result.map_err(|error| error.code))
+}
+
+///
+/// # Description
+///
+/// Cancels the asynchronous I/O requests on a file descriptor that are queued, or only one of them.
+/// A canceled request completes: `aio_error()` returns `ECANCELED`, and `aio_return()` returns `-1`.
+/// The request that the worker thread runs cannot be canceled.
+///
+/// # Parameters
+///
+/// - `fildes`: File descriptor.
+/// - `aiocbp`: Control block of the request to cancel, whose descriptor is `fildes`, or null to
+///   cancel all the requests on `fildes`.
+///
+/// # Returns
+///
+/// Upon successful completion, `AIO_NOTCANCELED` is returned if the worker thread runs one of the
+/// requests, `AIO_CANCELED` if they were all canceled, and `AIO_ALLDONE` if none was in progress.
+/// Otherwise, `-1` is returned and `errno` is set to indicate the error: `EBADF` if `fildes` is not
+/// open, or `EINVAL` if the descriptor of `aiocbp` is not `fildes`.
+///
+/// # Safety
+///
+/// This function is unsafe because it dereferences a raw pointer. It is safe to call it if `aiocbp`
+/// is null or points to a control block whose `aio_fildes` member is set.
+///
+/// # References
+///
+/// - <https://pubs.opengroup.org/onlinepubs/9799919799/functions/aio_cancel.html>
+///
+#[unsafe(no_mangle)]
+#[trace_libcall]
+pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int {
+    // SAFETY: the caller guarantees the requirements of `aio_cancel()`.
+    unsafe { crate::aio::aio_cancel(fildes, aiocbp) }.unwrap_or_else(|error| {
+        ::syslog::warn!("aio_cancel(): {:?}", error.code);
         // SAFETY: `__errno_location()` returns a valid pointer to the `errno` of the caller.
         unsafe { *__errno_location() = error.code.get() };
         -1

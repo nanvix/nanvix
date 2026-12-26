@@ -14,13 +14,17 @@ cfg_if::cfg_if! {
     if #[cfg(feature = "syscall")] {
         mod syscall;
         pub use self::syscall::{
+            aio_cancel,
             aio_error,
             aio_read,
             aio_return,
+            aio_suspend,
             aio_write,
         };
         pub(crate) use self::syscall::{
             drain_for_exec,
+            end_requests,
+            end_requests_for_dup,
             lock_for_fork,
             unlock_in_child,
             unlock_in_parent,

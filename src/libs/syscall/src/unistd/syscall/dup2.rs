@@ -51,6 +51,9 @@ pub(super) fn dup2_via_vfsd(oldfd: c_int, newfd: c_int, fd_flags: c_int) -> Resu
 
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
 
+    // `newfd` is closed if it is open, so end its asynchronous I/O requests first, as `close()` does.
+    crate::aio::end_requests_for_dup(oldfd, newfd)?;
+
     // Build request and send it. The descriptors are the caller-facing flat numbers vfsd owns.
     let mut request: Message = Dup2Request::build(
         tid,

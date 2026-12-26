@@ -6,15 +6,29 @@
 file = "aio.h"
 brief = "Asynchronous input and output."
 description = '''
-Declares the POSIX asynchronous I/O control block and operations. A worker
-thread of the C library runs the operations of a process one at a time, in the
-order in which they were queued. Completions are notified with SIGEV_NONE only,
-and aio_suspend(), aio_cancel(), aio_fsync(), and lio_listio() are not provided,
-nor are their constants. The aiocb layout mirrors the Rust definition in the
-sysapi crate (aio.rs).'''
+Declares the POSIX asynchronous I/O control block, constants, and operations. A
+worker thread of the C library runs the operations of a process one at a time,
+in the order in which they were queued. Completions are notified with SIGEV_NONE
+only, and aio_fsync() and lio_listio() are not provided, nor are their
+constants. The aiocb layout mirrors the Rust definition in the sysapi crate
+(aio.rs).'''
 includes = ["signal.h", "sys/types.h", "time.h"]
 guard = "_NANVIX_AIO_H"
 scan_crates = ["syscall"]
+content_order = ["rust_constants:cancel", "rust_types", "section:0"]
+
+[[rust_constants]]
+path = "aio::AIO_CANCELED"
+group = "cancel"
+section_title = "Results of aio_cancel()"
+
+[[rust_constants]]
+path = "aio::AIO_NOTCANCELED"
+group = "cancel"
+
+[[rust_constants]]
+path = "aio::AIO_ALLDONE"
+group = "cancel"
 
 [[rust_types]]
 path = "aio::aiocb"
@@ -23,4 +37,15 @@ field_c_declarations = { aio_buf = "volatile void *aio_buf" }
 
 [[sections]]
 title = "Asynchronous I/O"
-functions = ["aio_read", "aio_write", "aio_error", "aio_return"]
+functions = [
+    "aio_read",
+    "aio_write",
+    "aio_error",
+    "aio_return",
+    "aio_suspend",
+    "aio_cancel",
+]
+
+[overrides]
+aio_suspend = '''
+extern int aio_suspend(const struct aiocb *const list[], int nent, const struct timespec *timeout);'''
