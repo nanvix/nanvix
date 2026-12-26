@@ -25,6 +25,7 @@ pub(crate) mod signal;
 #[cfg(feature = "test")]
 mod signal_test;
 mod sleeping;
+mod stacks;
 mod sync_entry;
 #[cfg(feature = "test")]
 mod sync_test;
@@ -132,6 +133,7 @@ pub use runnable::RunnableProcess;
 pub use running::RunningProcess;
 pub use signal::exception_to_signal;
 pub use sleeping::SleepingProcess;
+pub use stacks::ThreadStacks;
 #[cfg(feature = "test")]
 pub(super) use test::test;
 pub use zombie::ZombieProcess;
@@ -413,6 +415,8 @@ pub struct ProcessState {
     capabilities: Capabilities,
     /// Memory address space.
     vmem: Vmem,
+    /// Stacks of the threads, whose pages are mapped on demand.
+    stacks: ThreadStacks,
     /// Event ownerships.
     events: LinkedList<EventOwnership>,
     /// Incoming messages.
@@ -460,6 +464,7 @@ impl ProcessState {
             termination_credit,
             capabilities: Capabilities::default(),
             vmem,
+            stacks: ThreadStacks::new(),
             events: LinkedList::new(),
             mailbox: Mailbox::default(),
             delivery_cursor: 0,
@@ -633,6 +638,32 @@ impl ProcessState {
 
     pub fn vmem_mut(&mut self) -> &mut Vmem {
         &mut self.vmem
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the stacks of the threads of the process.
+    ///
+    /// # Returns
+    ///
+    /// A reference to the [`ThreadStacks`] of this process.
+    ///
+    pub fn stacks(&self) -> &ThreadStacks {
+        &self.stacks
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the stacks of the threads of the process.
+    ///
+    /// # Returns
+    ///
+    /// A mutable reference to the [`ThreadStacks`] of this process.
+    ///
+    pub fn stacks_mut(&mut self) -> &mut ThreadStacks {
+        &mut self.stacks
     }
 
     ///

@@ -37,7 +37,8 @@ pub struct ThreadCreateArgs {
     /// Second argument to be passed to the user function.
     pub user_fn_arg1: usize,
 
-    /// Base address of the user stack.
+    /// Base address of the user stack. Until the thread exits, the kernel maps the pages of the stack
+    /// that are not mapped yet on demand, as it does those of the stack region of the main thread.
     pub user_stack_base: VirtualAddress,
 
     /// Size of the user stack.

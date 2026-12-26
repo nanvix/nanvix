@@ -11,6 +11,7 @@ use super::{
     sigframe,
     signal,
     signal_test,
+    stacks,
     sync_test,
     test_detach,
 };
@@ -29,5 +30,6 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= sigframe::test();
     passed &= kill_test::test();
     passed &= sync_test::test();
+    passed &= stacks::test::test();
     passed
 }
