@@ -95,9 +95,10 @@ use ::syscall::{
 impl NetBackend {
     /// Returns the events that can complete on `sockfd`: at once if `wait` is `None`, and otherwise
     /// once at least one of them can, unless `wait` is cancelled, before or during the call, which
-    /// fails it with `ECANCELED` (see [`crate::cancel`]). A poll that waits for urgent data waits
-    /// for the urgent mark, as receives do (see [`NetBackend::recv`]): on Windows, receives cross
-    /// the mark, and urgent data stays signaled until it is read, so waiting for it would spin.
+    /// fails it with `ECANCELED`, or its timeout expires, which fails it with `EAGAIN` (see
+    /// [`crate::cancel`]). A poll that waits for urgent data waits for the urgent mark, as receives
+    /// do (see [`NetBackend::recv`]): on Windows, receives cross the mark, and urgent data stays
+    /// signaled until it is read, so waiting for it would spin.
     pub fn poll_socket(
         &self,
         sockfd: i32,
@@ -294,10 +295,11 @@ impl NetBackend {
     /// If the connection cannot complete at once, waits until it completes, or until `wait` is
     /// cancelled, which fails it with `ECANCELED` (see [`crate::cancel`]). If `wait` is `None`, the
     /// call fails instead, with an error for which [`NetError::is_in_progress`] returns `true`
-    /// while the connection goes on in the background. A Unix socket whose listener has a full
-    /// backlog is the exception: it starts no connection and fails with an error for which
-    /// [`NetError::is_would_block`] returns `true`, so the caller must call `connect()` again. A
-    /// call while another one connects the socket fails with `EALREADY`.
+    /// while the connection goes on in the background, as it does if the timeout of `wait`
+    /// expires, as on Linux. A Unix socket whose listener has a full backlog is the exception: it
+    /// starts no connection and fails with an error for which [`NetError::is_would_block`] returns
+    /// `true`, so the caller must call `connect()` again. A call while another one connects the
+    /// socket fails with `EALREADY`.
     pub fn connect(
         &self,
         sockfd: i32,
@@ -331,10 +333,17 @@ impl NetBackend {
         match (result, wait) {
             // The connection goes on in the background, and the socket polls as writable once it
             // completes or fails. Only the call that started it reads its result, which commits
-            // the call.
+            // the call, unless the call times out first.
             (Err(NetError::Errno(ErrorCode::OperationInProgress)), Some(cancellation)) => {
-                cancellation.wait(sockfd, PLATFORM_POLLOUT, Duration::ZERO)?;
-                cancellation.attempt(|| self.connection_result(sockfd))
+                match cancellation.wait(sockfd, PLATFORM_POLLOUT, Duration::ZERO) {
+                    Err(error) if error.is_would_block() => {
+                        Err(NetError::Errno(ErrorCode::OperationInProgress))
+                    },
+                    waited => {
+                        waited?;
+                        cancellation.attempt(|| self.connection_result(sockfd))
+                    },
+                }
             },
             (result, _) => result,
         }
@@ -378,7 +387,8 @@ impl NetBackend {
     /// Returns the new socket file descriptor, in non-blocking mode, and the peer address. If no
     /// connection is pending, waits for one, unless `wait` is `None`, which fails the call with an
     /// error for which [`NetError::is_would_block`] returns `true`, or until `wait` is cancelled,
-    /// which fails it with `ECANCELED` (see [`crate::cancel`]).
+    /// which fails it with `ECANCELED`, or its timeout expires, which fails it with `EAGAIN` (see
+    /// [`crate::cancel`]).
     pub fn accept(
         &self,
         sockfd: i32,
