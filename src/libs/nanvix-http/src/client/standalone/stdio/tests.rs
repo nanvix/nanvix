@@ -451,6 +451,23 @@ async fn fifo_opens_give_up_without_permission_for_the_other_end() {
 }
 
 #[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn fifo_open_stops_at_its_deadline() {
+    let directory: TempDir = TempDir::new().expect("failed to create temporary directory");
+    let fifo: String = mkfifo(&directory, "fifo");
+    // An output endpoint gives up at its deadline, which falls here between two retries of its
+    // open, once nobody read the FIFO by then, and then opens it no more: a reader that opens the
+    // FIFO next sees no writer come and go, which would give it an end of file.
+    let named: StdioPaths<'_> = paths(None, Some(&fifo), None);
+    let opened: Result<StdioEndpoints> =
+        StdioEndpoints::open(named, OPEN_RETRY_INTERVAL * 21 / 2).await;
+    assert!(opened.is_err(), "FIFO without a reader should not open");
+    let reader: pipe::Receiver = receiver(&fifo);
+    let ready: bool = timeout(PENDING_TIME, reader.readable()).await.is_ok();
+    assert!(!ready, "a writer came and went once the open gave up");
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn fifo_open_gives_up_with_interrupt_signal_blocked() {
     let directory: TempDir = TempDir::new().expect("failed to create temporary directory");
