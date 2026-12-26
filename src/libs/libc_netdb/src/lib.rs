@@ -16,7 +16,6 @@ use ::core::{
     ptr,
     slice,
 };
-use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::{
         c_char,
@@ -37,22 +36,32 @@ use ::sysapi::{
         EAI_FAMILY,
         EAI_MEMORY,
         EAI_NONAME,
+        EAI_OVERFLOW,
         EAI_SERVICE,
         EAI_SOCKTYPE,
+        NI_DGRAM,
+        NI_NAMEREQD,
+        NI_NOFQDN,
+        NI_NUMERICHOST,
+        NI_NUMERICSERV,
     },
     netinet_in::{
+        in6_addr,
         in_addr,
         sockaddr_in,
+        sockaddr_in6,
         sockopt_levels::{
             IPPROTO_TCP,
             IPPROTO_UDP,
         },
+        INET6_ADDRSTRLEN,
     },
     sys_socket::{
         sa_family_t,
         sockaddr,
         socket_address_family::{
             AF_INET,
+            AF_INET6,
             AF_UNSPEC,
         },
         socket_types::{
@@ -77,6 +86,9 @@ extern "C" {
     fn malloc(size: c_size_t) -> *mut c_void;
     fn free(ptr: *mut c_void);
     fn inet_aton(cp: *const c_char, inp: *mut in_addr) -> c_int;
+    fn inet_ntop(af: c_int, src: *const c_void, dst: *mut c_char, size: socklen_t)
+        -> *const c_char;
+    fn inet_pton(af: c_int, src: *const c_char, dst: *mut c_void) -> c_int;
 }
 
 //==================================================================================================
@@ -91,6 +103,42 @@ const AI_MASK: c_int = AI_PASSIVE
     | AI_V4MAPPED
     | AI_ALL
     | AI_ADDRCONFIG;
+
+/// Set of all recognized `getnameinfo()` flags.
+const NI_MASK: c_int = NI_NUMERICHOST | NI_NUMERICSERV | NI_NOFQDN | NI_NAMEREQD | NI_DGRAM;
+
+/// Most addresses that `getaddrinfo()` resolves a host to: an IPv4 and an IPv6 one, for a null host
+/// and an unspecified family.
+const MAX_ADDRESSES: usize = 2;
+
+/// IPv6 loopback address (`::1`).
+const IN6ADDR_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+/// IPv4 loopback address (`127.0.0.1`).
+const INADDR_LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+
+/// Character that separates an IPv6 address from the identifier of its scope in text form.
+const SCOPE_DELIMITER: u8 = b'%';
+
+/// Most decimal digits of a 32-bit unsigned integer.
+const DECIMAL_U32_SIZE: usize = 10;
+
+/// Size of a buffer that holds the text form of any IPv6 address with the identifier of its scope,
+/// and a null byte.
+const HOST_TEXT_SIZE: usize = INET6_ADDRSTRLEN + 1 + DECIMAL_U32_SIZE;
+
+//==================================================================================================
+// Structures
+//==================================================================================================
+
+/// Address of a host, in network byte order.
+#[derive(Clone, Copy)]
+enum HostAddress {
+    /// IPv4 address.
+    V4([u8; 4]),
+    /// IPv6 address, and the identifier of its scope.
+    V6([u8; 16], u32),
+}
 
 //==================================================================================================
 // Global State
@@ -143,6 +191,14 @@ pub unsafe extern "C" fn freeaddrinfo(res: *mut addrinfo) {
 ///
 /// Translates the name of a service location (such as a host name) and/or a service name
 /// into a set of socket addresses.
+///
+/// No name resolver is available, so the host must be a numeric address: an IPv4 address in any of
+/// the forms that `inet_aton()` takes, or an IPv6 address, optionally followed by `%` and the
+/// decimal identifier of its scope. An IPv4 address resolves to an IPv6 one only with `AF_INET6`
+/// and `AI_V4MAPPED`, as the IPv4-mapped address (`::ffff:a.b.c.d`), and an IPv6 address does not
+/// resolve with `AF_INET`. A null host resolves to the loopback address, or to the wildcard address
+/// with `AI_PASSIVE`, of the family, and of both families with `AF_UNSPEC`: IPv4 first, then IPv6.
+/// `AI_ADDRCONFIG` has no effect.
 ///
 /// # Parameters
 ///
@@ -197,8 +253,8 @@ pub unsafe extern "C" fn getaddrinfo(
         return EAI_BADFLAGS;
     }
 
-    // Only IPv4 is supported, so anything other than an unspecified or IPv4 family is rejected.
-    if family != AF_UNSPEC && family != AF_INET {
+    // IPv4 and IPv6 are supported, and an unspecified family takes both.
+    if family != AF_UNSPEC && family != AF_INET && family != AF_INET6 {
         return EAI_FAMILY;
     }
 
@@ -212,29 +268,31 @@ pub unsafe extern "C" fn getaddrinfo(
     }
 
     // Resolve the host and service. No name resolver is available, so only numeric forms succeed.
-    let addr: in_addr = match resolve_node(node, flags) {
-        Ok(addr) => addr,
-        Err(code) => return code,
-    };
+    let (addrs, addr_count): ([HostAddress; MAX_ADDRESSES], usize) =
+        match resolve_node(node, family, flags) {
+            Ok(resolved) => resolved,
+            Err(code) => return code,
+        };
     let port: u16 = match resolve_service(service, flags) {
         Ok(port) => port,
         Err(code) => return code,
     };
 
-    // Determine the (socket type, protocol) pairs to emit, one addrinfo node per pair.
+    // Determine the (socket type, protocol) pairs to emit, one addrinfo node per pair and address.
     let mut pairs: [(c_int, c_int); 2] = [(0, 0); 2];
     let count: usize = match fill_socktype_pairs(hint_socktype, hint_protocol, &mut pairs) {
         Ok(count) => count,
         Err(code) => return code,
     };
 
-    // The canonical name, when requested, is attached to the first node only.
+    // The canonical name, when requested, is attached to the first node only: the host, or the text
+    // form of the first address of a null host.
+    let mut null_host_text: [u8; HOST_TEXT_SIZE] = [0; HOST_TEXT_SIZE];
     let canon: Option<&[u8]> = if flags & AI_CANONNAME != 0 {
         Some(if node.is_null() {
-            if flags & AI_PASSIVE != 0 {
-                b"0.0.0.0".as_slice()
-            } else {
-                b"127.0.0.1".as_slice()
+            match format_host(addrs[0], &mut null_host_text) {
+                Some(len) => &null_host_text[..len],
+                None => return EAI_FAIL,
             }
         } else {
             slice::from_raw_parts(node as *const u8, c_str_len(node))
@@ -243,22 +301,25 @@ pub unsafe extern "C" fn getaddrinfo(
         None
     };
 
-    // Build the linked list, freeing any partial result on allocation failure.
+    // Build the linked list, with the nodes of each address in turn, freeing any partial result on
+    // allocation failure.
     let mut head: *mut addrinfo = ptr::null_mut();
     let mut tail: *mut addrinfo = ptr::null_mut();
-    for (index, &(socktype, protocol)) in pairs.iter().take(count).enumerate() {
-        let node_canon: Option<&[u8]> = if index == 0 { canon } else { None };
-        let entry: *mut addrinfo = alloc_node(socktype, protocol, port, addr, node_canon);
-        if entry.is_null() {
-            freeaddrinfo(head);
-            return EAI_MEMORY;
+    for &addr in addrs.iter().take(addr_count) {
+        for &(socktype, protocol) in pairs.iter().take(count) {
+            let node_canon: Option<&[u8]> = if head.is_null() { canon } else { None };
+            let entry: *mut addrinfo = alloc_node(socktype, protocol, port, addr, node_canon);
+            if entry.is_null() {
+                freeaddrinfo(head);
+                return EAI_MEMORY;
+            }
+            if head.is_null() {
+                head = entry;
+            } else {
+                (*tail).ai_next = entry;
+            }
+            tail = entry;
         }
-        if head.is_null() {
-            head = entry;
-        } else {
-            (*tail).ai_next = entry;
-        }
-        tail = entry;
     }
 
     *res = head;
@@ -413,6 +474,11 @@ pub unsafe extern "C" fn getservbyport(port: c_int, proto: *const c_char) -> *mu
 ///
 /// Converts a socket address to a corresponding host and service, in a protocol-independent manner.
 ///
+/// No name resolver and no service database are available, so the host is the numeric form of the
+/// address that `inet_ntop()` writes, followed, for an IPv6 address with a scope, by `%` and the
+/// decimal identifier of the scope, and the service is the decimal port. So the flags other than
+/// `NI_NAMEREQD`, which fails, have no effect.
+///
 /// # Parameters
 ///
 /// - `sa`: Pointer to the socket address structure.
@@ -425,7 +491,15 @@ pub unsafe extern "C" fn getservbyport(port: c_int, proto: *const c_char) -> *mu
 ///
 /// # Returns
 ///
-/// Returns `0` on success, or a nonzero error code on failure.
+/// Returns `0` on success, or one of these error codes on failure:
+///
+/// - `EAI_BADFLAGS`: `flags` has a bit set that is not a recognized flag.
+/// - `EAI_FAMILY`: the address is not an IPv4 or an IPv6 one, or `salen` is too small for it.
+/// - `EAI_NONAME`: both `host` and `serv` are null, or the host is requested with `NI_NAMEREQD`.
+/// - `EAI_OVERFLOW`: the host or the service does not fit in its buffer with a null byte.
+///
+/// The host is not returned if `host` is null or `hostlen` is zero, and neither is the service if
+/// `serv` is null or `servlen` is zero.
 ///
 /// # Safety
 ///
@@ -446,8 +520,48 @@ pub unsafe extern "C" fn getnameinfo(
     servlen: socklen_t,
     flags: c_int,
 ) -> c_int {
-    ::syslog::debug!("getnameinfo(): not implemented");
-    ErrorCode::InvalidSysCall.get()
+    // Reject flags outside the recognized set.
+    if flags & !NI_MASK != 0 {
+        return EAI_BADFLAGS;
+    }
+
+    // At least one of `host` and `serv` must be supplied.
+    if host.is_null() && serv.is_null() {
+        return EAI_NONAME;
+    }
+
+    let (addr, port): (HostAddress, u16) = match read_socket_address(sa, salen) {
+        Some(found) => found,
+        None => return EAI_FAMILY,
+    };
+
+    if !host.is_null() && hostlen != 0 {
+        // A name is required, but there is no resolver to find one.
+        if flags & NI_NAMEREQD != 0 {
+            return EAI_NONAME;
+        }
+        let mut text: [u8; HOST_TEXT_SIZE] = [0; HOST_TEXT_SIZE];
+        let len: usize = match format_host(addr, &mut text) {
+            Some(len) => len,
+            None => return EAI_FAIL,
+        };
+        if !copy_text(&text[..len], host, hostlen) {
+            return EAI_OVERFLOW;
+        }
+    }
+
+    if !serv.is_null() && servlen != 0 {
+        let mut text: [u8; DECIMAL_U32_SIZE] = [0; DECIMAL_U32_SIZE];
+        let len: usize = match write_decimal(u32::from(port), &mut text, 0) {
+            Some(len) => len,
+            None => return EAI_FAIL,
+        };
+        if !copy_text(&text[..len], serv, servlen) {
+            return EAI_OVERFLOW;
+        }
+    }
+
+    0
 }
 
 ///
@@ -538,44 +652,296 @@ pub unsafe extern "C" fn __h_errno() -> *mut c_int {
 ///
 /// # Description
 ///
-/// Resolves the `node` argument of `getaddrinfo()` into an IPv4 address. Because no name resolver
-/// is available, only numeric address strings are accepted; a null `node` yields the loopback
-/// address, or `INADDR_ANY` when `AI_PASSIVE` is set.
+/// Resolves the `node` argument of `getaddrinfo()` into addresses of the family `family`. Because
+/// no name resolver is available, only numeric address strings are accepted (see `getaddrinfo()`);
+/// a null `node` yields the loopback address, or the wildcard address when `AI_PASSIVE` is set, of
+/// the family, or of both families, IPv4 first, if it is unspecified.
 ///
 /// # Parameters
 ///
 /// - `node`: Pointer to a null-terminated host string, or null.
+/// - `family`: The `ai_family` value supplied through the `hints` structure.
 /// - `flags`: The `ai_flags` value supplied through the `hints` structure.
 ///
 /// # Returns
 ///
-/// The resolved [`in_addr`] on success, or an `EAI_*` error code on failure.
+/// The resolved addresses and their number on success, or an `EAI_*` error code on failure.
 ///
 /// # Safety
 ///
 /// The caller must ensure `node` is either null or a valid null-terminated string.
 ///
-unsafe fn resolve_node(node: *const c_char, flags: c_int) -> Result<in_addr, c_int> {
+unsafe fn resolve_node(
+    node: *const c_char,
+    family: c_int,
+    flags: c_int,
+) -> Result<([HostAddress; MAX_ADDRESSES], usize), c_int> {
+    let mut addrs: [HostAddress; MAX_ADDRESSES] = [HostAddress::V4([0; 4]); MAX_ADDRESSES];
+
     if node.is_null() {
         // With `AI_PASSIVE` the result is meant for binding, so use the wildcard address;
         // otherwise use the loopback address.
-        let s_addr: u32 = if flags & AI_PASSIVE != 0 {
-            // INADDR_ANY (0.0.0.0).
-            0
-        } else {
-            // INADDR_LOOPBACK (127.0.0.1), stored in network byte order.
-            0x7f00_0001u32.to_be()
-        };
-        return Ok(in_addr { s_addr });
+        let passive: bool = flags & AI_PASSIVE != 0;
+        let mut count: usize = 0;
+        if family != AF_INET6 {
+            addrs[count] = HostAddress::V4(if passive { [0; 4] } else { INADDR_LOOPBACK });
+            count += 1;
+        }
+        if family != AF_INET {
+            addrs[count] = HostAddress::V6(if passive { [0; 16] } else { IN6ADDR_LOOPBACK }, 0);
+            count += 1;
+        }
+        return Ok((addrs, count));
     }
 
+    // An IPv4 address resolves to an IPv6 one only as its IPv4-mapped address, on request.
     let mut addr: in_addr = in_addr { s_addr: 0 };
     if inet_aton(node, &raw mut addr) != 0 {
-        Ok(addr)
-    } else {
-        // Not a numeric address, and there is no resolver to consult.
-        Err(EAI_NONAME)
+        // The address is in network byte order, so its bytes are in that order.
+        let octets: [u8; 4] = addr.s_addr.to_ne_bytes();
+        addrs[0] = match family {
+            AF_INET6 if flags & AI_V4MAPPED != 0 => HostAddress::V6(ipv4_mapped(octets), 0),
+            AF_INET6 => return Err(EAI_NONAME),
+            _ => HostAddress::V4(octets),
+        };
+        return Ok((addrs, 1));
     }
+
+    match parse_ipv6_host(node) {
+        Some((octets, scope)) if family != AF_INET => {
+            addrs[0] = HostAddress::V6(octets, scope);
+            Ok((addrs, 1))
+        },
+        // Not a numeric address of the family, and there is no resolver to consult.
+        _ => Err(EAI_NONAME),
+    }
+}
+
+///
+/// # Description
+///
+/// Parses a numeric IPv6 host: an IPv6 address in a text form that `inet_pton()` takes, optionally
+/// followed by `%` and the decimal identifier of its scope.
+///
+/// # Parameters
+///
+/// - `node`: Pointer to a null-terminated host string.
+///
+/// # Returns
+///
+/// The address, in network byte order, and the identifier of its scope (0 if it has none), or
+/// [`None`] if `node` is not a numeric IPv6 host.
+///
+/// # Safety
+///
+/// The caller must ensure `node` is a valid null-terminated string.
+///
+unsafe fn parse_ipv6_host(node: *const c_char) -> Option<([u8; 16], u32)> {
+    let host: &[u8] = slice::from_raw_parts(node as *const u8, c_str_len(node));
+    let (address, scope): (&[u8], Option<&[u8]>) =
+        match host.iter().position(|byte| *byte == SCOPE_DELIMITER) {
+            Some(index) => (&host[..index], Some(&host[index + 1..])),
+            None => (host, None),
+        };
+
+    // Copy the address, which `inet_pton()` takes as a null-terminated string.
+    let mut text: [u8; INET6_ADDRSTRLEN] = [0; INET6_ADDRSTRLEN];
+    if address.len() >= text.len() {
+        return None;
+    }
+    text[..address.len()].copy_from_slice(address);
+    let mut octets: [u8; 16] = [0; 16];
+    if inet_pton(AF_INET6, text.as_ptr().cast::<c_char>(), octets.as_mut_ptr().cast::<c_void>())
+        != 1
+    {
+        return None;
+    }
+
+    let scope_id: u32 = match scope {
+        Some(digits) => parse_decimal(digits)?,
+        None => 0,
+    };
+    Some((octets, scope_id))
+}
+
+///
+/// # Description
+///
+/// Parses a decimal 32-bit unsigned integer.
+///
+/// # Returns
+///
+/// The integer, or [`None`] if `digits` is empty, holds a byte other than a decimal digit, or
+/// exceeds a 32-bit unsigned integer.
+///
+fn parse_decimal(digits: &[u8]) -> Option<u32> {
+    if digits.is_empty() {
+        return None;
+    }
+    digits.iter().try_fold(0u32, |value, &byte| {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value.checked_mul(10)?.checked_add(u32::from(byte - b'0'))
+    })
+}
+
+///
+/// # Description
+///
+/// Returns the IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) of the IPv4 address `octets`, both in
+/// network byte order.
+///
+fn ipv4_mapped(octets: [u8; 4]) -> [u8; 16] {
+    let mut mapped: [u8; 16] = [0; 16];
+    mapped[10] = 0xff;
+    mapped[11] = 0xff;
+    mapped[12..].copy_from_slice(&octets);
+    mapped
+}
+
+///
+/// # Description
+///
+/// Reads the IPv4 or IPv6 socket address of `salen` bytes at `sa` that `getnameinfo()` converts.
+///
+/// # Returns
+///
+/// The address and its port, in host byte order, or [`None`] if `sa` is null, or if the address
+/// is not an IPv4 or an IPv6 one, or is shorter than the structure of its family.
+///
+/// # Safety
+///
+/// The caller must ensure that `sa`, if not null, points to at least `salen` readable bytes.
+///
+unsafe fn read_socket_address(sa: *const c_void, salen: socklen_t) -> Option<(HostAddress, u16)> {
+    if sa.is_null() {
+        return None;
+    }
+    // Read only the members that the conversion uses.
+    let bytes: *const u8 = sa.cast::<u8>();
+    let len: usize = salen as usize;
+    if len < mem::offset_of!(sockaddr, sa_family) + mem::size_of::<sa_family_t>() {
+        return None;
+    }
+    let family: c_int = c_int::from(*bytes.add(mem::offset_of!(sockaddr, sa_family)));
+    match family {
+        AF_INET if len >= mem::size_of::<sockaddr_in>() => {
+            let port: [u8; 2] = read_bytes(bytes, mem::offset_of!(sockaddr_in, sin_port));
+            let octets: [u8; 4] = read_bytes(bytes, mem::offset_of!(sockaddr_in, sin_addr));
+            Some((HostAddress::V4(octets), u16::from_be_bytes(port)))
+        },
+        AF_INET6 if len >= mem::size_of::<sockaddr_in6>() => {
+            let port: [u8; 2] = read_bytes(bytes, mem::offset_of!(sockaddr_in6, sin6_port));
+            let octets: [u8; 16] = read_bytes(bytes, mem::offset_of!(sockaddr_in6, sin6_addr));
+            let scope: [u8; 4] = read_bytes(bytes, mem::offset_of!(sockaddr_in6, sin6_scope_id));
+            // The identifier of the scope is in host byte order.
+            Some((HostAddress::V6(octets, u32::from_ne_bytes(scope)), u16::from_be_bytes(port)))
+        },
+        _ => None,
+    }
+}
+
+///
+/// # Description
+///
+/// Reads the `N` bytes at the offset `offset` from `bytes`, which need no alignment.
+///
+/// # Safety
+///
+/// The caller must ensure that the bytes are readable.
+///
+unsafe fn read_bytes<const N: usize>(bytes: *const u8, offset: usize) -> [u8; N] {
+    bytes.add(offset).cast::<[u8; N]>().read()
+}
+
+///
+/// # Description
+///
+/// Writes the text form of the address `addr` into `text`: the numeric form that `inet_ntop()`
+/// writes, followed, for an IPv6 address with a scope, by `%` and the decimal identifier of the
+/// scope.
+///
+/// # Returns
+///
+/// The length of the text, without a terminating null byte, or [`None`] if the address cannot be
+/// formatted.
+///
+fn format_host(addr: HostAddress, text: &mut [u8; HOST_TEXT_SIZE]) -> Option<usize> {
+    let (af, scope): (c_int, u32) = match addr {
+        HostAddress::V4(_) => (AF_INET, 0),
+        HostAddress::V6(_, scope) => (AF_INET6, scope),
+    };
+    let src: *const c_void = match &addr {
+        HostAddress::V4(octets) => octets.as_ptr().cast::<c_void>(),
+        HostAddress::V6(octets, _) => octets.as_ptr().cast::<c_void>(),
+    };
+    let dst: *mut c_char = text.as_mut_ptr().cast::<c_char>();
+    // SAFETY: `src` points to the bytes of an address of the family `af`, and `dst` to a buffer
+    // larger than the text form of any address of the family, with its null byte.
+    if unsafe { inet_ntop(af, src, dst, INET6_ADDRSTRLEN as socklen_t) }.is_null() {
+        return None;
+    }
+    let mut len: usize = text.iter().position(|byte| *byte == 0)?;
+    if scope != 0 {
+        text[len] = SCOPE_DELIMITER;
+        len = write_decimal(scope, text, len + 1)?;
+    }
+    Some(len)
+}
+
+///
+/// # Description
+///
+/// Writes the decimal digits of `value` into `buffer`, from the offset `start` on.
+///
+/// # Returns
+///
+/// The offset past the last digit, or [`None`] if the digits do not fit.
+///
+fn write_decimal(mut value: u32, buffer: &mut [u8], start: usize) -> Option<usize> {
+    let mut digits: [u8; DECIMAL_U32_SIZE] = [0; DECIMAL_U32_SIZE];
+    let mut count: usize = 0;
+    loop {
+        digits[count] = b'0' + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let end: usize = start.checked_add(count)?;
+    for (byte, digit) in buffer
+        .get_mut(start..end)?
+        .iter_mut()
+        .zip(digits[..count].iter().rev())
+    {
+        *byte = *digit;
+    }
+    Some(end)
+}
+
+///
+/// # Description
+///
+/// Copies `text` into the buffer of `size` bytes at `dst`, with a terminating null byte, if it
+/// fits.
+///
+/// # Returns
+///
+/// Whether `text` fits in the buffer, with its null byte.
+///
+/// # Safety
+///
+/// The caller must ensure that `dst` points to at least `size` writable bytes.
+///
+unsafe fn copy_text(text: &[u8], dst: *mut c_char, size: socklen_t) -> bool {
+    if text.len() >= size as usize {
+        return false;
+    }
+    ptr::copy_nonoverlapping(text.as_ptr(), dst.cast::<u8>(), text.len());
+    *dst.add(text.len()) = 0;
+    true
 }
 
 ///
@@ -739,16 +1105,16 @@ fn resolve_protocol(socktype: c_int, protocol: c_int) -> c_int {
 ///
 /// # Description
 ///
-/// Allocates and initializes a single addrinfo node. The node, its [`sockaddr_in`], and its
-/// optional canonical name are packed into one allocation so that `freeaddrinfo()` can release the
-/// whole entry with a single call to `free()`.
+/// Allocates and initializes a single addrinfo node. The node, its socket address (a
+/// [`sockaddr_in`] or a [`sockaddr_in6`]), and its optional canonical name are packed into one
+/// allocation so that `freeaddrinfo()` can release the whole entry with a single call to `free()`.
 ///
 /// # Parameters
 ///
 /// - `socktype`: Socket type to record in the node.
 /// - `protocol`: Protocol to record in the node.
 /// - `port`: Port number in host byte order.
-/// - `addr`: IPv4 address in network byte order.
+/// - `addr`: Address of the node.
 /// - `canon`: Optional canonical name bytes (without the terminating NUL).
 ///
 /// # Returns
@@ -763,11 +1129,19 @@ unsafe fn alloc_node(
     socktype: c_int,
     protocol: c_int,
     port: u16,
-    addr: in_addr,
+    addr: HostAddress,
     canon: Option<&[u8]>,
 ) -> *mut addrinfo {
+    // The socket address follows the node, which keeps it aligned.
+    const {
+        assert!(mem::size_of::<addrinfo>().is_multiple_of(mem::align_of::<sockaddr_in>()));
+        assert!(mem::size_of::<addrinfo>().is_multiple_of(mem::align_of::<sockaddr_in6>()));
+    }
     let ai_size: usize = mem::size_of::<addrinfo>();
-    let sa_size: usize = mem::size_of::<sockaddr_in>();
+    let sa_size: usize = match addr {
+        HostAddress::V4(_) => mem::size_of::<sockaddr_in>(),
+        HostAddress::V6(..) => mem::size_of::<sockaddr_in6>(),
+    };
     let canon_size: usize = canon.map_or(0, |bytes| bytes.len() + 1);
     let total: usize = ai_size + sa_size + canon_size;
 
@@ -777,7 +1151,7 @@ unsafe fn alloc_node(
     }
 
     // Carve the block into the addrinfo header, the socket address, and the canonical name.
-    let sa_ptr: *mut sockaddr_in = block.add(ai_size) as *mut sockaddr_in;
+    let sa_ptr: *mut u8 = block.add(ai_size);
     let canon_ptr: *const c_char = match canon {
         Some(bytes) => {
             let dst: *mut u8 = block.add(ai_size + sa_size);
@@ -788,19 +1162,38 @@ unsafe fn alloc_node(
         None => ptr::null(),
     };
 
-    // `sockaddr_in` is packed, so build the value and write it as a whole.
-    let sin: sockaddr_in = sockaddr_in {
-        sin_len: sa_size as u8,
-        sin_family: AF_INET as sa_family_t,
-        sin_port: port.to_be(),
-        sin_addr: addr,
-        sin_zero: [0; 8],
+    // Build the socket address and write it as a whole.
+    let family: c_int = match addr {
+        HostAddress::V4(octets) => {
+            let sin: sockaddr_in = sockaddr_in {
+                sin_len: sa_size as u8,
+                sin_family: AF_INET as sa_family_t,
+                sin_port: port.to_be(),
+                sin_addr: in_addr {
+                    s_addr: u32::from_ne_bytes(octets),
+                },
+                sin_zero: [0; 8],
+            };
+            ptr::write(sa_ptr as *mut sockaddr_in, sin);
+            AF_INET
+        },
+        HostAddress::V6(octets, scope_id) => {
+            let sin6: sockaddr_in6 = sockaddr_in6 {
+                sin6_len: sa_size as u8,
+                sin6_family: AF_INET6 as sa_family_t,
+                sin6_port: port.to_be(),
+                sin6_flowinfo: 0,
+                sin6_addr: in6_addr { s6_addr: octets },
+                sin6_scope_id: scope_id,
+            };
+            ptr::write(sa_ptr as *mut sockaddr_in6, sin6);
+            AF_INET6
+        },
     };
-    ptr::write(sa_ptr, sin);
 
     let info: addrinfo = addrinfo {
         ai_flags: 0,
-        ai_family: AF_INET,
+        ai_family: family,
         ai_socktype: socktype,
         ai_protocol: protocol,
         ai_addrlen: sa_size as socklen_t,
