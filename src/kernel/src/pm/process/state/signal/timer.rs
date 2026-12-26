@@ -23,6 +23,12 @@
 //! turn, oldest first, and the signal stays pending until the last of them is delivered. The
 //! delivery of a notification reports the value of its timer.
 //!
+//! A POSIX timer that notifies a thread (`SIGEV_THREAD`) queues its notifications in the same way,
+//! but it posts no signal. The thread of the C library that runs the notification functions takes
+//! them in turn, oldest first, and sleeps while none is queued: the process manager wakes it when a
+//! timer queues one. The C library can end that wait, for instance before it replaces the image of
+//! the process.
+//!
 
 //==================================================================================================
 // Modules
@@ -44,12 +50,14 @@ use ::sys::{
     },
     pm::{
         SigSet,
+        ThreadIdentifier,
         TimerEvent,
         TimerSpec,
         DELAYTIMER_MAX,
         SIGALRM,
         SIGEV_NONE,
         SIGEV_SIGNAL,
+        SIGEV_THREAD,
         SIG_MAX,
         TIMER_MAX,
     },
@@ -123,9 +131,12 @@ struct PosixTimer {
     /// Reload value of the timer: its period, or zero for a one-shot timer. A disarmed timer keeps
     /// the reload value of its last setting.
     interval: Duration,
-    /// Signal posted on each expiration, or zero for no notification.
+    /// Signal posted on each expiration, or zero for no signal.
     signo: usize,
-    /// Value that accompanies the signal.
+    /// Whether the expirations of the timer are notified to the thread that waits for them
+    /// (`SIGEV_THREAD`) rather than with a signal.
+    notifies_thread: bool,
+    /// Value that accompanies the notifications of the timer.
     value: usize,
     /// Sequence number of the notification of the timer that awaits delivery, if any.
     queued: Option<u64>,
@@ -163,6 +174,32 @@ pub struct TimerTable {
     alarm: Option<SystemTime>,
     /// POSIX timers, allocated by the first `timer_create()`.
     timers: Option<Box<PosixTimers>>,
+    /// Thread that sleeps until a POSIX timer that notifies a thread queues a notification, if any.
+    waiter: Option<ThreadIdentifier>,
+    /// Whether the wait for the notifications of the POSIX timers that notify a thread was ended,
+    /// which the current wait, or else the next one, reports.
+    wait_ended: bool,
+}
+
+///
+/// # Description
+///
+/// Outcome of a step of the wait of a thread for the notifications of the POSIX timers that notify
+/// a thread (see [`TimerTable::wait_for_notification`]).
+///
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitStep {
+    /// The notification of a timer was taken.
+    Notified {
+        /// Identifier of the timer.
+        id: u32,
+        /// Value of the timer.
+        value: usize,
+    },
+    /// The wait was ended.
+    Ended,
+    /// No notification awaits delivery: the thread is recorded as the waiter, and must sleep.
+    Sleep,
 }
 
 //==================================================================================================
@@ -275,6 +312,19 @@ impl PosixTimer {
         });
         Some(u32::try_from(expirations).unwrap_or(u32::MAX))
     }
+
+    /// Queues a notification of the timer for `expirations` expirations, with the sequence number
+    /// `sequence`, which then advances, or counts them as overruns if a notification of the timer
+    /// already awaits delivery.
+    fn queue(&mut self, expirations: u32, sequence: &mut u64) {
+        if self.queued.is_some() {
+            self.overrun = self.overrun.saturating_add(expirations).min(OVERRUN_MAX);
+        } else {
+            self.queued = Some(*sequence);
+            *sequence = sequence.wrapping_add(1);
+            self.overrun = expirations.saturating_sub(1).min(OVERRUN_MAX);
+        }
+    }
 }
 
 impl TimerTable {
@@ -323,17 +373,18 @@ impl TimerTable {
     /// # Errors
     ///
     /// - [`ErrorCode::InvalidArgument`] if `event` requests another notification method than
-    ///   [`SIGEV_NONE`] or [`SIGEV_SIGNAL`], or an invalid signal.
+    ///   [`SIGEV_NONE`], [`SIGEV_SIGNAL`] or [`SIGEV_THREAD`], or an invalid signal.
     /// - [`ErrorCode::TryAgain`] if the table is full or the kernel heap is out of memory.
     ///
     pub fn create(&mut self, clock: TimerClock, event: Option<&TimerEvent>) -> Result<u32, Error> {
-        let (signo, value): (usize, Option<usize>) = match event {
-            None => (SIGALRM, None),
-            Some(event) if event.notify == SIGEV_NONE => (0, Some(event.value)),
+        let (signo, notifies_thread, value): (usize, bool, Option<usize>) = match event {
+            None => (SIGALRM, false, None),
+            Some(event) if event.notify == SIGEV_NONE => (0, false, Some(event.value)),
             Some(event) if event.notify == SIGEV_SIGNAL => match usize::try_from(event.signo) {
-                Ok(signo) if (1..=SIG_MAX).contains(&signo) => (signo, Some(event.value)),
+                Ok(signo) if (1..=SIG_MAX).contains(&signo) => (signo, false, Some(event.value)),
                 _ => return Err(invalid_argument("invalid timer signal")),
             },
+            Some(event) if event.notify == SIGEV_THREAD => (0, true, Some(event.value)),
             Some(_) => return Err(invalid_argument("unsupported timer notification")),
         };
 
@@ -361,6 +412,7 @@ impl TimerTable {
             deadline: None,
             interval: Duration::ZERO,
             signo,
+            notifies_thread,
             value: value.unwrap_or(id as usize),
             queued: None,
             overrun: 0,
@@ -372,7 +424,8 @@ impl TimerTable {
     ///
     /// # Description
     ///
-    /// Deletes a POSIX timer. A signal that the timer posted stays pending.
+    /// Deletes a POSIX timer. A signal that the timer posted stays pending, but a notification that
+    /// it queued for the thread that waits for them is discarded.
     ///
     /// # Parameters
     ///
@@ -512,7 +565,8 @@ impl TimerTable {
     /// Expires the due POSIX timers.
     ///
     /// A timer whose signal is discarded queues no notification. A timer whose notification awaits
-    /// delivery counts its expirations as overruns instead of queuing another one.
+    /// delivery counts its expirations as overruns instead of queuing another one. A timer that
+    /// notifies a thread generates no signal.
     ///
     /// # Parameters
     ///
@@ -541,6 +595,10 @@ impl TimerTable {
             let Some(expirations) = timer.expire(now) else {
                 continue;
             };
+            if timer.notifies_thread {
+                timer.queue(expirations, &mut timers.sequence);
+                continue;
+            }
             if timer.signo == 0 {
                 continue;
             }
@@ -549,16 +607,10 @@ impl TimerTable {
             if discarded(timer.signo) {
                 continue;
             }
-            if timer.queued.is_some() {
-                timer.overrun = timer.overrun.saturating_add(expirations).min(OVERRUN_MAX);
-            } else {
-                if (pending & bit) == 0 {
-                    timers.owned |= bit;
-                }
-                timer.queued = Some(timers.sequence);
-                timers.sequence = timers.sequence.wrapping_add(1);
-                timer.overrun = expirations.saturating_sub(1).min(OVERRUN_MAX);
+            if timer.queued.is_none() && (pending & bit) == 0 {
+                timers.owned |= bit;
             }
+            timer.queue(expirations, &mut timers.sequence);
         }
         generated
     }
@@ -675,6 +727,94 @@ impl TimerTable {
     ///
     /// # Description
     ///
+    /// Runs a step of the wait of a thread for the notifications of the POSIX timers that notify a
+    /// thread. The end of the wait comes first, so that timers that keep queuing notifications
+    /// cannot delay it, and it leaves their notifications queued. Then the oldest notification is
+    /// taken, and its timer records its overrun count. Otherwise, the thread is recorded as the
+    /// waiter, which [`Self::notified_waiter`] reports once it must be woken.
+    ///
+    /// # Parameters
+    ///
+    /// - `tid`: Identifier of the waiting thread.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, the outcome of the step is returned. Upon failure, an error is returned
+    /// instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::ResourceBusy`] if another thread waits for these notifications.
+    ///
+    pub fn wait_for_notification(&mut self, tid: ThreadIdentifier) -> Result<WaitStep, Error> {
+        if let Some(waiter) = self.waiter.filter(|&waiter| waiter != tid) {
+            let reason: &'static str = "another thread waits for timer notifications";
+            error!("{reason} (tid={tid:?}, waiter={waiter:?})");
+            return Err(Error::new(ErrorCode::ResourceBusy, reason));
+        }
+        if ::core::mem::take(&mut self.wait_ended) {
+            return Ok(WaitStep::Ended);
+        }
+        if let Some((id, value)) = self.take_thread_notification() {
+            return Ok(WaitStep::Notified { id, value });
+        }
+        self.waiter = Some(tid);
+        Ok(WaitStep::Sleep)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Clears the record of a thread as the waiter for the notifications of the POSIX timers that
+    /// notify a thread, once it stops waiting.
+    ///
+    /// # Parameters
+    ///
+    /// - `tid`: Identifier of the thread.
+    ///
+    pub fn stop_waiting(&mut self, tid: ThreadIdentifier) {
+        if self.waiter == Some(tid) {
+            self.waiter = None;
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Ends the wait for the notifications of the POSIX timers that notify a thread: the waiter, or
+    /// else the next thread that waits, stops waiting at once (see [`Self::wait_for_notification`]).
+    ///
+    /// # Returns
+    ///
+    /// The waiter, which the caller must wake, if any.
+    ///
+    pub fn end_wait(&mut self) -> Option<ThreadIdentifier> {
+        self.wait_ended = true;
+        self.waiter
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the waiter for the notifications of the POSIX timers that notify a thread if one of
+    /// these notifications awaits delivery, or if the wait was ended, so that it must be woken.
+    ///
+    /// # Returns
+    ///
+    /// The identifier of the waiter, or [`None`] if no thread must be woken.
+    ///
+    pub fn notified_waiter(&self) -> Option<ThreadIdentifier> {
+        self.waiter.filter(|_| {
+            self.wait_ended
+                || self
+                    .iter()
+                    .any(|timer| timer.notifies_thread && timer.queued.is_some())
+        })
+    }
+
+    ///
+    /// # Description
+    ///
     /// Reports whether the process has POSIX timers.
     ///
     /// # Returns
@@ -688,10 +828,28 @@ impl TimerTable {
     ///
     /// # Description
     ///
-    /// Deletes all POSIX timers, leaving the `alarm()` timer in place.
+    /// Deletes all POSIX timers, and the state of the wait for the notifications of those that
+    /// notify a thread, leaving the `alarm()` timer in place.
     ///
     pub fn delete_posix_timers(&mut self) {
-        self.timers = None;
+        *self = Self {
+            alarm: self.alarm,
+            ..Self::default()
+        };
+    }
+
+    /// Takes the oldest notification that a POSIX timer that notifies a thread queued, if any, and
+    /// returns the identifier and the value of its timer, which records its overrun count.
+    fn take_thread_notification(&mut self) -> Option<(u32, usize)> {
+        let timers: &mut PosixTimers = self.timers.as_deref_mut()?;
+        let (id, timer): (u32, &mut PosixTimer) = (1u32..)
+            .zip(timers.slots.iter_mut())
+            .filter_map(|(id, slot)| Some((id, slot.as_deref_mut()?)))
+            .filter(|(_, timer)| timer.notifies_thread && timer.queued.is_some())
+            .min_by_key(|(_, timer)| timer.queued)?;
+        timer.queued = None;
+        timer.delivered_overrun = ::core::mem::take(&mut timer.overrun);
+        Some((id, timer.value))
     }
 
     /// Returns the slot of the timer table that `id` names, if any.

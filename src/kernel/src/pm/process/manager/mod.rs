@@ -2236,7 +2236,8 @@ impl ProcessManager {
     }
 
     // Traverses the list of sleeping processes, checking for expired alarms and moving processes
-    // whose alarms have expired from the `suspended` to `interrupted` list.
+    // whose alarms have expired from the `suspended` to `interrupted` list, and those whose thread
+    // that waits for timer notifications must take one to the `ready` list.
     fn check_alarm(&mut self) {
         let now: SystemTime = clock::now();
 
@@ -2254,7 +2255,10 @@ impl ProcessManager {
                     );
                     self.interrupted.push_back(interrupted_process);
                 },
-                Err(suspended_process) => suspended.push_back(suspended_process),
+                Err(suspended_process) => match suspended_process.wakeup_timer_waiter() {
+                    Ok(runnable_process) => self.ready.push_back(runnable_process),
+                    Err(suspended_process) => suspended.push_back(suspended_process),
+                },
             }
         }
 

@@ -62,6 +62,7 @@ use crate::{
                     TimerClock,
                     TimerNow,
                     TimerTable,
+                    WaitStep,
                 },
                 InterruptedProcess,
                 PendingProcessTermination,
@@ -128,6 +129,7 @@ use ::sys::{
         SIGCHLD,
         SIGCONT,
         SIGEV_SIGNAL,
+        SIGEV_THREAD,
         SIGKILL,
         SIGQUIT,
         SIGSTOP,
@@ -2803,6 +2805,59 @@ fn test_with_timers_expires_timers() -> bool {
     true
 }
 
+/// Verifies that an expired timer that notifies a thread, or the end of the wait, wakes the thread
+/// that waits for the notifications of these timers, with no interruption, whether its process is
+/// runnable or suspended.
+fn test_thread_timer_wakes_waiter() -> bool {
+    let event: TimerEvent = TimerEvent {
+        notify: SIGEV_THREAD,
+        signo: 0,
+        value: 0,
+    };
+    let Some(past) = SystemTime::new(1, 0) else {
+        return false;
+    };
+    let setting: TimerSpec = TimerSpec {
+        interval: SystemTime::EPOCH,
+        value: past,
+    };
+    for location in [SleeperLocation::Ready, SleeperLocation::Suspended] {
+        for end in [false, true] {
+            let Some((mut manager, pid, tid)) = sleeping_sibling_manager(location, 0, 0) else {
+                return false;
+            };
+            let waiting: Result<WaitStep, Error> = manager.with_timers(pid, |signals, now| {
+                let timers: &mut TimerTable = signals.timers_mut();
+                let step: WaitStep = timers.wait_for_notification(tid)?;
+                if !end {
+                    let id: u32 = timers.create(TimerClock::Realtime, Some(&event))?;
+                    timers.set(id, true, &setting, now)?;
+                }
+                Ok(step)
+            });
+            if waiting.ok() != Some(WaitStep::Sleep) {
+                error!("the thread did not wait for timer notifications");
+                return false;
+            }
+            if end {
+                if let Err(error) = manager.end_timer_wait(pid) {
+                    error!("failed to end the wait (error={error:?})");
+                    return false;
+                }
+            } else {
+                manager.check_alarm();
+            }
+            if !check_sleeper_resumption(&mut manager, pid, tid, None, false) {
+                error!(
+                    "the waiter for timer notifications was not woken ({location:?}, end={end})"
+                );
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// One hour, in nanoseconds: far more CPU time than a test consumes.
 const HOUR_NS: u64 = 3_600_000_000_000;
 
@@ -4338,6 +4393,7 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_default_job_control_timers_keep_sleepers);
     passed &= run_test!(test_retained_interruption_does_not_hide_timer_recipient);
     passed &= run_test!(test_with_timers_expires_timers);
+    passed &= run_test!(test_thread_timer_wakes_waiter);
     passed &= run_test!(test_cpu_time_timers_expire_on_cpu_time);
     passed &= run_test!(test_rendezvous_mask_reconciles_pending_defaults);
     passed &= super::signal::test();

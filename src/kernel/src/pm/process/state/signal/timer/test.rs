@@ -10,6 +10,7 @@ use super::{
     TimerClock,
     TimerNow,
     TimerTable,
+    WaitStep,
 };
 use crate::pm::process::state::signal::{
     SignalControl,
@@ -23,6 +24,7 @@ use ::sys::{
     },
     pm::{
         SigSet,
+        ThreadIdentifier,
         TimerEvent,
         TimerSpec,
         SIGALRM,
@@ -78,6 +80,16 @@ fn signal_event(signo: usize, value: usize) -> TimerEvent {
     TimerEvent {
         notify: SIGEV_SIGNAL,
         signo: i32::try_from(signo).unwrap_or(i32::MAX),
+        value,
+    }
+}
+
+/// Builds a notification of a thread with `value`. Its signal, which a caller need not set, is
+/// `SIGUSR1`, so that a test notices if it is posted.
+fn thread_event(value: usize) -> TimerEvent {
+    TimerEvent {
+        notify: SIGEV_THREAD,
+        signo: i32::try_from(SIGUSR1).unwrap_or(i32::MAX),
         value,
     }
 }
@@ -139,11 +151,6 @@ fn test_create_assigns_lowest_free_identifier() -> bool {
 ///
 fn test_create_rejects_invalid_notification() -> bool {
     let mut table: TimerTable = TimerTable::default();
-    let thread: TimerEvent = TimerEvent {
-        notify: SIGEV_THREAD,
-        signo: 0,
-        value: 0,
-    };
     let unknown: TimerEvent = TimerEvent {
         notify: -1,
         signo: 0,
@@ -154,8 +161,7 @@ fn test_create_rejects_invalid_notification() -> bool {
         signo: -1,
         value: 0,
     };
-    let events: [TimerEvent; 5] = [
-        thread,
+    let events: [TimerEvent; 4] = [
         unknown,
         negative,
         signal_event(0, 0),
@@ -496,6 +502,118 @@ fn test_set_rejects_invalid_setting() -> bool {
     true
 }
 
+///
+/// # Description
+///
+/// Timers that notify a thread generate no signal. Their notifications are taken oldest first, with
+/// the identifier and the value of their timer, and each timer counts its own overruns, which
+/// taking its notification records.
+///
+fn test_thread_notifications_post_no_signal() -> bool {
+    let mut table: TimerTable = TimerTable::default();
+    let waiter: ThreadIdentifier = ThreadIdentifier::from(7);
+    let (Ok(first), Ok(second)) = (
+        table.create(TimerClock::Monotonic, Some(&thread_event(1))),
+        table.create(TimerClock::Monotonic, Some(&thread_event(2))),
+    ) else {
+        error!("failed to create timers that notify a thread");
+        return false;
+    };
+
+    // The second timer expires first, at 1, and the first one, periodic, at 2 and 3.
+    if table.set(first, false, &spec(1, 2), &now(0, 0)).is_err()
+        || table.set(second, false, &spec(0, 1), &now(0, 0)).is_err()
+        || table.expire(&now(0, 1), 0, none_ignored) != 0
+        || table.expire(&now(0, 3), 0, none_ignored) != 0
+        || table.pending_signals() != 0
+        || table.take_notification(SIGUSR1) != (None, false)
+    {
+        error!("a timer that notifies a thread generated a signal");
+        return false;
+    }
+    let taken: [Option<WaitStep>; 3] =
+        ::core::array::from_fn(|_| table.wait_for_notification(waiter).ok());
+    let expected: [Option<WaitStep>; 3] = [
+        Some(WaitStep::Notified {
+            id: second,
+            value: 2,
+        }),
+        Some(WaitStep::Notified {
+            id: first,
+            value: 1,
+        }),
+        Some(WaitStep::Sleep),
+    ];
+    if taken != expected
+        || table.overrun(first).ok() != Some(1)
+        || table.overrun(second).ok() != Some(0)
+        || table.notified_waiter().is_some()
+    {
+        error!("the notifications of timers that notify a thread were mistaken (taken={taken:?})");
+        return false;
+    }
+    true
+}
+
+///
+/// # Description
+///
+/// A single thread waits for the notifications of the timers that notify a thread, and must be woken
+/// once one of them queues a notification. Ending the wait stops the waiter, or else the next thread
+/// that waits, before it takes the notifications, which stay queued. Deleting a timer discards its
+/// notification.
+///
+fn test_thread_notification_wait() -> bool {
+    let mut table: TimerTable = TimerTable::default();
+    let waiter: ThreadIdentifier = ThreadIdentifier::from(7);
+    let other: ThreadIdentifier = ThreadIdentifier::from(8);
+    let Ok(id) = table.create(TimerClock::Monotonic, Some(&thread_event(5))) else {
+        error!("failed to create a timer that notifies a thread");
+        return false;
+    };
+    if table.wait_for_notification(waiter).ok() != Some(WaitStep::Sleep)
+        || !fails_with(table.wait_for_notification(other), ErrorCode::ResourceBusy)
+        || table.notified_waiter().is_some()
+        || table.set(id, false, &spec(0, 1), &now(0, 0)).is_err()
+        || table.expire(&now(0, 1), 0, none_ignored) != 0
+        || table.notified_waiter() != Some(waiter)
+    {
+        error!("the waiter of a queued notification was mistaken");
+        return false;
+    }
+
+    // The end of the wait comes before the queued notification, which stays queued.
+    if table.end_wait() != Some(waiter)
+        || table.wait_for_notification(waiter).ok() != Some(WaitStep::Ended)
+        || table.wait_for_notification(waiter).ok() != Some(WaitStep::Notified { id, value: 5 })
+    {
+        error!("the end of the wait did not come before the queued notification");
+        return false;
+    }
+
+    // Ending the wait while no thread waits stops the next thread that waits.
+    table.stop_waiting(waiter);
+    if table.end_wait().is_some()
+        || table.wait_for_notification(other).ok() != Some(WaitStep::Ended)
+        || table.wait_for_notification(other).ok() != Some(WaitStep::Sleep)
+    {
+        error!("the end of the wait did not stop the next thread that waits");
+        return false;
+    }
+
+    // Deleting a timer discards its notification.
+    if table.set(id, false, &spec(0, 1), &now(0, 1)).is_err()
+        || table.expire(&now(0, 2), 0, none_ignored) != 0
+        || table.delete(id).is_err()
+        || table.notified_waiter().is_some()
+        || table.wait_for_notification(other).ok() != Some(WaitStep::Sleep)
+    {
+        error!("deleting a timer kept its notification");
+        return false;
+    }
+    true
+}
+
 //==================================================================================================
 // Signal Control Tests
 //==================================================================================================
@@ -594,6 +712,36 @@ fn test_fork_and_exec_drop_posix_timers() -> bool {
     true
 }
 
+///
+/// # Description
+///
+/// Neither a forked child nor a replaced image inherits the waiter for the notifications of the
+/// timers that notify a thread, nor the end of its wait.
+///
+fn test_fork_and_exec_reset_timer_wait() -> bool {
+    let mut control: SignalControl = SignalControl::default();
+    let waiter: ThreadIdentifier = ThreadIdentifier::from(7);
+    if control.timers_mut().wait_for_notification(waiter).ok() != Some(WaitStep::Sleep)
+        || control.timers_mut().end_wait() != Some(waiter)
+    {
+        error!("failed to end a wait");
+        return false;
+    }
+    let mut child: SignalControl = control.inherited_for_fork();
+    control.reset_for_exec();
+    // Another thread waits, so that a waiter that stayed recorded makes its wait fail with `EBUSY`.
+    let other: ThreadIdentifier = ThreadIdentifier::from(8);
+    for signals in [&mut child, &mut control] {
+        if signals.timers().notified_waiter().is_some()
+            || signals.timers_mut().wait_for_notification(other).ok() != Some(WaitStep::Sleep)
+        {
+            error!("a forked child or a replaced image inherited a wait");
+            return false;
+        }
+    }
+    true
+}
+
 //==================================================================================================
 // Test Aggregator
 //==================================================================================================
@@ -619,7 +767,10 @@ pub(crate) fn test() -> bool {
     passed &= run_test!(test_timers_share_signal);
     passed &= run_test!(test_disarm_and_ignored_signal);
     passed &= run_test!(test_set_rejects_invalid_setting);
+    passed &= run_test!(test_thread_notifications_post_no_signal);
+    passed &= run_test!(test_thread_notification_wait);
     passed &= run_test!(test_signal_control_queues_notifications);
     passed &= run_test!(test_fork_and_exec_drop_posix_timers);
+    passed &= run_test!(test_fork_and_exec_reset_timer_wait);
     passed
 }

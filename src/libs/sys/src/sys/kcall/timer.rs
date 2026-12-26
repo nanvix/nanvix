@@ -19,6 +19,7 @@ use crate::{
         RawTimerSpec,
         TimerEvent,
         TimerSpec,
+        TimerWaitRequest,
     },
 };
 use ::sysapi::signal::sigval;
@@ -230,4 +231,54 @@ pub fn __kcall_timer_delete(timer_id: u32) -> Result<(), Error> {
 pub fn __kcall_timer_getoverrun(timer_id: u32) -> Result<u32, Error> {
     let result: i64 = kcall1!(KcallNumber::TimerGetoverrun.into(), timer_id);
     timer_result(result, "failed to timer_getoverrun()")
+}
+
+///
+/// # Description
+///
+/// Takes the oldest notification of the per-process timers that notify a thread (`SIGEV_THREAD`),
+/// and sleeps until one of them queues a notification if there is none, unless the wait was ended
+/// (see [`__kcall_timer_end_wait()`]). A timer queues one notification at most: the expirations
+/// that occur while its notification awaits being taken count as overruns, which taking it records
+/// for `timer_getoverrun()`. A single thread of a process may wait for these notifications.
+///
+/// # Parameters
+///
+/// - `value`: Storage for the value of the timer whose notification is taken, as given to
+///   [`__kcall_timer_create()`].
+///
+/// # Returns
+///
+/// Upon success, the identifier of the timer whose notification was taken is returned, or `None`
+/// if the wait was ended. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::ResourceBusy`] if another thread of the calling process waits for these
+///   notifications.
+/// - [`ErrorCode::Interrupted`] if a caught signal interrupted the wait.
+///
+#[unsafe(no_mangle)]
+pub fn __kcall_timer_wait(value: &mut sigval) -> Result<Option<u32>, Error> {
+    let value_address: u32 = argument_address(&raw mut *value)?;
+    let result: i64 =
+        kcall2!(KcallNumber::TimerWait.into(), TimerWaitRequest::Take.into(), value_address);
+    let timer_id: u32 = timer_result(result, "failed to timer_wait()")?;
+    Ok((timer_id != 0).then_some(timer_id))
+}
+
+///
+/// # Description
+///
+/// Ends the wait of the calling process for the notifications of its timers that notify a thread:
+/// the thread that waits for them returns at once, or else the next one that waits does.
+///
+/// # Returns
+///
+/// Upon success, empty is returned. Upon failure, an error is returned instead.
+///
+#[unsafe(no_mangle)]
+pub fn __kcall_timer_end_wait() -> Result<(), Error> {
+    let result: i64 = kcall2!(KcallNumber::TimerWait.into(), TimerWaitRequest::End.into(), 0);
+    timer_result(result, "failed to end timer_wait()").map(|_| ())
 }

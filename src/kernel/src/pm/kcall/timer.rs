@@ -9,9 +9,14 @@ use crate::{
     kcall::KcallResult,
     pm::{
         self,
-        process::state::signal::TimerClock,
+        process::state::signal::{
+            TimerClock,
+            WaitStep,
+        },
         AnyBitPattern,
+        InterruptReason,
         ProcessManager,
+        SleepError,
     },
 };
 use ::core::mem::size_of;
@@ -24,8 +29,10 @@ use ::sys::{
     pm::{
         ProcessIdentifier,
         RawTimerSpec,
+        ThreadIdentifier,
         TimerEvent,
         TimerSpec,
+        TimerWaitRequest,
         CLOCK_MONOTONIC,
         CLOCK_PROCESS_CPUTIME_ID,
         CLOCK_REALTIME,
@@ -162,6 +169,129 @@ pub fn timer_getoverrun(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
     let result: Result<u32, Error> =
         pm.with_timers(pid, |signals, _| signals.timers().overrun(arg0));
     kcall_result("timer_getoverrun", pid, result)
+}
+
+///
+/// # Description
+///
+/// Kernel call handler for `timer_wait()`, through which the C library waits for the notifications
+/// of the timers of the calling process that notify a thread (`SIGEV_THREAD`).
+///
+/// # Parameters
+///
+/// - `pid`: Identifier of the calling process.
+/// - `tid`: Identifier of the calling thread.
+/// - `arg0`: Request ([`TimerWaitRequest`]). [`TimerWaitRequest::Take`] takes the oldest
+///   notification of these timers, and sleeps until one of them queues a notification if there is
+///   none, unless the wait of the process was ended. Only one thread of a process may wait.
+///   [`TimerWaitRequest::End`] ends the current wait of the process, or else its next one.
+/// - `arg1`: For [`TimerWaitRequest::Take`], the user-space address that receives the value of the
+///   timer whose notification is taken.
+///
+/// # Returns
+///
+/// For [`TimerWaitRequest::Take`], the identifier of the timer whose notification was taken, or
+/// zero if the wait was ended. For [`TimerWaitRequest::End`], zero. On failure, a sleep error is
+/// returned instead: [`ErrorCode::ResourceBusy`] if another thread of the process waits.
+///
+/// # Safety
+///
+/// This function is unsafe because it may block the calling thread. It is safe to call it if and
+/// only if the calling thread is not the kernel thread, holds no resources, and holds no reference
+/// to the process manager.
+///
+pub unsafe fn timer_wait(
+    pid: ProcessIdentifier,
+    tid: ThreadIdentifier,
+    arg0: u32,
+    arg1: u32,
+) -> Result<u32, SleepError> {
+    let request: TimerWaitRequest = TimerWaitRequest::try_from(arg0).map_err(|error| {
+        error!("timer_wait(): invalid request (pid={pid:?}, request={arg0})");
+        SleepError::Generic(error)
+    })?;
+    match request {
+        // SAFETY: the caller guarantees the preconditions.
+        TimerWaitRequest::Take => unsafe { take_notification(pid, tid, arg1) },
+        TimerWaitRequest::End => {
+            // SAFETY: the process manager is initialized and access is synchronized.
+            let pm: &mut ProcessManager = unsafe { ProcessManager::get_mut() };
+            pm.end_timer_wait(pid)
+                .map(|()| 0)
+                .map_err(SleepError::Generic)
+        },
+    }
+}
+
+// Takes the oldest notification of the timers of the calling process that notify a thread, and
+// copies the value of its timer to user space, sleeping until one is queued or the wait is ended.
+//
+// SAFETY: the calling thread must not be the kernel thread, and must hold no resources and no
+// reference to the process manager.
+unsafe fn take_notification(
+    pid: ProcessIdentifier,
+    tid: ThreadIdentifier,
+    value_address: u32,
+) -> Result<u32, SleepError> {
+    let destination: VirtualAddress = VirtualAddress::new(value_address as usize);
+    loop {
+        {
+            // SAFETY: the process manager is initialized and access is synchronized.
+            let pm: &mut ProcessManager = unsafe { ProcessManager::get_mut() };
+            // Prepare the destination before a notification is taken, so that an invalid address
+            // cannot lose it, and so that the copy writes neither a read-only page nor a
+            // copy-on-write page that the process shares with another one.
+            pm.prepare_user_region_for_write(pid, destination, size_of::<usize>())
+                .map_err(SleepError::Generic)?;
+            let step: WaitStep = pm
+                .with_timers(pid, |signals, _| signals.timers_mut().wait_for_notification(tid))
+                .map_err(SleepError::Generic)?;
+            match step {
+                WaitStep::Notified { id, value } => {
+                    pm::copy_to_user(pm, pid, value_address as usize as *mut usize, &value)
+                        .map_err(SleepError::Generic)?;
+                    return Ok(id);
+                },
+                WaitStep::Ended => return Ok(0),
+                WaitStep::Sleep => {},
+            }
+
+            // A caught signal that became pending while the thread was not sleeping, for instance
+            // after a wakeup whose notification another thread then discarded, interrupts the wait
+            // before the thread sleeps, as no wakeup would come for it.
+            match pm.has_pending_caught_signal(pid, tid) {
+                Ok(false) => {},
+                caught => {
+                    stop_waiting(pm, pid, tid);
+                    return Err(match caught {
+                        Err(error) => SleepError::Generic(error),
+                        Ok(_) => SleepError::Interrupted(InterruptReason::Signaled),
+                    });
+                },
+            }
+        }
+
+        // A timer that queues a notification, or the end of the wait, wakes the thread up to run
+        // the next step. A caught signal interrupts the wait instead, which then takes nothing.
+        // SAFETY: no borrow of the process manager is held, the calling thread is not the kernel,
+        // access to the process manager is synchronized, and the processor runs with interrupts
+        // disabled in privileged mode.
+        let result: Result<(), SleepError> = unsafe { ProcessManager::sleep(None) };
+        // SAFETY: the process manager is initialized and access is synchronized.
+        stop_waiting(unsafe { ProcessManager::get_mut() }, pid, tid);
+        result?;
+    }
+}
+
+// Clears the record of the calling thread as the waiter for the notifications of the timers of its
+// process that notify a thread.
+fn stop_waiting(pm: &mut ProcessManager, pid: ProcessIdentifier, tid: ThreadIdentifier) {
+    if let Err(error) = pm.with_timers(pid, |signals, _| {
+        signals.timers_mut().stop_waiting(tid);
+        Ok(())
+    }) {
+        error!("timer_wait(): failed to stop waiting (pid={pid:?}, error={error:?})");
+    }
 }
 
 // Resolves the clock and the notification of a new timer, and creates it.
