@@ -15,6 +15,7 @@
 //==================================================================================================
 
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,7 +51,8 @@ static void write_all(int fd, const char *data)
 // Tests whether every write() through a descriptor with O_APPEND appends, whatever its offset,
 // after the bytes that the file held when it was opened, also through a duplicate and through a
 // descriptor that a child inherits, whether pwrite() still writes at its offset, whether fcntl()
-// reports, sets and clears O_APPEND, and whether a write that fails leaves the offset unchanged.
+// reports, sets and clears O_APPEND, and whether a write through a descriptor that is not open for
+// writing fails with EBADF and leaves the offset unchanged.
 void test_append(void)
 {
     fprintf(stderr, "testing O_APPEND ... ");
@@ -110,18 +112,19 @@ void test_append(void)
     assert(close(other) == 0);
     assert(close(fd) == 0);
 
-    // A write that fails, as through a descriptor that is not open for writing, leaves the offset
-    // where it was, also through a duplicate, and both still read the file from there.
-    // TODO (#3795): Check that these writes fail with EBADF.
+    // A write through a descriptor that is not open for writing fails with EBADF and leaves the
+    // offset where it was, also through a duplicate, and both still read the file from there.
     fd = open(FILE_NAME, O_RDONLY | O_APPEND);
     assert(fd != -1);
     other = dup(fd);
     assert(other != -1);
-    assert(write(fd, "Z", 1) == -1);
+    errno = 0;
+    assert((write(fd, "Z", 1) == -1) && (errno == EBADF));
     assert(lseek(other, 0, SEEK_CUR) == 0);
     memset(buffer, 0, sizeof(buffer));
     assert(read(other, buffer, 2) == 2);
-    assert(write(other, "Z", 1) == -1);
+    errno = 0;
+    assert((write(other, "Z", 1) == -1) && (errno == EBADF));
     assert(lseek(fd, 0, SEEK_CUR) == 2);
     assert(read(fd, buffer + 2, sizeof(buffer) - 2) == (ssize_t)strlen(EXPECTED) - 2);
     assert(memcmp(buffer, EXPECTED, strlen(EXPECTED)) == 0);
@@ -139,9 +142,11 @@ void test_append(void)
     other = dup(fd);
     assert(other != -1);
     assert(lseek(fd, 3, SEEK_SET) == 3);
-    assert(write(fd, "Z", 1) == -1);
+    errno = 0;
+    assert((write(fd, "Z", 1) == -1) && (errno == EBADF));
     assert(lseek(other, 0, SEEK_CUR) == 3);
-    assert(write(other, "Z", 1) == -1);
+    errno = 0;
+    assert((write(other, "Z", 1) == -1) && (errno == EBADF));
     assert(lseek(fd, 0, SEEK_CUR) == 3);
     assert(read(fd, buffer, sizeof(buffer)) == 0);
     assert(lseek(fd, 0, SEEK_END) == 0);
