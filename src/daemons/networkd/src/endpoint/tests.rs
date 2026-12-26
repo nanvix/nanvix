@@ -26,6 +26,8 @@ fn info_resolves_default_protocol() {
                 domain,
                 typ,
                 protocol: effective,
+                reuse_address: false,
+                linger: [0, 0],
             },
             "{domain:?}/{typ:?}/{protocol:?} should use protocol {effective:?}"
         );

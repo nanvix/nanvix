@@ -327,3 +327,41 @@ fn address_bearing_messages_reject_malformed_addresses() {
         );
     }
 }
+
+//==================================================================================================
+// Socket Option Requests
+//==================================================================================================
+
+/// Tests that socket option requests and responses round trip their fields, and that a request
+/// gets an option unless it carries a value to set it to.
+#[test]
+fn socket_option_messages_round_trip() {
+    use crate::sys::socket::SocketOption;
+    use ::sysapi::sys_socket::{
+        sockopt_option_names::SO_LINGER,
+        SOL_SOCKET,
+    };
+
+    let tid: ThreadIdentifier = ThreadIdentifier::from(TID);
+    let get: SocketOptionRequest = SocketOptionRequest::from_bytes(payload_of(
+        SocketOptionRequest::build(tid, 5, (SOL_SOCKET, SO_LINGER), None),
+    ));
+    assert_eq!({ get.sockfd }, 5, "the request should keep the descriptor");
+    assert_eq!(get.option().ok(), Some(SocketOption::Linger), "the request should name SO_LINGER");
+    assert_eq!(get.value(), None, "a request without a value should get the option");
+    let set: SocketOptionRequest = SocketOptionRequest::from_bytes(payload_of(
+        SocketOptionRequest::build(tid, 5, (SOL_SOCKET, SO_LINGER), Some([1, 30])),
+    ));
+    assert_eq!(set.value(), Some([1, 30]), "a request with a value should set the option");
+    let unsupported: SocketOptionRequest = SocketOptionRequest::from_bytes(payload_of(
+        SocketOptionRequest::build(tid, 5, (SOL_SOCKET, INVALID), None),
+    ));
+    assert_eq!(
+        unsupported.option().map_err(|error| error.code),
+        Err(ErrorCode::ProtocolOptionNotAvailable),
+        "an unsupported option should be rejected"
+    );
+    let response: SocketOptionResponse =
+        SocketOptionResponse::from_bytes(payload_of(SocketOptionResponse::build(tid, [1, 30])));
+    assert_eq!(response.value(), [1, 30], "the response should keep the value");
+}
