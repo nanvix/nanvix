@@ -193,6 +193,10 @@ const POLL_MIN: Duration = Duration::from_millis(1);
 /// Longest interval at which a thread that waits for requests checks whether they completed.
 const POLL_MAX: Duration = Duration::from_millis(10);
 
+/// Longest time for which the duplicate of the descriptor of a request is closed again while its
+/// file system keeps it open (see [`close_duplicate()`]).
+const CLOSE_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+
 //==================================================================================================
 // Structures
 //==================================================================================================
@@ -1253,10 +1257,31 @@ fn hold(fd: c_int) -> Result<Handle, Error> {
 }
 
 /// Closes `duplicate`, the duplicate of the descriptor of a request, without ending the requests on
-/// its number, which no request names.
+/// its number, which no request names. HostFS keeps the last descriptor of a file open while it
+/// cannot forward its close yet (`EBUSY`, `EIO`), so the close is then tried again, at intervals
+/// that grow from [`POLL_MIN`] to [`POLL_MAX`], for up to [`CLOSE_RETRY_TIMEOUT`].
 fn close_duplicate(duplicate: c_int) {
-    if let Err(_error) = crate::unistd::syscall::close_internal(duplicate) {
-        ::syslog::warn!("close_duplicate(): failed to close (fd={duplicate}, error={_error:?})");
+    let mut interval: Duration = POLL_MIN;
+    let mut waited: Duration = Duration::ZERO;
+    loop {
+        match crate::unistd::syscall::close_internal(duplicate) {
+            Ok(()) => return,
+            Err(error)
+                if matches!(error.code, ErrorCode::ResourceBusy | ErrorCode::IoErr)
+                    && (waited < CLOSE_RETRY_TIMEOUT) =>
+            {
+                // A handler that ends the sleep early only brings the next try forward.
+                let _slept: Result<(), Error> = __kcall_sleep(interval, None);
+                waited = waited.saturating_add(interval);
+                interval = interval.saturating_mul(2).min(POLL_MAX);
+            },
+            Err(_error) => {
+                ::syslog::warn!(
+                    "close_duplicate(): failed to close (fd={duplicate}, error={_error:?})"
+                );
+                return;
+            },
+        }
     }
 }
 
