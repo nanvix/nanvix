@@ -24,7 +24,7 @@ syscall = { workspace = true, features = ["syscall"] }
 syslog = { workspace = true, default-features = true }
 
 [build-dependencies]
-fatfs = { workspace = true, features = ["std", "alloc", "lfn"] }
+fat32 = { workspace = true, features = ["std"] }
 
 [features]
 default = ["panic"]
