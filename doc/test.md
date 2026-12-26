@@ -125,6 +125,13 @@ The `posix/test-c-pthread-kill` suite checks null-signal probes, direct error re
 changing `errno`, self-delivery, and delivery only to the named thread. It also checks that
 duplicate blocked signals coalesce, are visible only in the target's pending set, and interrupt
 `sigsuspend()` when unblocked.
+The `posix/test-c-pthread-cancel` suite checks that the application can neither catch, block, nor
+send the signal that the C library reserves for cancellation requests (32): `sigaction()`,
+`signal()`, `kill()`, `raise()`, `pthread_kill()`, `timer_create()`, `sigaddset()` and `sigdelset()`
+reject it, `sigfillset()` leaves it out, and a mask that the application fills by hand does not
+block it. A signal that a handler installed without `SA_RESTART` catches must not make
+`pthread_mutex_lock()` or `pthread_join()` fail with `EINTR`, and makes `pthread_cond_wait()` return
+zero, with the mutex held, as on a spurious wakeup.
 The `posix/test-c-thread` suite checks that a thread gets a guard area below its stack of the guard
 size of its attributes, rounded up to whole pages, without taking space from the stack, and none
 with the default attributes or with attributes that provide a stack. Child processes then access
