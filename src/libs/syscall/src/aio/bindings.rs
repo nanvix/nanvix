@@ -30,7 +30,9 @@ use ::syslog::trace_libcall;
 /// buffer `aio_buf`, at the offset `aio_offset` if the descriptor can seek. A worker thread runs the
 /// requests of the process one at a time, in the order in which they were queued. Until the request
 /// completes, `aio_error()` returns `EINPROGRESS`, and then `aio_return()` returns what `read()`
-/// would have.
+/// would have. The request holds a duplicate of `aio_fildes` until it completes, so that it reads
+/// from the file that `aio_fildes` referred to when it was queued, even if `aio_fildes` is closed
+/// meanwhile.
 ///
 /// # Parameters
 ///
@@ -41,7 +43,8 @@ use ::syslog::trace_libcall;
 ///
 /// Upon successful completion, `0` is returned once the request is queued. Otherwise, `-1` is
 /// returned and `errno` is set to indicate the error: `EINVAL` if the control block is null or
-/// invalid, or `EAGAIN` if the process has `AIO_MAX` requests in progress already, or if the worker
+/// invalid, or `EAGAIN` if the process has `AIO_MAX` requests in progress already, if no descriptor
+/// is free below the soft limit on open files for the duplicate of `aio_fildes`, or if the worker
 /// cannot start. Other errors, such as `EBADF`, end the request instead.
 ///
 /// # Safety
@@ -273,7 +276,8 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
 /// Upon successful completion, `0` is returned once the request is queued. Otherwise, `-1` is
 /// returned and `errno` is set to indicate the error: `EINVAL` if `op` is invalid, or if the control
 /// block is null or invalid, `EBADF` if `aio_fildes` is not open, or `EAGAIN` if the process has
-/// `AIO_MAX` requests in progress already, or if the worker thread cannot start.
+/// `AIO_MAX` requests in progress already, if no descriptor is free below the soft limit on open
+/// files for the duplicate of `aio_fildes`, or if the worker thread cannot start.
 ///
 /// # Safety
 ///

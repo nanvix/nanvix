@@ -34,6 +34,19 @@ use ::sys::{
 //==================================================================================================
 
 pub fn close(fd: i32) -> Result<(), Error> {
+    close_with(fd, true)
+}
+
+/// Closes the descriptor `fd`, as [`close()`] does, but without ending the asynchronous I/O requests
+/// on its number. The C library closes with it the duplicates of the descriptors of requests, which
+/// no request names.
+pub(crate) fn close_internal(fd: i32) -> Result<(), Error> {
+    close_with(fd, false)
+}
+
+/// Closes the descriptor `fd`, after it ends the asynchronous I/O requests on it if `end_requests` is
+/// set.
+fn close_with(fd: i32, end_requests: bool) -> Result<(), Error> {
     use crate::{
         close_route::{
             close_target,
@@ -43,9 +56,11 @@ pub fn close(fd: i32) -> Result<(), Error> {
     };
     let result: Result<(), Error> = match resolve_result(fd)? {
         Some(res) => {
-            // End the asynchronous I/O requests on the descriptor first, so that none reaches the
-            // file that a later `open()` gives the same descriptor.
-            crate::aio::end_requests(fd);
+            // End the asynchronous I/O requests on the descriptor first: cancel the queued ones, and
+            // wait for the one that runs.
+            if end_requests {
+                crate::aio::end_requests(fd);
+            }
             let target: CloseTarget = close_target(fd, res);
             close_ipc(
                 target.fd,
