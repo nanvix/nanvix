@@ -12,9 +12,9 @@
  * targets the process while the worker waits, fork() with requests in progress, exec() with
  * requests in progress, which must wait for them, also for a read into a shared mapping of a file,
  * which exec() must then write back, waits for requests, their cancellation, close() and dup2() on
- * descriptors with requests in progress, requests on a descriptor that closes, and whose number
- * open() then reuses, before they run, the duplicates of their descriptors that requests hold,
- * synchronizations, and lists of requests.
+ * descriptors with requests in progress, also with a handler that forks while close() waits,
+ * requests on a descriptor that closes, and whose number open() then reuses, before they run, the
+ * duplicates of their descriptors that requests hold, synchronizations, and lists of requests.
  *
  * The suite ELF is staged a second time in its RAMFS image as /bin/prog, which the exec() test
  * runs with argv[1] == "aio-exec" to check that the requests of the previous image completed.
@@ -97,6 +97,16 @@ static void on_signal(int signum)
     (void)signum;
     handler_thread = pthread_self();
     caught = 1;
+}
+
+/* Value that fork() returned in fork_on_signal(), or -1 before it ran. */
+static volatile sig_atomic_t forked = -1;
+
+/* Forks, so that the child returns from the handler too. */
+static void fork_on_signal(int signum)
+{
+    (void)signum;
+    forked = (sig_atomic_t)fork();
 }
 
 /* Sleeps for `ms` milliseconds. */
@@ -889,6 +899,34 @@ static void test_close(void)
     char buffer[16];
     assert(pread(other, buffer, sizeof(buffer), 0) == 8);
     assert(memcmp(buffer, expected, 8) == 0);
+
+    // A handler forks while close() waits for a read: the child, which has no worker, does not wait,
+    // and writes the byte that the read waits for in its parent.
+    int fds[2];
+    assert(pipe(fds) == 0);
+    prepare(&rd, fds[0], &byte, 1, 0);
+    assert(aio_read(&rd) == 0);
+    sleep_ms(SETTLE_MS);
+    struct sigaction action, previous;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = fork_on_signal;
+    assert(sigemptyset(&action.sa_mask) == 0);
+    assert(sigaction(SIGUSR1, &action, &previous) == 0);
+    pthread_t self = pthread_self();
+    assert(pthread_create(&helper, NULL, signal_later, &self) == 0);
+    int closed = close(fds[0]);
+    if (forked == 0) {
+        _exit(((closed == 0) && (write(fds[1], "f", 1) == 1)) ? 0 : 1);
+    }
+    assert(closed == 0);
+    assert(forked > 0);
+    join_child((pid_t)forked);
+    assert(pthread_join(helper, NULL) == 0);
+    assert(sigaction(SIGUSR1, &previous, NULL) == 0);
+    assert(aio_error(&rd) == 0);
+    assert(aio_return(&rd) == 1);
+    assert(byte == 'f');
+    assert(close(fds[1]) == 0);
 
     assert(close(gate[1]) == 0);
     assert(close(other) == 0);

@@ -282,7 +282,8 @@ static IN_PROGRESS: AtomicUsize = AtomicUsize::new(0);
 /// Number of requests that the worker ran and completed, which wraps around. The worker raises it
 /// with release ordering once it completed a request, while it holds the lock of the requests.
 /// `close()`, `dup2()`, and `dup3()` read it with acquire ordering, without the lock, to tell when
-/// the request that the worker ran on their descriptor completed.
+/// the request that the worker ran on their descriptor completed. The child of `fork()` raises it
+/// too, as it has no worker to complete the request that such a wait of its parent waits for.
 static RAN: AtomicUsize = AtomicUsize::new(0);
 
 /// Worker that runs, or that exited and that no thread joined yet, or [`NO_WORKER`]. The thread that
@@ -902,6 +903,9 @@ pub(crate) unsafe fn unlock_in_child() {
     requests.current = None;
     requests.running = false;
     IN_PROGRESS.store(0, Ordering::Relaxed);
+    // A handler that called `fork()` may have interrupted a wait of `close()` for the request that
+    // the worker of the parent runs, which no worker completes in the child, so end the wait.
+    RAN.fetch_add(1, Ordering::Relaxed);
     WORKER.store(NO_WORKER, Ordering::Relaxed);
 }
 
