@@ -10,7 +10,10 @@ use ::std::{
         Arc,
     },
     thread,
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 use ::sysapi::{
     ffi::c_short,
@@ -197,6 +200,37 @@ fn cancel_after_commit_keeps_the_result() {
         matches!(cancellation.check(), Err(NetError::Errno(ErrorCode::OperationCanceled))),
         "the waits of the call should end"
     );
+}
+
+/// Tests that a wait ends with `EAGAIN` once the timeout of its cancellation expires, and not
+/// before, while a poll whose socket is ready returns its events even after that.
+#[test]
+fn timeout_ends_waits_with_eagain() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let (fd, port): (i32, u16) = udp_socket(&backend);
+    let cancellation: Cancellation = Cancellation::new();
+    let start: Instant = Instant::now();
+    cancellation.set_timeout(Some(BLOCK_DELAY));
+    let result: PollResult = backend.poll_socket(fd, POLLIN, Some(&cancellation));
+    assert!(
+        matches!(result, Err(NetError::Errno(ErrorCode::TryAgain))),
+        "the poll should time out, got {result:?}"
+    );
+    assert!(start.elapsed() >= BLOCK_DELAY, "the poll should wait until the timeout expires");
+
+    let sender: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind a sender");
+    sender
+        .send_to(b"ping", ("127.0.0.1", port))
+        .expect("send a datagram");
+    backend
+        .poll_socket(fd, POLLIN, Some(&Cancellation::new()))
+        .expect("wait for the datagram");
+    let revents: c_short = backend
+        .poll_socket(fd, POLLIN, Some(&cancellation))
+        .expect("a poll that does not wait should not time out");
+    assert_eq!(revents, POLLIN, "the socket should be readable");
+
+    backend.close(fd).expect("close the socket");
 }
 
 /// Tests that a wait ends once its cancellation is cancelled even if the latch of the cancellation

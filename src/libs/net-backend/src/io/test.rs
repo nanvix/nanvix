@@ -159,6 +159,31 @@ fn send_cancelled_before_any_byte_fails_with_ecanceled() {
     backend.close(fd).expect("close the socket");
 }
 
+/// Tests that a send whose timeout expires while it waits for room returns the count of the bytes
+/// that it sent before, and that one that sent none fails with `EAGAIN`.
+#[test]
+fn send_timed_out_returns_its_count() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let (fd, _): (i32, SocketAddress) = listening_socket(&backend, 1);
+    let cancellation: Cancellation = Cancellation::new();
+    cancellation.set_timeout(Some(BLOCK_DELAY));
+    let progress = |offset: usize| match offset {
+        0 => Ok(PROGRESS),
+        _ => Err(would_block()),
+    };
+    let result: SendResult = send_all(fd, SIZE, Some(&cancellation), progress);
+    assert_eq!(result.expect("the send should succeed"), PROGRESS as isize);
+
+    cancellation.set_timeout(Some(BLOCK_DELAY));
+    let result: SendResult = send_all(fd, SIZE, Some(&cancellation), |_| Err(would_block()));
+    assert!(
+        matches!(result, Err(NetError::Errno(ErrorCode::TryAgain))),
+        "the send should fail with EAGAIN, got {result:?}"
+    );
+
+    backend.close(fd).expect("close the socket");
+}
+
 /// Tests that a cancellation that races with the attempt that sends the last bytes of a send waits
 /// for that attempt, and reports that it came too late, so that the send returns its full count,
 /// and networkd answers the call instead of losing its response.

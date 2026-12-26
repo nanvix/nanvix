@@ -427,6 +427,30 @@ fn calls_that_do_not_wait_return_at_once() {
     }
 }
 
+/// Tests that a `connect()` whose timeout expires fails with an in-progress error, as on Linux,
+/// while the connection goes on in the background, so that another `connect()` fails with
+/// `EALREADY`.
+#[test]
+fn connect_timed_out_goes_on_in_the_background() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let (silent, addr, queued): (i32, SocketAddress, Vec<i32>) = silent_listener(&backend);
+    let client: i32 = tcp_socket(&backend);
+    let cancellation: Cancellation = Cancellation::new();
+    cancellation.set_timeout(Some(BLOCK_DELAY));
+    let connected: CallResult = backend.connect(client, &addr, Some(&cancellation));
+    let in_progress: bool =
+        matches!(connected, Err(NetError::Errno(ErrorCode::OperationInProgress)));
+    assert!(in_progress, "connect() should time out with EINPROGRESS, got {connected:?}");
+    let again: CallResult = backend.connect(client, &addr, None);
+    let already: bool =
+        matches!(again, Err(NetError::Errno(ErrorCode::OperationAlreadyInProgress)));
+    assert!(already, "connect() should fail with EALREADY, got {again:?}");
+
+    for fd in [silent, client].into_iter().chain(queued) {
+        backend.close(fd).expect("close the socket");
+    }
+}
+
 /// Tests that a connection that completed in the background succeeds only if its socket has a
 /// peer: a socket whose connection error another call consumed is not connected, so its
 /// connection fails with `ECONNABORTED`, as on Linux.
