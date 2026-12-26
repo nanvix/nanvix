@@ -170,6 +170,7 @@ int main(int argc, const char *argv[])
 
     test_inet_sockets(sin_port, sin_addr);
     test_inet6_sockets();
+    test_ipv6_dual_stack(sin_addr);
     test_poll_services(sin_addr);
     test_socket_stat();
     test_socket_flags(sin_addr);

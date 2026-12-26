@@ -10,7 +10,8 @@
  * @file netinet/in.h
  * @brief Internet address family.
  *
- * Declares the IPv4 address types and structures and the IP protocol constants.
+ * Declares the IPv4 and IPv6 address types and structures, the IPv6 wildcard and loopback
+ * addresses, the IPv6 address-test macros, and the IP protocol constants.
  * The types and layouts mirror the Rust definitions in the sysapi crate
  * (netinet_in.rs).
  */
@@ -103,6 +104,60 @@ struct sockaddr_in6 {
             }                                                                                      \
         }                                                                                          \
     }
+
+/** @brief IPv6 wildcard address (::). */
+extern const struct in6_addr in6addr_any;
+
+/** @brief IPv6 loopback address (::1). */
+extern const struct in6_addr in6addr_loopback;
+
+/** @brief Tests whether the IPv6 address at `a` is the wildcard address (::). */
+#define IN6_IS_ADDR_UNSPECIFIED(a)                                                                 \
+    ((a)->s6_addr32[0] == 0 && (a)->s6_addr32[1] == 0 && (a)->s6_addr32[2] == 0 &&                 \
+     (a)->s6_addr32[3] == 0)
+
+/** @brief Tests whether the IPv6 address at `a` is the loopback address (::1). */
+#define IN6_IS_ADDR_LOOPBACK(a)                                                                    \
+    ((a)->s6_addr32[0] == 0 && (a)->s6_addr32[1] == 0 && (a)->s6_addr32[2] == 0 &&                 \
+     (a)->s6_addr[12] == 0 && (a)->s6_addr[13] == 0 && (a)->s6_addr[14] == 0 &&                    \
+     (a)->s6_addr[15] == 1)
+
+/** @brief Tests whether the IPv6 address at `a` is an IPv4-mapped address (::ffff:a.b.c.d). */
+#define IN6_IS_ADDR_V4MAPPED(a)                                                                    \
+    ((a)->s6_addr32[0] == 0 && (a)->s6_addr32[1] == 0 && (a)->s6_addr[8] == 0 &&                   \
+     (a)->s6_addr[9] == 0 && (a)->s6_addr[10] == 0xff && (a)->s6_addr[11] == 0xff)
+
+/** @brief Tests whether the IPv6 address at `a` is an IPv4-compatible address (::a.b.c.d). */
+#define IN6_IS_ADDR_V4COMPAT(a)                                                                    \
+    ((a)->s6_addr32[0] == 0 && (a)->s6_addr32[1] == 0 && (a)->s6_addr32[2] == 0 &&                 \
+     !IN6_IS_ADDR_UNSPECIFIED(a) && !IN6_IS_ADDR_LOOPBACK(a))
+
+/** @brief Tests whether the IPv6 address at `a` is a link-local unicast address (fe80::/10). */
+#define IN6_IS_ADDR_LINKLOCAL(a) ((a)->s6_addr[0] == 0xfe && ((a)->s6_addr[1] & 0xc0) == 0x80)
+
+/** @brief Tests whether the IPv6 address at `a` is a site-local unicast address (fec0::/10). */
+#define IN6_IS_ADDR_SITELOCAL(a) ((a)->s6_addr[0] == 0xfe && ((a)->s6_addr[1] & 0xc0) == 0xc0)
+
+/** @brief Tests whether the IPv6 address at `a` is a multicast address (ff00::/8). */
+#define IN6_IS_ADDR_MULTICAST(a) ((a)->s6_addr[0] == 0xff)
+
+/** @brief Tests whether the IPv6 address at `a` is a multicast address of the scope `s`. */
+#define __IN6_IS_ADDR_MC_SCOPE(a, s) (IN6_IS_ADDR_MULTICAST(a) && ((a)->s6_addr[1] & 0x0f) == (s))
+
+/** @brief Tests whether the IPv6 address at `a` is a node-local multicast address. */
+#define IN6_IS_ADDR_MC_NODELOCAL(a) __IN6_IS_ADDR_MC_SCOPE(a, 0x1)
+
+/** @brief Tests whether the IPv6 address at `a` is a link-local multicast address. */
+#define IN6_IS_ADDR_MC_LINKLOCAL(a) __IN6_IS_ADDR_MC_SCOPE(a, 0x2)
+
+/** @brief Tests whether the IPv6 address at `a` is a site-local multicast address. */
+#define IN6_IS_ADDR_MC_SITELOCAL(a) __IN6_IS_ADDR_MC_SCOPE(a, 0x5)
+
+/** @brief Tests whether the IPv6 address at `a` is an organization-local multicast address. */
+#define IN6_IS_ADDR_MC_ORGLOCAL(a) __IN6_IS_ADDR_MC_SCOPE(a, 0x8)
+
+/** @brief Tests whether the IPv6 address at `a` is a global multicast address. */
+#define IN6_IS_ADDR_MC_GLOBAL(a) __IN6_IS_ADDR_MC_SCOPE(a, 0xe)
 
 #ifdef __cplusplus
 }

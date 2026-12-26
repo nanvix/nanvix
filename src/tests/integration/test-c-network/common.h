@@ -61,6 +61,9 @@ extern void test_inet_sockets(in_port_t sin_port, struct in_addr sin_addr);
 // Tests IPv6 sockets over the IPv6 loopback address, unless the host has none.
 extern void test_inet6_sockets(void);
 
+// Tests the default of IPV6_V6ONLY, and how dual-stack and IPv6-only sockets meet IPv4 peers.
+extern void test_ipv6_dual_stack(struct in_addr sin_addr);
+
 // Tests poll() routing through hostfsd, networkd, VFSD, and all three services together.
 extern void test_poll_services(struct in_addr sin_addr);
 

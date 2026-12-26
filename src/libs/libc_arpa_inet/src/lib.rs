@@ -20,6 +20,7 @@ use ::sysapi::{
         c_void,
     },
     netinet_in::{
+        in6_addr,
         in_addr,
         in_addr_t,
     },
@@ -45,6 +46,22 @@ const INET_ADDRSTRLEN: usize = 16;
 /// Size of the buffer required to hold the longest IPv6 address string, including the terminating
 /// NUL (`"ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255"`).
 const INET6_ADDRSTRLEN: usize = 46;
+
+//==================================================================================================
+// Global Variables
+//==================================================================================================
+
+/// IPv6 wildcard address (`::`), which `netinet/in.h` declares.
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static in6addr_any: in6_addr = in6_addr { s6_addr: [0; 16] };
+
+/// IPv6 loopback address (`::1`), which `netinet/in.h` declares.
+#[allow(non_upper_case_globals)]
+#[unsafe(no_mangle)]
+pub static in6addr_loopback: in6_addr = in6_addr {
+    s6_addr: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+};
 
 //==================================================================================================
 // Standalone Functions
