@@ -8,10 +8,13 @@
 // Imports
 //==================================================================================================
 
-use ::std::sync::{
-    LazyLock,
-    Mutex,
-    PoisonError,
+use ::std::{
+    net::IpAddr,
+    sync::{
+        LazyLock,
+        Mutex,
+        PoisonError,
+    },
 };
 
 //==================================================================================================
@@ -25,15 +28,15 @@ type HostChanges = Box<dyn FnMut() -> bool + Send>;
 ///
 /// # Description
 ///
-/// Last listing of the IPv4 addresses of the interfaces of the local host, which a lookup lists
-/// again only after the host notifies a change of them or after a failed listing, or each time if
-/// the host cannot notify changes.
+/// Last listing of the IPv4 and IPv6 addresses of the interfaces of the local host, which a lookup
+/// lists again only after the host notifies a change of them or after a failed listing, or each
+/// time if the host cannot notify changes.
 ///
 pub(super) struct AddressCache<C> {
     /// Takes the changes that the host notified (see [`HostChanges`]), or `None` if it cannot.
     changes: Option<C>,
     /// Last listing, unless the host notified a change since it was taken.
-    listing: Option<Vec<[u8; 4]>>,
+    listing: Option<Vec<IpAddr>>,
 }
 
 impl<C: FnMut() -> bool> AddressCache<C> {
@@ -50,8 +53,8 @@ impl<C: FnMut() -> bool> AddressCache<C> {
     /// followed, or the error of `list`.
     pub(super) fn lookup(
         &mut self,
-        list: impl FnOnce() -> Result<Vec<[u8; 4]>, i32>,
-    ) -> Result<Vec<[u8; 4]>, i32> {
+        list: impl FnOnce() -> Result<Vec<IpAddr>, i32>,
+    ) -> Result<Vec<IpAddr>, i32> {
         // The changes are taken before listing, so that one during the listing makes the next
         // lookup list again.
         if self.changes.as_mut().is_none_or(|take| take()) {
@@ -60,7 +63,7 @@ impl<C: FnMut() -> bool> AddressCache<C> {
         if let Some(listing) = &self.listing {
             return Ok(listing.clone());
         }
-        let listing: Vec<[u8; 4]> = list()?;
+        let listing: Vec<IpAddr> = list()?;
         if self.changes.is_some() {
             self.listing = Some(listing.clone());
         }
@@ -83,14 +86,14 @@ static ADDRESSES: LazyLock<Mutex<AddressCache<HostChanges>>> = LazyLock::new(|| 
     Mutex::new(AddressCache::new(changes))
 });
 
-/// Returns the IPv4 addresses (network-order octets) of the interfaces of the local host, or the
-/// error of listing them.
-pub(super) fn lookup() -> Result<Vec<[u8; 4]>, i32> {
+/// Returns the IPv4 and IPv6 addresses of the interfaces of the local host, or the error of listing
+/// them.
+pub(super) fn lookup() -> Result<Vec<IpAddr>, i32> {
     // Each step of a lookup leaves the cache consistent, so one that panicked does not spoil it.
     ADDRESSES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .lookup(crate::platform::interface_ipv4_addresses)
+        .lookup(crate::platform::interface_addresses)
 }
 
 //==================================================================================================

@@ -23,7 +23,7 @@ pub use filter::{
     HostRule,
     HostTarget,
     InvalidHostRule,
-    Ipv4Cidr,
+    IpCidr,
     Transport,
 };
 pub use ingress::HostIngress;

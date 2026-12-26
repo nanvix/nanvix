@@ -564,6 +564,7 @@ pub(crate) fn shutdown_to_platform(how: Shutdown) -> libc::c_int {
 // Interface Addresses
 //==================================================================================================
 
+use ::std::net::IpAddr;
 use ::windows_sys::Win32::{
     Foundation::{
         ERROR_NOT_FOUND,
@@ -579,17 +580,20 @@ use ::windows_sys::Win32::{
         IpDadStateDeprecated,
         IpDadStatePreferred,
         AF_INET as WINSOCK_AF_INET,
+        AF_INET6 as WINSOCK_AF_INET6,
+        AF_UNSPEC as WINSOCK_AF_UNSPEC,
+        SOCKADDR_INET,
     },
 };
 
-/// Returns the unicast IPv4 addresses (network-order octets) of the interfaces of the host, or the
-/// error of `GetUnicastIpAddressTable()`; their anycast addresses are in another table.
-pub(crate) fn interface_ipv4_addresses() -> Result<Vec<[u8; 4]>, i32> {
+/// Returns the unicast IPv4 and IPv6 addresses of the interfaces of the host, or the error of
+/// `GetUnicastIpAddressTable()`; their anycast addresses are in another table.
+pub(crate) fn interface_addresses() -> Result<Vec<IpAddr>, i32> {
     let mut table: *mut MIB_UNICASTIPADDRESS_TABLE = ::core::ptr::null_mut();
     // SAFETY: `table` receives the table that the function allocates.
-    match unsafe { GetUnicastIpAddressTable(WINSOCK_AF_INET, &mut table) } {
+    match unsafe { GetUnicastIpAddressTable(WINSOCK_AF_UNSPEC, &mut table) } {
         NO_ERROR => {},
-        // No interface has an IPv4 address.
+        // No interface has an address.
         ERROR_NOT_FOUND => return Ok(Vec::new()),
         error => return Err(error as i32),
     }
@@ -600,24 +604,36 @@ pub(crate) fn interface_ipv4_addresses() -> Result<Vec<[u8; 4]>, i32> {
             (*table).NumEntries as usize,
         )
     };
-    let addresses: Vec<[u8; 4]> = owned_ipv4_addresses(rows);
+    let addresses: Vec<IpAddr> = owned_addresses(rows);
     // SAFETY: `table` is the table that `GetUnicastIpAddressTable()` allocated, freed once.
     unsafe { FreeMibTable(table.cast()) };
     Ok(addresses)
 }
 
-/// Returns the IPv4 addresses (network-order octets) of `rows` that lead to the host: those that
-/// the host found no other owner of, and uses (preferred or deprecated ones). A tentative address
-/// is not in use yet, and a duplicate one belongs to another host.
-fn owned_ipv4_addresses(rows: &[MIB_UNICASTIPADDRESS_ROW]) -> Vec<[u8; 4]> {
+/// Returns the IPv4 and IPv6 addresses of `rows` that lead to the host: those that the host found
+/// no other owner of, and uses (preferred or deprecated ones). A tentative address is not in use
+/// yet, and a duplicate one belongs to another host.
+fn owned_addresses(rows: &[MIB_UNICASTIPADDRESS_ROW]) -> Vec<IpAddr> {
     rows.iter()
         .filter(|row| [IpDadStatePreferred, IpDadStateDeprecated].contains(&row.DadState))
-        // SAFETY: every member of the address starts with its family.
-        .filter(|row| unsafe { row.Address.si_family } == WINSOCK_AF_INET)
-        // SAFETY: the address is an IPv4 one, in network byte order, so the bytes of `S_addr` in
-        // memory are its octets.
-        .map(|row| unsafe { row.Address.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes())
+        .filter_map(|row| ip_address(&row.Address))
         .collect()
+}
+
+/// Returns the IPv4 or IPv6 address of `address`, or `None` if it is of another family.
+fn ip_address(address: &SOCKADDR_INET) -> Option<IpAddr> {
+    // SAFETY: every member of the address starts with its family.
+    match unsafe { address.si_family } {
+        WINSOCK_AF_INET => {
+            // SAFETY: the address is an IPv4 one, in network byte order, so the bytes of `S_addr`
+            // in memory are its octets.
+            let octets: [u8; 4] = unsafe { address.Ipv4.sin_addr.S_un.S_addr }.to_ne_bytes();
+            Some(IpAddr::from(octets))
+        },
+        // SAFETY: the address is an IPv6 one.
+        WINSOCK_AF_INET6 => Some(IpAddr::from(unsafe { address.Ipv6.sin6_addr.u.Byte })),
+        _ => None,
+    }
 }
 
 use ::std::sync::atomic::{
@@ -633,8 +649,8 @@ use ::windows_sys::Win32::{
     },
 };
 
-/// Watch of the IPv4 addresses of the interfaces of the host: a callback that the host runs after
-/// one of them is added, removed, or changed.
+/// Watch of the IPv4 and IPv6 addresses of the interfaces of the host: a callback that the host
+/// runs after one of them is added, removed, or changed.
 pub(crate) struct AddressWatch {
     /// Registration of the callback.
     handle: HANDLE,
@@ -656,7 +672,7 @@ impl AddressWatch {
         // registration.
         let error: u32 = unsafe {
             NotifyUnicastIpAddressChange(
-                WINSOCK_AF_INET,
+                WINSOCK_AF_UNSPEC,
                 Some(address_changed),
                 (changed as *const AtomicBool).cast(),
                 0,
@@ -697,7 +713,7 @@ unsafe extern "system" fn address_changed(
 /// for protocols and ports, and the network daemon lists the addresses of the compartment of its
 /// sockets.
 pub(crate) fn delivers_locally(
-    _addr: [u8; 4],
+    _addr: IpAddr,
     _flow: Option<(crate::filter::Transport, u16)>,
 ) -> Result<bool, i32> {
     Ok(true)

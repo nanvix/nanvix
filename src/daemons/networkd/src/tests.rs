@@ -795,8 +795,8 @@ fn ipv6_destinations_are_denied_under_restrictions() {
     }
 }
 
-/// Returns addresses of the local host: aliases in the loopback block, the address from which the
-/// host sends to a remote destination, if any, which routing finds, and those of its interfaces.
+/// Returns IPv4 addresses of the local host: aliases in the loopback block, the address from which
+/// the host sends to a remote destination, if any, which routing finds, and those of its interfaces.
 fn local_host_addresses() -> Vec<[u8; 4]> {
     let mut addresses: Vec<[u8; 4]> = vec![[127, 0, 0, 1], [127, 0, 0, 2], [127, 1, 2, 3]];
     // Connecting a UDP socket sends nothing: it only picks the route and the source address.
@@ -806,9 +806,12 @@ fn local_host_addresses() -> Vec<[u8; 4]> {
     {
         addresses.push(source.ip().octets());
     }
-    let interfaces: Vec<[u8; 4]> = ::net_backend::filter::interface_addresses()
+    let interfaces: Vec<::std::net::IpAddr> = ::net_backend::filter::interface_addresses()
         .expect("the host should list the addresses of its interfaces");
-    addresses.extend(interfaces.into_iter().filter(|addr| addr[0] != 127));
+    addresses.extend(interfaces.into_iter().filter_map(|addr| match addr {
+        ::std::net::IpAddr::V4(addr) if !addr.is_loopback() => Some(addr.octets()),
+        _ => None,
+    }));
     addresses
 }
 

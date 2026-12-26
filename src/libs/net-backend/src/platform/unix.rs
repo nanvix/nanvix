@@ -443,30 +443,28 @@ pub(crate) fn shutdown_to_platform(how: Shutdown) -> libc::c_int {
 // Interface Addresses
 //==================================================================================================
 
-/// Returns the unicast IPv4 addresses (network-order octets) of the interfaces of the host, or the
-/// error of `getifaddrs()`.
-pub(crate) fn interface_ipv4_addresses() -> Result<Vec<[u8; 4]>, i32> {
+use ::std::net::{
+    IpAddr,
+    Ipv4Addr,
+};
+
+/// Returns the unicast IPv4 and IPv6 addresses of the interfaces of the host, or the error of
+/// `getifaddrs()`.
+pub(crate) fn interface_addresses() -> Result<Vec<IpAddr>, i32> {
     let mut list: *mut libc::ifaddrs = ::core::ptr::null_mut();
     // SAFETY: `list` is a valid location for the pointer to the list that `getifaddrs()` allocates.
     if unsafe { libc::getifaddrs(&mut list) } != 0 {
         return Err(last_socket_error());
     }
-    let mut addresses: Vec<[u8; 4]> = Vec::new();
+    let mut addresses: Vec<IpAddr> = Vec::new();
     let mut entry: *const libc::ifaddrs = list;
     while !entry.is_null() {
         // SAFETY: `entry` is an entry of the list that `getifaddrs()` returned, which is not freed
         // until the loop ends.
         let interface: &libc::ifaddrs = unsafe { &*entry };
-        let address: *const libc::sockaddr = interface.ifa_addr;
-        // SAFETY: an address of an entry, if any, starts with its family, and it is a full
-        // `sockaddr_in` if that is `AF_INET`. It is read unaligned to need no alignment.
-        if !address.is_null() && libc::c_int::from(unsafe { (*address).sa_family }) == libc::AF_INET
-        {
-            let address: libc::sockaddr_in =
-                unsafe { address.cast::<libc::sockaddr_in>().read_unaligned() };
-            // The address is in network byte order, so its bytes in memory are its octets.
-            let octets: [u8; 4] = address.sin_addr.s_addr.to_ne_bytes();
-            addresses.extend(is_unicast(octets).then_some(octets));
+        // SAFETY: the address of an entry, if any, is complete for its family.
+        if let Some(address) = unsafe { ip_address(interface.ifa_addr) } {
+            addresses.extend(is_unicast(address).then_some(address));
         }
         entry = interface.ifa_next;
     }
@@ -475,10 +473,45 @@ pub(crate) fn interface_ipv4_addresses() -> Result<Vec<[u8; 4]>, i32> {
     Ok(addresses)
 }
 
-/// Returns whether the address `octets` of an interface is unicast: neither the broadcast address
-/// (`255.255.255.255`) nor a multicast group (`224.0.0.0/4`), which Linux can assign (`autojoin`).
-fn is_unicast(octets: [u8; 4]) -> bool {
-    octets != [255; 4] && !::std::net::Ipv4Addr::from(octets).is_multicast()
+///
+/// # Description
+///
+/// Returns the IPv4 or IPv6 address of the socket address `address`, or `None` if it is null or of
+/// another family.
+///
+/// # Safety
+///
+/// `address` is null, or it points to a socket address that is complete for its family.
+///
+unsafe fn ip_address(address: *const libc::sockaddr) -> Option<IpAddr> {
+    if address.is_null() {
+        return None;
+    }
+    // SAFETY: the address starts with its family.
+    match libc::c_int::from(unsafe { (*address).sa_family }) {
+        libc::AF_INET => {
+            // SAFETY: the address is a complete `sockaddr_in`, read unaligned to need no alignment.
+            let address: libc::sockaddr_in =
+                unsafe { address.cast::<libc::sockaddr_in>().read_unaligned() };
+            // The address is in network byte order, so its bytes in memory are its octets.
+            Some(IpAddr::from(address.sin_addr.s_addr.to_ne_bytes()))
+        },
+        libc::AF_INET6 => {
+            // SAFETY: the address is a complete `sockaddr_in6`, read unaligned to need no
+            // alignment.
+            let address: libc::sockaddr_in6 =
+                unsafe { address.cast::<libc::sockaddr_in6>().read_unaligned() };
+            Some(IpAddr::from(address.sin6_addr.s6_addr))
+        },
+        _ => None,
+    }
+}
+
+/// Returns whether the address `addr` of an interface is unicast: neither the broadcast address
+/// (`255.255.255.255`) nor a multicast group (`224.0.0.0/4` or `ff00::/8`), which Linux can assign
+/// (`autojoin`).
+fn is_unicast(addr: IpAddr) -> bool {
+    addr != IpAddr::V4(Ipv4Addr::BROADCAST) && !addr.is_multicast()
 }
 
 use ::std::os::fd::{
@@ -507,8 +540,9 @@ fn routing_socket() -> Result<OwnedFd, i32> {
     new_socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_NONBLOCK, libc::NETLINK_ROUTE)
 }
 
-/// Watch of the IPv4 addresses of the interfaces of the host: a netlink socket that receives a
-/// message each time one is added or removed, which Linux sends before the change takes effect.
+/// Watch of the IPv4 and IPv6 addresses of the interfaces of the host: a netlink socket that
+/// receives a message each time one is added or removed, which Linux sends before the change takes
+/// effect.
 pub(crate) struct AddressWatch {
     /// Netlink socket, which does not block.
     socket: OwnedFd,
@@ -521,7 +555,7 @@ impl AddressWatch {
         // SAFETY: an all-zero `sockaddr_nl` is valid.
         let mut address: libc::sockaddr_nl = unsafe { ::core::mem::zeroed() };
         address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        address.nl_groups = libc::RTMGRP_IPV4_IFADDR as u32;
+        address.nl_groups = (libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV6_IFADDR) as u32;
         let length: SocklenT = size_of::<libc::sockaddr_nl>() as SocklenT;
         // SAFETY: `address` is valid for reads of `length` bytes.
         if unsafe { libc::bind(socket.as_raw_fd(), (&raw const address).cast(), length) } != 0 {
@@ -586,22 +620,23 @@ struct RouteHeader {
     flags: u32,
 }
 
-/// Attribute of a routing message with a value of at most 32 bits, which it pads.
+/// Attribute of a routing message with a value of at most `N` bytes, a multiple of 4 (32 bits by
+/// default), to which it pads the value.
 #[repr(C)]
 #[allow(dead_code)]
-struct RouteAttribute {
+struct RouteAttribute<const N: usize = 4> {
     header: libc::rtattr,
-    value: [u8; 4],
+    value: [u8; N],
 }
 
-impl RouteAttribute {
+impl<const N: usize> RouteAttribute<N> {
     /// Creates the attribute `kind` with `value`.
-    fn new<const N: usize>(kind: libc::c_ushort, value: [u8; N]) -> Self {
-        const { assert!(N <= 4) };
-        let mut padded: [u8; 4] = [0; 4];
-        padded[..N].copy_from_slice(&value);
+    fn new<const M: usize>(kind: libc::c_ushort, value: [u8; M]) -> Self {
+        const { assert!(M <= N) };
+        let mut padded: [u8; N] = [0; N];
+        padded[..M].copy_from_slice(&value);
         let header: libc::rtattr = libc::rtattr {
-            rta_len: (size_of::<libc::rtattr>() + N) as libc::c_ushort,
+            rta_len: (size_of::<libc::rtattr>() + M) as libc::c_ushort,
             rta_type: kind,
         };
         Self {
@@ -611,14 +646,14 @@ impl RouteAttribute {
     }
 }
 
-/// Request of the route that a socket takes to a destination (`RTM_GETROUTE`), for traffic of a
-/// protocol to a port, which its last two attributes give, if known.
+/// Request of the route that a socket takes to a destination of `N` bytes (`RTM_GETROUTE`), for
+/// traffic of a protocol to a port, which its last two attributes give, if known.
 #[repr(C)]
 #[allow(dead_code)]
-struct RouteRequest {
+struct RouteRequest<const N: usize> {
     header: libc::nlmsghdr,
     route: RouteHeader,
-    destination: RouteAttribute,
+    destination: RouteAttribute<N>,
     device: RouteAttribute,
     mark: RouteAttribute,
     protocol: RouteAttribute,
@@ -629,16 +664,28 @@ struct RouteRequest {
 const ROUTE_REQUEST_SEQUENCE: u32 = 1;
 
 /// Returns whether the host delivers traffic that a socket of the network daemon sends to `addr`
-/// (network-order octets) to itself: whether the route of the host to `addr` for that socket is a
-/// local one, for the traffic of `flow` (its transport and destination port), if known. An error
-/// reply, such as the one for a destination without a route, means that it is not. Returns the
-/// error of the host if the lookup fails, such as before Linux 5.1, which cannot tell the device of
-/// a socket (`SO_BINDTOIFINDEX`).
-pub(crate) fn delivers_locally(addr: [u8; 4], flow: Option<(Transport, u16)>) -> Result<bool, i32> {
+/// to itself: whether the route of the host to `addr` for that socket is a local one, for the
+/// traffic of `flow` (its transport and destination port), if known. An error reply, such as the
+/// one for a destination without a route, means that it is not. Returns the error of the host if
+/// the lookup fails, such as before Linux 5.1, which cannot tell the device of a socket
+/// (`SO_BINDTOIFINDEX`).
+pub(crate) fn delivers_locally(addr: IpAddr, flow: Option<(Transport, u16)>) -> Result<bool, i32> {
+    match addr {
+        IpAddr::V4(addr) => routes_locally(libc::AF_INET, addr.octets(), flow),
+        IpAddr::V6(addr) => routes_locally(libc::AF_INET6, addr.octets(), flow),
+    }
+}
+
+/// Returns what [`delivers_locally`] does for `addr`, an address of the family `family`.
+fn routes_locally<const N: usize>(
+    family: libc::c_int,
+    addr: [u8; N],
+    flow: Option<(Transport, u16)>,
+) -> Result<bool, i32> {
     // The guest cannot set the socket options that steer routing (the device, the mark, and the
     // type of service), so the sockets of the daemon have the device and the mark that the host
-    // gives a new one, as `ip vrf exec` binds each to the device of a VRF.
-    let probe: OwnedFd = new_socket(libc::AF_INET, libc::SOCK_DGRAM, 0)?;
+    // gives a new one of the family of `addr`, as `ip vrf exec` binds each to the device of a VRF.
+    let probe: OwnedFd = new_socket(family, libc::SOCK_DGRAM, 0)?;
     let option = |name: libc::c_int| -> Result<libc::c_int, i32> {
         let mut value: libc::c_int = 0;
         let mut length: SocklenT = size_of::<libc::c_int>() as SocklenT;
@@ -657,12 +704,13 @@ pub(crate) fn delivers_locally(addr: [u8; 4], flow: Option<(Transport, u16)>) ->
     // Routing rules may match the protocol and the ports of the traffic. The request gives the
     // protocol and the destination port, if known, and leaves out their attributes otherwise. The
     // source address and port are not known: the host picks them when a socket connects or sends.
+    let full: usize = size_of::<RouteRequest<N>>();
     let (protocol, port, length): (libc::c_int, u16, usize) = match flow {
-        Some((Transport::Tcp, port)) => (libc::IPPROTO_TCP, port, size_of::<RouteRequest>()),
-        Some((Transport::Udp, port)) => (libc::IPPROTO_UDP, port, size_of::<RouteRequest>()),
-        None => (0, 0, size_of::<RouteRequest>() - 2 * size_of::<RouteAttribute>()),
+        Some((Transport::Tcp, port)) => (libc::IPPROTO_TCP, port, full),
+        Some((Transport::Udp, port)) => (libc::IPPROTO_UDP, port, full),
+        None => (0, 0, full - 2 * size_of::<RouteAttribute>()),
     };
-    let request: RouteRequest = RouteRequest {
+    let request: RouteRequest<N> = RouteRequest {
         header: libc::nlmsghdr {
             nlmsg_len: length as u32,
             nlmsg_type: libc::RTM_GETROUTE,
@@ -671,8 +719,8 @@ pub(crate) fn delivers_locally(addr: [u8; 4], flow: Option<(Transport, u16)>) ->
             nlmsg_pid: 0,
         },
         route: RouteHeader {
-            family: libc::AF_INET as u8,
-            destination_length: 32,
+            family: family as u8,
+            destination_length: (8 * N) as u8,
             ..RouteHeader::default()
         },
         destination: RouteAttribute::new(libc::RTA_DST, addr),
