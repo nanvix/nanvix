@@ -30,10 +30,43 @@ use ::sys::{
 };
 
 //==================================================================================================
+// Enumerations
+//==================================================================================================
+
+/// Who closes a descriptor, which tells how [`close_with()`] ends the asynchronous I/O requests on
+/// it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closer {
+    /// The program, through [`close()`], which waits for the request that the worker runs on the
+    /// descriptor without interruption.
+    Program,
+    /// The program, through `close()` of the C library, which is a cancellation point: a
+    /// cancellation request that the calling thread must act upon ends the wait for the request
+    /// that the worker runs on the descriptor, which then stays open.
+    CancellableProgram,
+    /// The C library, which holds the descriptor for its own use (see [`close_internal()`]).
+    Library,
+}
+
+//==================================================================================================
 // Standalone Functions
 //==================================================================================================
 
 pub fn close(fd: i32) -> Result<(), Error> {
+    close_with(fd, Closer::Program)
+}
+
+/// Closes the descriptor `fd`, as [`close()`] does, but without ending the asynchronous I/O requests
+/// on its number. The C library closes with it the duplicates of the descriptors of requests, which
+/// no request names.
+pub(crate) fn close_internal(fd: i32) -> Result<(), Error> {
+    close_with(fd, Closer::Library)
+}
+
+/// Closes the descriptor `fd` for `closer`, after it ends the asynchronous I/O requests on it once,
+/// unless the C library holds it for its own use: a request that another thread queues on the
+/// descriptor meanwhile completes through its duplicate of the descriptor.
+fn close_with(fd: i32, closer: Closer) -> Result<(), Error> {
     use crate::{
         close_route::{
             close_target,
@@ -43,9 +76,11 @@ pub fn close(fd: i32) -> Result<(), Error> {
     };
     let result: Result<(), Error> = match resolve_result(fd)? {
         Some(res) => {
-            // End the asynchronous I/O requests on the descriptor first, so that none reaches the
-            // file that a later `open()` gives the same descriptor.
-            crate::aio::end_requests(fd, false)?;
+            // End the asynchronous I/O requests on the descriptor first: cancel the queued ones, and
+            // wait for the one that runs.
+            if closer != Closer::Library {
+                crate::aio::end_requests(fd, closer == Closer::CancellableProgram)?;
+            }
             let target: CloseTarget = close_target(fd, res);
             close_ipc(
                 target.fd,
@@ -128,6 +163,7 @@ fn close_ipc(
 }
 pub mod bindings {
     use crate::errno::__errno_location;
+    use ::sys::error::Error;
     use ::sysapi::ffi::c_int;
     use ::syslog::trace_syscall;
 
@@ -151,10 +187,10 @@ pub mod bindings {
     #[trace_syscall]
     pub extern "C" fn close(fd: c_int) -> c_int {
         crate::pthread::testcancel();
-        // A cancellation request also ends the wait for the asynchronous I/O request on `fd`.
-        match crate::pthread::testcancel_if_interrupted(
-            crate::aio::end_requests(fd, true).and_then(|()| crate::unistd::close(fd)),
-        ) {
+        // A cancellation request also ends the wait for the asynchronous I/O request on `fd`, whose
+        // requests `close()` ends once, so that those that other threads queue meanwhile complete.
+        let result: Result<(), Error> = super::close_with(fd, super::Closer::CancellableProgram);
+        match crate::pthread::testcancel_if_interrupted(result) {
             Ok(()) => 0,
             Err(error) => {
                 ::syslog::warn!("close(): failed ({:?})", error);
