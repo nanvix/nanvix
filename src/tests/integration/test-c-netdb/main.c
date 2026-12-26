@@ -45,6 +45,66 @@ static void check_ipv4(const struct addrinfo *ai, in_addr_t expect_net_addr, uin
     assert(sin->sin_port == htons(expect_port));
 }
 
+// IPv6 loopback address (::1).
+static const uint8_t LOOPBACK6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+
+// IPv6 wildcard address (::).
+static const uint8_t WILDCARD6[16] = {0};
+
+// Asserts that an addrinfo node carries a complete IPv6 socket address with the expected address,
+// scope identifier, and (host-order) port.
+static void check_ipv6(const struct addrinfo *ai,
+                       const uint8_t expect_addr[16],
+                       uint32_t expect_scope_id,
+                       uint16_t expect_port)
+{
+    assert(ai->ai_family == AF_INET6);
+    assert(ai->ai_addr != NULL);
+    assert(ai->ai_addrlen == sizeof(struct sockaddr_in6));
+
+    const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)(const void *)ai->ai_addr;
+    assert(sin6->sin6_len == sizeof(*sin6));
+    assert(sin6->sin6_family == AF_INET6);
+    assert(sin6->sin6_port == htons(expect_port));
+    assert(sin6->sin6_flowinfo == 0);
+    assert(memcmp(sin6->sin6_addr.s6_addr, expect_addr, 16) == 0);
+    assert(sin6->sin6_scope_id == expect_scope_id);
+}
+
+// Returns the result of getaddrinfo() for `node`, `service`, the family `family`, the socket type
+// `socktype`, and the flags `flags`, which must succeed.
+static struct addrinfo *lookup(
+    const char *node, const char *service, int family, int socktype, int flags)
+{
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = family;
+    hints.ai_socktype = socktype;
+    hints.ai_flags = flags;
+
+    struct addrinfo *res = NULL;
+    assert(getaddrinfo(node, service, &hints, &res) == 0);
+    assert(res != NULL);
+    return res;
+}
+
+// Returns the error of getaddrinfo() for `node`, the family `family`, and the flags `flags`, which
+// must fail and leave the result list empty.
+static int lookup_error(const char *node, int family, int flags)
+{
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = family;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = flags;
+
+    struct addrinfo *res = NULL;
+    int ret = getaddrinfo(node, "80", &hints, &res);
+    assert(ret != 0);
+    assert(res == NULL);
+    return ret;
+}
+
 //==================================================================================================
 // getaddrinfo(): numeric host resolution (#458)
 //==================================================================================================
@@ -468,7 +528,7 @@ static void test_unsupported_family(void)
 {
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET6; // Only IPv4 is supported.
+    hints.ai_family = AF_UNIX; // Only IPv4 and IPv6 are supported.
     hints.ai_socktype = SOCK_STREAM;
 
     struct addrinfo *res = NULL;
@@ -487,6 +547,248 @@ static void test_unsupported_socktype(void)
     struct addrinfo *res = NULL;
     int ret = getaddrinfo("127.0.0.1", "80", &hints, &res);
     assert(ret == EAI_SOCKTYPE);
+}
+
+//==================================================================================================
+// getaddrinfo(): IPv6
+//==================================================================================================
+
+// Tests that a numeric IPv6 host resolves with AF_INET6 and AF_UNSPEC, but not with AF_INET.
+static void test_numeric_ipv6_host(void)
+{
+    struct addrinfo *res = lookup("::1", "8080", AF_INET6, SOCK_STREAM, AI_NUMERICHOST);
+    assert(ai_count(res) == 1);
+    assert(res->ai_socktype == SOCK_STREAM);
+    assert(res->ai_protocol == IPPROTO_TCP);
+    check_ipv6(res, LOOPBACK6, 0, 8080);
+    freeaddrinfo(res);
+
+    // An unspecified family takes the family of the address, with one entry per socket type.
+    const uint8_t documentation[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    res = lookup("2001:db8::1", "53", AF_UNSPEC, 0, 0);
+    assert(ai_count(res) == 2);
+    assert(res->ai_socktype == SOCK_STREAM);
+    assert(res->ai_next->ai_socktype == SOCK_DGRAM);
+    check_ipv6(res, documentation, 0, 53);
+    check_ipv6(res->ai_next, documentation, 0, 53);
+    freeaddrinfo(res);
+
+    assert(lookup_error("::1", AF_INET, 0) == EAI_NONAME);
+    assert(lookup_error("::1::2", AF_INET6, 0) == EAI_NONAME);
+}
+
+// Tests that a numeric IPv6 host takes the decimal identifier of its scope, and that a scope that
+// is not one, such as the name of an interface, which no resolver translates, is rejected.
+static void test_ipv6_scope(void)
+{
+    const uint8_t link_local[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    struct addrinfo *res = lookup("fe80::1%2", "80", AF_INET6, SOCK_STREAM, 0);
+    check_ipv6(res, link_local, 2, 80);
+    freeaddrinfo(res);
+    res = lookup("fe80::1%4294967295", "80", AF_UNSPEC, SOCK_STREAM, 0);
+    check_ipv6(res, link_local, 4294967295u, 80);
+    freeaddrinfo(res);
+
+    const char *const invalid[] = {"fe80::1%", "fe80::1%eth0", "fe80::1%4294967296", "%1"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        assert(lookup_error(invalid[i], AF_INET6, 0) == EAI_NONAME);
+    }
+}
+
+// Tests that a numeric IPv4 host resolves with AF_INET6 only with AI_V4MAPPED, to its IPv4-mapped
+// address, which AI_V4MAPPED does not produce with another family.
+static void test_ipv4_mapped(void)
+{
+    assert(lookup_error("127.0.0.1", AF_INET6, 0) == EAI_NONAME);
+
+    const uint8_t mapped[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1};
+    struct addrinfo *res = lookup("127.0.0.1", "80", AF_INET6, SOCK_STREAM, AI_V4MAPPED);
+    assert(ai_count(res) == 1);
+    check_ipv6(res, mapped, 0, 80);
+    freeaddrinfo(res);
+    res = lookup("127.0.0.1", "80", AF_INET6, SOCK_STREAM, AI_V4MAPPED | AI_ALL);
+    assert(ai_count(res) == 1);
+    check_ipv6(res, mapped, 0, 80);
+    freeaddrinfo(res);
+
+    res = lookup("127.0.0.1", "80", AF_UNSPEC, SOCK_STREAM, AI_V4MAPPED);
+    assert(ai_count(res) == 1);
+    check_ipv4(res, htonl(INADDR_LOOPBACK), 80);
+    freeaddrinfo(res);
+}
+
+// Tests that a null host resolves to the loopback address, or to the wildcard address with
+// AI_PASSIVE, of IPv6 with AF_INET6, and of both families with AF_UNSPEC, IPv4 first, each with
+// one entry per socket type.
+static void test_null_host_ipv6(void)
+{
+    struct addrinfo *res = lookup(NULL, "80", AF_INET6, SOCK_STREAM, 0);
+    assert(ai_count(res) == 1);
+    check_ipv6(res, LOOPBACK6, 0, 80);
+    freeaddrinfo(res);
+    res = lookup(NULL, "80", AF_INET6, SOCK_STREAM, AI_PASSIVE);
+    assert(ai_count(res) == 1);
+    check_ipv6(res, WILDCARD6, 0, 80);
+    freeaddrinfo(res);
+
+    res = lookup(NULL, "80", AF_UNSPEC, SOCK_STREAM, AI_CANONNAME);
+    assert(ai_count(res) == 2);
+    check_ipv4(res, htonl(INADDR_LOOPBACK), 80);
+    check_ipv6(res->ai_next, LOOPBACK6, 0, 80);
+    assert(res->ai_canonname != NULL);
+    assert(strcmp(res->ai_canonname, "127.0.0.1") == 0);
+    assert(res->ai_next->ai_canonname == NULL);
+    freeaddrinfo(res);
+
+    res = lookup(NULL, "80", AF_UNSPEC, 0, AI_PASSIVE);
+    assert(ai_count(res) == 4);
+    const struct addrinfo *node = res;
+    const int socktypes[] = {SOCK_STREAM, SOCK_DGRAM, SOCK_STREAM, SOCK_DGRAM};
+    for (size_t i = 0; i < 4; i++, node = node->ai_next) {
+        assert(node->ai_socktype == socktypes[i]);
+        if (i < 2) {
+            check_ipv4(node, htonl(INADDR_ANY), 80);
+        } else {
+            check_ipv6(node, WILDCARD6, 0, 80);
+        }
+    }
+    freeaddrinfo(res);
+
+    res = lookup(NULL, "80", AF_INET6, SOCK_STREAM, AI_CANONNAME);
+    assert(res->ai_canonname != NULL);
+    assert(strcmp(res->ai_canonname, "::1") == 0);
+    freeaddrinfo(res);
+}
+
+//==================================================================================================
+// getnameinfo()
+//==================================================================================================
+
+// Returns an IPv6 socket address with the address `text`, the scope identifier `scope_id`, and the
+// (host-order) port `port`.
+static struct sockaddr_in6 ipv6_address(const char *text, uint32_t scope_id, uint16_t port)
+{
+    struct sockaddr_in6 sin6;
+    memset(&sin6, 0, sizeof(sin6));
+    sin6.sin6_len = sizeof(sin6);
+    sin6.sin6_family = AF_INET6;
+    sin6.sin6_port = htons(port);
+    sin6.sin6_scope_id = scope_id;
+    assert(inet_pton(AF_INET6, text, &sin6.sin6_addr) == 1);
+    return sin6;
+}
+
+// Asserts that getnameinfo() converts the socket address `sa` of `salen` bytes to the host
+// `expect_host` and the service `expect_serv`, with the flags `flags`.
+static void check_name(const struct sockaddr *sa,
+                       socklen_t salen,
+                       int flags,
+                       const char *expect_host,
+                       const char *expect_serv)
+{
+    char host[NI_MAXHOST];
+    char serv[NI_MAXSERV];
+    memset(host, 'x', sizeof(host));
+    memset(serv, 'x', sizeof(serv));
+    assert(getnameinfo(sa, salen, host, sizeof(host), serv, sizeof(serv), flags) == 0);
+    assert(strcmp(host, expect_host) == 0);
+    assert(strcmp(serv, expect_serv) == 0);
+}
+
+// Tests that getnameinfo() returns the numeric host and service of IPv4 and IPv6 addresses, with
+// the scope of an IPv6 address, and the host or the service alone.
+static void test_getnameinfo_numeric(void)
+{
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_len = sizeof(sin);
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(8080);
+    sin.sin_addr.s_addr = inet_addr("192.168.1.1");
+    check_name((const struct sockaddr *)&sin, sizeof(sin), 0, "192.168.1.1", "8080");
+    struct sockaddr_storage storage;
+    memset(&storage, 0, sizeof(storage));
+    memcpy(&storage, &sin, sizeof(sin));
+    check_name((const struct sockaddr *)&storage,
+               sizeof(storage),
+               NI_NUMERICHOST | NI_NUMERICSERV | NI_DGRAM | NI_NOFQDN,
+               "192.168.1.1",
+               "8080");
+
+    const struct {
+        const char *text;
+        uint32_t scope_id;
+        const char *host;
+    } cases[] = {
+        {"2001:db8::1", 0, "2001:db8::1"},
+        {"::1", 0, "::1"},
+        {"fe80::1", 3, "fe80::1%3"},
+        {"::ffff:10.0.0.1", 0, "::ffff:10.0.0.1"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct sockaddr_in6 sin6 = ipv6_address(cases[i].text, cases[i].scope_id, 53);
+        check_name((const struct sockaddr *)&sin6, sizeof(sin6), 0, cases[i].host, "53");
+    }
+
+    // The host or the service alone is returned, and the other buffer is left unchanged.
+    struct sockaddr_in6 sin6 = ipv6_address("::1", 0, 65535);
+    const struct sockaddr *sa = (const struct sockaddr *)&sin6;
+    char host[NI_MAXHOST];
+    char serv[NI_MAXSERV] = "unchanged";
+    assert(getnameinfo(sa, sizeof(sin6), host, sizeof(host), NULL, 0, 0) == 0);
+    assert(strcmp(host, "::1") == 0);
+    strcpy(host, "unchanged");
+    assert(getnameinfo(sa, sizeof(sin6), host, 0, serv, sizeof(serv), 0) == 0);
+    assert(strcmp(host, "unchanged") == 0);
+    assert(strcmp(serv, "65535") == 0);
+}
+
+// Tests that getnameinfo() fails with EAI_BADFLAGS on an unknown flag, with EAI_NONAME without
+// buffers or when a name is required, with EAI_FAMILY on an address of another family or one too
+// short for its family, and with EAI_OVERFLOW on a buffer too small for its result.
+static void test_getnameinfo_errors(void)
+{
+    struct sockaddr_in6 sin6 = ipv6_address("2001:db8::1", 0, 8080);
+    const struct sockaddr *sa = (const struct sockaddr *)&sin6;
+    char host[NI_MAXHOST];
+    char serv[NI_MAXSERV];
+
+    assert(getnameinfo(sa, sizeof(sin6), host, sizeof(host), serv, sizeof(serv), 0x8000) ==
+           EAI_BADFLAGS);
+    assert(getnameinfo(sa, sizeof(sin6), NULL, 0, NULL, 0, 0) == EAI_NONAME);
+    assert(getnameinfo(sa, sizeof(sin6), host, sizeof(host), NULL, 0, NI_NAMEREQD) == EAI_NONAME);
+    assert(getnameinfo(NULL, sizeof(sin6), host, sizeof(host), NULL, 0, 0) == EAI_FAMILY);
+    assert(getnameinfo(sa, sizeof(sin6) - 1, host, sizeof(host), NULL, 0, 0) == EAI_FAMILY);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    const struct sockaddr *sa4 = (const struct sockaddr *)&sin;
+    assert(getnameinfo(sa4, sizeof(sin) - 1, host, sizeof(host), NULL, 0, 0) == EAI_FAMILY);
+    sin6.sin6_family = AF_UNIX;
+    assert(getnameinfo(sa, sizeof(sin6), host, sizeof(host), NULL, 0, 0) == EAI_FAMILY);
+    sin6.sin6_family = AF_INET6;
+
+    // The result must fit in its buffer with its null byte.
+    const socklen_t host_len = sizeof("2001:db8::1");
+    assert(getnameinfo(sa, sizeof(sin6), host, host_len - 1, NULL, 0, 0) == EAI_OVERFLOW);
+    assert(getnameinfo(sa, sizeof(sin6), host, host_len, NULL, 0, 0) == 0);
+    assert(strcmp(host, "2001:db8::1") == 0);
+    assert(getnameinfo(sa, sizeof(sin6), NULL, 0, serv, sizeof("8080") - 1, 0) == EAI_OVERFLOW);
+    assert(getnameinfo(sa, sizeof(sin6), NULL, 0, serv, sizeof("8080"), 0) == 0);
+    assert(strcmp(serv, "8080") == 0);
+}
+
+// Tests that getnameinfo() converts back the addresses that getaddrinfo() resolves numeric hosts
+// to.
+static void test_numeric_round_trip(void)
+{
+    const char *const hosts[] = {
+        "127.0.0.1", "::1", "2001:db8::abcd", "fe80::1%7", "::ffff:192.0.2.1"};
+    for (size_t i = 0; i < sizeof(hosts) / sizeof(hosts[0]); i++) {
+        struct addrinfo *res = lookup(hosts[i], "443", AF_UNSPEC, SOCK_STREAM, AI_NUMERICHOST);
+        check_name(res->ai_addr, res->ai_addrlen, NI_NUMERICHOST | NI_NUMERICSERV, hosts[i], "443");
+        freeaddrinfo(res);
+    }
 }
 
 //==================================================================================================
@@ -556,6 +858,13 @@ int main(int argc, const char *argv[])
     test_bad_flags();
     test_unsupported_family();
     test_unsupported_socktype();
+    test_numeric_ipv6_host();
+    test_ipv6_scope();
+    test_ipv4_mapped();
+    test_null_host_ipv6();
+    test_getnameinfo_numeric();
+    test_getnameinfo_errors();
+    test_numeric_round_trip();
     test_freeaddrinfo();
 
     // Write magic string to signal that the test passed.
