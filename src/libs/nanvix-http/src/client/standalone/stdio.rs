@@ -660,6 +660,11 @@ async fn open_fifo_reader(pinned: File, deadline: Instant) -> io::Result<File> {
                 return;
             }
             let opened: io::Result<File> = loop {
+                // The FIFO opens only while the task waits for it, which may stop waiting even
+                // before the thread starts.
+                if opened_tx.is_closed() {
+                    break Err(io::ErrorKind::TimedOut.into());
+                }
                 // SAFETY: `fifo` is a NUL-terminated path. Unlike `File::open()`, which opens again
                 // once a signal interrupts it, this open then fails with `EINTR`.
                 let fd: ::libc::c_int =
@@ -669,7 +674,7 @@ async fn open_fifo_reader(pinned: File, deadline: Instant) -> io::Result<File> {
                     break Ok(unsafe { File::from_raw_fd(fd) });
                 }
                 let error: io::Error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted || opened_tx.is_closed() {
+                if error.kind() != io::ErrorKind::Interrupted {
                     break Err(error);
                 }
             };
@@ -741,7 +746,9 @@ fn unblock_interrupt_signal() -> io::Result<()> {
 ///
 /// A writer that does not block fails until a reader opens the FIFO, so the open runs again until
 /// the deadline, or until the caller stops waiting, on a thread of its own: no open ever waits for
-/// an end that nanvixd may not open.
+/// an end that nanvixd may not open. The thread gives up by itself, before it would open the FIFO
+/// past the deadline, and the caller waits for it, so that no writer outlives its request, to give
+/// a reader that opens the FIFO later an end of file.
 ///
 /// # Parameters
 ///
@@ -771,21 +778,19 @@ async fn open_fifo_writer(
             return Err(io::Error::last_os_error());
         }
         let writer: File = loop {
+            if ::std::time::Instant::now() >= give_up || waiter.is_closed() {
+                let reason: &str = "nobody opened the FIFO for reading";
+                return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
+            }
             match OpenOptions::new()
                 .write(true)
                 .custom_flags(::libc::O_NONBLOCK)
                 .open(&fifo)
             {
-                Err(error)
-                    if error.raw_os_error() == Some(::libc::ENXIO)
-                        && ::std::time::Instant::now() < give_up
-                        && !waiter.is_closed() =>
-                {
-                    ::std::thread::sleep(OPEN_RETRY_INTERVAL);
-                },
                 Err(error) if error.raw_os_error() == Some(::libc::ENXIO) => {
-                    let reason: &str = "nobody opened the FIFO for reading";
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
+                    let left: Duration =
+                        give_up.saturating_duration_since(::std::time::Instant::now());
+                    ::std::thread::sleep(left.min(OPEN_RETRY_INTERVAL));
                 },
                 opened => break opened?,
             }
@@ -799,7 +804,7 @@ async fn open_fifo_writer(
         let identity: Option<FileIdentity> = file_identity(&writer);
         Ok((writer, reader, identity))
     };
-    timeout_at(deadline, ::tokio::task::spawn_blocking(open)).await??
+    ::tokio::task::spawn_blocking(open).await?
 }
 
 ///
