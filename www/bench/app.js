@@ -395,17 +395,40 @@ function renderSized(baseline, prRows, prCommit) {
 
 // --- Hosted trends ---
 
-/** Fetch the trend of a hosted runner: the ratios of the p50s of the nightly
- * comparisons with the anchor (date,commit,anchor,benchmark,anchor_median,
- * head_median,ratio,ci_low,ci_high), or null if it has none. */
-async function fetchTrend(runner, machine, arch) {
+/** Split a line of CSV into its fields, which may be quoted, as the tables of the
+ * performance counters are (their names have commas). */
+function splitCsvLine(line) {
+  const fields = [""];
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quoted && c === '"' && line[i + 1] === '"') {
+      fields[fields.length - 1] += c;
+      i++;
+    } else if (c === '"') {
+      quoted = !quoted;
+    } else if (c === "," && !quoted) {
+      fields.push("");
+    } else {
+      fields[fields.length - 1] += c;
+    }
+  }
+  return fields;
+}
+
+/** Fetch a history of a hosted runner (`data/<runner>/<name>_<machine>_<arch>.csv`) as
+ * objects keyed by its columns, or null if it has none: the trend, the ratios of the p50s
+ * of the nightly comparisons with the anchor (date,commit,anchor,benchmark,anchor_median,
+ * head_median,ratio,ci_low,ci_high), or the performance counters of the commits that they
+ * compared (date,commit,benchmark,table,mode,counter,samples,p50,p95,p99). */
+async function fetchHosted(runner, name, machine, arch) {
   try {
-    const resp = await fetch(`data/${runner}/nanvix_bench_ab_trend_${machine}_${arch}.csv`);
+    const resp = await fetch(`data/${runner}/${name}_${machine}_${arch}.csv`);
     if (!resp.ok) return null;
     const lines = (await resp.text()).trim().split("\n");
-    const header = lines[0].split(",");
+    const header = splitCsvLine(lines[0]);
     const rows = lines.slice(1).map((l) => {
-      const cells = l.split(",");
+      const cells = splitCsvLine(l);
       return Object.fromEntries(header.map((h, i) => [h, cells[i]]));
     });
     return rows;
@@ -483,6 +506,60 @@ function renderTrend(trend, benchKey) {
     `Last: ${last.date}, ${last.commit.slice(0, SHORT_SHA)} vs anchor ` +
     `${last.anchor.slice(0, SHORT_SHA)}: ratio ${last.ratio} ` +
     `(95% CI ${last.ci_low}\u2013${last.ci_high}). Above 1, the head is slower than the anchor.`;
+}
+
+// Colors of the p50, p95, and p99 of the charts of the performance counters.
+const PERCENTILE_COLORS = ["#00adb5", "#e2b93d", "#e94560"];
+
+/** Render, below the trend of a benchmark, the p50, p95, and p99 per sample of each of its
+ * performance counters, in each nightly comparison with the anchor: one chart per counter
+ * and table of nanvix-bench (see the Performance Counters section of doc/benchmark.md). */
+function renderCounters(counters, benchKey) {
+  const series = new Map();
+  for (const r of counters.filter((r) => r.benchmark === benchKey)) {
+    const title = `${r.counter} of ${r.table} (${r.mode})`;
+    if (!series.has(title)) series.set(title, []);
+    series.get(title).push(r);
+  }
+  for (const [title, all] of series) {
+    const rows = all.slice(-MAX_BASELINE_COMMITS);
+    const { canvas, table } = createCanvas(title);
+    // A counter without samples has no percentiles ("-").
+    const value = (v) => (v === "-" ? null : +v);
+    const chart = new Chart(canvas, {
+      type: "line",
+      data: {
+        labels: rows.map((r) => `${r.date} ${r.commit.slice(0, SHORT_SHA)}`),
+        datasets: ["p50", "p95", "p99"].map((p, i) => ({
+          label: p,
+          data: rows.map((r) => value(r[p])),
+          borderColor: PERCENTILE_COLORS[i],
+          backgroundColor: PERCENTILE_COLORS[i],
+        })),
+      },
+      options: {
+        responsive: true,
+        plugins: { legend: { labels: { color: "#e0e0e0", font: { size: 11 } } } },
+        scales: {
+          x: {
+            ticks: { color: "#888", font: { size: 9 }, maxRotation: 60 },
+            grid: { color: "#0f3460" },
+          },
+          y: {
+            ticks: { color: "#888" },
+            grid: { color: "#0f3460" },
+            title: { display: true, text: rows[0].counter, color: "#888" },
+          },
+        },
+      },
+    });
+    chartInstances.push(chart);
+    const last = rows[rows.length - 1];
+    table.textContent =
+      `Last: ${last.date}, ${last.commit.slice(0, SHORT_SHA)}: p50 ${last.p50}, ` +
+      `p95 ${last.p95}, p99 ${last.p99}, over ${last.samples} samples. Like the absolute ` +
+      `numbers, the counts vary with the hosts that GitHub assigns.`;
+  }
 }
 
 // --- Main ---
@@ -713,9 +790,13 @@ async function renderBench(benchKey, payload) {
 
   if (historyOnly) {
     const runner = payload.r || "linux-baremetal";
-    const trend = isHosted(runner)
-      ? await fetchTrend(runner, payload.m || "microvm", payload.a || "X64")
-      : null;
+    const [machine, arch] = [payload.m || "microvm", payload.a || "X64"];
+    const [trend, counters] = isHosted(runner)
+      ? await Promise.all([
+          fetchHosted(runner, "nanvix_bench_ab_trend", machine, arch),
+          fetchHosted(runner, "nanvix_bench_ab_counters", machine, arch),
+        ])
+      : [null, null];
     if (generation !== renderGeneration) return;
     if (!baseline) {
       status.textContent = `No history data for ${benchKey}`;
@@ -730,6 +811,7 @@ async function renderBench(benchKey, payload) {
       renderStandard(baseline, null, payload.c);
     }
     if (trend) renderTrend(trend, benchKey);
+    if (counters) renderCounters(counters, benchKey);
     status.textContent = "";
     return;
   }

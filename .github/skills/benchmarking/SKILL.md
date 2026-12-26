@@ -64,6 +64,15 @@ warnings fatal. `scripts/benchmark.py run` prints the report and forwards `--str
 passes, as its checks cannot pass on GitHub-hosted runners. See the Environment Checks section of
 `doc/benchmark.md`.
 
+## Performance Counters
+
+`-counters` makes `nanvix-bench` collect the performance counters of the processes that host the
+user VMs (`perf_event_open()` on Linux, `cycle-time` on Windows), and print their statistics to
+stderr after the results. `scripts/benchmark.py run --counters` saves them next to the results, and
+`ab --counters` collects those of both builds after its rounds, which `ab-gate` does not check. The
+hosted A/B jobs pass it, and the nightly trends persist the counters of the tip of `dev`. See the
+Performance Counters section of `doc/benchmark.md`.
+
 ## Nanvix Binaries
 
 `nanvix-bench` runs the kernel, guest programs, and `nanvixd` of the directory given with

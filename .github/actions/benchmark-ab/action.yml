@@ -4,8 +4,8 @@
 name: "Benchmark A/B"
 description: >-
   Compare two builds side by side with scripts/benchmark.py ab, check the comparison with ab-gate,
-  write both to the job summary, and fail if ab-gate finds a regression (unless fail-on-regression
-  is 'false')
+  write both to the job summary, with the performance counters of both builds if counters is
+  'true', and fail if ab-gate finds a regression (unless fail-on-regression is 'false')
 
 inputs:
   base-bin-dir:
@@ -44,6 +44,12 @@ inputs:
       as a warning only
     required: false
     default: "true"
+  counters:
+    description: >-
+      'true' to collect the performance counters of both builds after the rounds, in a pass of
+      their own that ab-gate does not check, and to show them in the job summary
+    required: false
+    default: "false"
   output-dir:
     description: "Directory where to write the results, the verdict of ab-gate, and the summary"
     required: false
@@ -60,6 +66,7 @@ runs:
         BENCHMARKS: ${{ inputs.benchmarks }}
         ROUNDS: ${{ inputs.rounds }}
         ITERATIONS: ${{ inputs.iterations }}
+        COUNTERS: ${{ inputs.counters }}
         OUTPUT_DIR: ${{ inputs.output-dir }}
       run: |
         set -euo pipefail
@@ -68,13 +75,18 @@ runs:
         if [[ "${RUNNER_OS}" == "Windows" ]]; then
           python=python
         fi
+        counters_option=()
+        if [[ "${COUNTERS}" == "true" ]]; then
+          counters_option=(--counters)
+        fi
         "${python}" ./scripts/benchmark.py ab \
           --base-bin-dir "${BASE_BIN_DIR}" \
           --head-bin-dir "${HEAD_BIN_DIR}" \
           --benchmarks "${BENCHMARKS}" \
           --rounds "${ROUNDS}" \
           --iterations "${ITERATIONS}" \
-          --output-dir "${OUTPUT_DIR}"
+          --output-dir "${OUTPUT_DIR}" \
+          "${counters_option[@]}"
 
     # Write the verdict to the job summary first, then fail the step if ab-gate failed.
     - name: "Check for Regressions"
@@ -140,6 +152,11 @@ runs:
           if [[ -n "${note}" ]]; then
             echo
             echo "${note}"
+          fi
+          counters_summary="${OUTPUT_DIR}/nanvix_bench_ab_counters.md"
+          if [[ -f "${counters_summary}" ]]; then
+            echo
+            cat "${counters_summary}"
           fi
         } > "${OUTPUT_DIR}/summary.md"
         cat "${OUTPUT_DIR}/summary.md" >> "${GITHUB_STEP_SUMMARY}"

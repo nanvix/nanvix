@@ -6,9 +6,11 @@ name: "Hosted Benchmarks"
 # A/B benchmarks on GitHub-hosted runners (see the Hosted Benchmarks section of doc/benchmark.md).
 # Each job builds two commits, base and head, in release mode, and runs the benchmarks on both side
 # by side with `scripts/benchmark.py ab`, which cancels out most of the noise of a shared runner.
-# Then `ab-gate` fails the job if the head regresses. ci.yml calls this workflow on pushes to dev,
-# nightly, and on manual runs, but not on pull requests nor in the merge queue, and
-# `Required status check` does not need it.
+# Then `ab-gate` fails the job if the head regresses. After the rounds, `ab` collects the
+# performance counters of both builds in a pass of their own, which `ab-gate` does not check, for
+# the job summary and the hosted trends. ci.yml calls this workflow on pushes to dev, nightly, and
+# on manual runs, but not on pull requests nor in the merge queue, and `Required status check` does
+# not need it.
 #
 #   Event                           Base                                Head
 #   push to dev (ci.yml)            the head (A/A)                      the commit
@@ -317,6 +319,9 @@ jobs:
           regression-threshold: ${{ env.AB_REGRESSION_THRESHOLD }}
           # A point of the hosted trends records a regression rather than failing.
           fail-on-regression: ${{ needs.resolve.outputs.trend != 'true' }}
+          # Count after the rounds, which counting would perturb. The privileged container has no
+          # seccomp filter, and its root user may call perf_event_open() at any perf_event_paranoid.
+          counters: "true"
 
       - name: "Upload Results"
         if: ${{ !cancelled() }}
@@ -513,6 +518,8 @@ jobs:
           regression-threshold: ${{ env.AB_REGRESSION_THRESHOLD }}
           # A point of the hosted trends records a regression rather than failing.
           fail-on-regression: ${{ needs.resolve.outputs.trend != 'true' }}
+          # Count after the rounds, which counting would perturb.
+          counters: "true"
 
       - name: "Upload Results"
         if: ${{ !cancelled() }}
@@ -612,13 +619,18 @@ jobs:
                 echo "::warning::No ${runner} results to append to the hosted trends."
                 continue
               fi
+              counters=()
+              if [[ -f "${results}/nanvix_bench_ab_counters.csv" ]]; then
+                counters=(--counters "${results}/nanvix_bench_ab_counters.csv")
+              fi
               python3 scripts/benchmark.py ab-persist \
                 --summary "${results}/nanvix_bench_ab_summary.csv" \
                 --rounds "${results}/nanvix_bench_ab_rounds.csv" \
                 --commit "${HEAD_SHA}" \
                 --anchor "${ANCHOR}" \
                 --date "${date}" \
-                --target-dir "bench-data/${runner}-hosted"
+                --target-dir "bench-data/${runner}-hosted" \
+                "${counters[@]}"
             done
 
             git -C bench-data add -A

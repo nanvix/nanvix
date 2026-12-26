@@ -22,6 +22,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import time
 from typing import Optional
 
 # ======================================================================
@@ -165,6 +166,53 @@ AB_TREND_COLUMNS = [
     "ci_low",
     "ci_high",
 ]
+
+# ======================================================================
+# Performance Counters Constants
+# ======================================================================
+
+# With -counters, nanvix-bench reports how each performance counter counts, or why it is
+# unavailable, in a table whose header starts with these fields, before the benchmark. After the
+# results, it prints a table of the statistics of the counters of each group of samples, titled
+# "Counters of <table> (<mode>)": the table names the counted process, the span of a sample, and
+# the group, if any, and the mode tells how the counters count (see the Performance Counters section
+# of doc/benchmark.md). An empty line ends the report and each table.
+COUNTERS_REPORT_HEADER = ["Counter", "Status"]
+COUNTERS_TITLE_PREFIX = "Counters of "
+COUNTERS_TITLE_RE = re.compile(r"(?P<table>.+?)(?: \((?P<mode>[^()]*)\))?")
+
+# Row of a table of counters: the name of a counter, which may contain spaces, its number of
+# samples, and its p50, p95, and p99 ("-" without samples).
+COUNTERS_ROW_RE = re.compile(
+    r"(?P<counter>\S.*?)\s+(?P<samples>\d+)\s+(?P<p50>-|[\d.]+)\s+(?P<p95>-|[\d.]+)"
+    r"\s+(?P<p99>-|[\d.]+)"
+)
+COUNTERS_COLUMNS = ["table", "mode", "counter", "samples"] + PERCENTILES
+
+# Files that the run command writes next to the results with --counters: the rows of the tables of
+# counters (a "commit" column, then COUNTERS_COLUMNS), and the report and tables as nanvix-bench
+# printed them.
+RUN_COUNTERS_SUFFIX = "-counters.csv"
+RUN_COUNTERS_REPORT_SUFFIX = "-counters.txt"
+
+# Files that the ab command writes to its output directory with --counters: the rows of the tables
+# of counters of each benchmark and side, the report and tables as nanvix-bench printed them, and a
+# Markdown table that compares the p50 of each counter of both sides, for the job summary.
+AB_COUNTERS_FILENAME = "nanvix_bench_ab_counters.csv"
+AB_COUNTERS_COLUMNS = ["benchmark", "side"] + COUNTERS_COLUMNS
+AB_COUNTERS_REPORT_FILENAME = "nanvix_bench_ab_counters.txt"
+AB_COUNTERS_SUMMARY_FILENAME = "nanvix_bench_ab_counters.md"
+
+# Minimum time that the counting pass of the ab command may take, in seconds. It may take as long
+# as the rounds took, which, with the default 10 rounds, is ten times what it needs, as it runs
+# each benchmark once on each build. Its runs time out within this budget, and it stops when the
+# budget runs out, so that a stalled run cannot keep a CI job from reporting the comparison in time.
+AB_COUNTERS_MIN_BUDGET_SECS = 5 * 60
+
+# History of the counters of the head of a runner's A/B comparisons with the anchor of the hosted
+# trends (see the ab-persist command), per machine type and architecture.
+AB_COUNTERS_HISTORY_FILENAME_PREFIX = "nanvix_bench_ab_counters"
+AB_COUNTERS_HISTORY_COLUMNS = ["date", "commit", "benchmark"] + COUNTERS_COLUMNS
 
 # ======================================================================
 # Helper Functions
@@ -384,6 +432,48 @@ def filter_benchmark_stdout(
     return filtered_stdout
 
 
+def _parse_counters(raw_stderr: str) -> tuple[list[dict[str, str]], str]:
+    """
+    Parse the performance counters that nanvix-bench prints to stderr with -counters.
+
+    # Parameters
+
+    - ``raw_stderr``: stderr of nanvix-bench.
+
+    # Returns
+
+    The rows of its tables of counters (see COUNTERS_COLUMNS), and its report on the counters and
+    its tables, as it printed them (empty if it printed neither).
+    """
+    rows: list[dict[str, str]] = []
+    lines: list[str] = []
+    in_report = False
+    title: Optional[re.Match] = None
+    for line in raw_stderr.splitlines():
+        fields = line.split()
+        if not fields:
+            in_report = False
+            title = None
+            continue
+        if fields[:2] == COUNTERS_REPORT_HEADER:
+            in_report = True
+        elif line.startswith(COUNTERS_TITLE_PREFIX):
+            title = COUNTERS_TITLE_RE.fullmatch(
+                line[len(COUNTERS_TITLE_PREFIX) :].strip()
+            )
+            if lines:
+                lines.append("")
+        elif title is not None:
+            # The header, the rule, and the reason why some iterations have no counts are not rows.
+            row = COUNTERS_ROW_RE.fullmatch(line.strip())
+            if row:
+                rows.append({**title.groupdict(""), **row.groupdict()})
+        elif not in_report:
+            continue
+        lines.append(line)
+    return rows, "".join(f"{line}\n" for line in lines)
+
+
 # ======================================================================
 # Entrypoint Functions
 # ======================================================================
@@ -446,17 +536,18 @@ def _run_with_timeout(
     return result
 
 
-def _nanvix_bench_accepts_bin_dir(bin_dir: str) -> bool:
+def _nanvix_bench_help_lists(bin_dir: str, option: str) -> bool:
     """
-    Tell whether the nanvix-bench binary of a build accepts -bin-dir, from its help.
+    Tell whether the help of the nanvix-bench binary of a build lists an option.
 
     # Parameters
 
     - ``bin_dir``: Directory of the build.
+    - ``option``: Option of nanvix-bench (e.g., -bin-dir).
 
     # Returns
 
-    False if the help of nanvix-bench does not list -bin-dir, as for builds that predate the
+    False if the help of nanvix-bench does not list ``option``, as for builds that predate the
     option, which reject it. True otherwise, including if nanvix-bench prints no help, so that the
     benchmark run reports why nanvix-bench fails.
     """
@@ -469,9 +560,25 @@ def _nanvix_bench_accepts_bin_dir(bin_dir: str) -> bool:
         )
     except (OSError, subprocess.TimeoutExpired):
         return True
-    # Match whole words only: the help also shows the path of nanvix-bench, which may contain
-    # "-bin-dir".
-    return result.returncode != 0 or b"-bin-dir" in result.stdout.split()
+    # Match whole words only: the help also shows the path of nanvix-bench, which may contain the
+    # option.
+    return result.returncode != 0 or option.encode() in result.stdout.split()
+
+
+def _nanvix_bench_accepts_bin_dir(bin_dir: str) -> bool:
+    """
+    Tell whether the nanvix-bench binary of a build accepts -bin-dir, from its help (see
+    ``_nanvix_bench_help_lists()``).
+    """
+    return _nanvix_bench_help_lists(bin_dir, "-bin-dir")
+
+
+def _nanvix_bench_accepts_counters(bin_dir: str) -> bool:
+    """
+    Tell whether the nanvix-bench binary of a build accepts -counters, from its help (see
+    ``_nanvix_bench_help_lists()``).
+    """
+    return _nanvix_bench_help_lists(bin_dir, "-counters")
 
 
 def _should_pass_bin_dir(bin_dir: str) -> bool:
@@ -524,6 +631,7 @@ def _nanvix_bench_command(
     strict: bool,
     pass_bin_dir: bool,
     vms: Optional[int] = None,
+    counters: bool = False,
 ) -> str:
     """
     Build the command line that runs a benchmark with nanvix-bench.
@@ -543,6 +651,7 @@ def _nanvix_bench_command(
     - ``strict``: Whether a warning of an environment check fails nanvix-bench.
     - ``pass_bin_dir``: Whether to pass ``-bin-dir`` (see ``_should_pass_bin_dir()``).
     - ``vms``: Number of User VMs that each iteration starts at once, if any (density only).
+    - ``counters``: Whether nanvix-bench collects performance counters (``-counters``).
 
     # Returns
 
@@ -561,11 +670,14 @@ def _nanvix_bench_command(
         ),
         f"-vms {vms}" if vms is not None and benchmark == DENSITY_BENCH else "",
         "-strict" if strict else "",
+        "-counters" if counters else "",
     ]
     return " ".join(nanvix_bench_cmd)
 
 
-def _run_nanvix_bench(benchmark: str, nanvix_bench_cmd: str) -> tuple[bytes, str]:
+def _run_nanvix_bench(
+    benchmark: str, nanvix_bench_cmd: str, timeout: float = BENCHMARK_TIMEOUT_SECS
+) -> tuple[bytes, str]:
     """
     Run nanvix-bench, capturing its output.
 
@@ -576,6 +688,7 @@ def _run_nanvix_bench(benchmark: str, nanvix_bench_cmd: str) -> tuple[bytes, str
 
     - ``benchmark``: Name of the benchmark.
     - ``nanvix_bench_cmd``: Command line that runs nanvix-bench (see ``_nanvix_bench_command()``).
+    - ``timeout``: Time after which to kill nanvix-bench, in seconds.
 
     # Returns
 
@@ -589,13 +702,13 @@ def _run_nanvix_bench(benchmark: str, nanvix_bench_cmd: str) -> tuple[bytes, str
     try:
         result = _run_with_timeout(
             nanvix_bench_cmd,
-            timeout=BENCHMARK_TIMEOUT_SECS,
+            timeout=timeout,
             capture_output=True,
         )
     except subprocess.TimeoutExpired as e:
         print(
             f"[BENCHMARK] ERROR: benchmark '{benchmark}' timed out "
-            f"after {BENCHMARK_TIMEOUT_SECS}s"
+            f"after {timeout:.0f}s"
         )
         if e.stdout:
             print("[BENCHMARK] Partial STDOUT:")
@@ -603,9 +716,7 @@ def _run_nanvix_bench(benchmark: str, nanvix_bench_cmd: str) -> tuple[bytes, str
         if e.stderr:
             print("[BENCHMARK] Partial STDERR:")
             print(e.stderr.decode("utf-8", errors="replace"))
-        raise RuntimeError(
-            f"Benchmark '{benchmark}' timed out after {BENCHMARK_TIMEOUT_SECS}s"
-        )
+        raise RuntimeError(f"Benchmark '{benchmark}' timed out after {timeout:.0f}s")
     print(f"[BENCHMARK] Benchmark completed with exit code: {result.returncode}")
     if result.returncode != 0:
         print(
@@ -630,6 +741,36 @@ def _run_nanvix_bench(benchmark: str, nanvix_bench_cmd: str) -> tuple[bytes, str
         print(diagnostics)
 
     return result.stdout, raw_stderr
+
+
+def _save_run_counters(output_file: str, raw_stderr: str, commit: str) -> None:
+    """
+    Save the performance counters that nanvix-bench printed to stderr with -counters next to the
+    results of a run: the rows of their tables, tagged with the commit (RUN_COUNTERS_SUFFIX), and
+    the report and tables as nanvix-bench printed them (RUN_COUNTERS_REPORT_SUFFIX).
+
+    # Parameters
+
+    - ``output_file``: Path of the results of the run (a CSV file).
+    - ``raw_stderr``: stderr of nanvix-bench.
+    - ``commit``: Commit of the results.
+    """
+    rows, report = _parse_counters(raw_stderr)
+    stem = os.path.splitext(output_file)[0]
+    counters_file = stem + RUN_COUNTERS_SUFFIX
+    with open(counters_file, "w", newline="") as fh:
+        writer = csv.DictWriter(
+            fh, fieldnames=["commit"] + COUNTERS_COLUMNS, lineterminator="\n"
+        )
+        writer.writeheader()
+        writer.writerows({"commit": commit, **row} for row in rows)
+    report_file = stem + RUN_COUNTERS_REPORT_SUFFIX
+    with open(report_file, "w", newline="") as fh:
+        fh.write(report)
+    print(
+        f"[BENCHMARK] Saved {len(rows)} rows of counters to {counters_file}, and the report and "
+        f"tables of nanvix-bench to {report_file}"
+    )
 
 
 def run_benchmark(args):
@@ -665,11 +806,13 @@ def run_benchmark(args):
     print(f"[BENCHMARK] Commit: {commit}")
 
     payload_size = args.payload_size
-    # Unlike the run command, other callers may build a namespace without --vms.
+    # Unlike the run command, other callers may build a namespace without --vms and --counters.
     vms: Optional[int] = getattr(args, "vms", None)
+    counters: bool = getattr(args, "counters", False)
     print(
         f"[BENCHMARK] Configuration: iterations={args.iterations}, "
-        f"hwloc={args.hwloc}, payload_size={payload_size}, vms={vms}, strict={args.strict}"
+        f"hwloc={args.hwloc}, payload_size={payload_size}, vms={vms}, strict={args.strict}, "
+        f"counters={counters}"
     )
     if payload_size is not None and args.benchmark not in PAYLOAD_SIZE_BENCHMARKS:
         print(
@@ -700,6 +843,7 @@ def run_benchmark(args):
         args.strict,
         _should_pass_bin_dir(args.bin_dir),
         vms,
+        counters,
     )
     print(f"[BENCHMARK] Executing command: {nanvix_bench_cmd}")
 
@@ -736,7 +880,7 @@ def run_benchmark(args):
         # stderr contains one PERF_TIMINGS:{json} line per iteration with
         # per-phase microsecond timings. This data enables distribution
         # analysis and regression detection via analyze-results.py.
-        stderr_file = output_file.replace(".csv", "-stderr.txt")
+        stderr_file = os.path.splitext(output_file)[0] + "-stderr.txt"
         if raw_stderr:
             perf_lines = []
             for line in raw_stderr.splitlines():
@@ -755,6 +899,8 @@ def run_benchmark(args):
                     f"[BENCHMARK] Saved {len(perf_lines)} PERF_TIMINGS records "
                     f"to {stderr_file}"
                 )
+        if counters:
+            _save_run_counters(output_file, raw_stderr, commit)
     else:
         print("[BENCHMARK] Running benchmark without capturing output...")
         try:
@@ -911,6 +1057,137 @@ def _describe_ab_comparison(row: dict) -> str:
     )
 
 
+def _ab_counters_summary(
+    rows: list[dict[str, str]], iterations: int, notes: list[str]
+) -> str:
+    """
+    Describe the performance counters of both builds of an A/B comparison in Markdown, for the job
+    summary: the p50 of each counter on each build, and their ratio (head over base).
+
+    # Parameters
+
+    - ``rows``: Rows of the tables of counters (see AB_COUNTERS_COLUMNS).
+    - ``iterations``: Number of iterations of each run that counted.
+    - ``notes``: Why a build or a run has no counters, if any, as Markdown paragraphs.
+
+    # Returns
+
+    The description, in Markdown.
+    """
+    lines = [
+        f"Performance counters, from a run of {iterations} iterations of each benchmark on each "
+        "build with `-counters`, after the rounds, which `ab-gate` does not check: the p50 of "
+        "each counter over its samples, and their ratio (head over base).",
+        "",
+    ]
+    p50s: dict[tuple[str, str, str], dict[str, str]] = {}
+    for row in rows:
+        table = f"{row['table']} ({row['mode']})" if row["mode"] else row["table"]
+        key = (row["benchmark"], table, row["counter"])
+        p50s.setdefault(key, {})[row["side"]] = row["p50"]
+    if p50s:
+        lines += [
+            "| Benchmark | Counters of | Counter | Base p50 | Head p50 | Ratio |",
+            "| --- | --- | --- | ---: | ---: | ---: |",
+        ]
+    for (name, table, counter), sides in p50s.items():
+        base = sides.get(AB_BASE, "-")
+        head = sides.get(AB_HEAD, "-")
+        try:
+            ratio = f"{float(head) / float(base):.4f}"
+        except (ValueError, ZeroDivisionError):
+            ratio = "-"
+        lines.append(f"| {name} | {table} | {counter} | {base} | {head} | {ratio} |")
+    if not p50s:
+        lines.append("No build has counters.")
+    for note in notes:
+        lines += ["", note]
+    return "\n".join(lines) + "\n"
+
+
+def _ab_count(
+    args: argparse.Namespace,
+    benchmarks: list[str],
+    bin_dirs: dict[str, str],
+    pass_bin_dir: dict[str, bool],
+    output_dir: pathlib.Path,
+    budget: float,
+) -> None:
+    """
+    Collect the performance counters of both builds of an A/B comparison, in a pass of their own
+    after the rounds, since counting perturbs the latencies that ab-gate checks.
+
+    Runs each benchmark once on each build, base first, with -counters, and writes the rows of the
+    tables of counters (AB_COUNTERS_FILENAME), the report and tables as nanvix-bench printed them
+    (AB_COUNTERS_REPORT_FILENAME), and their summary (AB_COUNTERS_SUMMARY_FILENAME, see
+    ``_ab_counters_summary()``). A build whose nanvix-bench predates -counters, or a run that
+    fails, gets no counters, and the comparison goes on, as the counters do not affect its verdict.
+
+    # Parameters
+
+    - ``args``: Parsed command-line arguments of the ab command.
+    - ``benchmarks``: Benchmarks to count.
+    - ``bin_dirs``: Directory of each build.
+    - ``pass_bin_dir``: Whether to pass -bin-dir to the nanvix-bench of each build.
+    - ``output_dir``: Directory where to write the counters.
+    - ``budget``: Time that the pass may take, in seconds: its runs time out within it, and the
+      runs left when it runs out do not run.
+    """
+    rows: list[dict[str, str]] = []
+    reports: list[str] = []
+    notes: list[str] = []
+    sides = []
+    for side in (AB_BASE, AB_HEAD):
+        if _nanvix_bench_accepts_counters(bin_dirs[side]):
+            sides.append(side)
+        else:
+            print(f"[AB] WARNING: the nanvix-bench of {side} predates -counters")
+            notes.append(f"The `nanvix-bench` of {side} predates `-counters`.")
+    runs = [(benchmark, side) for benchmark in benchmarks for side in sides]
+    deadline = time.monotonic() + budget
+    for index, (benchmark, side) in enumerate(runs):
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            print(f"[AB] WARNING: the counting pass ran out of time ({budget:.0f}s)")
+            notes.append(
+                f"The counting pass ran out of time ({budget:.0f} s): "
+                f"{len(runs) - index} run(s) did not count."
+            )
+            break
+        print(f"[AB] Counting '{benchmark}' on {side}")
+        nanvix_bench_cmd = _nanvix_bench_command(
+            bin_dirs[side],
+            benchmark,
+            args.hwloc,
+            args.iterations,
+            None,
+            args.strict,
+            pass_bin_dir[side],
+            counters=True,
+        )
+        print(f"[BENCHMARK] Executing command: {nanvix_bench_cmd}")
+        try:
+            _, raw_stderr = _run_nanvix_bench(benchmark, nanvix_bench_cmd, timeout)
+        except RuntimeError as error:
+            print(f"[AB] WARNING: no counters of '{benchmark}' on {side}: {error}")
+            notes.append(f"No counters of `{benchmark}` on {side}: {error}.")
+            continue
+        side_rows, report = _parse_counters(raw_stderr)
+        rows += [{"benchmark": benchmark, "side": side, **row} for row in side_rows]
+        reports.append(f"=== {benchmark} on {side} ===\n{report}")
+
+    counters_file = output_dir / AB_COUNTERS_FILENAME
+    with open(counters_file, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=AB_COUNTERS_COLUMNS, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+    with open(output_dir / AB_COUNTERS_REPORT_FILENAME, "w", newline="") as fh:
+        fh.write("\n".join(reports))
+    with open(output_dir / AB_COUNTERS_SUMMARY_FILENAME, "w", newline="") as fh:
+        fh.write(_ab_counters_summary(rows, args.iterations, notes))
+    print(f"[AB] Counters written to: {counters_file}")
+
+
 def ab_benchmark(args: argparse.Namespace) -> None:
     """
     Compare two builds, base and head, by running benchmarks on both side by side (A/B).
@@ -921,12 +1198,14 @@ def ab_benchmark(args: argparse.Namespace) -> None:
     the p50, p95 and p99 of each run to the rounds CSV as soon as the run completes. Then, for the
     gated metric (p50), it writes a summary with the median over the rounds of each build, the
     ratio of these medians (head over base), and a bootstrap confidence interval of that ratio (see
-    ``_bootstrap_ratio_ci()``). The ab-gate command checks this summary.
+    ``_bootstrap_ratio_ci()``). The ab-gate command checks this summary. With ``args.counters``, it
+    then collects the performance counters of both builds in a pass of their own (see
+    ``_ab_count()``).
 
     # Parameters
 
     - ``args``: Parsed command-line arguments with base_bin_dir, head_bin_dir, benchmarks, rounds,
-      iterations, hwloc, strict, resamples, seed, and output_dir.
+      iterations, hwloc, strict, resamples, seed, output_dir, and optionally counters.
     """
     benchmarks = _split_csv_arg(args.benchmarks)
     unsupported = [b for b in benchmarks if b not in PERCENTILE_BENCHMARKS]
@@ -960,6 +1239,7 @@ def ab_benchmark(args: argparse.Namespace) -> None:
     summary_file = output_dir / AB_SUMMARY_FILENAME
 
     summary = []
+    rounds_start = time.monotonic()
     with open(rounds_file, "w", newline="") as fh:
         writer = csv.writer(fh, lineterminator="\n")
         writer.writerow(AB_ROUNDS_COLUMNS)
@@ -1009,6 +1289,10 @@ def ab_benchmark(args: argparse.Namespace) -> None:
             f"[AB] {_describe_ab_comparison(row)}, "
             f"{row['resamples']} resamples, seed {row['seed']}"
         )
+
+    if getattr(args, "counters", False):
+        budget = max(AB_COUNTERS_MIN_BUDGET_SECS, time.monotonic() - rounds_start)
+        _ab_count(args, benchmarks, bin_dirs, pass_bin_dir, output_dir, budget)
 
 
 def ab_gate(args: argparse.Namespace) -> int:
@@ -1117,13 +1401,14 @@ def ab_persist(args: argparse.Namespace) -> None:
     For each benchmark of the summary, it appends to the history of the benchmark the medians over
     the rounds of the p50, p95, and p99 of the head (a ``commit,p50,p95,p99`` row, the format of
     the bare-metal histories), and to the trend history of the runner the ratio of the p50 medians
-    (head over anchor), with its confidence interval. A commit already in a history is not appended
-    to it again.
+    (head over anchor), with its confidence interval. With ``args.counters``, it appends the
+    statistics of the performance counters of the head to the counter history of the runner (see
+    AB_COUNTERS_HISTORY_COLUMNS). A commit already in a history is not appended to it again.
 
     # Parameters
 
     - ``args``: Parsed command-line arguments with summary, rounds, commit, anchor, date,
-      target_dir, machine_type, and arch.
+      target_dir, machine_type, arch, and optionally counters.
     """
     with open(args.summary, "r", newline="") as fh:
         summary = [row for row in csv.DictReader(fh) if row["metric"] == GATED_METRIC]
@@ -1174,6 +1459,25 @@ def ab_persist(args: argparse.Namespace) -> None:
     # A row of the trend is identified by its commit and benchmark, whatever its date.
     appended = _append_history_rows(trend, AB_TREND_COLUMNS, trend_rows, [1, 3])
     print(f"[AB] Appended {appended} row(s) to {trend}")
+
+    counters = getattr(args, "counters", None)
+    if counters:
+        with open(counters, "r", newline="") as fh:
+            counter_rows = [
+                [date, args.commit, row["benchmark"]]
+                + [row[c] for c in COUNTERS_COLUMNS]
+                for row in csv.DictReader(fh)
+                if row["side"] == AB_HEAD
+            ]
+        history = (
+            target_dir
+            / f"{AB_COUNTERS_HISTORY_FILENAME_PREFIX}_{args.machine_type}_{args.arch}.csv"
+        )
+        # A row of the counters is identified by its commit, benchmark, table, and counter.
+        appended = _append_history_rows(
+            history, AB_COUNTERS_HISTORY_COLUMNS, counter_rows, [1, 2, 3, 5]
+        )
+        print(f"[AB] Appended {appended} row(s) to {history}")
 
 
 def persist_results(args: argparse.Namespace) -> None:
@@ -1506,6 +1810,15 @@ if __name__ == "__main__":
             "if an environment check reports a warning"
         ),
     )
+    run_parser.add_argument(
+        "--counters",
+        action="store_true",
+        help=(
+            "Pass -counters to nanvix-bench, which then collects performance counters, and save "
+            f"their statistics (*{RUN_COUNTERS_SUFFIX}) and the report and tables of nanvix-bench "
+            f"on them (*{RUN_COUNTERS_REPORT_SUFFIX}) next to the results (with --output-dir)"
+        ),
+    )
     run_parser.set_defaults(func=run_benchmark)
 
     # Command-line arguments for the ab command.
@@ -1585,6 +1898,16 @@ if __name__ == "__main__":
             f"and the summary ({AB_SUMMARY_FILENAME})"
         ),
     )
+    ab_parser.add_argument(
+        "--counters",
+        action="store_true",
+        help=(
+            "After the rounds, run each benchmark once more on each build with -counters, which "
+            "ab-gate does not check, and write the statistics of the performance counters "
+            f"({AB_COUNTERS_FILENAME}), the report and tables of nanvix-bench on them "
+            f"({AB_COUNTERS_REPORT_FILENAME}), and a summary ({AB_COUNTERS_SUMMARY_FILENAME})"
+        ),
+    )
     ab_parser.set_defaults(func=ab_benchmark)
 
     # Command-line arguments for the ab-gate command.
@@ -1649,6 +1972,15 @@ if __name__ == "__main__":
     )
     ab_persist_parser.add_argument(
         "--arch", default=X86_64_ARCH, help="Architecture of the host benchmarked"
+    )
+    ab_persist_parser.add_argument(
+        "--counters",
+        default=None,
+        help=(
+            f"Performance counters written by the ab command with --counters "
+            f"({AB_COUNTERS_FILENAME}), whose rows of the head to append to the counter history "
+            "of the runner"
+        ),
     )
     ab_persist_parser.set_defaults(func=ab_persist)
 
