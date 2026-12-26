@@ -71,7 +71,7 @@ pub use ::net_backend::{
     HostRule,
     HostTarget,
     InvalidHostRule,
-    Ipv4Cidr,
+    IpCidr,
     Transport,
 };
 

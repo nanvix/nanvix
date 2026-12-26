@@ -45,7 +45,9 @@ fn handle_conversion_roundtrip() {
 /// Tests that the listing keeps unicast addresses only: no multicast group or broadcast address.
 #[test]
 fn multicast_and_broadcast_addresses_are_not_unicast() {
-    assert!(is_unicast([10, 0, 0, 1]) && !is_unicast([224, 0, 0, 1]) && !is_unicast([255; 4]));
+    let unicast = |addr: &str| is_unicast(addr.parse().expect("a valid address"));
+    assert!(unicast("10.0.0.1") && !unicast("224.0.0.1") && !unicast("255.255.255.255"));
+    assert!(unicast("::1") && unicast("fe80::1") && !unicast("ff02::1"));
 }
 
 /// Tests that the host notifies the changes of its addresses to a watch, which takes them without
@@ -62,9 +64,10 @@ fn address_watch_takes_changes_without_blocking() {
 /// takes the protocol and the port of the traffic, which its routing rules may match.
 #[test]
 fn local_delivery_follows_the_routes_of_the_host() {
-    assert_eq!(delivers_locally([127, 0, 0, 1], None), Ok(true));
+    let loopback: IpAddr = IpAddr::from([127, 0, 0, 1]);
+    assert_eq!(delivers_locally(loopback, None), Ok(true));
     for transport in [Transport::Tcp, Transport::Udp] {
-        assert_eq!(delivers_locally([127, 0, 0, 1], Some((transport, 8080))), Ok(true));
+        assert_eq!(delivers_locally(loopback, Some((transport, 8080))), Ok(true));
     }
     // Connecting a UDP socket sends nothing: it only picks the route and the source address.
     let socket: ::std::net::UdpSocket =
@@ -72,10 +75,27 @@ fn local_delivery_follows_the_routes_of_the_host() {
     if let (Ok(()), Ok(::std::net::SocketAddr::V4(source))) =
         (socket.connect("192.0.2.1:9"), socket.local_addr())
     {
-        assert_eq!(delivers_locally(source.ip().octets(), None), Ok(true), "{source}");
+        assert_eq!(delivers_locally(IpAddr::V4(*source.ip()), None), Ok(true), "{source}");
     }
     // Whatever the routes of the host are, the route of Linux to a multicast destination, if any,
     // has the multicast type, so it is not a local one. A unicast address may route locally on any
     // host, even one that no interface has (`ip route add local 192.0.2.1 dev lo`).
-    assert_eq!(delivers_locally([224, 0, 0, 251], None), Ok(false));
+    assert_eq!(delivers_locally(IpAddr::from([224, 0, 0, 251]), None), Ok(false));
+}
+
+/// Tests that the host delivers traffic to `::1` to itself, for every transport, and not traffic to
+/// an IPv6 multicast destination. The test does nothing on a host without IPv6.
+#[test]
+fn local_delivery_follows_the_ipv6_routes_of_the_host() {
+    if ::std::net::UdpSocket::bind("[::1]:0").is_err() {
+        eprintln!("skipping the test: the host has no IPv6 loopback address");
+        return;
+    }
+    let multicast: IpAddr = "ff02::fb".parse().expect("a valid address");
+    assert_eq!(delivers_locally(multicast, None), Ok(false));
+    let loopback: IpAddr = IpAddr::V6(::std::net::Ipv6Addr::LOCALHOST);
+    assert_eq!(delivers_locally(loopback, None), Ok(true));
+    for transport in [Transport::Tcp, Transport::Udp] {
+        assert_eq!(delivers_locally(loopback, Some((transport, 8080))), Ok(true));
+    }
 }
