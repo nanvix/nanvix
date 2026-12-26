@@ -4,12 +4,17 @@
 //! Host endpoints of the standard streams of a guest.
 //!
 //! A NEW request may name host endpoints for the standard streams of its guest, instead of getting
-//! a gateway endpoint. nanvixd opens them before it starts the VM, and relays each write of the
-//! guest to its endpoint as it is, without buffering. A stream that the request does not name
-//! behaves as `/dev/null`. Once the guest exits, the relay writes the output that is still queued,
-//! and then closes the endpoints, so that their readers get EOF after the last byte. The guest does
-//! not notice an output endpoint that fails: the relay logs it once, and discards the rest of the
-//! stream.
+//! a gateway endpoint: a named pipe (`\\.\pipe\...`) on Windows, a FIFO on Unix, or a file. nanvixd
+//! opens them as a client before it starts the VM, and relays each write of the guest to its
+//! endpoint as it is, without buffering. A stream that the request does not name behaves as
+//! `/dev/null`. Once the guest exits, the relay writes the output that is still queued, and then
+//! closes the endpoints, so that their readers get EOF after the last byte.
+//!
+//! The guest does not notice an output endpoint whose reader goes away. On Unix, nanvixd holds a
+//! read end of each output FIFO, which it must be allowed to read, so that the writes of the guest
+//! wait while nobody reads, and a reader that opens the FIFO again gets the rest: the relay closes
+//! the FIFO once a reader took it all. An endpoint that fails, such as a named pipe whose server
+//! went away, gets no more output: the relay logs it once, and discards the rest of the stream.
 
 //==================================================================================================
 // Imports
@@ -24,11 +29,33 @@ use ::log::{
     debug,
     warn,
 };
+#[cfg(unix)]
+use ::std::{
+    ffi::CString,
+    fs::{
+        File,
+        OpenOptions,
+    },
+    os::unix::{
+        fs::{
+            FileTypeExt,
+            OpenOptionsExt,
+        },
+        io::{
+            AsRawFd,
+            FromRawFd,
+        },
+        thread::JoinHandleExt,
+    },
+    path::PathBuf,
+};
 use ::std::{
     future::Future,
     io,
     time::Duration,
 };
+#[cfg(windows)]
+use ::tokio::net::windows::named_pipe::ClientOptions;
 use ::tokio::{
     io::{
         AsyncRead,
@@ -38,12 +65,19 @@ use ::tokio::{
     },
     sync::{
         mpsc,
+        oneshot,
         watch,
     },
     time::{
+        sleep,
         timeout_at,
         Instant,
     },
+};
+#[cfg(unix)]
+use ::tokio::{
+    net::unix::pipe,
+    task::JoinHandle,
 };
 use ::uservm::standalone::StandaloneVmIo;
 
@@ -57,6 +91,26 @@ pub(super) const ENDPOINT_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// Size of the buffer into which the relay reads the standard input endpoint.
 const INPUT_BUFFER_SIZE: usize = 4096;
 
+/// Interval at which an endpoint that cannot be opened yet is opened again: a named pipe whose
+/// instances are busy on Windows, or a FIFO without a reader on Unix. A FIFO open that waits for a
+/// writer past its deadline, or a named pipe write that the relay cancels, is interrupted at this
+/// interval, until it ends.
+const OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Interval at which the relay checks whether a reader took what an output FIFO still holds.
+#[cfg(unix)]
+const FIFO_DRAIN_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Signal that interrupts the open of a FIFO that still waits for its writer past its deadline:
+/// `SIGURG`, which nothing else sends to nanvixd, and which is ignored by default, as the Go
+/// runtime uses it.
+#[cfg(unix)]
+const INTERRUPT_SIGNAL: ::libc::c_int = ::libc::SIGURG;
+
+/// Error with which opening a named pipe whose instances are all busy fails (`ERROR_PIPE_BUSY`).
+#[cfg(windows)]
+const ERROR_PIPE_BUSY: i32 = 231;
+
 //==================================================================================================
 // Structures
 //==================================================================================================
@@ -64,8 +118,48 @@ const INPUT_BUFFER_SIZE: usize = 4096;
 /// Host endpoint from which the guest reads its standard input.
 type InputEndpoint = Box<dyn AsyncRead + Send + Unpin>;
 
+/// Write that the thread of a [`PipeWriter`] makes, along with where it reports its result.
+#[cfg(windows)]
+type PipeWrite = (Vec<u8>, oneshot::Sender<io::Result<()>>);
+
+///
+/// # Description
+///
 /// Host endpoint to which the guest writes one of its output streams.
-type OutputEndpoint = Box<dyn AsyncWrite + Send + Unpin>;
+///
+struct OutputEndpoint {
+    /// Writes to the endpoint.
+    writer: Box<dyn AsyncWrite + Send + Unpin>,
+    /// Whether the endpoint is a pipe, whose writes may wait for a reader for ever: the relay
+    /// cancels them once asked to stop. A file write goes on once started, so the relay completes
+    /// it.
+    pipe: bool,
+    /// Read end of an output FIFO, which nanvixd holds on Unix so that the writes to the FIFO do
+    /// not fail once its reader goes away. It is closed after `writer`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    reader: Option<::std::fs::File>,
+    /// Thread of the [`PipeWriter`] of a named pipe on Windows, which the relay waits for once done
+    /// with the endpoint, so that the pipe is closed by then.
+    #[cfg(windows)]
+    thread: Option<::std::thread::JoinHandle<()>>,
+}
+
+///
+/// # Description
+///
+/// Client end of a named pipe to which the guest writes, on Windows: a thread of its own writes to
+/// it, through a synchronous handle, so that a write completes once the pipe took all of its bytes,
+/// which `flush()` waits for, and so that a write that waits for the server to read can be
+/// cancelled (`CancelSynchronousIo()`). A client that tokio opens (overlapped) instead goes on
+/// writing in the background, even once closed, so that output could land after the relay stopped.
+///
+#[cfg(windows)]
+struct PipeWriter {
+    /// Sends each write to the thread.
+    writes: ::std::sync::mpsc::Sender<PipeWrite>,
+    /// Result of the write in progress, if any.
+    written: Option<oneshot::Receiver<io::Result<()>>>,
+}
 
 ///
 /// # Description
@@ -102,6 +196,92 @@ pub(super) struct StdioEndpoints {
 // Implementations
 //==================================================================================================
 
+impl OutputEndpoint {
+    ///
+    /// # Description
+    ///
+    /// Waits for a reader to take what an output FIFO still holds, which goes away with its last
+    /// open end. It returns at once for any other endpoint.
+    ///
+    async fn drain(&mut self) {
+        #[cfg(unix)]
+        if let Some(reader) = &self.reader {
+            let mut pending: ::libc::c_int = 0;
+            // SAFETY: `reader` is an open FIFO, and `pending` holds the count that it reports.
+            while unsafe { ::libc::ioctl(reader.as_raw_fd(), ::libc::FIONREAD, &mut pending) } == 0
+                && pending > 0
+            {
+                sleep(FIFO_DRAIN_INTERVAL).await;
+            }
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Closes an endpoint, if any. A named pipe on Windows is closed once this returns: its thread
+    /// ends once its write in progress, if any, ends, which this cancels, if asked to.
+    ///
+    /// # Parameters
+    ///
+    /// - `endpoint`: Endpoint to close, if any. Its writer is dropped first, which ends its thread.
+    /// - `cancel`: Whether to cancel the write in progress, if any.
+    ///
+    async fn close(endpoint: Option<Self>, cancel: bool) {
+        #[cfg(windows)]
+        if let Some(thread) = endpoint.and_then(|endpoint| endpoint.thread) {
+            use ::std::os::windows::io::AsRawHandle;
+            use ::windows_sys::Win32::System::IO::CancelSynchronousIo;
+            while !thread.is_finished() {
+                if cancel {
+                    // SAFETY: `thread` is not joined, so that its handle is open.
+                    unsafe { CancelSynchronousIo(thread.as_raw_handle()) };
+                }
+                sleep(OPEN_RETRY_INTERVAL).await;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (endpoint, cancel);
+    }
+}
+
+#[cfg(windows)]
+impl AsyncWrite for PipeWriter {
+    fn poll_write(
+        mut self: ::std::pin::Pin<&mut Self>,
+        cx: &mut ::std::task::Context<'_>,
+        buf: &[u8],
+    ) -> ::std::task::Poll<io::Result<usize>> {
+        ::std::task::ready!(self.as_mut().poll_flush(cx))?;
+        let (written_tx, written_rx) = oneshot::channel::<io::Result<()>>();
+        if self.writes.send((buf.to_vec(), written_tx)).is_err() {
+            return ::std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        self.written = Some(written_rx);
+        ::std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        mut self: ::std::pin::Pin<&mut Self>,
+        cx: &mut ::std::task::Context<'_>,
+    ) -> ::std::task::Poll<io::Result<()>> {
+        let Some(written) = self.written.as_mut() else {
+            return ::std::task::Poll::Ready(Ok(()));
+        };
+        let written: io::Result<()> = ::std::task::ready!(::std::pin::Pin::new(written).poll(cx))
+            .unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into()));
+        self.written = None;
+        ::std::task::Poll::Ready(written)
+    }
+
+    fn poll_shutdown(
+        self: ::std::pin::Pin<&mut Self>,
+        cx: &mut ::std::task::Context<'_>,
+    ) -> ::std::task::Poll<io::Result<()>> {
+        self.poll_flush(cx)
+    }
+}
+
 impl<'a> StdioPaths<'a> {
     ///
     /// # Description
@@ -133,7 +313,7 @@ impl StdioEndpoints {
     /// # Description
     ///
     /// Opens host endpoints, all at the same time, so that a client may open their other ends in
-    /// any order. Standard output and error that name the same path share one endpoint, which then
+    /// any order. Standard output and error that name the same file share one endpoint, which then
     /// gets both streams in the order in which the guest writes them.
     ///
     /// # Parameters
@@ -144,17 +324,29 @@ impl StdioEndpoints {
     /// # Returns
     ///
     /// On success, returns the open endpoints. On failure, returns an error if an endpoint cannot
-    /// be opened in time.
+    /// be opened in time, as a FIFO whose other end nobody opens.
     ///
     pub(super) async fn open(paths: StdioPaths<'_>, open_timeout: Duration) -> Result<Self> {
         let deadline: Instant = Instant::now() + open_timeout;
-        let shared: bool = paths.stdout.is_some() && paths.stdout == paths.stderr;
-        let stderr: Option<&str> = paths.stderr.filter(|_| !shared);
+        let shared_path: bool = paths
+            .stdout
+            .zip(paths.stderr)
+            .is_some_and(|(stdout, stderr)| same_endpoint(stdout, stderr));
+        let stderr: Option<&str> = paths.stderr.filter(|_| !shared_path);
         let (stdin, stdout, stderr) = ::tokio::try_join!(
             open_endpoint("stdin", paths.stdin, |path| open_input(path, deadline)),
             open_endpoint("stdout", paths.stdout, |path| open_output(path, deadline)),
             open_endpoint("stderr", stderr, |path| open_output(path, deadline)),
         )?;
+        let ((stdout, stdout_file), (mut stderr, stderr_file)) = (stdout.unzip(), stderr.unzip());
+        // Two paths may name the same file, such as `log` and `./log`.
+        let shared: bool = shared_path
+            || stdout_file
+                .flatten()
+                .is_some_and(|file| Some(file) == stderr_file.flatten());
+        if shared {
+            stderr = None;
+        }
         Ok(Self {
             stdin,
             stdout,
@@ -178,8 +370,8 @@ impl StdioEndpoints {
     ///
     /// Relays the standard streams of a guest with the endpoints, until the output of the guest
     /// ends, and then closes the endpoints. Once asked to stop, the relay drops the output that it
-    /// did not write yet, but it completes a write that it started, which a file would otherwise
-    /// complete in the background.
+    /// did not write yet, and cancels a pipe write that it started, but it completes a file write
+    /// that it started, which a file would otherwise complete in the background.
     ///
     /// # Parameters
     ///
@@ -213,6 +405,44 @@ impl StdioEndpoints {
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Returns whether two paths name the same endpoint, as far as their spelling tells, so that it
+/// opens once: the same path, or, on Windows, the same named pipe, whatever its prefix (`\\.\pipe\`
+/// or `\\?\pipe\`) and the case of its name, which Windows ignores, as in file names.
+///
+/// # Parameters
+///
+/// - `a`: Path of an endpoint.
+/// - `b`: Path of another endpoint.
+///
+/// # Returns
+///
+/// Whether both paths name the same endpoint.
+///
+fn same_endpoint(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    if ::uservm::is_windows_named_pipe(a) && ::uservm::is_windows_named_pipe(b) {
+        use ::windows_sys::Win32::Globalization::{
+            CompareStringOrdinal,
+            CSTR_EQUAL,
+        };
+        // Both prefixes are ASCII, and as long.
+        let prefix: usize = r"\\.\pipe\".len();
+        let name = |path: &str| -> Vec<u16> { path[prefix..].encode_utf16().collect() };
+        let (a, b): (Vec<u16>, Vec<u16>) = (name(a), name(b));
+        let (Ok(a_len), Ok(b_len)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+            return false;
+        };
+        // Windows compares the names ordinally, ignoring case as its upper case table tells.
+        // SAFETY: `a` and `b` hold `a_len` and `b_len` UTF-16 code units.
+        return unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) }
+            == CSTR_EQUAL;
+    }
+    a == b
+}
 
 ///
 /// # Description
@@ -251,7 +481,8 @@ where
 ///
 /// # Description
 ///
-/// Opens the endpoint from which the guest reads its standard input: a file, read from its start.
+/// Opens the endpoint from which the guest reads its standard input: a FIFO on Unix, or a named
+/// pipe on Windows, opened for reading only, or a file, read from its start.
 ///
 /// # Parameters
 ///
@@ -263,15 +494,35 @@ where
 /// On success, returns the endpoint. On failure, returns the error of the open.
 ///
 async fn open_input(path: &str, deadline: Instant) -> io::Result<InputEndpoint> {
-    let file: ::tokio::fs::File = timeout_at(deadline, ::tokio::fs::File::open(path)).await??;
+    #[cfg(unix)]
+    let file: ::tokio::fs::File = {
+        let (pinned, fifo): (File, bool) = pin(path, deadline).await?;
+        if fifo {
+            let fifo: File = open_fifo_reader(pinned, deadline).await?;
+            return Ok(Box::new(pipe::Receiver::from_file(fifo)?));
+        }
+        // Anything else opens through the descriptor that pins it, which a FIFO, whose open would
+        // wait for a writer past the deadline, cannot replace meanwhile.
+        let open = move || File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()));
+        let file: File = timeout_at(deadline, ::tokio::task::spawn_blocking(open)).await???;
+        ::tokio::fs::File::from_std(file)
+    };
+    #[cfg(windows)]
+    let file: ::tokio::fs::File = {
+        if ::uservm::is_windows_named_pipe(path) {
+            let pipe = || ClientOptions::new().write(false).open(path);
+            return Ok(Box::new(open_named_pipe(deadline, pipe).await?));
+        }
+        timeout_at(deadline, ::tokio::fs::File::open(path)).await??
+    };
     Ok(Box::new(file))
 }
 
 ///
 /// # Description
 ///
-/// Opens an endpoint to which the guest writes an output stream: a file, appended to, and created
-/// if missing.
+/// Opens an endpoint to which the guest writes an output stream: a FIFO on Unix, or a named pipe
+/// on Windows, opened for writing only, or a file, appended to, and created if missing.
 ///
 /// # Parameters
 ///
@@ -280,13 +531,397 @@ async fn open_input(path: &str, deadline: Instant) -> io::Result<InputEndpoint> 
 ///
 /// # Returns
 ///
-/// On success, returns the endpoint. On failure, returns the error of the open.
+/// On success, returns the endpoint, and what identifies the file that it names. On failure,
+/// returns the error of the open.
 ///
-async fn open_output(path: &str, deadline: Instant) -> io::Result<OutputEndpoint> {
-    let mut options: ::tokio::fs::OpenOptions = ::tokio::fs::OpenOptions::new();
-    options.append(true).create(true);
-    let file: ::tokio::fs::File = timeout_at(deadline, options.open(path)).await??;
-    Ok(Box::new(file))
+async fn open_output(
+    path: &str,
+    deadline: Instant,
+) -> io::Result<(OutputEndpoint, Option<FileIdentity>)> {
+    #[cfg(unix)]
+    let pinned: Option<File> = match pin(path, deadline).await {
+        Ok((pinned, true)) => {
+            let (fifo, reader, identity): (File, File, Option<FileIdentity>) =
+                open_fifo_writer(pinned, deadline).await?;
+            let endpoint: OutputEndpoint = OutputEndpoint {
+                writer: Box::new(pipe::Sender::from_file(fifo)?),
+                pipe: true,
+                reader: Some(reader),
+            };
+            return Ok((endpoint, identity));
+        },
+        Ok((pinned, false)) => Some(pinned),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    #[cfg(windows)]
+    if ::uservm::is_windows_named_pipe(path) {
+        return Ok((open_pipe_writer(path, deadline).await?, None));
+    }
+    let path: String = path.to_string();
+    // The open and the lookup of the identity may both block: they run on a thread of their own.
+    let (file, identity): (::std::fs::File, Option<FileIdentity>) = timeout_at(
+        deadline,
+        ::tokio::task::spawn_blocking(move || {
+            let mut options: ::std::fs::OpenOptions = ::std::fs::OpenOptions::new();
+            options.append(true).create(cfg!(windows));
+            // On Unix, a file opens through the descriptor that pins it, and a missing one is
+            // created, or opened if another path of it created it meanwhile, but a FIFO that
+            // appears meanwhile is neither waited for, nor opened as a file.
+            #[cfg(unix)]
+            let path: String = match &pinned {
+                Some(pinned) => format!("/proc/self/fd/{}", pinned.as_raw_fd()),
+                None => {
+                    options.create(true).custom_flags(::libc::O_NONBLOCK);
+                    path
+                },
+            };
+            let file: ::std::fs::File = options.open(path)?;
+            #[cfg(unix)]
+            if pinned.is_none() && file.metadata()?.file_type().is_fifo() {
+                return Err(io::Error::other("a FIFO replaced the missing endpoint"));
+            }
+            let identity: Option<FileIdentity> = file_identity(&file);
+            Ok::<_, io::Error>((file, identity))
+        }),
+    )
+    .await???;
+    let endpoint: OutputEndpoint = OutputEndpoint {
+        writer: Box::new(::tokio::fs::File::from_std(file)),
+        pipe: false,
+        reader: None,
+        #[cfg(windows)]
+        thread: None,
+    };
+    Ok((endpoint, identity))
+}
+
+///
+/// # Description
+///
+/// Pins what a path names, through a descriptor that refers to it without opening it for reading
+/// or writing (`O_PATH`), so that its opens reach it, whatever happens to its path meanwhile, and
+/// tells whether it is a FIFO. The lookup may block: it runs on a thread of its own.
+///
+/// # Parameters
+///
+/// - `path`: Path of the endpoint.
+/// - `deadline`: Time by which the endpoint must open.
+///
+/// # Returns
+///
+/// On success, returns the pinned descriptor, and whether it refers to a FIFO. On failure, returns
+/// the error of the lookup, as for a path that names nothing, or a time-out.
+///
+#[cfg(unix)]
+async fn pin(path: &str, deadline: Instant) -> io::Result<(File, bool)> {
+    let path: PathBuf = PathBuf::from(path);
+    let pin = move || {
+        let pinned: File = OpenOptions::new()
+            .read(true)
+            .custom_flags(::libc::O_PATH)
+            .open(path)?;
+        let fifo: bool = pinned.metadata()?.file_type().is_fifo();
+        Ok((pinned, fifo))
+    };
+    timeout_at(deadline, ::tokio::task::spawn_blocking(pin)).await??
+}
+
+///
+/// # Description
+///
+/// Opens a pinned FIFO for reading, waiting for its writer, as a blocking open does.
+///
+/// The open blocks a thread of its own, which a task of its own interrupts past the deadline, or as
+/// soon as the caller stops waiting, as once another endpoint failed: the task sends
+/// [`INTERRUPT_SIGNAL`] to the thread until it ends, which needs no permission to open the FIFO for
+/// writing. So no reader outlives its request, to take input that a later request then misses.
+///
+/// # Parameters
+///
+/// - `pinned`: FIFO, as [`pin()`] pins it.
+/// - `deadline`: Time by which a writer must open the FIFO.
+///
+/// # Returns
+///
+/// On success, returns the open FIFO. On failure, returns the error of the open, or a time-out.
+///
+#[cfg(unix)]
+async fn open_fifo_reader(pinned: File, deadline: Instant) -> io::Result<File> {
+    install_interrupt_handler()?;
+    let fifo: CString = CString::new(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
+    let (opened_tx, mut opened_rx) = oneshot::channel::<io::Result<File>>();
+    let thread: ::std::thread::JoinHandle<()> = ::std::thread::Builder::new()
+        .name("fifo-open".to_string())
+        .spawn(move || {
+            // The thread may inherit the signal blocked, and then could not be interrupted.
+            if let Err(error) = unblock_interrupt_signal() {
+                let _ = opened_tx.send(Err(error));
+                return;
+            }
+            let opened: io::Result<File> = loop {
+                // SAFETY: `fifo` is a NUL-terminated path. Unlike `File::open()`, which opens again
+                // once a signal interrupts it, this open then fails with `EINTR`.
+                let fd: ::libc::c_int =
+                    unsafe { ::libc::open(fifo.as_ptr(), ::libc::O_RDONLY | ::libc::O_CLOEXEC) };
+                if fd >= 0 {
+                    // SAFETY: `fd` is an open descriptor that nothing else owns.
+                    break Ok(unsafe { File::from_raw_fd(fd) });
+                }
+                let error: io::Error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted || opened_tx.is_closed() {
+                    break Err(error);
+                }
+            };
+            drop(pinned);
+            let _ = opened_tx.send(opened);
+        })?;
+    let (_waiting, mut gone) = oneshot::channel::<()>();
+    let opener: JoinHandle<io::Result<File>> = ::tokio::spawn(async move {
+        let opened: Option<Result<io::Result<File>, _>> = ::tokio::select! {
+            opened = timeout_at(deadline, &mut opened_rx) => opened.ok(),
+            _ = &mut gone => None,
+        };
+        if let Some(opened) = opened {
+            return opened.unwrap_or_else(|_| Err(io::Error::other("FIFO open gave no result")));
+        }
+        drop(opened_rx);
+        while !thread.is_finished() {
+            // SAFETY: `thread` is not joined, so that its handle still names it.
+            unsafe { ::libc::pthread_kill(thread.as_pthread_t(), INTERRUPT_SIGNAL) };
+            sleep(OPEN_RETRY_INTERVAL).await;
+        }
+        Err(io::Error::new(io::ErrorKind::TimedOut, "nobody opened the FIFO for writing"))
+    });
+    opener.await?
+}
+
+/// Installs the handler of [`INTERRUPT_SIGNAL`], once: it does nothing, and does not restart the
+/// call that the signal interrupts (no `SA_RESTART`), which then fails with `EINTR`.
+#[cfg(unix)]
+fn install_interrupt_handler() -> io::Result<()> {
+    extern "C" fn interrupt(_signal: ::libc::c_int) {}
+    static INSTALLED: ::std::sync::OnceLock<bool> = ::std::sync::OnceLock::new();
+    let installed: bool = *INSTALLED.get_or_init(|| {
+        // SAFETY: `action` is all zeros, and then names a handler that does nothing.
+        unsafe {
+            let mut action: ::libc::sigaction = ::std::mem::zeroed();
+            action.sa_sigaction = interrupt as extern "C" fn(::libc::c_int) as ::libc::sighandler_t;
+            ::libc::sigaction(INTERRUPT_SIGNAL, &action, ::std::ptr::null_mut()) == 0
+        }
+    });
+    installed
+        .then_some(())
+        .ok_or_else(|| io::Error::other("failed to install the handler of SIGURG"))
+}
+
+/// Unblocks [`INTERRUPT_SIGNAL`] for the calling thread, or fails as `pthread_sigmask()` does.
+#[cfg(unix)]
+fn unblock_interrupt_signal() -> io::Result<()> {
+    // SAFETY: `sigemptyset()` initializes `set`, before the other calls use it.
+    let result: ::libc::c_int = unsafe {
+        let mut set: ::libc::sigset_t = ::std::mem::zeroed();
+        ::libc::sigemptyset(&mut set);
+        ::libc::sigaddset(&mut set, INTERRUPT_SIGNAL);
+        ::libc::pthread_sigmask(::libc::SIG_UNBLOCK, &set, ::std::ptr::null_mut())
+    };
+    // Unlike most calls, `pthread_sigmask()` returns its error instead of setting `errno`.
+    match result {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+///
+/// # Description
+///
+/// Opens a pinned FIFO for writing, once its reader opens it, and a read end of it, which nanvixd
+/// holds so that the writes to the FIFO do not fail once its reader goes away. nanvixd must thus be
+/// allowed to read the FIFO, which it checks first, rather than once a reader opened the FIFO.
+///
+/// A writer that does not block fails until a reader opens the FIFO, so the open runs again until
+/// the deadline, or until the caller stops waiting, on a thread of its own: no open ever waits for
+/// an end that nanvixd may not open.
+///
+/// # Parameters
+///
+/// - `pinned`: FIFO, as [`pin()`] pins it.
+/// - `deadline`: Time by which a reader must open the FIFO.
+///
+/// # Returns
+///
+/// On success, returns the write end of the FIFO, its read end, and what identifies the FIFO. On
+/// failure, returns the error of an open or of the check, or a time-out.
+///
+#[cfg(unix)]
+async fn open_fifo_writer(
+    pinned: File,
+    deadline: Instant,
+) -> io::Result<(File, File, Option<FileIdentity>)> {
+    let fifo: String = format!("/proc/self/fd/{}", pinned.as_raw_fd());
+    let give_up: ::std::time::Instant = deadline.into_std();
+    let (waiter, _waiting) = oneshot::channel::<()>();
+    let open = move || {
+        let path: CString = CString::new(fifo.as_str())?;
+        // SAFETY: `path` is a NUL-terminated path.
+        if unsafe {
+            ::libc::faccessat(::libc::AT_FDCWD, path.as_ptr(), ::libc::R_OK, ::libc::AT_EACCESS)
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let writer: File = loop {
+            match OpenOptions::new()
+                .write(true)
+                .custom_flags(::libc::O_NONBLOCK)
+                .open(&fifo)
+            {
+                Err(error)
+                    if error.raw_os_error() == Some(::libc::ENXIO)
+                        && ::std::time::Instant::now() < give_up
+                        && !waiter.is_closed() =>
+                {
+                    ::std::thread::sleep(OPEN_RETRY_INTERVAL);
+                },
+                Err(error) if error.raw_os_error() == Some(::libc::ENXIO) => {
+                    let reason: &str = "nobody opened the FIFO for reading";
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, reason));
+                },
+                opened => break opened?,
+            }
+        };
+        drop(pinned);
+        // The read end opens through the write end, so that both are the same FIFO.
+        let reader: File = OpenOptions::new()
+            .read(true)
+            .custom_flags(::libc::O_NONBLOCK)
+            .open(format!("/proc/self/fd/{}", writer.as_raw_fd()))?;
+        let identity: Option<FileIdentity> = file_identity(&writer);
+        Ok((writer, reader, identity))
+    };
+    timeout_at(deadline, ::tokio::task::spawn_blocking(open)).await??
+}
+
+///
+/// # Description
+///
+/// Opens a named pipe as a client, waiting while its instances are busy.
+///
+/// # Parameters
+///
+/// - `deadline`: Time until which the named pipe is opened again while its instances are busy.
+/// - `open`: Opens the named pipe.
+///
+/// # Returns
+///
+/// On success, returns the client end of the named pipe. On failure, returns the error of the
+/// last open.
+///
+#[cfg(windows)]
+async fn open_named_pipe<T>(deadline: Instant, open: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match open() {
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline =>
+            {
+                sleep(OPEN_RETRY_INTERVAL).await;
+            },
+            opened => return opened,
+        }
+    }
+}
+
+///
+/// # Description
+///
+/// Opens a named pipe as a client for writing only, through a synchronous handle, waiting while its
+/// instances are busy, and starts the thread of its [`PipeWriter`].
+///
+/// # Parameters
+///
+/// - `path`: Path of the named pipe.
+/// - `deadline`: Time until which the named pipe is opened again while its instances are busy.
+///
+/// # Returns
+///
+/// On success, returns the endpoint of the named pipe. On failure, returns the error of the last
+/// open, or of the start of its thread.
+///
+#[cfg(windows)]
+async fn open_pipe_writer(path: &str, deadline: Instant) -> io::Result<OutputEndpoint> {
+    use ::std::os::windows::fs::OpenOptionsExt;
+    // As with tokio's clients, the server may identify the client, but not impersonate it.
+    let pipe = || {
+        ::std::fs::OpenOptions::new()
+            .write(true)
+            .security_qos_flags(::windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION)
+            .open(path)
+    };
+    let mut pipe: ::std::fs::File = open_named_pipe(deadline, pipe).await?;
+    let (writes, requests) = ::std::sync::mpsc::channel::<PipeWrite>();
+    let thread: ::std::thread::JoinHandle<()> = ::std::thread::Builder::new()
+        .name("pipe-write".to_string())
+        .spawn(move || {
+            for (data, written) in requests {
+                let _ = written.send(::std::io::Write::write_all(&mut pipe, &data));
+            }
+        })?;
+    let writer: PipeWriter = PipeWriter {
+        writes,
+        written: None,
+    };
+    Ok(OutputEndpoint {
+        writer: Box::new(writer),
+        pipe: true,
+        reader: None,
+        thread: Some(thread),
+    })
+}
+
+/// What identifies an open file: its device and inode numbers.
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+
+/// What identifies an open file: the serial number of its volume, and its identifier on that
+/// volume.
+#[cfg(windows)]
+type FileIdentity = (u64, u128);
+
+/// Returns what identifies an open file, as its handle tells, whatever happens to its path.
+#[cfg(unix)]
+fn file_identity(file: &::std::fs::File) -> Option<FileIdentity> {
+    use ::std::os::unix::fs::MetadataExt;
+    let metadata: ::std::fs::Metadata = file.metadata().ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// Returns what identifies an open file, as its handle tells, whatever happens to its path: its
+/// 128-bit identifier, as its 64-bit index may not be unique, as on ReFS, or else its index, on a
+/// file system that does not report the former.
+#[cfg(windows)]
+fn file_identity(file: &::std::fs::File) -> Option<FileIdentity> {
+    use ::std::os::windows::io::AsRawHandle;
+    use ::windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo,
+        GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION,
+        FILE_ID_INFO,
+    };
+    let mut id: FILE_ID_INFO = FILE_ID_INFO::default();
+    let size: u32 = u32::try_from(::std::mem::size_of::<FILE_ID_INFO>()).ok()?;
+    // SAFETY: `file` is open, and `id` is writable for `size` bytes for the duration of the call.
+    let found: bool = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo, (&raw mut id).cast(), size)
+    } != 0;
+    if found {
+        return Some((id.VolumeSerialNumber, u128::from_le_bytes(id.FileId.Identifier)));
+    }
+    let mut info: BY_HANDLE_FILE_INFORMATION = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` is open, and `info` is writable for the duration of the call.
+    let found: bool = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0;
+    let index: u128 = (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow);
+    found.then_some((u64::from(info.dwVolumeSerialNumber), index))
 }
 
 ///
@@ -344,32 +979,49 @@ async fn relay_output(
     mut endpoint: Option<OutputEndpoint>,
     mut stop: watch::Receiver<bool>,
 ) {
-    loop {
+    let stopped: bool = loop {
         let data: Vec<u8> = ::tokio::select! {
             biased;
-            _ = stop.wait_for(|stop| *stop) => break,
+            _ = stop.wait_for(|stop| *stop) => break true,
             data = output_rx.recv() => match data {
                 Some(data) => data,
-                None => break,
+                None => break false,
             },
         };
-        let Some(writer) = endpoint.as_mut() else {
+        let Some(OutputEndpoint { writer, pipe, .. }) = endpoint.as_mut() else {
             continue;
         };
-        let written: io::Result<()> = async {
+        let write = async {
             writer.write_all(&data).await?;
             writer.flush().await
-        }
-        .await;
+        };
+        let written: io::Result<()> = if *pipe {
+            ::tokio::select! {
+                biased;
+                _ = stop.wait_for(|stop| *stop) => break true,
+                written = write => written,
+            }
+        } else {
+            write.await
+        };
         if let Err(error) = written {
             warn!(
                 "relay_output(): failed to write {stream} endpoint, discarding the rest of the \
                  stream (error={error})"
             );
-            endpoint = None;
+            OutputEndpoint::close(endpoint.take(), false).await;
+        }
+    };
+    // Unless the relay is stopped, a reader takes what remains before the endpoint closes.
+    if let Some(endpoint) = endpoint.as_mut().filter(|_| !stopped) {
+        ::tokio::select! {
+            biased;
+            _ = stop.wait_for(|stop| *stop) => {},
+            () = endpoint.drain() => {},
         }
     }
     debug!("relay_output(): closing {stream} endpoint");
+    OutputEndpoint::close(endpoint, stopped).await;
 }
 
 //==================================================================================================
