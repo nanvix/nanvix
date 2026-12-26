@@ -166,7 +166,9 @@ impl NetBackend {
 
     /// Sends a datagram on a socket to an explicit destination address.
     ///
-    /// Returns the number of bytes sent, and waits as [`NetBackend::send`] does.
+    /// Returns the number of bytes sent, and waits as [`NetBackend::send`] does. An IPv6-only
+    /// datagram socket fails with `ENETUNREACH` on an IPv4-mapped address, as on Linux, while a
+    /// stream socket sends to its peer, whatever the destination, which it ignores.
     pub fn sendto(
         &self,
         sockfd: i32,
@@ -220,7 +222,7 @@ impl NetBackend {
             }
         });
         debug!("libc::sendto(): result={result:?}");
-        result
+        self.normalize_ipv4_mapped_error(sockfd, addr, ErrorCode::NetworkUnreachable, result)
     }
 
     /// Receives a datagram on a socket and reports the source address.

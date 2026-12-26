@@ -264,6 +264,18 @@ the replies to its traffic: datagrams from a destination to which it sent or con
 replies from another address or port than the one sent to, such as answers to a broadcast or
 multicast query, and `poll()` may report a socket readable for a datagram that it then discards.
 
+#### IPv6 Sockets
+
+IPv6 sockets take and return complete IPv6 addresses (`struct sockaddr_in6`, with their flow
+information and scope identifier), and `getaddrinfo()` and `getnameinfo()` convert numeric IPv6
+hosts, such as `::1` or `fe80::1%2`. IPv6 sockets are dual-stack by default on every host:
+`IPV6_V6ONLY` is off, as RFC 3493 and Linux make it, so an IPv6 socket also reaches IPv4 peers
+through their IPv4-mapped addresses (`::ffff:a.b.c.d`), which the calls that return an address
+report for them, and an IPv6 socket bound to `::` also receives IPv4 traffic. Setting `IPV6_V6ONLY`
+before `bind()` makes a socket IPv6-only: then, as on Linux, `connect()` and `sendto()` to an
+IPv4-mapped address fail with `ENETUNREACH`, and `bind()` to one with `EINVAL`. Changing
+`IPV6_V6ONLY` after `bind()` fails with `EINVAL`.
+
 #### Socket Options
 
 `getsockopt()` and `setsockopt()` support `SO_BROADCAST`, `SO_ERROR`, `SO_KEEPALIVE`, `SO_LINGER`,
@@ -275,7 +287,6 @@ apply to the host socket, with these differences between hosts:
 - A Linux host reports twice the size set with `SO_RCVBUF` or `SO_SNDBUF`, as Linux does.
 - Reading `SO_ERROR` clears the pending error on a Linux host, while a Windows host keeps reporting
   the error of a failed connection.
-- `IPV6_V6ONLY` is off by default on a Linux host, and on on a Windows host.
 - `SO_REUSEADDR` is reported back on every host, but applies on a Linux host only, and to a UDP
   socket only with `-allow-ingress any`, since a UDP socket that shares a port with a host socket
   takes the datagrams sent to that port. On Windows, it would let a socket take the port of another

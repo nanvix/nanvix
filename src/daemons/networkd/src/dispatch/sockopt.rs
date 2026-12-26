@@ -11,8 +11,9 @@
 //! - `SO_TYPE` reports the type of the endpoint, and `SO_ERROR` the pending error of the host
 //!   socket, as a guest error number. Both are read-only. A Linux host clears the error that it
 //!   reports, while a Windows host keeps reporting the error of a failed connection.
-//! - `TCP_NODELAY` applies to TCP sockets only, and `IPV6_V6ONLY` to IPv6 sockets only. The default
-//!   of `IPV6_V6ONLY` is that of the host: off on Linux, and on on Windows.
+//! - `TCP_NODELAY` applies to TCP sockets only, and `IPV6_V6ONLY` to IPv6 sockets only. IPv6
+//!   sockets are dual-stack by default on every host (`IPV6_V6ONLY` off), and an IPv6-only one
+//!   fails as on Linux when it meets an IPv4-mapped address (see `NetBackend::socket()`).
 //! - A Linux host reports twice the buffer size set with `SO_RCVBUF` or `SO_SNDBUF`, as Linux does.
 //! - `SO_REUSEADDR` is recorded, and applies to the host socket on a Linux host only, and to a UDP
 //!   socket only if the ingress policy lets the guest expose any endpoint: there, a UDP socket that

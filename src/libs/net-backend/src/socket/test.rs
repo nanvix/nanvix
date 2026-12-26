@@ -20,18 +20,31 @@ use ::std::{
         Read,
         Write,
     },
-    net::TcpStream,
+    net::{
+        TcpListener,
+        TcpStream,
+    },
     sync::{
         mpsc,
         Arc,
     },
     thread,
 };
-use ::sysapi::netinet_in::message_flags::{
-    MSG_OOB,
-    MSG_PEEK,
-    MSG_WAITALL,
+use ::sysapi::{
+    netinet_in::{
+        in6_addr,
+        message_flags::{
+            MSG_OOB,
+            MSG_PEEK,
+            MSG_WAITALL,
+        },
+    },
+    sys_socket::{
+        sa_family_t,
+        socket_address_family::AF_INET6,
+    },
 };
+use ::syscall::sys::socket::SocketOptionValue;
 
 /// Result of a call that a test runs on another thread.
 type CallResult = Result<(), NetError>;
@@ -735,4 +748,215 @@ fn unix_connect_waits_for_room_in_the_backlog() {
     for fd in [listener, queued, client, accepted] {
         backend.close(fd).expect("close the socket");
     }
+}
+
+/// Returns the IPv6 address `octets` with `port`.
+fn ipv6_address(octets: [u8; 16], port: u16) -> SocketAddress {
+    SocketAddress::from(&sockaddr_in6 {
+        sin6_len: size_of::<sockaddr_in6>() as u8,
+        sin6_family: AF_INET6 as sa_family_t,
+        sin6_port: port.to_be(),
+        sin6_flowinfo: 0,
+        sin6_addr: in6_addr { s6_addr: octets },
+        sin6_scope_id: 0,
+    })
+}
+
+/// Returns the IPv4-mapped IPv6 address of the IPv4 loopback address (`::ffff:127.0.0.1`), with
+/// `port`.
+fn mapped_loopback(port: u16) -> SocketAddress {
+    let mut octets: [u8; 16] = [0; 16];
+    octets[..IPV4_MAPPED_PREFIX.len()].copy_from_slice(&IPV4_MAPPED_PREFIX);
+    octets[IPV4_MAPPED_PREFIX.len()..].copy_from_slice(&[127, 0, 0, 1]);
+    ipv6_address(octets, port)
+}
+
+/// Creates an IPv6 socket of `typ`, or returns `None` if the host does not support IPv6.
+fn ipv6_socket(backend: &NetBackend, typ: SocketType) -> Option<i32> {
+    match backend.socket(AddressFamily::Inet6, typ, Protocol::Ip) {
+        Ok(fd) => Some(fd),
+        Err(NetError::Errno(ErrorCode::AddressFamilyNotSupported)) => {
+            eprintln!("skipping the test: the host does not support IPv6");
+            None
+        },
+        Err(error) => panic!("an IPv6 socket should be created, not fail with {error:?}"),
+    }
+}
+
+/// Tests that IPv6 TCP and UDP sockets are dual-stack, whatever the default of the host, and that
+/// a dual-stack socket connects to an IPv4 listener through its IPv4-mapped address, which is then
+/// its peer.
+#[test]
+fn ipv6_sockets_are_dual_stack() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    for typ in [SocketType::Stream, SocketType::Datagram] {
+        let Some(fd) = ipv6_socket(&backend, typ) else {
+            return;
+        };
+        let v6only: Option<SocketOptionValue> = backend.get_option(fd, SocketOption::V6Only).ok();
+        assert_eq!(v6only, Some([0, 0]), "an IPv6 {typ:?} socket should be dual-stack");
+        backend.close(fd).expect("close the socket");
+    }
+
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let port: u16 = listener.local_addr().expect("listener address").port();
+    let Some(fd) = ipv6_socket(&backend, SocketType::Stream) else {
+        return;
+    };
+    backend
+        .connect(fd, &mapped_loopback(port), Some(&WAIT))
+        .expect("a dual-stack socket should connect to an IPv4 listener");
+    let (_peer, _): (TcpStream, _) = listener.accept().expect("accept the connection");
+    let peer: sockaddr_in6 = backend
+        .getpeername(fd)
+        .ok()
+        .and_then(|addr| sockaddr_in6::try_from(&addr).ok())
+        .expect("the peer should be an IPv6 address");
+    let expected: sockaddr_in6 =
+        sockaddr_in6::try_from(&mapped_loopback(port)).expect("the address is IPv6");
+    assert_eq!(peer.sin6_addr.s6_addr, expected.sin6_addr.s6_addr, "the peer should be mapped");
+    assert_eq!(peer.sin6_port, expected.sin6_port, "the peer should be the listener");
+    backend.close(fd).expect("close the socket");
+}
+
+/// Tests that an IPv6-only socket fails on an IPv4-mapped address as on Linux, whatever the host:
+/// `bind()` with `EINVAL`, and `connect()` and `sendto()` with `ENETUNREACH`.
+#[test]
+fn ipv6_only_sockets_reject_ipv4_mapped_addresses() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+    let destination: SocketAddress =
+        mapped_loopback(listener.local_addr().expect("listener address").port());
+    let fails_with = |result: Result<(), NetError>, expected: ErrorCode, call: &str| {
+        assert!(
+            matches!(result, Err(NetError::Errno(code)) if code == expected),
+            "{call} should fail with {expected:?}, not {result:?}"
+        );
+    };
+
+    for typ in [SocketType::Stream, SocketType::Datagram] {
+        let Some(fd) = ipv6_socket(&backend, typ) else {
+            return;
+        };
+        backend
+            .set_option(fd, SocketOption::V6Only, [1, 0])
+            .expect("make the socket IPv6-only");
+        let connected: Result<(), NetError> = backend.connect(fd, &destination, Some(&WAIT));
+        fails_with(connected, ErrorCode::NetworkUnreachable, "connect()");
+        let bound: Result<(), NetError> = backend.bind(fd, &mapped_loopback(0));
+        fails_with(bound, ErrorCode::InvalidArgument, "bind()");
+        if typ == SocketType::Datagram {
+            let sent: Result<(), NetError> = backend
+                .sendto(fd, b"x", 1, 0, &destination, Some(&WAIT))
+                .map(|_| ());
+            fails_with(sent, ErrorCode::NetworkUnreachable, "sendto()");
+        }
+        backend.close(fd).expect("close the socket");
+    }
+}
+
+/// Tests that a connected IPv6-only stream socket sends to its peer, whatever the destination of a
+/// send, which it ignores, as on Linux and Windows, even an IPv4-mapped one that it cannot reach.
+#[test]
+fn ipv6_only_stream_sockets_ignore_the_destination_of_a_send() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        eprintln!("skipping the test: the host has no IPv6 loopback address");
+        return;
+    };
+    let port: u16 = listener.local_addr().expect("listener address").port();
+    let Some(fd) = ipv6_socket(&backend, SocketType::Stream) else {
+        return;
+    };
+    backend
+        .set_option(fd, SocketOption::V6Only, [1, 0])
+        .expect("make the socket IPv6-only");
+    let loopback: SocketAddress = ipv6_address(::std::net::Ipv6Addr::LOCALHOST.octets(), port);
+    backend
+        .connect(fd, &loopback, Some(&WAIT))
+        .expect("connect to the listener");
+    let (mut peer, _): (TcpStream, _) = listener.accept().expect("accept the connection");
+    let sent: isize = backend
+        .sendto(fd, b"x", 1, 0, &mapped_loopback(port), Some(&WAIT))
+        .expect("a connected stream socket should send to its peer");
+    assert_eq!(sent, 1, "the socket should send the byte");
+    let mut byte: [u8; 1] = [0; 1];
+    peer.read_exact(&mut byte)
+        .expect("the peer should receive the byte");
+    assert_eq!(&byte, b"x", "the peer should receive the byte");
+    backend.close(fd).expect("close the socket");
+}
+
+/// Tests that a connected IPv6-only stream socket reports its connection on a later `connect()`,
+/// as the host does, whatever the address, which it does not use, instead of the error of an
+/// IPv4-mapped address that it cannot reach.
+#[test]
+fn ipv6_only_stream_sockets_report_their_connection_on_a_later_connect() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let Ok(listener) = TcpListener::bind("[::1]:0") else {
+        eprintln!("skipping the test: the host has no IPv6 loopback address");
+        return;
+    };
+    let port: u16 = listener.local_addr().expect("listener address").port();
+    let Some(fd) = ipv6_socket(&backend, SocketType::Stream) else {
+        return;
+    };
+    backend
+        .set_option(fd, SocketOption::V6Only, [1, 0])
+        .expect("make the socket IPv6-only");
+    let loopback: SocketAddress = ipv6_address(::std::net::Ipv6Addr::LOCALHOST.octets(), port);
+    backend
+        .connect(fd, &loopback, Some(&WAIT))
+        .expect("connect to the listener");
+    let (_peer, _): (TcpStream, _) = listener.accept().expect("accept the connection");
+    // Linux reports success on the first connect() after it completed a connection in the
+    // background, and the connection on the later ones, while Windows reports the connection on
+    // each one: the address does not matter.
+    let mapped: SocketAddress = mapped_loopback(port);
+    let first: Result<(), NetError> = backend.connect(fd, &mapped, Some(&WAIT));
+    assert!(
+        matches!(first, Ok(()) | Err(NetError::Errno(ErrorCode::TransportEndpointConnected))),
+        "a later connect() should succeed or fail with EISCONN, not {first:?}"
+    );
+    let second: Result<(), NetError> = backend.connect(fd, &mapped, Some(&WAIT));
+    assert!(
+        matches!(second, Err(NetError::Errno(ErrorCode::TransportEndpointConnected))),
+        "a later connect() should fail with EISCONN, not {second:?}"
+    );
+    backend.close(fd).expect("close the socket");
+}
+
+/// Tests that a dual-stack IPv6 listener bound to `::` accepts IPv4 connections, as IPv6 ones whose
+/// peer is the IPv4-mapped address of the client, on sockets that are dual-stack as well.
+#[test]
+fn ipv6_listeners_accept_ipv4_connections() {
+    let backend: NetBackend = NetBackend::new().expect("networking should initialize");
+    let Some(listener) = ipv6_socket(&backend, SocketType::Stream) else {
+        return;
+    };
+    backend
+        .bind(listener, &ipv6_address([0; 16], 0))
+        .expect("bind to the wildcard address");
+    backend.listen(listener, 1).expect("listen");
+    let port: u16 = backend
+        .getsockname(listener)
+        .ok()
+        .and_then(|addr| sockaddr_in6::try_from(&addr).ok())
+        .map(|addr| u16::from_be(addr.sin6_port))
+        .expect("the listener should have an IPv6 address");
+    let client: TcpStream =
+        TcpStream::connect(("127.0.0.1", port)).expect("an IPv4 client should connect");
+    let (fd, peer): (i32, SocketAddress) = backend
+        .accept(listener, Some(&WAIT))
+        .expect("accept the IPv4 connection");
+    let peer: sockaddr_in6 = sockaddr_in6::try_from(&peer).expect("the peer should be IPv6");
+    let client_port: u16 = client.local_addr().expect("client address").port();
+    let expected: sockaddr_in6 =
+        sockaddr_in6::try_from(&mapped_loopback(client_port)).expect("the address is IPv6");
+    assert_eq!(peer.sin6_addr.s6_addr, expected.sin6_addr.s6_addr, "the peer should be mapped");
+    assert_eq!(peer.sin6_port, expected.sin6_port, "the peer should be the client");
+    let v6only: Option<SocketOptionValue> = backend.get_option(fd, SocketOption::V6Only).ok();
+    assert_eq!(v6only, Some([0, 0]), "the accepted socket should be dual-stack");
+    backend.close(fd).expect("close the accepted socket");
+    backend.close(listener).expect("close the listener");
 }

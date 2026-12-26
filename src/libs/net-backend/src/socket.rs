@@ -61,6 +61,7 @@ use ::sys::error::{
 };
 use ::sysapi::{
     ffi::c_short,
+    netinet_in::sockaddr_in6,
     poll::{
         poll_errors::{
             POLLERR,
@@ -84,9 +85,23 @@ use ::syscall::{
         AddressFamily,
         Shutdown,
         SocketAddress,
+        SocketOption,
         SocketType,
     },
 };
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+/// First 12 bytes of an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`), which the IPv4 address ends.
+const IPV4_MAPPED_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+
+/// Returns whether `addr` is an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`).
+fn is_ipv4_mapped(addr: &SocketAddress) -> bool {
+    sockaddr_in6::try_from(addr)
+        .is_ok_and(|addr| addr.sin6_addr.s6_addr[..IPV4_MAPPED_PREFIX.len()] == IPV4_MAPPED_PREFIX)
+}
 
 //==================================================================================================
 // Socket Operations
@@ -186,13 +201,17 @@ impl NetBackend {
     }
 
     /// Creates a new socket, in non-blocking mode, so that no call on it blocks the host (see
-    /// [`crate::cancel`]).
+    /// [`crate::cancel`]). An IPv6 TCP or UDP socket is dual-stack (`IPV6_V6ONLY` off), as RFC 3493
+    /// and Linux make it by default, whatever the default of the host is: Windows makes IPv6
+    /// sockets IPv6-only.
     pub fn socket(
         &self,
         domain: AddressFamily,
         typ: SocketType,
         protocol: Protocol,
     ) -> Result<i32, NetError> {
+        let dual_stack: bool = domain == AddressFamily::Inet6
+            && matches!(typ, SocketType::Stream | SocketType::Datagram);
         let domain: LibcSocketDomain =
             LibcSocketDomain::try_from_nanvix(domain).map_err(|e| NetError::Errno(e.code))?;
         let typ: LibcSocketType = LibcSocketType::from_nanvix(typ);
@@ -217,6 +236,16 @@ impl NetBackend {
         } else {
             let sockfd = raw_to_i32(result);
             debug!("libc::socket(): fd={sockfd:?}");
+            if dual_stack {
+                if let Err(error) = self.set_option(sockfd, SocketOption::V6Only, [0, 0]) {
+                    // The socket would behave as the host makes it by default.
+                    error!("libc::socket(): failed to clear IPV6_V6ONLY (fd={sockfd}, {error:?})");
+                    if let Err(close_error) = self.close(sockfd) {
+                        error!("libc::socket(): failed to close (fd={sockfd}, {close_error:?})");
+                    }
+                    return Err(error);
+                }
+            }
             Ok(sockfd)
         }
     }
@@ -267,7 +296,8 @@ impl NetBackend {
         }
     }
 
-    /// Binds a socket to an address.
+    /// Binds a socket to an address. An IPv6-only socket fails with `EINVAL` on an IPv4-mapped
+    /// address, as on Linux.
     pub fn bind(&self, sockfd: i32, addr: &SocketAddress) -> Result<(), NetError> {
         let address: LibcSocketAddress =
             LibcSocketAddress::try_from(addr).map_err(|e| NetError::Errno(e.code))?;
@@ -275,18 +305,20 @@ impl NetBackend {
         debug!("libc::bind(): sockfd={sockfd:?}, address={addr:?}");
 
         let raw = i32_to_raw(sockfd);
-        match unsafe { libc::bind(raw, address.as_ptr(), address.length()) } {
-            -1 => {
-                let errno: i32 = last_socket_error();
-                if is_interrupted(errno) {
-                    return Err(NetError::Interrupted);
-                }
-                error!("libc::bind(): failed with errno={errno:?}");
-                let error: ErrorCode = errno_to_error_code(errno);
-                Err(NetError::Errno(error))
-            },
-            _ => Ok(()),
-        }
+        let result: Result<(), NetError> =
+            match unsafe { libc::bind(raw, address.as_ptr(), address.length()) } {
+                -1 => {
+                    let errno: i32 = last_socket_error();
+                    if is_interrupted(errno) {
+                        return Err(NetError::Interrupted);
+                    }
+                    error!("libc::bind(): failed with errno={errno:?}");
+                    let error: ErrorCode = errno_to_error_code(errno);
+                    Err(NetError::Errno(error))
+                },
+                _ => Ok(()),
+            };
+        self.normalize_ipv4_mapped_error(sockfd, addr, ErrorCode::InvalidArgument, result)
     }
 
     /// Connects a socket to an address.
@@ -297,7 +329,8 @@ impl NetBackend {
     /// while the connection goes on in the background. A Unix socket whose listener has a full
     /// backlog is the exception: it starts no connection and fails with an error for which
     /// [`NetError::is_would_block`] returns `true`, so the caller must call `connect()` again. A
-    /// call while another one connects the socket fails with `EALREADY`.
+    /// call while another one connects the socket fails with `EALREADY`. An IPv6-only socket fails
+    /// with `ENETUNREACH` on an IPv4-mapped address, as on Linux.
     pub fn connect(
         &self,
         sockfd: i32,
@@ -328,7 +361,7 @@ impl NetBackend {
                 _ => Ok(()),
             }
         });
-        match (result, wait) {
+        let result: Result<(), NetError> = match (result, wait) {
             // The connection goes on in the background, and the socket polls as writable once it
             // completes or fails. Only the call that started it reads its result, which commits
             // the call.
@@ -337,7 +370,8 @@ impl NetBackend {
                 cancellation.attempt(|| self.connection_result(sockfd))
             },
             (result, _) => result,
-        }
+        };
+        self.normalize_ipv4_mapped_error(sockfd, addr, ErrorCode::NetworkUnreachable, result)
     }
 
     /// Returns the result of the connection that the socket `sockfd` completed in the background:
@@ -352,6 +386,35 @@ impl NetBackend {
         };
         error!("libc::connect(): failed with {error:?}");
         Err(NetError::Errno(error))
+    }
+
+    /// Returns `result`, of a call on the socket `sockfd` with the address `addr`, with the error
+    /// that a Windows host reports when an IPv6-only socket (`IPV6_V6ONLY` on) meets an IPv4-mapped
+    /// address (`::ffff:a.b.c.d`), `WSAEADDRNOTAVAIL`, replaced with the one that Linux reports,
+    /// `error`: `EINVAL` for `bind()`, and `ENETUNREACH` for `connect()` and `sendto()`. So the
+    /// guest gets the errors of Linux on every host. Every other result is the one of the host,
+    /// such as that of a `connect()` on a socket that is already connected, which does not use the
+    /// address, and that of a `sendto()` on a stream socket, which ignores it.
+    pub(crate) fn normalize_ipv4_mapped_error<T>(
+        &self,
+        sockfd: i32,
+        addr: &SocketAddress,
+        error: ErrorCode,
+        result: Result<T, NetError>,
+    ) -> Result<T, NetError> {
+        let ipv6_only = || {
+            self.get_option(sockfd, SocketOption::V6Only)
+                .is_ok_and(|[on, _]| on != 0)
+        };
+        match result {
+            Err(NetError::Errno(ErrorCode::AddressNotAvailable))
+                if is_ipv4_mapped(addr) && ipv6_only() =>
+            {
+                debug!("normalize_ipv4_mapped_error(): IPv6-only socket (sockfd={sockfd:?})");
+                Err(NetError::Errno(error))
+            },
+            result => result,
+        }
     }
 
     /// Listens for connections on a socket.
