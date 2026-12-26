@@ -1,6 +1,6 @@
 ---
 name: test
-description: Guide for running Nanvix tests with z. Use this when asked to run unit tests, integration tests, or the full test suite.
+description: Guide for running Nanvix tests with z. Use this when asked to run unit tests, integration tests, or the full test suite, or to measure test coverage.
 ---
 
 # Test Nanvix
@@ -37,6 +37,19 @@ only Unix signal and KVM snapshot-save-exit tests are gated with `hosts = ["linu
 ```bash
 ./z build -- test
 ```
+
+## Coverage
+
+```bash
+./z build -- coverage
+```
+
+Measures the coverage of the Rust unit tests of `run-unit-tests` with `cargo-llvm-cov` (install it
+first, see the Measuring Coverage section of `doc/test.md`), and writes an HTML report and an lcov
+file to `target/llvm-cov/`. It covers host code only: neither the kernel nor the integration tests.
+`COVERAGE_TESTS` selects other test targets, for example
+`./z build -- coverage "COVERAGE_TESTS=test-guest-rlib-vfs"`. CI runs it nightly in the `Coverage`
+workflow.
 
 ## Windows
 
