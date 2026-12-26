@@ -146,8 +146,14 @@ After the environment report, `nanvix-bench` reports how each counter counts, or
 unavailable (the error, `perf_event_paranoid`, and a hint), e.g., under the seccomp profile of a
 container, at `perf_event_paranoid` 3 or above, or in a VM without PMU passthrough, and runs the
 benchmark anyway, even with `-strict`. After the results, it prints to stderr the number of samples
-and the p50, p95, and p99 of each counter over the iterations. stdout does not change, and
-`scripts/benchmark.py` does not pass `-counters`.
+and the p50, p95, and p99 of each counter over the iterations. stdout does not change.
+
+With `--counters`, `scripts/benchmark.py run` passes `-counters`, and saves next to the results
+(with `--output-dir`) the statistics of the counters in `<results>-counters.csv`
+(`commit,table,mode,counter,samples,p50,p95,p99`, where `table` and `mode` come from the title of
+each table, `Counters of <table> (<mode>)`), and the report and tables of `nanvix-bench` in
+`<results>-counters.txt`. `ab --counters` collects the counters of both builds after its rounds
+(see [A/B Comparisons](#ab-comparisons)).
 
 ## A/B Comparisons
 
@@ -184,6 +190,16 @@ python3 scripts/benchmark.py ab-gate \
   threshold. It checks the p50 of `boot-time`, `cold-start`, `cold-start-uvm`, and
   `snapshot-restore`, which are the benchmarks that `ab` accepts, and fails if the summary has
   none.
+- With `--counters`, once the summary is written, `ab` runs each benchmark once more on each build,
+  base first, with `-counters` (see [Performance Counters](#performance-counters)): counting
+  perturbs the latencies, so `ab-gate` checks only the rounds. `nanvix_bench_ab_counters.csv` has
+  the statistics of the counters of each benchmark and build
+  (`benchmark,side,table,mode,counter,samples,p50,p95,p99`), `nanvix_bench_ab_counters.txt` the
+  report and tables of `nanvix-bench`, and `nanvix_bench_ab_counters.md` the p50 of each counter on
+  each build and their ratio (head over base), in Markdown. A build whose `nanvix-bench` predates
+  `-counters`, or a run that fails, has no counters, which does not fail `ab`. The pass may take as
+  long as the rounds took, or 5 minutes if they took less: its runs time out within that time, and
+  it stops when the time runs out, so that a stalled run cannot delay the verdict of `ab-gate`.
 
 `ab` passes each binary directory to `-bin-dir` (see [Nanvix Binaries](#nanvix-binaries)), so each
 build runs its own kernel, guest programs, and `nanvixd`, wherever it was built. To compare two
@@ -244,12 +260,16 @@ from a clean tree but at the same path, so that sccache reuses the compilations 
 head. It sets the `bin` directory of each build aside (see [Nanvix Binaries](#nanvix-binaries)),
 and an A/A comparison builds only once and passes the same directory as base and head. Then it runs
 `ab` with 10 rounds of 20 iterations of `boot-time`, `cold-start`, and `cold-start-uvm`, and
-`ab-gate` with a 10% threshold (see [Regression Threshold](#regression-threshold)). The comparison
-takes about a minute, and the builds the rest: an A/B comparison took 14 minutes on Linux and 28 on
-Windows, and an A/A one 7 to 18. `snapshot-restore` alone takes 5 to 10 times as long as the three
-benchmarks together, and `ab` compares neither size sweeps, such as `warm-start-vmm`, nor the
-benchmarks that report tables, such as `syscall-bench`, `vfs-bench`, and [`density`](#density). The
-jobs never pass `--strict`: the environment checks cannot pass on a shared virtual machine.
+`ab-gate` with a 10% threshold (see [Regression Threshold](#regression-threshold)). With
+`--counters`, `ab` then counts each benchmark on each build in a run of its own (see
+[Performance Counters](#performance-counters)). On Linux, the CI container is privileged: it has no
+seccomp filter, and its root user may call `perf_event_open()` whatever `kernel.perf_event_paranoid`
+is. The comparison takes about a minute, and the builds the rest: an A/B comparison took 14 minutes
+on Linux and 28 on Windows, and an A/A one 7 to 18. `snapshot-restore` alone takes 5 to 10 times as
+long as the three benchmarks together, and `ab` compares neither size sweeps, such as
+`warm-start-vmm`, nor the benchmarks that report tables, such as `syscall-bench`, `vfs-bench`, and
+[`density`](#density). The jobs never pass `--strict`: the environment checks cannot pass on a
+shared virtual machine.
 
 To read the results, open the run of the workflow, or the `Hosted Benchmarks` jobs of a `ci.yml`
 run:
@@ -258,13 +278,15 @@ run:
   each benchmark, the median p50 of base and head over the rounds, their ratio (head over base,
   above 1 if the head is slower), and the 95% confidence interval of the ratio, then the verdict.
   In an A/A comparison, the ratios measure the noise of the runner: they should be close to 1, and
-  their intervals should contain 1.
+  their intervals should contain 1. Below, it shows the p50 of each performance counter of both
+  builds, and their ratio, which `ab-gate` does not check.
 - A job fails if `ab-gate` fails, that is, if the lower bound of the interval of a ratio exceeds
   1.1. The merge queue does not compare: to find out whether a pull request regresses before it
   merges, add the `benchmark` label to it.
 - The `benchmark-hosted-linux` and `benchmark-hosted-windows` artifacts hold the rounds and summary
-  CSVs of `ab`, the output of `ab-gate`, and the job summary. From the `ci_low` column of a
-  summary, `ab-gate` would have failed at any threshold below `(ci_low - 1) * 100` percent.
+  CSVs of `ab`, its counters, the output of `ab-gate`, and the job summary. From the `ci_low`
+  column of a summary, `ab-gate` would have failed at any threshold below `(ci_low - 1) * 100`
+  percent.
 
 ### Hosted Trends
 
@@ -290,12 +312,16 @@ queue. Each runner directory holds:
   anchor, the median p50 of the anchor and of the commit, their ratio (commit over anchor), and its
   95% confidence interval. A ratio above 1 means that the commit is slower than the anchor. Every
   row records its anchor, so a move of the anchor starts a new series.
+- `nanvix_bench_ab_counters_microvm_X64.csv`: per night, benchmark, table, and counter, the date,
+  the commit, and the statistics of the performance counter of the commit
+  (`date,commit,benchmark,table,mode,counter,samples,p50,p95,p99`, see
+  [A/B Comparisons](#ab-comparisons)). Like the absolute numbers, they vary with the hosts.
 
 The benchmark site (`www/bench`, published at <https://nanvix.github.io/nanvix/>) shows the hosted
-runners first, with the ratios below the absolute numbers. The bare-metal histories under
-`www/bench/data/*-baremetal/` are frozen archives: they end on 2026-12-10, when the bare-metal
-runners were retired. To browse the hosted trends locally, extract them next to the archives
-first:
+runners first, with the ratios and the performance counters below the absolute numbers. The
+bare-metal histories under `www/bench/data/*-baremetal/` are frozen archives: they end on
+2026-12-10, when the bare-metal runners were retired. To browse the hosted trends locally, extract
+them next to the archives first:
 
 ```bash
 git fetch origin bench-data
