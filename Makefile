@@ -934,7 +934,7 @@ STANDALONE_PROCD_ONLY_TESTS := test-rust-kernel
 # not have a standalone .initrd of their own. The execv targets are loaded at runtime by
 # test-rust-execv-test (the small target as `/target` in test-rust-execv-test.img, the large target as `/target` in
 # test-rust-execv-big-test.img).
-STANDALONE_RAMFS_ONLY_BINARIES := test-rust-execv-target test-rust-execv-big-target test-rust-fork-exec-vfsd-target test-rust-fork-exec-write-target test-rust-fork-exec-loop-target test-rust-fork-exec-pipe-bulk-target test-rust-fork-exec-pipe-loop-target test-rust-fork-exec-argv-space-target
+STANDALONE_RAMFS_ONLY_BINARIES := test-rust-execv-target test-rust-execv-big-target test-rust-fork-exec-vfsd-target test-rust-fork-exec-write-target test-rust-fork-exec-loop-target test-rust-fork-exec-pipe-bulk-target test-rust-fork-exec-pipe-loop-target test-rust-fork-exec-argv-space-target test-rust-session-target
 
 # List of standalone test binaries that need multibinary images with daemons.
 # Each image bundles procd, memd, vfsd, and the test binary itself.

@@ -67,6 +67,7 @@ use crate::{
         WorkloadSpec,
         empty::empty,
         http::test_with_http_executor,
+        session::test_with_session_executor,
         signal::{
             SignalSpec,
             test_with_signal_executor,
@@ -643,6 +644,40 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             (ExecutorName::Http, None) => {
                 let reason: String =
                     "tests entries with http executor must define the 'program' field".to_string();
+                error!("main(): {reason}");
+                return Err(::anyhow::anyhow!(reason));
+            },
+            (ExecutorName::Session, Some(program_path)) => {
+                if !Path::new(program_path.as_str()).exists() {
+                    warn_with_policy!(
+                        "main(): skipping tests with session executor because program path is \
+                         missing (path={})",
+                        program_path
+                    );
+                    warning::fail_if_triggered("session executor missing program")?;
+                    continue;
+                }
+
+                let log_layout: TestLogLayout = TestLogLayout::for_program(
+                    log_root,
+                    ExecutorName::Session.to_str(),
+                    program_path.as_str(),
+                )?;
+
+                test_with_session_executor(
+                    &runner_config,
+                    iterations,
+                    program_path.as_str(),
+                    &log_layout,
+                    &extra_nanvixd_args,
+                    deadline.token(),
+                )
+                .await
+            },
+            (ExecutorName::Session, None) => {
+                let reason: String = "test entries with session executor must define the \
+                                      'program' field"
+                    .to_string();
                 error!("main(): {reason}");
                 return Err(::anyhow::anyhow!(reason));
             },
