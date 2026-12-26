@@ -6,10 +6,10 @@
 //! Nanvix proxies guest sockets through the host-side network daemon, so the
 //! daemon is the natural enforcement point for per-host egress policy. The types
 //! here carry a resolved policy -- a default action plus allow and deny rules,
-//! each an IPv4 address or CIDR block, or the local host, optionally narrowed to
-//! a transport and a port (typically forwarded by a consumer such as MXC) -- and
-//! answer the single question the daemon asks before completing a `connect()` or
-//! `sendto()`: *is this destination permitted?*
+//! each an IPv4 or IPv6 address or CIDR block, or the local host, optionally
+//! narrowed to a transport and a port (typically forwarded by a consumer such as
+//! MXC) -- and answer the single question the daemon asks before completing a
+//! `connect()` or `sendto()`: *is this destination permitted?*
 
 //==================================================================================================
 // Imports
@@ -18,7 +18,11 @@
 use ::std::{
     cell::OnceCell,
     fmt,
-    net::Ipv4Addr,
+    net::{
+        IpAddr,
+        Ipv4Addr,
+        Ipv6Addr,
+    },
     num::NonZeroU16,
     sync::atomic::{
         AtomicBool,
@@ -27,87 +31,125 @@ use ::std::{
 };
 
 //==================================================================================================
-// Ipv4Cidr
+// IpCidr
 //==================================================================================================
 
 ///
 /// # Description
 ///
-/// A single IPv4 address or CIDR block.
+/// A single IPv4 or IPv6 address, or a CIDR block of either family.
 ///
-/// Stored as a network-order base address and mask so membership tests reduce to
-/// a pair of bitwise operations.
+/// A block of IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d/n`, with `n` of 96 or more) is the IPv4
+/// block that it maps, since destinations are matched in the same form (see
+/// [`HostFilter::permits_endpoint`]). A wider IPv6 block, such as `::/0`, covers no IPv4-mapped
+/// destination.
 ///
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ipv4Cidr {
-    /// Network address (already masked).
-    base: u32,
-    /// Prefix mask (e.g. `/24` -> `0xffff_ff00`).
-    mask: u32,
+pub struct IpCidr {
+    /// Network address (already masked), whose family is that of the block.
+    base: IpAddr,
+    /// Length of the prefix, in bits: at most 32 for an IPv4 block, and 128 for an IPv6 one.
+    prefix: u8,
 }
 
-impl Ipv4Cidr {
-    /// The loopback block (`127.0.0.0/8`), every address of which leads to the local host.
-    pub const LOOPBACK: Self = Self {
-        base: 0x7f00_0000,
-        mask: 0xff00_0000,
-    };
-
+impl IpCidr {
     ///
     /// # Description
     ///
-    /// Parses an entry of the form `a.b.c.d` (a single host, implicit `/32`) or
-    /// `a.b.c.d/n` (a CIDR block).
+    /// Parses an entry of the form `a.b.c.d` or an IPv6 address (a single host, implicit `/32` or
+    /// `/128`), or of the form `a.b.c.d/n` or `<ipv6>/n` (a CIDR block).
     ///
     /// # Returns
     ///
-    /// The parsed block, or `None` if the address is malformed or the prefix is
-    /// outside `0..=32`.
+    /// The parsed block, or `None` if the address is malformed or the prefix is longer than the
+    /// address.
     ///
     pub fn parse(entry: &str) -> Option<Self> {
-        let (addr_str, prefix): (&str, u8) = match entry.trim().split_once('/') {
-            Some((addr, pfx)) => {
-                let p: u8 = pfx.trim().parse().ok()?;
-                if p > 32 {
-                    return None;
-                }
-                (addr.trim(), p)
+        let (addr, prefix): (&str, Option<&str>) = match entry.trim().split_once('/') {
+            Some((addr, prefix)) => (addr.trim(), Some(prefix.trim())),
+            None => (entry.trim(), None),
+        };
+        let addr: IpAddr = addr.parse().ok()?;
+        let prefix: u8 = match prefix {
+            Some(prefix) => prefix
+                .parse()
+                .ok()
+                .filter(|prefix| *prefix <= width(addr))?,
+            None => width(addr),
+        };
+        Some(Self::new(addr, prefix))
+    }
+
+    /// Creates the block of the addresses whose first `prefix` bits are those of `addr`, which is
+    /// at most as long as `addr`.
+    fn new(addr: IpAddr, prefix: u8) -> Self {
+        let masked: u128 = bits(addr) & mask(width(addr), prefix);
+        let base: IpAddr = match addr {
+            // The bits of an IPv4 address are the lowest 32 bits, so the cast loses none.
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::from(masked as u32)),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::from(masked)),
+        };
+        match base {
+            IpAddr::V6(v6) if prefix >= 96 => match v6.to_ipv4_mapped() {
+                Some(v4) => Self::new(IpAddr::V4(v4), prefix - 96),
+                None => Self { base, prefix },
             },
-            None => (entry.trim(), 32u8),
-        };
-        let addr: ::std::net::Ipv4Addr = addr_str.parse().ok()?;
-        let base: u32 = u32::from(addr);
-        let mask: u32 = if prefix == 0 {
-            0
-        } else {
-            u32::MAX << (32 - prefix)
-        };
-        Some(Self {
-            base: base & mask,
-            mask,
-        })
+            _ => Self { base, prefix },
+        }
     }
 
-    /// Returns whether `addr` (network-order octets) falls within this block.
-    pub fn contains(&self, addr: [u8; 4]) -> bool {
-        let ip: u32 = u32::from_be_bytes(addr);
-        (ip & self.mask) == self.base
+    /// Returns whether `addr` falls within this block, which it does only if it has the family of
+    /// the block, an IPv4-mapped IPv6 address as the IPv4 address that it maps (see [`IpCidr`]).
+    pub fn contains(&self, addr: impl Into<IpAddr>) -> bool {
+        let addr: IpAddr = addr.into().to_canonical();
+        addr.is_ipv4() == self.base.is_ipv4()
+            && (bits(addr) & mask(width(addr), self.prefix)) == bits(self.base)
     }
 
-    /// Returns the address (network-order octets) of a single-address block (`/32`), or `None`.
-    pub fn single_address(&self) -> Option<[u8; 4]> {
-        (self.mask == u32::MAX).then_some(self.base.to_be_bytes())
+    /// Returns whether the block is an IPv4 one.
+    pub fn is_ipv4(&self) -> bool {
+        self.base.is_ipv4()
+    }
+
+    /// Returns the address of a single-address block (`/32` or `/128`), or `None`.
+    pub fn single_address(&self) -> Option<IpAddr> {
+        (self.prefix == width(self.base)).then_some(self.base)
     }
 }
 
-impl fmt::Display for Ipv4Cidr {
-    /// Formats the block as [`Ipv4Cidr::parse`] reads it: `a.b.c.d` if single, else `a.b.c.d/n`.
+impl fmt::Display for IpCidr {
+    /// Formats the block as [`IpCidr::parse`] reads it: the address if single, else the address
+    /// and the length of the prefix.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let base: Ipv4Addr = Ipv4Addr::from(self.base);
         match self.single_address() {
-            Some(_) => write!(f, "{base}"),
-            None => write!(f, "{base}/{}", self.mask.count_ones()),
+            Some(_) => write!(f, "{}", self.base),
+            None => write!(f, "{}/{}", self.base, self.prefix),
         }
+    }
+}
+
+/// Returns the length of an address of the family of `addr`, in bits.
+fn width(addr: IpAddr) -> u8 {
+    match addr {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    }
+}
+
+/// Returns the bits of `addr`, those of an IPv4 address in the lowest 32 bits.
+fn bits(addr: IpAddr) -> u128 {
+    match addr {
+        IpAddr::V4(addr) => u128::from(u32::from(addr)),
+        IpAddr::V6(addr) => u128::from(addr),
+    }
+}
+
+/// Returns the mask of the first `prefix` bits of an address of `width` bits, in the lowest `width`
+/// bits (e.g. `/24` of 32 bits -> `0xffff_ff00`).
+fn mask(width: u8, prefix: u8) -> u128 {
+    match prefix {
+        0 => 0,
+        prefix => (u128::MAX << (128 - u32::from(prefix))) >> (128 - u32::from(width)),
     }
 }
 
@@ -120,21 +162,20 @@ mod addresses;
 ///
 /// # Description
 ///
-/// Lists the unicast IPv4 addresses that the interfaces of the local host have now.
+/// Lists the unicast IPv4 and IPv6 addresses that the interfaces of the local host have now.
 ///
 /// The addresses of the host change at run time (DHCP leases, VPNs, interfaces that come up or go
 /// down), so rules for the local host ([`HostTarget::LocalHost`]) look them up each time they check
-/// a destination outside of the loopback block, instead of once. A lookup lists them again only
+/// a destination other than a loopback address, instead of once. A lookup lists them again only
 /// after the host notifies a change of them, which Linux does before the change takes effect, and
 /// Windows shortly after it, or for each lookup if the host cannot notify changes.
 ///
 /// # Returns
 ///
-/// The addresses (network-order octets), or `None` if the host cannot list them. Only the first of
-/// consecutive failures is logged, so that a persistent one does not flood the log with an error
-/// for each check.
+/// The addresses, or `None` if the host cannot list them. Only the first of consecutive failures is
+/// logged, so that a persistent one does not flood the log with an error for each check.
 ///
-pub fn interface_addresses() -> Option<Vec<[u8; 4]>> {
+pub fn interface_addresses() -> Option<Vec<IpAddr>> {
     /// Whether the last listing failed.
     static FAILING: AtomicBool = AtomicBool::new(false);
     match addresses::lookup() {
@@ -155,8 +196,8 @@ pub fn interface_addresses() -> Option<Vec<[u8; 4]>> {
     }
 }
 
-/// Lists the IPv4 addresses of the interfaces of the local host, as [`interface_addresses`] does.
-type InterfaceLookup<'a> = &'a dyn Fn() -> Option<Vec<[u8; 4]>>;
+/// Lists the addresses of the interfaces of the local host, as [`interface_addresses`] does.
+type InterfaceLookup<'a> = &'a dyn Fn() -> Option<Vec<IpAddr>>;
 
 ///
 /// # Description
@@ -174,7 +215,7 @@ type InterfaceLookup<'a> = &'a dyn Fn() -> Option<Vec<[u8; 4]>>;
 /// Whether it does, or `None` if the host cannot tell. Only the first of consecutive failures is
 /// logged.
 ///
-fn delivers_locally(addr: [u8; 4], flow: Option<(Transport, u16)>) -> Option<bool> {
+fn delivers_locally(addr: IpAddr, flow: Option<(Transport, u16)>) -> Option<bool> {
     /// Whether the last check failed.
     static FAILING: AtomicBool = AtomicBool::new(false);
     match crate::platform::delivers_locally(addr, flow) {
@@ -185,10 +226,9 @@ fn delivers_locally(addr: [u8; 4], flow: Option<(Transport, u16)>) -> Option<boo
         Err(error) => {
             if !FAILING.swap(true, Ordering::Relaxed) {
                 ::log::error!(
-                    "delivers_locally(): failed to look up the route to {}, which rules for the \
-                     local host do not permit (error={error}); further failures are not logged \
-                     until a lookup succeeds",
-                    Ipv4Addr::from(addr)
+                    "delivers_locally(): failed to look up the route to {addr}, which rules for \
+                     the local host do not permit (error={error}); further failures are not \
+                     logged until a lookup succeeds"
                 );
             }
             None
@@ -198,17 +238,17 @@ fn delivers_locally(addr: [u8; 4], flow: Option<(Transport, u16)>) -> Option<boo
 
 /// Finds out whether the local host delivers traffic to an address of one of its interfaces to
 /// itself, as [`delivers_locally`] does.
-type DeliveryLookup<'a> = &'a dyn Fn([u8; 4]) -> Option<bool>;
+type DeliveryLookup<'a> = &'a dyn Fn(IpAddr) -> Option<bool>;
 
 ///
 /// # Description
 ///
-/// IPv4 destination that a policy checks, which finds out whether it is an address of the local
-/// host only if a rule for the local host needs to know, and then only once.
+/// Destination that a policy checks, which finds out whether it is an address of the local host
+/// only if a rule for the local host needs to know, and then only once.
 ///
 struct Destination<'a> {
-    /// Destination address (network-order octets).
-    addr: [u8; 4],
+    /// Destination address, an IPv4-mapped IPv6 one as the IPv4 address that it maps.
+    addr: IpAddr,
     /// Lists the addresses of the interfaces of the local host.
     interfaces: InterfaceLookup<'a>,
     /// Finds out whether the local host delivers traffic to an address of one of its interfaces to
@@ -223,10 +263,11 @@ struct Destination<'a> {
 
 impl<'a> Destination<'a> {
     /// Creates the destination `addr`, which `interfaces` and `delivery` can tell an address of the
-    /// local host to which it delivers traffic to itself.
-    fn new(addr: [u8; 4], interfaces: InterfaceLookup<'a>, delivery: DeliveryLookup<'a>) -> Self {
+    /// local host to which it delivers traffic to itself. An IPv4-mapped IPv6 address leads to the
+    /// IPv4 address that it maps, as which it is checked.
+    fn new(addr: IpAddr, interfaces: InterfaceLookup<'a>, delivery: DeliveryLookup<'a>) -> Self {
         Self {
-            addr,
+            addr: addr.to_canonical(),
             interfaces,
             delivery,
             local_host: OnceCell::new(),
@@ -234,24 +275,30 @@ impl<'a> Destination<'a> {
         }
     }
 
-    /// Returns whether the destination is an address of the loopback block or of an interface of
-    /// the host, or `None` if that is unknown, because the host cannot list its interfaces.
+    /// Returns whether the destination is a loopback address (of `127.0.0.0/8`, or `::1`) or an
+    /// address of an interface of the host, or `None` if that is unknown, because the host cannot
+    /// list its interfaces.
     fn is_local_host(&self) -> Option<bool> {
         *self.local_host.get_or_init(|| {
-            if Ipv4Cidr::LOOPBACK.contains(self.addr) {
+            if self.addr.is_loopback() {
                 return Some(true);
             }
             (self.interfaces)().map(|addresses| addresses.contains(&self.addr))
         })
     }
 
-    /// Returns whether traffic to the destination stays on the local host: whether it is an address
-    /// of the loopback block, or an address of an interface of the host to which the host delivers
-    /// traffic to itself. Returns `None` if that is unknown.
+    /// Returns whether traffic to the destination stays on the local host: whether it is a loopback
+    /// address, or an address of an interface of the host to which the host delivers traffic to
+    /// itself. Returns `None` if that is unknown. An IPv6 link-local address (`fe80::/10`) does not:
+    /// it names an interface of the host only with its scope, which the check does not get, and a
+    /// host of another link may have it.
     fn stays_on_local_host(&self) -> Option<bool> {
         *self.stays.get_or_init(|| {
-            if Ipv4Cidr::LOOPBACK.contains(self.addr) {
+            if self.addr.is_loopback() {
                 return Some(true);
+            }
+            if matches!(self.addr, IpAddr::V6(addr) if addr.is_unicast_link_local()) {
+                return Some(false);
             }
             if !self.is_local_host()? {
                 return Some(false);
@@ -272,16 +319,18 @@ impl<'a> Destination<'a> {
 ///
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostTarget {
-    /// An IPv4 address or CIDR block.
-    Cidr(Ipv4Cidr),
-    /// Every address of the local host ([`HostTarget::LOCAL_HOST`]): the loopback block
-    /// (`127.0.0.0/8`) and the unicast IPv4 addresses (on Windows, not anycast ones) that the
-    /// interfaces have when a destination is checked (see [`interface_addresses`]). A wildcard
-    /// listener of the host may be reached through several of them. An allow rule covers an
-    /// address of an interface only if the routes of the host deliver the traffic to it, on its
-    /// transport and port, to the host itself, which they do not on a Linux host for an address of
-    /// another VRF than the one of the network daemon. Routing rules that match the source of the
-    /// traffic and the destination NAT of the host are not checked.
+    /// An IPv4 or IPv6 address or CIDR block.
+    Cidr(IpCidr),
+    /// Every address of the local host ([`HostTarget::LOCAL_HOST`]): the loopback addresses
+    /// (`127.0.0.0/8` and `::1`) and the unicast IPv4 and IPv6 addresses (on Windows, not anycast
+    /// ones) that the interfaces have when a destination is checked (see [`interface_addresses`]).
+    /// A wildcard listener of the host may be reached through several of them. An allow rule
+    /// covers an address of an interface only if the routes of the host deliver the traffic to it,
+    /// on its transport and port, to the host itself, which they do not on a Linux host for an
+    /// address of another VRF than the one of the network daemon. Routing rules that match the
+    /// source of the traffic and the destination NAT of the host are not checked. An allow rule
+    /// covers no IPv6 link-local address (`fe80::/10`), which names an interface of the host only
+    /// with its scope: a host of another link may have it.
     LocalHost,
 }
 
@@ -289,12 +338,25 @@ impl HostTarget {
     /// Textual form of [`HostTarget::LocalHost`] in a host rule.
     pub const LOCAL_HOST: &'static str = "host";
 
-    /// Parses a target: [`HostTarget::LOCAL_HOST`], an IPv4 address, or a CIDR block.
+    /// Parses a target: [`HostTarget::LOCAL_HOST`], an IPv4 address or CIDR block, or an IPv6
+    /// address or CIDR block in brackets, which hold nothing else.
     fn parse(target: &str) -> Option<Self> {
-        if target.trim() == Self::LOCAL_HOST {
-            Some(Self::LocalHost)
-        } else {
-            Ipv4Cidr::parse(target).map(Self::Cidr)
+        let target: &str = target.trim();
+        if target == Self::LOCAL_HOST {
+            return Some(Self::LocalHost);
+        }
+        match target
+            .strip_prefix('[')
+            .and_then(|block| block.strip_suffix(']'))
+        {
+            Some(block) => {
+                let addr: &str = block.split_once('/').map_or(block, |(addr, _)| addr);
+                addr.trim().parse::<Ipv6Addr>().ok()?;
+                IpCidr::parse(block).map(Self::Cidr)
+            },
+            // Only an IPv6 address has colons, and it needs brackets.
+            None if target.contains(':') => None,
+            None => IpCidr::parse(target).map(Self::Cidr),
         }
     }
 
@@ -307,16 +369,18 @@ impl HostTarget {
     }
 }
 
-impl From<Ipv4Cidr> for HostTarget {
-    fn from(cidr: Ipv4Cidr) -> Self {
+impl From<IpCidr> for HostTarget {
+    fn from(cidr: IpCidr) -> Self {
         Self::Cidr(cidr)
     }
 }
 
 impl fmt::Display for HostTarget {
+    /// Formats the target as [`HostRule::parse`] reads it, an IPv6 block in brackets.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cidr(cidr) => write!(f, "{cidr}"),
+            Self::Cidr(cidr) if cidr.is_ipv4() => write!(f, "{cidr}"),
+            Self::Cidr(cidr) => write!(f, "[{cidr}]"),
             Self::LocalHost => f.write_str(Self::LOCAL_HOST),
         }
     }
@@ -346,10 +410,10 @@ pub enum Transport {
 ///
 /// # Description
 ///
-/// A host rule: an IPv4 address or CIDR block, or the local host, optionally narrowed to a
+/// A host rule: an IPv4 or IPv6 address or CIDR block, or the local host, optionally narrowed to a
 /// transport and a port.
 ///
-/// The textual form is [`HostRule::SYNTAX`]:
+/// The textual form is [`HostRule::SYNTAX`], with an IPv6 address or block in brackets:
 ///
 /// | Rule                 | Matches                                          |
 /// |----------------------|--------------------------------------------------|
@@ -357,11 +421,16 @@ pub enum Transport {
 /// | `tcp:10.0.0.0/8`     | every TCP port                                   |
 /// | `tcp:127.0.0.1:8080` | TCP port 8080 only                               |
 /// | `10.0.0.1:22`        | port 22, over TCP and UDP                        |
+/// | `[2001:db8::/32]`    | every port of the block, over every transport    |
+/// | `tcp:[::1]:8080`     | TCP port 8080 of the IPv6 loopback address only  |
 /// | `tcp:host:8080`      | TCP port 8080 of every address of the local host |
 ///
 /// A rule for an address of the local host does not cover its other addresses, through which
 /// a service of the host that listens on the wildcard address may stay reachable: a rule for the
 /// local host ([`HostTarget::LocalHost`]) does.
+///
+/// An IPv4-mapped IPv6 destination (`::ffff:a.b.c.d`) is matched as the IPv4 address that it maps,
+/// so the rules for that address cover it, and the rules for IPv6 blocks do not (see [`IpCidr`]).
 ///
 /// A socket that has no ports, such as a raw socket, can reach every port over every transport.
 /// So it matches an allow rule only if the rule names neither a transport nor a port, and it
@@ -378,9 +447,10 @@ pub struct HostRule {
 }
 
 impl HostRule {
-    /// Textual form of a host rule: an optional transport, an IPv4 address or CIDR block, or
-    /// [`HostTarget::LOCAL_HOST`] for every address of the local host, and an optional port.
-    pub const SYNTAX: &'static str = "[tcp:|udp:](<ipv4>[/<n>]|host)[:<port>]";
+    /// Textual form of a host rule: an optional transport, an IPv4 address or CIDR block, an IPv6
+    /// one in brackets, or [`HostTarget::LOCAL_HOST`] for every address of the local host, and an
+    /// optional port.
+    pub const SYNTAX: &'static str = r"[tcp:|udp:](<ipv4>[/<n>]|\[<ipv6>[/<n>]\]|host)[:<port>]";
 
     ///
     /// # Description
@@ -417,7 +487,8 @@ impl HostRule {
     /// # Returns
     ///
     /// The parsed rule, or `None` if the transport is unknown, the address or CIDR block is
-    /// malformed, or the port is not a decimal number in `1..=65535`.
+    /// malformed, an IPv6 one is not in brackets, or the port is not a decimal number in
+    /// `1..=65535`.
     ///
     pub fn parse(entry: &str) -> Option<Self> {
         let entry: &str = entry.trim();
@@ -429,9 +500,15 @@ impl HostRule {
             } else {
                 (None, entry)
             };
-        let (target, port): (&str, Option<NonZeroU16>) = match rest.split_once(':') {
-            Some((target, port)) => (target, Some(parse_port(port)?)),
-            None => (rest, None),
+        // The colons of an IPv6 target are in its brackets, so the port follows the closing one.
+        let end: usize = match rest.starts_with('[') {
+            true => rest.find(']')? + 1,
+            false => rest.find(':').unwrap_or(rest.len()),
+        };
+        let (target, port): (&str, &str) = rest.split_at(end);
+        let port: Option<NonZeroU16> = match port {
+            "" => None,
+            port => Some(parse_port(port.strip_prefix(':')?)?),
         };
         Some(Self::new(HostTarget::parse(target)?, transport, port))
     }
@@ -501,9 +578,9 @@ impl HostRule {
     }
 }
 
-impl From<Ipv4Cidr> for HostRule {
+impl From<IpCidr> for HostRule {
     /// Creates an address-only rule, which names every port over every transport.
-    fn from(cidr: Ipv4Cidr) -> Self {
+    fn from(cidr: IpCidr) -> Self {
         Self::new(cidr, None, None)
     }
 }
@@ -612,8 +689,9 @@ pub enum HostAction {
 /// Host network egress policy applied to guest `connect()` / `sendto()` destinations.
 ///
 /// A policy composes an explicit default action with simultaneous allow and deny rule
-/// collections. Each rule names IPv4 destinations or the local host, optionally narrowed to a
-/// transport and a port (see [`HostRule`]). Destinations are evaluated with fixed precedence:
+/// collections. Each rule names IPv4 or IPv6 destinations or the local host, optionally narrowed
+/// to a transport and a port (see [`HostRule`]). Destinations of both families are evaluated with
+/// fixed precedence:
 ///
 /// 1. A destination matching any deny rule is denied.
 /// 2. Otherwise, a destination matching any allow rule is permitted.
@@ -774,21 +852,21 @@ impl HostFilter {
     ///
     /// # Description
     ///
-    /// Evaluates the policy for traffic to `addr` (IPv4 octets) and `port` over `transport`,
-    /// which is `None` for a socket that has no ports.
+    /// Evaluates the policy for traffic to `addr` and `port` over `transport`, which is `None` for
+    /// a socket that has no ports. An IPv4-mapped IPv6 address is evaluated as the IPv4 address
+    /// that it maps, to which the traffic goes.
     ///
     /// `interfaces` lists the addresses of the interfaces of the local host, for the rules for
     /// the local host. It is called at most once, and only if such a rule names the transport and
-    /// the port of the traffic, `addr` is outside of the loopback block, and nothing that needs no
-    /// list decides first: a rule for addresses, the DNS exception, or the default action.
-    /// `delivery` finds out whether the local host delivers traffic to `addr` to itself, for the
-    /// allow rules for the local host. It is called at most once, and only if `interfaces` lists
-    /// `addr`.
+    /// the port of the traffic, `addr` is not a loopback address, and nothing that needs no list
+    /// decides first: a rule for addresses, the DNS exception, or the default action. `delivery`
+    /// finds out whether the local host delivers traffic to `addr` to itself, for the allow rules
+    /// for the local host. It is called at most once, and only if `interfaces` lists `addr`.
     ///
     fn evaluate(
         &self,
         transport: Option<Transport>,
-        addr: [u8; 4],
+        addr: IpAddr,
         port: u16,
         interfaces: InterfaceLookup<'_>,
         delivery: DeliveryLookup<'_>,
@@ -822,17 +900,16 @@ impl HostFilter {
         }
     }
 
-    /// Returns whether every port of `addr` (IPv4 octets) is permitted over every transport,
-    /// ignoring the DNS exception. This is the verdict for a socket that has no ports, such as a
-    /// raw socket.
-    pub fn permits(&self, addr: [u8; 4]) -> bool {
-        let delivery = |addr: [u8; 4]| delivers_locally(addr, None);
-        self.evaluate(None, addr, 0, &interface_addresses, &delivery) == HostAction::Allow
+    /// Returns whether every port of `addr` is permitted over every transport, ignoring the DNS
+    /// exception. This is the verdict for a socket that has no ports, such as a raw socket.
+    pub fn permits(&self, addr: impl Into<IpAddr>) -> bool {
+        let delivery = |addr: IpAddr| delivers_locally(addr, None);
+        self.evaluate(None, addr.into(), 0, &interface_addresses, &delivery) == HostAction::Allow
     }
 
     /// Returns whether a TCP connection to `addr`:`port` is permitted (see
     /// [`HostFilter::permits_endpoint`]).
-    pub fn permits_connection(&self, addr: [u8; 4], port: u16) -> bool {
+    pub fn permits_connection(&self, addr: impl Into<IpAddr>, port: u16) -> bool {
         self.permits_endpoint(Some(Transport::Tcp), addr, port)
     }
 
@@ -843,6 +920,10 @@ impl HostFilter {
     /// `None` for a socket that has no ports, such as a raw socket, which can reach every port
     /// over every transport: an allow rule permits it only if the rule names neither a transport
     /// nor a port, and every deny rule that covers `addr` denies it.
+    ///
+    /// `addr` is an IPv4 or an IPv6 address. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`), as
+    /// which a dual-stack socket reaches an IPv4 destination, is checked as the IPv4 address that
+    /// it maps, so that it cannot bypass the rules for that address.
     ///
     /// Under a deny-by-default policy the configured resolver is usually not among the allowed
     /// destinations, yet name resolution must succeed for those destinations to be reachable.
@@ -857,19 +938,25 @@ impl HostFilter {
     /// A rule for the local host covers `addr` if [`HostTarget::LocalHost`] matches it when the
     /// traffic is checked, and, for an allow rule, if the routes of the host deliver the traffic to
     /// it, over `transport` to `port`, to the host itself. If the host cannot tell, such a rule
-    /// denies the destinations outside of the loopback block that it may cover, as a deny rule, and
-    /// permits none of them, as an allow rule.
+    /// denies the destinations other than loopback addresses that it may cover, as a deny rule,
+    /// and permits none of them, as an allow rule.
     ///
-    pub fn permits_endpoint(&self, transport: Option<Transport>, addr: [u8; 4], port: u16) -> bool {
-        let delivery = |addr: [u8; 4]| delivers_locally(addr, transport.map(|t| (t, port)));
-        self.evaluate(transport, addr, port, &interface_addresses, &delivery) == HostAction::Allow
+    pub fn permits_endpoint(
+        &self,
+        transport: Option<Transport>,
+        addr: impl Into<IpAddr>,
+        port: u16,
+    ) -> bool {
+        let delivery = |addr: IpAddr| delivers_locally(addr, transport.map(|t| (t, port)));
+        self.evaluate(transport, addr.into(), port, &interface_addresses, &delivery)
+            == HostAction::Allow
     }
 
     ///
     /// # Description
     ///
     /// Returns the deny rules that name a single address of the local host that
-    /// [`HostTarget::LocalHost`] matches: an address of the loopback block or of an interface.
+    /// [`HostTarget::LocalHost`] matches: a loopback address or an address of an interface.
     ///
     /// Such a rule does not deny the other addresses of the local host, through which a service of
     /// the host that listens on the wildcard address may stay reachable, so it may need the local
@@ -883,7 +970,7 @@ impl HostFilter {
     /// addresses of the interfaces of the local host.
     fn local_address_deny_rules_with(&self, interfaces: InterfaceLookup<'_>) -> Vec<HostRule> {
         // Lists the addresses of the interfaces once, and only if a rule needs them.
-        let listed: OnceCell<Option<Vec<[u8; 4]>>> = OnceCell::new();
+        let listed: OnceCell<Option<Vec<IpAddr>>> = OnceCell::new();
         self.deny
             .iter()
             .filter(|rule| {
@@ -891,7 +978,7 @@ impl HostFilter {
                     return false;
                 };
                 cidr.single_address().is_some_and(|addr| {
-                    Ipv4Cidr::LOOPBACK.contains(addr)
+                    addr.is_loopback()
                         || listed
                             .get_or_init(interfaces)
                             .as_ref()
@@ -904,8 +991,8 @@ impl HostFilter {
 
     /// Returns `true` if this policy applies no restrictions: the default action is allow and
     /// there are no deny rules. Used to decide whether traffic that the rules cannot describe,
-    /// such as traffic of a socket other than an IPv4 one or to a destination other than an IPv4
-    /// one, should be permitted.
+    /// such as traffic of a socket other than an IPv4 or IPv6 one, or to a destination other than
+    /// an IPv4 or IPv6 one, should be permitted.
     pub fn is_allow_all(&self) -> bool {
         self.default_action == HostAction::Allow && self.deny.is_empty()
     }
