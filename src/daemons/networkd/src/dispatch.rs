@@ -40,12 +40,15 @@ use ::net_backend::{
     cancel::Cancellation,
     error::NetError,
 };
-use ::std::sync::{
-    Arc,
-    PoisonError,
-    RwLock,
-    RwLockReadGuard,
-    RwLockWriteGuard,
+use ::std::{
+    net::IpAddr,
+    sync::{
+        Arc,
+        PoisonError,
+        RwLock,
+        RwLockReadGuard,
+        RwLockWriteGuard,
+    },
 };
 use ::sys::{
     error::{
@@ -65,7 +68,11 @@ use ::sys::{
     },
 };
 use ::sysapi::{
-    netinet_in::message_flags,
+    netinet_in::{
+        message_flags,
+        sockaddr_in,
+        sockaddr_in6,
+    },
     poll::poll_errors::POLLNVAL,
 };
 use ::syscall::{
@@ -80,7 +87,6 @@ use ::syscall::{
     sys::socket::{
         AddressFamily,
         Shutdown,
-        SocketAddr,
         SocketAddress,
         SocketType,
         message::{
@@ -467,20 +473,37 @@ fn with_endpoint<T>(
 
 /// Returns whether the egress policy `filter` permits the endpoint `info` to reach `address`.
 ///
-/// The rules name IPv4 destinations, so the IPv4 destination of an IPv4 endpoint is matched
-/// against them with the transport of the endpoint. Anything else is permitted only when the
-/// policy is allow-all: an IPv6 endpoint, which can reach IPv4 destinations through mapped
-/// addresses, a Unix endpoint, an `AF_UNIX` destination, which leads to host-local sockets, a
-/// destination that the guest does not interpret, such as an IPv6 one, and `0.0.0.0`, which Linux
-/// sends to the address that the socket is bound to, which a `bind()` on another thread can
-/// change, or else to the loopback address.
+/// The IPv4 or IPv6 destination of an IPv4 or IPv6 endpoint is matched against the rules with the
+/// transport of the endpoint, an IPv4-mapped IPv6 one as the IPv4 address that it maps, which a
+/// dual-stack IPv6 socket reaches through it (see [`HostFilter::permits_endpoint`]). Anything else
+/// is permitted only when the policy is allow-all: a Unix endpoint, an `AF_UNIX` destination, which
+/// leads to host-local sockets, a destination that the guest does not interpret, and an
+/// unspecified address (`0.0.0.0`, `::`, or `::ffff:0.0.0.0`), which Linux sends to the local host,
+/// at an address that depends on the address that the socket is bound to, which a `bind()` on
+/// another thread can change.
 fn permits(filter: &HostFilter, info: EndpointInfo, address: &SocketAddress) -> bool {
-    match (info.domain(), SocketAddr::try_from(address)) {
-        (AddressFamily::Inet, Ok(SocketAddr::V4(addr))) if addr.addr().octets() != [0; 4] => {
-            filter.permits_endpoint(info.transport(), addr.addr().octets(), addr.port())
+    match (info.domain(), ip_destination(address)) {
+        (AddressFamily::Inet | AddressFamily::Inet6, Some((addr, port)))
+            if !addr.is_unspecified() =>
+        {
+            filter.permits_endpoint(info.transport(), addr, port)
         },
         _ => filter.is_allow_all(),
     }
+}
+
+/// Returns the IP address and the port of the IPv4 or IPv6 socket address `address`, an
+/// IPv4-mapped IPv6 address as the IPv4 address that it maps, or `None` for an address of another
+/// family.
+fn ip_destination(address: &SocketAddress) -> Option<(IpAddr, u16)> {
+    if let Ok(address) = sockaddr_in::try_from(address) {
+        // The address is in network byte order, so its bytes in memory are its octets.
+        let addr: IpAddr = IpAddr::from(address.sin_addr.s_addr.to_ne_bytes());
+        return Some((addr, u16::from_be(address.sin_port)));
+    }
+    let address: sockaddr_in6 = sockaddr_in6::try_from(address).ok()?;
+    let addr: IpAddr = IpAddr::from(address.sin6_addr.s6_addr).to_canonical();
+    Some((addr, u16::from_be(address.sin6_port)))
 }
 
 ///
@@ -718,10 +741,11 @@ fn do_connect(
     // never makes the syscall itself, so refusing here is an unbypassable
     // boundary.
     //
-    // IPv4 destinations of IPv4 sockets are matched against the filter, with the
-    // transport of the socket (see `permits()`). Any other socket or destination
+    // IPv4 and IPv6 destinations of IPv4 and IPv6 sockets are matched against the
+    // filter, with the transport of the socket, an IPv4-mapped destination as the
+    // IPv4 one that it maps (see `permits()`). Any other socket or destination
     // (e.g. AF_UNIX, which would otherwise let a guest reach host-local sockets)
-    // cannot be evaluated by the IPv4 filter, so it is denied whenever the policy
+    // cannot be evaluated by the filter, so it is denied whenever the policy
     // restricts anything and permitted only when it is allow-all (preserving
     // unrestricted behavior when no policy is set).
     //

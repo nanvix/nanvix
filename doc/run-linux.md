@@ -147,51 +147,66 @@ addresses, which `-allow-ingress loopback` exposes to the host (see
 
 #### Filtering Host Egress
 
-With host networking enabled, `-allow-host <rule>` and `-block-host <rule>` restrict which IPv4
-destinations the guest may reach with `connect()`, `sendto()`, and `sendmsg()`. Both flags are
+With host networking enabled, `-allow-host <rule>` and `-block-host <rule>` restrict which IPv4 and
+IPv6 destinations the guest may reach with `connect()`, `sendto()`, and `sendmsg()`. Both flags are
 repeatable and can be combined. Every rule is validated up front: a malformed rule rejects the whole
 command line instead of being ignored. Denied destinations fail with `EACCES`.
 
-A rule has the form `[tcp:|udp:](<ipv4>[/<n>]|host)[:<port>]`: a single address (`a.b.c.d`), a CIDR
-block (`a.b.c.d/n`), or `host` for `127.0.0.0/8` and the unicast IPv4 addresses of the host's
-interfaces, optionally narrowed to a transport and to a port between 1 and 65535:
+A rule has the form `[tcp:|udp:](<ipv4>[/<n>]|\[<ipv6>[/<n>]\]|host)[:<port>]`: a single IPv4
+address (`a.b.c.d`) or CIDR block (`a.b.c.d/n`), a single IPv6 address or CIDR block in brackets
+(`[2001:db8::1]`, `[2001:db8::/32]`), or `host` for `127.0.0.0/8`, `::1`, and the unicast IPv4 and
+IPv6 addresses of the host's interfaces, optionally narrowed to a transport and to a port between 1
+and 65535:
 
-| Rule                 | Matches                                                            |
-| -------------------- | ------------------------------------------------------------------ |
-| `10.0.0.0/8`         | Every port, over every transport                                   |
-| `tcp:10.0.0.0/8`     | Every TCP port                                                     |
-| `tcp:127.0.0.1:8080` | TCP port 8080 only                                                 |
-| `10.0.0.1:22`        | Port 22, over TCP and UDP                                          |
-| `tcp:host:8080`      | TCP port 8080 of `127.0.0.0/8` and of the host's unicast addresses |
+| Rule                 | Matches                                                                 |
+| -------------------- | ----------------------------------------------------------------------- |
+| `10.0.0.0/8`         | Every port, over every transport                                        |
+| `tcp:10.0.0.0/8`     | Every TCP port                                                          |
+| `tcp:127.0.0.1:8080` | TCP port 8080 only                                                      |
+| `10.0.0.1:22`        | Port 22, over TCP and UDP                                               |
+| `[2001:db8::/32]`    | Every port of an IPv6 block, over every transport                       |
+| `tcp:[::1]:8080`     | TCP port 8080 of the IPv6 loopback address only                         |
+| `tcp:host:8080`      | TCP port 8080 of `127.0.0.0/8`, `::1`, and the host's unicast addresses |
 
 Sockets other than TCP and UDP ones, such as raw sockets, have no ports: an `-allow-host` rule
 permits them only if it names neither a transport nor a port, and every `-block-host` rule that
 covers their destination denies them.
 
-Many addresses may lead to the local host: every address of `127.0.0.0/8`, and every IPv4 address of
-the host's network interfaces. A host service that listens on the wildcard address (`0.0.0.0`) may
-be reached through several of them, so a rule that names one of them does not cover the others: with
-`-block-host tcp:127.0.0.1:8080`, the guest still reaches such a service through `127.0.0.2:8080` or
-through the LAN address of the host. To block a service of the host, use the `host` target, as in
-`-block-host tcp:host:8080`. It matches every address of `127.0.0.0/8` and the unicast IPv4
-addresses of the interfaces of the host when the rule is checked: on `connect()`, and on each send
-to an explicit destination (`sendto()` and `sendmsg()`), even on a connected socket. Sends without a
-destination, which go to the peer of a connected socket, are not checked again, so a connection
-keeps its access if the host gains or loses addresses later. If the host cannot list the addresses
-of its interfaces, a `-block-host` rule for `host` denies every destination on its transport and
-port, and every destination of sockets without ports, while an `-allow-host` rule for `host` permits
-only `127.0.0.0/8` on its transport and port. When it starts, the network daemon logs a warning for
-each `-block-host` rule that names a single address that the local host has then. The `host` target
-matches no other address, even one that reaches the local host, such as a broadcast or multicast
-address outside of `127.0.0.0/8`, or an address that the host routes to itself without assigning it
-to an interface: block such destinations with rules of their own. Aliases do not widen an allowlist,
-which permits only the addresses that it names, besides port 53 with `-allow-dns`. An `-allow-host`
-rule for `host` permits an address of an interface outside of `127.0.0.0/8` only if the routes of
-the host deliver the traffic of the network daemon to it, on its transport and port, to the host
-itself, which they do not on a host with VRFs for an address of an interface of another VRF, and not
-if the host cannot tell. The check ignores the routing rules of the host that match the source
-address or port of the traffic, which the host picks when a socket connects or sends, and its
-destination NAT, so such a rule may still permit traffic that leaves the host.
+An IPv4-mapped IPv6 destination (`::ffff:a.b.c.d`), through which a dual-stack IPv6 socket reaches
+an IPv4 host, is checked as the IPv4 address that it maps: the rules for `a.b.c.d` cover it, and no
+IPv6 rule does, not even `[::/0]`. A rule for an IPv4-mapped address or block, such as
+`[::ffff:10.0.0.0/104]`, is the rule for the IPv4 one (`10.0.0.0/8`). Other IPv6 addresses that
+embed an IPv4 one, such as NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), and IPv4-compatible
+(`::a.b.c.d`) addresses, are checked as IPv6 addresses: block them with IPv6 rules of their own.
+
+Many addresses may lead to the local host: every address of `127.0.0.0/8`, `::1`, and every IPv4
+and IPv6 address of the host's network interfaces, along with their IPv4-mapped forms. A host
+service that listens on a wildcard address (`0.0.0.0` or `::`) may be reached through several of
+them, so a rule that names one of them does not cover the others: with
+`-block-host tcp:127.0.0.1:8080`, the guest still reaches such a service through `127.0.0.2:8080`,
+`[::1]:8080`, or the LAN address of the host. To block a service of the host, use the `host` target,
+as in `-block-host tcp:host:8080`. It matches every address of `127.0.0.0/8`, `::1`, and the unicast
+IPv4 and IPv6 addresses of the interfaces of the host when the rule is checked: on `connect()`, and
+on each send to an explicit destination (`sendto()` and `sendmsg()`), even on a connected socket.
+Sends without a destination, which go to the peer of a connected socket, are not checked again, so a
+connection keeps its access if the host gains or loses addresses later. If the host cannot list the
+addresses of its interfaces, a `-block-host` rule for `host` denies every destination on its
+transport and port, and every destination of sockets without ports, while an `-allow-host` rule for
+`host` permits only `127.0.0.0/8` and `::1` on its transport and port. When it starts, the network
+daemon logs a warning for each `-block-host` rule that names a single address that the local host
+has then. The `host` target matches no other address, even one that reaches the local host, such as
+a broadcast or multicast address outside of `127.0.0.0/8`, or an address that the host routes to
+itself without assigning it to an interface: block such destinations with rules of their own.
+Aliases do not widen an allowlist, which permits only the addresses that it names, besides port 53
+with `-allow-dns`. An `-allow-host` rule for `host` permits an address of an interface other than
+`127.0.0.0/8` and `::1` only if the routes of the host deliver the traffic of the network daemon to
+it, on its transport and port, to the host itself, which they do not on a host with VRFs for an
+address of an interface of another VRF, and not if the host cannot tell. The check ignores the
+routing rules of the host that match the source address or port of the traffic, which the host
+picks when a socket connects or sends, and its destination NAT, so such a rule may still permit
+traffic that leaves the host. It never permits an IPv6 link-local address (`fe80::/10`), which names
+an interface of the host only with its scope, which the rules ignore: a host of another link may
+have it.
 
 Each destination is evaluated with fixed precedence, independent of the order of the flags:
 
@@ -227,14 +242,17 @@ To permit only a proxy that listens on TCP port 8080 of the host:
 ./bin/nanvixd.elf -allow-host-networking -allow-host tcp:127.0.0.1:8080 -console-file /dev/stdout -- ./bin/test-rust-network.elf
 ```
 
-To block TCP port 8080 of `127.0.0.0/8` and of the unicast IPv4 addresses of the host's interfaces:
+To block TCP port 8080 of `127.0.0.0/8`, `::1`, and the unicast addresses of the host's interfaces:
 
 ```bash
 ./bin/nanvixd.elf -allow-host-networking -allow-ingress loopback -block-host tcp:host:8080 -console-file /dev/stdout -- ./bin/test-rust-network.initrd
 ```
 
-While any filter is active, sockets other than IPv4 ones (for example, IPv6 and `AF_UNIX` sockets),
-non-IPv4 destinations, and `0.0.0.0` are denied: name the destination instead, such as `127.0.0.1`.
+While any filter is active, `AF_UNIX` sockets, destinations other than IPv4 and IPv6 ones, and the
+unspecified addresses (`0.0.0.0`, `::`, and `::ffff:0.0.0.0`) are denied: name the destination
+instead, such as `127.0.0.1` or `::1`. Earlier versions of `nanvixd` denied every IPv6 socket and
+destination while any filter was active: to keep IPv6 destinations closed under a blocklist, add
+`-block-host [::/0]`.
 
 #### Exposing Guest Endpoints
 

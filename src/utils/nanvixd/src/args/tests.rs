@@ -275,6 +275,37 @@ fn rejects_host_rule_with_port_zero() {
 }
 
 #[test]
+fn host_rules_name_ipv6_destinations_in_brackets() {
+    let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
+    let config_path: String =
+        write_config_file(&tmp_dir, "block_hosts = [\"[2001:db8:bad::/48]\"]\n");
+    let args = Args::parse(argv(&[
+        "-config",
+        &config_path,
+        "-allow-host-networking",
+        "-allow-host",
+        "tcp:[::1]:8080",
+        "-allow-host",
+        "[2001:db8::/32]",
+        "--",
+        "/bin/foo",
+    ]))
+    .expect("parse");
+    let filter = args.host_filter();
+    let ipv6 = |addr: &str| -> ::std::net::Ipv6Addr { addr.parse().expect(addr) };
+    assert!(filter.permits_endpoint(Some(Transport::Tcp), ipv6("::1"), 8080));
+    assert!(!filter.permits_endpoint(Some(Transport::Tcp), ipv6("::1"), 8081));
+    assert!(filter.permits(ipv6("2001:db8::1")));
+    assert!(!filter.permits(ipv6("2001:db8:bad::1")));
+    // An IPv6 address needs brackets, since its colons would end it otherwise.
+    for option in [Args::OPT_ALLOW_HOST, Args::OPT_BLOCK_HOST] {
+        let res = Args::parse(argv(&["-allow-host-networking", option, "::1", "--", "/bin/foo"]));
+        let msg: String = format!("{:#}", res.expect_err("expected invalid-entry error"));
+        assert!(msg.contains(HostRule::SYNTAX), "unexpected error: {msg}");
+    }
+}
+
+#[test]
 fn allow_dns_enables_dns_exception() {
     let tmp_dir: TempDir = TempDir::new().expect("failed to create temp dir");
     let config_path: String = write_config_file(
