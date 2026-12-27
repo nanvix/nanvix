@@ -614,6 +614,73 @@ fn test_thread_notification_wait() -> bool {
     true
 }
 
+///
+/// # Description
+///
+/// Waking up the wait for the notifications of the timers that notify a thread wakes the waiter, or
+/// else the next thread that waits, which reports the wake-up after the end of the wait, in its
+/// turn with these notifications, oldest first, so that neither delays the other. Wake-ups that no
+/// wait reported yet count as one, and neither a forked child nor a replaced image inherits them.
+///
+fn test_thread_notification_wake() -> bool {
+    let mut table: TimerTable = TimerTable::default();
+    let waiter: ThreadIdentifier = ThreadIdentifier::from(7);
+    if table.wake_wait().is_some()
+        || table.wake_wait().is_some()
+        || table.wait_for_notification(waiter).ok() != Some(WaitStep::Woken)
+        || table.wait_for_notification(waiter).ok() != Some(WaitStep::Sleep)
+        || table.notified_waiter().is_some()
+        || table.wake_wait() != Some(waiter)
+        || table.notified_waiter() != Some(waiter)
+    {
+        error!("a wake-up of the wait was mistaken");
+        return false;
+    }
+    table.stop_waiting(waiter);
+
+    // The pending wake-up, which came before the timer, comes before its expiration at 1, a wake-up
+    // before the expiration at 2, and the expiration at 3 before a wake-up.
+    let Ok(id) = table.create(TimerClock::Monotonic, Some(&thread_event(5))) else {
+        error!("failed to create a timer that notifies a thread");
+        return false;
+    };
+    let notified: Option<WaitStep> = Some(WaitStep::Notified { id, value: 5 });
+    if table.set(id, false, &spec(1, 1), &now(0, 0)).is_err()
+        || table.end_wait().is_some()
+        || table.expire(&now(0, 1), 0, none_ignored) != 0
+        || table.wait_for_notification(waiter).ok() != Some(WaitStep::Ended)
+        || table.wait_for_notification(waiter).ok() != Some(WaitStep::Woken)
+        || table.wait_for_notification(waiter).ok() != notified
+        || table.wake_wait().is_some()
+        || table.expire(&now(0, 2), 0, none_ignored) != 0
+        || table.wait_for_notification(waiter).ok() != Some(WaitStep::Woken)
+        || table.wait_for_notification(waiter).ok() != notified
+        || table.expire(&now(0, 3), 0, none_ignored) != 0
+        || table.wake_wait().is_some()
+        || table.wait_for_notification(waiter).ok() != notified
+        || table.wait_for_notification(waiter).ok() != Some(WaitStep::Woken)
+        || table.wait_for_notification(waiter).ok() != Some(WaitStep::Sleep)
+    {
+        error!("the wake-ups and the notifications of a timer did not take turns");
+        return false;
+    }
+
+    let mut control: SignalControl = SignalControl::default();
+    if control.timers_mut().wake_wait().is_some() {
+        error!("a wake-up reported a waiter while none waits");
+        return false;
+    }
+    let mut child: SignalControl = control.inherited_for_fork();
+    control.reset_for_exec();
+    for signals in [&mut child, &mut control] {
+        if signals.timers_mut().wait_for_notification(waiter).ok() != Some(WaitStep::Sleep) {
+            error!("a forked child or a replaced image inherited a wake-up");
+            return false;
+        }
+    }
+    true
+}
+
 //==================================================================================================
 // Signal Control Tests
 //==================================================================================================
@@ -769,6 +836,7 @@ pub(crate) fn test() -> bool {
     passed &= run_test!(test_set_rejects_invalid_setting);
     passed &= run_test!(test_thread_notifications_post_no_signal);
     passed &= run_test!(test_thread_notification_wait);
+    passed &= run_test!(test_thread_notification_wake);
     passed &= run_test!(test_signal_control_queues_notifications);
     passed &= run_test!(test_fork_and_exec_drop_posix_timers);
     passed &= run_test!(test_fork_and_exec_reset_timer_wait);

@@ -280,7 +280,9 @@ The `test-rust-kernel` timer-notification tests issue the `timer_wait()` kernel 
 notifications of a periodic timer that notifies a thread (`SIGEV_THREAD`) must wake the thread that
 waits for them, carry the identifier and the value of the timer, post no signal, and count as
 overruns the expirations that elapse while one awaits being taken. Ending the wait must stop the
-thread that waits, or else the next thread that waits.
+thread that waits, or else the next thread that waits. Waking up the wait must wake the thread that
+waits, after the notifications that the timers queued before, and wake-ups that no wait reported
+yet must count as one.
 The `test-rust-network` pull-timeout cases issue the `recvfrom()` exchange by hand, so that they
 control the wait of the bulk pull of the datagram from the host, and send the datagram only after
 the pull ended: after its timeout expired, or after `SIGALRM` interrupted a pull without a timeout.
@@ -459,9 +461,11 @@ check that a write, a read, a synchronization, and a canceled request call their
 they completed, on another thread than the main one; that a list of `lio_listio()` with
 `LIO_NOWAIT` calls its function once all its requests completed, and an empty list at once, while
 `LIO_WAIT` ignores it; that a child of `fork()` gets no notification of its parent, and that its
-own requests notify theirs; and that `exec()`, while a notification is pending, replaces the image,
-or delivers the notification once it fails as another thread remains. `SIGEV_SIGNAL` still fails
-with `EINVAL`.
+own requests notify theirs; that `exec()`, while a notification is pending, replaces the image,
+or delivers the notification once it fails as another thread remains; and that a stream of
+notifications, which a function that queues an empty list with itself as its notification keeps
+up, also when it exits each time, and a periodic `SIGEV_THREAD` timer whose function runs longer
+than its period both keep calling their functions. `SIGEV_SIGNAL` still fails with `EINVAL`.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges

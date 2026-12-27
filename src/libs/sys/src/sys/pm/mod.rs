@@ -85,6 +85,7 @@ pub use timer::{
     RawTimerSpec,
     TimerEvent,
     TimerSpec,
+    TimerWaitOutcome,
     TimerWaitRequest,
     CLOCK_MONOTONIC,
     CLOCK_PROCESS_CPUTIME_ID,

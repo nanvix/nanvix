@@ -130,10 +130,28 @@ pub struct RawTimerSpec {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum TimerWaitRequest {
     /// Takes the oldest notification of these timers, and sleeps until one is queued if there is
-    /// none, unless the wait of the process was ended.
+    /// none, unless the wait of the process was ended or woken up.
     Take,
     /// Ends the current wait of the process, or its next one.
     End,
+    /// Wakes up the current wait of the process, or its next one, which reports the wake-up in its
+    /// turn with the notifications of these timers, oldest first.
+    Wake,
+}
+
+///
+/// # Description
+///
+/// Outcome of the [`TimerWaitRequest::Take`] request of the `timer_wait()` kernel call.
+///
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum TimerWaitOutcome {
+    /// The notification of the timer with this identifier was taken.
+    Notified(u32),
+    /// The wait was woken up ([`TimerWaitRequest::Wake`]).
+    Woken,
+    /// The wait was ended ([`TimerWaitRequest::End`]).
+    Ended,
 }
 
 //==================================================================================================
@@ -172,6 +190,7 @@ impl From<TimerWaitRequest> for u32 {
         match request {
             TimerWaitRequest::Take => 0,
             TimerWaitRequest::End => 1,
+            TimerWaitRequest::Wake => 2,
         }
     }
 }
@@ -184,7 +203,30 @@ impl TryFrom<u32> for TimerWaitRequest {
         match raw {
             0 => Ok(Self::Take),
             1 => Ok(Self::End),
+            2 => Ok(Self::Wake),
             _ => Err(Error::new(ErrorCode::InvalidArgument, "invalid timer wait request")),
+        }
+    }
+}
+
+impl From<TimerWaitOutcome> for u32 {
+    /// Converts an outcome into its raw form: the identifier of the timer, which is never zero nor
+    /// `u32::MAX`, zero if the wait was ended, or `u32::MAX` if it was woken up.
+    fn from(outcome: TimerWaitOutcome) -> Self {
+        match outcome {
+            TimerWaitOutcome::Notified(timer_id) => timer_id,
+            TimerWaitOutcome::Woken => u32::MAX,
+            TimerWaitOutcome::Ended => 0,
+        }
+    }
+}
+
+impl From<u32> for TimerWaitOutcome {
+    fn from(raw: u32) -> Self {
+        match raw {
+            0 => Self::Ended,
+            u32::MAX => Self::Woken,
+            timer_id => Self::Notified(timer_id),
         }
     }
 }

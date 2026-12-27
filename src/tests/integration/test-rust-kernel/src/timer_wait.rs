@@ -5,8 +5,8 @@
 //! notify a thread (`SIGEV_THREAD`).
 //!
 //! Such a timer posts no signal: `timer_wait()` takes its notifications, and sleeps until one is
-//! queued, or until the wait is ended. The timers below name `SIGUSR1`, whose default action
-//! terminates the process, so that the test fails if the kernel posts it.
+//! queued, or until the wait is ended or woken up. The timers below name `SIGUSR1`, whose default
+//! action terminates the process, so that the test fails if the kernel posts it.
 
 //==================================================================================================
 // Imports
@@ -33,6 +33,7 @@ use ::sys::{
     pm::{
         TimerEvent,
         TimerSpec,
+        TimerWaitOutcome,
         CLOCK_MONOTONIC,
         SIGEV_THREAD,
         SIGUSR1,
@@ -69,12 +70,18 @@ const WAIT_ENDED: usize = 0;
 /// Exit status of a waiter whose wait was not ended.
 const WAIT_FAILED: usize = 1;
 
+/// Exit status of a waiter whose wait was woken up.
+const WAIT_WOKEN: usize = 2;
+
 //==================================================================================================
 // Global Variables
 //==================================================================================================
 
 /// Set by the waiter once it is about to wait.
 static WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Set by the main thread right before it wakes up the wait.
+static WAKING: AtomicBool = AtomicBool::new(false);
 
 //==================================================================================================
 // Functions
@@ -92,9 +99,21 @@ fn take() -> Result<Option<(u32, usize)>, Error> {
     let mut value: sigval = sigval {
         sival_ptr: ptr::null_mut(),
     };
-    let timer_id: Option<u32> = timer::__kcall_timer_wait(&mut value)?;
+    let timer_id: Option<u32> = match timer::__kcall_timer_wait(&mut value)? {
+        TimerWaitOutcome::Notified(timer_id) => Some(timer_id),
+        TimerWaitOutcome::Ended => None,
+        TimerWaitOutcome::Woken => return Err(failure("the wait was woken up")),
+    };
     // SAFETY: the kernel wrote the whole value, which spans the pointer member.
     Ok(timer_id.map(|timer_id| (timer_id, unsafe { value.sival_ptr }.addr())))
+}
+
+/// Waits once, and returns the outcome of the wait.
+fn wait() -> Result<TimerWaitOutcome, Error> {
+    let mut value: sigval = sigval {
+        sival_ptr: ptr::null_mut(),
+    };
+    timer::__kcall_timer_wait(&mut value)
 }
 
 /// Waits for a notification, which no timer queues, until the main thread ends the wait.
@@ -104,6 +123,19 @@ extern "C" fn waiter(_arg: usize) -> usize {
         Ok(None) => WAIT_ENDED,
         outcome => {
             ::syslog::error!("timer_wait: the wait must end (outcome={outcome:?})");
+            WAIT_FAILED
+        },
+    }
+}
+
+/// Waits for a notification, which no timer queues, until the main thread wakes up the wait.
+extern "C" fn woken_waiter(_arg: usize) -> usize {
+    WAITING.store(true, ORDER);
+    match wait() {
+        // A wake-up that the main thread did not raise yet was left pending.
+        Ok(TimerWaitOutcome::Woken) if WAKING.load(ORDER) => WAIT_WOKEN,
+        outcome => {
+            ::syslog::error!("timer_wait: the wait must be woken up (outcome={outcome:?})");
             WAIT_FAILED
         },
     }
@@ -170,11 +202,60 @@ fn test_end_wait() -> Result<(), Error> {
     Ok(())
 }
 
+/// A wake-up of the wait comes after the notifications that the timers queued before it, wake-ups
+/// that no wait reported yet count as one, and a wake-up wakes the thread that waits.
+fn test_wake_wait() -> Result<(), Error> {
+    let event: TimerEvent<sigval> = TimerEvent {
+        notify: SIGEV_THREAD,
+        signo: SIGUSR1 as i32,
+        value: sigval {
+            sival_ptr: ptr::without_provenance_mut(VALUE),
+        },
+    };
+    let timer_id: u32 = timer::__kcall_timer_create(CLOCK_MONOTONIC, Some(&event))?;
+    let setting: TimerSpec = TimerSpec {
+        interval: SystemTime::EPOCH,
+        value: SystemTime::new(0, PERIOD_NS).ok_or_else(|| failure("invalid timer period"))?,
+    };
+    timer::__kcall_timer_settime(timer_id, 0, &setting, None)?;
+
+    // The timer expires before the wake-ups.
+    pm::__kcall_sleep(OVERRUN_DELAY, None)?;
+    timer::__kcall_timer_wake()?;
+    timer::__kcall_timer_wake()?;
+    let first: TimerWaitOutcome = wait()?;
+    let second: TimerWaitOutcome = wait()?;
+    timer::__kcall_timer_delete(timer_id)?;
+    if first != TimerWaitOutcome::Notified(timer_id) || second != TimerWaitOutcome::Woken {
+        ::syslog::error!("timer_wait: unexpected outcomes (first={first:?}, second={second:?})");
+        return Err(failure("the wake-up did not come after the notification"));
+    }
+
+    // No wake-up is left pending, so the waiter sleeps until the main thread wakes it up.
+    WAITING.store(false, ORDER);
+    WAKING.store(false, ORDER);
+    let status: usize = crate::signal_epoch::with_worker(woken_waiter, 0, |_| {
+        while !WAITING.load(ORDER) {
+            sched::__kcall_sched_yield()?;
+        }
+        for _ in 0..SETTLE_YIELDS {
+            sched::__kcall_sched_yield()?;
+        }
+        WAKING.store(true, ORDER);
+        timer::__kcall_timer_wake()
+    })?;
+    if status != WAIT_WOKEN {
+        return Err(failure("the wake-up did not wake the waiter"));
+    }
+    Ok(())
+}
+
 /// Runs the tests of the wait for timer notifications.
 pub fn run() -> Result<(), Error> {
     ::syslog::info!("timer_wait: starting");
     test_take_notifications()?;
     test_end_wait()?;
+    test_wake_wait()?;
     ::syslog::info!("timer_wait: passed");
     Ok(())
 }
