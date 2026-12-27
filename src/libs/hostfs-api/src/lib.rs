@@ -83,6 +83,7 @@ pub use self::{
     path::{
         HostResolvedPath,
         HOSTFS_MOUNT_PATH,
+        HOSTFS_NO_BASE,
     },
     read::{
         ReadRequest,

@@ -18,6 +18,10 @@ use crate::HOSTFS_ERR_INVALID;
 /// Guest mount point at which the host filesystem is exposed.
 pub const HOSTFS_MOUNT_PATH: &str = "/mnt";
 
+/// Base descriptor of a request path that is relative to the hostfs mount point, rather than to the
+/// directory of a remote descriptor, which is never negative.
+pub const HOSTFS_NO_BASE: i32 = -1;
+
 //==================================================================================================
 // Structures
 //==================================================================================================

@@ -29,7 +29,7 @@ fn long_link_round_trip() {
 #[cfg(feature = "std")]
 fn long_path_requests_round_trip() {
     let op_id: OperationId = OperationId::new(5);
-    let wire: &[u8] = b"\x05\x00\x00\x00\x08\x00dir/file";
+    let wire: &[u8] = b"\x05\x00\x00\x00\xff\xff\xff\xff\x08\x00dir/file";
     for bytes in [
         serialize_long_unlink_request(op_id, b"dir/file"),
         serialize_long_rmdir_request(op_id, b"dir/file"),
@@ -40,24 +40,71 @@ fn long_path_requests_round_trip() {
     }
 
     let unlink: LongUnlinkRequest = deserialize_long_unlink(wire).expect("unlink should decode");
-    assert_eq!((unlink.op_id, unlink.path.as_str()), (op_id, "dir/file"));
+    assert_eq!((unlink.op_id, unlink.base, unlink.path.as_str()), (op_id, -1, "dir/file"));
     let rmdir: LongRmdirRequest = deserialize_long_rmdir(wire).expect("rmdir should decode");
-    assert_eq!((rmdir.op_id, rmdir.path.as_str()), (op_id, "dir/file"));
+    assert_eq!((rmdir.op_id, rmdir.base, rmdir.path.as_str()), (op_id, -1, "dir/file"));
     let readlink: LongReadlinkRequest =
         deserialize_long_readlink(wire).expect("readlink should decode");
-    assert_eq!((readlink.op_id, readlink.path.as_str()), (op_id, "dir/file"));
+    assert_eq!((readlink.op_id, readlink.base, readlink.path.as_str()), (op_id, -1, "dir/file"));
     let lstat: LongLstatRequest = deserialize_long_lstat(wire).expect("lstat should decode");
-    assert_eq!((lstat.op_id, lstat.path.as_str()), (op_id, "dir/file"));
+    assert_eq!((lstat.op_id, lstat.base, lstat.path.as_str()), (op_id, -1, "dir/file"));
 }
 
 #[test]
 #[cfg(feature = "std")]
 fn long_path_request_rejects_malformed_bytes() {
     let header_size: usize = LSTAT_HEADER_SIZE;
-    let wire: &[u8] = b"\x05\x00\x00\x00\x03\x00abc";
+    let wire: &[u8] = b"\x05\x00\x00\x00\xff\xff\xff\xff\x03\x00abc";
     assert!(deserialize_long_path_request(&wire[..header_size - 1], header_size).is_none());
     assert!(deserialize_long_path_request(&wire[..wire.len() - 1], header_size).is_none());
-    assert!(deserialize_long_path_request(b"\x05\x00\x00\x00\x01\x00\xff", header_size).is_none());
+    let invalid: &[u8] = b"\x05\x00\x00\x00\xff\xff\xff\xff\x01\x00\xff";
+    assert!(deserialize_long_path_request(invalid, header_size).is_none());
+}
+
+/// Each path of a request keeps the base descriptor that it is relative to.
+#[test]
+#[cfg(feature = "std")]
+fn long_requests_carry_the_bases_of_their_paths() {
+    let op_id: OperationId = OperationId::new(3);
+    let (at_7, at_8): (RequestPath<'_>, RequestPath<'_>) =
+        (RequestPath::at(7, b"old"), RequestPath::at(8, b"new"));
+
+    let open = serialize_long_open_request(op_id, 1, 0o644, at_7)
+        .and_then(|b| deserialize_long_open(&b).map(|r| (r.base, r.flags, r.mode, r.path)));
+    assert_eq!(open, Some((7, 1, 0o644, "old".into())));
+    let mkdir = serialize_long_mkdir_request(op_id, 0o755, at_7)
+        .and_then(|b| deserialize_long_mkdir(&b).map(|r| (r.base, r.mode, r.path)));
+    assert_eq!(mkdir, Some((7, 0o755, "old".into())));
+    let unlink = serialize_long_unlink_request(op_id, at_7)
+        .and_then(|b| deserialize_long_unlink(&b).map(|r| (r.base, r.path)));
+    assert_eq!(unlink, Some((7, "old".into())));
+    let rename = serialize_long_rename_request(op_id, at_7, at_8).and_then(|b| {
+        deserialize_long_rename(&b).map(|r| (r.old_base, r.new_base, r.old_path, r.new_path))
+    });
+    assert_eq!(rename, Some((7, 8, "old".into(), "new".into())));
+    let link = serialize_long_link_request(op_id, 2, at_7, at_8).and_then(|b| {
+        deserialize_long_link(&b).map(|r| (r.old_base, r.new_base, r.flags, r.old_path, r.new_path))
+    });
+    assert_eq!(link, Some((7, 8, 2, "old".into(), "new".into())));
+    let symlink = serialize_long_symlink_request(op_id, b"target", at_8)
+        .and_then(|b| deserialize_long_symlink(&b).map(|r| (r.base, r.target, r.linkpath)));
+    assert_eq!(symlink, Some((8, "target".into(), "new".into())));
+    let chownat = serialize_long_chownat_request(op_id, 1, 2, 3, at_7).and_then(|b| {
+        deserialize_long_chownat(&b).map(|r| (r.base, r.owner, r.group, r.flags, r.path))
+    });
+    assert_eq!(chownat, Some((7, 1, 2, 3, "old".into())));
+    let times = [::sysapi::time::timespec {
+        tv_sec: 4,
+        tv_nsec: 5,
+    }; 2];
+    let update = serialize_long_update_times_request(op_id, 6, &times, at_7).and_then(|b| {
+        deserialize_long_update_times(&b).map(|r| (r.base, r.flags, r.times[1].tv_sec, r.path))
+    });
+    assert_eq!(update, Some((7, 6, 4, "old".into())));
+    let mode_path = serialize_long_mode_path_request(op_id, 0o700, 1, at_8).and_then(|b| {
+        deserialize_long_mode_path(&b).map(|r| (r.base(), r.mode(), r.flags(), r.path().into()))
+    });
+    assert_eq!(mode_path, Some((8, 0o700, 1, String::from("new"))));
 }
 
 #[test]

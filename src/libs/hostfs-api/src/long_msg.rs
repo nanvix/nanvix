@@ -17,18 +17,29 @@
 //!
 //! # Wire Format (little-endian)
 //!
-//! - **Open**: `[op_id:4][flags:4][path_len:2][path:N]`
-//! - **Unlink**: `[op_id:4][path_len:2][path:N]`
-//! - **Rmdir**: `[op_id:4][path_len:2][path:N]`
-//! - **Mkdir**: `[op_id:4][mode:4][path_len:2][path:N]`
-//! - **Rename**: `[op_id:4][old_path_len:2][new_path_len:2][old_path:N][new_path:M]`
-//! - **Link**: `[op_id:4][flags:4][old_path_len:2][new_path_len:2][old_path:N][new_path:M]`
-//! - **Symlink**: `[op_id:4][target_len:2][linkpath_len:2][target:N][linkpath:M]`
-//! - **Readlink**: `[op_id:4][path_len:2][path:N]`
-//! - **Lstat**: `[op_id:4][path_len:2][path:N]`
-//! - **ChownAt**: `[op_id:4][owner:4][group:4][flags:4][path_len:2][path:N]`
-//! - **Update times**: `[op_id:4][flags:4][times:32][path_len:2][path:N]`
-//! - **Mode/path**: `[op_id:4][mode:4][flags:4][path_len:2][path:N]`
+//! - **Open**: `[op_id:4][base:4][flags:4][mode:4][path_len:2][path:N]`
+//! - **Unlink**: `[op_id:4][base:4][path_len:2][path:N]`
+//! - **Rmdir**: `[op_id:4][base:4][path_len:2][path:N]`
+//! - **Mkdir**: `[op_id:4][base:4][mode:4][path_len:2][path:N]`
+//! - **Rename**: `[op_id:4][old_base:4][new_base:4][old_path_len:2][new_path_len:2][old_path:N]
+//!   [new_path:M]`
+//! - **Link**: `[op_id:4][old_base:4][new_base:4][flags:4][old_path_len:2][new_path_len:2]
+//!   [old_path:N][new_path:M]`
+//! - **Symlink**: `[op_id:4][base:4][target_len:2][linkpath_len:2][target:N][linkpath:M]`
+//! - **Readlink**: `[op_id:4][base:4][path_len:2][path:N]`
+//! - **Lstat**: `[op_id:4][base:4][path_len:2][path:N]`
+//! - **ChownAt**: `[op_id:4][base:4][owner:4][group:4][flags:4][path_len:2][path:N]`
+//! - **Update times**: `[op_id:4][base:4][flags:4][times:32][path_len:2][path:N]`
+//! - **Mode/path**: `[op_id:4][base:4][mode:4][flags:4][path_len:2][path:N]`
+//!
+//! # Base Descriptors
+//!
+//! Each path of a request follows its base: the remote descriptor of the directory that the path
+//! is relative to, as for the directory descriptor of an `*at()` call, or [`HOSTFS_NO_BASE`] for a
+//! path relative to the hostfs mount point. The target of a symbolic link is stored as it is, so
+//! the base of a symlink request is that of its `linkpath`. The inline single-message requests
+//! carry no base: their paths are relative to the hostfs mount point, and a request with a base
+//! uses this multi-part form.
 //!
 //! # Long Response Format
 //!
@@ -51,7 +62,10 @@ use core::mem;
 
 use ::sys::ipc::Message;
 
-use crate::OperationId;
+use crate::{
+    OperationId,
+    HOSTFS_NO_BASE,
+};
 
 //==================================================================================================
 // Constants
@@ -71,31 +85,35 @@ pub const fn is_valid_long_message_size(size: usize) -> bool {
     size > 0 && size <= MAX_LONG_MESSAGE_SIZE
 }
 
-/// Header size for long open: op_id(4) + flags(4) + mode(4) + path_len(2) = 14.
-pub const OPEN_HEADER_SIZE: usize = 14;
+/// Header size for long open: op_id(4) + base(4) + flags(4) + mode(4) + path_len(2) = 18.
+pub const OPEN_HEADER_SIZE: usize = 18;
 
-/// Header size for long unlink: op_id(4) + path_len(2) = 6
-pub const UNLINK_HEADER_SIZE: usize = 6;
+/// Header size for long unlink: op_id(4) + base(4) + path_len(2) = 10
+pub const UNLINK_HEADER_SIZE: usize = 10;
 
-/// Header size for long rmdir: op_id(4) + path_len(2) = 6
-pub const RMDIR_HEADER_SIZE: usize = 6;
+/// Header size for long rmdir: op_id(4) + base(4) + path_len(2) = 10
+pub const RMDIR_HEADER_SIZE: usize = 10;
 
-/// Header size for long mkdir: op_id(4) + mode(4) + path_len(2) = 10
-pub const MKDIR_HEADER_SIZE: usize = 10;
+/// Header size for long mkdir: op_id(4) + base(4) + mode(4) + path_len(2) = 14
+pub const MKDIR_HEADER_SIZE: usize = 14;
 
-/// Header size for long rename: op_id(4) + old_path_len(2) + new_path_len(2) = 8
-pub const RENAME_HEADER_SIZE: usize = 8;
+/// Header size for long rename: op_id(4) + old_base(4) + new_base(4) + old_path_len(2) +
+/// new_path_len(2) = 16
+pub const RENAME_HEADER_SIZE: usize = 16;
 
 /// Size of an operation identifier.
 const SIZE_OF_OPERATION_ID: usize = mem::size_of::<u32>();
+/// Size of the base descriptor of a path.
+const SIZE_OF_BASE: usize = mem::size_of::<i32>();
+/// Offset of the base descriptor of the first path of a request, which follows its operation
+/// identifier.
+const OFFSET_OF_BASE: usize = SIZE_OF_OPERATION_ID;
 /// Size of request flags.
 const SIZE_OF_FLAGS: usize = mem::size_of::<i32>();
 /// Size of a path length.
 const SIZE_OF_PATH_LEN: usize = mem::size_of::<u16>();
-/// Offset of the link operation identifier.
-const LINK_OFFSET_OF_OPERATION_ID: usize = 0;
-/// Offset of the link flags.
-const LINK_OFFSET_OF_FLAGS: usize = LINK_OFFSET_OF_OPERATION_ID + SIZE_OF_OPERATION_ID;
+/// Offset of the link flags, which follow the bases of both paths.
+const LINK_OFFSET_OF_FLAGS: usize = OFFSET_OF_BASE + 2 * SIZE_OF_BASE;
 /// Offset of the old path length.
 const LINK_OFFSET_OF_OLD_PATH_LEN: usize = LINK_OFFSET_OF_FLAGS + SIZE_OF_FLAGS;
 /// Offset of the new path length.
@@ -103,26 +121,26 @@ const LINK_OFFSET_OF_NEW_PATH_LEN: usize = LINK_OFFSET_OF_OLD_PATH_LEN + SIZE_OF
 /// Header size for long link.
 pub const LINK_HEADER_SIZE: usize = LINK_OFFSET_OF_NEW_PATH_LEN + SIZE_OF_PATH_LEN;
 
-/// Header size for long symlink: op_id(4) + target_len(2) + linkpath_len(2) = 8
-pub const SYMLINK_HEADER_SIZE: usize = 8;
+/// Header size for long symlink: op_id(4) + base(4) + target_len(2) + linkpath_len(2) = 12
+pub const SYMLINK_HEADER_SIZE: usize = 12;
 
-/// Header size for long readlink: op_id(4) + path_len(2) = 6
-pub const READLINK_HEADER_SIZE: usize = 6;
+/// Header size for long readlink: op_id(4) + base(4) + path_len(2) = 10
+pub const READLINK_HEADER_SIZE: usize = 10;
 
-/// Header size for long lstat: op_id(4) + path_len(2) = 6
-pub const LSTAT_HEADER_SIZE: usize = 6;
+/// Header size for long lstat: op_id(4) + base(4) + path_len(2) = 10
+pub const LSTAT_HEADER_SIZE: usize = 10;
 
-/// Header size for long chownat: op_id(4) + owner(4) + group(4) + flags(4) + path_len(2) = 18.
-pub const CHOWNAT_HEADER_SIZE: usize = 18;
+/// Header size for long chownat: op_id(4) + base(4) + owner(4) + group(4) + flags(4) +
+/// path_len(2) = 22.
+pub const CHOWNAT_HEADER_SIZE: usize = 22;
 
-/// Header size for long timestamp update: op_id(4) + flags(4) + times(32) + path_len(2) = 42.
-pub const UPDATE_TIMES_HEADER_SIZE: usize = 4 + 4 + 2 * ::sysapi::time::timespec::WIRE_SIZE + 2;
+/// Header size for long timestamp update: op_id(4) + base(4) + flags(4) + times(32) +
+/// path_len(2) = 46.
+pub const UPDATE_TIMES_HEADER_SIZE: usize = 4 + 4 + 4 + 2 * ::sysapi::time::timespec::WIRE_SIZE + 2;
 /// Size of a file mode.
 const SIZE_OF_MODE: usize = mem::size_of::<i32>();
-/// Offset of the mode/path operation identifier.
-const MODE_PATH_OFFSET_OF_OPERATION_ID: usize = 0;
-/// Offset of the file mode.
-const MODE_PATH_OFFSET_OF_MODE: usize = MODE_PATH_OFFSET_OF_OPERATION_ID + SIZE_OF_OPERATION_ID;
+/// Offset of the file mode, which follows the base.
+const MODE_PATH_OFFSET_OF_MODE: usize = OFFSET_OF_BASE + SIZE_OF_BASE;
 /// Offset of the mode/path flags.
 const MODE_PATH_OFFSET_OF_FLAGS: usize = MODE_PATH_OFFSET_OF_MODE + SIZE_OF_MODE;
 /// Offset of the mode/path length.
@@ -147,6 +165,49 @@ pub const READDIR_RESPONSE_HEADER_SIZE: usize = 15;
 /// and then the body chunk. Total framing overhead is 11 bytes, so the per-part chunk cap is
 /// `Message::PAYLOAD_SIZE - 11`.
 pub const LONG_RESPONSE_CHUNK_SIZE: usize = Message::PAYLOAD_SIZE - 11;
+
+//==================================================================================================
+// Request Paths
+//==================================================================================================
+
+/// A path of a long request, and the base descriptor that it is relative to.
+///
+/// A plain byte slice converts to a path relative to the hostfs mount point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestPath<'a> {
+    /// Remote descriptor of the directory that the path is relative to, or [`HOSTFS_NO_BASE`].
+    base: i32,
+    /// Bytes of the path.
+    path: &'a [u8],
+}
+
+impl<'a> RequestPath<'a> {
+    /// Returns `path`, relative to the directory that the remote descriptor `base` refers to, or to
+    /// the hostfs mount point if `base` is [`HOSTFS_NO_BASE`].
+    pub const fn at(base: i32, path: &'a [u8]) -> Self {
+        Self { base, path }
+    }
+}
+
+impl<'a> From<&'a [u8]> for RequestPath<'a> {
+    fn from(path: &'a [u8]) -> Self {
+        Self::at(HOSTFS_NO_BASE, path)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [u8; N]> for RequestPath<'a> {
+    fn from(path: &'a [u8; N]) -> Self {
+        Self::at(HOSTFS_NO_BASE, path)
+    }
+}
+
+/// Reads the base descriptor of path `index` of an assembled long request: `0` for its first path,
+/// and `1` for the new path of a rename or a link.
+#[cfg(feature = "std")]
+fn base_of(bytes: &[u8], index: usize) -> Option<i32> {
+    let start: usize = OFFSET_OF_BASE + index * SIZE_OF_BASE;
+    Some(i32::from_le_bytes(bytes.get(start..start + SIZE_OF_BASE)?.try_into().ok()?))
+}
 
 //==================================================================================================
 // Long-response Deserialization (no_std-friendly)
@@ -386,34 +447,38 @@ pub fn deserialize_long_readdir_response(bytes: &[u8]) -> Option<LongReaddirResp
 // Deserialization (hostfsd, std)
 //==================================================================================================
 
-/// Deserializes the operation identifier and path of a long request that carries only a path.
+/// Deserializes the operation identifier, base, and path of a long request that carries only a
+/// path.
 ///
-/// Wire format: `[op_id:4][path_len:2][path:N]`, where `header_size` is the size of the `op_id`
-/// and `path_len` fields. Returns `None` if `bytes` is shorter than the header plus the declared
-/// path, or if the path is not valid UTF-8.
+/// Wire format: `[op_id:4][base:4][path_len:2][path:N]`, where `header_size` is the size of the
+/// `op_id`, `base`, and `path_len` fields. Returns `None` if `bytes` is shorter than the header plus
+/// the declared path, or if the path is not valid UTF-8.
 #[cfg(feature = "std")]
 fn deserialize_long_path_request(
     bytes: &[u8],
     header_size: usize,
-) -> Option<(OperationId, std::string::String)> {
+) -> Option<(OperationId, i32, std::string::String)> {
     if bytes.len() < header_size {
         return None;
     }
     let op_id: OperationId =
         OperationId::new(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-    let path_len: usize = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let base: i32 = base_of(bytes, 0)?;
+    let path_len: usize = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
     if bytes.len() < header_size + path_len {
         return None;
     }
     let path: std::string::String =
         std::string::String::from_utf8(bytes[header_size..header_size + path_len].to_vec()).ok()?;
-    Some((op_id, path))
+    Some((op_id, base, path))
 }
 
 /// Result of deserializing a long OPEN request.
 #[cfg(feature = "std")]
 pub struct LongOpenRequest {
     pub op_id: OperationId,
+    /// Base descriptor of the path.
+    pub base: i32,
     pub flags: i32,
     pub mode: u32,
     pub path: std::string::String,
@@ -426,9 +491,10 @@ pub fn deserialize_long_open(bytes: &[u8]) -> Option<LongOpenRequest> {
         return None;
     }
     let op_id = OperationId::new(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-    let flags = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let mode = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let path_len = u16::from_le_bytes([bytes[12], bytes[13]]) as usize;
+    let base = base_of(bytes, 0)?;
+    let flags = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let mode = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let path_len = u16::from_le_bytes([bytes[16], bytes[17]]) as usize;
     if bytes.len() < OPEN_HEADER_SIZE + path_len {
         return None;
     }
@@ -438,6 +504,7 @@ pub fn deserialize_long_open(bytes: &[u8]) -> Option<LongOpenRequest> {
     .ok()?;
     Some(LongOpenRequest {
         op_id,
+        base,
         flags,
         mode,
         path,
@@ -448,36 +515,42 @@ pub fn deserialize_long_open(bytes: &[u8]) -> Option<LongOpenRequest> {
 #[cfg(feature = "std")]
 pub struct LongUnlinkRequest {
     pub op_id: OperationId,
+    /// Base descriptor of the path.
+    pub base: i32,
     pub path: std::string::String,
 }
 
 /// Deserializes a long UNLINK request from assembled bytes.
 #[cfg(feature = "std")]
 pub fn deserialize_long_unlink(bytes: &[u8]) -> Option<LongUnlinkRequest> {
-    let (op_id, path): (OperationId, std::string::String) =
+    let (op_id, base, path): (OperationId, i32, std::string::String) =
         deserialize_long_path_request(bytes, UNLINK_HEADER_SIZE)?;
-    Some(LongUnlinkRequest { op_id, path })
+    Some(LongUnlinkRequest { op_id, base, path })
 }
 
 /// Result of deserializing a long RMDIR request.
 #[cfg(feature = "std")]
 pub struct LongRmdirRequest {
     pub op_id: OperationId,
+    /// Base descriptor of the path.
+    pub base: i32,
     pub path: std::string::String,
 }
 
 /// Deserializes a long RMDIR request from assembled bytes.
 #[cfg(feature = "std")]
 pub fn deserialize_long_rmdir(bytes: &[u8]) -> Option<LongRmdirRequest> {
-    let (op_id, path): (OperationId, std::string::String) =
+    let (op_id, base, path): (OperationId, i32, std::string::String) =
         deserialize_long_path_request(bytes, RMDIR_HEADER_SIZE)?;
-    Some(LongRmdirRequest { op_id, path })
+    Some(LongRmdirRequest { op_id, base, path })
 }
 
 /// Result of deserializing a long MKDIR request.
 #[cfg(feature = "std")]
 pub struct LongMkdirRequest {
     pub op_id: OperationId,
+    /// Base descriptor of the path.
+    pub base: i32,
     pub mode: u32,
     pub path: std::string::String,
 }
@@ -489,8 +562,9 @@ pub fn deserialize_long_mkdir(bytes: &[u8]) -> Option<LongMkdirRequest> {
         return None;
     }
     let op_id = OperationId::new(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-    let mode = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let path_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let base = base_of(bytes, 0)?;
+    let mode = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let path_len = u16::from_le_bytes([bytes[12], bytes[13]]) as usize;
     if bytes.len() < MKDIR_HEADER_SIZE + path_len {
         return None;
     }
@@ -498,13 +572,22 @@ pub fn deserialize_long_mkdir(bytes: &[u8]) -> Option<LongMkdirRequest> {
         bytes[MKDIR_HEADER_SIZE..MKDIR_HEADER_SIZE + path_len].to_vec(),
     )
     .ok()?;
-    Some(LongMkdirRequest { op_id, mode, path })
+    Some(LongMkdirRequest {
+        op_id,
+        base,
+        mode,
+        path,
+    })
 }
 
 /// Result of deserializing a long RENAME request.
 #[cfg(feature = "std")]
 pub struct LongRenameRequest {
     pub op_id: OperationId,
+    /// Base descriptor of the old path.
+    pub old_base: i32,
+    /// Base descriptor of the new path.
+    pub new_base: i32,
     pub old_path: std::string::String,
     pub new_path: std::string::String,
 }
@@ -516,8 +599,10 @@ pub fn deserialize_long_rename(bytes: &[u8]) -> Option<LongRenameRequest> {
         return None;
     }
     let op_id = OperationId::new(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-    let old_path_len = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
-    let new_path_len = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    let old_base = base_of(bytes, 0)?;
+    let new_base = base_of(bytes, 1)?;
+    let old_path_len = u16::from_le_bytes([bytes[12], bytes[13]]) as usize;
+    let new_path_len = u16::from_le_bytes([bytes[14], bytes[15]]) as usize;
     if bytes.len() < RENAME_HEADER_SIZE + old_path_len + new_path_len {
         return None;
     }
@@ -529,6 +614,8 @@ pub fn deserialize_long_rename(bytes: &[u8]) -> Option<LongRenameRequest> {
         std::string::String::from_utf8(bytes[new_start..new_start + new_path_len].to_vec()).ok()?;
     Some(LongRenameRequest {
         op_id,
+        old_base,
+        new_base,
         old_path,
         new_path,
     })
@@ -538,6 +625,10 @@ pub fn deserialize_long_rename(bytes: &[u8]) -> Option<LongRenameRequest> {
 #[cfg(feature = "std")]
 pub struct LongLinkRequest {
     pub op_id: OperationId,
+    /// Base descriptor of the old path.
+    pub old_base: i32,
+    /// Base descriptor of the new path.
+    pub new_base: i32,
     pub flags: i32,
     pub old_path: std::string::String,
     pub new_path: std::string::String,
@@ -549,11 +640,10 @@ pub fn deserialize_long_link(bytes: &[u8]) -> Option<LongLinkRequest> {
     if bytes.len() < LINK_HEADER_SIZE {
         return None;
     }
-    let op_id = OperationId::new(u32::from_le_bytes(
-        bytes[LINK_OFFSET_OF_OPERATION_ID..LINK_OFFSET_OF_FLAGS]
-            .try_into()
-            .ok()?,
-    ));
+    let op_id =
+        OperationId::new(u32::from_le_bytes(bytes[..SIZE_OF_OPERATION_ID].try_into().ok()?));
+    let old_base = base_of(bytes, 0)?;
+    let new_base = base_of(bytes, 1)?;
     let flags = i32::from_le_bytes(
         bytes[LINK_OFFSET_OF_FLAGS..LINK_OFFSET_OF_OLD_PATH_LEN]
             .try_into()
@@ -580,6 +670,8 @@ pub fn deserialize_long_link(bytes: &[u8]) -> Option<LongLinkRequest> {
         std::string::String::from_utf8(bytes[new_start..new_start + new_path_len].to_vec()).ok()?;
     Some(LongLinkRequest {
         op_id,
+        old_base,
+        new_base,
         flags,
         old_path,
         new_path,
@@ -594,6 +686,8 @@ pub fn deserialize_long_link(bytes: &[u8]) -> Option<LongLinkRequest> {
 #[cfg(feature = "std")]
 pub struct LongSymlinkRequest {
     pub op_id: OperationId,
+    /// Base descriptor of the link path.
+    pub base: i32,
     pub target: std::string::String,
     pub linkpath: std::string::String,
 }
@@ -605,8 +699,9 @@ pub fn deserialize_long_symlink(bytes: &[u8]) -> Option<LongSymlinkRequest> {
         return None;
     }
     let op_id = OperationId::new(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-    let target_len = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
-    let linkpath_len = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    let base = base_of(bytes, 0)?;
+    let target_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let linkpath_len = u16::from_le_bytes([bytes[10], bytes[11]]) as usize;
     if bytes.len() < SYMLINK_HEADER_SIZE + target_len + linkpath_len {
         return None;
     }
@@ -621,6 +716,7 @@ pub fn deserialize_long_symlink(bytes: &[u8]) -> Option<LongSymlinkRequest> {
     .ok()?;
     Some(LongSymlinkRequest {
         op_id,
+        base,
         target,
         linkpath,
     })
@@ -630,36 +726,42 @@ pub fn deserialize_long_symlink(bytes: &[u8]) -> Option<LongSymlinkRequest> {
 #[cfg(feature = "std")]
 pub struct LongReadlinkRequest {
     pub op_id: OperationId,
+    /// Base descriptor of the path.
+    pub base: i32,
     pub path: std::string::String,
 }
 
 /// Deserializes a long READLINK request from assembled bytes.
 #[cfg(feature = "std")]
 pub fn deserialize_long_readlink(bytes: &[u8]) -> Option<LongReadlinkRequest> {
-    let (op_id, path): (OperationId, std::string::String) =
+    let (op_id, base, path): (OperationId, i32, std::string::String) =
         deserialize_long_path_request(bytes, READLINK_HEADER_SIZE)?;
-    Some(LongReadlinkRequest { op_id, path })
+    Some(LongReadlinkRequest { op_id, base, path })
 }
 
 /// Result of deserializing a long LSTAT request.
 #[cfg(feature = "std")]
 pub struct LongLstatRequest {
     pub op_id: OperationId,
+    /// Base descriptor of the path.
+    pub base: i32,
     pub path: std::string::String,
 }
 
 /// Deserializes a long LSTAT request from assembled bytes.
 #[cfg(feature = "std")]
 pub fn deserialize_long_lstat(bytes: &[u8]) -> Option<LongLstatRequest> {
-    let (op_id, path): (OperationId, std::string::String) =
+    let (op_id, base, path): (OperationId, i32, std::string::String) =
         deserialize_long_path_request(bytes, LSTAT_HEADER_SIZE)?;
-    Some(LongLstatRequest { op_id, path })
+    Some(LongLstatRequest { op_id, base, path })
 }
 
 /// Result of deserializing a long CHOWNAT request.
 #[cfg(feature = "std")]
 pub struct LongChownAtRequest {
     pub op_id: OperationId,
+    /// Base descriptor of the path.
+    pub base: i32,
     pub owner: u32,
     pub group: u32,
     pub flags: i32,
@@ -673,10 +775,11 @@ pub fn deserialize_long_chownat(bytes: &[u8]) -> Option<LongChownAtRequest> {
         return None;
     }
     let op_id = OperationId::new(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-    let owner = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let group = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    let flags = i32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-    let path_len = u16::from_le_bytes([bytes[16], bytes[17]]) as usize;
+    let base = base_of(bytes, 0)?;
+    let owner = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let group = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let flags = i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let path_len = u16::from_le_bytes([bytes[20], bytes[21]]) as usize;
     if bytes.len() < CHOWNAT_HEADER_SIZE + path_len {
         return None;
     }
@@ -686,6 +789,7 @@ pub fn deserialize_long_chownat(bytes: &[u8]) -> Option<LongChownAtRequest> {
     .ok()?;
     Some(LongChownAtRequest {
         op_id,
+        base,
         owner,
         group,
         flags,
@@ -697,6 +801,8 @@ pub fn deserialize_long_chownat(bytes: &[u8]) -> Option<LongChownAtRequest> {
 #[cfg(feature = "std")]
 pub struct LongUpdateTimesRequest {
     pub op_id: OperationId,
+    /// Base descriptor of the path.
+    pub base: i32,
     pub flags: i32,
     pub times: [::sysapi::time::timespec; 2],
     pub path: std::string::String,
@@ -711,8 +817,9 @@ pub fn deserialize_long_update_times(bytes: &[u8]) -> Option<LongUpdateTimesRequ
         return None;
     }
     let op_id = OperationId::new(u32::from_le_bytes(bytes[0..4].try_into().ok()?));
-    let flags = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    let times_start: usize = 8;
+    let base = base_of(bytes, 0)?;
+    let flags = i32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let times_start: usize = 12;
     let times = [
         timespec::try_from_bytes(&bytes[times_start..times_start + timespec::WIRE_SIZE]).ok()?,
         timespec::try_from_bytes(
@@ -728,6 +835,7 @@ pub fn deserialize_long_update_times(bytes: &[u8]) -> Option<LongUpdateTimesRequ
     let path = std::string::String::from_utf8(bytes.get(path_start..path_end)?.to_vec()).ok()?;
     Some(LongUpdateTimesRequest {
         op_id,
+        base,
         flags,
         times,
         path,
@@ -738,6 +846,7 @@ pub fn deserialize_long_update_times(bytes: &[u8]) -> Option<LongUpdateTimesRequ
 #[cfg(feature = "std")]
 pub struct LongModePathRequest {
     op_id: OperationId,
+    base: i32,
     mode: i32,
     flags: i32,
     path: std::string::String,
@@ -748,6 +857,11 @@ impl LongModePathRequest {
     /// Returns the operation identifier.
     pub const fn op_id(&self) -> OperationId {
         self.op_id
+    }
+
+    /// Returns the base descriptor of the path.
+    pub const fn base(&self) -> i32 {
+        self.base
     }
 
     /// Returns the requested file mode.
@@ -772,11 +886,9 @@ pub fn deserialize_long_mode_path(bytes: &[u8]) -> Option<LongModePathRequest> {
     if bytes.len() < MODE_PATH_HEADER_SIZE {
         return None;
     }
-    let op_id = OperationId::new(u32::from_le_bytes(
-        bytes[MODE_PATH_OFFSET_OF_OPERATION_ID..MODE_PATH_OFFSET_OF_MODE]
-            .try_into()
-            .ok()?,
-    ));
+    let op_id =
+        OperationId::new(u32::from_le_bytes(bytes[..SIZE_OF_OPERATION_ID].try_into().ok()?));
+    let base = base_of(bytes, 0)?;
     let mode = i32::from_le_bytes(
         bytes[MODE_PATH_OFFSET_OF_MODE..MODE_PATH_OFFSET_OF_FLAGS]
             .try_into()
@@ -800,6 +912,7 @@ pub fn deserialize_long_mode_path(bytes: &[u8]) -> Option<LongModePathRequest> {
         std::string::String::from_utf8(bytes[MODE_PATH_HEADER_SIZE..path_end].to_vec()).ok()?;
     Some(LongModePathRequest {
         op_id,
+        base,
         mode,
         flags,
         path,
@@ -812,16 +925,19 @@ pub fn deserialize_long_mode_path(bytes: &[u8]) -> Option<LongModePathRequest> {
 
 /// Serializes the body of a long request that carries only a path.
 ///
-/// Wire format: `[op_id:4][path_len:2][path:N]`, where `header_size` is the size of the `op_id`
-/// and `path_len` fields. Returns `None` if `path` is longer than [`MAX_PATH_LEN`].
+/// Wire format: `[op_id:4][base:4][path_len:2][path:N]`, where `header_size` is the size of the
+/// `op_id`, `base`, and `path_len` fields. Returns `None` if `path` is longer than
+/// [`MAX_PATH_LEN`].
 fn serialize_long_path_request(
     op_id: OperationId,
-    path: &[u8],
+    path: RequestPath<'_>,
     header_size: usize,
 ) -> Option<Vec<u8>> {
+    let RequestPath { base, path }: RequestPath<'_> = path;
     let path_len: u16 = u16::try_from(path.len()).ok()?;
     let mut buf: Vec<u8> = Vec::with_capacity(header_size + path.len());
     buf.extend_from_slice(&op_id.to_le_bytes());
+    buf.extend_from_slice(&base.to_le_bytes());
     buf.extend_from_slice(&path_len.to_le_bytes());
     buf.extend_from_slice(path);
     Some(buf)
@@ -829,17 +945,19 @@ fn serialize_long_path_request(
 
 /// Serializes the body of a long OPEN request.
 ///
-/// Wire format: `[op_id:4][flags:4][mode:4][path_len:2][path:N]`. Returns `None` if `path`
-/// is longer than [`MAX_PATH_LEN`].
-pub fn serialize_long_open_request(
+/// Wire format: `[op_id:4][base:4][flags:4][mode:4][path_len:2][path:N]`. Returns `None` if
+/// `path` is longer than [`MAX_PATH_LEN`].
+pub fn serialize_long_open_request<'a>(
     op_id: OperationId,
     flags: i32,
     mode: u32,
-    path: &[u8],
+    path: impl Into<RequestPath<'a>>,
 ) -> Option<Vec<u8>> {
+    let RequestPath { base, path }: RequestPath<'a> = path.into();
     let path_len: u16 = u16::try_from(path.len()).ok()?;
     let mut buf: Vec<u8> = Vec::with_capacity(OPEN_HEADER_SIZE + path.len());
     buf.extend_from_slice(&op_id.to_le_bytes());
+    buf.extend_from_slice(&base.to_le_bytes());
     buf.extend_from_slice(&flags.to_le_bytes());
     buf.extend_from_slice(&mode.to_le_bytes());
     buf.extend_from_slice(&path_len.to_le_bytes());
@@ -849,28 +967,40 @@ pub fn serialize_long_open_request(
 
 /// Serializes the body of a long UNLINK request.
 ///
-/// Wire format: `[op_id:4][path_len:2][path:N]`. Returns `None` if `path` is
+/// Wire format: `[op_id:4][base:4][path_len:2][path:N]`. Returns `None` if `path` is
 /// longer than [`MAX_PATH_LEN`].
-pub fn serialize_long_unlink_request(op_id: OperationId, path: &[u8]) -> Option<Vec<u8>> {
-    serialize_long_path_request(op_id, path, UNLINK_HEADER_SIZE)
+pub fn serialize_long_unlink_request<'a>(
+    op_id: OperationId,
+    path: impl Into<RequestPath<'a>>,
+) -> Option<Vec<u8>> {
+    serialize_long_path_request(op_id, path.into(), UNLINK_HEADER_SIZE)
 }
 
 /// Serializes the body of a long RMDIR request.
 ///
-/// Wire format: `[op_id:4][path_len:2][path:N]`. Returns `None` if `path` is
+/// Wire format: `[op_id:4][base:4][path_len:2][path:N]`. Returns `None` if `path` is
 /// longer than [`MAX_PATH_LEN`].
-pub fn serialize_long_rmdir_request(op_id: OperationId, path: &[u8]) -> Option<Vec<u8>> {
-    serialize_long_path_request(op_id, path, RMDIR_HEADER_SIZE)
+pub fn serialize_long_rmdir_request<'a>(
+    op_id: OperationId,
+    path: impl Into<RequestPath<'a>>,
+) -> Option<Vec<u8>> {
+    serialize_long_path_request(op_id, path.into(), RMDIR_HEADER_SIZE)
 }
 
 /// Serializes the body of a long MKDIR request.
 ///
-/// Wire format: `[op_id:4][mode:4][path_len:2][path:N]`. Returns `None` if `path`
+/// Wire format: `[op_id:4][base:4][mode:4][path_len:2][path:N]`. Returns `None` if `path`
 /// is longer than [`MAX_PATH_LEN`].
-pub fn serialize_long_mkdir_request(op_id: OperationId, mode: u32, path: &[u8]) -> Option<Vec<u8>> {
+pub fn serialize_long_mkdir_request<'a>(
+    op_id: OperationId,
+    mode: u32,
+    path: impl Into<RequestPath<'a>>,
+) -> Option<Vec<u8>> {
+    let RequestPath { base, path }: RequestPath<'a> = path.into();
     let path_len: u16 = u16::try_from(path.len()).ok()?;
     let mut buf: Vec<u8> = Vec::with_capacity(MKDIR_HEADER_SIZE + path.len());
     buf.extend_from_slice(&op_id.to_le_bytes());
+    buf.extend_from_slice(&base.to_le_bytes());
     buf.extend_from_slice(&mode.to_le_bytes());
     buf.extend_from_slice(&path_len.to_le_bytes());
     buf.extend_from_slice(path);
@@ -879,17 +1009,28 @@ pub fn serialize_long_mkdir_request(op_id: OperationId, mode: u32, path: &[u8]) 
 
 /// Serializes the body of a long RENAME request.
 ///
-/// Wire format: `[op_id:4][old_path_len:2][new_path_len:2][old_path:N][new_path:M]`.
+/// Wire format:
+/// `[op_id:4][old_base:4][new_base:4][old_path_len:2][new_path_len:2][old_path:N][new_path:M]`.
 /// Returns `None` if either path is longer than [`MAX_PATH_LEN`].
-pub fn serialize_long_rename_request(
+pub fn serialize_long_rename_request<'a, 'b>(
     op_id: OperationId,
-    old_path: &[u8],
-    new_path: &[u8],
+    old_path: impl Into<RequestPath<'a>>,
+    new_path: impl Into<RequestPath<'b>>,
 ) -> Option<Vec<u8>> {
+    let RequestPath {
+        base: old_base,
+        path: old_path,
+    }: RequestPath<'a> = old_path.into();
+    let RequestPath {
+        base: new_base,
+        path: new_path,
+    }: RequestPath<'b> = new_path.into();
     let old_path_len: u16 = u16::try_from(old_path.len()).ok()?;
     let new_path_len: u16 = u16::try_from(new_path.len()).ok()?;
     let mut buf: Vec<u8> = Vec::with_capacity(RENAME_HEADER_SIZE + old_path.len() + new_path.len());
     buf.extend_from_slice(&op_id.to_le_bytes());
+    buf.extend_from_slice(&old_base.to_le_bytes());
+    buf.extend_from_slice(&new_base.to_le_bytes());
     buf.extend_from_slice(&old_path_len.to_le_bytes());
     buf.extend_from_slice(&new_path_len.to_le_bytes());
     buf.extend_from_slice(old_path);
@@ -899,18 +1040,28 @@ pub fn serialize_long_rename_request(
 
 /// Serializes the body of a long LINK request.
 ///
-/// Wire format: `[op_id:4][flags:4][old_path_len:2][new_path_len:2][old_path:N][new_path:M]`.
-/// Returns `None` if either path is longer than [`MAX_PATH_LEN`].
-pub fn serialize_long_link_request(
+/// Wire format: `[op_id:4][old_base:4][new_base:4][flags:4][old_path_len:2][new_path_len:2]
+/// [old_path:N][new_path:M]`. Returns `None` if either path is longer than [`MAX_PATH_LEN`].
+pub fn serialize_long_link_request<'a, 'b>(
     op_id: OperationId,
     flags: i32,
-    old_path: &[u8],
-    new_path: &[u8],
+    old_path: impl Into<RequestPath<'a>>,
+    new_path: impl Into<RequestPath<'b>>,
 ) -> Option<Vec<u8>> {
+    let RequestPath {
+        base: old_base,
+        path: old_path,
+    }: RequestPath<'a> = old_path.into();
+    let RequestPath {
+        base: new_base,
+        path: new_path,
+    }: RequestPath<'b> = new_path.into();
     let old_path_len: u16 = u16::try_from(old_path.len()).ok()?;
     let new_path_len: u16 = u16::try_from(new_path.len()).ok()?;
     let mut buf: Vec<u8> = Vec::with_capacity(LINK_HEADER_SIZE + old_path.len() + new_path.len());
     buf.extend_from_slice(&op_id.to_le_bytes());
+    buf.extend_from_slice(&old_base.to_le_bytes());
+    buf.extend_from_slice(&new_base.to_le_bytes());
     buf.extend_from_slice(&flags.to_le_bytes());
     buf.extend_from_slice(&old_path_len.to_le_bytes());
     buf.extend_from_slice(&new_path_len.to_le_bytes());
@@ -921,17 +1072,22 @@ pub fn serialize_long_link_request(
 
 /// Serializes the body of a long SYMLINK request.
 ///
-/// Wire format: `[op_id:4][target_len:2][linkpath_len:2][target:N][linkpath:M]`.
-/// Returns `None` if either string is longer than [`MAX_PATH_LEN`].
-pub fn serialize_long_symlink_request(
+/// Wire format: `[op_id:4][base:4][target_len:2][linkpath_len:2][target:N][linkpath:M]`, where
+/// `base` is that of `linkpath`. Returns `None` if either string is longer than [`MAX_PATH_LEN`].
+pub fn serialize_long_symlink_request<'a>(
     op_id: OperationId,
     target: &[u8],
-    linkpath: &[u8],
+    linkpath: impl Into<RequestPath<'a>>,
 ) -> Option<Vec<u8>> {
+    let RequestPath {
+        base,
+        path: linkpath,
+    }: RequestPath<'a> = linkpath.into();
     let target_len: u16 = u16::try_from(target.len()).ok()?;
     let link_len: u16 = u16::try_from(linkpath.len()).ok()?;
     let mut buf: Vec<u8> = Vec::with_capacity(SYMLINK_HEADER_SIZE + target.len() + linkpath.len());
     buf.extend_from_slice(&op_id.to_le_bytes());
+    buf.extend_from_slice(&base.to_le_bytes());
     buf.extend_from_slice(&target_len.to_le_bytes());
     buf.extend_from_slice(&link_len.to_le_bytes());
     buf.extend_from_slice(target);
@@ -941,33 +1097,41 @@ pub fn serialize_long_symlink_request(
 
 /// Serializes the body of a long READLINK request.
 ///
-/// Wire format: `[op_id:4][path_len:2][path:N]`. Returns `None` if `path` is
+/// Wire format: `[op_id:4][base:4][path_len:2][path:N]`. Returns `None` if `path` is
 /// longer than [`MAX_PATH_LEN`].
-pub fn serialize_long_readlink_request(op_id: OperationId, path: &[u8]) -> Option<Vec<u8>> {
-    serialize_long_path_request(op_id, path, READLINK_HEADER_SIZE)
+pub fn serialize_long_readlink_request<'a>(
+    op_id: OperationId,
+    path: impl Into<RequestPath<'a>>,
+) -> Option<Vec<u8>> {
+    serialize_long_path_request(op_id, path.into(), READLINK_HEADER_SIZE)
 }
 
 /// Serializes the body of a long LSTAT request.
 ///
-/// Wire format: `[op_id:4][path_len:2][path:N]`. Returns `None` if `path` is
+/// Wire format: `[op_id:4][base:4][path_len:2][path:N]`. Returns `None` if `path` is
 /// longer than [`MAX_PATH_LEN`].
-pub fn serialize_long_lstat_request(op_id: OperationId, path: &[u8]) -> Option<Vec<u8>> {
-    serialize_long_path_request(op_id, path, LSTAT_HEADER_SIZE)
+pub fn serialize_long_lstat_request<'a>(
+    op_id: OperationId,
+    path: impl Into<RequestPath<'a>>,
+) -> Option<Vec<u8>> {
+    serialize_long_path_request(op_id, path.into(), LSTAT_HEADER_SIZE)
 }
 
 /// Serializes the body of a long CHOWNAT request.
 ///
-/// Wire format: `[op_id:4][owner:4][group:4][flags:4][path_len:2][path:N]`.
-pub fn serialize_long_chownat_request(
+/// Wire format: `[op_id:4][base:4][owner:4][group:4][flags:4][path_len:2][path:N]`.
+pub fn serialize_long_chownat_request<'a>(
     op_id: OperationId,
     owner: u32,
     group: u32,
     flags: i32,
-    path: &[u8],
+    path: impl Into<RequestPath<'a>>,
 ) -> Option<Vec<u8>> {
+    let RequestPath { base, path }: RequestPath<'a> = path.into();
     let path_len: u16 = u16::try_from(path.len()).ok()?;
     let mut buf: Vec<u8> = Vec::with_capacity(CHOWNAT_HEADER_SIZE + path.len());
     buf.extend_from_slice(&op_id.to_le_bytes());
+    buf.extend_from_slice(&base.to_le_bytes());
     buf.extend_from_slice(&owner.to_le_bytes());
     buf.extend_from_slice(&group.to_le_bytes());
     buf.extend_from_slice(&flags.to_le_bytes());
@@ -977,15 +1141,19 @@ pub fn serialize_long_chownat_request(
 }
 
 /// Serializes a long path-based timestamp update request.
-pub fn serialize_long_update_times_request(
+///
+/// Wire format: `[op_id:4][base:4][flags:4][times:32][path_len:2][path:N]`.
+pub fn serialize_long_update_times_request<'a>(
     op_id: OperationId,
     flags: i32,
     times: &[::sysapi::time::timespec; 2],
-    path: &[u8],
+    path: impl Into<RequestPath<'a>>,
 ) -> Option<Vec<u8>> {
+    let RequestPath { base, path }: RequestPath<'a> = path.into();
     let path_len: u16 = u16::try_from(path.len()).ok()?;
     let mut buf: Vec<u8> = Vec::with_capacity(UPDATE_TIMES_HEADER_SIZE + path.len());
     buf.extend_from_slice(&op_id.to_le_bytes());
+    buf.extend_from_slice(&base.to_le_bytes());
     buf.extend_from_slice(&flags.to_le_bytes());
     buf.extend_from_slice(&times[0].to_bytes());
     buf.extend_from_slice(&times[1].to_bytes());
@@ -995,15 +1163,19 @@ pub fn serialize_long_update_times_request(
 }
 
 /// Serializes a long mode/path request.
-pub fn serialize_long_mode_path_request(
+///
+/// Wire format: `[op_id:4][base:4][mode:4][flags:4][path_len:2][path:N]`.
+pub fn serialize_long_mode_path_request<'a>(
     op_id: OperationId,
     mode: i32,
     flags: i32,
-    path: &[u8],
+    path: impl Into<RequestPath<'a>>,
 ) -> Option<Vec<u8>> {
+    let RequestPath { base, path }: RequestPath<'a> = path.into();
     let path_len: u16 = u16::try_from(path.len()).ok()?;
     let mut buf: Vec<u8> = Vec::with_capacity(MODE_PATH_HEADER_SIZE + path.len());
     buf.extend_from_slice(&op_id.to_le_bytes());
+    buf.extend_from_slice(&base.to_le_bytes());
     buf.extend_from_slice(&mode.to_le_bytes());
     buf.extend_from_slice(&flags.to_le_bytes());
     buf.extend_from_slice(&path_len.to_le_bytes());

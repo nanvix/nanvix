@@ -822,8 +822,12 @@ impl HostFsHandler {
         req: long_msg::LongOpenRequest,
         response: &mut [u8; Message::PAYLOAD_SIZE],
     ) {
-        let Some(path) = check_path(req.path, SystemCallMessageKind::HostFsOpenResponse, response)
-        else {
+        let Some(path) = self.check_anchored_path(
+            req.base,
+            req.path,
+            SystemCallMessageKind::HostFsOpenResponse,
+            response,
+        ) else {
             return;
         };
 
@@ -978,15 +982,49 @@ impl HostFsHandler {
             .collect()
     }
 
+    /// Returns `path` as a path from the hostfs mount point: as it is with [`HOSTFS_NO_BASE`]. A path
+    /// relative to the directory of a descriptor fails with [`HOSTFS_ERR_NOT_SUPPORTED`], as vfsd
+    /// sends none.
+    fn anchor(&self, base: i32, path: HostResolvedPath) -> Result<HostResolvedPath, i32> {
+        if base == HOSTFS_NO_BASE {
+            return Ok(path);
+        }
+        Err(HOSTFS_ERR_NOT_SUPPORTED)
+    }
+
+    /// Checks a path decoded from a long request, as [`check_path`] does, and anchors it at its
+    /// base (see [`Self::anchor`]), or answers the request with the failure.
+    fn check_anchored_path(
+        &self,
+        base: i32,
+        path: String,
+        response_kind: SystemCallMessageKind,
+        response: &mut [u8; Message::PAYLOAD_SIZE],
+    ) -> Option<HostResolvedPath> {
+        let path: HostResolvedPath = check_path(path, response_kind, response)?;
+        match self.anchor(base, path) {
+            Ok(path) => Some(path),
+            Err(status) => {
+                log::debug!("hostfsd: cannot anchor a path at descriptor {base} (status={status})");
+                set_kind(response, response_kind as u16);
+                set_payload_data(response, &status.to_le_bytes());
+                None
+            },
+        }
+    }
+
     /// Handles a fully assembled long RENAME request.
     fn handle_long_rename(
         &mut self,
         req: long_msg::LongRenameRequest,
         response: &mut [u8; Message::PAYLOAD_SIZE],
     ) {
-        let Some(old_relative) =
-            check_path(req.old_path, SystemCallMessageKind::HostFsRenameResponse, response)
-        else {
+        let Some(old_relative) = self.check_anchored_path(
+            req.old_base,
+            req.old_path,
+            SystemCallMessageKind::HostFsRenameResponse,
+            response,
+        ) else {
             return;
         };
         let mut from: Lookup<'_> = match self.namespace.lookup(&old_relative, Final::FollowOrLink) {
@@ -997,9 +1035,12 @@ impl HostFsHandler {
                 return;
             },
         };
-        let Some(new_relative) =
-            check_path(req.new_path, SystemCallMessageKind::HostFsRenameResponse, response)
-        else {
+        let Some(new_relative) = self.check_anchored_path(
+            req.new_base,
+            req.new_path,
+            SystemCallMessageKind::HostFsRenameResponse,
+            response,
+        ) else {
             return;
         };
 
@@ -1040,14 +1081,20 @@ impl HostFsHandler {
             return;
         }
 
-        let Some(old_relative) =
-            check_path(req.old_path, SystemCallMessageKind::HostFsLinkResponse, response)
-        else {
+        let Some(old_relative) = self.check_anchored_path(
+            req.old_base,
+            req.old_path,
+            SystemCallMessageKind::HostFsLinkResponse,
+            response,
+        ) else {
             return;
         };
-        let Some(new_relative) =
-            check_path(req.new_path, SystemCallMessageKind::HostFsLinkResponse, response)
-        else {
+        let Some(new_relative) = self.check_anchored_path(
+            req.new_base,
+            req.new_path,
+            SystemCallMessageKind::HostFsLinkResponse,
+            response,
+        ) else {
             return;
         };
 
@@ -1083,9 +1130,12 @@ impl HostFsHandler {
         req: long_msg::LongUnlinkRequest,
         response: &mut [u8; Message::PAYLOAD_SIZE],
     ) {
-        let Some(path) =
-            check_path(req.path, SystemCallMessageKind::HostFsUnlinkResponse, response)
-        else {
+        let Some(path) = self.check_anchored_path(
+            req.base,
+            req.path,
+            SystemCallMessageKind::HostFsUnlinkResponse,
+            response,
+        ) else {
             return;
         };
 
@@ -1112,8 +1162,12 @@ impl HostFsHandler {
         req: long_msg::LongMkdirRequest,
         response: &mut [u8; Message::PAYLOAD_SIZE],
     ) {
-        let Some(path) = check_path(req.path, SystemCallMessageKind::HostFsMkdirResponse, response)
-        else {
+        let Some(path) = self.check_anchored_path(
+            req.base,
+            req.path,
+            SystemCallMessageKind::HostFsMkdirResponse,
+            response,
+        ) else {
             return;
         };
 
@@ -1147,8 +1201,12 @@ impl HostFsHandler {
         req: long_msg::LongRmdirRequest,
         response: &mut [u8; Message::PAYLOAD_SIZE],
     ) {
-        let Some(path) = check_path(req.path, SystemCallMessageKind::HostFsRmdirResponse, response)
-        else {
+        let Some(path) = self.check_anchored_path(
+            req.base,
+            req.path,
+            SystemCallMessageKind::HostFsRmdirResponse,
+            response,
+        ) else {
             return;
         };
 
@@ -1193,9 +1251,12 @@ impl HostFsHandler {
             return;
         }
 
-        let Some(path) =
-            check_path(req.linkpath, SystemCallMessageKind::HostFsSymlinkResponse, response)
-        else {
+        let Some(path) = self.check_anchored_path(
+            req.base,
+            req.linkpath,
+            SystemCallMessageKind::HostFsSymlinkResponse,
+            response,
+        ) else {
             return;
         };
 
@@ -1224,9 +1285,12 @@ impl HostFsHandler {
         req: long_msg::LongReadlinkRequest,
         response: &mut [u8; Message::PAYLOAD_SIZE],
     ) {
-        let Some(path) =
-            check_path(req.path, SystemCallMessageKind::HostFsReadlinkResponse, response)
-        else {
+        let Some(path) = self.check_anchored_path(
+            req.base,
+            req.path,
+            SystemCallMessageKind::HostFsReadlinkResponse,
+            response,
+        ) else {
             return;
         };
         self.do_readlink(req.op_id, &path, response);
@@ -1238,8 +1302,12 @@ impl HostFsHandler {
         req: long_msg::LongLstatRequest,
         response: &mut [u8; Message::PAYLOAD_SIZE],
     ) {
-        let Some(path) = check_path(req.path, SystemCallMessageKind::HostFsLstatResponse, response)
-        else {
+        let Some(path) = self.check_anchored_path(
+            req.base,
+            req.path,
+            SystemCallMessageKind::HostFsLstatResponse,
+            response,
+        ) else {
             return;
         };
         self.do_lstat(req.op_id, &path, response);
@@ -1255,9 +1323,12 @@ impl HostFsHandler {
         req: long_msg::LongLstatRequest,
         response: &mut [u8; Message::PAYLOAD_SIZE],
     ) {
-        let Some(path) =
-            check_path(req.path, SystemCallMessageKind::HostFsPathStatResponse, response)
-        else {
+        let Some(path) = self.check_anchored_path(
+            req.base,
+            req.path,
+            SystemCallMessageKind::HostFsPathStatResponse,
+            response,
+        ) else {
             return;
         };
         self.do_pathstat(req.op_id, &path, response);
@@ -1276,8 +1347,12 @@ impl HostFsHandler {
             return;
         }
 
-        let Some(path) = check_path(req.path, SystemCallMessageKind::HostFsChownResponse, response)
-        else {
+        let Some(path) = self.check_anchored_path(
+            req.base,
+            req.path,
+            SystemCallMessageKind::HostFsChownResponse,
+            response,
+        ) else {
             return;
         };
 
@@ -1319,9 +1394,12 @@ impl HostFsHandler {
             set_payload_data(response, &HOSTFS_ERR_INVALID.to_le_bytes());
             return;
         }
-        let Some(path) =
-            check_path(req.path, SystemCallMessageKind::HostFsUpdateTimesAtResponse, response)
-        else {
+        let Some(path) = self.check_anchored_path(
+            req.base,
+            req.path,
+            SystemCallMessageKind::HostFsUpdateTimesAtResponse,
+            response,
+        ) else {
             return;
         };
 
@@ -1367,9 +1445,12 @@ impl HostFsHandler {
         }
 
         let no_follow: bool = flags == AT_SYMLINK_NOFOLLOW;
-        let Some(path) =
-            check_path(req.path().to_owned(), SystemCallMessageKind::HostFsChmodResponse, response)
-        else {
+        let Some(path) = self.check_anchored_path(
+            req.base(),
+            req.path().to_owned(),
+            SystemCallMessageKind::HostFsChmodResponse,
+            response,
+        ) else {
             return;
         };
 
@@ -1498,7 +1579,8 @@ impl HostFsHandler {
         }
 
         let no_follow: bool = flags & AT_SYMLINK_NOFOLLOW != 0;
-        let Some(path) = check_path(
+        let Some(path) = self.check_anchored_path(
+            req.base(),
             req.path().to_owned(),
             SystemCallMessageKind::HostFsAccessResponse,
             response,
@@ -2358,9 +2440,12 @@ impl HostFsHandler {
         req: long_msg::LongLstatRequest,
         response: &mut [u8; Message::PAYLOAD_SIZE],
     ) {
-        let Some(path) =
-            check_path(req.path, SystemCallMessageKind::HostFsStatVfsResponse, response)
-        else {
+        let Some(path) = self.check_anchored_path(
+            req.base,
+            req.path,
+            SystemCallMessageKind::HostFsStatVfsResponse,
+            response,
+        ) else {
             return;
         };
         let stats: Result<HostStatVfs, i32> = self.path_statvfs(&path);
