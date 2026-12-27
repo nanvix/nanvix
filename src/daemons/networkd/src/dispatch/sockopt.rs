@@ -4,9 +4,8 @@
 //! Socket options, which the guest gets with `getsockopt()` and sets with `setsockopt()`.
 //!
 //! The guest gets and sets the options of [`SocketOption`] with the same values and layouts on
-//! every host, and any other option, such as `SO_RCVTIMEO` and `SO_SNDTIMEO`, fails with
-//! `ENOPROTOOPT`. The network daemon applies them to the host socket of the endpoint, translated
-//! for the host, except where noted:
+//! every host, and any other option fails with `ENOPROTOOPT`. The network daemon applies them to
+//! the host socket of the endpoint, translated for the host, except where noted:
 //!
 //! - `SO_TYPE` reports the type of the endpoint, and `SO_ERROR` the pending error of the host
 //!   socket, as a guest error number. Both are read-only. A Linux host clears the error that it
@@ -23,6 +22,17 @@
 //!   socket, whose final close then resets the connection. A nonzero timeout would block a thread of
 //!   the daemon in the final close on a Linux host, and fail it on a Windows host, since the guest
 //!   does not wait for that close: the close stays graceful, and completes in the background.
+//! - `SO_RCVTIMEO` and `SO_SNDTIMEO` are recorded, and bound the waits of the calls on the
+//!   endpoint, from the start of each call, since the host socket does not block (see
+//!   [`Cancellation::set_timeout`](::net_backend::cancel::Cancellation::set_timeout)): the receive
+//!   timeout those of `accept()`, of the receives that wait, and of the polls that wait, with which
+//!   the guest waits for data to receive, and the send timeout those of the sends and of
+//!   `connect()`. A receive of the guest may wait with several polls, which the receive timeout
+//!   bounds together, as on Linux: the first one reads it, and each of the others carries what the
+//!   earlier ones left of it. A call that times out before it moved any data fails with `EAGAIN`,
+//!   or `EINPROGRESS` for a `connect()`, whose connection goes on in the background, as on Linux,
+//!   and one that moved some returns their count. Either way, it consumed nothing that it does not
+//!   return.
 //!
 //! An accepted socket starts with the options that its listening socket records as `accept()`
 //! returns, which networkd applies to its host socket if it is a TCP socket: the host socket got
@@ -54,6 +64,7 @@ use ::net_backend::{
     Transport,
     error::NetError,
 };
+use ::std::time::Duration;
 use ::sys::{
     error::ErrorCode,
     ipc::Message,
@@ -173,6 +184,38 @@ pub(super) fn inherit(
     })
 }
 
+/// Timeout option that bounds the waits of a call (see the module documentation).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Timeout {
+    /// `SO_RCVTIMEO`, for the calls that wait to receive or to accept.
+    Receive,
+    /// `SO_SNDTIMEO`, for the calls that wait to send or to connect.
+    Send,
+}
+
+/// Bounds the waits of the call that pinned `endpoint` with the timeout `timeout` that the guest
+/// set on the endpoint when the call started, if any.
+pub(super) fn time_out(endpoint: &PinnedEndpoint<'_>, timeout: Timeout) {
+    endpoint
+        .cancellation()
+        .set_timeout(recorded_timeout(endpoint, timeout));
+}
+
+/// Returns the timeout `timeout` that the guest set on the endpoint that `endpoint` pins, if any.
+pub(super) fn recorded_timeout(
+    endpoint: &PinnedEndpoint<'_>,
+    timeout: Timeout,
+) -> Option<Duration> {
+    let info: EndpointInfo = endpoint.info();
+    let value: SocketOptionValue = match timeout {
+        Timeout::Receive => info.receive_timeout(),
+        Timeout::Send => info.send_timeout(),
+    };
+    let duration: Duration = Duration::from_secs(u64::try_from(value[0]).unwrap_or(0))
+        + Duration::from_micros(u64::try_from(value[1]).unwrap_or(0));
+    (!duration.is_zero()).then_some(duration)
+}
+
 //==================================================================================================
 // Private Functions
 //==================================================================================================
@@ -202,6 +245,8 @@ fn get(
         SocketOption::Type => Ok([info.typ() as c_int, 0]),
         SocketOption::ReuseAddress => Ok([c_int::from(info.reuse_address()), 0]),
         SocketOption::Linger => Ok(info.linger()),
+        SocketOption::ReceiveTimeout => Ok(info.receive_timeout()),
+        SocketOption::SendTimeout => Ok(info.send_timeout()),
         option => backend.get_option(endpoint.fd(), option),
     }
 }
@@ -232,6 +277,14 @@ fn set(
         SocketOption::Linger => endpoints.update(fd, |info| {
             set_host_linger(backend, fd, value)?;
             info.set_linger(value);
+            Ok(())
+        }),
+        SocketOption::ReceiveTimeout => endpoints.update(fd, |info| {
+            info.set_receive_timeout(value);
+            Ok(())
+        }),
+        SocketOption::SendTimeout => endpoints.update(fd, |info| {
+            info.set_send_timeout(value);
             Ok(())
         }),
         option => return backend.set_option(fd, option, value),

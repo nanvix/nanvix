@@ -50,6 +50,7 @@ use ::syscall::{
     poll::socket_message::{
         PollSocketRequest,
         PollSocketResponse,
+        WaitBudget,
     },
     sys::{
         socket::{
@@ -1428,7 +1429,8 @@ fn cancel_ends_a_waiting_poll() {
     let (sockfd, mut peer): (i32, TcpStream) = connected_stream(&daemon);
     let poll = |request_id: u32| {
         move |daemon: &NetworkDaemon| {
-            let request: Message = PollSocketRequest::build_waiting(tid(), sockfd, POLLIN);
+            let request: Message =
+                PollSocketRequest::build_waiting(tid(), sockfd, POLLIN, WaitBudget::Initial);
             let request: Message = with_id(request, request_id);
             daemon.admit(&request);
             daemon.handle_message(request)
@@ -1490,12 +1492,14 @@ fn receives_that_do_not_wait_tell_whether_to_receive_more() {
     assert_eq!(receive(4, false), Err(ErrorCode::TryAgain), "nothing should be queued");
     for (data, count, continues, more) in [(b"ab", 4, false, true), (b"cd", 2, true, true)] {
         peer.write_all(data).expect("write to the socket");
-        call(&daemon, PollSocketRequest::build_waiting(tid(), sockfd, POLLIN)).expect("poll");
+        call(&daemon, PollSocketRequest::build_waiting(tid(), sockfd, POLLIN, WaitBudget::Initial))
+            .expect("poll");
         assert_eq!(receive(count, continues), Ok((data.to_vec(), more)), "{data:?}");
     }
     // A receive that another one beat to the data that a poll reported fails at once too.
     peer.write_all(b"ef").expect("write to the socket");
-    call(&daemon, PollSocketRequest::build_waiting(tid(), sockfd, POLLIN)).expect("poll");
+    call(&daemon, PollSocketRequest::build_waiting(tid(), sockfd, POLLIN, WaitBudget::Initial))
+        .expect("poll");
     assert_eq!(receive(2, false), Ok((b"ef".to_vec(), true)), "the first one gets the data");
     assert_eq!(receive(2, false), Err(ErrorCode::TryAgain), "the second one should not wait");
     close(&daemon, sockfd).expect("close the stream socket");

@@ -28,6 +28,8 @@ fn info_resolves_default_protocol() {
                 protocol: effective,
                 reuse_address: false,
                 linger: [0, 0],
+                receive_timeout: [0, 0],
+                send_timeout: [0, 0],
             },
             "{domain:?}/{typ:?}/{protocol:?} should use protocol {effective:?}"
         );

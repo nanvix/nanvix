@@ -8,6 +8,7 @@ use ::std::{
     io::{
         ErrorKind,
         Read,
+        Write,
     },
     net::{
         TcpListener,
@@ -18,11 +19,15 @@ use ::std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 use ::sys::ipc::MessageType;
 use ::sysapi::{
     netinet_in::{
+        message_flags::MSG_DONTWAIT,
         sockopt_ipv6::IPV6_V6ONLY,
         sockopt_levels::{
             IPPROTO_IPV6,
@@ -30,6 +35,7 @@ use ::sysapi::{
         },
     },
     netinet_tcp::socket_option_values::TCP_NODELAY,
+    poll::poll_flags::POLLIN,
     sys_socket::{
         SOL_SOCKET,
         sockopt_option_names::{
@@ -38,9 +44,11 @@ use ::sysapi::{
             SO_KEEPALIVE,
             SO_LINGER,
             SO_RCVBUF,
+            SO_RCVLOWAT,
             SO_RCVTIMEO,
             SO_REUSEADDR,
             SO_SNDBUF,
+            SO_SNDTIMEO,
             SO_TYPE,
         },
     },
@@ -50,6 +58,11 @@ use ::syscall::{
         Ipv4Addr,
         Protocol,
         SocketAddrV4,
+    },
+    poll::socket_message::{
+        PollSocketRequest,
+        PollSocketResponse,
+        WaitBudget,
     },
     sys::socket::{
         SocketAddr,
@@ -65,6 +78,9 @@ use ::syscall::{
             GetSockNameRequest,
             GetSockNameResponse,
             ListenSocketRequest,
+            ReceiveSocketRequest,
+            SendSocketRequest,
+            SendSocketResponse,
         },
     },
     unistd::message::CloseRequest,
@@ -232,7 +248,7 @@ fn unsupported_options_and_invalid_values_fail() {
     let udp: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Datagram);
 
     let unavailable: [(i32, Name); 4] = [
-        (tcp, (SOL_SOCKET, SO_RCVTIMEO)),
+        (tcp, (SOL_SOCKET, SO_RCVLOWAT)),
         (tcp, (IPPROTO_TCP, SO_KEEPALIVE)),
         (udp, (IPPROTO_TCP, TCP_NODELAY)),
         (tcp, (IPPROTO_IPV6, IPV6_V6ONLY)),
@@ -376,4 +392,223 @@ fn reuse_address_shares_udp_ports_under_any_ingress_only() {
             close(&daemon, sockfd);
         }
     }
+}
+
+//==================================================================================================
+// Timeouts
+//==================================================================================================
+
+/// Timeout that the tests set with `SO_RCVTIMEO` and `SO_SNDTIMEO`.
+const TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Value of [`TIMEOUT`] as a socket option: its seconds and microseconds.
+const TIMEOUT_VALUE: SocketOptionValue = [0, 200_000];
+
+/// Number of bytes that a send sends, more than the buffers of a loopback connection hold on Linux.
+const SEND_SIZE: usize = 16 << 20;
+
+/// Number of bytes that trickle into a receive, one every half [`TIMEOUT`].
+const TRICKLES: usize = 10;
+
+/// Number of connections that fill the backlog of a TCP listener whose backlog is 1: Linux queues
+/// one more connection than the backlog.
+#[cfg(target_os = "linux")]
+const QUEUED_CONNECTIONS: usize = 2;
+
+/// Runs `call`, and returns its result, once it checked that the call waited for [`TIMEOUT`].
+fn timed<T: ::core::fmt::Debug>(call: impl FnOnce() -> T) -> T {
+    let start: Instant = Instant::now();
+    let result: T = call();
+    let elapsed: Duration = start.elapsed();
+    assert!(elapsed >= TIMEOUT, "the call should wait until its timeout expires: {result:?}");
+    result
+}
+
+/// Receives up to `count` bytes from the socket `sockfd` through `daemon`, with `flags`.
+fn recv(daemon: &NetworkDaemon, sockfd: i32, count: u32, flags: i32) -> Result<Vec<u8>, ErrorCode> {
+    let request: Message = ReceiveSocketRequest::build(tid(), sockfd, count, flags, false);
+    let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
+        .expect("the request should carry a system call message");
+    match daemon.handle_recv(request.source, syscall_msg) {
+        (response, data) if response.status == 0 => Ok(data),
+        (response, _) => Err(ErrorCode::try_from(response.status).expect("an error code")),
+    }
+}
+
+/// Sends `data` on the socket `sockfd` through `daemon`, and returns how many bytes it sent.
+fn send(daemon: &NetworkDaemon, sockfd: i32, data: &[u8]) -> Result<usize, ErrorCode> {
+    let count: u32 = u32::try_from(data.len()).expect("the data should fit a request");
+    let request: Message = SendSocketRequest::build(tid(), sockfd, count, 0);
+    let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
+        .expect("the request should carry a system call message");
+    let response: Message = daemon
+        .handle_send(request.source, syscall_msg, data)
+        .expect("networkd should answer the send");
+    match response.status {
+        0 => {
+            let response: SystemCallMessage = SystemCallMessage::try_from_bytes(response.payload)
+                .expect("the response should carry a system call message");
+            let count: i32 = SendSocketResponse::from_bytes(response.payload).count;
+            Ok(usize::try_from(count).expect("a count"))
+        },
+        status => Err(ErrorCode::try_from(status).expect("an error code")),
+    }
+}
+
+/// Tests that the timeouts report what the guest set, and that invalid ones fail with `EINVAL`.
+#[test]
+fn timeouts_report_what_the_guest_set() {
+    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all(), HostIngress::Any)
+        .expect("networkd should initialize");
+    let tcp: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream);
+    for name in [(SOL_SOCKET, SO_RCVTIMEO), (SOL_SOCKET, SO_SNDTIMEO)] {
+        assert_eq!(get(&daemon, tcp, name), Ok([0, 0]), "{name:?} should be none by default");
+        assert_eq!(set(&daemon, tcp, name, [1, 500_000]), Ok(()), "{name:?} should be set");
+        assert_eq!(get(&daemon, tcp, name), Ok([1, 500_000]), "{name:?} should be reported");
+        for invalid in [[-1, 0], [0, -1], [0, 1_000_000]] {
+            let error: Option<ErrorCode> = set(&daemon, tcp, name, invalid).err();
+            assert_eq!(error, Some(ErrorCode::InvalidArgument), "{name:?} set to {invalid:?}");
+        }
+        assert_eq!(get(&daemon, tcp, name), Ok([1, 500_000]), "{name:?} should be unchanged");
+    }
+    close(&daemon, tcp);
+}
+
+/// Tests that the receive timeout ends the waits of `accept()`, of the receives, and of the polls
+/// that wait for data, which then fail with `EAGAIN`, while a poll reports the data that arrives
+/// before it expires, which a receive then gets, and that an accepted socket inherits it.
+#[test]
+fn receive_timeout_ends_waits_for_data() {
+    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all(), HostIngress::Any)
+        .expect("networkd should initialize");
+    let listener: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream);
+    let port: u16 = bind(&daemon, listener, 0).expect("bind the listening socket");
+    call(&daemon, ListenSocketRequest::build(tid(), listener, 1)).expect("listen");
+    set(&daemon, listener, (SOL_SOCKET, SO_RCVTIMEO), TIMEOUT_VALUE).expect("set SO_RCVTIMEO");
+    let error: Option<ErrorCode> =
+        timed(|| call(&daemon, AcceptSocketRequest::build(tid(), listener))).err();
+    assert_eq!(error, Some(ErrorCode::TryAgain), "accept() should time out");
+
+    let mut peer: TcpStream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    let payload: [u8; SystemCallMessage::PAYLOAD_SIZE] =
+        call(&daemon, AcceptSocketRequest::build(tid(), listener)).expect("accept");
+    let sockfd: i32 = AcceptSocketResponse::from_bytes(payload).sockfd;
+    assert_eq!(get(&daemon, sockfd, (SOL_SOCKET, SO_RCVTIMEO)), Ok(TIMEOUT_VALUE), "inherited");
+    let poll = || PollSocketRequest::build_waiting(tid(), sockfd, POLLIN, WaitBudget::Initial);
+    assert_eq!(timed(|| call(&daemon, poll())).err(), Some(ErrorCode::TryAgain), "poll()");
+    assert_eq!(timed(|| recv(&daemon, sockfd, 4, 0)), Err(ErrorCode::TryAgain), "recv()");
+
+    peer.write_all(b"ping").expect("write to the socket");
+    let polled: [u8; SystemCallMessage::PAYLOAD_SIZE] = call(&daemon, poll()).expect("poll");
+    assert_eq!(PollSocketResponse::from_bytes(polled).revents() & POLLIN, POLLIN, "readable");
+    assert_eq!(recv(&daemon, sockfd, 4, MSG_DONTWAIT), Ok(b"ping".to_vec()), "the data");
+    close(&daemon, sockfd);
+    close(&daemon, listener);
+}
+
+/// Tests that the polls with which a receive of the guest waits share its receive timeout: the
+/// first one reads it, and each of the others waits only for what the earlier ones left of it, so
+/// that neither bytes that trickle in before each poll times out nor a change of the timeout keep
+/// the receive waiting past it, and that no byte is lost.
+#[test]
+fn receive_waits_share_the_timeout() {
+    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all(), HostIngress::Any)
+        .expect("networkd should initialize");
+    let (sockfd, mut peer): (i32, TcpStream) = connected(&daemon);
+    set(&daemon, sockfd, (SOL_SOCKET, SO_RCVTIMEO), TIMEOUT_VALUE).expect("set SO_RCVTIMEO");
+    let sender: thread::JoinHandle<TcpStream> = thread::spawn(move || {
+        for _ in 0..TRICKLES {
+            thread::sleep(TIMEOUT / 2);
+            peer.write_all(b"t").expect("write to the socket");
+        }
+        peer
+    });
+
+    // The guest waits and receives until a wait times out, as a receive with MSG_WAITALL does.
+    let mut budget: WaitBudget = WaitBudget::Initial;
+    let mut received: Vec<u8> = Vec::new();
+    let error: ErrorCode = loop {
+        let request: Message = PollSocketRequest::build_waiting(tid(), sockfd, POLLIN, budget);
+        match call(&daemon, request) {
+            Ok(payload) => {
+                budget = WaitBudget::Left(PollSocketResponse::from_bytes(payload).left());
+                received.extend(recv(&daemon, sockfd, 16, MSG_DONTWAIT).expect("the data"));
+            },
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error, ErrorCode::TryAgain, "a wait should time out");
+    assert!(received.len() < TRICKLES, "the bytes that trickle in should not extend the timeout");
+
+    let _peer: TcpStream = sender.join().expect("the sender should finish");
+    while received.len() < TRICKLES {
+        let request: Message =
+            PollSocketRequest::build_waiting(tid(), sockfd, POLLIN, WaitBudget::Initial);
+        call(&daemon, request).expect("the rest of the data should arrive");
+        received.extend(recv(&daemon, sockfd, 16, MSG_DONTWAIT).expect("the data"));
+    }
+    assert_eq!(received, [b't'; TRICKLES], "no byte should be lost");
+
+    // A wait that continues a receive keeps what is left of the timeout that the receive read.
+    set(&daemon, sockfd, (SOL_SOCKET, SO_RCVTIMEO), [5, 0]).expect("lengthen SO_RCVTIMEO");
+    let budget: WaitBudget = WaitBudget::Left(Some(TIMEOUT));
+    let request: Message = PollSocketRequest::build_waiting(tid(), sockfd, POLLIN, budget);
+    let start: Instant = Instant::now();
+    let error: Option<ErrorCode> = timed(|| call(&daemon, request)).err();
+    assert_eq!(error, Some(ErrorCode::TryAgain), "the wait should time out");
+    assert!(start.elapsed() < 10 * TIMEOUT, "the wait should not read the timeout again");
+    close(&daemon, sockfd);
+}
+
+/// Tests that the send timeout ends the waits of the sends, which then return the count of the
+/// bytes that they sent, which the peer gets, or fail with `EAGAIN` if they sent none, and that of
+/// `connect()`, which fails with `EINPROGRESS`.
+#[test]
+fn send_timeout_ends_waits_for_room() {
+    let daemon: NetworkDaemon = NetworkDaemon::new(HostFilter::allow_all(), HostIngress::Any)
+        .expect("networkd should initialize");
+    let (sockfd, mut peer): (i32, TcpStream) = connected(&daemon);
+    set(&daemon, sockfd, (SOL_SOCKET, SO_SNDTIMEO), TIMEOUT_VALUE).expect("set SO_SNDTIMEO");
+    let data: Vec<u8> = vec![0; SEND_SIZE];
+    // Once the buffers of the connection are full, a send waits until its timeout expires: Linux
+    // sends what fits first, while Windows takes a whole send as long as its buffer is not full.
+    let mut sent: usize = 0;
+    let error: ErrorCode = loop {
+        let start: Instant = Instant::now();
+        match send(&daemon, sockfd, &data) {
+            Ok(count) => sent += count,
+            Err(error) => {
+                let elapsed: Duration = start.elapsed();
+                assert!(elapsed >= TIMEOUT, "the send should wait until its timeout expires");
+                break error;
+            },
+        }
+    };
+    assert!(sent > 0, "the first send should send what the buffers hold");
+    assert_eq!(error, ErrorCode::TryAgain, "a send that sent nothing should fail with EAGAIN");
+    close(&daemon, sockfd);
+    let mut received: Vec<u8> = Vec::new();
+    peer.read_to_end(&mut received).expect("receive the data");
+    assert_eq!(received.len(), sent, "the peer should get the bytes that the sends reported");
+
+    // The destination does not answer a connection for a while. On Linux, it listens with a full
+    // backlog, which drops a connection until the backlog has room. A Windows listener with a full
+    // backlog completes some connections at once under load, so on Windows the destination does not
+    // listen, which Windows refuses only after about two seconds, as it tries again meanwhile.
+    let destination: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream);
+    let port: u16 = bind(&daemon, destination, 0).expect("bind the destination socket");
+    #[cfg(target_os = "linux")]
+    let _queued: Vec<TcpStream> = {
+        call(&daemon, ListenSocketRequest::build(tid(), destination, 1)).expect("listen");
+        (0..QUEUED_CONNECTIONS)
+            .map(|_| TcpStream::connect(("127.0.0.1", port)).expect("connect"))
+            .collect()
+    };
+    let client: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream);
+    set(&daemon, client, (SOL_SOCKET, SO_SNDTIMEO), TIMEOUT_VALUE).expect("set SO_SNDTIMEO");
+    let request: Message = ConnectSocketRequest::build(tid(), client, &loopback(port));
+    let error: Option<ErrorCode> = timed(|| call(&daemon, request)).err();
+    assert_eq!(error, Some(ErrorCode::OperationInProgress), "connect() should time out");
+    close(&daemon, client);
+    close(&daemon, destination);
 }

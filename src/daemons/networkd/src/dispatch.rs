@@ -11,6 +11,7 @@ mod sockopt;
 // Imports
 //==================================================================================================
 
+use self::sockopt::Timeout;
 use crate::{
     calls::{
         Call,
@@ -40,12 +41,18 @@ use ::net_backend::{
     cancel::Cancellation,
     error::NetError,
 };
-use ::std::sync::{
-    Arc,
-    PoisonError,
-    RwLock,
-    RwLockReadGuard,
-    RwLockWriteGuard,
+use ::std::{
+    sync::{
+        Arc,
+        PoisonError,
+        RwLock,
+        RwLockReadGuard,
+        RwLockWriteGuard,
+    },
+    time::{
+        Duration,
+        Instant,
+    },
 };
 use ::sys::{
     error::{
@@ -65,6 +72,7 @@ use ::sys::{
     },
 };
 use ::sysapi::{
+    ffi::c_short,
     netinet_in::message_flags,
     poll::poll_errors::POLLNVAL,
 };
@@ -76,6 +84,7 @@ use ::syscall::{
     poll::socket_message::{
         PollSocketRequest,
         PollSocketResponse,
+        WaitBudget,
     },
     sys::socket::{
         AddressFamily,
@@ -590,13 +599,28 @@ fn do_poll(
     };
     let response: Message = match pinned {
         // A descriptor that names no endpoint is invalid, as `poll()` reports it on the host.
-        Err(_) => PollSocketResponse::build(tid, POLLNVAL),
+        Err(_) => PollSocketResponse::build(tid, POLLNVAL, None),
         Ok(endpoint) => {
-            let wait: Option<&Cancellation> = call.map(|_| endpoint.cancellation());
-            match backend.poll_socket(endpoint.fd(), request.events(), wait) {
+            // A poll that waits is the wait of a receive of the guest, which does not wait
+            // otherwise. The receive timeout bounds all the waits of a receive together: the first
+            // one reads it, and the others wait only for what the earlier ones left of it.
+            let timeout: Option<Duration> = match request.budget() {
+                WaitBudget::Initial => sockopt::recorded_timeout(&endpoint, Timeout::Receive),
+                WaitBudget::Left(left) => left,
+            };
+            let wait: Option<&Cancellation> = call.map(|_| {
+                endpoint.cancellation().set_timeout(timeout);
+                endpoint.cancellation()
+            });
+            let start: Instant = Instant::now();
+            let polled: Result<c_short, NetError> =
+                backend.poll_socket(endpoint.fd(), request.events(), wait);
+            let left: Option<Duration> =
+                timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
+            match polled {
                 // So is a descriptor that the guest closed meanwhile.
-                _ if endpoint.is_closed() => PollSocketResponse::build(tid, POLLNVAL),
-                Ok(revents) => PollSocketResponse::build(tid, revents),
+                _ if endpoint.is_closed() => PollSocketResponse::build(tid, POLLNVAL, left),
+                Ok(revents) => PollSocketResponse::build(tid, revents, left),
                 Err(NetError::Interrupted) => build_error(tid, ErrorCode::Interrupted),
                 Err(NetError::Errno(code)) => build_error(tid, code),
             }
@@ -755,6 +779,7 @@ fn do_connect(
     let local = || backend.getsockname(endpoint.fd()).ok();
     let previous: Option<Option<Peer>> =
         filtered.then(|| destinations.connect(endpoint.fd(), &address, local));
+    sockopt::time_out(&endpoint, Timeout::Send);
     let connected: Result<(), NetError> =
         backend.connect(endpoint.fd(), &address, Some(endpoint.cancellation()));
     if let (Some(previous), Err(_)) = (previous, &connected) {
@@ -848,6 +873,7 @@ fn do_accept(
             Ok(endpoint) => endpoint,
             Err(code) => return answer(call, build_error(tid, code)),
         };
+    sockopt::time_out(&endpoint, Timeout::Receive);
     let accepted: Result<(i32, SocketAddress), NetError> =
         endpoint.complete_accept(backend.accept(endpoint.fd(), Some(endpoint.cancellation())));
     if !call.finish() {
@@ -901,6 +927,7 @@ fn do_recv(
         Ok(endpoint) => endpoint,
         Err(code) => return (build_error(tid, code), Vec::new()),
     };
+    sockopt::time_out(&endpoint, Timeout::Receive);
     let received: Result<(isize, bool), NetError> =
         if receives_replies_only(ingress, endpoint.info()) {
             // A datagram never leaves more to receive.
@@ -971,6 +998,7 @@ fn do_send(
         };
     // A cancellation that comes after the first bytes stops the send, which then returns their
     // count, and is answered (see the `calls` module).
+    sockopt::time_out(&endpoint, Timeout::Send);
     let sent: Result<isize, NetError> =
         backend.send(endpoint.fd(), data, count, request.flags, Some(endpoint.cancellation()));
     let response: Message = match endpoint.complete(sent) {
@@ -1018,6 +1046,7 @@ fn do_sendto(
     let pending: Option<Peer> = receives_replies_only(ingress, endpoint.info())
         .then(|| destinations.send(endpoint.fd(), &address, local))
         .flatten();
+    sockopt::time_out(&endpoint, Timeout::Send);
     let sent: Result<isize, NetError> = backend.sendto(
         endpoint.fd(),
         data,
@@ -1053,6 +1082,7 @@ fn do_recvfrom(
         Ok(endpoint) => endpoint,
         Err(code) => return (build_error(tid, code), Vec::new()),
     };
+    sockopt::time_out(&endpoint, Timeout::Receive);
     let received: Result<(isize, SocketAddress, bool), NetError> =
         if receives_replies_only(ingress, endpoint.info()) {
             // A datagram never leaves more to receive.

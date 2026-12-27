@@ -17,6 +17,11 @@
 //! socket is readable, or has urgent data, and receives the rest into the rest of its buffer, with
 //! receives that continue the first one. A signal that interrupts such a wait makes it return the
 //! bytes that it got, as POSIX allows.
+//!
+//! The receive timeout of the socket (`SO_RCVTIMEO`) bounds all the waits of a receive together,
+//! as on Linux: networkd reads it when the receive first waits, and tells the receive what is left
+//! of it once each wait ends, which the next wait carries. So bytes that arrive before each wait
+//! times out cannot keep a receive waiting past its timeout, nor can a change of the timeout.
 
 //==================================================================================================
 // Imports
@@ -26,11 +31,13 @@ use crate::{
     poll::socket_message::{
         PollSocketRequest,
         PollSocketResponse,
+        WaitBudget,
     },
     rpc::SignalMaskGuard,
     SystemCallMessage,
     SystemCallMessageKind,
 };
+use ::core::time::Duration;
 use ::sys::{
     error::{
         Error,
@@ -95,11 +102,13 @@ pub(super) unsafe fn receive<A>(
     mut once: impl FnMut(*mut u8, usize, c_int, bool) -> Result<Part<A>, Error>,
 ) -> Result<(usize, A), Error> {
     let waits: bool = flags & (MSG_OOB | MSG_DONTWAIT) == 0;
+    // What the receive may still wait, which networkd tracks over its waits.
+    let mut budget: WaitBudget = WaitBudget::Initial;
     let mut signals: SignalMaskGuard = SignalMaskGuard::block_all()?;
     let first: Part<A> = loop {
         match once(buffer, len, flags | MSG_DONTWAIT, false) {
             Err(error) if error.code == ErrorCode::TryAgain && waits => {
-                wait_until(tid, sockfd, POLLIN, signals)?;
+                wait_until(tid, sockfd, POLLIN, signals, &mut budget)?;
                 signals = SignalMaskGuard::block_all()?;
             },
             part => break part?,
@@ -109,7 +118,7 @@ pub(super) unsafe fn receive<A>(
     let mut more: bool = first.more && waits;
     while more && received < len {
         // Urgent data also ends the wait, since it may bring the urgent mark.
-        if wait_until(tid, sockfd, POLLIN | POLLPRI, signals).is_err() {
+        if wait_until(tid, sockfd, POLLIN | POLLPRI, signals, &mut budget).is_err() {
             break;
         }
         signals = match SignalMaskGuard::block_all() {
@@ -134,14 +143,23 @@ pub(super) unsafe fn receive<A>(
 /// Waits until the networkd socket `sockfd` reports one of `events`, an error, or a hang-up, with
 /// the signals that `signals` blocked, unless a caught signal interrupts the wait, which then fails
 /// with `EINTR`, or goes on if the handler of the signal was installed with `SA_RESTART` (see
-/// [`super::cancel::call`]). The wait fails with `EBADF` if the guest closes the socket meanwhile.
+/// [`super::cancel::call`]). The wait fails with `EBADF` if the guest closes the socket meanwhile,
+/// and with `EAGAIN` if the receive used up its `budget`, which the wait then updates with what the
+/// receive may still wait.
 fn wait_until(
     tid: ThreadIdentifier,
     sockfd: c_int,
     events: c_short,
     signals: SignalMaskGuard,
+    budget: &mut WaitBudget,
 ) -> Result<(), Error> {
-    let mut request: Message = PollSocketRequest::build_waiting(tid, sockfd, events);
+    // A receive that used up its budget does not wait again: a poll reports a readable socket at
+    // once, even then, so datagrams that keep arriving, which the receives discard if the ingress
+    // policy filters them, could keep the receive from ever timing out.
+    if *budget == WaitBudget::Left(Some(Duration::ZERO)) {
+        return Err(Error::new(ErrorCode::TryAgain, "receive timed out"));
+    }
+    let mut request: Message = PollSocketRequest::build_waiting(tid, sockfd, events, *budget);
     let response: Message = super::cancel::call(tid, sockfd, &mut request, Some(signals))?;
     if response.status != 0 {
         let error_code: ErrorCode = ErrorCode::try_from(response.status)?;
@@ -151,9 +169,11 @@ fn wait_until(
     if message.kind() != SystemCallMessageKind::PollSocketResponse {
         return Err(Error::new(ErrorCode::InvalidMessage, "unexpected poll response"));
     }
+    let response: PollSocketResponse = PollSocketResponse::from_bytes(message.payload);
     // The descriptor may name another socket by now.
-    if PollSocketResponse::from_bytes(message.payload).revents() & POLLNVAL != 0 {
+    if response.revents() & POLLNVAL != 0 {
         return Err(Error::new(ErrorCode::BadFile, "socket closed during the wait"));
     }
+    *budget = WaitBudget::Left(response.left());
     Ok(())
 }

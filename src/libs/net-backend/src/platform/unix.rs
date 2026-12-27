@@ -372,7 +372,8 @@ use ::syscall::sys::socket::{
 pub(crate) type RawLinger = libc::linger;
 
 /// Returns the level and the name of the host option that implements `option`, or `None` if the
-/// host does not apply it: Linux applies every option.
+/// host does not apply it: Linux applies every option but the timeouts, which bound the waits of
+/// the calls instead, since the host sockets do not block (see [`crate::cancel`]).
 pub(crate) fn host_option(option: SocketOption) -> Option<(libc::c_int, libc::c_int)> {
     Some(match option {
         SocketOption::Broadcast => (libc::SOL_SOCKET, libc::SO_BROADCAST),
@@ -381,6 +382,7 @@ pub(crate) fn host_option(option: SocketOption) -> Option<(libc::c_int, libc::c_
         SocketOption::Linger => (libc::SOL_SOCKET, libc::SO_LINGER),
         SocketOption::NoDelay => (libc::IPPROTO_TCP, libc::TCP_NODELAY),
         SocketOption::ReceiveBuffer => (libc::SOL_SOCKET, libc::SO_RCVBUF),
+        SocketOption::ReceiveTimeout | SocketOption::SendTimeout => return None,
         SocketOption::ReuseAddress => (libc::SOL_SOCKET, libc::SO_REUSEADDR),
         SocketOption::SendBuffer => (libc::SOL_SOCKET, libc::SO_SNDBUF),
         SocketOption::Type => (libc::SOL_SOCKET, libc::SO_TYPE),
