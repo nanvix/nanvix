@@ -36,7 +36,10 @@ use ::net_backend::{
     NetBackend,
     error::NetError,
 };
-use ::std::sync::Arc;
+use ::std::{
+    sync::Arc,
+    time::Duration,
+};
 use ::sys::ipc::{
     Message,
     MessageReceiver,
@@ -171,8 +174,11 @@ impl NetworkDaemon {
     ///
     pub fn admit_request(&self, source: MessageSender, syscall_msg: &SystemCallMessage) {
         if dispatch::is_cancellable(syscall_msg) {
+            // The call captures now the timeout that bounds it, so that a later change of the
+            // options of its socket changes neither its wait nor how a signal interrupts it.
+            let timeout: Option<Duration> = dispatch::call_timeout(&self.endpoints, syscall_msg);
             self.calls
-                .admit(CallKey::new(source, syscall_msg.request_id()));
+                .admit(CallKey::new(source, syscall_msg.request_id()), timeout);
         }
     }
 

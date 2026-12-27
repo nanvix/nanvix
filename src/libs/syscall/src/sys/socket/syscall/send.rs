@@ -47,7 +47,7 @@ use ::sysapi::{
 /// On success, the number of bytes sent is returned. On error, an error is returned. A caught
 /// signal that interrupts the wait for room makes the call fail with `Interrupted` if it sent
 /// nothing, and return the number of bytes that it sent otherwise, unless the handler of the signal
-/// was installed with `SA_RESTART`, which resumes the wait.
+/// was installed with `SA_RESTART` and the socket has no send timeout, which resumes the wait.
 ///
 pub fn send(sockfd: c_int, buffer: &[u8], flags: c_int) -> Result<usize, Error> {
     // SAFETY: `buffer` is valid for reads of `buffer.len()` bytes.
@@ -101,10 +101,11 @@ pub unsafe fn send_raw(
     // transfer, and receive the response, unless a caught signal cancels the call before it sent
     // any byte.
     let mut request: Message = SendSocketRequest::build(tid, sockfd, send_len as c_size_t, flags);
+    let timed_out: &[ErrorCode] = super::cancel::send_timed_out(flags);
     // SAFETY: `send_len` is at most `len`, and the caller guarantees that `buffer` is valid for
     // reads of `len` bytes.
     let response: Message = unsafe {
-        super::cancel::call_with_raw_payload(tid, sockfd, &mut request, buffer, send_len)
+        super::cancel::call_with_raw_payload(tid, sockfd, &mut request, buffer, send_len, timed_out)
     }?;
 
     // Check whether system call succeeded or not.

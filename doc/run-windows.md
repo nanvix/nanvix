@@ -284,11 +284,12 @@ waits in all, the same way on every host: the receive timeout a call of `recv()`
 `recvmsg()`, or `accept()`, and the send timeout one of `send()`, `sendto()`, `sendmsg()`, or
 `connect()`. A call that waits that long without moving any data fails with `EAGAIN`, or with
 `EINPROGRESS` for a `connect()`, whose connection goes on in the background, as on Linux, and one
-that moved some data returns its count. No data is lost, and signals still interrupt the calls,
-but unlike on Linux, a handler installed with `SA_RESTART` lets a call that has a timeout go on
-until it completes or its timeout expires, instead of failing it with `EINTR`. A zero timeout, the
-default, lets the calls wait for as long as they need, and so does one too long to represent, while
-a negative one, or one whose microseconds are not less than a second, fails with `EINVAL`.
+that moved some data returns its count. No data is lost, and signals still interrupt the calls:
+as on Linux, a call that has a timeout fails with `EINTR`, or returns its count, even if the
+handler of the signal was installed with `SA_RESTART`, which restarts only the calls that have
+none. A zero timeout, the default, lets the calls wait for as long as they need, and so does one
+too long to represent, while a negative one, or one whose microseconds are not less than a second,
+fails with `EINVAL`.
 
 ### Mounting Host Directories
 

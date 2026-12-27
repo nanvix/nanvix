@@ -378,7 +378,8 @@ The `test-rust-kernel` guarded-receive tests issue the guarded receive kernel ca
 its guard word set, it must fail with `EAGAIN` at once, without restoring the signal mask that it
 names; with the word clear, it must receive a message; and when a handler installed with
 `SA_RESTART` sets the word of a receive that it interrupted, the restarted receive must fail with
-`EAGAIN` instead of waiting.
+`EAGAIN` instead of waiting. A receive that reports restarts must instead fail with `ERESTARTSYS`
+once such a handler returned, and a receive with an unknown flag must fail with `EINVAL`.
 A push-interruption case gives a thread a pending caught signal and lets the kernel restore its
 mask while registering a tagged push: the push must fail with `EINTR`, and a pull with the same tag,
 made while the pusher sleeps, must time out without data.
@@ -504,8 +505,16 @@ on waiting through two signals and get the datagram that follows them. A `recv()
 `MSG_WAITALL` that a signal interrupts once four of its eight bytes arrived on a loopback TCP
 connection must return them, even if the handler sends a byte, and the next receive must get the
 bytes that follow; with `SA_RESTART`, it must go on waiting through two signals until its buffer is
-full. A `recvmsg()` with `MSG_WAITALL` must fill a 1 MiB buffer, over several transfers. A watchdog
-alarm bounds each case, and a final `fork()` checks that no response is left in the mailbox.
+full. A `recvmsg()` with `MSG_WAITALL` must fill a 1 MiB buffer, over several transfers. A receive
+whose socket has a receive timeout must fail with `EINTR`, and the next receive must get the
+datagram that follows. As on Linux, so must it with `SA_RESTART`, and so must an `accept()` whose
+listener has a receive timeout, and a `connect()` or a `send()` whose socket has a send timeout:
+they must return as they do without `SA_RESTART`. A `recv()` and an `accept()` must fail with
+`EINTR` as well, with and without `SA_RESTART`, when the receive timeout of their socket expires
+while the handler runs. When a handler installed with `SA_RESTART` interrupts a `recv()` and
+requests the cancellation of its thread, the thread must act upon the request instead of waiting
+again. A watchdog alarm bounds each case, and a final `fork()` checks that no
+response is left in the mailbox.
 The `posix/test-c-signal-exec` suite calls `execv()` from a `SIGCHLD` handler without `SA_RESTART`
 while a pipe `read()`, a pipe `write()`, or a `waitpid()` of the process is parked in a daemon. The
 replacement image must read the byte that a helper writes after the image replacement, must not

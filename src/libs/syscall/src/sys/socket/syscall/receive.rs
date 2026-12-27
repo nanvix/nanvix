@@ -9,7 +9,8 @@
 //! waits until the socket is readable, with a poll that networkd answers only then, and that the
 //! caller cancels if a signal interrupts it (see [`super::cancel::call`]), and receives again.
 //! Signals stay blocked from each receive until the wait that follows restores them atomically: a
-//! signal thus interrupts only a wait, which consumes nothing, and `SA_RESTART` lets it go on.
+//! signal thus interrupts only a wait, which consumes nothing, and `SA_RESTART` lets it go on,
+//! unless the socket has a receive timeout (`SO_RCVTIMEO`), as on Linux.
 //!
 //! A receive with `MSG_WAITALL` learns from networkd whether a receive that waits would go on (see
 //! [`ReceiveSocketResponse::more`](crate::sys::socket::message::ReceiveSocketResponse::more)), and
@@ -142,10 +143,10 @@ pub(super) unsafe fn receive<A>(
 
 /// Waits until the networkd socket `sockfd` reports one of `events`, an error, or a hang-up, with
 /// the signals that `signals` blocked, unless a caught signal interrupts the wait, which then fails
-/// with `EINTR`, or goes on if the handler of the signal was installed with `SA_RESTART` (see
-/// [`super::cancel::call`]). The wait fails with `EBADF` if the guest closes the socket meanwhile,
-/// and with `EAGAIN` if the receive used up its `budget`, which the wait then updates with what the
-/// receive may still wait.
+/// with `EINTR`, or goes on if the handler of the signal was installed with `SA_RESTART` and the
+/// socket has no receive timeout (see [`super::cancel::call`]). The wait fails with `EBADF` if the
+/// guest closes the socket meanwhile, and with `EAGAIN` if the receive used up its `budget`, which
+/// the wait then updates with what the receive may still wait.
 fn wait_until(
     tid: ThreadIdentifier,
     sockfd: c_int,
@@ -160,7 +161,8 @@ fn wait_until(
         return Err(Error::new(ErrorCode::TryAgain, "receive timed out"));
     }
     let mut request: Message = PollSocketRequest::build_waiting(tid, sockfd, events, *budget);
-    let response: Message = super::cancel::call(tid, sockfd, &mut request, Some(signals))?;
+    let response: Message =
+        super::cancel::call(tid, sockfd, &mut request, Some(signals), &[ErrorCode::TryAgain])?;
     if response.status != 0 {
         let error_code: ErrorCode = ErrorCode::try_from(response.status)?;
         return Err(Error::new(error_code, "failed to wait for the socket"));

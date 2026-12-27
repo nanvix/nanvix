@@ -277,6 +277,8 @@ pub enum ErrorCode {
     DeadOwner = EOWNERDEAD,
     /// Streams pipe error.
     StreamPipeErr = ESTRPIPE,
+    /// Restart requested by a handler installed with `SA_RESTART` (kernel calls only).
+    RestartRequested = ERESTARTSYS,
 }
 
 impl ErrorCode {
@@ -664,6 +666,7 @@ impl TryFrom<i32> for ErrorCode {
             ENOTRECOVERABLE => Ok(ErrorCode::UnrecoverableState),
             EOWNERDEAD => Ok(ErrorCode::DeadOwner),
             ESTRPIPE => Ok(ErrorCode::StreamPipeErr),
+            ERESTARTSYS => Ok(ErrorCode::RestartRequested),
             _ => Err(invalid_error_code(value)),
         }
     }

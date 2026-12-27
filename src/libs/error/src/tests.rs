@@ -3,6 +3,13 @@
 
 use super::*;
 
+/// Tests that the restart request of a kernel call, which the kernel returns negated, decodes.
+#[test]
+fn try_from_decodes_restart_requests() {
+    let result: i64 = -i64::from(ErrorCode::RestartRequested);
+    assert_eq!(ErrorCode::try_from(result).unwrap(), ErrorCode::RestartRequested);
+}
+
 /// Tests that Linux errno values that collide with unrelated Nanvix errno values are translated
 /// by semantic name instead of by raw number.
 #[cfg(target_os = "linux")]

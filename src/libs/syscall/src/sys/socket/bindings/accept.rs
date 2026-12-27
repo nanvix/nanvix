@@ -48,9 +48,9 @@ use ::syslog::trace_syscall;
 /// The `accept()` function returns a non-negative file descriptor for the new socket on success.
 /// On error, it returns `-1` and sets `errno` to indicate the error. A caught signal that interrupts
 /// the wait for a connection makes it fail with `EINTR`, unless its handler was installed with
-/// `SA_RESTART`, which resumes the wait; a connection accepted before the interruption took effect
-/// is returned instead. If `sockaddr` is not `NULL` but `len` is, it fails with `EINVAL` before it
-/// accepts a connection.
+/// `SA_RESTART` and the socket has no receive timeout (`SO_RCVTIMEO`), which resumes the wait, as
+/// on Linux; a connection accepted before the interruption took effect is returned instead. If
+/// `sockaddr` is not `NULL` but `len` is, it fails with `EINVAL` before it accepts a connection.
 ///
 /// # Safety
 ///

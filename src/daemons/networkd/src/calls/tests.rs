@@ -26,9 +26,9 @@ fn key(request_id: u32) -> CallKey {
 #[test]
 fn admitted_call_is_cancelled_before_it_runs() {
     let table: Arc<CallTable> = Arc::new(CallTable::default());
-    table.admit(key(1));
+    table.admit(key(1), None);
     assert!(table.cancel(key(1)), "the admitted call should be cancelled");
-    let call: Call = table.claim(key(1));
+    let call: Call = table.claim(key(1), || None);
     assert!(!call.finish(), "a cancelled call should not be answered");
 }
 
@@ -37,7 +37,7 @@ fn admitted_call_is_cancelled_before_it_runs() {
 #[test]
 fn finished_or_unknown_call_is_not_cancelled() {
     let table: Arc<CallTable> = Arc::new(CallTable::default());
-    let call: Call = table.claim(key(1));
+    let call: Call = table.claim(key(1), || None);
     assert!(call.finish(), "the call should be answered");
     assert!(!table.cancel(key(1)), "a finished call should not be cancelled");
     drop(call);
