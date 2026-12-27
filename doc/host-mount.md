@@ -218,6 +218,12 @@ the wire protocol carries no mount identifier:
   the mount as read-only.
 - `rename()` and `link()` succeed only within one mount: between two mounts, or between a mount and
   a synthetic directory, they fail with `EXDEV`.
+- A path that ends with a slash, `.`, or `..` must name a directory, whatever its base: `unlink()`
+  of a file named so, and `rename()` of a file from or to such a path, fail with `ENOTDIR`, and
+  `unlink()` of a directory named so, or `rename()` of a file onto one, with `EISDIR`. The sandbox
+  drops a trailing slash when it looks a path up, so hostfsd checks it itself (on Windows hosts, a
+  backslash also ends a name), and such a rename moves its source only if the host finds a
+  directory there.
 - Each remote descriptor records its mount and access when hostfsd opens it, and keeps them, so
   descriptors that the guest duplicates, inherits through `fork()`, uses as the directory of an
   `*at()` call, or reuses after a close keep them too. Truncation, `fchmod()`, `fchown()`, and

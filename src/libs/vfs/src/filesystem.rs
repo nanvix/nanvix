@@ -668,6 +668,8 @@ pub(crate) fn rmdir(path: AnchoredPath) -> Result<(), Fat32Error> {
 /// - [`Fat32Error::ReadOnly`] if the mount is read-only.
 /// - [`Fat32Error::NotFound`] if file doesn't exist.
 /// - [`Fat32Error::NotAFile`] if path is a directory.
+/// - [`Fat32Error::NotADirectory`] if path ends with a slash, which requires a directory, after a
+///   file.
 /// - [`Fat32Error::PermissionDenied`] if path names an existing synthetic namespace entry.
 pub(crate) fn unlink(path: AnchoredPath) -> Result<(), Fat32Error> {
     let path: VfsResolvedPath = VfsResolvedPath::new(path)?;
@@ -687,6 +689,10 @@ pub(crate) fn unlink(path: AnchoredPath) -> Result<(), Fat32Error> {
         }
 
         check_writable(mount)?;
+        // POSIX: a trailing slash requires a directory, which unlink() does not remove (`NotAFile`).
+        if path.has_trailing_separator() && !mount.fat().stat(&fat_path.path)?.is_dir {
+            return Err(Fat32Error::NotADirectory);
+        }
         // An open file keeps its data until it is closed, see `OpenFiles::unlink()`.
         let open_path: FatResolvedPath = open_file_path(mount.fat(), &fat_path.path);
         match open_files.find(fat_path.mount_id, &open_path)? {
@@ -765,7 +771,8 @@ pub(crate) fn read_dir(path: AnchoredPath) -> Result<Vec<DirEntry>, Fat32Error> 
 /// - [`Fat32Error::ReadOnly`] if the mount is read-only.
 /// - [`Fat32Error::NotFound`] if `old_path` doesn't exist.
 /// - [`Fat32Error::NotADirectory`] if source is a directory but destination is a file, or if
-///   source is a file that `new_path` names with a trailing slash, which requires a directory.
+///   source is a file and `new_path` ends with a slash, which requires a directory, unless the
+///   destination is a directory.
 /// - [`Fat32Error::NotAFile`] if source is a file but destination is a directory.
 /// - [`Fat32Error::NotEmpty`] if destination is a non-empty directory (via `rmdir`).
 /// - [`Fat32Error::InvalidArgument`] if either path ends in a `.` or `..` component.
@@ -828,15 +835,29 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
 
         // Ensure source exists before applying identity-rename fast path.
         let src_stat = fat.stat(&old_fat_path.path)?;
+        let dst_stat = match fat.stat(&new_fat_path.path) {
+            Ok(dst_stat) => Some(dst_stat),
+            Err(Fat32Error::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+
+        // POSIX: a trailing slash after the new name requires a directory, which a file is not, nor
+        // can it replace one (`NotAFile`, below). A missing directory of the new path fails first.
+        if new_path.has_trailing_separator()
+            && !src_stat.is_dir
+            && !dst_stat.is_some_and(|dst_stat| dst_stat.is_dir)
+        {
+            if let Some((parent, _)) = new_fat_path.path.as_str().rsplit_once('/') {
+                fat.stat(&FatResolvedPath::new(String::from(parent))?)?;
+            }
+            return Err(Fat32Error::NotADirectory);
+        }
 
         // POSIX: a rename between two names of one existing entry does nothing. FAT compares names
         // regardless of the case of ASCII letters, and also by the short (8.3) names of entries, so
         // the names that spell one entry differently share its canonical name, while the stat of
-        // the destination below would find the source, and remove it as the file that it replaces.
+        // the destination found the source, which the rename would remove as the file it replaces.
         if old_name == replaced_name {
-            if new_path.has_trailing_separator() && !src_stat.is_dir {
-                return Err(Fat32Error::NotADirectory);
-            }
             return Ok(());
         }
 
@@ -846,8 +867,8 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
         // NOTE: unlink + rename is not atomic — if rename fails after
         // unlink, the destination is lost. Fixing this requires the FAT
         // filesystem to replace the destination itself.
-        let replaced: bool = match fat.stat(&new_fat_path.path) {
-            Ok(dst_stat) => {
+        let replaced: bool = match dst_stat {
+            Some(dst_stat) => {
                 if src_stat.is_dir && !dst_stat.is_dir {
                     return Err(Fat32Error::NotADirectory);
                 }
@@ -866,8 +887,7 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
                 }
                 true
             },
-            Err(Fat32Error::NotFound) => false,
-            Err(e) => return Err(e),
+            None => false,
         };
         // The filesystem writes the new entry before it frees the old one, or takes the slots of the
         // old one where they fit, so a rename that finds no room fails before the source moves.

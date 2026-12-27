@@ -453,6 +453,10 @@ and one that runs the suite again with `execv()`, check the limits that they inh
 mapping of a file still works under a low limit, and fails with `EMFILE` under a limit of zero.
 The `posix/test-c-file` suite checks that a `rename()` between two spellings of the name of a file,
 in another case or by its short (8.3) name, which name one entry, succeeds and keeps the file.
+It checks, on the RAMFS and on a host mount, that `unlink()` of a file named with a trailing slash,
+and `rename()` of a file from or to a name with one, fail with `ENOTDIR` and leave the files in
+place, while `rename()` of a missing file still fails with `ENOENT`, and a directory still renames
+to a name with a trailing slash.
 It also checks that one `read()` returns every byte of a regular file that
 fits in its buffer, from a contiguous, a fragmented, and a read-write descriptor, and that a read
 that fails after it transferred bytes returns them. It also checks that a `read()` returns at once

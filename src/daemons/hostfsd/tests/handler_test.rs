@@ -1353,6 +1353,168 @@ fn test_rename_file() {
     assert_eq!(fs::read(tmp.path().join("new.txt")).unwrap(), b"data");
 }
 
+/// A path that ends with a separator, `.` or `..` requires a directory: the unlink of a file named
+/// so, and its rename from or to such a path, inline or in parts, fail with `ENOTDIR` and leave the
+/// files in place, also on Windows with a backslash, while the unlink of a directory named so, and
+/// the rename of a file onto one, fail with `EISDIR`, the rename of a missing entry with `ENOENT`,
+/// and an unlink of, or a rename from or to, a final `..` as its prefix does, and a directory
+/// renames to such a path, but a link to a directory does not, nor does a directory replace one:
+/// the link and its directory stay.
+#[test]
+fn test_trailing_separator_requires_a_directory() {
+    let (mut handler, tmp) = setup();
+    fs::write(tmp.path().join("file"), b"file").unwrap();
+    fs::write(tmp.path().join("other"), b"other").unwrap();
+    fs::create_dir(tmp.path().join("dir")).unwrap();
+    let ds: usize = HOSTFS_DATA_START;
+    let status = |response: [u8; Message::PAYLOAD_SIZE]| -> i32 {
+        i32::from_le_bytes(response[ds..ds + 4].try_into().unwrap())
+    };
+    for payload in [
+        make_unlink_request("file/"),
+        make_unlink_request("file/."),
+        make_unlink_request("file/.."),
+        make_rename_request("file/", "renamed"),
+        make_rename_request("file", "missing/"),
+        make_rename_request("file", "other/"),
+        make_rename_request("file/..", "renamed"),
+        make_rename_request("dir", "file/.."),
+    ] {
+        assert_eq!(status(handler.handle_request(&payload).unwrap()), HOSTFS_ERR_NOT_DIR);
+    }
+    for parts in [
+        make_long_unlink_parts("file/", OperationId::from_raw(190)),
+        make_long_unlink_parts("file/..", OperationId::from_raw(197)),
+        make_long_rename_parts("file", "missing/", OperationId::from_raw(191)),
+        make_long_rename_parts("file/..", "renamed", OperationId::from_raw(195)),
+    ] {
+        assert_eq!(status(feed_parts(&mut handler, &parts)), HOSTFS_ERR_NOT_DIR);
+    }
+    for payload in [
+        make_unlink_request("missing/.."),
+        make_rename_request("missing/", "file"),
+        make_rename_request("missing", "file/"),
+        make_rename_request("missing/..", "file"),
+        make_rename_request("dir", "missing/.."),
+    ] {
+        assert_eq!(status(handler.handle_request(&payload).unwrap()), HOSTFS_ERR_NOT_FOUND);
+    }
+    for parts in [
+        make_long_unlink_parts("missing/..", OperationId::from_raw(198)),
+        make_long_rename_parts("missing/", "file", OperationId::from_raw(194)),
+        make_long_rename_parts("missing/..", "file", OperationId::from_raw(196)),
+    ] {
+        assert_eq!(status(feed_parts(&mut handler, &parts)), HOSTFS_ERR_NOT_FOUND);
+    }
+    #[cfg(windows)]
+    for payload in [
+        make_unlink_request("file\\"),
+        make_rename_request("file", "other\\."),
+    ] {
+        assert_eq!(status(handler.handle_request(&payload).unwrap()), HOSTFS_ERR_NOT_DIR);
+    }
+    for payload in [
+        make_unlink_request("dir/"),
+        make_unlink_request("dir/.."),
+        make_rename_request("file", "dir/"),
+    ] {
+        assert_eq!(status(handler.handle_request(&payload).unwrap()), HOSTFS_ERR_IS_DIR);
+    }
+    assert!(tmp.path().join("dir").is_dir());
+    assert_eq!(fs::read(tmp.path().join("file")).unwrap(), b"file");
+    assert_eq!(fs::read(tmp.path().join("other")).unwrap(), b"other");
+    assert!(!tmp.path().join("missing").exists() && !tmp.path().join("renamed").exists());
+    let response = handler
+        .handle_request(&make_rename_request("dir", "moved/"))
+        .unwrap();
+    assert_eq!(status(response), 0);
+    assert!(tmp.path().join("moved").is_dir());
+
+    // A link to a directory is not one: a rename that requires a directory moves neither the link
+    // nor the directory that it leads to.
+    host_dir_link(&tmp.path().join("moved"), &tmp.path().join("alias"));
+    for payload in [
+        make_rename_request("alias/", "renamed"),
+        make_rename_request("alias", "missing/"),
+    ] {
+        assert_eq!(status(handler.handle_request(&payload).unwrap()), HOSTFS_ERR_NOT_DIR);
+    }
+    let parts = make_long_rename_parts("alias/", "renamed", OperationId::from_raw(192));
+    assert_eq!(status(feed_parts(&mut handler, &parts)), HOSTFS_ERR_NOT_DIR);
+    // Nor does a directory replace the link, or the empty directory that the link leads to.
+    fs::create_dir(tmp.path().join("source")).unwrap();
+    let payload = make_rename_request("source", "alias/");
+    assert_eq!(status(handler.handle_request(&payload).unwrap()), HOSTFS_ERR_NOT_DIR);
+    let parts = make_long_rename_parts("source", "alias/", OperationId::from_raw(193));
+    assert_eq!(status(feed_parts(&mut handler, &parts)), HOSTFS_ERR_NOT_DIR);
+    assert!(tmp.path().join("source").is_dir());
+    assert!(tmp.path().join("moved").is_dir());
+    assert!(fs::symlink_metadata(tmp.path().join("alias")).is_ok());
+    assert!(!tmp.path().join("renamed").exists() && !tmp.path().join("missing").exists());
+}
+
+/// Paths relative to a directory descriptor follow the same rules: the unlink of a file named with
+/// a trailing separator, and its rename from or to such a path, or its unlink or rename from a final
+/// `..` after it, fail with `ENOTDIR`, and the rename of a missing entry named so with `ENOENT`, and
+/// the file stays.
+#[test]
+fn test_trailing_separator_relative_to_a_directory() {
+    use SystemCallMessageKind::*;
+    use long_msg::*;
+
+    let (mut handler, tmp) = setup();
+    fs::create_dir(tmp.path().join("sub")).unwrap();
+    fs::write(tmp.path().join("sub/file"), b"file").unwrap();
+    let sub: i32 = open_file(&mut handler, "sub", O_RDONLY | O_DIRECTORY);
+    assert!(sub > 0, "open sub: {sub}");
+    let at = |path: &'static str| RequestPath::at(sub, path.as_bytes());
+    let op_id: OperationId = OperationId::from_raw(197);
+    let requests = [
+        (
+            HostFsUnlinkRequestPart,
+            serialize_long_unlink_request(op_id, at("file/")),
+            HOSTFS_ERR_NOT_DIR,
+        ),
+        (
+            HostFsUnlinkRequestPart,
+            serialize_long_unlink_request(op_id, at("file/..")),
+            HOSTFS_ERR_NOT_DIR,
+        ),
+        (
+            HostFsRenameRequestPart,
+            serialize_long_rename_request(op_id, at("file/"), at("new")),
+            HOSTFS_ERR_NOT_DIR,
+        ),
+        (
+            HostFsRenameRequestPart,
+            serialize_long_rename_request(op_id, at("file"), at("new/")),
+            HOSTFS_ERR_NOT_DIR,
+        ),
+        (
+            HostFsRenameRequestPart,
+            serialize_long_rename_request(op_id, at("file/.."), at("new")),
+            HOSTFS_ERR_NOT_DIR,
+        ),
+        (
+            HostFsRenameRequestPart,
+            serialize_long_rename_request(op_id, at("missing/"), at("file")),
+            HOSTFS_ERR_NOT_FOUND,
+        ),
+    ];
+    for (kind, data, expected) in requests {
+        let parts = split_into_parts(kind, &data.expect("serialize request"));
+        let response = feed_parts(&mut handler, &parts);
+        let status = i32::from_le_bytes(
+            response[HOSTFS_DATA_START..HOSTFS_DATA_START + 4]
+                .try_into()
+                .expect("response status"),
+        );
+        assert_eq!(status, expected, "{kind:?}");
+    }
+    assert_eq!(fs::read(tmp.path().join("sub/file")).unwrap(), b"file");
+    assert!(!tmp.path().join("sub/new").exists());
+}
+
 //==================================================================================================
 // Tests: Lseek
 //==================================================================================================

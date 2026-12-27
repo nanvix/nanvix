@@ -166,3 +166,39 @@ void test_path_errno(void)
 
     fprintf(stderr, "path errno: all passed\n");
 }
+
+// A trailing slash requires a directory: unlink() of a file named with one, and rename() of a file
+// from or to a name with one, fail with ENOTDIR and leave the files in place, while rename() of a
+// missing file still fails with ENOENT, and a directory still renames to a name with one.
+void test_path_errno_trailing_slash(void)
+{
+    fprintf(stderr, "testing trailing slashes after files ... ");
+    create_file("pe_ts_file");
+    create_file("pe_ts_other");
+    assert(mkdir("pe_ts_dir", S_IRWXU) == 0);
+
+    errno = 0;
+    assert(unlink("pe_ts_file/") == -1 && errno == ENOTDIR);
+    errno = 0;
+    assert(unlinkat(AT_FDCWD, "pe_ts_file/", 0) == -1 && errno == ENOTDIR);
+    errno = 0;
+    assert(rename("pe_ts_file", "pe_ts_new/") == -1 && errno == ENOTDIR);
+    errno = 0;
+    assert(rename("pe_ts_file", "pe_ts_other/") == -1 && errno == ENOTDIR);
+    errno = 0;
+    assert(rename("pe_ts_file/", "pe_ts_new") == -1 && errno == ENOTDIR);
+    errno = 0;
+    assert(rename("pe_ts_gone/", "pe_ts_other") == -1 && errno == ENOENT);
+    errno = 0;
+    assert(rename("pe_ts_gone", "pe_ts_other/") == -1 && errno == ENOENT);
+    struct stat st;
+    assert(stat("pe_ts_file", &st) == 0 && stat("pe_ts_other", &st) == 0);
+    errno = 0;
+    assert(stat("pe_ts_new", &st) == -1 && errno == ENOENT);
+
+    assert(rename("pe_ts_dir", "pe_ts_moved/") == 0);
+    assert(stat("pe_ts_moved", &st) == 0 && S_ISDIR(st.st_mode));
+    assert(rmdir("pe_ts_moved") == 0);
+    assert(unlink("pe_ts_other") == 0 && unlink("pe_ts_file") == 0);
+    fprintf(stderr, "passed\n");
+}

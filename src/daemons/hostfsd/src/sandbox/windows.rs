@@ -466,9 +466,26 @@ pub(super) fn remove_dir(dir: &File, name: &OsStr) -> io::Result<()> {
     delete(&file, false)
 }
 
-/// Renames the entry `from` of `from_dir` to `to` in `to_dir`, replacing an existing entry.
-pub(super) fn rename(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
-    let file: File = create(from_dir, Some(from), DELETE, FILE_OPEN, FILE_OPEN_REPARSE_POINT)?;
+/// Renames the entry `from` of `from_dir` to `to` in `to_dir`, replacing an existing entry, and
+/// only if `from` is a directory, not a link to one, if `directory` is set (`ENOTDIR`), as the
+/// handle that moves the entry tells.
+pub(super) fn rename(
+    from_dir: &File,
+    from: &OsStr,
+    directory: bool,
+    to_dir: &File,
+    to: &OsStr,
+) -> io::Result<()> {
+    // The handle that moves the entry is opened as a directory if the entry must be one.
+    let options: u32 = match directory {
+        true => FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+        false => FILE_OPEN_REPARSE_POINT,
+    };
+    let file: File = create(from_dir, Some(from), DELETE, FILE_OPEN, options)?;
+    // A link or a junction to a directory opens as a directory too, but it is not one.
+    if directory && !file.metadata()?.is_dir() {
+        return Err(ErrorKind::NotADirectory.into());
+    }
     let flags: u32 = FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS;
     match set_name(&file, FileRenameInformationEx, flags, to_dir, to) {
         Err(error) if unsupported(&error) => {
