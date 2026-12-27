@@ -14,6 +14,7 @@ use ::sysapi::{
         sigevent,
         sigval,
         SIGEV_SIGNAL,
+        SIGEV_THREAD,
     },
     sys_types::{
         clockid_t,
@@ -39,7 +40,9 @@ use ::syslog::trace_syscall;
 ///   CPU-time clock expires up to one scheduling quantum late, and that clock counts the time
 ///   during which the host deschedules the virtual processor as CPU time.
 /// - `sevp`: Notification of the expirations of the timer, or null to post `SIGALRM` with the
-///   timer ID as its value.
+///   timer ID as its value. A `SIGEV_THREAD` notification calls its function on a helper thread
+///   that runs the functions of all these timers one at a time, with every signal blocked: the
+///   expirations meanwhile count as overruns, and `sigev_notify_attributes` is not applied.
 /// - `timerid`: Storage for the ID of the timer.
 ///
 /// # Return Value
@@ -49,11 +52,12 @@ use ::syslog::trace_syscall;
 ///
 /// # Errors
 ///
-/// - [`ErrorCode::TryAgain`] if the calling process already has `TIMER_MAX` timers.
+/// - [`ErrorCode::TryAgain`] if the calling process already has `TIMER_MAX` timers, or if `sevp`
+///   requests `SIGEV_THREAD` and the helper thread cannot be created.
 /// - [`ErrorCode::BadAddress`] if `timerid` is null.
 /// - [`ErrorCode::InvalidArgument`] if `clock_id` names an unknown clock, or if `sevp` requests
-///   another notification method than `SIGEV_NONE` and `SIGEV_SIGNAL` (`SIGEV_THREAD` is not
-///   supported), or an invalid signal.
+///   another notification method than `SIGEV_NONE`, `SIGEV_SIGNAL` and `SIGEV_THREAD`, an invalid
+///   signal, or `SIGEV_THREAD` without a function.
 /// - [`ErrorCode::OperationNotSupported`] if `clock_id` names the CPU-time clock of a thread
 ///   (`CLOCK_THREAD_CPUTIME_ID`, or an identifier that `pthread_getcpuclockid()` returns), or of
 ///   another process.
@@ -62,9 +66,9 @@ use ::syslog::trace_syscall;
 ///
 /// This function is unsafe because it dereferences raw pointers. It is safe to call it if `sevp` is
 /// null or points to a `sigevent` whose members that its notification method uses are set:
-/// `sigev_notify`, and also `sigev_signo` and `sigev_value` for `SIGEV_SIGNAL`. The other members
-/// are not read, so they may be left unset. `timerid` must be null or point to writable storage
-/// for a `timer_t`.
+/// `sigev_notify`, and also `sigev_signo` and `sigev_value` for `SIGEV_SIGNAL`, or
+/// `sigev_notify_function` and `sigev_value` for `SIGEV_THREAD`. The other members are not read,
+/// so they may be left unset. `timerid` must be null or point to writable storage for a `timer_t`.
 ///
 /// # References
 ///
@@ -124,7 +128,8 @@ pub unsafe extern "C" fn timer_create(
 /// # Safety
 ///
 /// `sevp` must point to a `sigevent` whose `sigev_notify` member is set, and also its `sigev_signo`
-/// and `sigev_value` members if `sigev_notify` is `SIGEV_SIGNAL`.
+/// and `sigev_value` members if `sigev_notify` is `SIGEV_SIGNAL`, or its `sigev_notify_function`
+/// and `sigev_value` members if `sigev_notify` is `SIGEV_THREAD`.
 ///
 unsafe fn read_event(sevp: *const sigevent) -> sigevent {
     // SAFETY: the caller guarantees that `sevp` points to a `sigevent` whose `sigev_notify` member
@@ -144,6 +149,13 @@ unsafe fn read_event(sevp: *const sigevent) -> sigevent {
         // value is copied as a whole union, because the caller may have set any of its members.
         unsafe {
             event.sigev_signo = ptr::addr_of!((*sevp).sigev_signo).read();
+            event.sigev_value = ptr::addr_of!((*sevp).sigev_value).read();
+        }
+    } else if sigev_notify == SIGEV_THREAD {
+        // SAFETY: the caller guarantees that a `SIGEV_THREAD` notification sets these members. The
+        // value is copied as a whole union, as above.
+        unsafe {
+            event.sigev_notify_function = ptr::addr_of!((*sevp).sigev_notify_function).read();
             event.sigev_value = ptr::addr_of!((*sevp).sigev_value).read();
         }
     }

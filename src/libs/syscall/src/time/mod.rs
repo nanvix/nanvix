@@ -8,7 +8,10 @@
 cfg_if::cfg_if! {
     if #[cfg(feature = "syscall")] {
         mod syscall;
-        pub(crate) use self::syscall::cpu_clock;
+        pub(crate) use self::syscall::{
+            cpu_clock,
+            timer_thread,
+        };
         pub use self::syscall::{
             clock_getres,
             clock_gettime,

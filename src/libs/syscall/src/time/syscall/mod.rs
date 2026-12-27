@@ -11,6 +11,7 @@ mod clock_nanosleep;
 pub(crate) mod cpu_clock;
 mod nanosleep;
 mod timer;
+pub(crate) mod timer_thread;
 
 //==================================================================================================
 // Exports
