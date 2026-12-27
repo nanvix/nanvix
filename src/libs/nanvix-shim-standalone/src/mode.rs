@@ -157,8 +157,11 @@ pub struct StandaloneRuntime {
     ramfs_image: Mutex<Option<PathBuf>>,
     /// Directory to which `prepare()` extracts the files of the task from an `lcow-layer` mount.
     rootfs_directory: Mutex<Option<PathBuf>>,
-    exit_result: tokio::sync::watch::Sender<ExitState>,
-    exit_rx: Mutex<tokio::sync::watch::Receiver<ExitState>>,
+    /// Exit status of the workload of the task. Its lock also binds the endpoint of nanvixd and the
+    /// VM of the task to it: `cleanup()` marks the task deleted under it, and `start()` and
+    /// `kill()` take them under it, together with the sender of the exit status (see
+    /// [`TaskExit`]).
+    exit: Mutex<TaskExit>,
 }
 
 /// Internal state after prepare() — everything needed to launch an application.
@@ -200,6 +203,20 @@ struct ExitState {
     pending: usize,
     /// Whether a request was rejected or failed, or nanvixd exited.
     failed: bool,
+}
+
+/// Exit status of the workload of a task (see [`ExitState`]), on a channel of its own: once
+/// `cleanup()` completes, it gives the next task a new one, so that the jobs of the deleted task,
+/// which may still end (the watcher of nanvixd, and WAIT and KILL requests in flight), cannot
+/// change the exit status of the next. Until then, the task keeps its exit status, for a
+/// `cleanup()` that fails and is retried.
+struct TaskExit {
+    /// Sender of the exit status, which the jobs of the task hold.
+    tx: watch::Sender<ExitState>,
+    /// Receiver of the exit status, which `wait()` and `state()` read.
+    rx: watch::Receiver<ExitState>,
+    /// Whether `cleanup()` deleted the task: `start()` and `kill()` then no longer reach it.
+    deleted: bool,
 }
 
 /// How a WAIT or KILL request ended (see [`ExitState`]).
@@ -252,7 +269,6 @@ enum HttpTimeout {
 impl StandaloneRuntime {
     /// Create a new standalone workload runtime.
     pub fn new(id: String, config: NanvixRuntimeConfig) -> Self {
-        let (exit_tx, exit_rx) = tokio::sync::watch::channel(ExitState::default());
         Self {
             id,
             config,
@@ -262,8 +278,7 @@ impl StandaloneRuntime {
             user_vm_id: Mutex::new(None),
             ramfs_image: Mutex::new(None),
             rootfs_directory: Mutex::new(None),
-            exit_result: exit_tx,
-            exit_rx: Mutex::new(exit_rx),
+            exit: Mutex::new(TaskExit::new()),
         }
     }
 
@@ -345,7 +360,7 @@ impl StandaloneRuntime {
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(SERVER_READY_TIMEOUT_SECS);
 
-        let mut exit_rx = self.exit_rx.lock().await.clone();
+        let mut exit_rx = self.exit.lock().await.rx.clone();
 
         loop {
             if tokio::time::Instant::now() > deadline {
@@ -574,7 +589,7 @@ impl WorkloadRuntime for StandaloneRuntime {
         *self.http_addr.lock().await = Some(http_addr.clone());
 
         // Spawn background task to detect daemon crash.
-        let exit_tx = self.exit_result.clone();
+        let exit_tx = self.exit.lock().await.tx.clone();
         let id_clone = self.id.clone();
         tokio::spawn(async move {
             let (status, _, stderr) = tokio::join!(
@@ -626,6 +641,13 @@ impl WorkloadRuntime for StandaloneRuntime {
     }
 
     async fn start(&self) -> anyhow::Result<u32> {
+        // The task to start, which a cleanup() meanwhile deletes (see `exit`).
+        let (exit_tx, http_addr): (watch::Sender<ExitState>, Option<String>) = {
+            let exit = self.exit.lock().await;
+            anyhow::ensure!(!exit.deleted, "task deleted");
+            (exit.tx.clone(), self.http_addr.lock().await.clone())
+        };
+
         let sandbox: PreparedSandbox = self
             .sandbox
             .lock()
@@ -633,12 +655,8 @@ impl WorkloadRuntime for StandaloneRuntime {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("sandbox not prepared — call prepare() first"))?;
 
-        let http_addr: String = self
-            .http_addr
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("nanvixd HTTP server not started"))?;
+        let http_addr: String =
+            http_addr.ok_or_else(|| anyhow::anyhow!("nanvixd HTTP server not started"))?;
 
         log::info!("[{}] spawning application via nanvixd HTTP API", self.id);
 
@@ -674,9 +692,17 @@ impl WorkloadRuntime for StandaloneRuntime {
         // even if the KILL request of kill() stopped it. This request is in flight before kill()
         // can send its own, so that the failure of either leaves the exit status unknown while the
         // other is still in flight (see ExitState). As the application may run arbitrarily long,
-        // no timeout bounds the reply.
-        let collector: KillRequest = KillRequest::new(&self.exit_result);
-        *self.user_vm_id.lock().await = Some(vm_id);
+        // no timeout bounds the reply. The VM belongs to the task only if cleanup() did not delete
+        // the task while nanvixd created it: cleanup() then stopped nanvixd, and with it the VM.
+        let collector: KillRequest = {
+            let exit = self.exit.lock().await;
+            if exit.deleted || !exit.tx.same_channel(&exit_tx) {
+                log::warn!("[{}] task deleted while it started (user_vm_id={})", self.id, vm_id);
+                anyhow::bail!("task deleted while it started");
+            }
+            *self.user_vm_id.lock().await = Some(vm_id);
+            KillRequest::new(&exit_tx)
+        };
 
         let id_clone = self.id.clone();
         let addr_clone = http_addr.clone();
@@ -702,27 +728,31 @@ impl WorkloadRuntime for StandaloneRuntime {
     async fn kill(&self, signal: u32) -> anyhow::Result<()> {
         log::info!("[{}] killing standalone workload (signal={})", self.id, signal);
 
-        let http_addr = self.http_addr.lock().await.clone();
-        let vm_id = *self.user_vm_id.lock().await;
-
-        if let (Some(addr), Some(id)) = (http_addr, vm_id) {
-            // nanvixd stops the VM at once for SIGKILL, and replies with exit status 128 + the
-            // signal once the VM stopped. It delivers any other signal to the guest, which may
-            // handle it, and replies once the guest acknowledges it, as kill(2) returns: the WAIT
-            // request of start() then gets the exit status of the guest, and containerd escalates to
-            // SIGKILL if the guest does not exit in time. Fail if nanvixd does not reply in time,
-            // instead of waiting for it. The request itself keeps waiting, as it may still get the
-            // exit status of the guest.
-            KillRequest::new(&self.exit_result)
-                .send_within(&self.id, &addr, id, signal, HTTP_TIMEOUT)
-                .await?;
-        } else {
-            // Fall back to killing the daemon process directly.
+        // The VM of the task to kill, whose exit status the KILL request may get, or its daemon, if
+        // it has no VM yet, which a cleanup() of the task could otherwise hand to the next task
+        // meanwhile: hold the lock of the exit status until the daemon is signaled (see `exit`).
+        let exit = self.exit.lock().await;
+        anyhow::ensure!(!exit.deleted, "task deleted");
+        let http_addr: Option<String> = self.http_addr.lock().await.clone();
+        let Some((addr, id)) = http_addr.zip(*self.user_vm_id.lock().await) else {
             let mut proc_guard = self.daemon.lock().await;
             if let Some(ref mut proc) = *proc_guard {
                 proc.kill(signal).await?;
             }
-        }
+            return Ok(());
+        };
+        let request: KillRequest = KillRequest::new(&exit.tx);
+        drop(exit);
+
+        // nanvixd stops the VM at once for SIGKILL, and replies with exit status 128 + the signal
+        // once the VM stopped. It delivers any other signal to the guest, which may handle it, and
+        // replies once the guest acknowledges it, as kill(2) returns: the WAIT request of start()
+        // then gets the exit status of the guest, and containerd escalates to SIGKILL if the guest
+        // does not exit in time. Fail if nanvixd does not reply in time, instead of waiting for it.
+        // The request itself keeps waiting, as it may still get the exit status of the guest.
+        request
+            .send_within(&self.id, &addr, id, signal, HTTP_TIMEOUT)
+            .await?;
 
         Ok(())
     }
@@ -730,7 +760,7 @@ impl WorkloadRuntime for StandaloneRuntime {
     async fn wait(&self) -> (u32, DateTime<Utc>) {
         log::info!("[{}] waiting for standalone workload", self.id);
 
-        let mut rx = self.exit_rx.lock().await.clone();
+        let mut rx = self.exit.lock().await.rx.clone();
         loop {
             if let Some(exit_code) = rx.borrow().exit_status() {
                 return (exit_code, Utc::now());
@@ -744,10 +774,16 @@ impl WorkloadRuntime for StandaloneRuntime {
     async fn cleanup(&self) -> anyhow::Result<()> {
         log::info!("[{}] cleaning up standalone sandbox", self.id);
 
+        // Mark the task deleted first, so that a start() or kill() of the task in progress no
+        // longer reaches it (see `exit`), but keep its exit status until the cleanup completes.
+        let (http_addr, vm_id): (Option<String>, Option<u64>) = {
+            let mut exit = self.exit.lock().await;
+            exit.deleted = true;
+            (self.http_addr.lock().await.clone(), *self.user_vm_id.lock().await)
+        };
+
         // Release the gateway endpoint of the VM, which the WAIT request of start() leaves in
         // place, before killing nanvixd, which then could not remove its socket file.
-        let http_addr = self.http_addr.lock().await.clone();
-        let vm_id = *self.user_vm_id.lock().await;
         if let (Some(addr), Some(id)) = (http_addr, vm_id) {
             let (message_type, body): (&str, String) =
                 exit_request(id, ExitRequest::Kill(CLEANUP_KILL_SIGNAL));
@@ -790,13 +826,14 @@ impl WorkloadRuntime for StandaloneRuntime {
         }
 
         *self.sandbox.lock().await = None;
+        *self.exit.lock().await = TaskExit::new();
 
         Ok(())
     }
 
     async fn state(&self) -> anyhow::Result<WorkloadState> {
         // Check if the exit status of the workload is known (see ExitState).
-        let exit_code: Option<u32> = self.exit_rx.lock().await.borrow().exit_status();
+        let exit_code: Option<u32> = self.exit.lock().await.rx.borrow().exit_status();
         if let Some(code) = exit_code {
             return Ok(WorkloadState::Stopped {
                 exit_code: code,
@@ -822,6 +859,19 @@ impl WorkloadRuntime for StandaloneRuntime {
                 exit_code: 0,
                 exited_at: Utc::now(),
             })
+        }
+    }
+}
+
+impl TaskExit {
+    /// Return the exit status of a new task, which is unknown.
+    fn new() -> Self {
+        let (tx, rx): (watch::Sender<ExitState>, watch::Receiver<ExitState>) =
+            watch::channel(ExitState::default());
+        Self {
+            tx,
+            rx,
+            deleted: false,
         }
     }
 }
