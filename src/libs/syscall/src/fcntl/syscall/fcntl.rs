@@ -34,8 +34,13 @@ pub fn fcntl(fd: i32, cmd: i32, arg: Option<c_int>) -> Result<c_int, Error> {
     ::syslog::trace!("fcntl(): fd={:?}, cmd={:?}, arg={:?}", fd, cmd, arg);
     // Flag queries and the F_DUPFD duplication family are served by vfsd on the slot it owns, so
     // they are addressed by the flat descriptor — for console descriptors too, whose slot vfsd owns
-    // even though their I/O is routed to the kernel by stream number.
-    let backend_fd: i32 = crate::fdtable::resolve_table_op(fd, "fcntl")?;
+    // even though their I/O is routed to the kernel by stream number. vfsd duplicates the slot of a
+    // socket, and keeps its descriptor flags, as for any descriptor, but not its status flags.
+    let backend_fd: i32 = if is_slot_command(cmd) {
+        crate::fdtable::resolve_slot(fd, "fcntl")?
+    } else {
+        crate::fdtable::resolve_table_op(fd, "fcntl")?
+    };
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
 
     // Build request and send it.
@@ -125,4 +130,15 @@ fn is_dup_command(cmd: i32) -> bool {
         F_DUPFD_CLOFORK,
     };
     matches!(cmd, F_DUPFD | F_DUPFD_CLOEXEC | F_DUPFD_CLOFORK)
+}
+
+/// Returns whether `cmd` is an `fcntl` command that vfsd serves on the slot of any descriptor,
+/// sockets included: a duplication command, or a query of the descriptor flags (`F_GETFD`,
+/// `F_SETFD`), which live on the slot.
+fn is_slot_command(cmd: i32) -> bool {
+    use ::sysapi::fcntl::file_control_request::{
+        F_GETFD,
+        F_SETFD,
+    };
+    is_dup_command(cmd) || matches!(cmd, F_GETFD | F_SETFD)
 }

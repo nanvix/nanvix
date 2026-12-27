@@ -261,16 +261,16 @@ pub(crate) fn resolve_socket(fd: i32, syscall_name: &str) -> Result<i32, Error> 
     }
 }
 
-/// Resolves `fd` for an operation that `vfsd` serves on its flat slot table itself — the descriptor
-/// flag queries (`fcntl(F_GETFD/F_SETFD/F_GETFL/F_SETFL)`) and the descriptor duplication family
-/// (`dup`/`dup2`/`fcntl(F_DUPFD)`).
+/// Resolves `fd` for an operation that `vfsd` serves on its flat slot table itself, but on the open
+/// file description of a descriptor that is not a socket: the status flag queries
+/// (`fcntl(F_GETFL/F_SETFL)`).
 ///
 /// Unlike [`resolve_vfs`], this accepts a console descriptor as well as a `vfsd`-served one, and it
 /// returns the *caller-facing flat descriptor* rather than the resolved `backend_fd`. That
 /// distinction matters for the console: its `backend_fd` is the standard stream number used to
 /// route I/O to the kernel, but these operations act on the slot `vfsd` owns, which is addressed by
-/// the flat number. Sockets and unknown descriptors are rejected (socket participation in this
-/// table lands in a later plan).
+/// the flat number. Sockets and unknown descriptors are rejected: `networkd`, which serves the I/O
+/// of a socket, does not observe the status flags of its open file description.
 pub(crate) fn resolve_table_op(fd: i32, syscall_name: &str) -> Result<i32, Error> {
     use ::sys::error::ErrorCode;
 
@@ -287,16 +287,18 @@ pub(crate) fn resolve_table_op(fd: i32, syscall_name: &str) -> Result<i32, Error
     }
 }
 
-/// Resolves `fd` for `fstat` and returns the flat descriptor that `vfsd` expects.
+/// Resolves `fd` for an operation that `vfsd` serves on the slot that it owns for every descriptor
+/// in its table, sockets included, and returns the flat descriptor that `vfsd` expects: `fstat`
+/// and `fstatvfs`, whose metadata `vfsd` synthesizes for console, terminal, and socket descriptors,
+/// the descriptor flag queries (`fcntl(F_GETFD/F_SETFD)`), and the descriptor duplication family
+/// (`dup`/`fcntl(F_DUPFD)`), as `dup2` duplicates the slot of any descriptor.
 ///
-/// `vfsd` answers `fstat` from the slot it owns for every descriptor in its table, and synthesizes
-/// the metadata of console, terminal, and socket descriptors. Like [`resolve_table_op`], this
-/// returns the *caller-facing flat descriptor* rather than the resolved `backend_fd`, because the
-/// slot is the operand: the `backend_fd` of a console is the standard stream number used to route
-/// its I/O, and that of a socket is the descriptor `networkd` assigned, so neither names the slot.
-/// Unlike [`resolve_table_op`], this accepts sockets. An unknown descriptor is rejected with
-/// `EBADF`.
-pub(crate) fn resolve_stat(fd: i32, syscall_name: &str) -> Result<i32, Error> {
+/// Like [`resolve_table_op`], this returns the *caller-facing flat descriptor* rather than the
+/// resolved `backend_fd`, because the slot is the operand: the `backend_fd` of a console is the
+/// standard stream number used to route its I/O, and that of a socket is the descriptor `networkd`
+/// assigned, so neither names the slot. Unlike [`resolve_table_op`], this accepts sockets. An
+/// unknown descriptor is rejected with `EBADF`.
+pub(crate) fn resolve_slot(fd: i32, syscall_name: &str) -> Result<i32, Error> {
     use ::sys::error::ErrorCode;
 
     match resolve_result(fd)? {

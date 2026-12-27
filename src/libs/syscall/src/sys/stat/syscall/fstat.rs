@@ -42,7 +42,7 @@ pub fn fstat(fd: i32, buf: &mut sys_stat::stat) -> Result<(), Error> {
     // caller-facing flat descriptor. It synthesizes the metadata of descriptors that it does not
     // serve I/O for: a console reports as a character device and a socket as a socket, each with
     // an identity that descriptors duplicated from it share.
-    let backend_fd: i32 = crate::fdtable::resolve_stat(fd, "fstat")?;
+    let backend_fd: i32 = crate::fdtable::resolve_slot(fd, "fstat")?;
 
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
     let mut message: Message =

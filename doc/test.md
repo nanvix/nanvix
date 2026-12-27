@@ -482,6 +482,16 @@ in the room left, without a further read. `alarm()` bounds that scenario. With `
 `waitpid()` whose handler calls `fstat()` once the child exited, must complete: the later call of
 the handler receives the response of the interrupted call first and sets it aside, and the
 restarted call must still take it. `alarm()` bounds both scenarios.
+The `posix/test-c-network` suite checks the descriptors of a loopback UDP socket connected to
+itself: `dup()` and `fcntl()` with `F_DUPFD`, `F_DUPFD_CLOEXEC`, and `F_DUPFD_CLOFORK` must give
+duplicates that send and receive through the socket, with the descriptor flags that their command
+sets, which `F_GETFD` and `F_SETFD` read and set per descriptor, and which the child of `fork()`
+must inherit, but for those flagged close-on-fork; the socket must stay open while one of its
+descriptors does. `read()` and `write()` must transfer as `recv()` and `send()` with no flags do,
+and `lseek()` must fail with `ESPIPE`. Asynchronous I/O requests on the socket must hold a duplicate
+of it until they complete: with a single descriptor free below the soft limit on open files, a read
+that waits for a datagram takes it, so that `dup()` fails with `EMFILE` and a write is not queued
+(`EAGAIN`) until the read gets the datagram; an empty read must transfer nothing.
 The `posix/test-c-signal-socket` suite has another thread signal the main thread, without
 `SA_RESTART`, while it waits in a loopback `accept()`, and in a `connect()` to a listener whose
 backlog is full. Both calls must fail with `EINTR`; the next `accept()` must get the connection that

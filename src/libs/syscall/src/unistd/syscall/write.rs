@@ -470,7 +470,18 @@ pub unsafe fn write_raw(
                 },
             )
         },
-        // stdin, sockets, and unroutable descriptors are not writable here.
+        // A socket writes as `send()` with no flags does, as POSIX specifies, but an empty write
+        // returns zero, as it does on other descriptors.
+        Some(res) if res.route == Route::Socket => {
+            let sent: usize = match len {
+                0 => 0,
+                // SAFETY: the caller guarantees that `buffer` is valid for reads of `len` bytes.
+                _ => unsafe { crate::sys::socket::syscall::send_raw(fd, buffer, len, 0) }?,
+            };
+            c_size_t::try_from(sent)
+                .map_err(|_| Error::new(ErrorCode::ValueOutOfRange, "write: count out of range"))
+        },
+        // stdin and unroutable descriptors are not writable here.
         _ => {
             ::syslog::warn!("write(): bad file descriptor fd={fd}");
             Err(Error::new(ErrorCode::BadFile, "write: fd is not a VFS fd"))

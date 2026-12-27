@@ -393,7 +393,18 @@ pub unsafe fn read_raw(
             Some(res) if matches!(res.route, Route::Vfs | Route::Terminal) => unsafe {
                 read_ipc(res.backend_fd, buffer, len, ReadBackend::try_from(res.route)?)
             },
-            // stdout/stderr, sockets, and unroutable descriptors are not readable here.
+            // A socket reads as `recv()` with no flags does, as POSIX specifies, but an empty read
+            // returns zero, as it does on other descriptors.
+            Some(res) if res.route == Route::Socket => {
+                let received: usize = match len {
+                    0 => 0,
+                    // SAFETY: the caller guarantees that `buffer` is valid for writes of `len` bytes.
+                    _ => unsafe { crate::sys::socket::syscall::recv_raw(fd, buffer, len, 0) }?,
+                };
+                c_size_t::try_from(received)
+                    .map_err(|_| Error::new(ErrorCode::ValueOutOfRange, "read: count out of range"))
+            },
+            // stdout/stderr and unroutable descriptors are not readable here.
             _ => {
                 ::syslog::warn!("read(): bad file descriptor fd={fd}");
                 Err(Error::new(ErrorCode::BadFile, "read: bad file descriptor"))
