@@ -413,17 +413,30 @@ pub(in crate::hal::platform) fn do_shutdown(status: usize) -> ! {
 /// # Description
 ///
 /// Requests the VMM to create a snapshot of the virtual machine state.
-/// The snapshot command is issued via a port I/O write to the VMM control port.
-/// The VMM will pause the vCPU, save VM state to disk, and resume execution.
-/// On restore, execution resumes from the instruction following this call.
+/// The snapshot command is issued via a port I/O write to the VMM control port. The VMM pauses the
+/// vCPU, saves the VM state to disk, and ends the VM. On restore, execution resumes from the
+/// instruction following the port I/O write. While host I/O of the guest that settles once the
+/// guest runs on is live, such as replies in transit to the guest, the VMM does not take the
+/// snapshot, and resumes the vCPU at once.
 ///
-pub fn snapshot() {
+/// # Returns
+///
+/// `true` if the VMM took the snapshot, which the guest resumed from, or `false` if it did not take
+/// it, as host I/O of the guest was busy: the caller may request it again once the guest ran on.
+///
+pub fn snapshot() -> bool {
     // SAFETY: The port I/O write targets the VMM control port with a well-known snapshot
     // command value. The VMM is guaranteed to support this command on the microvm platform.
     unsafe {
         let cmd: u16 = ::config::microvm::DEFAULT_VMM_SNAPSHOT_CMD;
         ::arch::io::out32(::config::microvm::DEFAULT_VMM_PORT, (cmd as u32) << 16);
     }
+    // SAFETY: The control registers are memory-mapped at fixed addresses that are valid and mapped
+    // on the MicroVM platform. The VMM writes the status before it resumes the vCPU, and before it
+    // takes a snapshot, which then holds it.
+    let status: u32 =
+        unsafe { read_control_register(::config::microvm::DEFAULT_MICROVM_CTRL_SNAPSHOT_STATUS) };
+    status != ::config::microvm::SNAPSHOT_STATUS_BUSY
 }
 
 ///

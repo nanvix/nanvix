@@ -432,6 +432,20 @@ pub mod microvm {
     /// through [`DEFAULT_ENTROPY_PORT`]. Zero means that the VMM supplies no entropy.
     pub const DEFAULT_MICROVM_CTRL_ENTROPY_GENERATION: usize = 0x00000018;
 
+    /// Default base address for the snapshot status register (32-bit wide read-only register).
+    /// The VMM writes the outcome of a snapshot request of the guest there before the vCPU
+    /// resumes: [`SNAPSHOT_STATUS_TAKEN`], which a snapshot holds, so that a VM restored from it
+    /// reads it, or [`SNAPSHOT_STATUS_BUSY`].
+    pub const DEFAULT_MICROVM_CTRL_SNAPSHOT_STATUS: usize = 0x0000001c;
+
+    /// Snapshot status: the VMM took the snapshot, and the guest runs on from it.
+    pub const SNAPSHOT_STATUS_TAKEN: u32 = 0;
+
+    /// Snapshot status: the VMM did not take the snapshot, as host I/O of the guest that settles
+    /// once the guest runs on was live, such as replies in transit to the guest. The guest may
+    /// request the snapshot again.
+    pub const SNAPSHOT_STATUS_BUSY: u32 = 1;
+
     /// Offset of the kernel arguments length field (u16, little-endian).
     pub const DEFAULT_MICROVM_CTRL_KERNEL_ARGS_LEN: usize = 0x00000efc;
 

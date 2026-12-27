@@ -16,6 +16,7 @@ mod entropy;
 pub mod guest;
 mod pvclock;
 pub mod ramfs;
+mod snapshot;
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "whp")] {
@@ -47,10 +48,7 @@ use crate::vmm::{
 };
 #[cfg(target_os = "linux")]
 use crate::{
-    host_io::{
-        HostIo,
-        SnapshotGuard,
-    },
+    host_io::HostIo,
     orchestrator::{
         VcpuControlCommand,
         VcpuControlResponse,
@@ -1452,9 +1450,11 @@ impl Vmm {
     ///
     /// On success, returns `Ok(true)` when a snapshot was actually written to disk (caller should
     /// treat this as a "save and exit" event), and `Ok(false)` when the snapshot OUT was silently
-    /// absorbed via `skip_next_snapshot` (caller should continue running the restored guest).
-    /// Otherwise, returns an error, for instance when the host holds I/O state of the guest that
-    /// the snapshot cannot capture (see [`HostIo::check_snapshot`]).
+    /// absorbed via `skip_next_snapshot`, or when host I/O of the guest that settles once the guest
+    /// runs on is live, which the snapshot status register then tells the guest kernel, so that it
+    /// requests the snapshot again (caller should continue running the guest). Otherwise, returns
+    /// an error, for instance when the guest holds a host file or socket open, which the snapshot
+    /// cannot capture (see [`HostIo::check_snapshot`]).
     ///
     async fn handle_snapshot(&self) -> Result<bool> {
         // Locking: the lock is scoped tightly because `create_snapshot()` re-acquires
@@ -1476,9 +1476,11 @@ impl Vmm {
             locked_inner.kernel_filename.clone()
         };
         // Hold back the messages for the guest from the check until the snapshot is taken.
-        let _host_io: Option<SnapshotGuard> = match &self.host_io {
-            Some(host_io) => Some(host_io.check_snapshot().await?),
-            None => None,
+        let request: snapshot::SnapshotRequest =
+            snapshot::check_request(self.host_io.as_ref()).await?;
+        snapshot::write_status(&mut *self.vmem.lock().await, &request)?;
+        let snapshot::SnapshotRequest::Take(_host_io) = request else {
+            return Ok(false);
         };
         match self.create_snapshot(kernel_filename).await {
             Ok(()) => {

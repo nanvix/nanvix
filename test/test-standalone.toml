@@ -1033,6 +1033,17 @@ extra_nanvixd_args = "-mount ./bin/mount-test-data"
 iterations = 1
 expected_exit_code = 32
 
+# A snapshot that the guest requests first thing, before any request to vfsd, while replies of the
+# host to the startup of the daemons may still be in transit, waits for them: the VMM reports it
+# busy, and the kernel requests it again once they arrived.
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "snapshot-restore"
+program = "./bin/test-rust-snapshot-test.initrd"
+program_args = "--early"
+iterations = 1
+expected_exit_code = 32
+
 # The VMM refuses a snapshot while the guest holds a host file open, which a restored guest could
 # not use, and the VM ends with that error, which nanvixd reports with exit status 255.
 [[tests]]

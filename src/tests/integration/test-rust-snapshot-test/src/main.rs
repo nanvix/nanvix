@@ -82,6 +82,10 @@ const HOSTFS_FILE: &str = "/mnt/input.txt";
 /// Line printed once the workload holds the host file open, right before it requests the snapshot.
 const HOSTFS_OPEN_MARKER: &[u8] = b"hostfs file open\n";
 
+/// Flag passed by the test harness to request the snapshot first thing, before any request to
+/// vfsd, while replies of the host to the startup of the daemons may still be in transit.
+const EARLY_FLAG: &[u8] = b"--early";
+
 /// The snapshot-restore executor waits two seconds before restoring.
 const MIN_SNAPSHOT_AGE: Duration = Duration::from_secs(1);
 
@@ -156,6 +160,10 @@ fn has_flag(flag: &[u8]) -> bool {
 /// closing the file again, so the VMM takes the snapshot; the restored guest then reads the host
 /// file again through the hostfs worker of the restoring host.
 ///
+/// With `--early`, the workload requests the snapshot before any request to vfsd, without printing
+/// a sample first, while replies of the host to the startup of the daemons may still be in transit:
+/// the VMM then reports the snapshot busy, and the kernel requests it again once they arrived.
+///
 #[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
     if !should_snapshot() {
@@ -164,7 +172,9 @@ pub fn main() -> Result<(), Error> {
     let hostfs_open: bool = has_flag(HOSTFS_OPEN_FLAG);
     let hostfs_idle: bool = has_flag(HOSTFS_IDLE_FLAG);
 
-    print_entropy_sample()?;
+    if !has_flag(EARLY_FLAG) {
+        print_entropy_sample()?;
+    }
     let (before, monotonic_before): (SystemTime, SystemTime) = sample_clocks()?;
     let open_file: Option<RegularFile> = if hostfs_open {
         ::syscall::sys::mount::mount("", "/mnt", "hostfs", 0)?;

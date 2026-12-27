@@ -208,7 +208,9 @@ static PERF_KLOG_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether the guest is entitled to take a VM snapshot.
 /// Set to `true` during boot when the `snapshot` kernel option is present.
-/// Consumed (set to `false`) on the first successful snapshot request.
+/// Consumed (set to `false`) while a snapshot request is in progress, and for good once the VMM
+/// takes the snapshot. A request that the VMM reports busy gives it back (see
+/// [`restore_snapshot_permission()`]).
 static SNAPSHOT_ALLOWED: AtomicBool = AtomicBool::new(false);
 
 /// Attempts to consume the one-time snapshot permission.
@@ -219,6 +221,12 @@ pub(crate) fn try_consume_snapshot() -> bool {
     SNAPSHOT_ALLOWED
         .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
+}
+
+/// Gives back the snapshot permission that [`try_consume_snapshot()`] consumed, for a snapshot that
+/// the VMM did not take, as host I/O of the guest was busy.
+pub(crate) fn restore_snapshot_permission() {
+    SNAPSHOT_ALLOWED.store(true, Ordering::SeqCst);
 }
 
 //==================================================================================================
