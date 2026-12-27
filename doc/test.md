@@ -450,7 +450,14 @@ leaves its target open, also as the target is at or above the soft limit on open
 them on its descriptor did; and `lio_listio()`, which waits for its requests with `LIO_WAIT` (and
 fails with `EIO` if one fails, or with `EINTR` once a handler ran), queues none of an invalid list
 (`EINVAL`), or of a list that does not fit in `AIO_MAX` (`EAGAIN`), as well as
-`_POSIX_ASYNCHRONOUS_IO` and `AIO_LISTIO_MAX`, which `sysconf()` reports.
+`_POSIX_ASYNCHRONOUS_IO` and `AIO_LISTIO_MAX`, which `sysconf()` reports. Its `SIGEV_THREAD` cases
+check that a write, a read, a synchronization, and a canceled request call their functions once
+they completed, on another thread than the main one; that a list of `lio_listio()` with
+`LIO_NOWAIT` calls its function once all its requests completed, and an empty list at once, while
+`LIO_WAIT` ignores it; that a child of `fork()` gets no notification of its parent, and that its
+own requests notify theirs; and that `exec()`, while a notification is pending, replaces the image,
+or delivers the notification once it fails as another thread remains. `SIGEV_SIGNAL` still fails
+with `EINVAL`.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges

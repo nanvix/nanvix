@@ -52,14 +52,31 @@
 //!   runs completes or not, as POSIX allows.
 //!
 //! A process has at most `AIO_MAX` requests in progress, and further ones fail with `EAGAIN`, as do
-//! the requests of a list of `lio_listio()` that does not fit whole. The completions are not
-//! notified: only `SIGEV_NONE` is supported.
+//! the requests of a list of `lio_listio()` that does not fit whole.
+//!
+//! A request whose notification is `SIGEV_THREAD` calls its function with its value once it
+//! completed, also when it is canceled, and so does a list of `lio_listio()` with `LIO_NOWAIT` once
+//! all of its requests completed. The helper thread of the timers that call a function (see
+//! `crate::time::timer_thread`) calls these functions one at a time, as it does those of the
+//! timers: queuing the request starts it, or fails with `EAGAIN` if it cannot, and the worker, or
+//! the thread that cancels the request, queues the notification for it once the request completed.
+//! The child of `fork()` has none of the notifications of its parent, and `exec()` stops the helper
+//! before it waits for the worker, so that the notifications of the requests that complete
+//! meanwhile wait for the helper that starts again if the image is not replaced. The thread
+//! attributes of these notifications are accepted, but not applied. `SIGEV_SIGNAL` is not
+//! supported, as the library has no way yet to queue a signal with a value.
 
 //==================================================================================================
 // Imports
 //==================================================================================================
 
-use crate::rpc::SignalMaskGuard;
+use crate::{
+    rpc::SignalMaskGuard,
+    time::timer_thread::{
+        self,
+        Notice,
+    },
+};
 use ::alloc::collections::VecDeque;
 use ::config::{
     fds::MAX_OPEN_FDS,
@@ -125,7 +142,9 @@ use ::sysapi::{
     },
     signal::{
         sigevent,
+        sigval,
         SIGEV_NONE,
+        SIGEV_THREAD,
     },
     sys_resource::{
         rlim_t,
@@ -200,6 +219,20 @@ struct Request {
     /// Error of a request on the descriptor that the worker ran after this synchronization was
     /// queued, and that failed, which the synchronization reports.
     failure: Option<ErrorCode>,
+    /// Notification of the completion of the request, which calls a function (`SIGEV_THREAD`).
+    notice: Option<Notice>,
+    /// Entry of [`Requests::lists`] of the list of `lio_listio()` that the request is part of, if
+    /// the completion of the list is notified.
+    list: Option<usize>,
+}
+
+/// Notification of the completion of a list of `lio_listio()`.
+#[derive(Clone, Copy)]
+struct ListNotice {
+    /// Number of requests of the list that did not complete yet.
+    remaining: usize,
+    /// Notification.
+    notice: Notice,
 }
 
 /// Requests in progress.
@@ -210,6 +243,9 @@ struct Requests {
     current: Option<Request>,
     /// Whether a worker runs the requests. It stops once the queue is empty.
     running: bool,
+    /// Notifications of the completion of the lists of `lio_listio()` in progress. A list has at
+    /// least one request in progress, so at most `AIO_MAX` lists are.
+    lists: [Option<ListNotice>; AIO_MAX],
 }
 
 /// Outcome of [`cancel()`].
@@ -231,6 +267,7 @@ static REQUESTS: Mutex<Requests> = Mutex::new(Requests {
     queue: VecDeque::new(),
     current: None,
     running: false,
+    lists: [None; AIO_MAX],
 });
 
 /// Number of requests in progress: queued, or run by the worker. Only the threads that hold the lock
@@ -257,6 +294,8 @@ impl Request {
         buffer: ptr::null_mut(),
         length: 0,
         failure: None,
+        notice: None,
+        list: None,
     };
 
     /// Reads and checks the request of `operation` that the control block `control` describes.
@@ -264,8 +303,8 @@ impl Request {
     /// # Safety
     ///
     /// `control` must be null or point to a control block whose members that the request uses are
-    /// set: the descriptor and the method of the notification, and also the offset, the buffer, the
-    /// length, and the priority offset, unless the request synchronizes the file.
+    /// set: the descriptor and the notification (see [`read_notice()`]), and also the offset, the
+    /// buffer, the length, and the priority offset, unless the request synchronizes the file.
     unsafe fn read(control: *mut aiocb, operation: Operation) -> Result<Self, Error> {
         if control.is_null() {
             return Err(invalid("control block is null"));
@@ -275,18 +314,13 @@ impl Request {
         // of `lio_listio()` and the members of a `SIGEV_NONE` notification other than its method, so
         // read the members that it uses without forming a reference to the control block.
         // SAFETY: the caller guarantees that `control` points to a control block whose descriptor
-        // and method of notification are set.
-        let (fildes, notify): (c_int, c_int) = unsafe {
+        // and notification are set.
+        let (fildes, notice): (c_int, Option<Notice>) = unsafe {
             (
                 ptr::addr_of!((*control).aio_fildes).read(),
-                ptr::addr_of!((*control).aio_sigevent.sigev_notify).read(),
+                read_notice(ptr::addr_of!((*control).aio_sigevent))?,
             )
         };
-
-        // TODO (#3865): notify completions with `SIGEV_SIGNAL` and `SIGEV_THREAD`.
-        if notify != SIGEV_NONE {
-            return Err(invalid("notification is not supported"));
-        }
 
         // A synchronization ignores the other members of the control block.
         if let Operation::Sync = operation {
@@ -298,6 +332,8 @@ impl Request {
                 buffer: ptr::null_mut(),
                 length: 0,
                 failure: None,
+                notice,
+                list: None,
             });
         }
 
@@ -331,6 +367,8 @@ impl Request {
             buffer: buffer.cast::<u8>(),
             length,
             failure: None,
+            notice,
+            list: None,
         })
     }
 
@@ -413,21 +451,22 @@ unsafe impl Send for Request {}
 
 /// Queues the asynchronous read that the control block `control` describes, at its offset if its
 /// descriptor can seek. It fails with [`ErrorCode::InvalidArgument`] if `control` is null, if the
-/// notification of the request is not `SIGEV_NONE`, if its priority offset is negative, if its
-/// length exceeds `SSIZE_MAX`, or if its buffer is null and its length is not zero, and with
-/// [`ErrorCode::TryAgain`] if the process has `AIO_MAX` requests in progress already, or if the
-/// worker cannot start.
+/// notification of the request is neither `SIGEV_NONE` nor `SIGEV_THREAD`, or has no function, if
+/// its priority offset is negative, if its length exceeds `SSIZE_MAX`, or if its buffer is null and
+/// its length is not zero, and with [`ErrorCode::TryAgain`] if the process has `AIO_MAX` requests
+/// in progress already, or if the worker, or the helper thread that calls the function of the
+/// notification, cannot start.
 ///
 /// # Safety
 ///
 /// `control` must be null or point to a control block whose descriptor, offset, buffer, length,
-/// priority offset, and method of notification are set. The control block and the buffer must stay
-/// valid, and unused, until the request completes.
+/// priority offset, and notification are set (see [`read_notice()`]). The control block and the
+/// buffer must stay valid, and unused, until the request completes.
 pub unsafe fn aio_read(control: *mut aiocb) -> Result<(), Error> {
     // SAFETY: the caller guarantees the requirements of `Request::read()`.
     let request: Request = unsafe { Request::read(control, Operation::Read) }?;
     // SAFETY: the caller guarantees the requirements of `submit()`.
-    unsafe { submit(&[request]) }
+    unsafe { submit(&[request], None) }
 }
 
 /// Queues the asynchronous write that the control block `control` describes, at its offset if its
@@ -441,7 +480,7 @@ pub unsafe fn aio_write(control: *mut aiocb) -> Result<(), Error> {
     // SAFETY: the caller guarantees the requirements of `Request::read()`.
     let request: Request = unsafe { Request::read(control, Operation::Write) }?;
     // SAFETY: the caller guarantees the requirements of `submit()`.
-    unsafe { submit(&[request]) }
+    unsafe { submit(&[request], None) }
 }
 
 /// Returns the error status of the request of the control block `control`: `EINPROGRESS` until it
@@ -558,7 +597,8 @@ pub unsafe fn aio_suspend(
 }
 
 /// Cancels the queued requests on the descriptor `fildes`, or only the request of the control block
-/// `control` unless it is null, which then complete with `ECANCELED`. It returns `AIO_NOTCANCELED`
+/// `control` unless it is null, which then complete with `ECANCELED`, and whose completions are
+/// notified. It returns `AIO_NOTCANCELED`
 /// if the worker runs one of these requests, which it cannot cancel, `AIO_CANCELED` if it canceled
 /// them all, and `AIO_ALLDONE` if none was in progress. It fails with [`ErrorCode::BadFile`] if
 /// `fildes` is not open, and with [`ErrorCode::InvalidArgument`] if `control` is not null and
@@ -600,15 +640,15 @@ pub unsafe fn aio_cancel(fildes: c_int, control: *mut aiocb) -> Result<c_int, Er
 /// numbers), so the failures of requests through other descriptors of the file are not reported,
 /// nor are those of requests that complete while this call checks the descriptor, as in glibc,
 /// which reports neither. `op` must be `O_SYNC` or `O_DSYNC`, which are the same flag. It fails
-/// with [`ErrorCode::InvalidArgument`] if `op` is neither, if `control` is null, or if the
-/// notification of the request is not `SIGEV_NONE`, with [`ErrorCode::BadFile`] if the descriptor
-/// is not open, and with [`ErrorCode::TryAgain`] as [`aio_read()`] does. The other members of the
-/// control block are ignored.
+/// with [`ErrorCode::InvalidArgument`] if `op` is neither, if `control` is null, or if
+/// [`aio_read()`] would reject the notification of the request, with [`ErrorCode::BadFile`] if the
+/// descriptor is not open, and with [`ErrorCode::TryAgain`] as [`aio_read()`] does. The other
+/// members of the control block are ignored.
 ///
 /// # Safety
 ///
-/// `control` must be null or point to a control block whose descriptor and method of notification
-/// are set. The control block must stay valid, and unused, until the request completes.
+/// `control` must be null or point to a control block whose descriptor and notification are set.
+/// The control block must stay valid, and unused, until the request completes.
 pub unsafe fn aio_fsync(op: c_int, control: *mut aiocb) -> Result<(), Error> {
     if (op != O_SYNC) && (op != O_DSYNC) {
         return Err(invalid("operation is neither O_SYNC nor O_DSYNC"));
@@ -622,7 +662,7 @@ pub unsafe fn aio_fsync(op: c_int, control: *mut aiocb) -> Result<(), Error> {
         return Err(Error::new(ErrorCode::BadFile, reason));
     }
     // SAFETY: the caller guarantees the requirements of `submit()`.
-    unsafe { submit(&[request]) }
+    unsafe { submit(&[request], None) }
 }
 
 /// Queues the requests of the control blocks of `list`, which has `nent` entries: a read or a write,
@@ -632,20 +672,24 @@ pub unsafe fn aio_fsync(op: c_int, control: *mut aiocb) -> Result<(), Error> {
 /// all completed, and fails with [`ErrorCode::IoErr`] if one of them failed, or with
 /// [`ErrorCode::Interrupted`] once the handler of a caught signal ran on the calling thread, in which
 /// case the requests stay in progress. With `mode` `LIO_NOWAIT`, it returns once they are queued, and
-/// `sig` must be null or not notify the completion of the list (`SIGEV_NONE`).
+/// `sig`, unless it is null, notifies the completion of the list, once all its requests completed:
+/// its function is called with its value (`SIGEV_THREAD`), or nothing happens (`SIGEV_NONE`).
 ///
 /// It fails with [`ErrorCode::InvalidArgument`] if `mode` is neither, if `nent` is negative or
-/// exceeds `AIO_LISTIO_MAX`, if `list` is null and `nent` is not zero, if `sig` notifies, if the
-/// operation of a control block is invalid, or if `aio_read()` or `aio_write()` would reject one of
-/// the requests, and with [`ErrorCode::TryAgain`] if the process cannot have all of them in
-/// progress, in which case their control blocks report `EAGAIN`.
+/// exceeds `AIO_LISTIO_MAX`, if `list` is null and `nent` is not zero, if [`aio_read()`] would
+/// reject `sig` as the notification of a request, if the operation of a control block is invalid,
+/// or if `aio_read()` or `aio_write()` would reject one of the requests, and with
+/// [`ErrorCode::TryAgain`] if the process cannot have all of them in progress, or if the helper
+/// thread that calls the functions of the notifications cannot start, in which case their control
+/// blocks report `EAGAIN`.
 ///
 /// # Safety
 ///
 /// `list` must be null or point to `nent` entries, each of which is null or points to a control
 /// block whose operation is set, and also the members that [`aio_read()`] requires, unless the
-/// operation is `LIO_NOP`. `sig` must be null, or point to a notification whose method is set. The
-/// control blocks and the buffers must stay valid, and unused, until the requests complete.
+/// operation is `LIO_NOP`. `sig` must be null, or point to a notification whose members that its
+/// method uses are set. The control blocks and the buffers must stay valid, and unused, until the
+/// requests complete.
 pub unsafe fn lio_listio(
     mode: c_int,
     list: *const *mut aiocb,
@@ -661,14 +705,13 @@ pub unsafe fn lio_listio(
     // SAFETY: the caller guarantees that `list` is null or points to `nent` entries.
     let entries: &[*mut aiocb] = unsafe { entries(list, nent) }?;
     // `LIO_WAIT` ignores the notification of the list.
-    if (mode == LIO_NOWAIT) && !sig.is_null() {
-        // SAFETY: the caller guarantees that `sig` points to a notification whose method is set.
-        let notify: c_int = unsafe { ptr::addr_of!((*sig).sigev_notify).read() };
-        // TODO (#3865): notify the completion of lists with `SIGEV_SIGNAL` and `SIGEV_THREAD`.
-        if notify != SIGEV_NONE {
-            return Err(invalid("notification is not supported"));
-        }
-    }
+    let notice: Option<Notice> = if (mode == LIO_NOWAIT) && !sig.is_null() {
+        // SAFETY: the caller guarantees that `sig` points to a notification whose members that its
+        // method uses are set.
+        unsafe { read_notice(sig) }?
+    } else {
+        None
+    };
 
     // A list has at most `AIO_LISTIO_MAX` entries, so its requests fit in an array, and checking them
     // allocates nothing.
@@ -693,6 +736,13 @@ pub unsafe fn lio_listio(
     }
     let requests: &[Request] = list.get(..count).unwrap_or_default();
     if requests.is_empty() {
+        // The requests of an empty list all completed already. The signals stay blocked until the
+        // notification is posted, as a child that a handler forked meanwhile would keep it.
+        if let Some(notice) = notice {
+            let _signal_mask: Option<SignalMaskGuard> = block_signals("lio_listio");
+            timer_thread::expect(1)?;
+            timer_thread::post(notice);
+        }
         return Ok(());
     }
 
@@ -703,7 +753,7 @@ pub unsafe fn lio_listio(
         None
     };
     // SAFETY: the caller guarantees the requirements of `submit()`.
-    if let Err(error) = unsafe { submit(requests) } {
+    if let Err(error) = unsafe { submit(requests, notice) } {
         // The application finds out which requests failed from their error status.
         for request in requests {
             // SAFETY: the caller guarantees that the control block is valid, and the request was
@@ -842,22 +892,47 @@ pub(crate) unsafe fn unlock_in_child() {
     requests.queue.clear();
     requests.current = None;
     requests.running = false;
+    requests.lists = [None; AIO_MAX];
     IN_PROGRESS.store(0, Ordering::Relaxed);
     WORKER.store(NO_WORKER, Ordering::Relaxed);
 }
 
-/// Queues the requests of `batch`, all of them or none, and starts a worker if none runs. It fails
-/// with [`ErrorCode::TryAgain`] if the process would have more than `AIO_MAX` requests in progress,
-/// or if the queue cannot grow or the worker cannot start.
+/// Queues the requests of `batch`, all of them or none, starts a worker if none runs, and notifies
+/// the completion of the whole batch with `notice`, if any, as `lio_listio()` requires. The helper
+/// thread of the timers calls the functions of the notifications, so it starts first, as the lock
+/// of the timers comes before that of the requests. It fails with [`ErrorCode::TryAgain`] if the
+/// process would have more than `AIO_MAX` requests in progress, or if the queue cannot grow, the
+/// worker cannot start, or the helper cannot expect the notifications.
 ///
 /// # Safety
 ///
 /// The control blocks of the requests must be valid, and they and the buffers of the requests must
 /// stay valid, and unused, until the requests complete.
-unsafe fn submit(batch: &[Request]) -> Result<(), Error> {
+unsafe fn submit(batch: &[Request], notice: Option<Notice>) -> Result<(), Error> {
     // The handlers of this thread stay blocked until the requests are queued: `fork()` takes the
     // lock of the requests, and an `exec()` would miss a worker that this thread owns.
     let _signal_mask: Option<SignalMaskGuard> = block_signals("submit");
+    let notices: usize = batch
+        .iter()
+        .filter(|request| request.notice.is_some())
+        .count()
+        .saturating_add(usize::from(notice.is_some()));
+    timer_thread::expect(notices)?;
+    // SAFETY: the caller guarantees the requirements of `enqueue()`.
+    let result: Result<(), Error> = unsafe { enqueue(batch, notice) };
+    if result.is_err() {
+        timer_thread::forget_expected(notices);
+    }
+    result
+}
+
+/// Queues the requests of `batch` on behalf of [`submit()`], which blocks the signals that the
+/// calling thread could catch.
+///
+/// # Safety
+///
+/// The requirements of [`submit()`].
+unsafe fn enqueue(batch: &[Request], notice: Option<Notice>) -> Result<(), Error> {
     loop {
         let previous: pthread_t = {
             let mut requests: MutexGuard<'_, Requests> = REQUESTS.lock();
@@ -882,16 +957,34 @@ unsafe fn submit(batch: &[Request]) -> Result<(), Error> {
                 WORKER.swap(NO_WORKER, Ordering::Relaxed)
             };
             if previous == NO_WORKER {
+                // A list has requests in progress, so fewer lists than `AIO_MAX` are in progress.
+                let list: Option<usize> = match notice {
+                    Some(_) => match requests.lists.iter().position(Option::is_none) {
+                        Some(index) => Some(index),
+                        None => {
+                            let reason: &str = "too many lists in progress";
+                            ::syslog::warn!("submit(): {reason}");
+                            return Err(Error::new(ErrorCode::TryAgain, reason));
+                        },
+                    },
+                    None => None,
+                };
                 if !requests.running {
                     start_worker()?;
                     requests.running = true;
+                }
+                if let Some(entry) = list.and_then(|index| requests.lists.get_mut(index)) {
+                    *entry = notice.map(|notice| ListNotice {
+                        remaining: count,
+                        notice,
+                    });
                 }
                 // The worker takes the requests only once this thread releases the lock, so they
                 // are in progress before the worker can complete them.
                 for request in batch {
                     // SAFETY: the caller guarantees that the control block is valid.
                     unsafe { state(request.control) }.store(STATE_IN_PROGRESS, Ordering::Relaxed);
-                    requests.queue.push_back(*request);
+                    requests.queue.push_back(Request { list, ..*request });
                 }
                 IN_PROGRESS.store(in_progress + count, Ordering::Relaxed);
                 return Ok(());
@@ -903,36 +996,82 @@ unsafe fn submit(batch: &[Request]) -> Result<(), Error> {
     }
 }
 
+/// Takes the notifications that the completion of `request` triggers, out of `lists`: its own, and
+/// that of its list of `lio_listio()`, once it is the last request of the list to complete.
+fn take_notices(
+    lists: &mut [Option<ListNotice>; AIO_MAX],
+    request: &Request,
+) -> [Option<Notice>; 2] {
+    let list: Option<Notice> = request.list.and_then(|index| {
+        let entry: &mut Option<ListNotice> = lists.get_mut(index)?;
+        let remaining: usize = entry.as_ref()?.remaining.saturating_sub(1);
+        if remaining == 0 {
+            return entry.take().map(|list| list.notice);
+        }
+        if let Some(list) = entry.as_mut() {
+            list.remaining = remaining;
+        }
+        None
+    });
+    [request.notice, list]
+}
+
 /// Cancels the queued requests on the descriptor `fildes`, or only the request of the control block
 /// `control` unless it is null, which complete with `ECANCELED`, and reports whether the worker runs
-/// one of these requests.
+/// one of these requests. Their completions are notified, as those of the requests that the worker
+/// completes are.
 fn cancel(fildes: c_int, control: *const aiocb) -> Cancellation {
     let selected = |request: &Request| {
         (request.fildes == fildes)
             && (control.is_null() || (request.control.cast_const() == control))
     };
-    // `fork()` takes the lock of the requests.
+    // A request triggers at most two notifications, its own and that of its list, and at most
+    // `AIO_MAX` requests are queued, so they fit in an array, and collecting them allocates nothing.
+    let mut notices: [Option<Notice>; 2 * AIO_MAX] = [None; 2 * AIO_MAX];
+    let mut taken: usize = 0;
+    // `fork()` takes the lock of the requests, and a child that a handler forked before the
+    // notifications are posted would post those of its parent, so the signals stay blocked until
+    // then.
     let _signal_mask: Option<SignalMaskGuard> = block_signals("cancel");
-    let mut requests: MutexGuard<'_, Requests> = REQUESTS.lock();
-    let queued: usize = requests.queue.len();
-    requests.queue.retain(|request| {
-        if !selected(request) {
-            return true;
+    let cancellation: Cancellation = {
+        let mut requests: MutexGuard<'_, Requests> = REQUESTS.lock();
+        let Requests {
+            queue,
+            current,
+            lists,
+            ..
+        }: &mut Requests = &mut requests;
+        let queued: usize = queue.len();
+        queue.retain(|request| {
+            if !selected(request) {
+                return true;
+            }
+            let error: Error = Error::new(ErrorCode::OperationCanceled, "request was canceled");
+            // SAFETY: the application keeps the control block of a request valid until the request
+            // completes, and only the worker completes the requests, once it dequeued them.
+            unsafe { request.complete(Err(error)) };
+            for notice in take_notices(lists, request).into_iter().flatten() {
+                if let Some(entry) = notices.get_mut(taken) {
+                    *entry = Some(notice);
+                    taken += 1;
+                }
+            }
+            false
+        });
+        let canceled: usize = queued - queue.len();
+        // The release ordering publishes the completions above before the count drops.
+        let in_progress: usize = IN_PROGRESS.load(Ordering::Relaxed);
+        IN_PROGRESS.store(in_progress.saturating_sub(canceled), Ordering::Release);
+        Cancellation {
+            canceled: canceled != 0,
+            running: current.as_ref().is_some_and(selected),
         }
-        let error: Error = Error::new(ErrorCode::OperationCanceled, "request was canceled");
-        // SAFETY: the application keeps the control block of a request valid until the request
-        // completes, and only the worker completes the requests, once it dequeued them.
-        unsafe { request.complete(Err(error)) };
-        false
-    });
-    let canceled: usize = queued - requests.queue.len();
-    // The release ordering publishes the completions above before the count drops.
-    let in_progress: usize = IN_PROGRESS.load(Ordering::Relaxed);
-    IN_PROGRESS.store(in_progress.saturating_sub(canceled), Ordering::Release);
-    Cancellation {
-        canceled: canceled != 0,
-        running: requests.current.as_ref().is_some_and(selected),
+    };
+    // The lock of the timers comes before that of the requests.
+    for notice in notices.into_iter().flatten() {
+        timer_thread::post(notice);
     }
+    cancellation
 }
 
 /// Starts a worker, on behalf of a thread that holds the lock of the requests while no worker runs
@@ -961,7 +1100,8 @@ extern "C" fn run_worker(_arg: usize) -> usize {
 
     let mut finished: Option<(Request, Result<c_size_t, Error>)> = None;
     loop {
-        let request: Request = {
+        let mut notices: [Option<Notice>; 2] = [None, None];
+        let next: Option<Request> = {
             let mut requests: MutexGuard<'_, Requests> = REQUESTS.lock();
             if let Some((request, result)) = finished.take() {
                 // The synchronizations queued behind a request that failed on their descriptor
@@ -978,17 +1118,25 @@ extern "C" fn run_worker(_arg: usize) -> usize {
                 // SAFETY: the application keeps the control block of a request valid until the
                 // request completes, and only the worker completes the request that it ran.
                 unsafe { request.complete(result) };
+                notices = take_notices(&mut requests.lists, &request);
                 // The release ordering publishes the completion before the count drops, as
                 // `close()` reads the count without the lock.
                 let in_progress: usize = IN_PROGRESS.load(Ordering::Relaxed);
                 IN_PROGRESS.store(in_progress.saturating_sub(1), Ordering::Release);
             }
             requests.current = requests.queue.pop_front();
-            let Some(request) = requests.current else {
+            if requests.current.is_none() {
                 requests.running = false;
-                return 0;
-            };
-            request
+            }
+            requests.current
+        };
+        // The lock of the timers comes before that of the requests, so the notifications of the
+        // completion are queued once the lock of the requests is released.
+        for notice in notices.into_iter().flatten() {
+            timer_thread::post(notice);
+        }
+        let Some(request) = next else {
+            return 0;
         };
         // SAFETY: the application keeps the buffer of a request valid until the request completes.
         finished = Some((request, unsafe { request.run() }));
@@ -1087,6 +1235,39 @@ unsafe fn entries<'a, T>(list: *const T, nent: c_int) -> Result<&'a [T], Error> 
 fn appends(fd: c_int) -> Result<bool, Error> {
     let flags: c_int = crate::fcntl::fcntl(fd, F_GETFL, None)?;
     Ok((flags & O_APPEND) != 0)
+}
+
+/// Reads the notification `event` of a request, or of a list of `lio_listio()`: nothing for
+/// `SIGEV_NONE`, and a call of its function with its value for `SIGEV_THREAD`, whose thread
+/// attributes are accepted but not applied, as the function runs on the helper thread of the
+/// timers. It fails with [`ErrorCode::InvalidArgument`] for `SIGEV_THREAD` without a function, and
+/// for another method.
+///
+/// # Safety
+///
+/// `event` must point to a notification whose method is set, and also its function and its value if
+/// the method is `SIGEV_THREAD`.
+unsafe fn read_notice(event: *const sigevent) -> Result<Option<Notice>, Error> {
+    // SAFETY: the caller guarantees that the method of the notification is set.
+    let notify: c_int = unsafe { ptr::addr_of!((*event).sigev_notify).read() };
+    match notify {
+        SIGEV_NONE => Ok(None),
+        SIGEV_THREAD => {
+            // SAFETY: the caller guarantees that the function and the value are set.
+            let (function, value): (Option<extern "C" fn(sigval)>, sigval) = unsafe {
+                (
+                    ptr::addr_of!((*event).sigev_notify_function).read(),
+                    ptr::addr_of!((*event).sigev_value).read(),
+                )
+            };
+            function
+                .map(|function| Some(Notice::new(function, value)))
+                .ok_or_else(|| invalid("no notification function"))
+        },
+        // TODO (#3921): notify completions with `SIGEV_SIGNAL`, which needs to queue a signal with
+        // its value.
+        _ => Err(invalid("notification is not supported")),
+    }
 }
 
 /// Blocks the signals that the calling thread could catch, on behalf of `function`, until the
