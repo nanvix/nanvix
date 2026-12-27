@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 //==================================================================================================
@@ -40,6 +41,15 @@ static const char *const STREAM_FILES[] = {"a", "b", "c"};
 
 // Bit of the file "d", which the tests create and remove, in a bit mask.
 #define STREAM_FILE_D 0x8u
+
+// Directory that the rename test opens and renames, and the name that it renames it to.
+#define RENAME_DIRNAME "testdir_dirent_rename"
+#define RENAMED_DIRNAME "testdir_dirent_renamed"
+
+// Modification times that the rename test gives the directory that it opens, and the directory
+// that then takes its old name.
+#define OPENED_MTIME 1000000000
+#define REPLACEMENT_MTIME 1100000000
 
 //==================================================================================================
 // Standalone Functions
@@ -314,6 +324,16 @@ static void test_directory_seek_overflow(void)
     fprintf(stderr, "passed\n");
 }
 
+// Sets the modification time of the directory that @p fd refers to, and leaves its access time.
+static void set_mtime(int fd, time_t mtime)
+{
+    const struct timespec times[2] = {
+        {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
+        {.tv_sec = mtime, .tv_nsec = 0},
+    };
+    assert(futimens(fd, times) == 0);
+}
+
 // Tests system calls on directory entries.
 void test_dirent(void)
 {
@@ -347,4 +367,53 @@ void test_dirent_streams(void)
     }
     assert(close(dir) == 0);
     assert(unlinkat(AT_FDCWD, STREAM_DIRNAME, AT_REMOVEDIR) == 0);
+}
+
+// Tests if a directory descriptor keeps listing and reporting the directory that it was opened on
+// after that directory is renamed and another one takes its old name: a rewound stream lists the
+// renamed directory, and fstat() reports it.
+void test_dirent_rename(void)
+{
+    fprintf(stderr, "testing directory descriptors across renames ... ");
+
+    assert(mkdir(RENAME_DIRNAME, S_IRWXU) == 0);
+    const int dir = open(RENAME_DIRNAME, O_RDONLY | O_DIRECTORY);
+    assert(dir >= 0);
+    create_stream_file(dir, "a");
+    set_mtime(dir, OPENED_MTIME);
+    DIR *dirp = fdopendir(dup(dir));
+    assert(dirp != NULL);
+    assert(read_stream_files(dirp) == STREAM_FILE_A);
+
+    // Rename the directory, and create another one, which holds a file "b", at its old path.
+    assert(rename(RENAME_DIRNAME, RENAMED_DIRNAME) == 0);
+    assert(mkdir(RENAME_DIRNAME, S_IRWXU) == 0);
+    const int replacement = open(RENAME_DIRNAME, O_RDONLY | O_DIRECTORY);
+    assert(replacement >= 0);
+    create_stream_file(replacement, "b");
+    set_mtime(replacement, REPLACEMENT_MTIME);
+
+    // A rewound stream lists the renamed directory, not the one at its old path.
+    rewinddir(dirp);
+    assert(read_stream_files(dirp) == STREAM_FILE_A);
+
+    // fstat() reports the renamed directory, and stat() of the old path the other one.
+    struct stat st = {0};
+    assert(fstat(dir, &st) == 0);
+    assert(S_ISDIR(st.st_mode));
+    assert(st.st_mtim.tv_sec == OPENED_MTIME);
+    assert(stat(RENAME_DIRNAME, &st) == 0);
+    assert(st.st_mtim.tv_sec == REPLACEMENT_MTIME);
+
+    // Clean up by path: *at() calls still resolve the path that a hostfs directory descriptor was
+    // opened with.
+    assert(closedir(dirp) == 0);
+    assert(close(replacement) == 0);
+    assert(close(dir) == 0);
+    assert(unlink(RENAMED_DIRNAME "/a") == 0);
+    assert(unlink(RENAME_DIRNAME "/b") == 0);
+    assert(rmdir(RENAMED_DIRNAME) == 0);
+    assert(rmdir(RENAME_DIRNAME) == 0);
+
+    fprintf(stderr, "passed\n");
 }
