@@ -17,7 +17,8 @@
 //!
 //! The test checks that each path reaches the deepest mount that holds it, that synthetic
 //! directories list the mounts beneath them and reject changes, that a read-only mount rejects
-//! every change with `EROFS` whatever the permissions of the host, that moves and links between
+//! every change with `EROFS` whatever the permissions of the host, while a write through one of its
+//! descriptors, which are only open for reading, fails with `EBADF`, that moves and links between
 //! mounts fail with `EXDEV`, that a change through one mount is visible at once through another,
 //! and that descriptors keep the mount and the access that they were opened with across `dup()`,
 //! `fork()`, and descriptor reuse. It prints `ok` once every check passes.
@@ -167,6 +168,9 @@ use ::syslog::{
 // Constants
 //==================================================================================================
 
+/// Error of a write through a descriptor that is not open for writing.
+const EBADF: ErrorCode = ErrorCode::BadFile;
+
 /// Error of a change to a read-only mount or to a synthetic directory.
 const EROFS: ErrorCode = ErrorCode::ReadOnlyFileSystem;
 
@@ -305,12 +309,14 @@ fn test_read_only_mount() -> Result<(), Error> {
     expect_error(utimensat(AT_FDCWD, "/mnt/ro/same.txt", &NOW, 0), EROFS, "utimensat");
     expect_error(faccessat(AT_FDCWD, "/mnt/ro/same.txt", W_OK, 0), EROFS, "access(W_OK)");
 
-    // A descriptor of a read-only mount reads, seeks, and syncs its file, but cannot change it.
+    // A descriptor of a read-only mount reads, seeks, and syncs its file, but cannot change it. It
+    // is only open for reading, so its writes fail with `EBADF`, as on any other file.
     let fd: c_int = open("/mnt/ro/same.txt", O_RDONLY, 0)?;
     assert_eq!(read_fd(fd)?, b"ro");
     assert_eq!(lseek(fd, 0, SEEK_SET)?, 0);
     assert_eq!(read_fd(fd)?, b"ro");
     fsync(fd)?;
+    expect_error(write(fd, b"x"), EBADF, "write");
     expect_error(fchmod(fd, S_IRUSR), EROFS, "fchmod");
     expect_error(futimens(fd, &NOW), EROFS, "futimens");
     close(fd)?;
