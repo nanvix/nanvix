@@ -46,6 +46,8 @@ pub struct FdEntry {
     pub access: MountAccess,
     /// Names of the nodes of the mount tree below the directory, which its listings show.
     nodes: Vec<OsString>,
+    /// Names of the denied paths in the directory, whose listings show only their names and types.
+    denied: Vec<OsString>,
     /// Cached directory entries (rebuilt whenever a listing starts at its first entry).
     dir_cache: Option<Vec<DirCacheEntry>>,
 }
@@ -76,7 +78,7 @@ impl FdEntry {
     ///
     /// # Returns
     ///
-    /// The entry, whose listings show no node of the mount tree.
+    /// The entry, whose listings show no node of the mount tree and treat no host entry as denied.
     ///
     pub fn new(
         file: Option<File>,
@@ -93,6 +95,7 @@ impl FdEntry {
             mount,
             access,
             nodes: Vec::new(),
+            denied: Vec::new(),
             dir_cache: None,
         }
     }
@@ -101,6 +104,13 @@ impl FdEntry {
     /// it, in place of the host entries that have their names.
     pub fn with_nodes(mut self, nodes: Vec<OsString>) -> Self {
         self.nodes = nodes;
+        self
+    }
+
+    /// Makes listings of the directory show only the names and types of the host entries named
+    /// `denied`, the names of the denied paths in it.
+    pub fn with_denied(mut self, denied: Vec<OsString>) -> Self {
+        self.denied = denied;
         self
     }
 
@@ -155,7 +165,9 @@ impl FdEntry {
             size: 0,
         });
         let host: Vec<(OsString, bool, u64)> = match &self.file {
-            Some(dir) => crate::sandbox::read_dir(dir, &self.nodes).unwrap_or_default(),
+            Some(dir) => {
+                crate::sandbox::read_dir(dir, &self.nodes, &self.denied).unwrap_or_default()
+            },
             None => Vec::new(),
         };
         nodes

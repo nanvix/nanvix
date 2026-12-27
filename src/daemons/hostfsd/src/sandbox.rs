@@ -295,11 +295,18 @@ fn look_up<'a>(
     let walk_with = |policy: FinalComponent| -> io::Result<Lookup<'a>> {
         let mut walker: Walker<'a> = start(Path::new(cleaned))?;
         walk(&mut walker, policy, MAX_SYMLINK_EXPANSIONS).map_err(|error| match error {
+            // A denied path stays denied whatever the host reports about the entries above it.
+            _ if walker.denies_rest() => ErrorKind::PermissionDenied.into(),
             WalkError::Backend(error) => error,
             WalkError::TooManySymlinks => too_many_links(),
             WalkError::NotDirectory => ErrorKind::NotADirectory.into(),
         })?;
-        walker.finish()
+        let lookup: Lookup<'a> = walker.finish()?;
+        // No operation may access a denied path, nor create one.
+        if lookup.denied() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok(lookup)
     };
     if last == Final::NoFollow {
         // Check the raw final component before the walk consumes any parent components.
@@ -336,8 +343,18 @@ fn look_up<'a>(
 /// The listing reads the directory that `dir` refers to, so renaming it or one of its ancestors
 /// cannot redirect the listing to another directory. The records of the entries tell their other
 /// names, so the listing needs no other query, which the host may deny once the directory is open.
-pub(crate) fn read_dir(dir: &File, nodes: &[OsString]) -> io::Result<Vec<(OsString, bool, u64)>> {
-    sys::read_dir(dir, |name| nodes.iter().any(|node| same_name(node, name)))
+/// It reports a size of zero for the entries listed under one of the `denied` names, and reads
+/// nothing more of them than their type wherever the directory itself records their type.
+pub(crate) fn read_dir(
+    dir: &File,
+    nodes: &[OsString],
+    denied: &[OsString],
+) -> io::Result<Vec<(OsString, bool, u64)>> {
+    sys::read_dir(
+        dir,
+        |name| nodes.iter().any(|node| same_name(node, name)),
+        |name| denied.iter().any(|denied| same_name(denied, name)),
+    )
 }
 
 /// Returns the identifier of the host file that `file` refers to, which every handle of that file

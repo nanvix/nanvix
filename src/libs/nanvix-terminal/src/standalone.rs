@@ -284,6 +284,7 @@ impl Terminal {
             self.config.console_file().map(|s| s.to_string()),
             self.config.snapshot_path().map(|s| s.to_string()),
             self.config.host_mounts().to_vec(),
+            self.config.denied_paths().to_vec(),
             self.config.networking_mode(),
             self.config.host_filter(),
             self.config.host_ingress(),
