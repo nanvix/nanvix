@@ -31,6 +31,11 @@
 #define EXEC_MARKER "timer-exec-target"
 #define EXEC_STATUS 42
 
+// Exit status of a child whose signal arrived before execv() stopped the helper thread, which the
+// test then retries, up to EXEC_ATTEMPTS times.
+#define EARLY_SIGNAL_STATUS 9
+#define EXEC_ATTEMPTS 3
+
 static volatile sig_atomic_t signal_count;
 static volatile sig_atomic_t last_signo;
 static volatile sig_atomic_t last_code;
@@ -53,6 +58,14 @@ static atomic_intptr_t thread_value;
 static atomic_int release_idle;
 static atomic_int idle_marks;
 static atomic_int hold_calls;
+static atomic_int detach_accepted;
+static atomic_int forked_child;
+static atomic_int function_returned;
+static atomic_int handler_child;
+static atomic_int in_handler_child;
+static atomic_int holding;
+static atomic_int helper_exited;
+static pthread_key_t helper_key;
 
 static void handle_timer(int signo, siginfo_t *info, void *context)
 {
@@ -824,6 +837,230 @@ static void test_thread_timer_exec(void)
     assert(WIFEXITED(status) && WEXITSTATUS(status) == EXEC_STATUS);
 }
 
+// Function of a timer that tries to detach the thread that runs it.
+static void detach_call(union sigval value)
+{
+    if (pthread_detach(pthread_self()) != EINVAL) {
+        atomic_fetch_add(&detach_accepted, 1);
+    }
+    count_call(value);
+}
+
+static void test_thread_timer_detach(void)
+{
+    // A function cannot detach the helper thread that runs it, which the library waits for: the
+    // timers and execv() keep working.
+    pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        char *argv[] = {"prog", EXEC_MARKER, NULL};
+        timer_t timer = create_thread_timer(detach_call, NULL, NULL);
+        int calls = atomic_load(&thread_calls);
+        arm_timer(timer, 0, 10 * NANOSECONDS_PER_MILLISECOND, 10 * NANOSECONDS_PER_MILLISECOND);
+        wait_for(&thread_calls, calls + 3);
+        if (atomic_load(&detach_accepted) != 0) {
+            _exit(2);
+        }
+        disarm_and_delete(timer);
+        (void)execv(TARGET_PATH, argv);
+        _exit((errno == EPERM) ? 3 : 1);
+    }
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == EXEC_STATUS);
+}
+
+// Thread that a function starts in a child of fork(), which calls execv() once the function
+// returned, while the copy of the helper thread that ran the function exits.
+static void *exec_after_function(void *arg)
+{
+    (void)arg;
+    char *argv[] = {"prog", EXEC_MARKER, NULL};
+    while (!atomic_load(&function_returned)) {
+        delay_ms(1);
+    }
+    for (int attempt = 0; attempt < 5; attempt++) {
+        delay_ms(100);
+        (void)execv(TARGET_PATH, argv);
+    }
+    _exit((errno == EPERM) ? 3 : 1);
+}
+
+// Function of a timer that forks: in the child, it starts a thread that calls execv(), and returns.
+static void fork_call(union sigval value)
+{
+    pid_t child = fork();
+    if (child == 0) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, exec_after_function, NULL) != 0) {
+            _exit(2);
+        }
+        atomic_store(&function_returned, 1);
+        return;
+    }
+    atomic_store(&forked_child, (child > 0) ? child : -1);
+    count_call(value);
+}
+
+static void test_thread_timer_function_forks(void)
+{
+    // A function that forks leaves a copy of the helper thread in the child, which exits once the
+    // function returns there: another thread of the child can then replace its image.
+    timer_t timer = create_thread_timer(fork_call, NULL, NULL);
+    arm_timer(timer, 0, 10 * NANOSECONDS_PER_MILLISECOND, 0);
+    wait_for(&forked_child, 1);
+    pid_t child = atomic_load(&forked_child);
+    int status = 0;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == EXEC_STATUS);
+    assert(timer_delete(timer) == 0);
+    wait_until_idle();
+}
+
+// Destructor of the thread-specific data of the helper thread, which records that it exited.
+static void mark_helper_exited(void *value)
+{
+    (void)value;
+    atomic_store(&helper_exited, 1);
+}
+
+// Function of a timer that holds the helper thread until SIGUSR2 is pending, which it is once
+// execv() stops the helper, as every thread then blocks it: the handler of the signal runs once
+// execv() joined the helper.
+static void hold_until_signal(union sigval value)
+{
+    (void)value;
+    assert(pthread_setspecific(helper_key, &helper_exited) == 0);
+    atomic_store(&holding, 1);
+    long long start = now_ns(CLOCK_MONOTONIC);
+    sigset_t pending;
+    do {
+        if (now_ns(CLOCK_MONOTONIC) - start >= SIGNAL_TIMEOUT_NS) {
+            _exit(8);
+        }
+        delay_ms(1);
+        assert(sigpending(&pending) == 0);
+    } while (sigismember(&pending, SIGUSR2) != 1);
+}
+
+// Handler of a signal that creates a timer that calls a function, once execv() stopped the helper.
+static void create_thread_timer_on_signal(int signo, siginfo_t *info, void *context)
+{
+    (void)signo;
+    (void)info;
+    (void)context;
+    if (!atomic_load(&helper_exited)) {
+        _exit(EARLY_SIGNAL_STATUS);
+    }
+    struct sigevent event = {0};
+    event.sigev_notify = SIGEV_THREAD;
+    event.sigev_notify_function = count_call;
+    timer_t timer = NULL;
+    if (timer_create(CLOCK_MONOTONIC, &event, &timer) != 0) {
+        _exit(4);
+    }
+}
+
+// Handler of a signal that forks once execv() stopped the helper: the child creates a timer that
+// calls a function, and both processes then go on with the execv() call that the signal
+// interrupted. The parent first starts another thread, so that its own execv() fails and it waits
+// for the child.
+static void fork_on_signal(int signo, siginfo_t *info, void *context)
+{
+    if (!atomic_load(&helper_exited)) {
+        _exit(EARLY_SIGNAL_STATUS);
+    }
+    pid_t child = fork();
+    if (child == 0) {
+        atomic_store(&in_handler_child, 1);
+        create_thread_timer_on_signal(signo, info, context);
+        return;
+    }
+    pthread_t thread;
+    if ((child < 0) || (pthread_create(&thread, NULL, idle_thread, NULL) != 0)) {
+        _exit(5);
+    }
+    atomic_store(&handler_child, child);
+}
+
+// Calls execv() while the helper thread holds a function until SIGUSR2, which a timer posts
+// meanwhile, is pending: the handler of the signal then runs once execv() joined the helper, and
+// before the image is replaced.
+static void exec_with_signal(void (*handler)(int, siginfo_t *, void *))
+{
+    char *argv[] = {"prog", EXEC_MARKER, NULL};
+    struct sigaction action = {0};
+    action.sa_sigaction = handler;
+    action.sa_flags = SA_SIGINFO;
+    assert(sigemptyset(&action.sa_mask) == 0);
+    assert(sigaction(SIGUSR2, &action, NULL) == 0);
+    assert(pthread_key_create(&helper_key, mark_helper_exited) == 0);
+    timer_t holder = create_thread_timer(hold_until_signal, NULL, NULL);
+    arm_timer(holder, 0, NANOSECONDS_PER_MILLISECOND, 0);
+    wait_for(&holding, 1);
+    timer_t signal_timer = create_timer(CLOCK_MONOTONIC, SIGEV_SIGNAL, SIGUSR2, NULL);
+    arm_timer(signal_timer, 0, 100 * NANOSECONDS_PER_MILLISECOND, 0);
+    (void)execv(TARGET_PATH, argv);
+}
+
+// Runs an attempt in a child, again while its signal arrived before execv() stopped the helper
+// thread, and returns the status of the last child.
+static int run_exec_attempts(void (*attempt)(void))
+{
+    int status = 0;
+    for (int i = 0; i < EXEC_ATTEMPTS; i++) {
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            attempt();
+            _exit(1);
+        }
+        assert(waitpid(child, &status, 0) == child);
+        if (!WIFEXITED(status) || (WEXITSTATUS(status) != EARLY_SIGNAL_STATUS)) {
+            break;
+        }
+    }
+    return (status);
+}
+
+static void exec_signal_attempt(void)
+{
+    exec_with_signal(create_thread_timer_on_signal);
+    _exit((errno == EPERM) ? 3 : 1);
+}
+
+static void test_thread_timer_exec_signal(void)
+{
+    // No helper thread starts while execv() runs: a signal handler that creates a timer that calls
+    // a function once execv() stopped the helper does not keep the image from being replaced.
+    int status = run_exec_attempts(exec_signal_attempt);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == EXEC_STATUS);
+}
+
+static void exec_signal_fork_attempt(void)
+{
+    exec_with_signal(fork_on_signal);
+    if (atomic_load(&in_handler_child)) {
+        _exit((errno == EPERM) ? 3 : 1);
+    }
+    int status = 0;
+    pid_t grandchild = atomic_load(&handler_child);
+    if ((errno != EPERM) || (grandchild <= 0) ||
+        (waitpid(grandchild, &status, 0) != grandchild)) {
+        _exit(6);
+    }
+    _exit((WIFEXITED(status) && (WEXITSTATUS(status) == EXEC_STATUS)) ? 0 : 7);
+}
+
+static void test_thread_timer_exec_signal_fork(void)
+{
+    // A signal handler that forks once execv() stopped the helper thread leaves the child in that
+    // execv() call: a timer that calls a function, which the handler creates there, starts no
+    // helper either, so that the image of the child is replaced.
+    int status = run_exec_attempts(exec_signal_fork_attempt);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 int main(int argc, char *argv[])
 {
     // The image that execv() starts in test_thread_timer_exec() exits at once.
@@ -864,5 +1101,9 @@ int main(int argc, char *argv[])
     test_thread_timer_fork();
     test_thread_timer_helper_finishes();
     test_thread_timer_exec();
+    test_thread_timer_detach();
+    test_thread_timer_function_forks();
+    test_thread_timer_exec_signal();
+    test_thread_timer_exec_signal_fork();
     return (0);
 }

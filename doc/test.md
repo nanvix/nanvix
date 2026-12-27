@@ -177,8 +177,13 @@ values on another thread, one at a time with every signal blocked, posting no si
 the expirations meanwhile as overruns; that deleting a timer discards its waiting notification; that
 a function calling `pthread_exit()` does not stop the other timers; that a `fork()` child starts its
 own helper; that the helper finishes once the last timer is deleted, so a child exits after its main
-thread calls `pthread_exit()`; and that `execv()` fails with `EPERM` while another thread runs, and
-replaces the image otherwise (`posix-tests-ramfs-test-c-timer.img` stages the ELF as `/bin/prog`).
+thread calls `pthread_exit()`; that `execv()` fails with `EPERM` while another thread runs, and
+replaces the image otherwise (`posix-tests-ramfs-test-c-timer.img` stages the ELF as `/bin/prog`);
+that a function cannot detach the helper (`pthread_detach()` fails with `EINVAL`); that a thread
+that a function starts in a `fork()` child can replace the image once the function returned; and
+that a signal handler that creates such a timer once `execv()` stopped the helper starts no helper,
+also in a child that it forks there, so that the image is still replaced (a function holds the
+helper until the signal is pending, and a child whose signal arrives before is retried).
 The `posix/test-c-fork-locks` suite forks while another thread keeps a lock that a child needs busy:
 the thread changes the protection of a 4 MiB mapping back to back, or creates and joins threads with
 4 MiB stacks back to back. Each child must map a page, or create a thread and map a page, and exit,

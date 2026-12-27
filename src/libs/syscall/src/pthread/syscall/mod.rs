@@ -490,6 +490,51 @@ pub fn pthread_detach(thread: pthread_t) -> Result<(), Error> {
 ///
 /// # Description
 ///
+/// Waits until a detached thread that `pthread_create()` created terminated, and releases the
+/// stacks of the detached threads that finished, its own included. The library waits so for the
+/// threads that it detaches so that `pthread_detach()` and `pthread_join()` reject them.
+///
+/// # Parameters
+///
+/// - `thread`: Thread identifier.
+///
+/// # Return Value
+///
+/// On successful completion, this function returns empty. On failure, this function returns an
+/// error that contains the reason for the failure.
+///
+pub(crate) fn join_detached(thread: pthread_t) -> Result<(), Error> {
+    ::syslog::trace!("join_detached(): thread={thread:?}");
+
+    // The thread that survived `fork()` has another identifier in the kernel than the one that it
+    // keeps. A thread that is no longer registered was reaped: the kernel then no longer knows it,
+    // and the wait ends at once.
+    let tid: ThreadIdentifier = match threads::tid_of(thread) {
+        Some(tid) => tid,
+        None => thread.try_into()?,
+    };
+    threads::join_finished(tid)?;
+
+    // Release the stack of the thread, unless another thread that reaps it does.
+    threads::reap();
+
+    Ok(())
+}
+
+///
+/// # Description
+///
+/// Releases the stacks of the detached threads that finished. The kernel counts these threads as
+/// threads of the process until then, so `execv()` calls this function before it replaces the
+/// image of the process, which the kernel does for a process that has a single thread only.
+///
+pub(crate) fn reap_detached() {
+    threads::reap();
+}
+
+///
+/// # Description
+///
 /// Exits the calling thread. If it is the last thread of the process, the process exits instead,
 /// as if the thread called `exit(0)` (see `finish_thread()`).
 ///
