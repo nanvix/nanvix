@@ -14,11 +14,14 @@
 //!
 //! The first such timer starts the helper, which finishes once the last one is deleted, so that an
 //! idle helper does not keep the process alive once the other threads exited: the next helper, or
-//! `execv()`, joins it. A function that calls `pthread_exit()` finishes the helper too, which first
-//! starts another one, so that the other timers go on, and retries while no thread can be created.
-//! The child of `fork()` has no timers and no helper. As the kernel replaces the image of a process
-//! that has a single thread only, `execv()` stops the helper first, and starts it again if the
-//! image is not replaced and timers remain.
+//! `execv()`, joins it. The helper is detached, so that a function cannot detach it, and the
+//! library joins it through the kernel. A function that calls `pthread_exit()` finishes the helper
+//! too, which first starts another one, so that the other timers go on, and retries while no thread
+//! can be created. The child of `fork()` has no timers and no helper: a copy of the helper that a
+//! function that forked left there exits once the function returns, and `execv()` reaps it. As the
+//! kernel replaces the image of a process that has a single thread only, `execv()` stops the helper
+//! first, no helper starts until it returns, and it starts the helper again if the image is not
+//! replaced and timers remain.
 //!
 
 //==================================================================================================
@@ -33,7 +36,10 @@ use crate::{
     pthread,
     rpc::SignalMaskGuard,
 };
-use ::config::memory_layout::USER_THREAD_STACK_SIZE;
+use ::config::{
+    kernel::MAX_THREADS,
+    memory_layout::USER_THREAD_STACK_SIZE,
+};
 use ::core::{
     cmp,
     ptr,
@@ -116,12 +122,24 @@ enum Helper {
     Stopping(pthread_t),
 }
 
+/// `execv()` calls that a thread runs.
+#[derive(Clone, Copy)]
+struct Exec {
+    /// Thread that calls `execv()`.
+    thread: pthread_t,
+    /// Number of calls of the thread in progress, as a signal handler may call `execv()` again.
+    depth: usize,
+}
+
 /// Timers that call a function, and the helper thread that calls them.
 struct Notifier {
     /// State of the helper thread.
     helper: Helper,
     /// Helper that finished by itself, which the next helper, `timer_create()` or `execv()` joins.
     finished: Option<pthread_t>,
+    /// `execv()` calls in progress, at most one entry per thread: no helper starts until they all
+    /// returned.
+    execs: [Option<Exec>; MAX_THREADS],
     /// Timers, indexed by identifier minus one.
     timers: [Option<ThreadTimer>; TIMER_MAX],
     /// Cookie of the next timer.
@@ -141,6 +159,7 @@ unsafe impl Send for ThreadTimer {}
 static NOTIFIER: Mutex<Notifier> = Mutex::new(Notifier {
     helper: Helper::Stopped,
     finished: None,
+    execs: [None; MAX_THREADS],
     timers: [None; TIMER_MAX],
     next_cookie: 1,
 });
@@ -153,7 +172,7 @@ static NOTIFIER: Mutex<Notifier> = Mutex::new(Notifier {
 /// # Description
 ///
 /// Creates a per-process timer that calls a function on each expiration, and starts the helper
-/// thread that calls the functions of these timers if it does not run.
+/// thread that calls the functions of these timers if it does not run, unless `execv()` runs.
 ///
 /// # Parameters
 ///
@@ -178,8 +197,9 @@ pub(crate) fn create_timer(
 ) -> Result<u32, Error> {
     let _signal_mask: Option<SignalMaskGuard> = SignalMaskGuard::block_all().ok();
     let mut notifier: MaskedGuard<'_, Notifier> = reap_finished(lock_masked(&NOTIFIER));
-    // While `execv()` stops the helper, no other one starts: `execv()` restarts it if it fails.
-    if notifier.helper == Helper::Stopped {
+    // While `execv()` runs, no helper starts, not even from a signal handler, as the kernel would
+    // then not replace the image: `execv()` starts it if it fails.
+    if notifier.helper == Helper::Stopped && !executing(&notifier) {
         notifier.helper = Helper::Running(start_helper()?);
     }
     let cookie: usize = notifier.next_cookie;
@@ -242,22 +262,20 @@ pub(crate) fn delete_timer(timer_id: u32) -> Result<(), Error> {
 ///
 /// Stops the helper thread before `execv()`, as the kernel replaces the image of a process that has
 /// a single thread only, and joins a helper that finished before, but not itself. The helper first
-/// finishes the function that it runs, if any. A helper that calls `execv()` itself goes on.
+/// finishes the function that it runs, if any. A helper that calls `execv()` itself goes on. No
+/// helper starts from then on, not even from a signal handler that creates a timer, until
+/// [`restart_helper()`], which `execv()` must call if the image is not replaced.
 ///
-/// # Returns
-///
-/// Whether the helper was stopped, in which case [`restart_helper()`] must start it again if the
-/// image is not replaced.
-///
-pub(crate) fn stop_helper() -> bool {
+pub(crate) fn stop_helper() {
     let me: pthread_t = pthread::pthread_self();
     let _signal_mask: Option<SignalMaskGuard> = SignalMaskGuard::block_all().ok();
+    begin_exec(&mut lock_masked(&NOTIFIER), me);
     loop {
         let (helper, finished): (Option<pthread_t>, Option<pthread_t>) = {
             let mut notifier: MaskedGuard<'_, Notifier> = lock_masked(&NOTIFIER);
             // A finished helper must not wait for its replacement, which joins it, nor join itself.
             if notifier.finished == Some(me) {
-                return false;
+                return;
             }
             let helper: Option<pthread_t> = match notifier.helper {
                 Helper::Running(helper) if helper != me => {
@@ -269,43 +287,38 @@ pub(crate) fn stop_helper() -> bool {
             // The running helper joins the helper that finished as it starts.
             (helper, notifier.finished.take_if(|_| helper.is_none()))
         };
-        // The lock is released while the helpers finish, as they take it meanwhile. The one that
-        // finished may even start another one from a destructor of thread-specific data.
+        // The lock is released while the helpers finish, as they take it meanwhile.
         if let Some(finished) = finished {
             join(finished);
             continue;
         }
         let Some(helper) = helper else {
-            return false;
+            return;
         };
         if let Err(_error) = __kcall_timer_end_wait() {
             ::syslog::warn!("stop_helper(): failed to end the wait of the helper ({_error:?})");
             lock_masked(&NOTIFIER).helper = Helper::Running(helper);
-            return false;
+            return;
         }
         join(helper);
         lock_masked(&NOTIFIER).helper = Helper::Stopped;
-        return true;
+        return;
     }
 }
 
 ///
 /// # Description
 ///
-/// Starts the helper thread again after an `execv()` that did not replace the image, if
-/// [`stop_helper()`] stopped it and timers that call a function remain.
+/// Ends the `execv()` call that [`stop_helper()`] began, once it did not replace the image, and
+/// starts the helper thread again if no other `execv()` call runs, no helper runs, and timers that
+/// call a function remain. The signal mask of the caller is preserved.
 ///
-/// # Parameters
-///
-/// - `stopped`: Whether [`stop_helper()`] stopped the helper.
-///
-pub(crate) fn restart_helper(stopped: bool) {
-    if !stopped {
-        return;
-    }
+pub(crate) fn restart_helper() {
     let _signal_mask: Option<SignalMaskGuard> = SignalMaskGuard::block_all().ok();
-    let mut notifier: MaskedGuard<'_, Notifier> = reap_finished(lock_masked(&NOTIFIER));
-    if notifier.helper == Helper::Stopped && has_timers(&notifier) {
+    let mut notifier: MaskedGuard<'_, Notifier> = lock_masked(&NOTIFIER);
+    end_exec(&mut notifier, pthread::pthread_self());
+    let mut notifier: MaskedGuard<'_, Notifier> = reap_finished(notifier);
+    if notifier.helper == Helper::Stopped && !executing(&notifier) && has_timers(&notifier) {
         // If it cannot start, the next timer that calls a function starts it.
         if let Ok(helper) = start_helper() {
             notifier.helper = Helper::Running(helper);
@@ -341,8 +354,10 @@ pub(crate) unsafe fn unlock_after_fork() {
 ///
 /// # Description
 ///
-/// Forgets the timers and the helper threads in the child, which has none of them, and unlocks the
-/// timers. This is the `child` fork handler of the timers.
+/// Forgets the timers, the helper threads and the `execv()` calls of the other threads in the
+/// child, which has none of them, and unlocks the timers. The thread of the child goes on with its
+/// own `execv()` calls, if a signal handler forked during one. This is the `child` fork handler of
+/// the timers.
 ///
 /// # Safety
 ///
@@ -352,18 +367,31 @@ pub(crate) unsafe fn reset_in_child() {
     // SAFETY: the caller guarantees that `lock_for_fork()` locked the timers in the parent, and the
     // child has a single thread.
     unsafe { crate::fork_handlers::unlock_after_fork(&NOTIFIER) };
+    let me: pthread_t = pthread::pthread_self();
     let mut notifier: MutexGuard<'_, Notifier> = NOTIFIER.lock();
     notifier.helper = Helper::Stopped;
     notifier.finished = None;
+    for exec in notifier.execs.iter_mut() {
+        if exec.is_some_and(|exec| exec.thread != me) {
+            *exec = None;
+        }
+    }
     notifier.timers = [None; TIMER_MAX];
 }
 
-/// Starts the helper thread, failing with [`ErrorCode::TryAgain`] if it cannot be created.
+/// Starts the helper thread, failing with [`ErrorCode::TryAgain`] if it cannot be created. The
+/// helper is detached, so that a function that it calls cannot detach it: the library joins it.
 fn start_helper() -> Result<pthread_t, Error> {
-    pthread::pthread_create(helper, 0, USER_THREAD_STACK_SIZE).map_err(|_error| {
-        ::syslog::warn!("start_helper(): failed to create the helper thread ({_error:?})");
-        Error::new(ErrorCode::TryAgain, "failed to create the helper thread of timers")
-    })
+    let thread: pthread_t =
+        pthread::pthread_create(helper, 0, USER_THREAD_STACK_SIZE).map_err(|_error| {
+            ::syslog::warn!("start_helper(): failed to create the helper thread ({_error:?})");
+            Error::new(ErrorCode::TryAgain, "failed to create the helper thread of timers")
+        })?;
+    // The helper calls no function before its creator, which holds the lock of the timers, is done.
+    if let Err(_error) = pthread::pthread_detach(thread) {
+        ::syslog::warn!("start_helper(): failed to detach the helper thread ({_error:?})");
+    }
+    Ok(thread)
 }
 
 /// Ends the wait of the helper once no timer that calls a function remains, so that it finishes.
@@ -378,6 +406,47 @@ fn finish_if_idle(notifier: &Notifier) {
 /// Reports whether a timer that calls a function remains.
 fn has_timers(notifier: &Notifier) -> bool {
     notifier.timers.iter().any(Option::is_some)
+}
+
+/// Reports whether an `execv()` call is in progress, during which no helper starts.
+fn executing(notifier: &Notifier) -> bool {
+    notifier.execs.iter().any(Option::is_some)
+}
+
+/// Records that the thread `me` begins an `execv()` call.
+fn begin_exec(notifier: &mut Notifier, me: pthread_t) {
+    let exec: Option<&mut Exec> = notifier
+        .execs
+        .iter_mut()
+        .flatten()
+        .find(|exec| exec.thread == me);
+    match exec {
+        Some(exec) => exec.depth = exec.depth.saturating_add(1),
+        // A process has at most `MAX_THREADS` threads, so an entry is free.
+        None => match notifier.execs.iter_mut().find(|exec| exec.is_none()) {
+            Some(free) => {
+                *free = Some(Exec {
+                    thread: me,
+                    depth: 1,
+                })
+            },
+            None => ::syslog::warn!("begin_exec(): too many execv() calls in progress"),
+        },
+    }
+}
+
+/// Records that the thread `me` ends an `execv()` call that [`begin_exec()`] recorded.
+fn end_exec(notifier: &mut Notifier, me: pthread_t) {
+    let entry: Option<&mut Option<Exec>> = notifier
+        .execs
+        .iter_mut()
+        .find(|exec| exec.is_some_and(|exec| exec.thread == me));
+    if let Some(entry) = entry {
+        *entry = entry.and_then(|exec| {
+            let depth: usize = exec.depth.saturating_sub(1);
+            (depth > 0).then_some(Exec { depth, ..exec })
+        });
+    }
 }
 
 /// Joins the helper that finished, unless another one runs or it is the caller (from a destructor
@@ -402,9 +471,10 @@ fn slot(notifier: &mut Notifier, timer_id: u32) -> Option<&mut Option<ThreadTime
     notifier.timers.get_mut(index)
 }
 
-/// Joins a helper that finished or is about to. Its callers block signals, so that no handler runs.
+/// Joins a helper that finished or is about to, through the kernel, as the helper is detached. Its
+/// callers block signals, so that no handler runs.
 fn join(thread: pthread_t) {
-    if let Err(_error) = pthread::pthread_join(thread) {
+    if let Err(_error) = pthread::join_detached(thread) {
         ::syslog::warn!("join(): failed to join a helper thread ({_error:?})");
     }
 }
@@ -478,8 +548,9 @@ fn call(timer: ThreadTimer) {
 }
 
 /// Cleanup handler that runs if a function calls `pthread_exit()` on the helper thread, which then
-/// finishes: a new helper takes over and joins it. As the finishing helper holds a thread until it
-/// terminates, it retries while no thread is left for the new one.
+/// finishes: a new helper takes over and joins it, unless `execv()` runs, which starts it if it
+/// fails. As the finishing helper holds a thread until it terminates, it retries while no thread is
+/// left for the new one.
 extern "C" fn hand_over(_arg: *mut c_void) {
     // The helper terminates, so no handler runs on it anymore, and it takes the lock directly.
     block_signals();
@@ -488,7 +559,10 @@ extern "C" fn hand_over(_arg: *mut c_void) {
     loop {
         {
             let mut notifier: MutexGuard<'_, Notifier> = NOTIFIER.lock();
-            if notifier.helper != Helper::Running(me) || !has_timers(&notifier) {
+            if notifier.helper != Helper::Running(me)
+                || executing(&notifier)
+                || !has_timers(&notifier)
+            {
                 finish(&mut notifier, me);
                 return;
             }

@@ -273,8 +273,9 @@ pub fn do_execv(path: &str, argv: &[&str], envp: &[&str]) -> Error {
 
     // The kernel replaces the image of a process that has a single thread only, so the helper
     // thread of the timers that call a function stops first, before the shared mappings that its
-    // functions may change are written back, and starts again if the image is not replaced.
-    let helper_stopped: bool = crate::time::timer_thread::stop_helper();
+    // functions may change are written back, and no helper starts until the image is replaced. If
+    // it is not, the helper starts again.
+    crate::time::timer_thread::stop_helper();
     // The kernel replaces the image of a process with a single thread only, so wait until the worker
     // of the asynchronous I/O requests ran them all and exited. Wait before the shared mappings are
     // written back and the executable is read, so that the requests that change them take effect.
@@ -289,7 +290,7 @@ pub fn do_execv(path: &str, argv: &[&str], envp: &[&str]) -> Error {
     let (elf_base, elf_len, map_len): (VirtualAddress, usize, usize) = match map_executable(path) {
         Ok(image) => image,
         Err(error) => {
-            crate::time::timer_thread::restart_helper(helper_stopped);
+            crate::time::timer_thread::restart_helper();
             return error;
         },
     };
@@ -315,10 +316,14 @@ pub fn do_execv(path: &str, argv: &[&str], envp: &[&str]) -> Error {
         env_len: env.len(),
     };
 
+    // The detached threads that finished count as threads of the process until they are reaped,
+    // like a copy of the helper thread of the timers that a function that forked left in a child.
+    crate::pthread::reap_detached();
+
     // Issue the kernel call. On success it never returns and the new image gets fresh BSS; on
     // failure, the old image keeps running and must retain its descriptor-resolution cache.
     let error: Error = __kcall_execv(&exec_args);
-    crate::time::timer_thread::restart_helper(helper_stopped);
+    crate::time::timer_thread::restart_helper();
 
     // The image was not replaced: release the mapping holding it before returning the error.
     let _ = munmap(elf_base, map_len);

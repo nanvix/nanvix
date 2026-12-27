@@ -498,6 +498,23 @@ pub(super) fn joinable(thread: pthread_t) -> Result<Option<ThreadIdentifier>, Er
 ///
 /// # Description
 ///
+/// Looks up the identifier in the kernel of a registered thread.
+///
+/// # Parameters
+///
+/// - `thread`: Identifier of the thread.
+///
+/// # Return Value
+///
+/// The identifier of the thread in the kernel, or `None` if the thread is not registered.
+///
+pub(super) fn tid_of(thread: pthread_t) -> Option<ThreadIdentifier> {
+    lock().records.get(&thread).map(|record| record.tid)
+}
+
+///
+/// # Description
+///
 /// Unregisters a thread that terminated, and releases its stack.
 ///
 /// # Parameters
@@ -605,23 +622,30 @@ pub(super) fn leave() -> bool {
 /// # Description
 ///
 /// Joins the detached threads that finished, and releases their stacks. Joining such a thread only
-/// waits for it to complete its exit.
+/// waits for it to complete its exit. The signals that the calling thread could catch stay blocked
+/// from the moment that it claims such a thread until the thread is joined, so that no handler of
+/// the calling thread, which may call `execv()`, finds the thread claimed but not joined: the
+/// kernel replaces the image of a process that has a single thread only.
 ///
 pub(super) fn reap() {
     loop {
         // Claim a detached thread that finished, so that no other thread reaps it.
-        let (thread, tid): (pthread_t, ThreadIdentifier) = {
-            let mut threads: LockedThreads = lock();
-            let reapable: Option<(&pthread_t, &mut ThreadRecord)> = threads
-                .records
-                .iter_mut()
-                .find(|(_, record)| record.state == ThreadState::Reapable);
-            let Some((thread, record)) = reapable else {
-                return;
-            };
-            record.state = ThreadState::Reaping;
-            (*thread, record.tid)
+        let LockedThreads {
+            mut threads,
+            _signal_mask: signal_mask,
+        }: LockedThreads = lock();
+        let reapable: Option<(&pthread_t, &mut ThreadRecord)> = threads
+            .records
+            .iter_mut()
+            .find(|(_, record)| record.state == ThreadState::Reapable);
+        let Some((thread, record)) = reapable else {
+            // Unlock the registry before the signal mask is restored.
+            drop(threads);
+            return;
         };
+        record.state = ThreadState::Reaping;
+        let (thread, tid): (pthread_t, ThreadIdentifier) = (*thread, record.tid);
+        drop(threads);
 
         match join_finished(tid) {
             Ok(()) => unregister(thread),
@@ -632,13 +656,14 @@ pub(super) fn reap() {
                 );
             },
         }
+        drop(signal_mask);
     }
 }
 
 ///
 /// # Description
 ///
-/// Waits until a thread that finished terminated, so that it no longer runs on its stack.
+/// Waits until a thread terminated, so that it no longer runs on its stack.
 ///
 /// # Parameters
 ///
@@ -648,7 +673,7 @@ pub(super) fn reap() {
 ///
 /// On success, empty is returned. On failure, an error is returned instead.
 ///
-fn join_finished(tid: ThreadIdentifier) -> Result<(), Error> {
+pub(super) fn join_finished(tid: ThreadIdentifier) -> Result<(), Error> {
     loop {
         let mut retval: usize = 0;
         match __kcall_join_thread(tid, &mut retval) {
