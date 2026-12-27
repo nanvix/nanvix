@@ -77,11 +77,27 @@ impl NanvixImageConfig {
 
     /// Parse from an OCI runtime spec.
     ///
-    /// Reads annotations from `spec.annotations()` or falls back to
-    /// `spec.process().env()` labels convention.
+    /// Reads the `com.nanvix.*` annotations of the spec. A spec without any reads the same keys
+    /// from the environment of its process instead (`com.nanvix.initrd.path=/initrd/app.elf`),
+    /// which `ctr run --env` and the `ENV` of the image set: on Windows, `ctr run` writes no
+    /// annotation.
     pub fn from_oci_spec(spec: &oci_spec::runtime::Spec) -> Option<Self> {
-        let annotations = spec.annotations().as_ref()?;
-        Self::from_annotations(annotations)
+        let nanvix = |key: &String| key.starts_with(annotations::PREFIX);
+        let labels: Option<&HashMap<String, String>> = spec.annotations().as_ref();
+        if let Some(labels) = labels.filter(|labels| labels.keys().any(nanvix)) {
+            return Self::from_annotations(labels);
+        }
+        let environment: HashMap<String, String> = spec
+            .process()
+            .as_ref()?
+            .env()
+            .iter()
+            .flatten()
+            .filter_map(|variable: &String| variable.split_once('='))
+            .filter(|(key, _)| key.starts_with(annotations::PREFIX))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        Self::from_annotations(&environment)
     }
 }
 
