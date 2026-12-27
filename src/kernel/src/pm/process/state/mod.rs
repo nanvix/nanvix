@@ -236,15 +236,57 @@ impl ProcessRefMut<'_> {
     /// # Description
     ///
     /// Returns the signals that stay pending once they are generated for the process, whatever
-    /// their actions: those that every live thread blocks. Their actions are decided once they
-    /// become deliverable.
+    /// their actions: those that every live thread blocks, and those that a thread waits for in
+    /// `sigtimedwait()`. Their actions are decided once they become deliverable, or they are taken.
     ///
     /// # Returns
     ///
     /// The set of signals, which never includes `SIGKILL` or `SIGSTOP`.
     ///
     pub(crate) fn kept_signals(&mut self) -> SigSet {
-        self.blocked_by_all() & !UNBLOCKABLE
+        let mut awaited: SigSet = 0;
+        self.for_each_live_thread_mut(|thread| {
+            if let ThreadRefMut::Sleeping(thread) = thread {
+                awaited |= thread.thread_state().awaited();
+            }
+        });
+        (self.blocked_by_all() | awaited) & !UNBLOCKABLE
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns a sleeping thread that waits for a signal in `sigtimedwait()`, so that it takes the
+    /// signal once it is generated.
+    ///
+    /// # Parameters
+    ///
+    /// - `target`: The thread that the signal is directed at, or [`None`] for a signal directed at
+    ///   the process, which any thread may take.
+    /// - `signum`: The signal number (1-based).
+    ///
+    /// # Returns
+    ///
+    /// The identifier of the thread, or [`None`] if no thread that may take the signal waits for it.
+    ///
+    pub(crate) fn signal_waiter(
+        &mut self,
+        target: Option<ThreadIdentifier>,
+        signum: usize,
+    ) -> Option<ThreadIdentifier> {
+        let bit: SigSet = 1u64 << (signum - 1);
+        let mut waiter: Option<ThreadIdentifier> = None;
+        self.for_each_live_thread_mut(|thread| {
+            if let ThreadRefMut::Sleeping(thread) = thread {
+                if waiter.is_none()
+                    && (thread.thread_state().awaited() & bit) != 0
+                    && target.is_none_or(|tid| tid == thread.id())
+                {
+                    waiter = Some(thread.id());
+                }
+            }
+        });
+        waiter
     }
 
     /// Discards a signal from the process-directed and every live thread-directed pending set.
@@ -356,9 +398,9 @@ impl ProcessRefMut<'_> {
     ///
     /// Selects the next pending signal whose default action a thread permits, and discards the
     /// pending ignored signals that it permits on the way. A signal that the masks block stays
-    /// pending, whatever its action, until it becomes deliverable. A pending `SIGCONT` with its
-    /// default action is discarded as an ignored signal is, as it continued the process when it was
-    /// generated.
+    /// pending, whatever its action, until it becomes deliverable or a thread takes it. A pending
+    /// `SIGCONT` with its default action is discarded as an ignored signal is, as it continued the
+    /// process when it was generated.
     ///
     /// # Parameters
     ///

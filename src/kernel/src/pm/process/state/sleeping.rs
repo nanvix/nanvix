@@ -79,11 +79,12 @@ impl SleepingProcess {
     /// # Description
     ///
     /// Returns the identifier of a candidate thread that can take delivery of signal `signum`, i.e.
-    /// a sleeping thread that does not currently block it. A thread-directed signal must also be
-    /// pending against that thread rather than a different thread.
+    /// a sleeping thread that does not currently block it, or that waits for it in
+    /// `sigtimedwait()`. A thread-directed signal must also be pending against that thread rather
+    /// than a different thread.
     ///
     /// A blocked signal must remain pending rather than interrupt a blocking call, so a thread whose
-    /// mask blocks `signum` is not a valid interruption candidate.
+    /// mask blocks `signum` is not a valid interruption candidate, unless it waits for the signal.
     ///
     /// # Parameters
     ///
@@ -91,8 +92,8 @@ impl SleepingProcess {
     ///
     /// # Returns
     ///
-    /// The identifier of a sleeping thread that does not block `signum`, or [`None`] if every
-    /// sleeping thread blocks it.
+    /// The identifier of a sleeping thread that does not block `signum` or waits for it, or [`None`]
+    /// if every sleeping thread blocks it without waiting for it.
     ///
     pub fn candidate_tid_for(&self, signum: usize) -> Option<ThreadIdentifier> {
         let bit: u64 = 1u64 << (signum - 1);
@@ -101,7 +102,8 @@ impl SleepingProcess {
             .iter()
             .find(|thread| {
                 let state = thread.thread_state();
-                (state.blocked() & bit) == 0 && (process_pending || (state.pending() & bit) != 0)
+                ((state.blocked() & bit) == 0 || (state.awaited() & bit) != 0)
+                    && (process_pending || (state.pending() & bit) != 0)
             })
             .map(|thread| thread.id())
     }

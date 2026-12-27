@@ -121,6 +121,7 @@ use ::sys::{
         ConditionAddress,
         MutexAddress,
         ProcessIdentifier,
+        SigInfo,
         SigSet,
         ThreadCreateArgs,
         ThreadIdentifier,
@@ -142,6 +143,8 @@ use ::sys::{
         SIGWINCH,
         SIG_BLOCK,
         SIG_UNBLOCK,
+        SI_TIMER,
+        SI_USER,
     },
     time::SystemTime,
     ExitStatus,
@@ -2964,6 +2967,269 @@ fn test_thread_timer_wakes_waiter() -> bool {
     true
 }
 
+/// Returns the information that `sigtimedwait()` reports for a signal.
+fn signal_info(signum: usize, code: i32, value: u64) -> SigInfo {
+    SigInfo {
+        signo: signum as u32,
+        code,
+        value,
+    }
+}
+
+/// Verifies that a thread takes the lowest-numbered pending signal of a set, whatever its action,
+/// the instance pending against the thread before the one pending against its process, and neither
+/// a signal outside the set nor one that cannot be blocked.
+fn test_awaited_signals_are_taken_lowest_first() -> bool {
+    let Some(mut manager) = new_user_process_manager() else {
+        return false;
+    };
+    let pid: ProcessIdentifier = manager.get_pid();
+    let tid: ThreadIdentifier = manager.get_tid();
+    {
+        let running: &mut RunningProcess = manager.get_running_mut();
+        let signals: &mut SignalControl = running.state_mut().signals_mut();
+        for signum in [SIGUSR1, SIGUSR2, SIGCHLD, SIGTERM, SIGKILL] {
+            signals.post(signum);
+        }
+        running
+            .running_mut()
+            .thread_state_mut()
+            .post_pending(SIGUSR1);
+    }
+    let set: SigSet =
+        signal_bit(SIGUSR1) | signal_bit(SIGUSR2) | signal_bit(SIGCHLD) | signal_bit(SIGKILL);
+    for (step, signum) in [SIGUSR1, SIGUSR1, SIGUSR2, SIGCHLD, 0]
+        .into_iter()
+        .enumerate()
+    {
+        let expected: Option<SigInfo> = (signum != 0).then(|| signal_info(signum, SI_USER, 0));
+        let taken: Result<Option<SigInfo>, Error> = manager.take_awaited_signal(pid, tid, set);
+        if !matches!(&taken, Ok(info) if *info == expected) {
+            error!("unexpected signal taken (step={step}, taken={taken:?}, expected={expected:?})");
+            return false;
+        }
+        let thread_pending: SigSet = manager
+            .find_thread_mut(tid)
+            .map_or(0, |mut thread| thread.thread_state_mut().pending());
+        let process_pending: SigSet = manager.get_running().state().signals().pending();
+        if step == 0 && (thread_pending != 0 || (process_pending & signal_bit(SIGUSR1)) == 0) {
+            error!("the instance pending against the thread was not taken first");
+            return false;
+        }
+    }
+    let pending: SigSet = manager.get_running().state().signals().pending();
+    if pending != signal_bit(SIGTERM) | signal_bit(SIGKILL) {
+        error!("a signal outside the set or one that cannot be blocked was taken");
+        return false;
+    }
+    true
+}
+
+/// Verifies that the notification of a POSIX timer that a thread takes reports the value of the
+/// timer, and that a timer signal that every thread blocks is queued even if it is ignored.
+fn test_awaited_timer_signal_reports_value() -> bool {
+    const VALUE: usize = 0x5157;
+    let Some(past) = SystemTime::new(1, 0) else {
+        return false;
+    };
+    let setting: TimerSpec = TimerSpec {
+        interval: SystemTime::EPOCH,
+        value: past,
+    };
+    for signum in [SIGUSR1, SIGCHLD] {
+        let Some(mut manager) = new_user_process_manager() else {
+            return false;
+        };
+        let pid: ProcessIdentifier = manager.get_pid();
+        let tid: ThreadIdentifier = manager.get_tid();
+        manager
+            .get_running_mut()
+            .running_mut()
+            .thread_state_mut()
+            .set_blocked(signal_bit(signum));
+        let Ok(signo) = i32::try_from(signum) else {
+            return false;
+        };
+        let event: TimerEvent = TimerEvent {
+            notify: SIGEV_SIGNAL,
+            signo,
+            value: VALUE,
+        };
+        // The timer expires once it is set, as the timers expire after each operation on them.
+        let armed: Result<TimerSpec, Error> = manager.with_timers(pid, |signals, now| {
+            let timers: &mut TimerTable = signals.timers_mut();
+            let id: u32 = timers.create(TimerClock::Realtime, Some(&event))?;
+            timers.set(id, true, &setting, now)
+        });
+        if let Err(error) = armed {
+            error!("failed to arm an expired timer (error={error:?})");
+            return false;
+        }
+        let taken: Result<Option<SigInfo>, Error> =
+            manager.take_awaited_signal(pid, tid, signal_bit(signum));
+        let expected: SigInfo = signal_info(signum, SI_TIMER, VALUE as u64);
+        if !matches!(&taken, Ok(Some(info)) if *info == expected)
+            || manager.get_running().state().signals().pending() != 0
+        {
+            error!("the timer notification was not taken (signum={signum}, taken={taken:?})");
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies that generating a signal that a sleeping thread waits for wakes it up without an
+/// interruption, whatever the state of its process and the action of the signal, which every thread
+/// blocks and stays pending for the thread to take. A thread that waits for other signals sleeps on.
+fn test_awaited_signal_wakes_waiter() -> bool {
+    for location in [
+        SleeperLocation::Running,
+        SleeperLocation::Ready,
+        SleeperLocation::Suspended,
+        SleeperLocation::Interrupted,
+    ] {
+        // Only the running process can direct a signal at one of its threads.
+        let directed: &[bool] = match location {
+            SleeperLocation::Running => &[false, true],
+            _ => &[false],
+        };
+        for (&directed, (signum, awaited)) in directed.iter().flat_map(|directed| {
+            [
+                (SIGUSR1, SIGUSR1),
+                (SIGCHLD, SIGCHLD),
+                (SIGTERM, SIGTERM),
+                (SIGUSR1, SIGUSR2),
+            ]
+            .into_iter()
+            .map(move |signals| (directed, signals))
+        }) {
+            let bit: SigSet = signal_bit(signum);
+            let Some((mut manager, pid, tid)) = sleeping_sibling_manager(location, bit, bit) else {
+                return false;
+            };
+            if let Err(error) = manager.set_awaited_signals(tid, signal_bit(awaited)) {
+                error!("failed to record the awaited signals (error={error:?})");
+                return false;
+            }
+            let outcome: Result<KillOutcome, Error> = if directed {
+                manager.kill_thread(tid, signum)
+            } else {
+                manager.kill(pid, pid, signum)
+            };
+            if !matches!(outcome, Ok(KillOutcome::Done)) {
+                error!("failed to post the signal (signum={signum}, outcome={outcome:?})");
+                return false;
+            }
+            let woken: bool = awaited == signum;
+            if manager.is_thread_sleeping(tid) == woken {
+                error!(
+                    "the waiter did not sleep as expected (location={location:?}, \
+                     signum={signum}, awaited={awaited}, directed={directed})"
+                );
+                return false;
+            }
+            let pending: SigSet = if directed {
+                manager
+                    .find_thread_mut(tid)
+                    .map_or(0, |mut thread| thread.thread_state_mut().pending())
+            } else {
+                manager
+                    .find_process(pid)
+                    .map_or(0, |process| process.state().signals().pending())
+            };
+            if pending != bit {
+                error!("the signal did not stay pending (signum={signum}, pending={pending:#x})");
+                return false;
+            }
+            let interrupted: bool = matches!(location, SleeperLocation::Interrupted);
+            if woken && !check_sleeper_resumption(&mut manager, pid, tid, None, interrupted) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Verifies that a caught signal that a thread woken up in `sigtimedwait()` leaves pending, as it
+/// takes a lower-numbered one, wakes up another thread that waits for it, or else interrupts one
+/// that does not block it.
+fn test_left_signal_is_retargeted() -> bool {
+    let both: SigSet = signal_bit(SIGUSR1) | signal_bit(SIGUSR2);
+    for (blocked, awaited) in [(both, signal_bit(SIGUSR2)), (signal_bit(SIGUSR1), 0)] {
+        let waits: bool = awaited != 0;
+        let Some((mut manager, pid, tid)) =
+            sleeping_sibling_manager(SleeperLocation::Suspended, both, blocked)
+        else {
+            return false;
+        };
+        let sibling: ThreadIdentifier = test_tid();
+        let take = |manager: &mut ProcessManager, tid: ThreadIdentifier, set: SigSet| {
+            let taken: Result<Option<SigInfo>, Error> = manager.take_awaited_signal(pid, tid, set);
+            taken.ok().flatten().map(|info| info.signo as usize)
+        };
+        if let Ok(mut process) = manager.find_process_mut(pid) {
+            process
+                .state_mut()
+                .signals_mut()
+                .set_disposition(SIGUSR2, caught_disposition());
+        }
+        if manager.set_awaited_signals(tid, both).is_err()
+            || manager.set_awaited_signals(sibling, awaited).is_err()
+            || !matches!(manager.kill(pid, pid, SIGUSR2), Ok(KillOutcome::Done))
+            || !matches!(manager.kill(pid, pid, SIGUSR1), Ok(KillOutcome::Done))
+            || manager.is_thread_sleeping(tid)
+            || !manager.is_thread_sleeping(sibling)
+        {
+            error!("the first waiter was not woken up alone (waits={waits})");
+            return false;
+        }
+        if take(&mut manager, tid, both) != Some(SIGUSR1)
+            || manager.is_thread_sleeping(sibling)
+            || (waits && take(&mut manager, sibling, awaited) != Some(SIGUSR2))
+        {
+            error!("a signal left pending did not go to the other thread (waits={waits})");
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies that the wait of a thread in `sigtimedwait()` times out once its deadline passed,
+/// unless a caught signal that the thread does not block ended its sleep before the deadline, even
+/// if the thread only runs again once the deadline passed: the signal then interrupts the wait.
+fn test_caught_signal_interrupts_late_wait() -> bool {
+    let Some(mut manager) = new_user_process_manager() else {
+        return false;
+    };
+    let pid: ProcessIdentifier = manager.get_pid();
+    let tid: ThreadIdentifier = manager.get_tid();
+    let (Some(early), Some(deadline), Some(late)) =
+        (SystemTime::new(1, 0), SystemTime::new(2, 0), SystemTime::new(3, 0))
+    else {
+        return false;
+    };
+    let timed_out = |manager: &mut ProcessManager, now: SystemTime, signaled: bool| {
+        manager
+            .awaited_signal_timed_out(pid, tid, Some(deadline), now, signaled)
+            .ok()
+    };
+    if timed_out(&mut manager, late, true) != Some(true) {
+        error!("a wait that no caught signal interrupted did not time out");
+        return false;
+    }
+    let signals: &mut SignalControl = manager.get_running_mut().state_mut().signals_mut();
+    signals.set_disposition(SIGUSR1, caught_disposition());
+    signals.post(SIGUSR1);
+    if timed_out(&mut manager, late, true) != Some(false)
+        || timed_out(&mut manager, late, false) != Some(true)
+        || timed_out(&mut manager, early, false) != Some(false)
+    {
+        error!("a caught signal did not decide how a late wait ends");
+        return false;
+    }
+    true
+}
+
 /// Verifies that a signal that every thread blocks stays pending once it is generated, even if its
 /// action is to ignore it, and is discarded once a thread unblocks it. An ignored signal that a
 /// thread does not block is still discarded when it is generated.
@@ -3007,6 +3273,52 @@ fn test_blocked_ignored_signals_stay_pending() -> bool {
             || manager.get_running().state().signals().pending() != 0
         {
             error!("an ignored signal was kept pending though unblocked (signum={signum})");
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies that a timer signal that a sleeping thread waits for wakes the thread up to take it,
+/// even though every thread blocks it, whether its process is runnable or suspended.
+fn test_timer_signal_wakes_waiter() -> bool {
+    let Some(past) = SystemTime::new(1, 0) else {
+        return false;
+    };
+    let setting: TimerSpec = TimerSpec {
+        interval: SystemTime::EPOCH,
+        value: past,
+    };
+    let Ok(signo) = i32::try_from(SIGUSR2) else {
+        return false;
+    };
+    let event: TimerEvent = TimerEvent {
+        notify: SIGEV_SIGNAL,
+        signo,
+        value: 0,
+    };
+    let bit: SigSet = signal_bit(SIGUSR2);
+    for location in [SleeperLocation::Ready, SleeperLocation::Suspended] {
+        let Some((mut manager, pid, tid)) = sleeping_sibling_manager(location, bit, bit) else {
+            return false;
+        };
+        if let Err(error) = manager.set_awaited_signals(tid, bit) {
+            error!("failed to record the awaited signals (error={error:?})");
+            return false;
+        }
+        let armed: Result<TimerSpec, Error> = manager.with_timers(pid, |signals, now| {
+            let timers: &mut TimerTable = signals.timers_mut();
+            let id: u32 = timers.create(TimerClock::Realtime, Some(&event))?;
+            timers.set(id, true, &setting, now)
+        });
+        if let Err(error) = armed {
+            error!("failed to arm an expired timer (error={error:?})");
+            return false;
+        }
+        manager.check_alarm();
+        if !check_sleeper_resumption(&mut manager, pid, tid, Some(InterruptReason::Signaled), false)
+        {
+            error!("a timer signal did not wake its waiter (location={location:?})");
             return false;
         }
     }
@@ -4551,7 +4863,13 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_retained_interruption_does_not_hide_timer_recipient);
     passed &= run_test!(test_with_timers_expires_timers);
     passed &= run_test!(test_thread_timer_wakes_waiter);
+    passed &= run_test!(test_awaited_signals_are_taken_lowest_first);
+    passed &= run_test!(test_awaited_timer_signal_reports_value);
+    passed &= run_test!(test_awaited_signal_wakes_waiter);
+    passed &= run_test!(test_caught_signal_interrupts_late_wait);
+    passed &= run_test!(test_left_signal_is_retargeted);
     passed &= run_test!(test_blocked_ignored_signals_stay_pending);
+    passed &= run_test!(test_timer_signal_wakes_waiter);
     passed &= run_test!(test_cpu_time_timers_expire_on_cpu_time);
     passed &= run_test!(test_rendezvous_mask_reconciles_pending_defaults);
     passed &= super::signal::test();

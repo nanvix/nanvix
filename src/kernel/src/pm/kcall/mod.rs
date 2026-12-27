@@ -31,6 +31,7 @@ mod sigpending;
 mod sigprocmask;
 mod sigreturn;
 mod sigsuspend;
+mod sigtimedwait;
 mod sleep;
 mod terminate;
 mod timer;
@@ -76,6 +77,7 @@ pub use sigprocmask::{
 };
 pub use sigreturn::sigreturn;
 pub use sigsuspend::sigsuspend;
+pub use sigtimedwait::sigtimedwait;
 pub use sleep::sleep;
 pub use terminate::terminate;
 pub use timer::{

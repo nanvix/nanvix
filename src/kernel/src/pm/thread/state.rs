@@ -109,6 +109,9 @@ pub struct ThreadState {
     /// the generated signal here and the delivery checkpoints union it with the process-directed
     /// pending set.
     pending: u64,
+    /// Signals that the thread waits for while it sleeps in `sigtimedwait()`, so that generating one
+    /// of them wakes it up to take it, even though it blocks it, or zero when it does not wait.
+    awaited: u64,
     /// Wrapping count of caught signals committed for delivery to this thread.
     signal_epoch: u32,
     /// Original mask awaiting transfer to the frame that interrupts a pending `sigsuspend()`.
@@ -229,6 +232,7 @@ impl ThreadState {
             detached: false,
             blocked: 0,
             pending: 0,
+            awaited: 0,
             signal_epoch: 0,
             saved_blocked: None,
             restart: None,
@@ -639,6 +643,32 @@ impl ThreadState {
         if signum != 0 && signum <= SIG_MAX {
             self.pending &= !(1u64 << (signum - 1));
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the signals that the thread waits for in `sigtimedwait()`.
+    ///
+    /// # Returns
+    ///
+    /// The set of signals, which is empty when the thread does not wait.
+    ///
+    pub(crate) fn awaited(&self) -> u64 {
+        self.awaited
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Replaces the signals that the thread waits for in `sigtimedwait()`.
+    ///
+    /// # Parameters
+    ///
+    /// - `set`: The signals that the thread waits for, or zero when it stops waiting.
+    ///
+    pub(crate) fn set_awaited(&mut self, set: u64) {
+        self.awaited = set;
     }
 
     ///

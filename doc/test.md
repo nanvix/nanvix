@@ -256,6 +256,12 @@ thread blocks stays pending once it is generated, even if it is ignored, until a
 an ignored `SIGALRM` too, whether its alarm expires at a scheduling point or as `alarm()` replaces
 or cancels it. A pending `SIGCONT` is discarded once deliverable, except for its instance pending
 against a thread that still blocks it.
+They also check that a thread waiting in `sigtimedwait()` takes the lowest-numbered pending signal
+of its set, the instance pending against the thread before the one pending against its process, with
+the value of the timer for the notification of a timer, and that a signal of its set that `kill()`,
+a thread-directed `kill()` or a timer generates wakes it up, whatever the state of its process, that
+a signal that it leaves pending goes to another thread, and that a caught signal that ended its sleep
+interrupts the wait, even once the deadline passed.
 The `test-rust-kernel`, `test-rust-fork-kcall`, `test-rust-fork-guestfs` and `test-rust-fork-hostfs`
 programs run their modules in order and stop at the first one that fails. Each exits with status 210
 once every module passed, a status that no error code, signal or failure of the kernel produces, so

@@ -7,6 +7,8 @@ mod delivery;
 
 mod signal;
 
+mod sigwait;
+
 #[cfg(feature = "test")]
 pub(crate) use delivery::new_test_delivery_sequence;
 pub(crate) use delivery::DeliverySequence;
@@ -1268,7 +1270,8 @@ impl ProcessManager {
     /// unconditional and bypasses disposition and mask checks. A caught (handler) signal is posted
     /// and a candidate thread is woken so that delivery is evaluated at its return-to-user
     /// checkpoint. Any other blockable signal, even an ignored one, stays pending while every live
-    /// thread blocks it, and takes its action once a thread permits delivery.
+    /// thread blocks it, and takes its action once a thread permits delivery. A thread that waits
+    /// for the signal in `sigtimedwait()` is woken instead, to take it, whatever its action.
     ///
     /// # Parameters
     ///
@@ -1375,15 +1378,20 @@ impl ProcessManager {
         self.find_process_mut(target)?
             .apply_job_control(1u64 << (signum - 1));
 
+        // A thread that waits for the signal in `sigtimedwait()` takes it, whatever its action.
+        let waiter: Option<ThreadIdentifier> = self
+            .find_process_mut(target)?
+            .signal_waiter(target_tid, signum);
+
         // Resolve the effect of the signal from the target's disposition, posting it to the pending
         // set when delivery must be deferred. The borrow of the process manager is dropped before
         // any termination, interruption, or wakeup so those operations can re-borrow it.
         let action: PostAction = {
             let mut process: ProcessRefMut = self.find_process_mut(target)?;
             let bit: SigSet = 1u64 << (signum - 1);
-            // A blocked signal stays pending whatever its action, which is taken once the signal is
-            // deliverable.
-            let kept: bool = (blocked & bit) != 0;
+            // A blocked signal, or one that a thread waits for, stays pending whatever its action:
+            // the action is taken once the signal is deliverable, unless a thread takes it first.
+            let kept: bool = (blocked & bit) != 0 || waiter.is_some();
             let signals: &mut SignalControl = process.state_mut().signals_mut();
             match signals.disposition(signum) {
                 Some(SignalDisposition::Handler(_)) => PostAction::Interrupt,
@@ -1430,6 +1438,12 @@ impl ProcessManager {
                         .post(signum);
                 },
             }
+        }
+
+        // The waiter takes the signal once it runs, so no other thread is interrupted for it.
+        if let Some(tid) = waiter {
+            self.try_wakeup_thread(tid);
+            return Ok(KillOutcome::Done);
         }
 
         match action {
