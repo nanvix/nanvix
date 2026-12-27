@@ -34,12 +34,16 @@ use crate::{
         Sandbox,
     },
 };
-use ::hostfs_api::HostResolvedPath;
+use ::hostfs_api::{
+    HostFileId,
+    HostResolvedPath,
+};
 use ::std::{
     ffi::{
         OsStr,
         OsString,
     },
+    fs::File,
     io::{
         self,
         ErrorKind,
@@ -88,12 +92,16 @@ pub(crate) struct Mount {
     access: MountAccess,
     /// Sandbox of the host directory of the mount.
     sandbox: Sandbox,
+    /// The node of the mount tree at the guest directory of the mount.
+    node: NodeId,
 }
 
 /// A node of the mount tree.
 struct Node {
     /// Name of the node in its parent; empty for the root.
     name: OsString,
+    /// The parent of the node, or `None` for the root.
+    parent: Option<NodeId>,
     /// Nodes below this one, in the order in which the mounts were configured.
     children: Vec<NodeId>,
     /// The mount whose guest directory this node is, if any.
@@ -108,6 +116,43 @@ struct Rule {
     children: Vec<RuleId>,
     /// Whether the path of the node is denied.
     denied: bool,
+}
+
+/// The open directory of a descriptor that a path is relative to.
+pub(crate) struct Anchor {
+    /// The path of the directory from the hostfs mount point.
+    pub(crate) base: HostResolvedPath,
+    /// The path below the directory.
+    pub(crate) relative: HostResolvedPath,
+    /// The mount of the directory.
+    pub(crate) mount: MountId,
+    /// The identifier of the directory.
+    pub(crate) id: HostFileId,
+}
+
+/// A path from the hostfs mount point that a request looks up, from the open directory of a
+/// descriptor if the path is relative to it (see [`Namespace::anchor`]).
+pub(crate) struct AnchoredPath {
+    /// The path from the hostfs mount point: the path of the directory joined to its relative path.
+    path: HostResolvedPath,
+    /// The directory, or `None` for a path that a lookup walks from the hostfs mount point.
+    anchor: Option<Anchor>,
+}
+
+/// A path that [`Namespace::lookup`] looks up.
+pub(crate) trait LookupPath {
+    /// Returns the path from the hostfs mount point.
+    fn host_path(&self) -> &HostResolvedPath;
+
+    /// Returns the directory that a lookup of the path starts from, if any.
+    fn anchor(&self) -> Option<&Anchor> {
+        None
+    }
+
+    /// Returns the path from the hostfs mount point as a string.
+    fn as_str(&self) -> &str {
+        self.host_path().as_str()
+    }
 }
 
 /// The namespace of the host mounts.
@@ -136,6 +181,29 @@ impl Mount {
     }
 }
 
+impl AnchoredPath {
+    /// Returns `path`, a path from the hostfs mount point that a lookup walks from there.
+    pub(crate) fn plain(path: HostResolvedPath) -> Self {
+        Self { path, anchor: None }
+    }
+}
+
+impl LookupPath for HostResolvedPath {
+    fn host_path(&self) -> &HostResolvedPath {
+        self
+    }
+}
+
+impl LookupPath for AnchoredPath {
+    fn host_path(&self) -> &HostResolvedPath {
+        &self.path
+    }
+
+    fn anchor(&self) -> Option<&Anchor> {
+        self.anchor.as_ref()
+    }
+}
+
 impl Namespace {
     /// Creates the namespace of `mounts`, whose positions become their identifiers, and of the
     /// `denied` paths, and pins the host directory of each mount.
@@ -153,6 +221,7 @@ impl Namespace {
         let mut namespace: Self = Self {
             nodes: vec![Node {
                 name: OsString::new(),
+                parent: None,
                 children: Vec::new(),
                 mount: None,
             }],
@@ -192,6 +261,7 @@ impl Namespace {
             namespace.mounts.push(Mount {
                 access: mount.access(),
                 sandbox,
+                node,
             });
         }
         for path in denied {
@@ -221,6 +291,7 @@ impl Namespace {
         let node: NodeId = NodeId(self.nodes.len());
         self.nodes.push(Node {
             name: OsString::from(name),
+            parent: Some(parent),
             children: Vec::new(),
             mount: None,
         });
@@ -229,18 +300,53 @@ impl Namespace {
     }
 
     /// Looks up a checked host-relative path, relative to the hostfs mount point, from the root of
-    /// the namespace, treating the final component as `last` says.
+    /// the namespace, treating the final component as `last` says. A path that [`Self::anchor`]
+    /// returned is looked up from its directory itself.
     ///
     /// # Errors
     ///
     /// Fails as [`Sandbox::lookup`] does in each mount, and with a not-found error for a name that
     /// a synthetic directory does not hold.
-    pub(crate) fn lookup(
+    pub(crate) fn lookup(&self, path: &impl LookupPath, last: Final) -> io::Result<Lookup<'_>> {
+        match path.anchor() {
+            Some(anchor) => sandbox::look_up_below(self, path.host_path(), anchor, last),
+            None => sandbox::look_up_in(self, path.host_path(), last),
+        }
+    }
+
+    /// Returns `relative`, a path below `dir`, an open directory of `mount`, as a path from the
+    /// hostfs mount point, the path of `dir` (see [`Self::path_of`]) joined to `relative`, which
+    /// [`Self::lookup`] looks up from `dir` itself, once the walk of the path of `dir` reaches
+    /// `dir`, so that no directory that took that path serves it.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`Self::path_of`] does.
+    pub(crate) fn anchor(
         &self,
-        relative_path: &HostResolvedPath,
-        last: Final,
-    ) -> io::Result<Lookup<'_>> {
-        sandbox::look_up_in(self, relative_path, last)
+        mount: MountId,
+        dir: &File,
+        relative: HostResolvedPath,
+    ) -> io::Result<AnchoredPath> {
+        let base: String = self.path_of(mount, dir)?;
+        let path: String = match base.as_str() {
+            "" => relative.as_str().to_owned(),
+            base => format!("{base}/{}", relative.as_str()),
+        };
+        let checked =
+            |path: String| HostResolvedPath::from_wire(path).map_err(|_| ErrorKind::NotFound);
+        let (path, base): (HostResolvedPath, HostResolvedPath) = (checked(path)?, checked(base)?);
+        let id: HostFileId = sandbox::file_id(dir)?;
+        let anchor: Anchor = Anchor {
+            base,
+            relative,
+            mount,
+            id,
+        };
+        Ok(AnchoredPath {
+            path,
+            anchor: Some(anchor),
+        })
     }
 
     /// Returns the mount with identifier `id`.
@@ -274,6 +380,75 @@ impl Namespace {
             .children
             .iter()
             .map(|child| self.nodes[child.0].name.as_os_str())
+    }
+
+    /// Returns the path of `node` from the hostfs mount point, as the guest directories of the
+    /// mounts spell it: the names of the nodes from the root down to it, separated by `/`.
+    pub(crate) fn node_path(&self, node: NodeId) -> String {
+        let mut names: Vec<&OsStr> = Vec::new();
+        let mut current: NodeId = node;
+        while let Some(parent) = self.nodes[current.0].parent {
+            names.push(&self.nodes[current.0].name);
+            current = parent;
+        }
+        // The guest directories of the mounts, which name the nodes, are UTF-8 strings.
+        let names: Vec<String> = names
+            .iter()
+            .rev()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        names.join("/")
+    }
+
+    /// Returns the path from the hostfs mount point of `dir`, an open directory of `mount`, from
+    /// its current host path below the root of the mount, which follows it wherever a rename takes
+    /// it, once a lookup of that path leads back to the directory, in that mount.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a not-found error if the directory no longer lies in the root of the mount (see
+    /// [`Sandbox::path_below_root`]), if a guest path cannot spell one of its names, or if the path
+    /// leads elsewhere (see [`Self::check_path`]). Fails as the lookup does otherwise, for example
+    /// with a permission error under a denied path.
+    pub(crate) fn path_of(&self, mount: MountId, dir: &File) -> io::Result<String> {
+        let served: &Mount = self.mount(mount);
+        let mut path: String = self.node_path(served.node);
+        for name in served.sandbox.path_below_root(dir)? {
+            let name: &str = name.to_str().ok_or(ErrorKind::NotFound)?;
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(name);
+        }
+        self.check_path(&path, mount, dir)?;
+        Ok(path)
+    }
+
+    /// Checks that `path`, the path from the hostfs mount point that [`Self::path_of`] read for
+    /// `dir`, an open directory of `mount`, still leads to that directory, in that mount.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a not-found error if the path leads elsewhere: into a mount that hides the
+    /// directory under one of its names, such as its short name on Windows, or, once a host process
+    /// changed the path since it was read, to another directory, to a synthetic one, or to no
+    /// directory (see [`sandbox::stale_path_error`]). Fails as the lookup does otherwise.
+    fn check_path(&self, path: &str, mount: MountId, dir: &File) -> io::Result<()> {
+        // A final `.` enters the directory that the path reaches, the root of a mount included.
+        let reached: HostResolvedPath =
+            HostResolvedPath::from_wire(format!("{path}/.")).map_err(|_| ErrorKind::NotFound)?;
+        let mut lookup: Lookup<'_> = self
+            .lookup(&reached, Final::Follow)
+            .map_err(sandbox::stale_path_error)?;
+        // A synthetic directory, which no mount serves, has no handle to compare.
+        if lookup.mount() != Some(mount) {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let found: &File = lookup.handle()?.ok_or(ErrorKind::NotFound)?;
+        if sandbox::file_id(found)? != sandbox::file_id(dir)? {
+            return Err(ErrorKind::NotFound.into());
+        }
+        Ok(())
     }
 
     /// Returns the node of the tree of denied paths named `name` below `rule`, if any. Names compare

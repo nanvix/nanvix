@@ -32,7 +32,10 @@ pub(crate) use self::{
     open::OpenOptions,
     sys::same_name,
 };
-use crate::namespace::Namespace;
+use crate::namespace::{
+    Anchor,
+    Namespace,
+};
 use ::fs_core::path::{
     EntryKind,
     FinalComponent,
@@ -214,11 +217,28 @@ impl Sandbox {
             |name| denied.iter().any(|denied| same_name(denied, name)),
         );
         // A directory that left the root fails as missing, even if the host failed to list it.
-        let root: PathBuf = sys::current_path(&self.dir)?;
-        if !sys::current_path(dir)?.starts_with(root) {
-            return Err(ErrorKind::NotFound.into());
-        }
+        self.path_below_root(dir)?;
         entries
+    }
+
+    /// Returns the names of the directories from the root down to `dir`, an open directory of the
+    /// sandbox, as its current path tells: the path follows the directory wherever a rename takes
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a not-found error if the directory no longer lies in the root: a host process
+    /// moved it out of the root, or removed it.
+    pub(crate) fn path_below_root(&self, dir: &File) -> io::Result<Vec<OsString>> {
+        let root: PathBuf = sys::current_path(&self.dir)?;
+        let path: PathBuf = sys::current_path(dir)?;
+        let below: &Path = path
+            .strip_prefix(&root)
+            .map_err(|_| io::Error::from(ErrorKind::NotFound))?;
+        Ok(below
+            .components()
+            .map(|component| component.as_os_str().to_os_string())
+            .collect())
     }
 
     ///
@@ -322,6 +342,76 @@ pub(crate) fn look_up_in<'a>(
     look_up(relative_path, last, |relative| Walker::in_namespace(namespace, relative))
 }
 
+/// Looks up `path`, a path from the root of `namespace` that is relative to the directory of
+/// `anchor`, as [`look_up_in`] does, but from that directory itself: the walk of the path of the
+/// directory must reach it, through directories that still lie where the walk found them (see
+/// [`Walker::resume`]), so that no directory that took its path since serves the lookup, nor one
+/// that a host process moved or renamed meanwhile. The checks of the spelling of a path apply to
+/// `path`, so that a relative path of `.` names the directory itself, as the path of a directory
+/// followed by `.` does.
+///
+/// # Errors
+///
+/// Fails as [`look_up_in`] does, and with a not-found error if the path of the directory leads
+/// elsewhere, to another directory or to no directory (see [`stale_path_error`]), or if one of the
+/// directories that the walk holds moved during the walk.
+pub(crate) fn look_up_below<'a>(
+    namespace: &'a Namespace,
+    path: &HostResolvedPath,
+    anchor: &Anchor,
+    last: Final,
+) -> io::Result<Lookup<'a>> {
+    let relative: &Path = Path::new(anchor.relative.as_str().trim_start_matches('/'));
+    // Below the root of the hostfs mount point, `path` is the relative path itself.
+    let spelling: &HostResolvedPath = match anchor.base.as_str() {
+        "" if names_itself(&anchor.relative) => &anchor.base,
+        _ => path,
+    };
+    look_up(spelling, last, |_| {
+        let base: &Path = Path::new(anchor.base.as_str());
+        let mut walker: Walker<'a> = Walker::in_namespace(namespace, base)?;
+        walk(&mut walker, FinalComponent::FollowExisting, MAX_SYMLINK_EXPANSIONS)
+            .map_err(|error| stale_path_error(walk_error(&walker, error)))?;
+        walker.resume(relative, anchor).map_err(stale_path_error)
+    })
+}
+
+/// Returns the error of a lookup of the path of an open directory, which its handle told, that
+/// failed with `error`: once a host process puts a file, or a symbolic link that loops, in place of
+/// the directory or of one above it, the path leads to no directory, so the lookup fails as missing,
+/// as it does once another directory takes the path. Other errors stand, such as a permission error
+/// under a denied path.
+pub(crate) fn stale_path_error(error: io::Error) -> io::Error {
+    let looped: bool = error
+        .raw_os_error()
+        .is_some_and(|code| Some(code) == too_many_links().raw_os_error());
+    if looped || error.kind() == ErrorKind::NotADirectory {
+        return ErrorKind::NotFound.into();
+    }
+    error
+}
+
+/// Returns whether `relative`, a path relative to a directory, names that directory itself, as a
+/// path made of `.` components does: below the root of the hostfs mount point, the checks of the
+/// spelling of a path then apply to the empty path, as they apply to `dir/.` for another directory.
+pub(crate) fn names_itself(relative: &HostResolvedPath) -> bool {
+    let relative: &Path = Path::new(relative.as_str().trim_start_matches('/'));
+    relative
+        .components()
+        .all(|component| component == Component::CurDir)
+}
+
+/// Returns the error of a walk that failed with `error`.
+fn walk_error(walker: &Walker<'_>, error: WalkError<io::Error>) -> io::Error {
+    match error {
+        // A denied path stays denied whatever the host reports about the entries above it.
+        _ if walker.denies_rest() => ErrorKind::PermissionDenied.into(),
+        WalkError::Backend(error) => error,
+        WalkError::TooManySymlinks => too_many_links(),
+        WalkError::NotDirectory => ErrorKind::NotADirectory.into(),
+    }
+}
+
 /// Looks up a checked host-relative path with the walks that `start` prepares.
 fn look_up<'a>(
     relative_path: &HostResolvedPath,
@@ -332,13 +422,8 @@ fn look_up<'a>(
     let cleaned: &str = relative_path.as_str().trim_start_matches('/');
     let walk_with = |policy: FinalComponent| -> io::Result<Lookup<'a>> {
         let mut walker: Walker<'a> = start(Path::new(cleaned))?;
-        walk(&mut walker, policy, MAX_SYMLINK_EXPANSIONS).map_err(|error| match error {
-            // A denied path stays denied whatever the host reports about the entries above it.
-            _ if walker.denies_rest() => ErrorKind::PermissionDenied.into(),
-            WalkError::Backend(error) => error,
-            WalkError::TooManySymlinks => too_many_links(),
-            WalkError::NotDirectory => ErrorKind::NotADirectory.into(),
-        })?;
+        walk(&mut walker, policy, MAX_SYMLINK_EXPANSIONS)
+            .map_err(|error| walk_error(&walker, error))?;
         let lookup: Lookup<'a> = walker.finish()?;
         // No operation may access a denied path, nor create one.
         if lookup.denied() {

@@ -4,6 +4,15 @@
 //! Confinement of lookups to the pinned root.
 
 use super::*;
+use crate::{
+    DeniedPath,
+    HostMount,
+    namespace::{
+        AnchoredPath,
+        LookupPath,
+        MountId,
+    },
+};
 use ::std::{
     ffi::OsStr,
     fs::FileTimes,
@@ -346,6 +355,111 @@ fn namespace_operations_stay_in_the_directories_that_lookups_reached() {
     for name in ["file", "gone", "linked"] {
         assert_eq!(fs::read(outside.path().join(name)).expect("read outside file"), b"outside");
     }
+}
+
+/// Returns `name` anchored at the directory at `path` of `namespace`.
+fn anchored_at(namespace: &Namespace, path: &str, name: &str) -> AnchoredPath {
+    let mut lookup: Lookup<'_> = namespace
+        .lookup(&wire_path(path), Final::Follow)
+        .expect("look up directory");
+    let mount: MountId = lookup.mount().expect("mount of the directory");
+    let dir: &File = lookup.handle().expect("open directory").expect("directory");
+    namespace
+        .anchor(mount, dir, wire_path(name))
+        .expect("anchor path")
+}
+
+/// Walks the path of the directory of `anchor` in `namespace`, as a lookup of an anchored path does
+/// before it resumes from that directory.
+fn walk_to<'a>(namespace: &'a Namespace, anchor: &Anchor) -> Walker<'a> {
+    let base: &Path = Path::new(anchor.base.as_str());
+    let mut walker: Walker<'a> = Walker::in_namespace(namespace, base).expect("start walk");
+    let walked = walk(&mut walker, FinalComponent::FollowExisting, MAX_SYMLINK_EXPANSIONS);
+    assert!(walked.is_ok(), "walk the path of the directory");
+    walker
+}
+
+/// Returns the kind of the error with which `walker` fails to resume from the directory of
+/// `anchor`, if it does.
+fn resume_error(walker: Walker<'_>, anchor: &Anchor) -> Option<ErrorKind> {
+    let relative: &Path = Path::new(anchor.relative.as_str());
+    walker
+        .resume(relative, anchor)
+        .err()
+        .map(|error| error.kind())
+}
+
+/// A walk from the directory of an anchored path goes on only while that directory, and those that
+/// the walk holds above it, still lie where the walk found them: once a host process moves the
+/// directory, or on Linux a directory above it, out of the root after the walk of its path reached
+/// it, the rest of the walk fails as missing instead of reaching entries out of the root, even if
+/// the directory moves back to its path, below another directory.
+#[test]
+fn anchored_walks_stop_once_their_directory_leaves_the_root() {
+    let tmp: TempDir = TempDir::new().expect("create tempdir");
+    let (root, outside): (PathBuf, PathBuf) = (tmp.path().join("root"), tmp.path().join("outside"));
+    fs::create_dir_all(root.join("up/dir")).expect("create directories");
+    fs::create_dir(&outside).expect("create outside directory");
+    let mounts: Vec<HostMount> =
+        vec![HostMount::parse("rw", &root.to_string_lossy(), "/mnt").expect("parse mount")];
+    let namespace: Namespace = Namespace::new(mounts, Vec::new()).expect("create namespace");
+    let anchored: AnchoredPath = anchored_at(&namespace, "up/dir", "name");
+    let anchor: &Anchor = anchored.anchor().expect("anchored path");
+    let walker: Walker<'_> = walk_to(&namespace, anchor);
+    assert_eq!(resume_error(walker, anchor), None, "the directory lies at its path");
+
+    let walker: Walker<'_> = walk_to(&namespace, anchor);
+    fs::rename(root.join("up/dir"), outside.join("dir")).expect("move directory out");
+    assert_eq!(resume_error(walker, anchor), Some(ErrorKind::NotFound));
+    fs::rename(outside.join("dir"), root.join("up/dir")).expect("move directory back");
+
+    // Windows moves no directory that holds an open entry.
+    #[cfg(target_os = "linux")]
+    {
+        let walker: Walker<'_> = walk_to(&namespace, anchor);
+        fs::rename(root.join("up"), outside.join("up")).expect("move directory above out");
+        assert_eq!(resume_error(walker, anchor), Some(ErrorKind::NotFound));
+        fs::rename(outside.join("up"), root.join("up")).expect("move directory above back");
+
+        // The directory moves back to its path, but the one that the walk holds above it, to which
+        // `..` returns, stays out of the root.
+        let walker: Walker<'_> = walk_to(&namespace, anchor);
+        fs::rename(root.join("up"), outside.join("up")).expect("move directory above out");
+        fs::create_dir(root.join("up")).expect("replace directory above");
+        fs::rename(outside.join("up/dir"), root.join("up/dir")).expect("move directory back");
+        assert_eq!(resume_error(walker, anchor), Some(ErrorKind::NotFound));
+    }
+}
+
+/// A walk from the directory of an anchored path goes on only while the directories that it holds
+/// above it, to which `..` returns, are still those that their names name, across the mounts below
+/// them too: once a host process renames one of them, here to a denied name, and puts another
+/// directory at its name, the rest of the walk fails as missing instead of reaching the denied
+/// directory through the one that it holds.
+#[test]
+fn anchored_walks_stop_once_a_directory_above_them_is_renamed() {
+    let [outer, inner]: [TempDir; 2] =
+        ::std::array::from_fn(|_| TempDir::new().expect("create tempdir"));
+    fs::create_dir(outer.path().join("up")).expect("create directory above the mount");
+    fs::create_dir(inner.path().join("dir")).expect("create directory in the mount");
+    let mounts: Vec<HostMount> = [(outer.path(), "/mnt"), (inner.path(), "/mnt/up/cut")]
+        .iter()
+        .map(|(host, guest)| {
+            HostMount::parse("rw", &host.to_string_lossy(), guest).expect("parse mount")
+        })
+        .collect();
+    let denied: Vec<DeniedPath> = vec![DeniedPath::new("/mnt/secret").expect("parse denied path")];
+    let namespace: Namespace = Namespace::new(mounts, denied).expect("create namespace");
+    let anchored: AnchoredPath = anchored_at(&namespace, "up/cut/dir", "../../file");
+    let anchor: &Anchor = anchored.anchor().expect("anchored path");
+    let walker: Walker<'_> = walk_to(&namespace, anchor);
+    assert_eq!(resume_error(walker, anchor), None, "the directories lie at their paths");
+
+    let walker: Walker<'_> = walk_to(&namespace, anchor);
+    let up: PathBuf = outer.path().join("up");
+    fs::rename(&up, outer.path().join("secret")).expect("rename directory above to a denied name");
+    fs::create_dir(&up).expect("replace directory above");
+    assert_eq!(resume_error(walker, anchor), Some(ErrorKind::NotFound));
 }
 
 #[test]

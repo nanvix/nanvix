@@ -17,6 +17,8 @@ use crate::{
         MountAccess,
     },
     namespace::{
+        AnchoredPath,
+        LookupPath,
         MountId,
         Namespace,
         NodeId,
@@ -380,7 +382,7 @@ pub struct HostFsHandler {
 
 impl HostFsHandler {
     /// Looks up an open's path without losing the final link before checking its flags.
-    fn resolve_open_path(&self, path: &HostResolvedPath, flags: i32) -> Result<Lookup<'_>, i32> {
+    fn resolve_open_path(&self, path: &impl LookupPath, flags: i32) -> Result<Lookup<'_>, i32> {
         if !matches!(flags & O_ACCMODE, O_RDONLY | O_WRONLY | O_RDWR | O_EXEC)
             || (flags & O_EXEC != 0 && flags & O_TRUNC != 0)
         {
@@ -883,7 +885,7 @@ impl HostFsHandler {
         if let Some(node) = lookup.synthetic() {
             let entry: FdEntry = FdEntry::new(None, true, execute_only, None, self.access(None));
             let id: HostFileId = HostFileId::Synthetic(node.into());
-            self.answer_identified_open(entry.with_nodes(nodes), Some(id), response);
+            self.answer_identified_open(entry.at_node(node).with_nodes(nodes), Some(id), response);
             return;
         }
 
@@ -982,14 +984,56 @@ impl HostFsHandler {
             .collect()
     }
 
-    /// Returns `path` as a path from the hostfs mount point: as it is with [`HOSTFS_NO_BASE`]. A path
-    /// relative to the directory of a descriptor fails with [`HOSTFS_ERR_NOT_SUPPORTED`], as vfsd
-    /// sends none.
-    fn anchor(&self, base: i32, path: HostResolvedPath) -> Result<HostResolvedPath, i32> {
-        if base == HOSTFS_NO_BASE {
-            return Ok(path);
+    /// Returns the path from the hostfs mount point of the directory that the remote descriptor
+    /// `fd` refers to now: the path of the node of a synthetic directory, or, for a host directory,
+    /// the path that its current host path gives, which follows it wherever a rename takes it.
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`HOSTFS_ERR_BAD_FD`] for an unknown descriptor, with [`HOSTFS_ERR_NOT_DIR`] for
+    /// one that is not a directory, with [`HOSTFS_ERR_NOT_FOUND`] for a directory that no longer
+    /// lies in the root of its mount or that its path no longer reaches, and as the lookup of that
+    /// path does otherwise (see [`Namespace::path_of`]).
+    fn directory_path(&self, fd: i32) -> Result<String, i32> {
+        let entry: &FdEntry = self.fd_table.get(fd).ok_or(HOSTFS_ERR_BAD_FD)?;
+        if !entry.is_dir {
+            return Err(HOSTFS_ERR_NOT_DIR);
         }
-        Err(HOSTFS_ERR_NOT_SUPPORTED)
+        match (&entry.file, entry.mount, entry.node) {
+            (Some(dir), Some(mount), _) => self
+                .namespace
+                .path_of(mount, dir)
+                .map_err(|error| io_error_to_code(&error)),
+            (None, _, Some(node)) => Ok(self.namespace.node_path(node)),
+            _ => Err(HOSTFS_ERR_NOT_FOUND),
+        }
+    }
+
+    /// Returns `path` as a path from the hostfs mount point: as it is with [`HOSTFS_NO_BASE`], and
+    /// otherwise below the path of the directory that the remote descriptor `base` refers to now
+    /// (see [`Self::directory_path`]). The lookup of the result applies the rules of the mounts and
+    /// of the denied paths from the hostfs mount point, `..` and links included, and starts from the
+    /// directory itself if it is a host directory (see [`Namespace::anchor`]).
+    fn anchor(&self, base: i32, path: HostResolvedPath) -> Result<AnchoredPath, i32> {
+        if base == HOSTFS_NO_BASE {
+            return Ok(AnchoredPath::plain(path));
+        }
+        // An empty path names no entry of the directory, as for `openat()`.
+        if path.as_str().is_empty() {
+            return Err(HOSTFS_ERR_NOT_FOUND);
+        }
+        let entry: &FdEntry = self.fd_table.get(base).ok_or(HOSTFS_ERR_BAD_FD)?;
+        if let (true, Some(dir), Some(mount)) = (entry.is_dir, &entry.file, entry.mount) {
+            return (self.namespace.anchor(mount, dir, path))
+                .map_err(|error| io_error_to_code(&error));
+        }
+        // A synthetic directory stays where the mounts put it.
+        let path: HostResolvedPath = match self.directory_path(base)?.as_str() {
+            "" if sandbox::names_itself(&path) => HostResolvedPath::from_wire(String::new())?,
+            "" => path,
+            directory => HostResolvedPath::from_wire(format!("{directory}/{}", path.as_str()))?,
+        };
+        Ok(AnchoredPath::plain(path))
     }
 
     /// Checks a path decoded from a long request, as [`check_path`] does, and anchors it at its
@@ -1000,7 +1044,7 @@ impl HostFsHandler {
         path: String,
         response_kind: SystemCallMessageKind,
         response: &mut [u8; Message::PAYLOAD_SIZE],
-    ) -> Option<HostResolvedPath> {
+    ) -> Option<AnchoredPath> {
         let path: HostResolvedPath = check_path(path, response_kind, response)?;
         match self.anchor(base, path) {
             Ok(path) => Some(path),
@@ -1762,7 +1806,7 @@ impl HostFsHandler {
     fn do_readlink(
         &mut self,
         op_id: OperationId,
-        path: &HostResolvedPath,
+        path: &impl LookupPath,
         response: &mut [u8; Message::PAYLOAD_SIZE],
     ) {
         set_kind(response, SystemCallMessageKind::HostFsReadlinkResponse as u16);
@@ -1902,7 +1946,7 @@ impl HostFsHandler {
     fn do_lstat(
         &mut self,
         op_id: OperationId,
-        path: &HostResolvedPath,
+        path: &impl LookupPath,
         response: &mut [u8; Message::PAYLOAD_SIZE],
     ) {
         set_kind(response, SystemCallMessageKind::HostFsLstatResponse as u16);
@@ -1952,7 +1996,7 @@ impl HostFsHandler {
     fn do_pathstat(
         &mut self,
         op_id: OperationId,
-        path: &HostResolvedPath,
+        path: &impl LookupPath,
         response: &mut [u8; Message::PAYLOAD_SIZE],
     ) {
         set_kind(response, SystemCallMessageKind::HostFsPathStatResponse as u16);
@@ -2077,7 +2121,7 @@ impl HostFsHandler {
         if let Some(node) = lookup.synthetic() {
             let entry: FdEntry = FdEntry::new(None, true, execute_only, None, self.access(None));
             let id: HostFileId = HostFileId::Synthetic(node.into());
-            self.answer_identified_open(entry.with_nodes(nodes), Some(id), response);
+            self.answer_identified_open(entry.at_node(node).with_nodes(nodes), Some(id), response);
             return;
         }
 
@@ -2457,7 +2501,7 @@ impl HostFsHandler {
     /// The path is looked up as a following stat looks it up, and the statistics come from the
     /// handle of the entry that the lookup reached. A trailing separator, `.` or `..` requires a
     /// directory, which the sandbox does not check on Windows.
-    fn path_statvfs(&self, path: &HostResolvedPath) -> Result<HostStatVfs, i32> {
+    fn path_statvfs(&self, path: &impl LookupPath) -> Result<HostStatVfs, i32> {
         let code = |error: io::Error| io_error_to_code(&error);
         let mut lookup = self.namespace.lookup(path, Final::Follow).map_err(code)?;
         if lookup.synthetic().is_some() {

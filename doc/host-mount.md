@@ -122,7 +122,16 @@ encoded into the fixed-size IPC message payload. Each message carries:
 
 Each path of a multi-part request follows its base: the remote descriptor of the directory that the
 path is relative to, as for the directory descriptor of an `*at()` call, or `HOSTFS_NO_BASE` for a
-path relative to the hostfs mount point, as the paths of single-message requests are.
+path relative to the hostfs mount point, as the paths of single-message requests are. hostfsd looks
+a path with a base up from the hostfs mount point, below the current path of the directory, which
+follows the directory wherever a rename takes it, so that the rules of the mounts and of the denied
+paths still apply, `..` included. The lookup walks the path of the directory, checks that it reached
+the directory itself, and that each directory that it holds on the way is still the entry that its
+name names, and goes on from there, so that no directory that takes that path meanwhile serves it,
+nor one that a host process moves or renames meanwhile, out of the root or to a denied name. Such a
+path fails with `ENOENT` once its directory no longer lies in the root of its mount, or once its
+path leads elsewhere, for example because a mount point hides it, or because a host process put a
+file in place of the directory.
 
 #### Asynchronous Request/Response Model
 
