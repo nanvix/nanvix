@@ -575,8 +575,11 @@ pub(crate) fn handle_ipc_message(
             }
         },
         SystemCallMessageKind::FileChdirRequest => {
-            let response: Message = handler::handle_fchdir(source_tid, syscall_msg);
-            response_context.send(&response);
+            if let Some(response) =
+                handler::handle_fchdir_with_hostfs(response_context, syscall_msg, pending)
+            {
+                response_context.send(&response);
+            }
         },
         SystemCallMessageKind::UpdateFileAccessTimeRequest => {
             if let Some(response) =

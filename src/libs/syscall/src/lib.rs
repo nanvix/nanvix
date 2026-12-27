@@ -512,6 +512,9 @@ pub enum SystemCallMessageKind {
     /// Request of `mmap()` for the memory object of a shared-memory descriptor.
     SharedMemoryMapRequest = 257,
     SharedMemoryMapResponse = 258,
+    /// Request for the path of a hostfs directory descriptor from the hostfs mount point, which
+    /// `fchdir()` makes the working directory. Hostfsd answers it as a `readlink()` request.
+    HostFsDirectoryPathRequest = 259,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -789,6 +792,7 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == SharedMemoryUnlinkResponse as u16 => Ok(SharedMemoryUnlinkResponse),
             x if x == SharedMemoryMapRequest as u16 => Ok(SharedMemoryMapRequest),
             x if x == SharedMemoryMapResponse as u16 => Ok(SharedMemoryMapResponse),
+            x if x == HostFsDirectoryPathRequest as u16 => Ok(HostFsDirectoryPathRequest),
             _ => Err(()),
         }
     }
@@ -875,6 +879,7 @@ impl SystemCallMessageKind {
                 | Self::HostFsStatVfsRequestPart
                 | Self::HostFsStatVfsResponse
                 | Self::HostFsStatVfsFilesResponse
+                | Self::HostFsDirectoryPathRequest
         )
     }
 
@@ -906,9 +911,9 @@ impl SystemCallMessageKind {
             Self::HostFsTruncateRequest => Some(Self::HostFsTruncateResponse),
             Self::HostFsFlushRequest => Some(Self::HostFsFlushResponse),
             Self::HostFsSymlinkRequestPart => Some(Self::HostFsSymlinkResponse),
-            Self::HostFsReadlinkRequest | Self::HostFsReadlinkRequestPart => {
-                Some(Self::HostFsReadlinkResponse)
-            },
+            Self::HostFsReadlinkRequest
+            | Self::HostFsReadlinkRequestPart
+            | Self::HostFsDirectoryPathRequest => Some(Self::HostFsReadlinkResponse),
             Self::HostFsLstatRequest | Self::HostFsLstatRequestPart => {
                 Some(Self::HostFsLstatResponse)
             },

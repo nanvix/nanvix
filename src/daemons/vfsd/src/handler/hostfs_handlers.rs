@@ -79,6 +79,7 @@ use ::syscall::{
         CloseRequest,
         Dup2Request,
         Dup2Response,
+        FileChdirRequest,
         FileSyncRequest,
         FileTruncateRequest,
         PartialReadRequest,
@@ -852,6 +853,42 @@ pub(crate) fn handle_chdir_with_hostfs(
     }
 }
 
+/// hostfs-aware `fchdir`.
+///
+/// The working directory of a hostfs directory descriptor is the current path of the directory,
+/// which only hostfsd knows, as the directory follows renames: asks hostfsd for that path and
+/// defers (returns `None`); the completion (`complete_fchdir`) commits it. Other descriptors fall
+/// through to the local VFS handler.
+pub(crate) fn handle_fchdir_with_hostfs(
+    response_context: ResponseContext,
+    msg: SystemCallMessage,
+    pending: &mut PendingQueue,
+) -> Option<Message> {
+    let source: ThreadIdentifier = response_context.source_tid();
+    let req: FileChdirRequest = FileChdirRequest::from_bytes(msg.payload);
+    let Some(remote_fd) = ::vfs::fd::vfs_hostfs_search_directory(req.fd) else {
+        return Some(super::short::handle_fchdir(source, msg));
+    };
+    if let Err(error) = pending.admit() {
+        return Some(build_error(source, error));
+    }
+    let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
+    let op: PendingOp = PendingOp {
+        response_context,
+        source_tid: source,
+        source_pid: response_context.source_pid(),
+        kind: PendingOpKind::Fchdir,
+    };
+    if pending.insert(op_id, op).is_err() {
+        return Some(build_error(source, ErrorCode::ResourceBusy));
+    }
+    if let Err(error) = hostfs::send_directory_path_request(remote_fd, op_id) {
+        pending.remove(op_id);
+        return Some(build_error(source, error));
+    }
+    None
+}
+
 pub(crate) fn handle_read_with_hostfs(
     response_context: ResponseContext,
     msg: SystemCallMessage,
@@ -1224,9 +1261,24 @@ use alloc::{
 use super::long;
 
 /// Anchors once for sidechannel routing, leaving component interpretation to the selected backend.
+///
+/// A relative path on a hostfs directory descriptor goes to hostfsd with the remote descriptor of
+/// the directory, so that hostfsd resolves it from the directory, wherever a rename took it, rather
+/// than from the guest path that the descriptor was opened with, which only routes the request.
 fn resolve_path(dirfd: i32, path: &str) -> Result<RoutedPath, ErrorCode> {
     let guest = vfs_resolve_path(dirfd, path).map_err(|error| fat32_to_error_code(&error))?;
-    hostfs::route_path(guest)
+    match hostfs::route_path(guest)? {
+        RoutedPath::Host(host) if dirfd != AT_FDCWD && !path.starts_with('/') => {
+            match ::vfs::fd::vfs_hostfs_remote_fd(dirfd) {
+                Some(base) => host
+                    .at(base, path)
+                    .map(RoutedPath::Host)
+                    .map_err(|_| ErrorCode::InvalidArgument),
+                None => Ok(RoutedPath::Host(host)),
+            }
+        },
+        routed => Ok(routed),
+    }
 }
 
 /// Handles getdents with hostfs awareness.

@@ -977,6 +977,48 @@ fn lstat_at(handler: &mut HostFsHandler, fd: i32, path: &str) -> (i32, u64) {
     (response.status, response.size)
 }
 
+/// Returns the path from the hostfs mount point of the directory of `fd`, or the error code.
+fn directory_path(handler: &mut HostFsHandler, fd: i32) -> Result<String, i32> {
+    let payload: [u8; Message::PAYLOAD_SIZE] = StatRequest { fd }
+        .serialize(SystemCallMessageKind::HostFsDirectoryPathRequest as u16, OP_ID);
+    let first: [u8; Message::PAYLOAD_SIZE] = handler.handle_request(&payload).expect("response");
+    let kind: u16 = u16::from_ne_bytes([first[0], first[1]]);
+    let path: Vec<u8> = if kind == SystemCallMessageKind::HostFsReadlinkResponsePart as u16 {
+        // Each part carries its chunk after its count, its number, and the length of the chunk.
+        let mut body: Vec<u8> = Vec::new();
+        let mut part: Option<[u8; Message::PAYLOAD_SIZE]> = Some(first);
+        while let Some(payload) = part {
+            body.extend_from_slice(&payload[11..11 + payload[10] as usize]);
+            part = handler.take_next_response_part();
+        }
+        let response = long_msg::deserialize_long_readlink_response(&body).expect("long path");
+        response.target.to_vec()
+    } else {
+        assert_eq!(kind, SystemCallMessageKind::HostFsReadlinkResponse as u16);
+        let response: ReadlinkResponse = ReadlinkResponse::decode(&first).expect("inline path");
+        if response.status < 0 {
+            return Err(response.status);
+        }
+        response.target[..response.target_len as usize].to_vec()
+    };
+    Ok(String::from_utf8(path).expect("UTF-8 path"))
+}
+
+/// The path of a directory descriptor follows the directory wherever a rename takes it, even after
+/// another directory takes its old path, in as many response parts as it takes.
+#[test]
+fn the_path_of_a_directory_follows_its_renames() {
+    let host: TempDir = host_directory(&[("dir/file", b"file")]);
+    let mut handler: HostFsHandler = handler(&[("rw", host.path(), "/mnt")]);
+    let fd: i32 = open(&mut handler, "dir", O_RDONLY | O_DIRECTORY);
+    assert!(fd > 0, "open dir: {fd}");
+    assert_eq!(directory_path(&mut handler, fd), Ok("dir".into()));
+    let renamed: &str = "a-directory-whose-path-takes-several-response-parts";
+    fs::rename(host.path().join("dir"), host.path().join(renamed)).expect("host rename");
+    fs::create_dir(host.path().join("dir")).expect("create a replacement");
+    assert_eq!(directory_path(&mut handler, fd), Ok(renamed.into()));
+}
+
 /// Every request with a path relative to a directory descriptor acts in that directory, wherever
 /// the guest or a host process renames it, even after another directory takes its old path.
 #[test]
@@ -1065,8 +1107,9 @@ fn paths_relative_to_a_directory_follow_its_renames() {
 }
 
 /// A path relative to a directory descriptor fails once the directory leaves the root of its
-/// mount, without reaching anything outside the root, and so do paths relative to unknown
-/// descriptors or to descriptors of files, and empty paths.
+/// mount, without reaching anything outside the root, or once it is removed, and so do paths
+/// relative to unknown descriptors or to descriptors of files, and empty paths. So does the path of
+/// the directory.
 #[test]
 fn paths_relative_to_a_directory_fail_once_it_leaves_the_root() {
     let host: TempDir = host_directory(&[("dir/file", b"inside"), ("file", b"file")]);
@@ -1078,17 +1121,29 @@ fn paths_relative_to_a_directory_fail_once_it_leaves_the_root() {
     assert_eq!(lstat_at(&mut handler, dir, ""), (HOSTFS_ERR_NOT_FOUND, 0));
     assert_eq!(lstat_at(&mut handler, file, "x").0, HOSTFS_ERR_NOT_DIR);
     assert_eq!(lstat_at(&mut handler, 999, "x").0, HOSTFS_ERR_BAD_FD);
+    assert_eq!(directory_path(&mut handler, file), Err(HOSTFS_ERR_NOT_DIR));
+    assert_eq!(directory_path(&mut handler, 999), Err(HOSTFS_ERR_BAD_FD));
 
     fs::rename(host.path().join("dir"), outside.path().join("dir")).expect("move out of the root");
     assert_eq!(lstat_at(&mut handler, dir, "file").0, HOSTFS_ERR_NOT_FOUND);
+    assert_eq!(directory_path(&mut handler, dir), Err(HOSTFS_ERR_NOT_FOUND));
     fs::rename(outside.path().join("dir"), host.path().join("back")).expect("move back");
     assert_eq!(lstat_at(&mut handler, dir, "file"), (0, 6));
+    assert_eq!(directory_path(&mut handler, dir), Ok("back".into()));
+
+    fs::remove_file(host.path().join("back/file")).expect("empty the directory");
+    let data: Option<Vec<u8>> = long_msg::serialize_long_rmdir_request(OP_ID, b"back");
+    let kind: SystemCallMessageKind = SystemCallMessageKind::HostFsRmdirRequestPart;
+    assert_eq!(path_status(&mut handler, kind, data), 0, "rmdir");
+    assert_eq!(lstat_at(&mut handler, dir, "file").0, HOSTFS_ERR_NOT_FOUND);
+    assert_eq!(directory_path(&mut handler, dir), Err(HOSTFS_ERR_NOT_FOUND));
 }
 
 /// A path relative to a directory descriptor is looked up from the hostfs mount point, below the
 /// path of the directory, so its `..` crosses the mounts as a guest path does, and the mount points
 /// and the denied paths keep their rules: a directory that a mount point hides, or that a denied
-/// path holds, is reached no more through its descriptor than through its path.
+/// path holds, is reached no more through its descriptor than through its path, and its path stays
+/// hidden.
 #[test]
 fn paths_relative_to_a_directory_keep_the_rules_of_the_namespace() {
     let a: TempDir = host_directory(&[("sub/file", b"a"), ("hidden/file", b"a")]);
@@ -1102,18 +1157,22 @@ fn paths_relative_to_a_directory_keep_the_rules_of_the_namespace() {
     let mut handler: HostFsHandler = denying(&mounts, &["/mnt/a/secret"]).expect("create handler");
     let root: i32 = open(&mut handler, "", O_RDONLY | O_DIRECTORY);
     assert!(root > 0, "open the synthetic root: {root}");
+    assert_eq!(directory_path(&mut handler, root), Ok(String::new()));
     assert_eq!(lstat_at(&mut handler, root, "b/file"), (0, 1));
     assert_eq!(lstat_at(&mut handler, root, ".").0, 0, "lstat of the synthetic root itself");
     let sub: i32 = open(&mut handler, "a/sub", O_RDONLY | O_DIRECTORY);
     assert!(sub > 0, "open a/sub: {sub}");
+    assert_eq!(directory_path(&mut handler, sub), Ok("a/sub".into()));
     assert_eq!(lstat_at(&mut handler, sub, "../../b/file"), (0, 1));
     assert_eq!(lstat_at(&mut handler, sub, "../hidden/file"), (0, 1));
 
     fs::rename(a.path().join("sub"), a.path().join("secret")).expect("rename to a denied path");
     assert_eq!(lstat_at(&mut handler, sub, "file").0, HOSTFS_ERR_PERMISSION);
+    assert_eq!(directory_path(&mut handler, sub), Err(HOSTFS_ERR_PERMISSION));
     fs::rename(a.path().join("hidden"), a.path().join("other")).expect("move the hidden entry");
     fs::rename(a.path().join("secret"), a.path().join("hidden")).expect("hide the directory");
     assert_eq!(lstat_at(&mut handler, sub, "file").0, HOSTFS_ERR_NOT_FOUND);
+    assert_eq!(directory_path(&mut handler, sub), Err(HOSTFS_ERR_NOT_FOUND));
 }
 
 /// On Windows, a mount point that names a directory by its short name hides it from the paths

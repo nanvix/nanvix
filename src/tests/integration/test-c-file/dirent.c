@@ -11,6 +11,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -42,9 +43,10 @@ static const char *const STREAM_FILES[] = {"a", "b", "c"};
 // Bit of the file "d", which the tests create and remove, in a bit mask.
 #define STREAM_FILE_D 0x8u
 
-// Directory that the rename test opens and renames, and the name that it renames it to.
+// Directory that the rename test opens and renames, and the name that it renames it to, which is too
+// long for a single hostfs message, so that fchdir() gets the path of the directory in parts.
 #define RENAME_DIRNAME "testdir_dirent_rename"
-#define RENAMED_DIRNAME "testdir_dirent_renamed"
+#define RENAMED_DIRNAME "testdir_dirent_renamed_to_a_name_longer_than_a_message"
 
 // Modification times that the rename test gives the directory that it opens, and the directory
 // that then takes its old name.
@@ -369,9 +371,10 @@ void test_dirent_streams(void)
     assert(unlinkat(AT_FDCWD, STREAM_DIRNAME, AT_REMOVEDIR) == 0);
 }
 
-// Tests if a directory descriptor keeps listing and reporting the directory that it was opened on
-// after that directory is renamed and another one takes its old name: a rewound stream lists the
-// renamed directory, and fstat() reports it.
+// Tests if a directory descriptor keeps acting on the directory that it was opened on after that
+// directory is renamed and another one takes its old name: a rewound stream lists the renamed
+// directory, fstat() reports it, *at() calls resolve their paths in it, and fchdir() changes to it.
+// Once the directory is removed, *at() calls and fchdir() fail with ENOENT.
 void test_dirent_rename(void)
 {
     fprintf(stderr, "testing directory descriptors across renames ... ");
@@ -379,6 +382,8 @@ void test_dirent_rename(void)
     assert(mkdir(RENAME_DIRNAME, S_IRWXU) == 0);
     const int dir = open(RENAME_DIRNAME, O_RDONLY | O_DIRECTORY);
     assert(dir >= 0);
+    const int search = open(RENAME_DIRNAME, O_SEARCH | O_DIRECTORY);
+    assert(search >= 0);
     create_stream_file(dir, "a");
     set_mtime(dir, OPENED_MTIME);
     DIR *dirp = fdopendir(dup(dir));
@@ -405,14 +410,45 @@ void test_dirent_rename(void)
     assert(stat(RENAME_DIRNAME, &st) == 0);
     assert(st.st_mtim.tv_sec == REPLACEMENT_MTIME);
 
-    // Clean up by path: *at() calls still resolve the path that a hostfs directory descriptor was
-    // opened with.
+    // *at() calls resolve their paths in the renamed directory.
+    create_stream_file(dir, "c");
+    assert(faccessat(dir, "a", F_OK, 0) == 0);
+    errno = 0;
+    assert(faccessat(dir, "b", F_OK, 0) == -1);
+    assert(errno == ENOENT);
+    assert(mkdirat(dir, "d", S_IRWXU) == 0);
+    assert(renameat(dir, "d", dir, "e") == 0);
+    assert(unlinkat(dir, "e", AT_REMOVEDIR) == 0);
+    rewinddir(dirp);
+    assert(read_stream_files(dirp) == (stream_file_bit("a") | stream_file_bit("c")));
+
+    // fchdir() changes to the renamed directory.
+    const int saved_cwd = open(".", O_SEARCH | O_DIRECTORY);
+    assert(saved_cwd >= 0);
+    assert(fchdir(search) == 0);
+    char cwd[PATH_MAX];
+    assert(getcwd(cwd, sizeof(cwd)) != NULL);
+    assert(strcmp(strrchr(cwd, '/') + 1, RENAMED_DIRNAME) == 0);
+    assert(access("c", F_OK) == 0);
+    assert(fchdir(saved_cwd) == 0);
+    assert(close(saved_cwd) == 0);
+
+    // Clean up through the descriptors, and remove the renamed directory, which they then no
+    // longer reach.
     assert(closedir(dirp) == 0);
+    assert(unlinkat(dir, "a", 0) == 0);
+    assert(unlinkat(dir, "c", 0) == 0);
+    assert(unlinkat(replacement, "b", 0) == 0);
     assert(close(replacement) == 0);
-    assert(close(dir) == 0);
-    assert(unlink(RENAMED_DIRNAME "/a") == 0);
-    assert(unlink(RENAME_DIRNAME "/b") == 0);
     assert(rmdir(RENAMED_DIRNAME) == 0);
+    errno = 0;
+    assert(openat(dir, "a", O_CREAT | O_WRONLY, S_IRUSR | S_IWUSR) == -1);
+    assert(errno == ENOENT);
+    errno = 0;
+    assert(fchdir(search) == -1);
+    assert(errno == ENOENT);
+    assert(close(search) == 0);
+    assert(close(dir) == 0);
     assert(rmdir(RENAME_DIRNAME) == 0);
 
     fprintf(stderr, "passed\n");

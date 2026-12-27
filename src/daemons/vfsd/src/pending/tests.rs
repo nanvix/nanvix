@@ -114,7 +114,7 @@ fn chdir_retains_path_while_waiting_for_timestamps() {
     // Both spellings must survive the pending metadata/timestamp round trip unchanged.
     let guest = vfs_resolve_path(0, "/mnt/dir/../child//").expect("anchor hostfs directory");
     let path = RoutedHostPath::new(guest).expect("route hostfs directory");
-    assert_eq!(path.host_path().as_str(), "dir/../child//");
+    assert_eq!(path.host_path().path(), b"dir/../child//");
     assert_eq!(path.clone().into_guest_path().as_str(), "/mnt/dir/../child//");
     let mut op = pending(PendingOpKind::Chdir { path: path.clone() });
     let payload = lstat_payload(SystemCallMessageKind::HostFsPathStatResponse);
@@ -124,6 +124,18 @@ fn chdir_retains_path_while_waiting_for_timestamps() {
         PendingOpKind::ChdirTimes { path: actual, .. } => assert_eq!(actual, path),
         _ => panic!("chdir should wait for timestamps"),
     }
+}
+
+#[test]
+fn paths_relative_to_a_host_directory_keep_their_base() {
+    // hostfsd resolves the path from the directory of the remote descriptor, wherever a rename
+    // took it; the guest path joined to the path that the directory was opened with stays for the
+    // bookkeeping of a deferred open.
+    let guest = vfs_resolve_path(0, "/mnt/dir/child").expect("anchor hostfs path");
+    let path = RoutedHostPath::new(guest).expect("route hostfs path");
+    let path = path.at(5, "child").expect("anchor at a directory");
+    assert_eq!(path.host_path(), ::hostfs_api::long_msg::RequestPath::at(5, b"child"));
+    assert_eq!(path.into_guest_path().as_str(), "/mnt/dir/child");
 }
 
 #[test]

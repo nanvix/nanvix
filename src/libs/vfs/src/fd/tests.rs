@@ -96,11 +96,15 @@ fn execute_search_access_modes() {
         assert_eq!(vfs_read(duplicate, &mut [0; 1]), Err(Fat32Error::InvalidFd));
         assert_eq!(vfs_pread(duplicate, &mut [0; 1], 0), Err(Fat32Error::InvalidFd));
         assert_eq!(vfs_write(duplicate, b"x"), Err(Fat32Error::InvalidFd));
-        vfs_fchdir(fd).expect("search descriptor is usable by fchdir");
+        // vfsd asks hostfsd for the current path of a hostfs directory.
+        match vfs_hostfs_search_directory(fd) {
+            Some(remote_fd) => assert_eq!(remote_fd, 77),
+            None => vfs_fchdir(fd).expect("search descriptor is usable by fchdir"),
+        }
         vfs_close(duplicate).expect("close duplicate");
         vfs_close(fd).expect("close search descriptor");
     }
-    assert_eq!(vfs_getcwd().expect("host cwd"), "/host-search");
+    assert_eq!(vfs_getcwd().expect("cwd"), "/open-modes");
     vfs_chdir("/").expect("restore cwd");
     crate::state::unmount("/open-modes").expect("unmount");
     forget_processes(&[pid]);

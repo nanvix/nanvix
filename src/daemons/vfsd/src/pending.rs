@@ -251,6 +251,9 @@ pub(crate) enum PendingOpKind {
         /// First response payload.
         metadata: [u8; Message::PAYLOAD_SIZE],
     },
+    /// fchdir onto a hostfs directory — waiting for the current path of the directory, which
+    /// becomes the cwd. The response has the `readlink` wire format.
+    Fchdir,
     /// getdents — directory listing over hostfs.
     ///
     /// hostfsd returns one entry per IKC round-trip, so a single guest `getdents`
@@ -1027,6 +1030,16 @@ pub(crate) fn complete_pending_op(
         PendingOpKind::Lstat => complete_lstat(response_context, response_payload, None),
         PendingOpKind::PathStat => complete_lstat(response_context, response_payload, None),
         PendingOpKind::Chdir { path } => complete_chdir(response_context, response_payload, path),
+        PendingOpKind::Fchdir => match ::hostfs_api::ReadlinkResponse::decode(response_payload) {
+            Some(resp) => {
+                let len: usize = (resp.target_len as usize).min(resp.target.len());
+                complete_fchdir(response_context, resp.status, &resp.target[..len]);
+            },
+            None => {
+                ::syslog::error!("complete_fchdir: failed to decode response");
+                response_context.send(&build_error(pending.source_tid, ErrorCode::IoErr));
+            },
+        },
         PendingOpKind::StatTimes { .. }
         | PendingOpKind::StatVfsFiles { .. }
         | PendingOpKind::LstatTimes { .. }
@@ -1472,6 +1485,7 @@ fn validate_response_header(kind: &PendingOpKind, payload: &[u8; Message::PAYLOA
             | (PendingOpKind::Lstat, SystemCallMessageKind::HostFsLstatResponse)
             | (PendingOpKind::PathStat, SystemCallMessageKind::HostFsPathStatResponse)
             | (PendingOpKind::Chdir { .. }, SystemCallMessageKind::HostFsPathStatResponse)
+            | (PendingOpKind::Fchdir, SystemCallMessageKind::HostFsReadlinkResponse)
             | (PendingOpKind::Getdents { .. }, SystemCallMessageKind::HostFsReadDirResponse)
     )
 }
@@ -2200,7 +2214,8 @@ fn complete_statvfs(
     }
 }
 
-/// Completes a long-form (multi-part) readlink response.
+/// Completes a long-form (multi-part) readlink response, which also carries a long path of a
+/// directory for `fchdir`.
 ///
 /// `body` is the assembled response body in the wire format
 /// `[op_id:4][status:4][target_len:2][target:N]`. The op_id has already been
@@ -2215,10 +2230,14 @@ pub(crate) fn complete_readlink_long(pending: PendingOp, body: &[u8]) {
     let response_context: ResponseContext = pending.response_context;
     let source_tid: ThreadIdentifier = pending.source_tid;
 
-    let PendingOpKind::Readlink { bufsiz } = pending.kind else {
-        ::syslog::error!("complete_readlink_long: pending operation is not readlink");
-        response_context.send(&build_error(source_tid, ErrorCode::IoErr));
-        return;
+    let bufsiz: Option<usize> = match pending.kind {
+        PendingOpKind::Readlink { bufsiz } => Some(bufsiz),
+        PendingOpKind::Fchdir => None,
+        _ => {
+            ::syslog::error!("complete_readlink_long: pending operation is not readlink or fchdir");
+            response_context.send(&build_error(source_tid, ErrorCode::IoErr));
+            return;
+        },
     };
 
     let resp: ::hostfs_api::long_msg::LongReadlinkResponse<'_> =
@@ -2238,6 +2257,11 @@ pub(crate) fn complete_readlink_long(pending: PendingOp, body: &[u8]) {
         response_context.send(&build_error(source_tid, hostfs_error_to_code(resp.status)));
         return;
     }
+    let Some(bufsiz) = bufsiz else {
+        ::vfs::fd::set_current_process(pending.source_pid);
+        complete_fchdir(response_context, resp.status, resp.target);
+        return;
+    };
 
     // Truncate to the caller's buffer size, matching POSIX readlink semantics.
     let copy_len: usize = resp.target.len().min(bufsiz);
@@ -2456,6 +2480,48 @@ fn complete_chdir(
         ProcessIdentifier::VFSD,
         MessageType::Ipc,
     ));
+}
+
+/// Completes a deferred hostfs `fchdir`: hostfsd has returned `status` and the current path of the
+/// directory from the hostfs mount point, which becomes the cwd.
+fn complete_fchdir(response_context: ResponseContext, status: i32, path: &[u8]) {
+    use crate::error::fat32_to_error_code;
+    use ::alloc::{
+        format,
+        string::String,
+    };
+    use ::hostfs_api::HOSTFS_MOUNT_PATH;
+    use ::sysapi::fcntl::atflags::AT_FDCWD;
+    use ::syscall::unistd::message::FileChdirResponse;
+    use ::vfs::path::vfs_resolve_path;
+
+    let source_tid: ThreadIdentifier = response_context.source_tid();
+    if status < 0 {
+        response_context.send(&build_error(source_tid, hostfs_error_to_code(status)));
+        return;
+    }
+    // hostfsd spells the path with the names of guest paths, which are UTF-8.
+    let Ok(path) = ::core::str::from_utf8(path) else {
+        error!("complete_fchdir: path is not UTF-8");
+        response_context.send(&build_error(source_tid, ErrorCode::IoErr));
+        return;
+    };
+    let cwd: String = if path.is_empty() {
+        String::from(HOSTFS_MOUNT_PATH)
+    } else {
+        format!("{HOSTFS_MOUNT_PATH}/{path}")
+    };
+    match vfs_resolve_path(AT_FDCWD, &cwd) {
+        Ok(cwd) => {
+            vfs_set_cwd(cwd);
+            response_context.send(&FileChdirResponse::build(
+                source_tid,
+                ProcessIdentifier::VFSD,
+                MessageType::Ipc,
+            ));
+        },
+        Err(error) => response_context.send(&build_error(source_tid, fat32_to_error_code(&error))),
+    }
 }
 
 #[cfg(test)]

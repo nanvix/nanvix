@@ -53,7 +53,6 @@ use crate::{
     },
     mount::MountId,
     path::{
-        vfs_resolve_path,
         AnchoredPath,
         ResolvedPath,
     },
@@ -2435,10 +2434,11 @@ pub fn vfs_set_cwd(path: ResolvedPath) {
     set_current_cwd(path.into_string());
 }
 
-/// Changes the current working directory to the directory referenced by a VFS FD.
+/// Changes the current working directory to the local directory referenced by a VFS FD.
 ///
-/// Only works on directory handles. Returns an error for file handles.
-/// Hostfs requires `O_SEARCH`, which validates search permission at open time.
+/// Only works on local directory handles: the working directory of a hostfs directory is its
+/// current path, which only hostfsd knows (see [`vfs_hostfs_search_directory`]). Returns an error
+/// for other handles.
 pub fn vfs_fchdir(fd: c_int) -> Result<(), Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     // Extract the directory path and release the file lock before calling `chdir`, which acquires
@@ -2447,19 +2447,29 @@ pub fn vfs_fchdir(fd: c_int) -> Result<(), Fat32Error> {
         let guard = file.lock();
         match &guard.handle {
             VfsFileHandle::Directory(dir) => String::from(dir.path()),
-            VfsFileHandle::HostFs(dir)
-                if dir.is_dir() && guard.status_flags & file_access_mode::O_SEARCH != 0 =>
-            {
-                // TODO (#3930): Change to the current path of the directory, which follows it.
-                let path: String = String::from(dir.path().ok_or(Fat32Error::InvalidFd)?);
-                drop(guard);
-                vfs_set_cwd(vfs_resolve_path(AT_FDCWD, &path)?);
-                return Ok(());
-            },
             _ => return Err(Fat32Error::NotADirectory),
         }
     };
     vfs_chdir(&path)
+}
+
+/// Returns the remote descriptor of a hostfs directory that `fchdir()` can make the working
+/// directory, or `None` for other descriptors.
+///
+/// Hostfs requires `O_SEARCH`, which validates search permission at open time. The directory
+/// follows renames, so vfsd asks hostfsd for its current path and commits that path with
+/// [`vfs_set_cwd`].
+pub fn vfs_hostfs_search_directory(fd: c_int) -> Option<i32> {
+    let file: OpenFile = entry_arc(fd).ok()?;
+    let guard = file.lock();
+    match &guard.handle {
+        VfsFileHandle::HostFs(dir)
+            if dir.is_dir() && guard.status_flags & file_access_mode::O_SEARCH != 0 =>
+        {
+            Some(dir.remote_fd())
+        },
+        _ => None,
+    }
 }
 
 /// Gets the VFS current working directory.

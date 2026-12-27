@@ -566,6 +566,9 @@ impl HostFsHandler {
             SystemCallMessageKind::HostFsChownRequest => run(self, Self::handle_chown),
             SystemCallMessageKind::HostFsFchmodRequest => run(self, Self::handle_fchmod),
             SystemCallMessageKind::HostFsStatVfsRequest => run(self, Self::handle_statvfs),
+            SystemCallMessageKind::HostFsDirectoryPathRequest => {
+                run(self, Self::handle_directory_path)
+            },
             other => {
                 log::error!("hostfsd: unexpected message header: {:?}", other);
                 let mut response = [0u8; Message::PAYLOAD_SIZE];
@@ -1000,6 +1003,8 @@ impl HostFsHandler {
             return Err(HOSTFS_ERR_NOT_DIR);
         }
         match (&entry.file, entry.mount, entry.node) {
+            // TODO (#3997): check the path without walking the ancestors of the directory, which
+            // needs their search permission, here and for the paths relative to the directory.
             (Some(dir), Some(mount), _) => self
                 .namespace
                 .path_of(mount, dir)
@@ -1831,41 +1836,7 @@ impl HostFsHandler {
                 };
                 #[cfg(not(unix))]
                 let target_owned: Vec<u8> = target_path.to_string_lossy().into_owned().into_bytes();
-                let target_bytes: &[u8] = &target_owned;
-                // Targets exceeding the per-response cap are rejected outright rather
-                // than truncated so callers get a deterministic, clear error.
-                if target_bytes.len() > ::sysapi::limits::PATH_MAX {
-                    log::warn!(
-                        "hostfsd: readlink target exceeds PATH_MAX ({} > {})",
-                        target_bytes.len(),
-                        ::sysapi::limits::PATH_MAX
-                    );
-                    let err = ReadlinkResponse {
-                        status: HOSTFS_ERR_INVALID,
-                        target_len: 0,
-                        target: [0u8; MAX_INLINE_READLINK_TARGET],
-                    };
-                    err.encode(response);
-                    return;
-                }
-                if target_bytes.len() <= MAX_INLINE_READLINK_TARGET {
-                    // Inline fast path: target fits in a single response message.
-                    let mut target_buf: [u8; MAX_INLINE_READLINK_TARGET] =
-                        [0u8; MAX_INLINE_READLINK_TARGET];
-                    target_buf[..target_bytes.len()].copy_from_slice(target_bytes);
-                    let resp = ReadlinkResponse {
-                        status: 0,
-                        target_len: target_bytes.len() as u16,
-                        target: target_buf,
-                    };
-                    resp.encode(response);
-                    return;
-                }
-                // Multi-part response: emit a stream of `HostFsReadlinkResponsePart`
-                // messages. The first part is written into `response` (and returned
-                // by `handle_request`); the rest are queued in `extra_responses` for
-                // the caller to drain.
-                self.emit_long_readlink_response(response, op_id, 0, target_bytes);
+                self.answer_path(op_id, &target_owned, response);
             },
             Err(e) => {
                 let err = ReadlinkResponse {
@@ -1875,6 +1846,71 @@ impl HostFsHandler {
                 };
                 err.encode(response);
             },
+        }
+    }
+
+    /// Answers a `readlink()` request, or a request for the path of a directory descriptor, with
+    /// `target_bytes`: inline if they fit, in a multi-part response otherwise.
+    fn answer_path(
+        &mut self,
+        op_id: OperationId,
+        target_bytes: &[u8],
+        response: &mut [u8; Message::PAYLOAD_SIZE],
+    ) {
+        // Targets exceeding the per-response cap are rejected outright rather
+        // than truncated so callers get a deterministic, clear error.
+        if target_bytes.len() > ::sysapi::limits::PATH_MAX {
+            log::warn!(
+                "hostfsd: path answer exceeds PATH_MAX ({} > {})",
+                target_bytes.len(),
+                ::sysapi::limits::PATH_MAX
+            );
+            let err = ReadlinkResponse {
+                status: HOSTFS_ERR_INVALID,
+                target_len: 0,
+                target: [0u8; MAX_INLINE_READLINK_TARGET],
+            };
+            err.encode(response);
+            return;
+        }
+        if target_bytes.len() <= MAX_INLINE_READLINK_TARGET {
+            // Inline fast path: target fits in a single response message.
+            let mut target_buf: [u8; MAX_INLINE_READLINK_TARGET] =
+                [0u8; MAX_INLINE_READLINK_TARGET];
+            target_buf[..target_bytes.len()].copy_from_slice(target_bytes);
+            let resp = ReadlinkResponse {
+                status: 0,
+                target_len: target_bytes.len() as u16,
+                target: target_buf,
+            };
+            resp.encode(response);
+            return;
+        }
+        // Multi-part response: emit a stream of `HostFsReadlinkResponsePart`
+        // messages. The first part is written into `response` (and returned
+        // by `handle_request`); the rest are queued in `extra_responses` for
+        // the caller to drain.
+        self.emit_long_readlink_response(response, op_id, 0, target_bytes);
+    }
+
+    /// Handles a request for the path of a directory descriptor from the hostfs mount point (see
+    /// [`Self::directory_path`]), which `fchdir()` makes the working directory. The response has
+    /// the format of a `readlink()` response.
+    fn handle_directory_path(
+        &mut self,
+        payload: &[u8; Message::PAYLOAD_SIZE],
+        response: &mut [u8; Message::PAYLOAD_SIZE],
+    ) {
+        set_kind(response, SystemCallMessageKind::HostFsReadlinkResponse as u16);
+        let req: StatRequest = StatRequest::decode(payload);
+        match self.directory_path(req.fd) {
+            Ok(path) => self.answer_path(get_op_id(payload), path.as_bytes(), response),
+            Err(status) => ReadlinkResponse {
+                status,
+                target_len: 0,
+                target: [0u8; MAX_INLINE_READLINK_TARGET],
+            }
+            .encode(response),
         }
     }
 
