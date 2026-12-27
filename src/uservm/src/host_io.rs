@@ -9,9 +9,11 @@
 //! the messages in transit between the guest and the host, and the sockets of the network daemon.
 //! A guest restored from a snapshot taken while any of them is live would use descriptors that the
 //! restoring host does not have, or wait for replies that never come. The I/O handler of the VM
-//! records this state in a [`HostIo`], and the VMM refuses a snapshot while any of it is live (see
-//! [`HostIo::check_snapshot`]). Messages that the host sends to the guest of its own accord, such as
-//! signals, wait while a snapshot is checked and taken (see [`HostIo::delivery`]).
+//! records this state in a [`HostIo`], and the VMM takes no snapshot while any of it is live (see
+//! [`HostIo::check_snapshot`]): it reports the snapshot busy, so that the guest requests it again
+//! once the state settled, or, once the rest settled, refuses it while the guest holds a host file
+//! or socket open. Messages that the host sends to the guest of its own accord, such as signals,
+//! wait while a snapshot is checked and taken (see [`HostIo::delivery`]).
 //!
 
 //==================================================================================================
@@ -21,6 +23,7 @@
 use crate::counters::MessageCounters;
 use ::anyhow::Result;
 use ::log::{
+    debug,
     error,
     trace,
 };
@@ -35,29 +38,11 @@ use ::std::sync::{
         Ordering,
     },
 };
-use ::tokio::{
-    sync::{
-        OwnedRwLockReadGuard,
-        OwnedRwLockWriteGuard,
-        RwLock,
-    },
-    time::{
-        Duration,
-        Instant,
-        sleep,
-    },
+use ::tokio::sync::{
+    OwnedRwLockReadGuard,
+    OwnedRwLockWriteGuard,
+    RwLock,
 };
-
-//==================================================================================================
-// Constants
-//==================================================================================================
-
-/// Maximum time that a snapshot waits for the host to handle the messages that the guest sent
-/// before it requested the snapshot.
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// Interval at which a snapshot checks whether the host handled these messages.
-const SETTLE_INTERVAL: Duration = Duration::from_millis(1);
 
 //==================================================================================================
 // Structures
@@ -123,6 +108,24 @@ pub struct HostRequest {
 pub struct SnapshotGuard {
     /// Write lock of the deliveries of messages to the guest.
     _deliveries: OwnedRwLockWriteGuard<()>,
+}
+
+///
+/// # Description
+///
+/// Outcome of [`HostIo::check_snapshot`] when it does not refuse the snapshot.
+///
+#[derive(Debug)]
+pub enum SnapshotCheck {
+    /// No host I/O of the guest is live: the snapshot may be taken, while the guard holds back the
+    /// messages for the guest.
+    Ready(SnapshotGuard),
+    /// Host I/O of the guest that settles by itself, or once the guest runs on, is live, which the
+    /// reason names, with the host files and sockets that the guest holds open, if any: messages of
+    /// the guest that the host did not handle yet, replies in transit to the guest, or requests of
+    /// the guest that wait for it, or that the host serves. The guest may request the snapshot
+    /// again.
+    Busy(String),
 }
 
 //==================================================================================================
@@ -236,30 +239,36 @@ impl HostIo {
     /// The check first holds back the messages that the host sends to the guest, until the snapshot
     /// is taken: a message that the host sends of its own accord, such as a signal, would otherwise
     /// reach the guest after the check, and the snapshot would capture its announcement without the
-    /// message. The messages that the guest sent before it requested the snapshot may still be on
-    /// their way to the I/O handler, which takes requests from them, so the check then waits for the
-    /// I/O handler to handle them, for up to [`SETTLE_TIMEOUT`].
+    /// message.
+    ///
+    /// Most live host I/O settles by itself, or once the guest runs on: the I/O handler handles the
+    /// messages that the guest sent before it requested the snapshot, which may still be on their
+    /// way to it, and the host completes the requests that it serves, while the guest receives a
+    /// reply in transit only as it reads it, and sends the data of a request that waits for it. The
+    /// check does not wait for such I/O, as the vCPU is stopped meanwhile, but reports the snapshot
+    /// busy, so that the guest requests it again later. Only the guest can close the host files and
+    /// sockets that it holds open, which it keeps across any retry, so the check refuses the
+    /// snapshot while any is open, once no other host I/O, which may close it, is live.
     ///
     /// # Returns
     ///
-    /// On success, when no host I/O of the guest is live, returns a guard that holds back the
-    /// messages for the guest until it is dropped, once the snapshot is taken.
+    /// On success, returns [`SnapshotCheck::Ready`] with a guard that holds back the messages for
+    /// the guest until it is dropped, once the snapshot is taken, when no host I/O of the guest is
+    /// live, and [`SnapshotCheck::Busy`] when host I/O that settles is.
     ///
     /// # Errors
     ///
-    /// Fails with an error that names the live host I/O of the guest otherwise.
+    /// Fails with an error that names the live host I/O of the guest while it holds a host file or
+    /// socket open, and no other host I/O is live.
     ///
-    pub async fn check_snapshot(&self) -> Result<SnapshotGuard> {
+    pub async fn check_snapshot(&self) -> Result<SnapshotCheck> {
         let deliveries: OwnedRwLockWriteGuard<()> =
             self.state.deliveries.clone().write_owned().await;
         let state: &State = &self.state;
-        let sent: usize = state.guest_messages.load(Ordering::SeqCst);
-        let deadline: Instant = Instant::now() + SETTLE_TIMEOUT;
-        let mut unhandled: usize = self.unhandled_messages(sent);
-        while unhandled > 0 && Instant::now() < deadline {
-            sleep(SETTLE_INTERVAL).await;
-            unhandled = self.unhandled_messages(sent);
-        }
+        let unhandled: usize = state
+            .guest_messages
+            .load(Ordering::SeqCst)
+            .saturating_sub(state.handled_messages.load(Ordering::SeqCst));
 
         // A request records its effects, which are the descriptors and endpoints that it opens or
         // closes and its reply, before it ends. So read the requests first: one that ends after
@@ -273,8 +282,6 @@ impl HostIo {
                     + usize::from(state.hostfs_partial.load(Ordering::SeqCst)),
             ),
             ("network calls in progress", state.network_calls.load(Ordering::SeqCst)),
-        ];
-        live.extend([
             (
                 "messages in transit to the guest",
                 state
@@ -282,36 +289,38 @@ impl HostIo {
                     .get_io_handler_messages_sent()
                     .saturating_sub(state.counters.get_vmm_thread_messages_received()),
             ),
-            ("open hostfs descriptors", state.hostfs_descriptors.load(Ordering::SeqCst)),
-            (
-                "open network endpoints",
-                state
-                    .network
-                    .get()
-                    .and_then(Weak::upgrade)
-                    .map_or(0, |network_daemon| network_daemon.endpoint_count()),
-            ),
+        ];
+        let settling: bool = live.iter().any(|(_, count)| *count > 0);
+        let descriptors: usize = state.hostfs_descriptors.load(Ordering::SeqCst);
+        let endpoints: usize = state
+            .network
+            .get()
+            .and_then(Weak::upgrade)
+            .map_or(0, |network_daemon| network_daemon.endpoint_count());
+        live.extend([
+            ("open hostfs descriptors", descriptors),
+            ("open network endpoints", endpoints),
         ]);
         live.retain(|(_, count)| *count > 0);
 
         if live.is_empty() {
             trace!("check_snapshot(): no live host I/O");
-            return Ok(SnapshotGuard {
+            return Ok(SnapshotCheck::Ready(SnapshotGuard {
                 _deliveries: deliveries,
-            });
+            }));
         }
         let live: Vec<String> = live
             .into_iter()
             .map(|(name, count)| format!("{name}: {count}"))
             .collect();
-        let reason: String = format!("snapshot refused: live host I/O ({})", live.join(", "));
+        let reason: String = format!("live host I/O ({})", live.join(", "));
+        if settling {
+            debug!("check_snapshot(): snapshot busy: {reason}");
+            return Ok(SnapshotCheck::Busy(reason));
+        }
+        let reason: String = format!("snapshot refused: {reason}");
         error!("check_snapshot(): {reason}");
         anyhow::bail!(reason)
-    }
-
-    /// Returns how many of the first `sent` messages of the guest the I/O handler did not handle.
-    fn unhandled_messages(&self, sent: usize) -> usize {
-        sent.saturating_sub(self.state.handled_messages.load(Ordering::SeqCst))
     }
 }
 

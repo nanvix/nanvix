@@ -57,9 +57,9 @@ use ::sys::{
 ///
 /// A timed push or pull resolves its relative timeout to an absolute deadline when it starts, and
 /// its restart keeps that deadline instead of resolving the timeout again, so that restarts do not
-/// extend the wait. The signal frame of the handler records the restart, and `sigreturn()` arms it
-/// for the next kernel call of the thread, which is the restarted call (the kernel's analog of the
-/// restart blocks of Linux).
+/// extend the wait. A snapshot keeps the deadline of its retries in the same way. The signal frame
+/// of the handler records the restart, and `sigreturn()` arms it for the next kernel call of the
+/// thread, which is the restarted call (the kernel's analog of the restart blocks of Linux).
 ///
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KcallRestart {

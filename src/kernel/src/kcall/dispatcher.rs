@@ -42,6 +42,22 @@ use ::sys::{
 };
 
 //==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Maximum time that the `snapshot()` kernel call waits for the host I/O of the guest to settle,
+/// while the VMM reports the snapshot busy. The replies in transit to the guest, which the kernel
+/// receives once the caller sleeps, settle within a few milliseconds.
+#[cfg(feature = "microvm")]
+const SNAPSHOT_RETRY_TIMEOUT: ::core::time::Duration = ::core::time::Duration::from_secs(1);
+
+/// Time that the `snapshot()` kernel call sleeps before it requests a snapshot that the VMM
+/// reported busy again, so that the other threads run, and the kernel receives the replies in
+/// transit to the guest.
+#[cfg(feature = "microvm")]
+const SNAPSHOT_RETRY_INTERVAL: ::core::time::Duration = ::core::time::Duration::from_millis(5);
+
+//==================================================================================================
 //  Standalone Functions
 //==================================================================================================
 
@@ -67,8 +83,9 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
     // Record of this call, which a caught signal that interrupts it restarts with `SA_RESTART`.
     let call: KcallRestart = KcallRestart::new(number, args, None);
 
-    // A timed push or pull that restarts a call that a caught signal interrupted keeps the deadline
-    // of that call, which `sigreturn()` armed for this kernel call. Any other call discards it.
+    // A timed push or pull, or a snapshot, that restarts a call that a caught signal interrupted
+    // keeps the deadline of that call, which `sigreturn()` armed for this kernel call. Any other
+    // call discards it.
     // SAFETY: the process manager is initialized and access to it is synchronized.
     let restart_deadline: Option<SystemTime> =
         unsafe { ProcessManager::get_mut() }.take_running_thread_restart_deadline(number, args);
@@ -263,15 +280,7 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
         // The snapshot capability must have been enabled via the `snapshot` kernel option
         // and is consumed on the first successful request; subsequent attempts are refused.
         #[cfg(feature = "microvm")]
-        KcallNumber::Snapshot => {
-            if crate::try_consume_snapshot() {
-                crate::hal::platform::snapshot();
-                KcallResult::ok()
-            } else {
-                error!("snapshot refused: not enabled or already consumed");
-                KcallResult::Error(ErrorCode::OperationNotPermitted.into())
-            }
-        },
+        KcallNumber::Snapshot => snapshot(pid, tid, call, restart_deadline),
         // Snapshot is not supported on non-microvm platforms.
         #[cfg(not(feature = "microvm"))]
         KcallNumber::Snapshot => KcallResult::Error(ErrorCode::OperationNotSupported.into()),
@@ -461,5 +470,84 @@ fn handle_sleep_error(sleep_error: SleepError, restart: KcallRestart) -> KcallRe
                 KcallResult::Error(ErrorCode::Interrupted.into())
             },
         },
+    }
+}
+
+///
+/// # Description
+///
+/// Requests a snapshot of the virtual machine, which the `snapshot` kernel option allows once.
+///
+/// While the VMM reports the snapshot busy, as host I/O of the guest that settles once the guest
+/// runs on is live, such as replies in transit to the guest, this gives the permission back, sleeps
+/// for [`SNAPSHOT_RETRY_INTERVAL`], so that the other threads run and the kernel receives the
+/// replies, and requests the snapshot again, for up to [`SNAPSHOT_RETRY_TIMEOUT`]. A caught signal
+/// interrupts it while it waits, as it interrupts a sleep.
+///
+/// # Parameters
+///
+/// - `pid`: Identifier of the calling process.
+/// - `tid`: Identifier of the calling thread.
+/// - `call`: Record of the kernel call, which a caught signal that interrupts its sleep restarts
+///   if its handler is installed with `SA_RESTART`.
+/// - `restart_deadline`: Deadline of the retries of the interrupted call that this call restarts,
+///   if any, which this call keeps, so that restarts do not extend the retries.
+///
+/// # Returns
+///
+/// Success once the VM resumes from the snapshot. [`ErrorCode::OperationNotPermitted`] if the
+/// snapshot is not allowed, or was already taken, [`ErrorCode::ResourceBusy`] if the VMM still
+/// reports it busy once [`SNAPSHOT_RETRY_TIMEOUT`] elapsed, and the error of an interrupted sleep
+/// otherwise. After [`ErrorCode::ResourceBusy`] or an interrupted sleep, the snapshot stays
+/// allowed.
+///
+#[cfg(feature = "microvm")]
+fn snapshot(
+    pid: ProcessIdentifier,
+    tid: ThreadIdentifier,
+    call: KcallRestart,
+    restart_deadline: Option<SystemTime>,
+) -> KcallResult {
+    let deadline: Option<SystemTime> =
+        restart_deadline.or_else(|| pm::clock::now().checked_add_duration(&SNAPSHOT_RETRY_TIMEOUT));
+    loop {
+        if !crate::try_consume_snapshot() {
+            error!("snapshot refused: not enabled or already consumed");
+            return KcallResult::Error(ErrorCode::OperationNotPermitted.into());
+        }
+        if crate::hal::platform::snapshot() {
+            return KcallResult::ok();
+        }
+
+        // The VMM did not take the snapshot: let the other threads run before requesting it again.
+        crate::restore_snapshot_permission();
+        let now: SystemTime = pm::clock::now();
+        let alarm: Option<SystemTime> = now.checked_add_duration(&SNAPSHOT_RETRY_INTERVAL);
+        let alarm: SystemTime = match (deadline, alarm) {
+            (Some(deadline), Some(alarm)) if now < deadline => alarm,
+            _ => {
+                warn!("snapshot busy: the host I/O of the guest did not settle");
+                return KcallResult::Error(ErrorCode::ResourceBusy.into());
+            },
+        };
+        // A caught signal that became pending while the caller did not sleep, for instance after
+        // the alarm of its last sleep woke it up, interrupts the call before it sleeps again, as no
+        // wakeup would come for it.
+        // SAFETY: the process manager is initialized and access to it is synchronized.
+        let caught: Result<bool, Error> =
+            unsafe { ProcessManager::get_mut() }.has_pending_caught_signal(pid, tid);
+        let slept: Result<(), SleepError> = match caught {
+            // SAFETY: as for the `sleep()` kernel call, the calling thread is not the kernel, and
+            // does not hold a reference to the process manager.
+            Ok(false) => unsafe { ProcessManager::sleep(Some(alarm)) },
+            Ok(true) => Err(SleepError::Interrupted(InterruptReason::Signaled)),
+            Err(error) => Err(SleepError::Generic(error)),
+        };
+        match slept {
+            Ok(()) | Err(SleepError::Interrupted(InterruptReason::TimedOut)) => {},
+            Err(sleep_error) => {
+                return handle_sleep_error(sleep_error, KcallRestart { deadline, ..call });
+            },
+        }
     }
 }

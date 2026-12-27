@@ -1484,11 +1484,27 @@ pub fn __kcall_set_thread_data_area(user_tda: *mut u8) -> Result<(), Error> {
 /// # Description
 ///
 /// Creates a snapshot of the virtual machine. The snapshot captures all guest memory and
-/// processor state into files managed by the VMM.
+/// processor state into files managed by the VMM, which then ends the VM: only a VM restored from
+/// the snapshot returns from this call.
+///
+/// The `snapshot` kernel option allows one snapshot. While host I/O of the guest that settles is
+/// live, such as replies of the host in transit to the guest, the VMM reports the snapshot busy,
+/// and the kernel requests it again every few milliseconds, letting the other threads run, for up
+/// to a second in all, even if a caught signal restarts the call (`SA_RESTART`). Once the other
+/// host I/O of the guest settled, the VMM refuses the snapshot, and ends the VM, while the guest
+/// holds a host file or socket open.
 ///
 /// # Returns
 ///
 /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::OperationNotPermitted`]: The `snapshot` kernel option was not given, or the
+///   snapshot was already taken.
+/// - [`ErrorCode::ResourceBusy`]: The host I/O of the guest did not settle in time. The snapshot
+///   stays allowed.
+/// - [`ErrorCode::Interrupted`]: A caught signal interrupted the call. The snapshot stays allowed.
 ///
 pub fn snapshot() -> Result<(), Error> {
     let result: i64 = kcall0!(KcallNumber::Snapshot.into());
@@ -1505,11 +1521,12 @@ pub fn snapshot() -> Result<(), Error> {
 /// # Description
 ///
 /// Creates a snapshot of the virtual machine. The snapshot captures all guest memory and
-/// processor state into files managed by the VMM.
+/// processor state into files managed by the VMM. See [`snapshot()`].
 ///
 /// # Returns
 ///
-/// Returns 0 on success, or a negative error code on failure.
+/// Returns 0 on success, or a negative error code on failure, such as `-EBUSY` if the host I/O of
+/// the guest did not settle in time.
 ///
 #[unsafe(no_mangle)]
 pub extern "C" fn __kcall_snapshot() -> i32 {

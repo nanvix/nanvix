@@ -54,8 +54,7 @@ A restored guest gets a fresh host: the files, sockets, and requests that the pr
 for it are gone. So, before it writes the snapshot files, the VMM (`handle_snapshot()`, on KVM and
 WHP alike) checks that the host holds no I/O state of the guest:
 
-- The host handled every message that the guest sent before the snapshot request. The VMM waits
-  up to one second for the I/O handler to handle them.
+- The host handled every message that the guest sent before the snapshot request.
 - No message of the host is in transit to the guest: it would be lost, and a restored guest would
   wait for it.
 - No request waits in the I/O handler for the data that the guest sends after it.
@@ -69,11 +68,26 @@ the host sends to the guest of its own accord, such as a signal that `nanvixd` d
 that reached the guest in between would be announced in the snapshot, but missing from the
 restored VM.
 
-Otherwise, the VMM refuses the snapshot with an error that names the live state, for example
-`snapshot refused: live host I/O (open hostfs descriptors: 1)`, and the VM ends with that error,
-as it does when the guest requests a snapshot without the `snapshot` kernel option: `nanvixd`
-logs the error and exits with status 255. The guest cannot catch the error, but a snapshot ends
-the VM anyway.
+Most of this state settles by itself, or once the guest runs on, which it cannot do while the VMM
+checks it: the host handles the messages that the guest sent, and completes the hostfs requests and
+network calls that it serves, while the guest receives a reply in transit only as it reads it, and
+sends the data of a request that waits for it. While any such state is live, the VMM does not wait
+for it, as the vCPU is stopped meanwhile, but reports the snapshot busy to the guest, through the
+snapshot status register of the control registers (`DEFAULT_MICROVM_CTRL_SNAPSHOT_STATUS`), and
+lets the guest run on. The kernel then gives the permission of the `snapshot` kernel option back,
+sleeps for 5 ms, so that the other threads run and the kernel receives the replies, and requests the
+snapshot again, for up to one second in all, even if a caught signal restarts `snapshot()`
+(`SA_RESTART`). If the snapshot is still busy then, `snapshot()` fails with `EBUSY`, and the
+snapshot stays allowed. So an application that requests its snapshot first thing, while replies of
+the host to the startup of the daemons may still be in transit, gets its snapshot once they arrive.
+
+Only the guest can close the host files and sockets that it holds open, which it keeps across any
+retry. While any is open, once the rest of the host I/O of the guest settled (it may close them),
+the VMM refuses the snapshot with an error that names the live state, for example
+`snapshot refused: live host I/O (open hostfs descriptors: 1)`, and the VM ends with that error, as
+it does when the guest requests a snapshot without the `snapshot` kernel option: `nanvixd` logs the
+error and exits with status 255. The guest cannot catch the error, but a snapshot ends the VM
+anyway.
 
 A mounted hostfs does not prevent a snapshot: mounting hostfs only turns forwarding on in vfsd,
 as the host starts the hostfs worker before the VM boots. The guest may mount and use hostfs
@@ -120,7 +134,8 @@ mounted after the restore, and the new worker serves it. Otherwise, the guest ca
 ### 3.4 Rule: One Snapshot Per VM Lifetime
 
 The kernel grants exactly one snapshot opportunity per boot, gated by the `snapshot` kernel
-argument. After the snapshot is taken, subsequent `snapshot()` calls return an error.
+argument. After the snapshot is taken, subsequent `snapshot()` calls return an error. A snapshot
+that the VMM reports busy until `snapshot()` fails with `EBUSY` does not use it up (§3.1).
 
 ## 4. Snapshot Workflow
 
@@ -145,13 +160,16 @@ assert(ret == 0);
 
 This issues a kernel call that writes to I/O port `0x604` with the snapshot command. The VMM
 intercepts the port-I/O exit, checks that no host I/O of the guest is live (§3.1), serializes guest
-memory and CPU state to disk, and then ends the VM with exit status 0.
+memory and CPU state to disk, and then ends the VM with exit status 0. While host I/O that settles
+once the guest runs on is live, the VMM reports the snapshot busy instead, and the kernel requests
+it again (§3.1).
 
 **Prerequisites:**
 
 - The kernel must be booted with the `"snapshot"` kernel argument.
 - Standalone build mode is required.
-- No host I/O of the guest is live (§3.1).
+- The guest holds no host file or socket open, and its other host I/O settles within a second
+  (§3.1).
 
 ### 4.2 Restoring from a Snapshot (Warm Start)
 
@@ -298,7 +316,8 @@ latencies.push(start.elapsed());
 - [ ] Pass `"snapshot"` as a kernel argument during the cold-boot phase.
 - [ ] Take the snapshot before mounting hostfs, or once hostfs is idle (§3.1).
 - [ ] Do not hold open hostfs file descriptors or sockets at snapshot time.
-- [ ] Ensure no hostfs operation or network call is in progress at snapshot time.
+- [ ] Expect `snapshot()` to wait for the hostfs operations and network calls in progress, and to
+      fail with `EBUSY` if they do not complete within a second (§3.1).
 - [ ] On restore, provide `-mount <dir>` if hostfs access is needed post-restore.
 - [ ] On restore, mount hostfs if it was not mounted when the snapshot was taken.
 - [ ] RAMFS state from before the snapshot is available immediately on restore.

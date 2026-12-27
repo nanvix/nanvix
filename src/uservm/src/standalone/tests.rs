@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 use super::*;
+use crate::host_io::SnapshotCheck;
 use ::syscall::{
     netinet::in_::Protocol,
     sys::socket::{
@@ -602,15 +603,38 @@ async fn io_handler_keeps_stderr_apart_on_request() {
     }
 }
 
-/// Returns the error of a snapshot that `live`, the only live host I/O, prevents.
+/// Returns the error of a snapshot that `live`, the live host I/O, prevents.
 fn snapshot_refusal(live: &str) -> String {
     format!("snapshot refused: live host I/O ({live})")
 }
 
+/// Checks a snapshot of the guest of `host_io`, which must not be refused, once the I/O handler
+/// handled the messages of the guest, and returns why it is busy, if it is.
+async fn snapshot_busy(host_io: &HostIo) -> Option<String> {
+    tokio::time::timeout(REPLY_TIMEOUT, async {
+        loop {
+            let check: SnapshotCheck = host_io
+                .check_snapshot()
+                .await
+                .expect("the snapshot must not be refused");
+            match check {
+                // Unlike the vCPU, the test runs on while the I/O handler handles the messages.
+                SnapshotCheck::Busy(reason) if reason.contains("unhandled messages") => {
+                    tokio::time::sleep(Duration::from_millis(1)).await
+                },
+                SnapshotCheck::Busy(reason) => break Some(reason),
+                SnapshotCheck::Ready(_) => break None,
+            }
+        }
+    })
+    .await
+    .expect("the I/O handler should handle the messages of the guest before the timeout")
+}
+
 /// The I/O handler records a request that waits for its data, and then its reply, so a snapshot is
-/// refused until the guest receives the reply.
+/// busy until the guest receives the reply.
 #[tokio::test]
-async fn snapshot_is_refused_until_the_guest_receives_the_reply() {
+async fn snapshot_is_busy_until_the_guest_receives_the_reply() {
     let tid: ThreadIdentifier = ThreadIdentifier::from(21);
     let mut harness: IoHandlerHarness = IoHandlerHarness::spawn();
 
@@ -625,30 +649,19 @@ async fn snapshot_is_refused_until_the_guest_receives_the_reply() {
     );
     harness.host_io.count_guest_message();
     harness.send(guest_request(write, tid, 1)).await;
-    let error: ::anyhow::Error = harness
-        .host_io
-        .check_snapshot()
-        .await
-        .expect_err("a request waiting for its data must prevent a snapshot");
-    assert_eq!(error.to_string(), snapshot_refusal("requests waiting for their data: 1"));
+    let busy: Option<String> = snapshot_busy(&harness.host_io).await;
+    assert_eq!(busy.as_deref(), Some("live host I/O (requests waiting for their data: 1)"));
 
     harness.host_io.count_guest_message();
     harness.send(push_data(tid, 1, b"data")).await;
-    let error: ::anyhow::Error = harness
-        .host_io
-        .check_snapshot()
-        .await
-        .expect_err("a reply in transit to the guest must prevent a snapshot");
-    assert_eq!(error.to_string(), snapshot_refusal("messages in transit to the guest: 1"));
+    let busy: Option<String> = snapshot_busy(&harness.host_io).await;
+    assert_eq!(busy.as_deref(), Some("live host I/O (messages in transit to the guest: 1)"));
 
     // Like the vCPU, count the reply once the guest receives it.
     harness.recv().await;
     harness.counters.increment_vmm_thread_messages_received();
-    harness
-        .host_io
-        .check_snapshot()
-        .await
-        .expect("a guest that received every reply can take a snapshot");
+    let busy: Option<String> = snapshot_busy(&harness.host_io).await;
+    assert_eq!(busy, None, "a guest that received every reply can take a snapshot");
     harness.shutdown().await;
 }
 
@@ -707,8 +720,9 @@ async fn snapshot_follows_the_network_calls_of_the_guest() {
     let sockfd: i32 = CreateSocketResponse::from_bytes(reply.payload).sockfd;
     let close: Message = CloseRequest::build(tid, sockfd, ::syscall::NETWORKD, MessageType::Ikc);
     network_call(&network_daemon, &host_io, &counters, &vm_stdin_tx, &mut guest_rx, close).await;
-    host_io
-        .check_snapshot()
-        .await
-        .expect("a VM whose sockets are closed and whose calls replied can take a snapshot");
+    let busy: Option<String> = snapshot_busy(&host_io).await;
+    assert_eq!(
+        busy, None,
+        "a VM whose sockets are closed and whose calls replied can take a snapshot"
+    );
 }
