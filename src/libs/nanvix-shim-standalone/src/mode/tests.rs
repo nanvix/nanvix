@@ -156,6 +156,13 @@ async fn reply_exit_status(stream: TcpStream, exit_status: u32) {
 async fn start_workload(nanvixd: &FakeNanvixd) -> (StandaloneRuntime, TcpStream) {
     let runtime: StandaloneRuntime =
         StandaloneRuntime::new("test".to_string(), NanvixRuntimeConfig::default());
+    prepare_workload(&runtime, nanvixd).await;
+    let collector: TcpStream = start_prepared_workload(&runtime, nanvixd).await;
+    (runtime, collector)
+}
+
+/// Prepares a workload of `runtime` on a fake nanvixd, as `prepare()` does once nanvixd serves.
+async fn prepare_workload(runtime: &StandaloneRuntime, nanvixd: &FakeNanvixd) {
     *runtime.sandbox.lock().await = Some(PreparedSandbox {
         initrd_path: PathBuf::from("/initrd/app.elf"),
         initrd_args: Vec::new(),
@@ -168,15 +175,17 @@ async fn start_workload(nanvixd: &FakeNanvixd) -> (StandaloneRuntime, TcpStream)
         .expect("no address")
         .to_string();
     *runtime.http_addr.lock().await = Some(addr);
+}
 
+/// Starts the workload that `runtime` prepared on a fake nanvixd, and returns the connection of the
+/// WAIT request that `start()` sends to collect the exit status of the guest.
+async fn start_prepared_workload(runtime: &StandaloneRuntime, nanvixd: &FakeNanvixd) -> TcpStream {
     let (started, ()) = tokio::join!(runtime.start(), async {
         let new: TcpStream = nanvixd.accept("NEW").await;
         send_reply(new, OK, r#"{"user_vm_id":{"value":0},"gateway_sockaddr":""}"#).await;
     });
     started.expect("failed to start the workload");
-
-    let collector: TcpStream = nanvixd.accept("WAIT").await;
-    (runtime, collector)
+    nanvixd.accept("WAIT").await
 }
 
 /// The exit status of the guest is reported as is.
@@ -549,14 +558,9 @@ async fn timed_out_kill_keeps_waiting_for_vm() {
         .to_string();
 
     // Sends the KILL request as kill() does, but with a timeout that the test can wait for.
+    let request: KillRequest = KillRequest::new(&runtime.exit.lock().await.tx);
     let (killed, kill) = tokio::join!(
-        KillRequest::new(&runtime.exit_result).send_within(
-            "test",
-            &addr,
-            0,
-            SIGTERM,
-            HTTP_TEST_TIMEOUT
-        ),
+        request.send_within("test", &addr, 0, SIGTERM, HTTP_TEST_TIMEOUT),
         nanvixd.accept("KILL"),
     );
     killed.expect_err("the KILL request of kill() ended in time");
@@ -588,6 +592,93 @@ async fn cleanup_releases_gateway_of_vm() {
         .await
         .expect("cleanup() sent no KILL request")
         .expect("cleanup() failed");
+}
+
+/// `cleanup()` gives the next task of the runtime an exit status of its own: the WAIT request of
+/// the deleted task, which gets its exit status only afterwards, does not change the one of the
+/// next task, which is created, and waited for, until it exits with its own exit status.
+#[tokio::test]
+async fn next_task_gets_exit_status_of_its_own() {
+    let nanvixd: FakeNanvixd = FakeNanvixd::new().await;
+    let (runtime, collector) = start_workload(&nanvixd).await;
+    let mut deleted: watch::Receiver<ExitState> = runtime.exit.lock().await.rx.clone();
+    let (cleaned, ()) = tokio::join!(runtime.cleanup(), async {
+        reply_exit_status(nanvixd.accept("KILL").await, 137).await;
+    });
+    cleaned.expect("cleanup() failed");
+    reply_exit_status(collector, 3).await;
+    tokio::time::timeout(WAIT_TIMEOUT, deleted.wait_for(|state| state.exit_status() == Some(3)))
+        .await
+        .expect("the WAIT request of the deleted task got no exit status")
+        .expect("the exit status of the deleted task was dropped");
+
+    prepare_workload(&runtime, &nanvixd).await;
+    let state: WorkloadState = runtime.state().await.expect("failed to get the state");
+    assert!(matches!(state, WorkloadState::Created), "{state:?}");
+    let waited: bool = tokio::time::timeout(HTTP_TEST_TIMEOUT, runtime.wait())
+        .await
+        .is_ok();
+    assert!(!waited, "wait() returned before the task started");
+
+    let collector: TcpStream = start_prepared_workload(&runtime, &nanvixd).await;
+    reply_exit_status(collector, 5).await;
+    let (exit_status, _) = tokio::time::timeout(WAIT_TIMEOUT, runtime.wait())
+        .await
+        .expect("wait() hangs");
+    assert_eq!(exit_status, 5);
+}
+
+/// A task that `cleanup()` deletes while `start()` waits for nanvixd to create its VM gets no VM:
+/// `start()` fails, without committing the VM, or its WAIT request, to the next task.
+#[tokio::test]
+async fn start_of_deleted_task_gets_no_vm() {
+    let nanvixd: FakeNanvixd = FakeNanvixd::new().await;
+    let runtime: StandaloneRuntime =
+        StandaloneRuntime::new("test".to_string(), NanvixRuntimeConfig::default());
+    prepare_workload(&runtime, &nanvixd).await;
+
+    let (started, ()) = tokio::join!(runtime.start(), async {
+        let new: TcpStream = nanvixd.accept("NEW").await;
+        runtime.cleanup().await.expect("cleanup() failed");
+        prepare_workload(&runtime, &nanvixd).await;
+        send_reply(new, OK, r#"{"user_vm_id":{"value":0},"gateway_sockaddr":""}"#).await;
+    });
+    started.expect_err("start() of a deleted task succeeded");
+    let state: WorkloadState = runtime.state().await.expect("failed to get the state");
+    assert!(matches!(state, WorkloadState::Created), "{state:?}");
+}
+
+/// A `cleanup()` that fails keeps the exit status of the task, which `State` and `Wait` still
+/// report, and which a retried `Delete` gets, but `start()` and `kill()` no longer reach the task.
+#[tokio::test]
+async fn failed_cleanup_keeps_exit_status() {
+    let nanvixd: FakeNanvixd = FakeNanvixd::new().await;
+    let (runtime, collector) = start_workload(&nanvixd).await;
+    reply_exit_status(collector, 3).await;
+    let (exit_status, _) = tokio::time::timeout(WAIT_TIMEOUT, runtime.wait())
+        .await
+        .expect("wait() hangs");
+    assert_eq!(exit_status, 3);
+
+    // cleanup() fails to remove a directory where the ramfs image of the task should be.
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("failed to create a directory");
+    *runtime.ramfs_image.lock().await = Some(dir.path().to_path_buf());
+    let (cleaned, ()) = tokio::join!(runtime.cleanup(), async {
+        reply_exit_status(nanvixd.accept("KILL").await, 137).await;
+    });
+    cleaned.expect_err("cleanup() removed a directory as the ramfs image");
+
+    let state: WorkloadState = runtime.state().await.expect("failed to get the state");
+    assert!(matches!(state, WorkloadState::Stopped { exit_code: 3, .. }), "{state:?}");
+    assert_eq!(runtime.wait().await.0, 3);
+    runtime
+        .start()
+        .await
+        .expect_err("start() of a deleted task succeeded");
+    runtime
+        .kill(SIGTERM)
+        .await
+        .expect_err("kill() of a deleted task succeeded");
 }
 
 /// The exit of nanvixd, and a request that is dropped without a reply (when the task that sends it is
