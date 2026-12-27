@@ -65,7 +65,8 @@ impl NanvixTaskService {
     /// runtime cleans up after the workload (for example, it stops nanvixd, and with it the VM,
     /// and removes the ramfs image).
     ///
-    /// The shim calls this when a signal asks it to exit, so that the task does not outlive it.
+    /// The shim calls this when a signal asks it to exit, and on `ShutdownSandbox`, so that the
+    /// task does not outlive it.
     /// It first cancels the preparation of a task in progress (for example, the wait for nanvixd
     /// to start), so that its `Create` fails at once with `CANCELLED`. Then, like `Create`,
     /// `Delete`, and `Shutdown`, it holds the lifecycle of the task until it completes: it cleans
