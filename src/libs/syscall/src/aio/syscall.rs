@@ -17,15 +17,13 @@
 //! A request holds a duplicate of its descriptor from when it is queued until it completes, which
 //! the worker runs it through, so that it reaches the open file description that its descriptor
 //! referred to when it was queued, even if the descriptor is closed, and its number reused by a later
-//! `open()`, before the worker runs it. The duplicates are close-on-fork, and they take descriptors
-//! from [`HELD_MIN_FD`] up, clear of those that programs expect `open()` to return, unless none is
-//! free there below the soft limit on open files. They are descriptors of the program that it did
-//! not open, so `dup2()`, `dup3()`, and `close()` on one of them are undefined, as on those that
-//! shared mappings of files hold: the request may reach the file that takes its place, which the C
-//! library then closes. The C library closes a duplicate without giving up the record locks of the
-//! process on its file, as the program closes no descriptor of the file. A request whose descriptor
-//! was not open when it was queued fails with `EBADF`. A request on a console descriptor while no
-//! guest vfsd runs, whose number no `open()` reuses, uses its descriptor.
+//! `open()`, before the worker runs it. The duplicates are internal descriptors of the C library,
+//! close-on-exec and close-on-fork, from `MAX_OPEN_FDS` up, which programs cannot allocate, nor
+//! make duplicates with `dup2()` or `dup3()`, and which the soft limit on open files does not
+//! bound. The C library closes a duplicate without giving up the record locks of the process on
+//! its file, as the program closes no descriptor of the file. A request whose descriptor was not
+//! open when it was queued fails with `EBADF`. A request on a console descriptor while no guest
+//! vfsd runs, whose number no `open()` reuses, uses its descriptor.
 //!
 //! A request that finds no worker running starts one, and the worker exits once it emptied the
 //! queue, so that a process keeps no thread for asynchronous I/O while it has no request in
@@ -68,7 +66,7 @@
 //!
 //! A process has at most `AIO_MAX` requests in progress, and further ones fail with `EAGAIN`, as do
 //! the requests of a list of `lio_listio()` that does not fit whole, and the requests that find no
-//! descriptor free to duplicate theirs.
+//! internal descriptor free to duplicate theirs.
 //!
 //! A request whose notification is `SIGEV_THREAD` calls its function with its value once it
 //! completed, also when it is canceled, and so does a list of `lio_listio()` with `LIO_NOWAIT` once
@@ -142,8 +140,12 @@ use ::sysapi::{
     },
     fcntl::{
         file_control_request::{
-            F_DUPFD_CLOFORK,
+            F_DUPFD_INTERNAL,
             F_GETFL,
+        },
+        file_descriptor_flags::{
+            FD_CLOEXEC,
+            FD_CLOFORK,
         },
         file_status_flags::{
             O_APPEND,
@@ -177,20 +179,12 @@ use ::sysapi::{
         pthread_t,
     },
     time::timespec,
-    unistd::{
-        file_seek::SEEK_CUR,
-        STDERR_FILENO,
-    },
+    unistd::file_seek::SEEK_CUR,
 };
 
 //==================================================================================================
 // Constants
 //==================================================================================================
-
-/// Lowest descriptor that the duplicate of the descriptor of a request takes, so that it stays clear
-/// of the low descriptors that programs expect `open()` to return, unless none is free from it below
-/// the soft limit on open files (see [`hold()`]).
-const HELD_MIN_FD: c_int = MAX_OPEN_FDS / 2;
 
 /// State of a control block whose request is queued, or run by the worker.
 const STATE_IN_PROGRESS: c_int = 1;
@@ -520,8 +514,8 @@ unsafe impl Send for Request {}
 /// neither `SIGEV_NONE` nor `SIGEV_THREAD`, or has no function, if its priority offset is negative,
 /// if its length exceeds `SSIZE_MAX`, or if its buffer is null and its length is not zero, and with
 /// [`ErrorCode::TryAgain`] if the process has `AIO_MAX` requests in progress already, if no
-/// descriptor is free for the duplicate, or if the worker, or the helper thread that calls the
-/// function of the notification, cannot start.
+/// internal descriptor is free for the duplicate, or if the worker, or the helper thread that calls
+/// the function of the notification, cannot start.
 ///
 /// # Safety
 ///
@@ -976,8 +970,9 @@ pub(crate) unsafe fn unlock_in_child() {
 /// the whole batch with `notice`, if any, as `lio_listio()` requires. The helper thread of the
 /// timers calls the functions of the notifications, so it starts first, as the lock of the timers
 /// comes before that of the requests. It fails with [`ErrorCode::TryAgain`] if the process would
-/// have more than `AIO_MAX` requests in progress, if no descriptor is free for a duplicate, or if
-/// the queue cannot grow, the worker cannot start, or the helper cannot expect the notifications.
+/// have more than `AIO_MAX` requests in progress, if no internal descriptor is free for a
+/// duplicate, or if the queue cannot grow, the worker cannot start, or the helper cannot expect the
+/// notifications.
 ///
 /// # Safety
 ///
@@ -1418,31 +1413,16 @@ fn hold_all(batch: &mut [Request]) -> Result<(), Error> {
 }
 
 /// Returns the descriptor that the worker runs a request on the descriptor `fd` through: a duplicate
-/// of `fd`, close-on-fork, from [`HELD_MIN_FD`] up if a descriptor is free there below the soft
-/// limit on open files, and else from the lowest one above the standard streams, or `fd` itself if
-/// it is a console descriptor while no guest vfsd runs, or none if it is not open. It fails with
-/// [`ErrorCode::TryAgain`] if no descriptor is free for the duplicate, or if `fd` cannot be resolved
-/// or duplicated otherwise.
+/// of `fd` in an internal descriptor of the C library, close-on-exec and close-on-fork, or `fd`
+/// itself if it is a console descriptor while no guest vfsd runs, or none if it is not open. It
+/// fails with [`ErrorCode::TryAgain`] if no internal descriptor is free for the duplicate, or if
+/// `fd` cannot be resolved or duplicated otherwise.
 fn hold(fd: c_int) -> Result<Handle, Error> {
     let duplicated: Result<c_int, Error> = match crate::fdtable::resolve_for_poll(fd) {
         Ok(None) => return Ok(Handle::Closed),
         // No `open()` reuses the number of a console descriptor while no guest vfsd runs.
         Ok(Some((_resolution, false))) => return Ok(Handle::Descriptor),
-        // TODO (#3910): hold internal descriptors, which programs cannot target.
-        Ok(Some(_)) => match crate::fcntl::fcntl(fd, F_DUPFD_CLOFORK, Some(HELD_MIN_FD)) {
-            // No descriptor is free from the usual minimum (`EMFILE`), or the soft limit on open
-            // files is at or below it (`EINVAL`), so take the lowest free one above the standard
-            // streams.
-            Err(error)
-                if matches!(
-                    error.code,
-                    ErrorCode::TooManyOpenFiles | ErrorCode::InvalidArgument
-                ) =>
-            {
-                crate::fcntl::fcntl(fd, F_DUPFD_CLOFORK, Some(STDERR_FILENO + 1))
-            },
-            duplicated => duplicated,
-        },
+        Ok(Some(_)) => crate::fcntl::fcntl(fd, F_DUPFD_INTERNAL, Some(FD_CLOEXEC | FD_CLOFORK)),
         Err(error) => Err(error),
     };
     match duplicated {
@@ -1459,8 +1439,8 @@ fn hold(fd: c_int) -> Result<Handle, Error> {
 
 /// Closes `duplicate`, the duplicate of the descriptor of a request, without ending the requests on
 /// its number, which no request names, nor giving up the record locks of the process on its file
-/// (see `close_internal()`). A failure is logged, but the close is not tried again, as the
-/// descriptor may have been released, and its number reused, also when the close fails.
+/// (see `close_internal()`). vfsd releases an internal descriptor also when its close fails, so a
+/// failure is logged, but the close is not tried again.
 fn close_duplicate(duplicate: c_int) {
     if let Err(_error) = crate::unistd::syscall::close_internal(duplicate) {
         ::syslog::warn!("close_duplicate(): failed to close (fd={duplicate}, error={_error:?})");

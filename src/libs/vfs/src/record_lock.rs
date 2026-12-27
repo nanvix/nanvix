@@ -12,7 +12,9 @@
 //!
 //! The VFS daemon keeps the locks in a [`RecordLockTable`], which knows a file by the key of its
 //! `flock()` locks (see [`FileKey`]), and learns from [`take_closed()`] which descriptors the
-//! processes that lock records closed, whatever closed them: `close()`, `dup2()`, or `exec()`.
+//! processes that lock records closed, whatever closed them: `close()`, `dup2()`, or `exec()`, but
+//! for the descriptors that the C library holds for its own use, which give up no lock (see
+//! [`crate::fd::vfs_close_internal()`] and [`crate::fd::vfs_dup_internal()`]).
 //! Record locks and `flock()` locks are independent of each other, as on Linux.
 
 //==================================================================================================

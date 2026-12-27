@@ -218,6 +218,7 @@ pub(crate) fn handle_fcntl(source: ThreadIdentifier, msg: SystemCallMessage) -> 
         F_DUPFD,
         F_DUPFD_CLOEXEC,
         F_DUPFD_CLOFORK,
+        F_DUPFD_INTERNAL,
     };
 
     let req: FileControlRequest = FileControlRequest::from_bytes(msg.payload);
@@ -227,11 +228,14 @@ pub(crate) fn handle_fcntl(source: ThreadIdentifier, msg: SystemCallMessage) -> 
     // The duplication commands are slot-table allocations rather than flag queries: route them to
     // the shared `dup` primitive, which aliases `fd`'s open file description into the lowest free
     // descriptor at or above `arg`. The close-on-exec / close-on-fork variants set the matching
-    // per-descriptor flag on the freshly allocated duplicate (which otherwise starts cleared).
+    // per-descriptor flag on the freshly allocated duplicate (which otherwise starts cleared). The
+    // C library duplicates into an internal descriptor with the per-descriptor flags of `arg`.
     let result: Result<i32, ::vfs::Fat32Error> = match cmd {
         F_DUPFD => ::vfs::fd::vfs_dup_from(fd, arg),
         F_DUPFD_CLOEXEC => dup_from_with_flag(fd, arg, true, false),
         F_DUPFD_CLOFORK => dup_from_with_flag(fd, arg, false, true),
+        F_DUPFD_INTERNAL => ::vfs::fd::FdFlags::try_from_bits(arg)
+            .and_then(|fd_flags| ::vfs::fd::vfs_dup_internal(fd, fd_flags)),
         _ => ::vfs::fd::vfs_fcntl(fd, cmd, arg),
     };
     match result {

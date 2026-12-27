@@ -8,6 +8,7 @@ use crate::{
         vfs_close,
         vfs_dup,
         vfs_dup2,
+        vfs_dup_internal,
         vfs_exec_cloexec,
         vfs_fork_clone,
         vfs_lseek,
@@ -35,6 +36,7 @@ use ::sysapi::{
             O_RDWR,
         },
         file_creation_flags::O_CREAT,
+        file_descriptor_flags::FD_CLOEXEC,
     },
     unistd::file_seek::SEEK_SET,
 };
@@ -399,4 +401,30 @@ fn closed_descriptors_of_locking_processes_are_reported() {
     take_closed();
     unmount("/record-lock").expect("unmount");
     PROCESSES.lock().remove(&parent);
+}
+
+/// Tests that the internal descriptors of the C library are not reported, whether they close or
+/// `exec()` closes them, as the program closes no descriptor of their file.
+#[test]
+fn internal_descriptors_are_not_reported() {
+    let _guard = FORK_TEST_GUARD.lock();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x377b);
+    init_vfs();
+    set_current_process(pid);
+    create_mount("/record-lock-internal", MIN_FAT_SIZE).expect("create mount");
+    take_closed();
+    let fd: c_int = vfs_open("/record-lock-internal/file", O_RDWR | O_CREAT).expect("open file");
+    let key: FileKey = lock_target(fd, Some(RecordKind::Write))
+        .expect("lock target")
+        .key;
+    let flags: FdFlags = FdFlags::try_from_bits(FD_CLOEXEC).expect("valid flags");
+    let closed: c_int = vfs_dup_internal(fd, flags).expect("internal duplicate");
+    vfs_dup_internal(fd, flags).expect("internal duplicate");
+    vfs_close(closed).expect("close an internal descriptor");
+    let _reclaim: ProcessExitReclaim = vfs_exec_cloexec(pid);
+    assert_eq!(take_closed(), [], "internal descriptors should not be reported");
+    vfs_close(fd).expect("close descriptor");
+    assert_eq!(take_closed(), [ClosedDescriptor { pid, fd, key }], "a descriptor of the program");
+    unmount("/record-lock-internal").expect("unmount");
+    PROCESSES.lock().remove(&pid);
 }

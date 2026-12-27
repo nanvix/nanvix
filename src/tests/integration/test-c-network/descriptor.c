@@ -34,6 +34,10 @@
 // Length of a message that exceeds the largest UDP datagram (65507 bytes over IPv4).
 #define OVERSIZED_DATAGRAM 70000
 
+// First internal descriptor of the C library (MAX_OPEN_FDS), from which the duplicates of the
+// descriptors of asynchronous I/O requests are taken.
+#define INTERNAL_MIN_FD 2048
+
 //==================================================================================================
 // Global Variables
 //==================================================================================================
@@ -226,42 +230,46 @@ static void test_vectors(struct in_addr sin_addr)
     assert(close(sockfd) == 0);
 }
 
-// Tests asynchronous I/O on a socket, whose requests hold duplicates of it until they complete.
+// Tests asynchronous I/O on a socket, whose requests hold duplicates of it until they complete, in
+// internal descriptors of the C library, which the soft limit on open files does not bound.
 static void test_aio(struct in_addr sin_addr)
 {
-    // Only one descriptor is free below the soft limit on open files.
+    // No descriptor is free below the soft limit on open files.
     int sockfd = new_looped_socket(sin_addr);
     int spare = dup(sockfd);
     assert(spare >= 0);
     assert(close(spare) == 0);
     struct rlimit limits;
     assert(getrlimit(RLIMIT_NOFILE, &limits) == 0);
-    const struct rlimit lowered = {.rlim_cur = (rlim_t)spare + 1, .rlim_max = limits.rlim_max};
+    const struct rlimit lowered = {.rlim_cur = (rlim_t)spare, .rlim_max = limits.rlim_max};
     assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
 
-    // A read waits for a datagram, holding a duplicate of the socket, which takes that descriptor,
-    // so a write is not queued.
+    // A read waits for a datagram, and a write is queued behind it, each holding a duplicate of the
+    // socket in an internal descriptor, close-on-exec and close-on-fork.
     char byte = 0;
     char out = 'w';
     struct aiocb rd, wr;
     prepare(&rd, sockfd, &byte, 1);
     assert(aio_read(&rd) == 0);
+    prepare(&wr, sockfd, &out, 1);
+    assert(aio_write(&wr) == 0);
+    for (int fd = INTERNAL_MIN_FD; fd < (INTERNAL_MIN_FD + 2); fd++) {
+        assert(fcntl(fd, F_GETFD) == (FD_CLOEXEC | FD_CLOFORK));
+    }
     errno = 0;
     assert((dup(sockfd) == -1) && (errno == EMFILE));
-    prepare(&wr, sockfd, &out, 1);
-    errno = 0;
-    assert((aio_write(&wr) == -1) && (errno == EAGAIN));
 
-    // The read gets the datagram, and releases its duplicate.
+    // The read gets a datagram, the write then sends one, and both release their duplicates.
     assert(send(sockfd, "r", 1, 0) == 1);
     expect_done(&rd, 1);
     assert(byte == 'r');
-    assert(dup(sockfd) == spare);
-    assert(close(spare) == 0);
-
-    // A write sends a datagram that a read then gets, and an empty read transfers nothing.
-    assert(aio_write(&wr) == 0);
     expect_done(&wr, 1);
+    for (int fd = INTERNAL_MIN_FD; fd < (INTERNAL_MIN_FD + 2); fd++) {
+        errno = 0;
+        assert((fcntl(fd, F_GETFD) == -1) && (errno == EBADF));
+    }
+
+    // A read gets the datagram of the write, and an empty read transfers nothing.
     assert(aio_read(&rd) == 0);
     expect_done(&rd, 1);
     assert(byte == 'w');

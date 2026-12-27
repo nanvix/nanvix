@@ -35,6 +35,19 @@
 // Name of the test file.
 #define FILE_NAME "mmap-shared.tmp"
 
+// First internal descriptor of the C library (MAX_OPEN_FDS), which programs cannot allocate, nor
+// target with dup2(), and from which the duplicates of the descriptors of shared mappings are
+// taken.
+#define INTERNAL_MIN_FD 2048
+
+// Lowest descriptor that the C library took for the duplicate of the descriptor of a shared mapping
+// before it had internal descriptors (MAX_OPEN_FDS / 2).
+#define FORMER_SHARED_FD 1024
+
+// Name of the file that the descriptors that the program makes on the numbers that the duplicates
+// of the descriptors of shared mappings used to take refer to.
+#define OTHER_NAME "mmap-other.tmp"
+
 //==================================================================================================
 // Global Variables
 //==================================================================================================
@@ -248,6 +261,39 @@ static void test_fork(void)
     assert(close(fds[1]) == 0);
 }
 
+// Tests that a shared mapping writes back through an internal descriptor, close-on-exec, which the
+// program can neither replace nor take, and which the mapping releases once it is unmapped, and
+// that the descriptors that the program makes meanwhile, with dup2() onto the one from which the
+// mapping took its duplicate before, and with dup(), which returns the lowest free one, are left
+// alone.
+static void test_descriptors(void)
+{
+    int other = open(OTHER_NAME, O_CREAT | O_TRUNC | O_RDWR, S_IRUSR | S_IWUSR);
+    assert(other != -1);
+    int low = dup(other);
+    assert(low != -1);
+    assert(close(low) == 0);
+    unsigned char *map = map_file(PROT_READ | PROT_WRITE, O_RDWR);
+    assert(fcntl(INTERNAL_MIN_FD, F_GETFD) == FD_CLOEXEC);
+    errno = 0;
+    assert((dup2(other, INTERNAL_MIN_FD) == -1) && (errno == EBADF));
+    assert(dup2(other, FORMER_SHARED_FD) == FORMER_SHARED_FD);
+    assert(dup(other) == low);
+    write_byte(map, 3, 'o');
+    assert(munmap(map, FILE_PAGES_LEN) == 0);
+    check_file();
+    errno = 0;
+    assert((fcntl(INTERNAL_MIN_FD, F_GETFD) == -1) && (errno == EBADF));
+
+    struct stat st;
+    assert((fstat(FORMER_SHARED_FD, &st) == 0) && (st.st_size == 0));
+    assert((fstat(low, &st) == 0) && (st.st_size == 0));
+    assert(close(FORMER_SHARED_FD) == 0);
+    assert(close(low) == 0);
+    assert(close(other) == 0);
+    assert(unlink(OTHER_NAME) == 0);
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
@@ -265,6 +311,7 @@ void test_mmap_shared(void)
     test_exit();
     test_thread_exit();
     test_fork();
+    test_descriptors();
     assert(unlink(FILE_NAME) == 0);
 
     fprintf(stderr, "passed\n");

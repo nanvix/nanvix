@@ -441,7 +441,10 @@ once a part of it is unmapped. Through a read-write descriptor, the changes of a
 but not its bytes past the end of the file, reach the file after `msync()`, after `munmap()` and
 `mremap()` of the changed pages, also of a page that `mprotect()` made unreadable, and after a
 child exits, also with `pthread_exit()` from its last thread; another mapping of the file, and the
-parent and the child of `fork()`, each write back only the bytes that they change.
+parent and the child of `fork()`, each write back only the bytes that they change. The mapping
+writes back through an internal descriptor of the C library, close-on-exec, which `dup2()` cannot
+target, and which it releases once it is unmapped, while `dup2()` onto the descriptor from which it
+took its duplicate before, and `dup()`, which returns the lowest free one, leave it alone.
 The `posix/test-c-execvp` suite also checks that the changes that a child makes to a shared mapping
 of a file, and does not synchronize, reach the file when it replaces its image, before the new
 program is read: a child that breaks the ELF magic of `/bin/prog`, and restores it through such a
@@ -450,7 +453,8 @@ The `posix/test-c-rlimit` suite checks the rules of `setrlimit()`, and that allo
 fails with `EMFILE` at the soft limit on open files, also once it is below open descriptors, which
 stay usable, while `dup2()` and `F_DUPFD` fail with `EBADF` and `EINVAL` at it. A child of `fork()`,
 and one that runs the suite again with `execv()`, check the limits that they inherited. A shared
-mapping of a file still works under a low limit, and fails with `EMFILE` under a limit of zero.
+mapping of a file works under a low limit, also of zero, as it writes back through an internal
+descriptor of the C library, which the soft limit does not bound.
 The `posix/test-c-file` suite checks that a `rename()` between two spellings of the name of a file,
 in another case or by its short (8.3) name, which name one entry, succeeds and keeps the file.
 It checks, on the RAMFS and on a host mount, that `unlink()` of a file named with a trailing slash,
@@ -497,10 +501,11 @@ than UDP allows must fail with `EMSGSIZE`, and `lseek()` must fail with `ESPIPE`
 send its buffers as one datagram, also one of several pages, and `readv()` must receive one
 datagram into its buffers, in order, leaving the next one queued, as `sendmsg()` and `recvmsg()`
 do, while a vector larger than UDP allows must fail with `EMSGSIZE`. Asynchronous I/O requests
-on the socket must hold a duplicate of it until they complete: with a single descriptor free below
-the soft limit on open files, a read
-that waits for a datagram takes it, so that `dup()` fails with `EMFILE` and a write is not queued
-(`EAGAIN`) until the read gets the datagram; an empty read must transfer nothing.
+on the socket must hold a duplicate of it until they complete, in an internal descriptor of the C
+library, close-on-exec and close-on-fork: with no descriptor free below the soft limit on open
+files, so that `dup()` fails with `EMFILE`, a read that waits for a datagram and a write behind it
+must still be queued, each holding an internal descriptor, which it must release once it
+completes; an empty read must transfer nothing.
 The `posix/test-c-signal-socket` suite has another thread signal the main thread, without
 `SA_RESTART`, while it waits in a loopback `accept()`, and in a `connect()` to a listener whose
 backlog is full. Both calls must fail with `EINTR`; the next `accept()` must get the connection that
@@ -593,21 +598,24 @@ requests in progress, after which the child runs requests of its own, and none o
 `exec()` while writes, and a read into a shared mapping of a file, wait behind a read from an empty
 pipe, which `exec()` must wait for before it writes the mapping back. The image that `exec()` starts
 is the suite itself, staged as `/bin/prog` in its RAMFS image, which checks the files that the
-requests wrote. The suite also covers `aio_suspend()`, which returns at once for a request that is
-not in progress, times out with `EAGAIN`, and fails with `EINTR` once a handler ran; `aio_cancel()`,
-which cancels queued requests (`ECANCELED`), but not the request that the worker runs
-(`AIO_NOTCANCELED`); `close()` and `dup2()` on descriptors with requests in progress, which cancel
-the queued ones, and wait until the worker completed the one that it runs (but not in the child that
-a handler forks meanwhile), unless `dup2()` fails and leaves its target open, also as the target is
-at or above the soft limit on open files; requests that another thread queues while `close()` waits,
-which complete through duplicates of their descriptors rather than reach the file that a later
-`open()` gives the same number, as a request on that number while it is not open fails (`EBADF`),
-and a request on that file reads it; the duplicates that requests hold until they complete or are
-canceled, without which a request is not queued (`EAGAIN`) while no descriptor is free below the
-soft limit on open files, and which do not make the descriptor of a later request of a list that is
-not open look open (`EBADF`); the record locks of the process, which a child of `fork()` still
-cannot take once a write on their file completed and another one was canceled, as closing the
-duplicates gives them up no more than the program closes a descriptor of the file;
+requests wrote, and that no internal descriptor of the previous image is open. The suite also covers
+`aio_suspend()`, which returns at once for a request that is not in progress, times out with
+`EAGAIN`, and fails with `EINTR` once a handler ran; `aio_cancel()`, which cancels queued requests
+(`ECANCELED`), but not the request that the worker runs (`AIO_NOTCANCELED`); `close()` and `dup2()`
+on descriptors with requests in progress, which cancel the queued ones, and wait until the worker
+completed the one that it runs (but not in the child that a handler forks meanwhile), unless
+`dup2()` fails and leaves its target open, also as the target is at or above the soft limit on open
+files; requests that another thread queues while `close()` waits, which complete through duplicates
+of their descriptors rather than reach the file that a later `open()` gives the same number, as a
+request on that number while it is not open fails (`EBADF`), and a request on that file reads it;
+the duplicates that requests hold until they complete or are canceled, in internal descriptors of
+the C library, close-on-exec and close-on-fork, which queue requests while no descriptor is free
+below the soft limit on open files, which `dup2()` and `F_DUPFD` cannot target, which take neither
+the descriptor that `open()` returns next nor the one from which they were taken before, and which
+do not make the descriptor of a later request of a list that is not open look open (`EBADF`); the
+record locks of the process, which a child of `fork()` still cannot take once a write on their file
+completed and another one was canceled, as closing the duplicates gives them up no more than the
+program closes a descriptor of the file;
 `aio_fsync()`, which completes once the requests queued before it completed, and fails as one of
 them on its descriptor did; and `lio_listio()`, which waits for its requests with `LIO_WAIT` (and
 fails with `EIO` if one fails, or with `EINTR` once a handler ran), queues none of an invalid list
