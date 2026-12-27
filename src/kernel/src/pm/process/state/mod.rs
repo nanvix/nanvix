@@ -112,6 +112,7 @@ use ::sys::{
         ProcessIdentifier,
         SigSet,
         ThreadIdentifier,
+        SIGALRM,
         SIGCONT,
         SIGKILL,
         SIGSTOP,
@@ -231,6 +232,21 @@ impl ProcessRefMut<'_> {
         blocked
     }
 
+    ///
+    /// # Description
+    ///
+    /// Returns the signals that stay pending once they are generated for the process, whatever
+    /// their actions: those that every live thread blocks. Their actions are decided once they
+    /// become deliverable.
+    ///
+    /// # Returns
+    ///
+    /// The set of signals, which never includes `SIGKILL` or `SIGSTOP`.
+    ///
+    pub(crate) fn kept_signals(&mut self) -> SigSet {
+        self.blocked_by_all() & !UNBLOCKABLE
+    }
+
     /// Discards a signal from the process-directed and every live thread-directed pending set.
     pub(crate) fn discard_pending(&mut self, signum: usize) {
         self.state_mut().signals_mut().clear_pending(signum);
@@ -284,15 +300,31 @@ impl ProcessRefMut<'_> {
         TimerNow::new(realtime, clock::monotonic(), clock::from_nanoseconds(cpu_time_ns))
     }
 
-    /// Expires the due timers of the process: the alarm, and the POSIX timers (see
-    /// [`Self::expire_posix_timers`]).
+    /// Expires the due timers of the process: the alarm (see [`Self::expire_alarm`]), and the POSIX
+    /// timers (see [`Self::expire_posix_timers`]).
     pub(crate) fn expire_timers(&mut self, now: SystemTime) {
-        let signals: &mut SignalControl = self.state_mut().signals_mut();
-        signals.expire_alarm(now);
-        if signals.timers().has_posix_timers() {
+        self.expire_alarm(now);
+        if self.state_mut().signals().timers().has_posix_timers() {
             let now: TimerNow = self.timer_now(now);
             self.expire_posix_timers(&now);
         }
+    }
+
+    /// Expires the alarm of the process if it is due (see [`SignalControl::expire_alarm`]). As for
+    /// `kill()`, an ignored `SIGALRM` stays pending if it is kept (see [`Self::kept_signals`]).
+    pub(crate) fn expire_alarm(&mut self, now: SystemTime) {
+        // Only a due alarm needs the masks of the threads.
+        let due: bool = self
+            .state_mut()
+            .signals()
+            .timers()
+            .alarm()
+            .is_some_and(|deadline| now >= deadline);
+        if !due {
+            return;
+        }
+        let kept: bool = (self.kept_signals() & (1u64 << (SIGALRM - 1))) != 0;
+        self.state_mut().signals_mut().expire_alarm(now, kept);
     }
 
     /// Expires the due POSIX timers of the process at `now`, whose signals have the effects of
@@ -305,11 +337,11 @@ impl ProcessRefMut<'_> {
         let generated: SigSet = self.state_mut().signals().timers().due_signals(now);
         let continued: SigSet = generated & ((1u64 << (SIGCONT - 1)) | (1u64 << (SIGKILL - 1)));
         self.apply_job_control(continued);
-        let blocked: SigSet = self.blocked_by_all() & !UNBLOCKABLE;
+        let kept: SigSet = self.kept_signals();
         let stops: SigSet = self
             .state_mut()
             .signals_mut()
-            .expire_posix_timers(now, blocked);
+            .expire_posix_timers(now, kept);
         self.apply_job_control(generated & !continued);
         let killed: bool = (self.state_mut().signals().pending() & (1u64 << (SIGKILL - 1))) != 0;
         if stops != 0 && !killed {
@@ -319,32 +351,61 @@ impl ProcessRefMut<'_> {
         }
     }
 
-    /// Discards ignored signals and selects a default action permitted by the target masks.
+    ///
+    /// # Description
+    ///
+    /// Selects the next pending signal whose default action a thread permits, and discards the
+    /// pending ignored signals that it permits on the way. A signal that the masks block stays
+    /// pending, whatever its action, until it becomes deliverable. A pending `SIGCONT` with its
+    /// default action is discarded as an ignored signal is, as it continued the process when it was
+    /// generated.
+    ///
+    /// # Parameters
+    ///
+    /// - `tid`: Identifier of the thread.
+    /// - `blocked`: The blocked mask of the thread.
+    /// - `thread_pending`: The signals pending against the thread.
+    ///
+    /// # Returns
+    ///
+    /// The signal and its terminating or stopping default action, or [`None`] if no pending default
+    /// action is deliverable.
+    ///
     pub(crate) fn next_pending_default(
         &mut self,
+        tid: ThreadIdentifier,
         blocked: SigSet,
         thread_pending: SigSet,
     ) -> Option<(usize, DefaultAction)> {
         let process_pending: SigSet = self.state_mut().signals_mut().pending();
-        let mut pending: SigSet = process_pending | thread_pending;
+        let pending: SigSet = process_pending | thread_pending;
         if pending == 0 {
             return None;
         }
         let all_blocked: SigSet = self.blocked_by_all() & !UNBLOCKABLE;
-        let deliverable: SigSet = (process_pending & !all_blocked) | (thread_pending & !blocked);
-        while pending != 0 {
-            let signum: usize = (pending.trailing_zeros() as usize) + 1;
+        let process_deliverable: SigSet = process_pending & !all_blocked;
+        let thread_deliverable: SigSet = thread_pending & !blocked;
+        let mut deliverable: SigSet = process_deliverable | thread_deliverable;
+        while deliverable != 0 {
+            let signum: usize = (deliverable.trailing_zeros() as usize) + 1;
             let bit: SigSet = 1u64 << (signum - 1);
-            pending &= !bit;
+            deliverable &= !bit;
             let action: DefaultAction = match self.state_mut().signals_mut().disposition(signum) {
                 Some(SignalDisposition::Ignore) => DefaultAction::Ignore,
                 Some(SignalDisposition::Default) => default_action(signum),
                 Some(SignalDisposition::Handler(_)) | None => continue,
             };
-            if action == DefaultAction::Ignore {
-                self.discard_pending(signum);
-            } else if (deliverable & bit) != 0 {
+            if !matches!(action, DefaultAction::Ignore | DefaultAction::Continue) {
                 return Some((signum, action));
+            }
+            // Discard only the deliverable instances, as the blocked ones stay pending.
+            if (process_deliverable & bit) != 0 {
+                self.state_mut().signals_mut().clear_pending(signum);
+            }
+            if (thread_deliverable & bit) != 0 {
+                if let Some(mut thread) = self.find_thread_mut(tid) {
+                    thread.thread_state_mut().clear_pending(signum);
+                }
             }
         }
         None

@@ -577,7 +577,7 @@ impl SignalControl {
                     })?,
             )
         };
-        self.expire_alarm(now);
+        self.expire_alarm(now, false);
         let remaining: u32 = match self.timers.alarm() {
             Some(previous) => match previous.checked_sub(&now) {
                 Ok(remaining) => {
@@ -599,22 +599,25 @@ impl SignalControl {
     ///
     /// # Description
     ///
-    /// Disarms an expired alarm and posts SIGALRM unless its disposition is ignore.
+    /// Disarms an expired alarm and posts SIGALRM, unless its disposition is ignore and it is not
+    /// kept.
     ///
     /// # Parameters
     ///
     /// - `now`: Current wall-clock time.
+    /// - `kept`: Whether SIGALRM stays pending even if it is ignored, because every live thread
+    ///   blocks it.
     ///
     /// # Returns
     ///
     /// Whether a signal was posted. Blocked signals remain pending until unmasked.
     ///
-    pub fn expire_alarm(&mut self, now: SystemTime) -> bool {
+    pub fn expire_alarm(&mut self, now: SystemTime, kept: bool) -> bool {
         if !self.timers.alarm().is_some_and(|deadline| now >= deadline) {
             return false;
         }
         self.timers.set_alarm(None);
-        if matches!(self.disposition(SIGALRM), Some(SignalDisposition::Ignore)) {
+        if !kept && matches!(self.disposition(SIGALRM), Some(SignalDisposition::Ignore)) {
             return false;
         }
         self.post(SIGALRM);
@@ -651,38 +654,40 @@ impl SignalControl {
     /// # Description
     ///
     /// Expires the due POSIX timers of the process. As for `kill()`, a timer leaves its signal
-    /// pending, by queuing a notification, only if a handler catches the signal, if its default
-    /// action terminates the process, or if its default action stops the process while every live
-    /// thread blocks it. The other signals are discarded: the ignored ones, `SIGCONT` by default,
-    /// and the stop signals by default, which stop the process instead. The caller must apply the
-    /// effects of the signals on job control, and stop the process.
+    /// pending, by queuing a notification, only if a handler catches the signal, if the signal is
+    /// kept, or if its default action terminates the process. The other signals are discarded: the
+    /// ignored ones, `SIGCONT` by default, and the stop signals by default, which stop the process
+    /// instead. The caller must apply the effects of the signals on job control, and stop the
+    /// process.
     ///
     /// # Parameters
     ///
     /// - `now`: Current times of the timer clocks.
-    /// - `blocked`: Signals that every live thread of the process blocks.
+    /// - `kept`: Signals that stay pending whatever their actions: those that every live thread of
+    ///   the process blocks.
     ///
     /// # Returns
     ///
     /// The generated signals whose default action stops the process.
     ///
-    pub fn expire_posix_timers(&mut self, now: &TimerNow, blocked: SigSet) -> SigSet {
+    pub fn expire_posix_timers(&mut self, now: &TimerNow, kept: SigSet) -> SigSet {
         let dispositions: &[Box<[SignalDisposition; 32]>; 2] = &self.dispositions;
         let mut stops: SigSet = 0;
         self.timers.expire(now, self.pending, |signum| {
             let bit: SigSet = 1u64 << (signum - 1);
             match disposition_in(dispositions, signum) {
+                None => true,
                 Some(SignalDisposition::Handler(_)) => false,
+                Some(_) if (kept & bit) != 0 => false,
                 Some(SignalDisposition::Default) => match default_action(signum) {
                     DefaultAction::Terminate | DefaultAction::Core => false,
-                    DefaultAction::Stop if (blocked & bit) != 0 => false,
                     DefaultAction::Stop => {
                         stops |= bit;
                         true
                     },
                     DefaultAction::Ignore | DefaultAction::Continue => true,
                 },
-                Some(SignalDisposition::Ignore) | None => true,
+                Some(SignalDisposition::Ignore) => true,
             }
         });
         self.pending |= self.timers.pending_signals();

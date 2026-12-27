@@ -1201,7 +1201,7 @@ impl ProcessManager {
         {
             let mut process: ProcessRefMut = self.find_process_mut(pid)?;
             while let Some((signum, action)) =
-                process.next_pending_default(installed, thread_pending)
+                process.next_pending_default(tid, installed, thread_pending)
             {
                 if matches!(action, DefaultAction::Terminate | DefaultAction::Core) {
                     // Leave the fatal signal pending for the return-to-user checkpoint after the
@@ -1267,8 +1267,8 @@ impl ProcessManager {
     /// `exit()` performs a context switch and must run outside the process manager). `SIGKILL` is
     /// unconditional and bypasses disposition and mask checks. A caught (handler) signal is posted
     /// and a candidate thread is woken so that delivery is evaluated at its return-to-user
-    /// checkpoint. Blockable default terminate, core, and stop signals stay pending while every
-    /// live thread blocks them, and take their default action once a thread permits delivery.
+    /// checkpoint. Any other blockable signal, even an ignored one, stays pending while every live
+    /// thread blocks it, and takes its action once a thread permits delivery.
     ///
     /// # Parameters
     ///
@@ -1381,19 +1381,16 @@ impl ProcessManager {
         let action: PostAction = {
             let mut process: ProcessRefMut = self.find_process_mut(target)?;
             let bit: SigSet = 1u64 << (signum - 1);
+            // A blocked signal stays pending whatever its action, which is taken once the signal is
+            // deliverable.
+            let kept: bool = (blocked & bit) != 0;
             let signals: &mut SignalControl = process.state_mut().signals_mut();
             match signals.disposition(signum) {
-                Some(SignalDisposition::Ignore) => PostAction::None,
                 Some(SignalDisposition::Handler(_)) => PostAction::Interrupt,
-                Some(SignalDisposition::Default)
-                    if (blocked & bit) != 0
-                        && matches!(
-                            default_action(signum),
-                            DefaultAction::Terminate | DefaultAction::Core | DefaultAction::Stop
-                        ) =>
-                {
+                Some(SignalDisposition::Ignore | SignalDisposition::Default) if kept => {
                     PostAction::Pending
                 },
+                Some(SignalDisposition::Ignore) => PostAction::None,
                 Some(SignalDisposition::Default) => match default_action(signum) {
                     DefaultAction::Terminate => PostAction::Terminate,
                     DefaultAction::Core => {

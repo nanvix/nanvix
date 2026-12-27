@@ -601,7 +601,7 @@ fn test_alarm_replace_and_cancel() -> bool {
         || control.set_alarm(3, later).ok() != Some(u32::MAX)
         || control.set_alarm(0, later).ok() != Some(3)
         || control.set_alarm(0, later).ok() != Some(0)
-        || control.expire_alarm(later)
+        || control.expire_alarm(later, false)
     {
         error!("alarm replacement, rounding, or cancellation failed");
         return false;
@@ -622,11 +622,11 @@ fn test_alarm_inheritance_and_expiry() -> bool {
     }
     let mut child: SignalControl = control.inherited_for_fork();
     control.reset_for_exec();
-    if child.expire_alarm(deadline)
-        || control.expire_alarm(SystemTime::EPOCH)
-        || !control.expire_alarm(deadline)
+    if child.expire_alarm(deadline, false)
+        || control.expire_alarm(SystemTime::EPOCH, false)
+        || !control.expire_alarm(deadline, false)
         || control.pending() != bit(SIGALRM)
-        || control.expire_alarm(deadline)
+        || control.expire_alarm(deadline, false)
         || control.set_alarm(0, deadline).ok() != Some(0)
         || control.pending() != bit(SIGALRM)
     {

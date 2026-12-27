@@ -126,6 +126,7 @@ use ::sys::{
         ThreadIdentifier,
         TimerEvent,
         TimerSpec,
+        SIGALRM,
         SIGCHLD,
         SIGCONT,
         SIGEV_SIGNAL,
@@ -2541,7 +2542,8 @@ fn test_blocked_job_control_discards_opposite_pending() -> bool {
         error!("failed to post blocked continue (error={error:?})");
         return false;
     }
-    if manager.get_running().state().signals().pending() != 0
+    // The blocked SIGCONT itself stays pending.
+    if manager.get_running().state().signals().pending() != signal_bit(SIGCONT)
         || manager
             .get_running_mut()
             .running_mut()
@@ -2551,6 +2553,113 @@ fn test_blocked_job_control_discards_opposite_pending() -> bool {
     {
         error!("blocked continue generation did not discard pending stop instances");
         return false;
+    }
+    true
+}
+
+/// Verifies that a pending `SIGCONT` with its default action, which continued the process when it
+/// was generated, is discarded once deliverable as an ignored signal is, at a delivery checkpoint
+/// and at the restoration of a wait mask: once a sibling unblocks it, the instance pending against
+/// the process is discarded, while the one pending against a thread that still blocks it stays.
+fn test_deliverable_continue_keeps_blocked_instance() -> bool {
+    for restore in [false, true] {
+        let Some(mut manager) = new_user_process_manager() else {
+            return false;
+        };
+        let pid: ProcessIdentifier = manager.get_pid();
+        let tid: ThreadIdentifier = manager.get_tid();
+        let other_tid: ThreadIdentifier = test_tid();
+        let bit: SigSet = signal_bit(SIGCONT);
+        manager
+            .get_running_mut()
+            .add_thread(signal_thread(other_tid, bit, 0));
+        if let Err(error) = manager.sigprocmask(tid, SIG_BLOCK, Some(bit)) {
+            error!("failed to block the target thread (error={error:?})");
+            return false;
+        }
+        if !matches!(manager.kill(pid, pid, SIGCONT), Ok(KillOutcome::Done)) {
+            error!("failed to post a blocked continue (restore={restore})");
+            return false;
+        }
+        manager
+            .get_running_mut()
+            .running_mut()
+            .thread_state_mut()
+            .post_pending(SIGCONT);
+        if let Err(error) = manager.sigprocmask(other_tid, SIG_UNBLOCK, Some(bit)) {
+            error!("failed to unblock the sibling (error={error:?})");
+            return false;
+        }
+        let interrupted: bool = if restore {
+            !matches!(manager.restore_wait_signal_mask(pid, tid, bit), Ok(false))
+        } else {
+            manager.deliver_pending_default_signal().is_some()
+        };
+        let thread_pending: SigSet = manager
+            .get_running_mut()
+            .running_mut()
+            .thread_state()
+            .pending();
+        if interrupted
+            || manager.get_running().state().signals().pending() != 0
+            || thread_pending != bit
+        {
+            error!(
+                "a deliverable continue was not discarded alone (restore={restore}, \
+                 thread_pending={thread_pending:#x})"
+            );
+            return false;
+        }
+    }
+    true
+}
+
+/// Verifies that an ignored `SIGALRM` stays pending once the alarm expires while every thread
+/// blocks it, whether the alarm expires at a scheduling point or as `alarm()` replaces or cancels
+/// it, and that it is discarded once a thread unblocks it.
+fn test_blocked_ignored_alarm_stays_pending() -> bool {
+    // `None` expires the alarm at a scheduling point. Otherwise, `alarm()` replaces the due alarm
+    // with one of the given seconds, or cancels it for zero.
+    for replacement in [None, Some(5), Some(0)] {
+        let Some(mut manager) = new_user_process_manager() else {
+            return false;
+        };
+        let pid: ProcessIdentifier = manager.get_pid();
+        let tid: ThreadIdentifier = manager.get_tid();
+        let bit: SigSet = signal_bit(SIGALRM);
+        {
+            let signals: &mut SignalControl = manager.get_running_mut().state_mut().signals_mut();
+            signals.set_disposition(SIGALRM, SignalDisposition::Ignore);
+            signals.timers_mut().set_alarm(Some(SystemTime::EPOCH));
+        }
+        if let Err(error) = manager.sigprocmask(tid, SIG_BLOCK, Some(bit)) {
+            error!("failed to block the alarm (error={error:?})");
+            return false;
+        }
+        match replacement {
+            None => ProcessRefMut::Running(manager.get_running_mut())
+                .expire_timers(crate::pm::clock::now()),
+            Some(seconds) => {
+                if let Err(error) = manager.alarm(pid, seconds) {
+                    error!("failed to replace the alarm (seconds={seconds}, error={error:?})");
+                    return false;
+                }
+            },
+        }
+        if !matches!(manager.sigpending(pid, tid), Ok(pending) if pending == bit) {
+            error!("a blocked ignored alarm was not kept pending (replacement={replacement:?})");
+            return false;
+        }
+        if let Err(error) = manager.sigprocmask(tid, SIG_UNBLOCK, Some(bit)) {
+            error!("failed to unblock the alarm (error={error:?})");
+            return false;
+        }
+        if manager.deliver_pending_default_signal().is_some()
+            || manager.get_running().state().signals().pending() != 0
+        {
+            error!("an unblocked ignored alarm was not discarded (replacement={replacement:?})");
+            return false;
+        }
     }
     true
 }
@@ -2600,16 +2709,13 @@ fn stopped_timer_process(
 /// blocked or ignored, in runnable and sleeping processes.
 fn test_timer_signals_apply_job_control() -> bool {
     // SIGCONT continues a stopped process and discards its pending stop signals. As for `kill()`,
-    // it is left pending only if a handler catches it.
+    // it is left pending, whatever its disposition, as every thread blocks it.
     for disposition in [
         caught_disposition(),
         SignalDisposition::Default,
         SignalDisposition::Ignore,
     ] {
-        let expected: SigSet = match disposition {
-            SignalDisposition::Handler(_) => signal_bit(SIGCONT),
-            _ => 0,
-        };
+        let expected: SigSet = signal_bit(SIGCONT);
         let Some(mut manager) = stopped_timer_process(signal_bit(SIGCONT), SIGTSTP, &[SIGCONT])
         else {
             return false;
@@ -2853,6 +2959,55 @@ fn test_thread_timer_wakes_waiter() -> bool {
                 );
                 return false;
             }
+        }
+    }
+    true
+}
+
+/// Verifies that a signal that every thread blocks stays pending once it is generated, even if its
+/// action is to ignore it, and is discarded once a thread unblocks it. An ignored signal that a
+/// thread does not block is still discarded when it is generated.
+fn test_blocked_ignored_signals_stay_pending() -> bool {
+    for (signum, ignored) in [(SIGCHLD, false), (SIGCONT, false), (SIGUSR1, true)] {
+        let Some(mut manager) = new_user_process_manager() else {
+            return false;
+        };
+        let pid: ProcessIdentifier = manager.get_pid();
+        let tid: ThreadIdentifier = manager.get_tid();
+        let bit: SigSet = signal_bit(signum);
+        if ignored {
+            manager
+                .get_running_mut()
+                .state_mut()
+                .signals_mut()
+                .set_disposition(signum, SignalDisposition::Ignore);
+        }
+        if let Err(error) = manager.sigprocmask(tid, SIG_BLOCK, Some(bit)) {
+            error!("failed to block the signal (error={error:?})");
+            return false;
+        }
+        if !matches!(manager.kill(pid, pid, signum), Ok(KillOutcome::Done))
+            || manager.deliver_pending_default_signal().is_some()
+            || !matches!(manager.sigpending(pid, tid), Ok(pending) if pending == bit)
+        {
+            error!("a blocked ignored signal was not kept pending (signum={signum})");
+            return false;
+        }
+        if let Err(error) = manager.sigprocmask(tid, SIG_UNBLOCK, Some(bit)) {
+            error!("failed to unblock the signal (error={error:?})");
+            return false;
+        }
+        if manager.deliver_pending_default_signal().is_some()
+            || manager.get_running().state().signals().pending() != 0
+        {
+            error!("an unblocked ignored signal was not discarded (signum={signum})");
+            return false;
+        }
+        if !matches!(manager.kill(pid, pid, signum), Ok(KillOutcome::Done))
+            || manager.get_running().state().signals().pending() != 0
+        {
+            error!("an ignored signal was kept pending though unblocked (signum={signum})");
+            return false;
         }
     }
     true
@@ -4388,12 +4543,15 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_blocked_default_signals_stay_pending);
     passed &= run_test!(test_pending_default_signal_respects_target_masks);
     passed &= run_test!(test_blocked_job_control_discards_opposite_pending);
+    passed &= run_test!(test_deliverable_continue_keeps_blocked_instance);
+    passed &= run_test!(test_blocked_ignored_alarm_stays_pending);
     passed &= run_test!(test_timer_signals_apply_job_control);
     passed &= run_test!(test_timer_sigcont_precedes_stop_timers);
     passed &= run_test!(test_default_job_control_timers_keep_sleepers);
     passed &= run_test!(test_retained_interruption_does_not_hide_timer_recipient);
     passed &= run_test!(test_with_timers_expires_timers);
     passed &= run_test!(test_thread_timer_wakes_waiter);
+    passed &= run_test!(test_blocked_ignored_signals_stay_pending);
     passed &= run_test!(test_cpu_time_timers_expire_on_cpu_time);
     passed &= run_test!(test_rendezvous_mask_reconciles_pending_defaults);
     passed &= super::signal::test();
