@@ -12,8 +12,8 @@
 //!
 //! A named file is known by its identity (see [`crate::identity`]), a file of the host mounts by the
 //! identifier that hostfsd reports for it as it opens it, and any other file by the device and inode
-//! numbers that `fstat()` reports for it. The table keys its records by file, so that the record
-//! locks of `fcntl()` may join them later.
+//! numbers that `fstat()` reports for it. The record locks of `fcntl()` know their files by the same
+//! keys (see [`crate::record_lock`]).
 
 //==================================================================================================
 // Imports
