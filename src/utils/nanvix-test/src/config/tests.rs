@@ -98,6 +98,7 @@ fn validate_accepts_expected_exit_code() -> Result<()> {
         distinct_output: false,
         time_limit_ms: None,
         expected_error: None,
+        exact_output: false,
     };
     config.validate(0)?;
     Ok(())
@@ -128,6 +129,7 @@ fn validate_accepts_absent_expected_exit_code() -> Result<()> {
         distinct_output: false,
         time_limit_ms: None,
         expected_error: None,
+        exact_output: false,
     };
     config.validate(0)?;
     Ok(())
@@ -226,6 +228,7 @@ fn validate_rejects_both_program_args_and_padding_len() {
         distinct_output: false,
         time_limit_ms: None,
         expected_error: None,
+        exact_output: false,
     };
     let result = config.validate(0);
     assert!(
@@ -259,6 +262,7 @@ fn config_with_build_modes(build_modes: Vec<String>) -> TestCaseConfig {
         distinct_output: false,
         time_limit_ms: None,
         expected_error: None,
+        exact_output: false,
     }
 }
 
@@ -567,6 +571,43 @@ fn validate_rejects_empty_or_misplaced_expected_error() -> Result<()> {
     config.expected_error = Some("error".to_string());
     assert!(config.validate(0).is_err(), "validate() must reject it for other executors");
     Ok(())
+}
+
+#[test]
+fn from_table_parses_exact_output() -> Result<()> {
+    let mut table: Table = build_test_table("http", None);
+    table.insert("program".to_string(), Value::String("./bin/test-program".to_string()));
+    table.insert("expected_output".to_string(), Value::String("hello".to_string()));
+    assert!(!TestCaseConfig::from_table(&table, 0)?.exact_output, "the default is a pattern");
+    table.insert("exact_output".to_string(), Value::Boolean(true));
+    let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
+    assert!(config.exact_output);
+    config.validate(0)?;
+    Ok(())
+}
+
+/// An exact output is the whole gateway stream of an `http` workload that exits by itself: it needs
+/// an expected output, and neither a KILL request nor host endpoints.
+#[test]
+fn validate_rejects_misplaced_exact_output() {
+    let mut config: TestCaseConfig = config_with_signal("http", None);
+    config.exact_output = true;
+    config.expected_output = Some("hello".to_string());
+    assert!(config.validate(0).is_ok(), "validate() must accept an exact expected output");
+    for expected_output in [None, Some(String::new())] {
+        config.expected_output = expected_output;
+        assert!(config.validate(0).is_err(), "validate() must require an expected output");
+    }
+    config.expected_output = Some("hello".to_string());
+    config.kill_signal = Some(15);
+    assert!(config.validate(0).is_err(), "validate() must reject it along with 'kill_signal'");
+    config.kill_signal = None;
+    config.expected_error = Some("error".to_string());
+    assert!(config.validate(0).is_err(), "validate() must reject it along with 'expected_error'");
+    let mut config: TestCaseConfig = config_with_signal("terminal", None);
+    config.exact_output = true;
+    config.expected_output = Some("hello".to_string());
+    assert!(config.validate(0).is_err(), "validate() must reject it for other executors");
 }
 
 #[test]

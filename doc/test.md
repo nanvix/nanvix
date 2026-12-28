@@ -109,6 +109,12 @@ on both. Host filtering happens before listing and sharding, and skipped entries
 Empty lists and unknown host names are errors. Only the Unix signal tests and the KVM-specific
 snapshot-save-exit test are Linux-only; HTTP and terminal tests have no host restrictions.
 
+The `http` executor reads the output of a workload that uses the gateway socket up to the first copy
+of `expected_output`, which tolerates output before and after it. A test that sets
+`exact_output = true` reads the gateway until it closes, as the workload exits, and its whole output
+must be `expected_output`: a copy of the input that the console echoes, for example, fails it. A
+test whose standard streams use host endpoints (`expected_error`) checks its output exactly anyway.
+
 In CI, the Windows test jobs do not get the whole `bin/` directory of the build: they get
 `nanvix-test.exe`, `nanvixd.exe`, `kernel.elf`, `hello-rust-nostd.elf`, and the files and
 directories that `test-standalone.toml` and `test-posix-windows.toml` name as `./bin/<name>`. Name

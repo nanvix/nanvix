@@ -84,6 +84,13 @@ pub struct WorkloadSpec<'a> {
     /// of its own, as it does its stdout payload, which must then be the expected output.
     ///
     expected_error: Option<&'a str>,
+    ///
+    /// # Description
+    ///
+    /// Indicates whether the stdout payload, read until the workload exits, must be exactly the
+    /// expected output, instead of holding it.
+    ///
+    exact_output: bool,
 }
 
 impl<'a> WorkloadSpec<'a> {
@@ -124,6 +131,7 @@ impl<'a> WorkloadSpec<'a> {
             expect_empty_output,
             expected_exit_code,
             expected_error: None,
+            exact_output: false,
         }
     }
 
@@ -155,6 +163,37 @@ impl<'a> WorkloadSpec<'a> {
     /// Returns the optional expected stderr payload, when provided.
     pub const fn expected_error(&self) -> Option<&'a str> {
         self.expected_error
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Sets whether the stdout payload, read until the workload exits, must be exactly the expected
+    /// output.
+    ///
+    /// # Parameters
+    ///
+    /// - `exact_output`: Whether the stdout payload must be exactly the expected output.
+    ///
+    /// # Return Value
+    ///
+    /// Returns the workload specification with the given output check.
+    pub const fn with_exact_output(mut self, exact_output: bool) -> Self {
+        self.exact_output = exact_output;
+        self
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Indicates whether the stdout payload, read until the workload exits, must be exactly the
+    /// expected output.
+    ///
+    /// # Return Value
+    ///
+    /// Returns `true` when the whole stdout payload must be the expected output.
+    pub const fn exact_output(&self) -> bool {
+        self.exact_output
     }
 
     ///
