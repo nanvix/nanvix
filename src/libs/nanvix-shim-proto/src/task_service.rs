@@ -33,14 +33,33 @@ struct Lifecycle {
     /// Whether a task is left: the runtime started to prepare it, and it was not cleaned up yet
     /// (by `Delete`, or by [`NanvixTaskService::terminate`]).
     has_task: bool,
+    /// Identifier of the task that is left, which `State` and `Delete` must name.
+    id: String,
     /// Whether `Shutdown` committed the shim to exiting.
     shutting_down: bool,
+    /// Standard streams of the task, once the runtime prepared it.
+    io: Option<TaskIo>,
+}
+
+/// Standard streams of the task, as `Create` names them, which `State` reports, as containerd
+/// expects.
+#[derive(Clone)]
+struct TaskIo {
+    /// Bundle of the task.
+    bundle: String,
+    stdin: String,
+    stdout: String,
+    stderr: String,
+    /// Whether the task has a terminal (`ctr run -t`).
+    terminal: bool,
 }
 
 pub struct NanvixTaskService {
     runtime: Arc<dyn WorkloadRuntime>,
     /// Lifecycle of the task. `Create`, `Delete`, `Shutdown`, and [`Self::terminate`] hold it until
-    /// they complete, so that they never overlap, as in the runc shim of containerd.
+    /// they complete, so that they never overlap, as in the runc shim of containerd, and `State`
+    /// holds it while it reads the task, so that it reports the status and the standard streams of
+    /// the same task.
     lifecycle: Mutex<Lifecycle>,
     /// Notified when the ttrpc server of the shim should shut down.
     exit: Arc<Notify>,
@@ -88,6 +107,7 @@ impl NanvixTaskService {
         log::info!("stopping the task that is left");
         self.runtime.cleanup().await?;
         lifecycle.has_task = false;
+        lifecycle.io = None;
         Ok(())
     }
 }
@@ -101,10 +121,20 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
     ) -> ttrpc::Result<api::StateResponse> {
         log::info!("[{}] Task.State", req.id);
 
+        // The shim runs no exec process (it rejects `Exec`), which containerd asks about by name.
+        if !req.exec_id.is_empty() {
+            return Err(not_found(format!("no exec process {}", req.exec_id)));
+        }
+        let lifecycle: MutexGuard<'_, Lifecycle> = self.lifecycle.lock().await;
+        // As the runc shim, report only the task that `Create` prepared, under its own identifier.
+        let Some(io) = lifecycle.io.clone().filter(|_| lifecycle.id == req.id) else {
+            return Err(not_found(format!("no task {}", req.id)));
+        };
         let ws = self.runtime.state().await.map_err(ttrpc_err)?;
+        drop(lifecycle);
         let mut resp = api::StateResponse::new();
         resp.id = req.id;
-        resp.bundle = req.exec_id;
+        resp.bundle = io.bundle;
 
         match ws {
             nanvix_shim_core::state::WorkloadState::Created => {
@@ -123,6 +153,10 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
                 resp.exited_at = Some(to_proto_timestamp(exited_at)).into();
             },
         }
+        resp.stdin = io.stdin;
+        resp.stdout = io.stdout;
+        resp.stderr = io.stderr;
+        resp.terminal = io.terminal;
 
         Ok(resp)
     }
@@ -142,6 +176,15 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
             return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
                 ttrpc::Code::FAILED_PRECONDITION,
                 "the shim is shutting down",
+            )));
+        }
+        // The shim serves one task, until `Delete` cleans up after it: another `Create` would
+        // replace its nanvixd, which nothing could stop then, and the streams that `State` reports.
+        if lifecycle.has_task {
+            log::warn!("[{}] Task.Create: the shim already has a task", req.id);
+            return Err(ttrpc::Error::RpcStatus(ttrpc::get_status(
+                ttrpc::Code::ALREADY_EXISTS,
+                "the shim already has a task",
             )));
         }
 
@@ -199,6 +242,7 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
             stdin: std::path::PathBuf::from(&req.stdin),
             stdout: std::path::PathBuf::from(&req.stdout),
             stderr: std::path::PathBuf::from(&req.stderr),
+            terminal: req.terminal,
             rootfs_mounts,
         };
 
@@ -207,6 +251,7 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
         // exit) releases them. So the task counts from now on, and keeps the shim serving until
         // containerd deletes it.
         lifecycle.has_task = true;
+        lifecycle.id = req.id.clone();
         self.runtime
             .prepare(&sandbox_config, &self.terminating)
             .await
@@ -221,6 +266,15 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
                     "the shim is exiting",
                 ))
             })?;
+        // `State` reports the standard streams of a task once the runtime prepared it: a `Create`
+        // that fails leaves those of the task, if any, as they are.
+        lifecycle.io = Some(TaskIo {
+            bundle: req.bundle,
+            stdin: req.stdin,
+            stdout: req.stdout,
+            stderr: req.stderr,
+            terminal: req.terminal,
+        });
 
         let mut resp = api::CreateTaskResponse::new();
         resp.pid = 0; // not started yet
@@ -248,7 +302,15 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
     ) -> ttrpc::Result<api::DeleteResponse> {
         log::info!("[{}] Task.Delete", req.id);
 
+        if !req.exec_id.is_empty() {
+            return Err(not_found(format!("no exec process {}", req.exec_id)));
+        }
         let mut lifecycle: MutexGuard<'_, Lifecycle> = self.lifecycle.lock().await;
+        // Delete only the task that `Create` started, under its identifier, even one whose
+        // preparation failed, which `State` does not report, but `Delete` cleans up after.
+        if !lifecycle.has_task || lifecycle.id != req.id {
+            return Err(not_found(format!("no task {}", req.id)));
+        }
 
         // Report the exit status of the workload, which clients of containerd get back (for
         // example, `ctr task delete` exits with it).
@@ -262,6 +324,7 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
 
         self.runtime.cleanup().await.map_err(ttrpc_err)?;
         lifecycle.has_task = false;
+        lifecycle.io = None;
 
         let mut resp = api::DeleteResponse::new();
         resp.exit_status = exit_status;
@@ -403,6 +466,12 @@ impl containerd_shim_protos::shim_async::Task for NanvixTaskService {
 
 fn ttrpc_err(e: anyhow::Error) -> ttrpc::Error {
     ttrpc::Error::Others(format!("{:#}", e))
+}
+
+/// Fails a request that names a task or an exec process that the shim does not run.
+fn not_found(message: String) -> ttrpc::Error {
+    log::warn!("{message}");
+    ttrpc::Error::RpcStatus(ttrpc::get_status(ttrpc::Code::NOT_FOUND, message))
 }
 
 fn to_proto_timestamp(

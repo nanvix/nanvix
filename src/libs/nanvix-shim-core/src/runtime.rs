@@ -38,6 +38,8 @@ pub struct SandboxConfig {
     pub stdout: PathBuf,
     /// Path to stderr pipe/file.
     pub stderr: PathBuf,
+    /// Whether containerd asks for a terminal for the task (`ctr run -t`).
+    pub terminal: bool,
     /// Rootfs mount instructions from containerd.
     ///
     /// On Linux, this is typically an overlayfs mount combining all OCI image layers. The runtime
