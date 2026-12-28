@@ -4,7 +4,7 @@
 //! Non-blocking pipe read outcome.
 
 /// Outcome of a non-blocking pipe read attempt.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum PipeReadOutcome {
     /// Copied `N` bytes out of the buffer.
     Read(usize),
