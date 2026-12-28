@@ -2,12 +2,15 @@
 // Licensed under the MIT License.
 
 use super::NanvixTaskService;
+use crate::sandbox_service::NanvixSandboxService;
 use chrono::{
     DateTime,
     Utc,
 };
 use containerd_shim_protos::{
     api,
+    sandbox_api,
+    sandbox_async::Sandbox,
     shim_async::Task,
     ttrpc::{
         self,
@@ -25,6 +28,7 @@ use nanvix_shim_core::{
 use std::{
     sync::{
         atomic::{
+            AtomicBool,
             AtomicUsize,
             Ordering,
         },
@@ -184,6 +188,9 @@ struct GatedCleanupRuntime {
     preparing: Notify,
     /// Number of calls to `cleanup()`.
     cleanups: AtomicUsize,
+    /// Whether the next call to `cleanup()` fails, as when the runtime cannot remove the directory
+    /// of the sandbox.
+    failing_cleanup: AtomicBool,
     /// Notified once `cleanup()` is in progress.
     cleaning: Notify,
     /// Notified by the test to let `cleanup()` complete.
@@ -221,6 +228,9 @@ impl WorkloadRuntime for GatedCleanupRuntime {
         self.cleanups.fetch_add(1, Ordering::SeqCst);
         self.cleaning.notify_one();
         self.release.notified().await;
+        if self.failing_cleanup.swap(false, Ordering::SeqCst) {
+            anyhow::bail!("failed to remove the sandbox directory");
+        }
         Ok(())
     }
 
@@ -331,6 +341,93 @@ async fn terminate_cancels_create_in_progress() {
     tokio::time::timeout(Duration::from_secs(1), exit.notified())
         .await
         .expect("a task is left after terminate()");
+}
+
+/// `ShutdownSandbox` stops the task that is left through the lifecycle of the task service, as a
+/// signal does, so that no task is left afterwards, and `Shutdown` lets the shim exit.
+#[tokio::test]
+async fn shutdown_sandbox_stops_the_task_that_is_left() {
+    let runtime: Arc<GatedCleanupRuntime> = Arc::new(GatedCleanupRuntime::default());
+    let exit: Arc<Notify> = Arc::new(Notify::new());
+    let service: Arc<NanvixTaskService> =
+        Arc::new(NanvixTaskService::new(runtime.clone(), exit.clone()));
+    let sandbox: NanvixSandboxService = NanvixSandboxService::new(runtime.clone(), service.clone());
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("failed to create a directory");
+    service
+        .create(&TtrpcContext::default(), create_request(&dir))
+        .await
+        .expect("Create failed");
+
+    // Let the cleanup complete at once.
+    runtime.release.notify_one();
+    sandbox
+        .shutdown_sandbox(&TtrpcContext::default(), sandbox_api::ShutdownSandboxRequest::new())
+        .await
+        .expect("ShutdownSandbox failed");
+    assert_eq!(
+        runtime.cleanups.load(Ordering::SeqCst),
+        1,
+        "ShutdownSandbox did not clean up the task"
+    );
+
+    service
+        .shutdown(&TtrpcContext::default(), api::ShutdownRequest::new())
+        .await
+        .expect("Shutdown failed");
+    tokio::time::timeout(Duration::from_secs(1), exit.notified())
+        .await
+        .expect("a task is left after ShutdownSandbox");
+}
+
+/// A `ShutdownSandbox` whose cleanup fails reports the failure, so that containerd keeps the shim
+/// rather than deleting it, and leaves the task counted, so that `Shutdown` keeps the shim serving
+/// until a later `ShutdownSandbox` cleans up after the task.
+#[tokio::test]
+async fn failed_shutdown_sandbox_reports_the_failure() {
+    let runtime: Arc<GatedCleanupRuntime> = Arc::new(GatedCleanupRuntime {
+        failing_cleanup: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let exit: Arc<Notify> = Arc::new(Notify::new());
+    let service: Arc<NanvixTaskService> =
+        Arc::new(NanvixTaskService::new(runtime.clone(), exit.clone()));
+    let sandbox: NanvixSandboxService = NanvixSandboxService::new(runtime.clone(), service.clone());
+    let dir: tempfile::TempDir = tempfile::tempdir().expect("failed to create a directory");
+    service
+        .create(&TtrpcContext::default(), create_request(&dir))
+        .await
+        .expect("Create failed");
+
+    // Let each cleanup complete at once.
+    runtime.release.notify_one();
+    sandbox
+        .shutdown_sandbox(&TtrpcContext::default(), sandbox_api::ShutdownSandboxRequest::new())
+        .await
+        .expect_err("ShutdownSandbox hid the failed cleanup");
+    service
+        .shutdown(&TtrpcContext::default(), api::ShutdownRequest::new())
+        .await
+        .expect("Shutdown failed");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), exit.notified())
+            .await
+            .is_err(),
+        "Shutdown asked the shim to exit while the task was left"
+    );
+
+    runtime.release.notify_one();
+    sandbox
+        .shutdown_sandbox(&TtrpcContext::default(), sandbox_api::ShutdownSandboxRequest::new())
+        .await
+        .expect("ShutdownSandbox failed");
+    assert_eq!(runtime.cleanups.load(Ordering::SeqCst), 2, "the cleanup was not retried");
+    service
+        .shutdown(&TtrpcContext::default(), api::ShutdownRequest::new())
+        .await
+        .expect("Shutdown failed");
+    tokio::time::timeout(Duration::from_secs(1), exit.notified())
+        .await
+        .expect("a task is left after ShutdownSandbox");
 }
 
 /// Once `terminate()` committed the shim to exiting, `Create` fails before it prepares a task,

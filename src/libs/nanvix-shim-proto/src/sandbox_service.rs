@@ -17,13 +17,20 @@ use containerd_shim_protos::{
 
 use nanvix_shim_core::runtime::WorkloadRuntime;
 
+use crate::task_service::NanvixTaskService;
+
 pub struct NanvixSandboxService {
     runtime: Arc<dyn WorkloadRuntime>,
+    /// Task service of the shim, through whose lifecycle `ShutdownSandbox` stops the task.
+    task_service: Arc<NanvixTaskService>,
 }
 
 impl NanvixSandboxService {
-    pub fn new(runtime: Arc<dyn WorkloadRuntime>) -> Self {
-        Self { runtime }
+    pub fn new(runtime: Arc<dyn WorkloadRuntime>, task_service: Arc<NanvixTaskService>) -> Self {
+        Self {
+            runtime,
+            task_service,
+        }
     }
 }
 
@@ -111,7 +118,14 @@ impl sandbox_async::Sandbox for NanvixSandboxService {
         req: sandbox_api::ShutdownSandboxRequest,
     ) -> ttrpc::Result<sandbox_api::ShutdownSandboxResponse> {
         log::info!("[{}] Sandbox.ShutdownSandbox", req.sandbox_id);
-        let _ = self.runtime.cleanup().await;
+        // Stop the task that is left, if any, as a signal does: under the lifecycle of the task
+        // service, which then no longer counts it, so that `Shutdown` lets the shim exit. If the
+        // cleanup fails, the task stays counted, and the failure goes back to containerd, which
+        // then keeps the shim and may shut the sandbox down again, rather than deleting the shim.
+        if let Err(e) = self.task_service.terminate().await {
+            log::error!("[{}] failed to stop the task: {:#}", req.sandbox_id, e);
+            return Err(ttrpc::Error::Others(format!("failed to stop the task: {e:#}")));
+        }
         Ok(sandbox_api::ShutdownSandboxResponse::new())
     }
 }

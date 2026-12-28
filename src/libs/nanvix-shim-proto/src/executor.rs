@@ -286,12 +286,12 @@ impl ShimExecutor {
         let server = ttrpc::asynchronous::Server::new().add_listener(listener);
 
         // Register Task service.
-        let task_svc: Arc<dyn shim_async::Task + Send + Sync> = task_service;
+        let task_svc: Arc<dyn shim_async::Task + Send + Sync> = task_service.clone();
         let server = server.register_service(shim_async::create_task(task_svc));
 
         // Register Sandbox service.
         let sandbox_svc: Arc<dyn sandbox_async::Sandbox + Send + Sync> =
-            Arc::new(NanvixSandboxService::new(runtime));
+            Arc::new(NanvixSandboxService::new(runtime, task_service));
         let server = server.register_service(sandbox_async::create_sandbox(sandbox_svc));
 
         Ok(server)
