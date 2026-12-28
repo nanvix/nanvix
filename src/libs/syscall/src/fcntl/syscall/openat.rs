@@ -113,6 +113,7 @@ pub fn openat(dirfd: i32, pathname: &str, flags: c_int, mode: mode_t) -> Result<
                             OpenAtResponse::ROUTE_TERMINAL => crate::fdtable::Route::Terminal,
                             OpenAtResponse::ROUTE_CONSOLE => crate::fdtable::Route::Console,
                             OpenAtResponse::ROUTE_SOCKET => crate::fdtable::Route::Socket,
+                            OpenAtResponse::ROUTE_PTY => crate::fdtable::Route::Pty,
                             _ => {
                                 return Err(Error::new(
                                     ErrorCode::InvalidMessage,

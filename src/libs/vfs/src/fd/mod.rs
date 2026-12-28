@@ -70,6 +70,11 @@ use crate::{
         PROCESSES,
         ROOT_CONSOLE_SEEDED,
     },
+    pty::{
+        self,
+        PtyEnd,
+        PtySide,
+    },
     record_lock,
     shm::SharedMemoryStatus,
     state::VfsState,
@@ -581,6 +586,7 @@ pub fn vfs_process_exit(pid: ProcessIdentifier) -> ProcessExitReclaim {
             orphaned_hostfs_fds: Vec::new(),
             orphaned_socket_fds: Vec::new(),
             pipe_closures: Vec::new(),
+            pty_channels: Vec::new(),
         };
     };
     reclaim_detached_slots(state.slots.into_values().collect())
@@ -624,6 +630,7 @@ pub fn vfs_exec_cloexec(pid: ProcessIdentifier) -> ProcessExitReclaim {
                 orphaned_hostfs_fds: Vec::new(),
                 orphaned_socket_fds: Vec::new(),
                 pipe_closures: Vec::new(),
+                pty_channels: Vec::new(),
             };
         };
         // Identify the close-on-exec descriptors first, then remove them. Collecting the numbers up
@@ -639,6 +646,7 @@ pub fn vfs_exec_cloexec(pid: ProcessIdentifier) -> ProcessExitReclaim {
                 orphaned_hostfs_fds: Vec::new(),
                 orphaned_socket_fds: Vec::new(),
                 pipe_closures: Vec::new(),
+                pty_channels: Vec::new(),
             };
         }
         let mut removed: Vec<(c_int, Slot)> = Vec::with_capacity(cloexec_fds.len());
@@ -675,8 +683,8 @@ pub fn vfs_exec_cloexec(pid: ProcessIdentifier) -> ProcessExitReclaim {
 /// # Returns
 ///
 /// The remote descriptors of host-backed descriptions to close on hostfsd, the `networkd`
-/// descriptors of sockets to close on `networkd`, and the pipe ends whose reference count reached
-/// zero.
+/// descriptors of sockets to close on `networkd`, the pipe ends whose reference count reached
+/// zero, and a wait channel of each pseudo-terminal pair that lost an end.
 fn reclaim_detached_slots(removed_slots: Vec<Slot>) -> ProcessExitReclaim {
     let mut removed_ref_counts: BTreeMap<*const Mutex<VfsEntry>, usize> = BTreeMap::new();
     for slot in &removed_slots {
@@ -687,6 +695,7 @@ fn reclaim_detached_slots(removed_slots: Vec<Slot>) -> ProcessExitReclaim {
     let mut orphaned_sockets: Vec<i32> = Vec::new();
     let mut seen_files: BTreeSet<*const Mutex<VfsEntry>> = BTreeSet::new();
     let mut pipe_closures: Vec<PipeClosure> = Vec::new();
+    let mut pty_channels: Vec<u64> = Vec::new();
     for slot in removed_slots {
         let file_id: *const Mutex<VfsEntry> = Arc::as_ptr(&slot.file);
         let removed_refs: usize = *removed_ref_counts.get(&file_id).unwrap_or(&0);
@@ -699,6 +708,8 @@ fn reclaim_detached_slots(removed_slots: Vec<Slot>) -> ProcessExitReclaim {
                 pipe_id: end.pipe_id(),
                 was_write: end.is_write(),
             }),
+            // The callers parked on the pair must observe that it lost an end.
+            VfsFileHandle::Pty(end) => pty_channels.push(end.read_channel()),
             // A console token holds no external resource, so it contributes nothing to reclaim.
             VfsFileHandle::Console(_) => {},
             // A socket token holds the `networkd` descriptor: as the final reference, the endpoint
@@ -714,6 +725,7 @@ fn reclaim_detached_slots(removed_slots: Vec<Slot>) -> ProcessExitReclaim {
         orphaned_hostfs_fds: orphaned,
         orphaned_socket_fds: orphaned_sockets,
         pipe_closures,
+        pty_channels,
     }
 }
 
@@ -1009,44 +1021,74 @@ pub fn vfs_pipe_read(fd: c_int, buf: &mut [u8]) -> Result<PipeReadOutcome, Fat32
     end.read(buf).map_err(|_| Fat32Error::InvalidFd)
 }
 
-/// Non-destructively copies bytes from a pipe read end into `buf`.
+/// Non-destructively copies bytes from a pipe read end, or from a pseudo-terminal, into `buf`.
 ///
 /// # Errors
 ///
-/// Returns [`Fat32Error::InvalidFd`] if `fd` is not a pipe or if it is the write end.
+/// Returns [`Fat32Error::InvalidFd`] if `fd` is neither a pipe nor a pseudo-terminal, or if it is
+/// the write end of a pipe, and the errors of [`PtyEnd::peek()`] on a pseudo-terminal.
 pub fn vfs_pipe_peek(fd: c_int, buf: &mut [u8]) -> Result<PipeReadOutcome, Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let guard = file.lock();
-    let end: &crate::pipe::PipeEnd = guard.handle.pipe_end().ok_or(Fat32Error::InvalidFd)?;
-    end.peek(buf).map_err(|_| Fat32Error::InvalidFd)
+    match &guard.handle {
+        VfsFileHandle::Pipe(end) => end.peek(buf).map_err(|_| Fat32Error::InvalidFd),
+        VfsFileHandle::Pty(end) => end.peek(buf),
+        _ => Err(Fat32Error::InvalidFd),
+    }
 }
 
-/// Removes up to `count` bytes from the front of a pipe read end.
+/// Removes up to `count` bytes from the front of a pipe read end, or of the input that a read of a
+/// pseudo-terminal takes. On the slave of a pseudo-terminal, removing zero bytes removes the
+/// end-of-file that [`vfs_pipe_peek()`] reported, if any, which a `VEOF` on an empty line queued.
 ///
 /// # Errors
 ///
-/// Returns [`Fat32Error::InvalidFd`] if `fd` is not a pipe or if it is the write end.
+/// Returns [`Fat32Error::InvalidFd`] if `fd` is neither a pipe nor a pseudo-terminal open for
+/// reading, or if it is the write end of a pipe.
 pub fn vfs_pipe_consume(fd: c_int, count: usize) -> Result<usize, Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let guard = file.lock();
-    let end: &crate::pipe::PipeEnd = guard.handle.pipe_end().ok_or(Fat32Error::InvalidFd)?;
-    end.consume(count).map_err(|_| Fat32Error::InvalidFd)
+    match &guard.handle {
+        VfsFileHandle::Pipe(end) => end.consume(count).map_err(|_| Fat32Error::InvalidFd),
+        VfsFileHandle::Pty(end) => end.consume(count),
+        _ => Err(Fat32Error::InvalidFd),
+    }
 }
 
-/// Attempts a non-blocking write to a pipe write end, honoring `PIPE_BUF` atomicity.
+/// Attempts a non-blocking write to a pipe write end, honoring `PIPE_BUF` atomicity, or to a
+/// pseudo-terminal, which accepts the bytes that fit.
 ///
 /// On [`PipeWriteOutcome::Wrote(n)`](PipeWriteOutcome::Wrote), `n` bytes became available, so vfsd
 /// must try to revive a suspended reader.
 ///
 /// # Errors
 ///
-/// Returns [`Fat32Error::InvalidFd`] if `fd` is not a pipe or if it is the read end (writing the
-/// read end is rejected, mirroring `EBADF`).
+/// Returns [`Fat32Error::InvalidFd`] if `fd` is neither a pipe nor a pseudo-terminal, or if it is
+/// the read end of a pipe (writing the read end is rejected, mirroring `EBADF`), and the errors of
+/// [`PtyEnd::write()`] on a pseudo-terminal.
 pub fn vfs_pipe_write(fd: c_int, buf: &[u8]) -> Result<PipeWriteOutcome, Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
     let guard = file.lock();
-    let end: &crate::pipe::PipeEnd = guard.handle.pipe_end().ok_or(Fat32Error::InvalidFd)?;
-    end.write(buf).map_err(|_| Fat32Error::InvalidFd)
+    match &guard.handle {
+        VfsFileHandle::Pipe(end) => end.write(buf).map_err(|_| Fat32Error::InvalidFd),
+        VfsFileHandle::Pty(end) => end.write(buf),
+        _ => Err(Fat32Error::InvalidFd),
+    }
+}
+
+/// Returns the wait channels of a pseudo-terminal descriptor, or `None` if `fd` is not one.
+///
+/// The returned tuple is `(read_channel, write_channel)`: the channels of the queue that a read of
+/// the descriptor takes from and of the queue that a write to it adds to (see [`crate::pty`]).
+/// vfsd parks the readers and the writers of the descriptor on them, as it parks those of a pipe on
+/// the identity of the pipe.
+pub fn vfs_pty_channels(fd: c_int) -> Option<(u64, u64)> {
+    let file: OpenFile = entry_arc(fd).ok()?;
+    let guard = file.lock();
+    match &guard.handle {
+        VfsFileHandle::Pty(end) => Some((end.read_channel(), end.write_channel())),
+        _ => None,
+    }
 }
 
 /// Returns the open file status flags for `fd` (as reported by `fcntl(F_GETFL)`).
@@ -1176,6 +1218,7 @@ pub fn vfs_resolve(fd: c_int) -> Option<(VfsRoute, c_int)> {
         ),
         VfsFileHandle::Socket(h) => (VfsRoute::Socket, h.remote_fd()),
         VfsFileHandle::Terminal(_) => (VfsRoute::Terminal, fd),
+        VfsFileHandle::Pty(_) => (VfsRoute::Pty, fd),
         // Every other handle is served by vfsd, addressed by the raw descriptor.
         VfsFileHandle::Fat32(_)
         | VfsFileHandle::Fat32ReadOnly(_)
@@ -1220,6 +1263,7 @@ pub fn vfs_poll(fd: c_int, events: c_short) -> Result<c_short, Fat32Error> {
             },
             VfsFileHandle::Directory(_) => return Ok(events & READ_EVENTS),
             VfsFileHandle::Pipe(end) => return Ok(end.poll(events)),
+            VfsFileHandle::Pty(end) => return Ok(end.poll(events)),
             VfsFileHandle::Socket(_) => return Err(Fat32Error::NotSupported),
         }
     };
@@ -1268,6 +1312,7 @@ pub(crate) fn description_access(entry: &VfsEntry) -> (bool, bool) {
             (readable, !readable)
         },
         VfsFileHandle::Terminal(handle) => (handle.readable(), handle.writable()),
+        VfsFileHandle::Pty(end) => (end.readable(), end.writable()),
         VfsFileHandle::Socket(_) => (true, true),
         VfsFileHandle::Fat32(_)
         | VfsFileHandle::Fat32ReadOnly(_)
@@ -1470,7 +1515,7 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
     if let Some(target) = descriptor_alias(&path) {
         return open_descriptor_alias(target, flags, require_directory);
     }
-    if device == DevicePath::Directory {
+    if matches!(device, DevicePath::Directory | DevicePath::PtsDirectory) {
         if create_new {
             return Err(Fat32Error::AlreadyExists);
         }
@@ -1531,10 +1576,32 @@ fn vfs_open_anchored(path: AnchoredPath, flags: c_int) -> Result<c_int, Fat32Err
             let handle: VfsFileHandle = VfsFileHandle::Null(NullHandle::new(access_mode));
             alloc_fd_with_flags(handle, fd_flags, status_flags)
         },
+        DevicePath::Ptmx | DevicePath::Pts(_) => {
+            if create_new {
+                return Err(Fat32Error::AlreadyExists);
+            }
+            if flags & file_access_mode::O_EXEC != 0 {
+                return Err(Fat32Error::PermissionDenied);
+            }
+            let access_mode: AccessMode = device_access_mode(access_mode)?;
+            // The end is opened once a descriptor is free, so that a full table leaves the pair as
+            // it was: dropping an end of a slave that could not get a descriptor would hang its
+            // master up.
+            let entry = || {
+                let end: PtyEnd = match device {
+                    DevicePath::Pts(index) => pty::open_slave(index, access_mode)?,
+                    _ => pty::open_master(access_mode)?,
+                };
+                Ok(VfsEntry::new(VfsFileHandle::Pty(end), None, status_flags))
+            };
+            alloc_fd_for(Fat32Error::TooManyOpenFiles, entry, fd_flags)
+        },
         DevicePath::Missing if create_requested => Err(Fat32Error::PermissionDenied),
         DevicePath::Missing => Err(Fat32Error::NotFound),
-        // `/dev` is a directory, and descriptor aliases are opened above.
-        DevicePath::Directory | DevicePath::Alias(_) => Err(Fat32Error::NotAFile),
+        // `/dev` and `/dev/pts` are directories, and descriptor aliases are opened above.
+        DevicePath::Directory | DevicePath::PtsDirectory | DevicePath::Alias(_) => {
+            Err(Fat32Error::NotAFile)
+        },
     }
 }
 
@@ -2076,6 +2143,12 @@ pub fn vfs_fstat(fd: c_int, buf: &mut ::sysapi::sys_stat::stat) -> Result<(), Fa
             TerminalDevice::Tty => *buf = devfs::tty_posix_stat(),
             TerminalDevice::Console => *buf = devfs::console_posix_stat(),
         },
+        VfsFileHandle::Pty(end) => {
+            *buf = devfs::posix_stat(match end.side() {
+                PtySide::Master => DevicePath::Ptmx,
+                PtySide::Slave => DevicePath::Pts(end.index()),
+            })?;
+        },
         VfsFileHandle::Socket(handle) => {
             populate_socket_stat_fields(buf, handle.socket_id(), handle.created());
         },
@@ -2553,7 +2626,9 @@ pub fn vfs_ftruncate(fd: c_int, length: off_t) -> Result<(), Fat32Error> {
             }
         },
         VfsFileHandle::Fat32ReadOnly(_) | VfsFileHandle::DirectRead(_) => Err(Fat32Error::ReadOnly),
-        VfsFileHandle::Null(_) | VfsFileHandle::Terminal(_) => Err(Fat32Error::InvalidArgument),
+        VfsFileHandle::Null(_) | VfsFileHandle::Terminal(_) | VfsFileHandle::Pty(_) => {
+            Err(Fat32Error::InvalidArgument)
+        },
         // vfsd resizes a shared-memory object through its memory object (see `crate::shm`).
         VfsFileHandle::Directory(_)
         | VfsFileHandle::HostFs(_)
@@ -2638,6 +2713,7 @@ pub fn vfs_fallocate(fd: c_int, offset: off_t, len: off_t) -> Result<(), Fat32Er
         | VfsFileHandle::Pipe(_)
         | VfsFileHandle::Console(_)
         | VfsFileHandle::Terminal(_)
+        | VfsFileHandle::Pty(_)
         | VfsFileHandle::Socket(_)
         | VfsFileHandle::SharedMemory(_) => Err(Fat32Error::NotSupported),
     }
@@ -2653,7 +2729,9 @@ pub fn vfs_fsync(fd: c_int) -> Result<(), Fat32Error> {
     entry.require_data_access()?;
     match &mut entry.handle {
         VfsFileHandle::Fat32(file) => file.flush(),
-        VfsFileHandle::Null(_) | VfsFileHandle::Terminal(_) => Err(Fat32Error::InvalidArgument),
+        VfsFileHandle::Null(_) | VfsFileHandle::Terminal(_) | VfsFileHandle::Pty(_) => {
+            Err(Fat32Error::InvalidArgument)
+        },
         VfsFileHandle::Fat32ReadOnly(_)
         | VfsFileHandle::DirectRead(_)
         | VfsFileHandle::Directory(_)
@@ -2672,18 +2750,7 @@ pub fn vfs_fsync(fd: c_int) -> Result<(), Fat32Error> {
 /// locks. A descriptor with no slot yields [`TtyError::BadFd`]; a non-terminal descriptor yields
 /// [`TtyError::NotTty`].
 fn terminal_handle(fd: c_int) -> Result<TerminalState, TtyError> {
-    let file: OpenFile = {
-        let procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
-            PROCESSES.lock();
-        procs
-            .get(&current_pid())
-            .ok_or(TtyError::BadFd)?
-            .slots
-            .get(&fd)
-            .ok_or(TtyError::BadFd)?
-            .file
-            .clone()
-    };
+    let file: OpenFile = terminal_file(fd)?;
     let guard = file.lock();
     match &guard.handle {
         VfsFileHandle::Console(handle) => {
@@ -2705,6 +2772,56 @@ fn terminal_handle(fd: c_int) -> Result<TerminalState, TtyError> {
     }
 }
 
+/// Returns the open file description of `fd` in the current process, for a terminal-control
+/// request, or [`TtyError::BadFd`] if `fd` has no slot.
+fn terminal_file(fd: c_int) -> Result<OpenFile, TtyError> {
+    let procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> = PROCESSES.lock();
+    let file: OpenFile = procs
+        .get(&current_pid())
+        .ok_or(TtyError::BadFd)?
+        .slots
+        .get(&fd)
+        .ok_or(TtyError::BadFd)?
+        .file
+        .clone();
+    Ok(file)
+}
+
+/// Calls `operation` on the line discipline that the terminal-control requests of `fd` reach, and
+/// returns what it returns: that of the console for a console or named terminal descriptor, and
+/// that of the slave for either end of a pseudo-terminal pair.
+///
+/// The shared console discipline is locked once the per-entry lock is released, as in
+/// [`terminal_handle()`].
+fn with_line_discipline<R>(
+    fd: c_int,
+    operation: impl FnOnce(&mut LineDiscipline) -> R,
+) -> Result<R, TtyError> {
+    let file: OpenFile = terminal_file(fd)?;
+    let terminal: Arc<Mutex<LineDiscipline>> = {
+        let guard = file.lock();
+        match &guard.handle {
+            VfsFileHandle::Pty(end) => return Ok(end.with_discipline(operation)),
+            VfsFileHandle::Console(handle) => handle.terminal().clone(),
+            VfsFileHandle::Terminal(handle) => handle.terminal().clone(),
+            _ => return Err(TtyError::NotTty),
+        }
+    };
+    let result: R = operation(&mut terminal.lock());
+    Ok(result)
+}
+
+/// Calls `operation` on the pseudo-terminal master of `fd`, and returns what it returns, or
+/// [`TtyError::NotTty`] if `fd` is not a pseudo-terminal master.
+fn with_pty_master<R>(fd: c_int, operation: impl FnOnce(&PtyEnd) -> R) -> Result<R, TtyError> {
+    let file: OpenFile = terminal_file(fd)?;
+    let guard = file.lock();
+    match &guard.handle {
+        VfsFileHandle::Pty(end) if end.side() == PtySide::Master => Ok(operation(end)),
+        _ => Err(TtyError::NotTty),
+    }
+}
+
 /// Returns the console stream represented by descriptor `fd`.
 pub fn vfs_console_stream(fd: c_int) -> Result<ConsoleStream, TtyError> {
     terminal_handle(fd).and_then(|state| state.stream.ok_or(TtyError::NotTty))
@@ -2719,35 +2836,56 @@ fn console_terminal(fd: c_int) -> Result<Arc<Mutex<LineDiscipline>>, TtyError> {
     terminal_handle(fd).map(|state| state.terminal)
 }
 
-/// Reads the terminal attributes of the console descriptor `fd` (`TCGETS`/`tcgetattr`).
+/// Reads the terminal attributes of the terminal descriptor `fd` (`TCGETS`/`tcgetattr`).
+///
+/// Both ends of a pseudo-terminal pair report those of the slave.
 pub fn vfs_tty_get_termios(fd: c_int) -> Result<Termios, TtyError> {
-    let terminal: Arc<Mutex<LineDiscipline>> = console_terminal(fd)?;
-    let termios: Termios = terminal.lock().termios;
-    Ok(termios)
+    with_line_discipline(fd, |terminal| terminal.termios)
 }
 
-/// Replaces the terminal attributes of the console descriptor `fd` (`TCSETS`/`tcsetattr`).
+/// Replaces the terminal attributes of the terminal descriptor `fd` (`TCSETS`/`tcsetattr`).
 ///
 /// The new attributes are stored on the shared terminal object, so the change is observed by every
-/// console descriptor that references it, including descriptors in forked children.
+/// descriptor that references it, including descriptors in forked children. Both ends of a
+/// pseudo-terminal pair replace those of the slave.
 pub fn vfs_tty_set_termios(fd: c_int, termios: Termios) -> Result<(), TtyError> {
-    let terminal: Arc<Mutex<LineDiscipline>> = console_terminal(fd)?;
-    terminal.lock().set_termios(termios);
-    Ok(())
+    with_line_discipline(fd, |terminal| terminal.set_termios(termios))
 }
 
-/// Reads the window size of the console descriptor `fd` (`TIOCGWINSZ`).
+/// Reads the window size of the terminal descriptor `fd` (`TIOCGWINSZ`).
+///
+/// Both ends of a pseudo-terminal pair report that of the slave.
 pub fn vfs_tty_get_winsize(fd: c_int) -> Result<Winsize, TtyError> {
-    let terminal: Arc<Mutex<LineDiscipline>> = console_terminal(fd)?;
-    let winsize: Winsize = terminal.lock().winsize;
-    Ok(winsize)
+    with_line_discipline(fd, |terminal| terminal.winsize)
 }
 
-/// Replaces the window size of the console descriptor `fd` (`TIOCSWINSZ`).
+/// Replaces the window size of the terminal descriptor `fd` (`TIOCSWINSZ`).
+///
+/// Both ends of a pseudo-terminal pair replace that of the slave.
 pub fn vfs_tty_set_winsize(fd: c_int, winsize: Winsize) -> Result<(), TtyError> {
-    let terminal: Arc<Mutex<LineDiscipline>> = console_terminal(fd)?;
-    terminal.lock().winsize = winsize;
-    Ok(())
+    with_line_discipline(fd, |terminal| terminal.winsize = winsize)
+}
+
+/// Returns the index of the pseudo-terminal pair of the master `fd`, which names its slave
+/// `/dev/pts/<index>` (`TIOCGPTN`).
+///
+/// # Errors
+///
+/// Returns [`TtyError::BadFd`] if `fd` has no slot, and [`TtyError::NotTty`] if it is not a
+/// pseudo-terminal master.
+pub fn vfs_pty_index(fd: c_int) -> Result<u32, TtyError> {
+    with_pty_master(fd, PtyEnd::index)
+}
+
+/// Locks (`true`) or unlocks (`false`) the slave of the pseudo-terminal pair of the master `fd`
+/// against opening (`TIOCSPTLCK`).
+///
+/// # Errors
+///
+/// Returns [`TtyError::BadFd`] if `fd` has no slot, and [`TtyError::NotTty`] if it is not a
+/// pseudo-terminal master.
+pub fn vfs_pty_set_locked(fd: c_int, locked: bool) -> Result<(), TtyError> {
+    with_pty_master(fd, |end| end.set_locked(locked))
 }
 
 /// Feeds raw input bytes into the console line discipline and returns bytes to echo.

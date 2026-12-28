@@ -238,6 +238,34 @@ fn unnamed_files_are_known_by_device_and_inode() {
     PROCESSES.lock().remove(&pid);
 }
 
+/// Tests that the directories of devfs are distinct files, known by the inodes that `fstat()`
+/// reports, so that a lock of `/dev` does not lock `/dev/pts`.
+#[test]
+fn devfs_directories_are_distinct_files() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x4569);
+    set_current_process(pid);
+    let dev: c_int = vfs_open("/dev", O_RDONLY).expect("open /dev");
+    let pts: c_int = vfs_open("/dev/pts", O_RDONLY).expect("open /dev/pts");
+    let pts_again: c_int = vfs_open("/dev//pts/.", O_RDONLY).expect("open /dev/pts again");
+
+    assert_ne!(key(dev), key(pts), "/dev and /dev/pts should be two files");
+    assert_eq!(key(pts), key(pts_again), "/dev/pts should be one file");
+    let mut table: FileLockTable = FileLockTable::new();
+    let dev_target: LockTarget = lock_target(dev).expect("lock target");
+    let pts_target: LockTarget = lock_target(pts).expect("lock target");
+    assert_eq!(lock(&mut table, dev_target, LockKind::Exclusive, None), Ok(true));
+    let pts_lock: Result<bool, ErrorCode> = lock(&mut table, pts_target, LockKind::Exclusive, None);
+    assert_eq!(pts_lock, Ok(true), "a lock of /dev should not hold up a lock of /dev/pts");
+    table.unlock(dev_target);
+    table.unlock(pts_target);
+    for fd in [dev, pts, pts_again] {
+        vfs_close(fd).expect("close descriptor");
+    }
+    PROCESSES.lock().remove(&pid);
+}
+
 /// Tests that the files of the host mounts are known by the identifiers that hostfsd reports for
 /// them, whatever names opened them, and that a host file that hostfsd could not identify has no
 /// key.

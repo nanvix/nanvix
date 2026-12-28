@@ -85,6 +85,9 @@ pub mod poll;
 /// Posix threads.
 pub mod pthread;
 
+/// Pseudo-terminal devices.
+pub mod pty;
+
 /// Password structure.
 pub mod pwd;
 

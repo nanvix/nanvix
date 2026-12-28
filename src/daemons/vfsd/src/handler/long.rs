@@ -177,6 +177,9 @@ pub(crate) fn handle_openat(
                 Some((::vfs::fd::VfsRoute::Terminal, backend_fd)) => {
                     (OpenAtResponse::ROUTE_TERMINAL, backend_fd)
                 },
+                Some((::vfs::fd::VfsRoute::Pty, backend_fd)) => {
+                    (OpenAtResponse::ROUTE_PTY, backend_fd)
+                },
                 Some((::vfs::fd::VfsRoute::Socket, backend_fd)) => {
                     (OpenAtResponse::ROUTE_SOCKET, backend_fd)
                 },

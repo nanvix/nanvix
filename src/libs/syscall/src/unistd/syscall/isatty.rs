@@ -41,7 +41,9 @@ pub fn isatty(fd: RawFileDescriptor) -> Result<bool, Error> {
         Route,
     };
     match resolve_result(fd)? {
-        Some(resolution) if matches!(resolution.route, Route::Console | Route::Terminal) => {
+        Some(resolution)
+            if matches!(resolution.route, Route::Console | Route::Terminal | Route::Pty) =>
+        {
             Ok(true)
         },
         Some(_) => {

@@ -105,7 +105,7 @@ pub unsafe fn pwrite_raw(
             // VFS-backed descriptors fall through to the vfsd write path below.
             Some(res) if res.route == Route::Vfs => res.backend_fd,
             // The console (stdin/stdout/stderr) is not seekable.
-            Some(res) if matches!(res.route, Route::Console | Route::Terminal) => {
+            Some(res) if matches!(res.route, Route::Console | Route::Terminal | Route::Pty) => {
                 ::syslog::warn!(
                     "pwrite(): illegal seek on stdio (fd={fd:?}, buffer={buffer:?}, len={len}, \
                      offset={offset})",

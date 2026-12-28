@@ -14,6 +14,8 @@ pub(crate) enum Route {
     Console,
     /// A terminal device whose I/O is served by vfsd.
     Terminal,
+    /// The master or the slave of a pseudo-terminal pair, whose I/O vfsd serves as that of a pipe.
+    Pty,
     /// A `vfsd`-managed object: regular file, directory, host file, or pipe end.
     Vfs,
     /// A `networkd`-managed socket.

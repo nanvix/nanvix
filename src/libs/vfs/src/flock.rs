@@ -25,23 +25,31 @@ use crate::{
         TerminalDevice,
         VfsFileHandle,
     },
+    devfs::{
+        self,
+        DevicePath,
+    },
     fd::entry_arc,
     identifiers::{
+        pts_inode,
         ConsoleInodeId,
         DevFsInodeId,
         FilesystemDeviceId,
     },
     parking,
+    path::AnchoredPath,
     process::{
         OpenFile,
         VfsEntry,
     },
+    pty::PtySide,
 };
 use ::alloc::{
     collections::{
         BTreeMap,
         VecDeque,
     },
+    string::String,
     vec::Vec,
 };
 use ::core::{
@@ -63,6 +71,7 @@ use ::sys::{
     },
 };
 use ::sysapi::{
+    fcntl::atflags::AT_FDCWD,
     ffi::c_int,
     sys_types::{
         dev_t,
@@ -578,8 +587,18 @@ pub(crate) fn file_key(entry: &VfsEntry) -> Result<FileKey, Fat32Error> {
             };
             (FilesystemDeviceId::DevFs, inode.into())
         },
-        // Every directory but that of devfs is a named file.
-        VfsFileHandle::Directory(_) => (FilesystemDeviceId::DevFs, DevFsInodeId::Directory.into()),
+        VfsFileHandle::Pty(end) => match end.side() {
+            PtySide::Master => (FilesystemDeviceId::DevFs, DevFsInodeId::Ptmx.into()),
+            PtySide::Slave => (FilesystemDeviceId::DevFs, pts_inode(end.index())),
+        },
+        // Every directory but those of devfs is a named file, so this one is `/dev` or `/dev/pts`,
+        // known by the inode that `fstat()` reports for it.
+        VfsFileHandle::Directory(directory) => {
+            let path: AnchoredPath = AnchoredPath::new(AT_FDCWD, String::from(directory.path()))?;
+            let device: DevicePath =
+                devfs::resolve_anchored(path)?.ok_or(Fat32Error::NotSupported)?;
+            (FilesystemDeviceId::DevFs, devfs::posix_stat(device)?.st_ino)
+        },
         VfsFileHandle::HostFs(handle) => {
             return handle
                 .id()

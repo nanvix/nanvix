@@ -455,7 +455,7 @@ pub unsafe fn write_raw(
             }
         },
         // VFS-backed descriptors go to vfsd.
-        Some(res) if matches!(res.route, Route::Vfs | Route::Terminal) => unsafe {
+        Some(res) if matches!(res.route, Route::Vfs | Route::Terminal | Route::Pty) => unsafe {
             write_ipc(
                 res.backend_fd,
                 buffer,

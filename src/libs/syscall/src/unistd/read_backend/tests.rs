@@ -17,6 +17,13 @@ fn other_vfs_reads_use_vfs_backend() {
     assert!(matches!(ReadBackend::try_from(Route::Vfs), Ok(ReadBackend::Vfs)));
 }
 
+/// A pseudo-terminal read parks on a wait channel of vfsd's pipe table, so a signal cancels it as a
+/// pipe operation rather than as a console read.
+#[test]
+fn pseudo_terminal_reads_use_vfs_backend() {
+    assert!(matches!(ReadBackend::try_from(Route::Pty), Ok(ReadBackend::Vfs)));
+}
+
 #[test]
 fn sockets_are_not_read_backends() {
     assert!(matches!(

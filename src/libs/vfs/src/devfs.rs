@@ -13,15 +13,20 @@ use crate::{
         Stat,
     },
     identifiers::{
+        pts_inode,
         DevFsCharacterDeviceId,
         DevFsInodeId,
         FilesystemDeviceId,
     },
     mount::normalize_anchored,
     path::AnchoredPath,
+    pty,
 };
 use ::alloc::{
-    string::String,
+    string::{
+        String,
+        ToString,
+    },
     vec::Vec,
 };
 use ::fat32::{
@@ -34,13 +39,22 @@ use ::sys::pm::{
 };
 use ::sysapi::{
     ffi::c_int,
+    pty::{
+        pts_device,
+        PTMX_DEVICE,
+        PTMX_PATH,
+        PTS_DEVICES,
+        PTS_PATH,
+    },
     sys_stat::{
         file_mode,
         file_type,
         stat as PosixStat,
     },
     sys_types::{
+        dev_t,
         gid_t,
+        ino_t,
         uid_t,
     },
     time::timespec,
@@ -83,6 +97,18 @@ const CONSOLE_NAME: &str = "console";
 /// Absolute path of the console device.
 const CONSOLE_PATH: &str = "/dev/console";
 
+/// Name of the pseudo-terminal multiplexer.
+const PTMX_NAME: &str = "ptmx";
+
+/// Name of the directory of the pseudo-terminal slaves.
+const PTS_NAME: &str = "pts";
+
+/// Absolute prefix for the pseudo-terminal slaves.
+const PTS_PREFIX: &str = "/dev/pts/";
+
+// The index of every pseudo-terminal pair fits in the minor number of the device of its slave.
+const _: () = assert!(pty::PTY_MAX <= PTS_DEVICES);
+
 /// Name of the standard-input alias.
 const STDIN_NAME: &str = "stdin";
 /// Absolute path of the standard-input alias.
@@ -106,9 +132,9 @@ const STDERR_PATH: &str = "/dev/stderr";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct DeviceMetadata {
     /// Stable inode identifier.
-    inode: DevFsInodeId,
+    inode: ino_t,
     /// Device identifier for a character-special entry.
-    special_device: Option<DevFsCharacterDeviceId>,
+    special_device: Option<dev_t>,
     /// Whether this entry is a directory.
     is_directory: bool,
 }
@@ -128,6 +154,12 @@ pub(crate) enum DevicePath {
     Tty,
     /// The system console.
     Console,
+    /// The pseudo-terminal multiplexer, whose every open allocates a pair.
+    Ptmx,
+    /// The directory of the pseudo-terminal slaves.
+    PtsDirectory,
+    /// The slave of the pseudo-terminal pair whose index it holds.
+    Pts(u32),
     /// An alias for one of the calling process's standard descriptors.
     Alias(DescriptorAlias),
     /// An unknown entry below `/dev`.
@@ -177,30 +209,45 @@ impl DevicePath {
     fn metadata(self) -> Option<DeviceMetadata> {
         match self {
             DevicePath::Directory => Some(DeviceMetadata {
-                inode: DevFsInodeId::Directory,
+                inode: DevFsInodeId::Directory.into(),
                 special_device: None,
                 is_directory: true,
             }),
             DevicePath::Null => Some(DeviceMetadata {
-                inode: DevFsInodeId::Null,
-                special_device: Some(DevFsCharacterDeviceId::Null),
+                inode: DevFsInodeId::Null.into(),
+                special_device: Some(DevFsCharacterDeviceId::Null.into()),
                 is_directory: false,
             }),
             DevicePath::Tty => Some(DeviceMetadata {
-                inode: DevFsInodeId::Tty,
-                special_device: Some(DevFsCharacterDeviceId::Tty),
+                inode: DevFsInodeId::Tty.into(),
+                special_device: Some(DevFsCharacterDeviceId::Tty.into()),
                 is_directory: false,
             }),
             DevicePath::Console => Some(DeviceMetadata {
-                inode: DevFsInodeId::Console,
-                special_device: Some(DevFsCharacterDeviceId::Console),
+                inode: DevFsInodeId::Console.into(),
+                special_device: Some(DevFsCharacterDeviceId::Console.into()),
+                is_directory: false,
+            }),
+            DevicePath::Ptmx => Some(DeviceMetadata {
+                inode: DevFsInodeId::Ptmx.into(),
+                special_device: Some(PTMX_DEVICE),
+                is_directory: false,
+            }),
+            DevicePath::PtsDirectory => Some(DeviceMetadata {
+                inode: DevFsInodeId::PtsDirectory.into(),
+                special_device: None,
+                is_directory: true,
+            }),
+            DevicePath::Pts(index) => Some(DeviceMetadata {
+                inode: pts_inode(index),
+                special_device: Some(pts_device(index)),
                 is_directory: false,
             }),
             // Callers that know the calling process report the named descriptor's metadata
             // instead; this neutral fallback only lets path-based checks treat the alias as an
             // existing non-directory entry.
             DevicePath::Alias(alias) => Some(DeviceMetadata {
-                inode: alias.inode(),
+                inode: alias.inode().into(),
                 special_device: None,
                 is_directory: false,
             }),
@@ -287,7 +334,7 @@ fn build_posix_stat(metadata: DeviceMetadata) -> PosixStat {
     };
     PosixStat {
         st_dev: FilesystemDeviceId::DevFs.into(),
-        st_ino: metadata.inode.into(),
+        st_ino: metadata.inode,
         st_mode: if metadata.is_directory {
             file_type::S_IFDIR | file_mode::S_IRWXU
         } else {
@@ -296,7 +343,7 @@ fn build_posix_stat(metadata: DeviceMetadata) -> PosixStat {
         st_nlink: if metadata.is_directory { 2 } else { 1 },
         st_uid: UserIdentifier::ROOT.as_usize() as uid_t,
         st_gid: GroupIdentifier::ROOT.as_usize() as gid_t,
-        st_rdev: metadata.special_device.map_or(0, Into::into),
+        st_rdev: metadata.special_device.unwrap_or(0),
         st_size: 0,
         st_blksize: STAT_BLOCK_SIZE,
         st_blocks: 0,
@@ -321,13 +368,22 @@ pub(crate) fn read_dir(path: DevicePath) -> Result<Vec<DirEntry>, Fat32Error> {
                 String::from(CONSOLE_NAME),
                 DevFsInodeId::Console.into(),
             ),
+            DirEntry::new_character_device(String::from(PTMX_NAME), DevFsInodeId::Ptmx.into()),
+            DirEntry::new(String::from(PTS_NAME), DevFsInodeId::PtsDirectory.into(), true, 0),
             DirEntry::new_descriptor_alias(String::from(STDIN_NAME), DevFsInodeId::Stdin.into()),
             DirEntry::new_descriptor_alias(String::from(STDOUT_NAME), DevFsInodeId::Stdout.into()),
             DirEntry::new_descriptor_alias(String::from(STDERR_NAME), DevFsInodeId::Stderr.into()),
         ]),
-        DevicePath::Null | DevicePath::Tty | DevicePath::Console | DevicePath::Alias(_) => {
-            Err(Fat32Error::NotADirectory)
-        },
+        DevicePath::PtsDirectory => Ok(pty::slave_indices()
+            .into_iter()
+            .map(|index| DirEntry::new_character_device(index.to_string(), pts_inode(index)))
+            .collect()),
+        DevicePath::Null
+        | DevicePath::Tty
+        | DevicePath::Console
+        | DevicePath::Ptmx
+        | DevicePath::Pts(_)
+        | DevicePath::Alias(_) => Err(Fat32Error::NotADirectory),
         DevicePath::Missing => Err(Fat32Error::NotFound),
     }
 }
@@ -342,13 +398,8 @@ fn resolve_absolute(path: &str) -> Result<Option<DevicePath>, Fat32Error> {
 fn validate_components(path: &str) -> Result<(), Fat32Error> {
     let mut components: Vec<&str> = Vec::new();
     for component in path.split('/').filter(|component| !component.is_empty()) {
-        if components.len() >= 2 && components[0] == DIRECTORY_NAME {
-            return match components[1] {
-                NULL_NAME | TTY_NAME | CONSOLE_NAME | STDIN_NAME | STDOUT_NAME | STDERR_NAME => {
-                    Err(Fat32Error::NotADirectory)
-                },
-                _ => Err(Fat32Error::NotFound),
-            };
+        if let Some(error) = traversal_error(&components) {
+            return Err(error);
         }
         match component {
             "." => {},
@@ -361,6 +412,36 @@ fn validate_components(path: &str) -> Result<(), Fat32Error> {
     Ok(())
 }
 
+/// Returns the error of a traversal through the namespace entry that `components` name, or `None`
+/// if the traversal is valid: the entry is a directory, or lies outside the namespace.
+fn traversal_error(components: &[&str]) -> Option<Fat32Error> {
+    match components {
+        [DIRECTORY_NAME, PTS_NAME] => None,
+        [DIRECTORY_NAME, PTS_NAME, name] => match pts_index(name) {
+            Some(index) if pty::slave_exists(index) => Some(Fat32Error::NotADirectory),
+            _ => Some(Fat32Error::NotFound),
+        },
+        [DIRECTORY_NAME, name] => Some(match *name {
+            NULL_NAME | TTY_NAME | CONSOLE_NAME | PTMX_NAME | STDIN_NAME | STDOUT_NAME
+            | STDERR_NAME => Fat32Error::NotADirectory,
+            _ => Fat32Error::NotFound,
+        }),
+        _ => None,
+    }
+}
+
+/// Returns the index that the name of an entry of `/dev/pts` spells, or `None` if the name is not
+/// the decimal spelling of an index, without leading zeros.
+fn pts_index(name: &str) -> Option<u32> {
+    if name.is_empty() || (name.len() > 1 && name.starts_with('0')) {
+        return None;
+    }
+    if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    name.parse().ok()
+}
+
 /// Classifies a normalized, absolute path.
 fn resolve_normalized(path: &str) -> Option<DevicePath> {
     match path {
@@ -368,9 +449,15 @@ fn resolve_normalized(path: &str) -> Option<DevicePath> {
         NULL_PATH => Some(DevicePath::Null),
         TTY_PATH => Some(DevicePath::Tty),
         CONSOLE_PATH => Some(DevicePath::Console),
+        PTMX_PATH => Some(DevicePath::Ptmx),
+        PTS_PATH => Some(DevicePath::PtsDirectory),
         STDIN_PATH => Some(DevicePath::Alias(DescriptorAlias::Stdin)),
         STDOUT_PATH => Some(DevicePath::Alias(DescriptorAlias::Stdout)),
         STDERR_PATH => Some(DevicePath::Alias(DescriptorAlias::Stderr)),
+        path if path.starts_with(PTS_PREFIX) => match pts_index(&path[PTS_PREFIX.len()..]) {
+            Some(index) if pty::slave_exists(index) => Some(DevicePath::Pts(index)),
+            _ => Some(DevicePath::Missing),
+        },
         path if path.starts_with(DIRECTORY_PREFIX) => Some(DevicePath::Missing),
         _ => None,
     }

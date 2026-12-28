@@ -266,6 +266,8 @@ impl OpenAtResponse {
     pub const ROUTE_CONSOLE: u32 = 2;
     /// Wire value for a socket descriptor served by `networkd`.
     pub const ROUTE_SOCKET: u32 = 3;
+    /// Wire value for a pseudo-terminal descriptor served by vfsd.
+    pub const ROUTE_PTY: u32 = 4;
 
     pub const PADDING_SIZE: usize = SystemCallMessage::PAYLOAD_SIZE
         - mem::size_of::<i32>()
