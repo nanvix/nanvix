@@ -106,7 +106,7 @@ pub(crate) fn handle_close_with_hostfs(
     let source_pid: ProcessIdentifier = response_context.source_pid();
     let source: ThreadIdentifier = response_context.source_tid();
     let req: CloseRequest = CloseRequest::from_bytes(msg.payload);
-    let fd: i32 = req.fd;
+    let (fd, flags): (i32, u32) = (req.fd, req.flags);
 
     // Pipe close: if this drops the last reference to an end, fire the matching wakeup so any
     // suspended counterparts observe EOF (write end gone) or `EPIPE` (read end gone).
@@ -173,7 +173,7 @@ pub(crate) fn handle_close_with_hostfs(
             return Some(build_error(source, ErrorCode::IoErr));
         }
         // Release the local FD only after both the pending insert and IKC send succeed.
-        if let Err(e) = ::vfs::fd::vfs_close(fd) {
+        if let Err(e) = super::short::close_descriptor(fd, flags) {
             ::syslog::warn!("hostfs close: local vfs_close failed (fd={}, error={:?})", fd, e);
         }
         return None;

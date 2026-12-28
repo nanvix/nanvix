@@ -56,9 +56,10 @@ pub fn close(fd: i32) -> Result<(), Error> {
     close_with(fd, Closer::Program)
 }
 
-/// Closes the descriptor `fd`, as [`close()`] does, but without ending the asynchronous I/O requests
-/// on its number. The C library closes with it the duplicates of the descriptors of requests, which
-/// no request names.
+/// Closes the descriptor `fd`, which the C library holds for its own use, as [`close()`] does, but
+/// without ending the asynchronous I/O requests on its number, which no request names, nor giving up
+/// the record locks of the process on its file, as the program closes no descriptor of the file.
+/// The C library closes with it the duplicates of the descriptors of requests.
 pub(crate) fn close_internal(fd: i32) -> Result<(), Error> {
     close_with(fd, Closer::Library)
 }
@@ -81,9 +82,15 @@ fn close_with(fd: i32, closer: Closer) -> Result<(), Error> {
             if closer != Closer::Library {
                 crate::aio::end_requests(fd, closer == Closer::CancellableProgram)?;
             }
+            let flags: u32 = if closer == Closer::Library {
+                CloseRequest::KEEP_RECORD_LOCKS
+            } else {
+                0
+            };
             let target: CloseTarget = close_target(fd, res);
             close_ipc(
                 target.fd,
+                flags,
                 target.destination,
                 target.message_type,
                 target.tolerate_missing_backend,
@@ -103,7 +110,8 @@ fn close_with(fd: i32, closer: Closer) -> Result<(), Error> {
     }
     result
 }
-/// Forwards a `close` request via IPC to the given destination.
+/// Forwards a `close` request with `flags` (see [`CloseRequest::flags`]) via IPC to the given
+/// destination.
 ///
 /// When `tolerate_missing_backend` is set, a failure to deliver the request (no such backend
 /// process) is reported as success rather than an error. This is used for console descriptors,
@@ -112,6 +120,7 @@ fn close_with(fd: i32, closer: Closer) -> Result<(), Error> {
 /// error returned by a reachable backend still propagates.
 fn close_ipc(
     fd: i32,
+    flags: u32,
     destination: ProcessIdentifier,
     message_type: MessageType,
     tolerate_missing_backend: bool,
@@ -128,7 +137,8 @@ fn close_ipc(
     };
 
     // Build request and send it.
-    let mut request: Message = CloseRequest::build(tid, fd, destination, message_type);
+    let mut request: Message =
+        CloseRequest::build_with_flags(tid, fd, flags, destination, message_type);
     let token: RequestToken = match crate::rpc::send_request(&mut request) {
         Ok(token) => token,
         Err(error) => {

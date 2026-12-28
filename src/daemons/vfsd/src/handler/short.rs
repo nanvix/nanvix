@@ -67,10 +67,20 @@ use ::vfs::fd::VfsRoute;
 
 pub(crate) fn handle_close(source: ThreadIdentifier, msg: SystemCallMessage) -> Message {
     let req: CloseRequest = CloseRequest::from_bytes(msg.payload);
-    let fd: i32 = req.fd;
-    match ::vfs::fd::vfs_close(fd) {
+    let (fd, flags): (i32, u32) = (req.fd, req.flags);
+    match close_descriptor(fd, flags) {
         Ok(()) => CloseResponse::build(source, 0, ProcessIdentifier::VFSD, MessageType::Ipc),
         Err(e) => build_error(source, fat32_to_error_code(&e)),
+    }
+}
+
+/// Closes descriptor `fd` of the current process, as a close request with `flags` asks: a close of
+/// a descriptor that the C library holds for its own use ([`CloseRequest::KEEP_RECORD_LOCKS`])
+/// gives up no record lock of the process.
+pub(crate) fn close_descriptor(fd: i32, flags: u32) -> Result<(), ::vfs::Fat32Error> {
+    match flags & CloseRequest::KEEP_RECORD_LOCKS {
+        0 => ::vfs::fd::vfs_close(fd),
+        _ => ::vfs::fd::vfs_close_internal(fd),
     }
 }
 

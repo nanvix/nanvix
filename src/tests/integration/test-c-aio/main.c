@@ -14,9 +14,10 @@
  * which exec() must then write back, waits for requests, their cancellation, close() and dup2() on
  * descriptors with requests in progress, also with a handler that forks while close() waits,
  * requests on a descriptor that closes, and whose number open() then reuses, before they run, the
- * duplicates of their descriptors that requests hold, synchronizations, lists of requests, and the
- * notification of completions with SIGEV_THREAD, also with fork() and exec() while notifications
- * are pending, and along with a SIGEV_THREAD timer.
+ * duplicates of their descriptors that requests hold, record locks, which these duplicates do not
+ * give up, synchronizations, lists of requests, and the notification of completions with
+ * SIGEV_THREAD, also with fork() and exec() while notifications are pending, and along with a
+ * SIGEV_THREAD timer.
  *
  * The suite ELF is staged a second time in its RAMFS image as /bin/prog, which the exec() test
  * runs with argv[1] == "aio-exec" to check that the requests of the previous image completed, and
@@ -1273,6 +1274,63 @@ static void test_held(void)
     fprintf(stderr, "passed\n");
 }
 
+/* Tests that the record locks of the process outlive the duplicates of the descriptors of requests,
+ * which the C library closes once the requests complete or are canceled, as the program closes no
+ * descriptor of their file. */
+static void test_record_locks(void)
+{
+    fprintf(stderr, "testing record locks with requests ... ");
+
+    int fd = create(FILE_PATH);
+    struct flock lock;
+    memset(&lock, 0, sizeof(lock));
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    assert(fcntl(fd, F_SETLK, &lock) == 0);
+
+    // A write completes, and another one, behind a read from an empty pipe, is canceled.
+    int gate[2];
+    assert(pipe(gate) == 0);
+    char byte = 0;
+    char data[] = "lock";
+    struct aiocb rd, wr, canceled;
+    prepare(&wr, fd, data, 4, 0);
+    assert(aio_write(&wr) == 0);
+    expect_done(&wr, 4);
+    prepare(&rd, gate[0], &byte, 1, 0);
+    assert(aio_read(&rd) == 0);
+    prepare(&canceled, fd, data, 4, 4);
+    assert(aio_write(&canceled) == 0);
+    assert(aio_cancel(fd, &canceled) == AIO_CANCELED);
+    assert(aio_error(&canceled) == ECANCELED);
+    assert(aio_return(&canceled) == -1);
+    assert(write(gate[1], "g", 1) == 1);
+    expect_done(&rd, 1);
+
+    // The process still holds its lock, which a child of fork() cannot take.
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        struct flock probe;
+        memset(&probe, 0, sizeof(probe));
+        probe.l_type = F_WRLCK;
+        probe.l_whence = SEEK_SET;
+        errno = 0;
+        int taken = fcntl(fd, F_SETLK, &probe);
+        _exit(((taken == -1) && ((errno == EAGAIN) || (errno == EACCES))) ? 0 : 1);
+    }
+    join_child(pid);
+
+    lock.l_type = F_UNLCK;
+    assert(fcntl(fd, F_SETLK, &lock) == 0);
+    assert(close(gate[0]) == 0);
+    assert(close(gate[1]) == 0);
+    assert(close(fd) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
 /* Tests aio_fsync(). */
 static void test_fsync(void)
 {
@@ -1822,6 +1880,7 @@ int main(int argc, char *argv[])
     test_close();
     test_reuse();
     test_held();
+    test_record_locks();
     test_fsync();
     test_listio();
     test_notify();

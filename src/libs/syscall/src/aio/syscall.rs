@@ -22,9 +22,11 @@
 //! free there below the soft limit on open files. They are descriptors of the program that it did
 //! not open, so `dup2()`, `dup3()`, and `close()` on one of them are undefined, as on those that
 //! shared mappings of files hold: the request may reach the file that takes its place, which the C
-//! library then closes. A request whose descriptor was not open when it was queued fails with
-//! `EBADF`. A request on a socket, which `fcntl()` does not duplicate, or on a console descriptor
-//! while no guest vfsd runs, whose number no `open()` reuses, uses its descriptor.
+//! library then closes. The C library closes a duplicate without giving up the record locks of the
+//! process on its file, as the program closes no descriptor of the file. A request whose descriptor
+//! was not open when it was queued fails with `EBADF`. A request on a socket, which `fcntl()` does
+//! not duplicate, or on a console descriptor while no guest vfsd runs, whose number no `open()`
+//! reuses, uses its descriptor.
 //!
 //! A request that finds no worker running starts one, and the worker exits once it emptied the
 //! queue, so that a process keeps no thread for asynchronous I/O while it has no request in
@@ -1461,8 +1463,9 @@ fn hold(fd: c_int) -> Result<Handle, Error> {
 }
 
 /// Closes `duplicate`, the duplicate of the descriptor of a request, without ending the requests on
-/// its number, which no request names. A failure is logged, but the close is not tried again, as
-/// the descriptor may have been released, and its number reused, also when the close fails.
+/// its number, which no request names, nor giving up the record locks of the process on its file
+/// (see `close_internal()`). A failure is logged, but the close is not tried again, as the
+/// descriptor may have been released, and its number reused, also when the close fails.
 fn close_duplicate(duplicate: c_int) {
     if let Err(_error) = crate::unistd::syscall::close_internal(duplicate) {
         ::syslog::warn!("close_duplicate(): failed to close (fd={duplicate}, error={_error:?})");

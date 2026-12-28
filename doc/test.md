@@ -577,7 +577,9 @@ which complete through duplicates of their descriptors rather than reach the fil
 and a request on that file reads it; the duplicates that requests hold until they complete or are
 canceled, without which a request is not queued (`EAGAIN`) while no descriptor is free below the
 soft limit on open files, and which do not make the descriptor of a later request of a list that is
-not open look open (`EBADF`);
+not open look open (`EBADF`); the record locks of the process, which a child of `fork()` still
+cannot take once a write on their file completed and another one was canceled, as closing the
+duplicates gives them up no more than the program closes a descriptor of the file;
 `aio_fsync()`, which completes once the requests queued before it completed, and fails as one of
 them on its descriptor did; and `lio_listio()`, which waits for its requests with `LIO_WAIT` (and
 fails with `EIO` if one fails, or with `EINTR` once a handler ran), queues none of an invalid list
