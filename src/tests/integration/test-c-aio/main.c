@@ -13,7 +13,8 @@
  * requests in progress, which must wait for them, also for a read into a shared mapping of a file,
  * which exec() must then write back, waits for requests, their cancellation, close() and dup2() on
  * descriptors with requests in progress, synchronizations, lists of requests, and the notification of
- * completions with SIGEV_THREAD, also with fork() and exec() while notifications are pending.
+ * completions with SIGEV_THREAD, also with fork() and exec() while notifications are pending, and
+ * along with a SIGEV_THREAD timer.
  *
  * The suite ELF is staged a second time in its RAMFS image as /bin/prog, which the exec() test
  * runs with argv[1] == "aio-exec" to check that the requests of the previous image completed, and
@@ -85,6 +86,18 @@
 /* Time after which SIGALRM ends a suite that hangs, in seconds. */
 #define ALARM_SECONDS 120
 
+/* Period of the timer of the test of a stream of notifications, in milliseconds. */
+#define TICK_MS 10
+
+/* Time that the function of that timer runs, longer than its period, in milliseconds. */
+#define TICK_RUN_MS 15
+
+/* Number of calls of the functions of the timer and of the stream that the test waits for. */
+#define STREAM_CALLS 5
+
+/* Time after which the test of a stream of notifications fails, in milliseconds. */
+#define STREAM_TIMEOUT_MS 10000
+
 //==================================================================================================
 // Helpers
 //==================================================================================================
@@ -103,6 +116,26 @@ static atomic_int early_notices;
 
 /* Number of these calls that ran on the main thread. */
 static atomic_int notices_on_main;
+
+/* Number of calls of the function of the timer of the test of a stream of notifications. */
+static atomic_int ticks;
+
+/* Number of calls of the function of the stream of notifications. */
+static atomic_int stream_calls;
+
+/* Whether the stream of notifications stops at the next call of its function. */
+static atomic_int stream_stop;
+
+/* Whether the stream of notifications stopped. */
+static atomic_int stream_stopped;
+
+/* Whether the function of the stream of notifications calls pthread_exit() once it queued the next
+ * list, so that a new helper thread takes over each time. */
+static atomic_int stream_exits;
+
+/* Empty list of lio_listio() that the stream of notifications queues. */
+static struct aiocb *stream_list[] = {NULL};
+
 /* Whether the handler of SIGUSR1 ran. */
 static volatile sig_atomic_t caught = 0;
 
@@ -242,6 +275,83 @@ static void wait_notices(int expected)
         sleep_ms(POLL_MS);
     }
 }
+
+/* Function of the timer of the test of a stream of notifications, which runs longer than its
+ * period, so that the timer has a notification queued whenever it returns. */
+static void on_tick(union sigval value)
+{
+    (void)value;
+    atomic_fetch_add(&ticks, 1);
+    sleep_ms(TICK_RUN_MS);
+}
+
+/* Function of a stream of notifications: queues the empty list that `value` points to, with itself
+ * as its notification, until the stream stops, and then exits if `stream_exits` is set. */
+static void on_stream(union sigval value)
+{
+    atomic_fetch_add(&stream_calls, 1);
+    if (atomic_load(&stream_stop)) {
+        atomic_store(&stream_stopped, 1);
+        return;
+    }
+    struct sigevent sig;
+    notify_thread(&sig, on_stream, value.sival_ptr);
+    assert(lio_listio(LIO_NOWAIT, value.sival_ptr, 1, &sig) == 0);
+    if (atomic_load(&stream_exits)) {
+        pthread_exit(NULL);
+    }
+}
+
+/* Waits until the timer and the stream of notifications called their functions `ticks_min` and
+ * `stream_min` times in all, at most until `deadline`, in milliseconds of the monotonic clock. */
+static void wait_stream(int ticks_min, int stream_min, long deadline)
+{
+    while ((atomic_load(&ticks) < ticks_min) || (atomic_load(&stream_calls) < stream_min)) {
+        assert(now_ms() < deadline);
+        sleep_ms(POLL_MS);
+    }
+}
+
+/*
+ * Runs a stream of notifications along with a periodic SIGEV_THREAD timer, whose function runs
+ * longer than its period, and checks that both keep calling their functions. The function of the
+ * stream calls pthread_exit() each time if `exits` is set.
+ */
+static void run_stream(int exits)
+{
+    long deadline = now_ms() + STREAM_TIMEOUT_MS;
+    atomic_store(&ticks, 0);
+    atomic_store(&stream_calls, 0);
+    atomic_store(&stream_stop, 0);
+    atomic_store(&stream_stopped, 0);
+    atomic_store(&stream_exits, exits);
+
+    // The stream runs before the timer starts.
+    struct sigevent sig;
+    notify_thread(&sig, on_stream, stream_list);
+    assert(lio_listio(LIO_NOWAIT, stream_list, 1, &sig) == 0);
+    wait_stream(0, 1, deadline);
+    struct sigevent tick;
+    notify_thread(&tick, on_tick, NULL);
+    timer_t timer;
+    assert(timer_create(CLOCK_MONOTONIC, &tick, &timer) == 0);
+    struct itimerspec period = {{0, TICK_MS * 1000000L}, {0, TICK_MS * 1000000L}};
+    assert(timer_settime(timer, 0, &period, NULL) == 0);
+
+    // The timer calls its function while the stream runs, and the stream goes on meanwhile.
+    wait_stream(STREAM_CALLS, 0, deadline);
+    wait_stream(STREAM_CALLS, atomic_load(&stream_calls) + STREAM_CALLS, deadline);
+
+    atomic_store(&stream_stop, 1);
+    while (!atomic_load(&stream_stopped)) {
+        assert(now_ms() < deadline);
+        sleep_ms(POLL_MS);
+    }
+    assert(timer_delete(timer) == 0);
+    // The function of the timer may still run.
+    sleep_ms(SETTLE_MS);
+}
+
 /* Returns a descriptor number that is not open. */
 static int closed_fd(int fd)
 {
@@ -1385,6 +1495,21 @@ static void test_notify_exec(void)
 
     fprintf(stderr, "passed\n");
 }
+
+/*
+ * Tests a stream of notifications, which a function that queues an empty list with itself as its
+ * notification keeps up, along with a periodic SIGEV_THREAD timer, whose function runs longer than
+ * its period: the helper thread calls the functions of both in turn, so that neither keeps the
+ * other from running, also when the function of the stream exits each time, so that new helper
+ * threads keep taking over.
+ */
+static void test_notify_stream(void)
+{
+    fprintf(stderr, "testing a stream of notifications with a timer ... ");
+    run_stream(0);
+    run_stream(1);
+    fprintf(stderr, "passed\n");
+}
 /*
  * Checks, in the image that exec() started, that the requests of the previous image completed, and
  * that this image runs requests. Returns zero on success, and a distinct non-zero code otherwise.
@@ -1481,6 +1606,7 @@ int main(int argc, char *argv[])
     test_notify();
     test_notify_fork();
     test_notify_exec();
+    test_notify_stream();
 
     return (0);
 }

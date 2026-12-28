@@ -32,6 +32,7 @@ use ::sys::{
         ThreadIdentifier,
         TimerEvent,
         TimerSpec,
+        TimerWaitOutcome,
         TimerWaitRequest,
         CLOCK_MONOTONIC,
         CLOCK_PROCESS_CPUTIME_ID,
@@ -183,16 +184,19 @@ pub fn timer_getoverrun(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
 /// - `tid`: Identifier of the calling thread.
 /// - `arg0`: Request ([`TimerWaitRequest`]). [`TimerWaitRequest::Take`] takes the oldest
 ///   notification of these timers, and sleeps until one of them queues a notification if there is
-///   none, unless the wait of the process was ended. Only one thread of a process may wait.
-///   [`TimerWaitRequest::End`] ends the current wait of the process, or else its next one.
+///   none, unless the wait of the process was ended or woken up. Only one thread of a process may
+///   wait. [`TimerWaitRequest::End`] ends the current wait of the process, or else its next one.
+///   [`TimerWaitRequest::Wake`] wakes up the current wait, or else the next one, which reports it
+///   in its turn with the notifications of these timers, oldest first.
 /// - `arg1`: For [`TimerWaitRequest::Take`], the user-space address that receives the value of the
 ///   timer whose notification is taken.
 ///
 /// # Returns
 ///
-/// For [`TimerWaitRequest::Take`], the identifier of the timer whose notification was taken, or
-/// zero if the wait was ended. For [`TimerWaitRequest::End`], zero. On failure, a sleep error is
-/// returned instead: [`ErrorCode::ResourceBusy`] if another thread of the process waits.
+/// For [`TimerWaitRequest::Take`], the outcome of the wait ([`TimerWaitOutcome`]): the identifier
+/// of the timer whose notification was taken, or a value that names no timer if the wait was ended
+/// or woken up. For the other requests, zero. On failure, a sleep error is returned instead:
+/// [`ErrorCode::ResourceBusy`] if another thread of the process waits.
 ///
 /// # Safety
 ///
@@ -220,11 +224,19 @@ pub unsafe fn timer_wait(
                 .map(|()| 0)
                 .map_err(SleepError::Generic)
         },
+        TimerWaitRequest::Wake => {
+            // SAFETY: the process manager is initialized and access is synchronized.
+            let pm: &mut ProcessManager = unsafe { ProcessManager::get_mut() };
+            pm.wake_timer_wait(pid)
+                .map(|()| 0)
+                .map_err(SleepError::Generic)
+        },
     }
 }
 
 // Takes the oldest notification of the timers of the calling process that notify a thread, and
-// copies the value of its timer to user space, sleeping until one is queued or the wait is ended.
+// copies the value of its timer to user space, sleeping until one is queued or the wait is ended or
+// woken up.
 //
 // SAFETY: the calling thread must not be the kernel thread, and must hold no resources and no
 // reference to the process manager.
@@ -250,9 +262,10 @@ unsafe fn take_notification(
                 WaitStep::Notified { id, value } => {
                     pm::copy_to_user(pm, pid, value_address as usize as *mut usize, &value)
                         .map_err(SleepError::Generic)?;
-                    return Ok(id);
+                    return Ok(TimerWaitOutcome::Notified(id).into());
                 },
-                WaitStep::Ended => return Ok(0),
+                WaitStep::Ended => return Ok(TimerWaitOutcome::Ended.into()),
+                WaitStep::Woken => return Ok(TimerWaitOutcome::Woken.into()),
                 WaitStep::Sleep => {},
             }
 
@@ -271,8 +284,9 @@ unsafe fn take_notification(
             }
         }
 
-        // A timer that queues a notification, or the end of the wait, wakes the thread up to run
-        // the next step. A caught signal interrupts the wait instead, which then takes nothing.
+        // A timer that queues a notification, or the end or the wake-up of the wait, wakes the
+        // thread up to run the next step. A caught signal interrupts the wait instead, which then
+        // takes nothing.
         // SAFETY: no borrow of the process manager is held, the calling thread is not the kernel,
         // access to the process manager is synchronized, and the processor runs with interrupts
         // disabled in privileged mode.

@@ -19,6 +19,7 @@ use crate::{
         RawTimerSpec,
         TimerEvent,
         TimerSpec,
+        TimerWaitOutcome,
         TimerWaitRequest,
     },
 };
@@ -238,9 +239,10 @@ pub fn __kcall_timer_getoverrun(timer_id: u32) -> Result<u32, Error> {
 ///
 /// Takes the oldest notification of the per-process timers that notify a thread (`SIGEV_THREAD`),
 /// and sleeps until one of them queues a notification if there is none, unless the wait was ended
-/// (see [`__kcall_timer_end_wait()`]). A timer queues one notification at most: the expirations
-/// that occur while its notification awaits being taken count as overruns, which taking it records
-/// for `timer_getoverrun()`. A single thread of a process may wait for these notifications.
+/// (see [`__kcall_timer_end_wait()`]) or woken up (see [`__kcall_timer_wake()`]). A timer queues one
+/// notification at most: the expirations that occur while its notification awaits being taken
+/// count as overruns, which taking it records for `timer_getoverrun()`. A single thread of a
+/// process may wait for these notifications.
 ///
 /// # Parameters
 ///
@@ -249,8 +251,9 @@ pub fn __kcall_timer_getoverrun(timer_id: u32) -> Result<u32, Error> {
 ///
 /// # Returns
 ///
-/// Upon success, the identifier of the timer whose notification was taken is returned, or `None`
-/// if the wait was ended. Upon failure, an error is returned instead.
+/// Upon success, the outcome of the wait is returned: the identifier of the timer whose
+/// notification was taken, or whether the wait was ended or woken up. Upon failure, an error is
+/// returned instead.
 ///
 /// # Errors
 ///
@@ -259,12 +262,11 @@ pub fn __kcall_timer_getoverrun(timer_id: u32) -> Result<u32, Error> {
 /// - [`ErrorCode::Interrupted`] if a caught signal interrupted the wait.
 ///
 #[unsafe(no_mangle)]
-pub fn __kcall_timer_wait(value: &mut sigval) -> Result<Option<u32>, Error> {
+pub fn __kcall_timer_wait(value: &mut sigval) -> Result<TimerWaitOutcome, Error> {
     let value_address: u32 = argument_address(&raw mut *value)?;
     let result: i64 =
         kcall2!(KcallNumber::TimerWait.into(), TimerWaitRequest::Take.into(), value_address);
-    let timer_id: u32 = timer_result(result, "failed to timer_wait()")?;
-    Ok((timer_id != 0).then_some(timer_id))
+    timer_result(result, "failed to timer_wait()").map(TimerWaitOutcome::from)
 }
 
 ///
@@ -281,4 +283,22 @@ pub fn __kcall_timer_wait(value: &mut sigval) -> Result<Option<u32>, Error> {
 pub fn __kcall_timer_end_wait() -> Result<(), Error> {
     let result: i64 = kcall2!(KcallNumber::TimerWait.into(), TimerWaitRequest::End.into(), 0);
     timer_result(result, "failed to end timer_wait()").map(|_| ())
+}
+
+///
+/// # Description
+///
+/// Wakes up the wait of the calling process for the notifications of its timers that notify a
+/// thread: the thread that waits for them, or else the next one that waits, reports the wake-up in
+/// its turn, after the notifications that the timers queued before it, and before those that they
+/// queue later (see [`__kcall_timer_wait()`]). Wake-ups that no wait reported yet count as one.
+///
+/// # Returns
+///
+/// Upon success, empty is returned. Upon failure, an error is returned instead.
+///
+#[unsafe(no_mangle)]
+pub fn __kcall_timer_wake() -> Result<(), Error> {
+    let result: i64 = kcall2!(KcallNumber::TimerWait.into(), TimerWaitRequest::Wake.into(), 0);
+    timer_result(result, "failed to wake timer_wait()").map(|_| ())
 }

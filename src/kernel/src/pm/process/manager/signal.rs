@@ -373,6 +373,39 @@ impl ProcessManager {
     ///
     /// # Description
     ///
+    /// Wakes up the wait of a process for the notifications of its POSIX timers that notify a
+    /// thread: the thread that waits for them is woken, or else the next thread that waits reports
+    /// the wake-up, in its turn with these notifications (see
+    /// [`TimerTable::wake_wait`](crate::pm::process::state::signal::TimerTable::wake_wait)). The
+    /// timers expire first, so that the wake-up comes after the notifications that they queue by
+    /// now.
+    ///
+    /// # Parameters
+    ///
+    /// - `pid`: Identifier of the process.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Otherwise, an error is returned instead.
+    ///
+    /// # Errors
+    ///
+    /// This function returns an error if the process does not exist.
+    ///
+    pub fn wake_timer_wait(&mut self, pid: ProcessIdentifier) -> Result<(), Error> {
+        let waiter: Option<ThreadIdentifier> =
+            self.with_timers(pid, |signals, _| Ok(signals.timers_mut().wake_wait()))?;
+        // As for the end of the wait, a waiter that does not sleep reports the wake-up before it
+        // sleeps again.
+        if let Some(tid) = waiter {
+            self.try_wakeup_thread(tid);
+        }
+        Ok(())
+    }
+
+    ///
+    /// # Description
+    ///
     /// Delivers a signal that the host asks for to the initial process, as `kill()` does when the
     /// kernel posts it: the disposition and masks of the process decide whether the signal is
     /// caught, ignored, left pending, or takes its default action (see [`Self::kill`]). If the

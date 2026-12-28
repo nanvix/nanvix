@@ -27,7 +27,8 @@
 //! but it posts no signal. The thread of the C library that runs the notification functions takes
 //! them in turn, oldest first, and sleeps while none is queued: the process manager wakes it when a
 //! timer queues one. The C library can end that wait, for instance before it replaces the image of
-//! the process.
+//! the process, and wake it up once it queued notifications of its own, which takes its turn with
+//! the notifications of the timers, so that neither delays the other indefinitely.
 //!
 
 //==================================================================================================
@@ -179,6 +180,9 @@ pub struct TimerTable {
     /// Whether the wait for the notifications of the POSIX timers that notify a thread was ended,
     /// which the current wait, or else the next one, reports.
     wait_ended: bool,
+    /// Sequence number of the wake-up of that wait that no wait reported yet, if any, in the order
+    /// of the notifications of the timers (see [`TimerTable::wake_wait`]).
+    wake: Option<u64>,
 }
 
 ///
@@ -198,6 +202,8 @@ pub enum WaitStep {
     },
     /// The wait was ended.
     Ended,
+    /// The wait was woken up (see [`TimerTable::wake_wait`]).
+    Woken,
     /// No notification awaits delivery: the thread is recorded as the waiter, and must sleep.
     Sleep,
 }
@@ -729,9 +735,10 @@ impl TimerTable {
     ///
     /// Runs a step of the wait of a thread for the notifications of the POSIX timers that notify a
     /// thread. The end of the wait comes first, so that timers that keep queuing notifications
-    /// cannot delay it, and it leaves their notifications queued. Then the oldest notification is
-    /// taken, and its timer records its overrun count. Otherwise, the thread is recorded as the
-    /// waiter, which [`Self::notified_waiter`] reports once it must be woken.
+    /// cannot delay it, and it leaves their notifications queued. Then the oldest of these
+    /// notifications and of the wake-up of the wait (see [`Self::wake_wait`]) is reported: a
+    /// notification is taken, and its timer records its overrun count. Otherwise, the thread is
+    /// recorded as the waiter, which [`Self::notified_waiter`] reports once it must be woken.
     ///
     /// # Parameters
     ///
@@ -754,6 +761,18 @@ impl TimerTable {
         }
         if ::core::mem::take(&mut self.wait_ended) {
             return Ok(WaitStep::Ended);
+        }
+        let oldest: Option<u64> = self
+            .iter()
+            .filter(|timer| timer.notifies_thread)
+            .filter_map(|timer| timer.queued)
+            .min();
+        if self
+            .wake
+            .take_if(|wake| oldest.is_none_or(|oldest| *wake <= oldest))
+            .is_some()
+        {
+            return Ok(WaitStep::Woken);
         }
         if let Some((id, value)) = self.take_thread_notification() {
             return Ok(WaitStep::Notified { id, value });
@@ -796,8 +815,35 @@ impl TimerTable {
     ///
     /// # Description
     ///
+    /// Wakes up the wait for the notifications of the POSIX timers that notify a thread, as the C
+    /// library does once it queued notifications of its own: the waiter, or else the next thread
+    /// that waits, reports the wake-up in its turn, after the notifications that the timers queued
+    /// before it, and before those that they queue later (see [`Self::wait_for_notification`]).
+    /// Wake-ups that no wait reported yet count as one.
+    ///
+    /// # Returns
+    ///
+    /// The waiter, which the caller must wake, if any.
+    ///
+    pub fn wake_wait(&mut self) -> Option<ThreadIdentifier> {
+        if self.wake.is_none() {
+            // The wake-up takes the next sequence number of the notifications of the timers.
+            let sequence: u64 = self.timers.as_deref_mut().map_or(0, |timers| {
+                let sequence: u64 = timers.sequence;
+                timers.sequence = sequence.wrapping_add(1);
+                sequence
+            });
+            self.wake = Some(sequence);
+        }
+        self.waiter
+    }
+
+    ///
+    /// # Description
+    ///
     /// Returns the waiter for the notifications of the POSIX timers that notify a thread if one of
-    /// these notifications awaits delivery, or if the wait was ended, so that it must be woken.
+    /// these notifications awaits delivery, or if the wait was ended or woken up, so that it must
+    /// be woken.
     ///
     /// # Returns
     ///
@@ -806,6 +852,7 @@ impl TimerTable {
     pub fn notified_waiter(&self) -> Option<ThreadIdentifier> {
         self.waiter.filter(|_| {
             self.wait_ended
+                || self.wake.is_some()
                 || self
                     .iter()
                     .any(|timer| timer.notifies_thread && timer.queued.is_some())

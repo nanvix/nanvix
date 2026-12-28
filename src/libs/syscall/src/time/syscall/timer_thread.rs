@@ -26,12 +26,12 @@
 //! The library also queues notifications for the helper from user space, such as those of the
 //! asynchronous I/O requests that call a function once they complete: [`expect()`] starts the
 //! helper, as a timer does, and keeps it running until the notifications that it expects were
-//! queued and their functions called; [`post()`] queues one, and wakes the helper with the `End`
-//! request of `timer_wait()`, after which the helper calls the functions of the queued
-//! notifications in turn, like those of the timers, and finishes if nothing is left to do. As the
-//! kernel reports the `End` request before the notifications of the timers, a stream of queued
-//! notifications delays the timers, as a function that blocks does. The child of `fork()` has none
-//! of them either.
+//! queued and their functions called; [`post()`] queues one, and wakes up the wait of the helper
+//! with the `Wake` request of `timer_wait()`, which the kernel reports in its turn with the
+//! notifications of the timers, oldest first. The helper then calls the functions of the
+//! notifications queued by then, like those of the timers, and finishes if nothing is left to do,
+//! so that neither a stream of queued notifications nor timers that keep expiring delay the others
+//! indefinitely. The child of `fork()` has none of them either.
 //!
 
 //==================================================================================================
@@ -75,11 +75,13 @@ use ::sys::{
             __kcall_timer_delete,
             __kcall_timer_end_wait,
             __kcall_timer_wait,
+            __kcall_timer_wake,
         },
     },
     pm::{
         SigSet,
         TimerEvent,
+        TimerWaitOutcome,
         SIG_SETMASK,
     },
 };
@@ -374,8 +376,8 @@ pub(crate) fn forget_expected(count: usize) {
 ///
 /// # Description
 ///
-/// Queues a notification that [`expect()`] expected, and wakes the helper thread, or else the next
-/// one, which calls its function.
+/// Queues a notification that [`expect()`] expected, and wakes up the wait of the helper thread, or
+/// else of the next one, which calls its function in its turn with the notifications of the timers.
 ///
 /// # Parameters
 ///
@@ -386,7 +388,7 @@ pub(crate) fn post(notice: Notice) {
     notifier.expected = notifier.expected.saturating_sub(1);
     // `expect()` made room for the notification, so this allocates nothing.
     notifier.notices.push_back(notice);
-    if let Err(_error) = __kcall_timer_end_wait() {
+    if let Err(_error) = __kcall_timer_wake() {
         ::syslog::warn!("post(): failed to wake the helper ({_error:?})");
     }
 }
@@ -643,15 +645,17 @@ extern "C" fn helper(_arg: usize) -> usize {
         join(finished);
         NOTIFIER.lock().finished = None;
     }
-    // A helper that has nothing to do finishes at once, as if its wait ended.
+    // The notifications that the library queued while no helper called them take their turn with
+    // those of the timers, as if the helper was woken up, so that helpers that replace one another
+    // cannot keep calling them first. A helper that has nothing to do finishes at once, as if its
+    // wait ended.
+    if !NOTIFIER.lock().notices.is_empty() {
+        if let Err(_error) = __kcall_timer_wake() {
+            ::syslog::warn!("helper(): failed to wake itself up ({_error:?})");
+        }
+    }
     let mut ended: bool = true;
     loop {
-        // The library queues its notifications without the kernel, and then ends the wait of the
-        // helper, so that it takes them.
-        // TODO (#3924): interleave the queued notifications with those of the timers.
-        while let Some(notice) = take_notice(me) {
-            call(notice.function, notice.value);
-        }
         if !keeps_running(me, ended) {
             break;
         }
@@ -659,7 +663,7 @@ extern "C" fn helper(_arg: usize) -> usize {
             sival_ptr: ptr::null_mut(),
         };
         ended = match __kcall_timer_wait(&mut value) {
-            Ok(Some(timer_id)) => {
+            Ok(TimerWaitOutcome::Notified(timer_id)) => {
                 // SAFETY: the kernel wrote the whole value, the cookie of the timer.
                 let cookie: usize = unsafe { value.sival_ptr }.addr();
                 if let Some(timer) = find_timer(timer_id, cookie) {
@@ -667,7 +671,13 @@ extern "C" fn helper(_arg: usize) -> usize {
                 }
                 false
             },
-            Ok(None) => true,
+            // The library queued notifications. As no end of the wait follows the last of them,
+            // the helper then finishes if it has nothing else to do, as if its wait ended.
+            Ok(TimerWaitOutcome::Woken) => {
+                call_notices(me);
+                true
+            },
+            Ok(TimerWaitOutcome::Ended) => true,
             // No caught signal interrupts the wait, as all are blocked, but a retry is harmless.
             Err(error) if error.code == ErrorCode::Interrupted => false,
             // The next timer that calls a function starts another helper.
@@ -696,6 +706,19 @@ fn take_notice(me: pthread_t) -> Option<Notice> {
         return None;
     }
     notifier.notices.pop_front()
+}
+
+/// Calls the functions of the notifications that the library queued by now, while `me` is the
+/// running helper. Those that they queue meanwhile wait for the next wake-up of the helper, which
+/// comes in its turn with the notifications of the timers.
+fn call_notices(me: pthread_t) {
+    let count: usize = NOTIFIER.lock().notices.len();
+    for _ in 0..count {
+        let Some(notice) = take_notice(me) else {
+            break;
+        };
+        call(notice.function, notice.value);
+    }
 }
 
 /// Calls `function` with `value`, then blocks every signal again, as the function may unblock some.
@@ -739,8 +762,9 @@ extern "C" fn hand_over(_arg: *mut c_void) {
     }
 }
 
-/// Reports whether the helper thread `me` goes on once it took a notification, or once its wait
-/// `ended`. It finishes once `execv()` stopped it and its wait ended, once nothing is left for it to
+/// Reports whether the helper thread `me` goes on once it took a notification of a timer, or once
+/// its wait `ended`, which includes a wake-up once it called the notifications that the library
+/// queued. It finishes once `execv()` stopped it and its wait ended, once nothing is left for it to
 /// do, and if it is a copy that a function that forked left in a child of `fork()`.
 fn keeps_running(me: pthread_t, ended: bool) -> bool {
     let mut notifier: MutexGuard<'_, Notifier> = NOTIFIER.lock();
