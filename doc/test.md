@@ -238,7 +238,11 @@ Kernel signal-state tests also check that the alarm deadline survives `exec()`, 
 records the restart of an interrupted call with the deadline that the restart keeps, and that the
 restart that `sigreturn()` arms gives its deadline only to the call that it restarts, once. The
 rendezvous tests check that a restarted timed push or pull keeps its deadline, and only probes for
-its counterpart once that deadline passed.
+its counterpart once that deadline passed. The process-manager tests check that a signal that every
+thread blocks stays pending once it is generated, even if it is ignored, until a thread unblocks it,
+an ignored `SIGALRM` too, whether its alarm expires at a scheduling point or as `alarm()` replaces
+or cancels it. A pending `SIGCONT` is discarded once deliverable, except for its instance pending
+against a thread that still blocks it.
 The `test-rust-kernel`, `test-rust-fork-kcall`, `test-rust-fork-guestfs` and `test-rust-fork-hostfs`
 programs run their modules in order and stop at the first one that fails. Each exits with status 210
 once every module passed, a status that no error code, signal or failure of the kernel produces, so

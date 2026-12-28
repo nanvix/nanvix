@@ -7,9 +7,10 @@
 //! Glue between the process manager and the architecture-neutral [`sigframe`] logic. At every
 //! return-to-user boundary — the end of a kernel call, and the return from a hardware interrupt or
 //! a CPU exception — the kernel reconciles pending default actions with the live threads' masks.
-//! Ignored signals are discarded even while blocked; deliverable default actions terminate or stop
-//! the process without requiring a user-space restorer. A caught signal redirects the interrupted
-//! thread through its user-space handler by:
+//! Ignored signals are discarded once they are deliverable, as blocked signals stay pending whatever
+//! their actions; deliverable default actions terminate or stop the process without requiring a
+//! user-space restorer. A caught signal redirects the interrupted thread through its user-space
+//! handler by:
 //!
 //! 1. reading the interrupted user context, either off the top of the thread's kernel stack (the
 //!    hardware trap frame plus the registers preserved by the kernel-call entry stub) or from the
@@ -293,10 +294,12 @@ impl ProcessManager {
     /// The previous timer's remaining seconds, rounded up, or an error on failure.
     ///
     pub fn alarm(&mut self, pid: ProcessIdentifier, seconds: u32) -> Result<u32, Error> {
-        self.find_process_mut(pid)?
-            .state_mut()
-            .signals_mut()
-            .set_alarm(seconds, clock::now())
+        let now: SystemTime = clock::now();
+        let mut process: ProcessRefMut = self.find_process_mut(pid)?;
+        // A due alarm expires first, as at a scheduling point, so that SIGALRM stays pending if it
+        // is kept, even if it is ignored.
+        process.expire_alarm(now);
+        process.state_mut().signals_mut().set_alarm(seconds, now)
     }
 
     ///
@@ -447,7 +450,7 @@ impl ProcessManager {
     ///
     /// # Description
     ///
-    /// Discards ignored pending signals and consumes deliverable default actions for the
+    /// Discards deliverable ignored signals and consumes deliverable default actions for the
     /// running process. Process-directed signals may act when any live thread unblocks them;
     /// thread-directed signals must be unblocked by the running target thread.
     ///
@@ -466,7 +469,9 @@ impl ProcessManager {
         let mut process: ProcessRefMut = ProcessRefMut::Running(self.get_running_mut());
         let mut stopped: bool = false;
         let mut fatal: Option<(usize, DefaultAction)> = None;
-        while let Some((signum, action)) = process.next_pending_default(blocked, thread_pending) {
+        while let Some((signum, action)) =
+            process.next_pending_default(tid, blocked, thread_pending)
+        {
             thread_pending &= !(1u64 << (signum - 1));
             process.state_mut().signals_mut().clear_pending(signum);
             if let Some(mut thread) = process.find_thread_mut(tid) {
