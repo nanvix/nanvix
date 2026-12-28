@@ -524,12 +524,18 @@ instead of the gateway socket: FIFOs or files (named pipes or files on Windows),
 opens before it starts the application, and an absent or empty field names none. A `NEW` request
 that names any endpoint gets no gateway socket, and a stream that it does not name behaves as
 `/dev/null`. The application reads `stdin` to its end, and `nanvixd` passes each write of the
-application to `stdout` or `stderr` as it is, without buffering. It opens a FIFO for reading
-(`stdin`) or for writing, waiting for its other end, and a file for reading from its start, or for
+application to `stdout` or `stderr` as it is, without buffering. It opens a FIFO for writing
+(`stdout`, `stderr`) once a reader opens it, and a file for reading from its start, or for
 appending, creating it if missing. `stdout` and `stderr` may name the same endpoint, even through
 two paths of the same file, which then gets both streams, in the order in which the application
 wrote them. The request fails (`NEW_REQUEST_FAILED`) and starts no application if an endpoint does
 not open within 10 seconds.
+
+`nanvixd` opens a FIFO for reading (`stdin`) at once, without waiting for a writer, as the client
+may have closed its write end before: `ctr run` does so when its own standard input is empty. A
+writer may open the FIFO until 10 seconds after the request: the application then reads what it
+writes, until every writer closed the FIFO. If no writer opens it by then, the standard input of
+the application ends.
 
 The application does not notice the reader of an output endpoint going away. `nanvixd` holds a read
 end of each output FIFO, which it must be allowed to read (a request whose output FIFO it may only

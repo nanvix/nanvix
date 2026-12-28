@@ -408,27 +408,27 @@ async fn fifo_opens_give_up_without_permission_for_the_other_end() {
     use ::std::os::unix::fs::PermissionsExt;
     let directory: TempDir = TempDir::new().expect("failed to create temporary directory");
     let fifo: String = mkfifo(&directory, "fifo");
-    // nanvixd may open the FIFO only for reading, as stdin, or only for writing, as stdout.
-    for (mode, named) in [
-        (0o400, paths(Some(&fifo), None, None)),
-        (0o200, paths(None, Some(&fifo), None)),
+    // nanvixd may open the FIFO only for reading, as stdin, which opens at once without a writer,
+    // or only for writing, as stdout, which gives up once nobody opened it for reading in time.
+    for (mode, named, opens) in [
+        (0o400, paths(Some(&fifo), None, None), true),
+        (0o200, paths(None, Some(&fifo), None), false),
     ] {
         ::std::fs::set_permissions(&fifo, ::std::fs::Permissions::from_mode(mode))
             .expect("failed to set FIFO permissions");
         let opened: Result<StdioEndpoints> =
             StdioEndpoints::open(named, Duration::from_millis(100)).await;
-        assert!(opened.is_err(), "FIFO without a peer should not open (mode={mode:o})");
+        assert_eq!(opened.is_ok(), opens, "FIFO without a peer (mode={mode:o})");
     }
-    // No read end is left open, even by an open whose request stops waiting for it, as once another
-    // endpoint failed, which interrupts it at once: a writer that does not wait finds no reader.
+    // No read end of a stdin FIFO is left open once another endpoint failed: a writer that does
+    // not wait finds no reader.
     ::std::fs::set_permissions(&fifo, ::std::fs::Permissions::from_mode(0o600))
         .expect("failed to set FIFO permissions");
-    let deadline: Instant = Instant::now() + RELAY_TIMEOUT;
-    let (pinned, _): (File, bool) = pin(&fifo, deadline).await.expect("failed to pin FIFO");
-    let mut reading = Box::pin(open_fifo_reader(pinned, deadline));
-    assert!(timeout(PENDING_TIME, &mut reading).await.is_err(), "the open should wait");
-    drop(reading);
-    ::tokio::time::sleep(PENDING_TIME).await;
+    let output: String = mkfifo(&directory, "out");
+    let opened: Result<StdioEndpoints> =
+        StdioEndpoints::open(paths(Some(&fifo), Some(&output), None), Duration::from_millis(100))
+            .await;
+    assert!(opened.is_err(), "FIFO without a reader should not open");
     let writer: ::std::io::Result<pipe::Sender> = pipe::OpenOptions::new().open_sender(&fifo);
     let error: Option<i32> = writer.err().and_then(|error| error.raw_os_error());
     assert_eq!(error, Some(::libc::ENXIO), "a read end of the FIFO is still open");
@@ -468,27 +468,72 @@ async fn fifo_open_stops_at_its_deadline() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn fifo_open_gives_up_with_interrupt_signal_blocked() {
+#[tokio::test(flavor = "multi_thread")]
+async fn stdin_fifo_closed_before_open_ends_at_deadline() {
     let directory: TempDir = TempDir::new().expect("failed to create temporary directory");
-    let fifo: String = mkfifo(&directory, "fifo");
-    // SAFETY: an all-zero `sigset_t` is a valid value, which `sigemptyset()` then initializes.
-    let (mut blocked, mut previous): (::libc::sigset_t, ::libc::sigset_t) =
-        unsafe { (::std::mem::zeroed(), ::std::mem::zeroed()) };
-    // The thread that opens the FIFO inherits the mask of this one, as it starts it.
-    // SAFETY: `blocked` and `previous` are valid signal sets.
-    unsafe {
-        ::libc::sigemptyset(&mut blocked);
-        ::libc::sigaddset(&mut blocked, INTERRUPT_SIGNAL);
-        ::libc::pthread_sigmask(::libc::SIG_BLOCK, &blocked, &mut previous);
+    let fifo: String = mkfifo(&directory, "in");
+    // A client opens its write end, and closes it before nanvixd opens the FIFO, never to open it
+    // again: `ctr run` does so with an empty standard input, as containerd/fifo releases the open
+    // of its write end, which waits for a reader, by opening the read end itself.
+    let writer: ::std::thread::JoinHandle<io::Result<File>> = {
+        let fifo: String = fifo.clone();
+        ::std::thread::spawn(move || OpenOptions::new().write(true).open(fifo))
+    };
+    while !writer.is_finished() {
+        drop(receiver(&fifo));
+        sleep(OPEN_RETRY_INTERVAL).await;
     }
-    let named: StdioPaths<'_> = paths(Some(&fifo), None, None);
-    let opened = timeout(RELAY_TIMEOUT, StdioEndpoints::open(named, Duration::from_millis(100)));
-    let opened: Option<Result<StdioEndpoints>> = opened.await.ok();
-    // SAFETY: `previous` holds the mask of this thread before this test.
-    unsafe { ::libc::pthread_sigmask(::libc::SIG_SETMASK, &previous, ::std::ptr::null_mut()) };
-    let opened: Result<StdioEndpoints> = opened.expect("the open should give up at its deadline");
-    assert!(opened.is_err(), "FIFO without a writer should not open");
+    drop(
+        writer
+            .join()
+            .expect("writer thread panicked")
+            .expect("failed to open FIFO for writing"),
+    );
+
+    // The endpoint opens at once, and the guest gets the end of its input at the deadline, until
+    // which a writer could still open the FIFO.
+    let deadline: Duration = Duration::from_millis(500);
+    let opened_at: Instant = Instant::now();
+    let opened =
+        timeout(PENDING_TIME, StdioEndpoints::open(paths(Some(&fifo), None, None), deadline));
+    let endpoints: StdioEndpoints = opened
+        .await
+        .expect("the open should not wait for a writer")
+        .expect("failed to open endpoints");
+    let (mut guest, relay) = FakeGuest::relay(endpoints);
+    assert!(guest.read_stdin().await.is_empty(), "the guest should read no input");
+    assert!(opened_at.elapsed() >= deadline, "the input should not end before the deadline");
+    drop(guest);
+    relay.join().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn stdin_fifo_writer_may_open_late() {
+    let directory: TempDir = TempDir::new().expect("failed to create temporary directory");
+    let fifo: String = mkfifo(&directory, "in");
+    // A writer may open the FIFO once nanvixd opened it. The guest gets no end of its input until
+    // then, and then what the writer writes, and the end of its input once the writer closes the
+    // FIFO, even without writing: long before the deadline, which the reads of the guest outlast.
+    for input in [&b"late"[..], b""] {
+        let named: StdioPaths<'_> = paths(Some(&fifo), None, None);
+        let opened = timeout(PENDING_TIME, StdioEndpoints::open(named, RELAY_TIMEOUT * 6));
+        let endpoints: StdioEndpoints = opened
+            .await
+            .expect("the open should not wait for a writer")
+            .expect("failed to open endpoints");
+        let (mut guest, relay) = FakeGuest::relay(endpoints);
+        let early = timeout(PENDING_TIME, guest.stdin.recv()).await;
+        assert!(early.is_err(), "the input should not end before a writer opens the FIFO");
+        let mut writer: pipe::Sender = pipe::OpenOptions::new()
+            .open_sender(&fifo)
+            .expect("nanvixd should hold the FIFO open for reading");
+        writer.write_all(input).await.expect("stdin write failed");
+        drop(writer);
+        assert_eq!(guest.read_stdin().await, input, "the guest should read stdin to its end");
+        drop(guest);
+        relay.join().await;
+    }
 }
 
 #[cfg(windows)]
