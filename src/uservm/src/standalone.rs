@@ -111,6 +111,15 @@ use ::tokio::{
 use crate::perf::PerfTimings;
 
 //==================================================================================================
+// Modules
+//==================================================================================================
+
+mod session;
+
+use session::SessionRelay;
+pub use session::StandaloneVmSession;
+
+//==================================================================================================
 // Type Aliases
 //==================================================================================================
 
@@ -475,6 +484,8 @@ pub struct StandaloneVmHandle {
     _io_resp_rx: mpsc::Receiver<IoControlResponse>,
     /// Signals that await the acknowledgment of the guest kernel.
     signal_requests: Arc<SignalRequests>,
+    /// Host side of the session of the VM, until it is taken (see [`Self::take_session`]).
+    session: Option<StandaloneVmSession>,
     /// Performance timings collector for fine-grained startup breakdown.
     #[cfg(feature = "profile-time")]
     perf_timings: PerfTimings,
@@ -610,6 +621,8 @@ impl StandaloneVmHandle {
         let signal_requests: Arc<SignalRequests> =
             Arc::new(SignalRequests::new(inbound_data_tx.downgrade(), io_counters.clone()));
         let io_signal_requests: IoSignalRequests = IoSignalRequests(signal_requests.clone());
+        let (session_relay, session): (SessionRelay, StandaloneVmSession) =
+            StandaloneVmSession::channel(inbound_data_tx.downgrade(), io_counters.clone());
         let io_handle: JoinHandle<()> = tokio::spawn(async move {
             standalone_io_handler(
                 standalone_data_rx,
@@ -625,6 +638,7 @@ impl StandaloneVmHandle {
                 denied_paths,
                 io_signal_requests,
                 host_io,
+                session_relay,
             )
             .await;
         });
@@ -666,6 +680,7 @@ impl StandaloneVmHandle {
             _io_cmd_tx: io_cmd_tx,
             _io_resp_rx: io_resp_rx,
             signal_requests,
+            session: Some(session),
             #[cfg(feature = "profile-time")]
             perf_timings,
         };
@@ -692,6 +707,21 @@ impl StandaloneVmHandle {
             watchdog_aborter: self.watchdog_handle.abort_handle(),
             signal_requests: self.signal_requests.clone(),
         }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Takes the host side of the session of the VM, which drives the exec supervisor of the
+    /// guest, if the guest runs one as its init process. Until then, the events of the supervisor
+    /// wait in a channel, which drops new ones once it fills.
+    ///
+    /// # Returns
+    ///
+    /// The host side of the session, or `None` if it was taken already.
+    ///
+    pub fn take_session(&mut self) -> Option<StandaloneVmSession> {
+        self.session.take()
     }
 
     ///
@@ -897,6 +927,7 @@ fn extract_tid(source: ::sys::ipc::MessageSender) -> ThreadIdentifier {
 /// - `signal_requests`: Signals that await the acknowledgment of the guest kernel, which the
 ///   handler completes as acknowledgments arrive, and which close once the handler stops.
 /// - `host_io`: Host I/O state of the guest, which the handler records for snapshots.
+/// - `session`: Relays the events of the exec supervisor of the guest to the host.
 ///
 #[allow(clippy::too_many_arguments)]
 async fn standalone_io_handler(
@@ -913,6 +944,7 @@ async fn standalone_io_handler(
     denied_paths: Vec<DeniedPath>,
     signal_requests: IoSignalRequests,
     host_io: HostIo,
+    session: SessionRelay,
 ) {
     let console_input_tx: mpsc::Sender<ConsoleInputRequest> = spawn_console_input_broker(
         input_rx,
@@ -1237,6 +1269,9 @@ async fn standalone_io_handler(
                         {
                             error!("standalone io_handler: console input broker is unavailable");
                         }
+                    },
+                    header if header.is_session_event() => {
+                        session.relay(msg.source, &syscall_msg, &host_io);
                     },
                     header if header.is_hostfs() => {
                         let source_pid: ProcessIdentifier = { msg.source }.pid;
