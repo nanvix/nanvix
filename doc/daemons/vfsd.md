@@ -486,7 +486,9 @@ by itself.
 ### Console Protocol
 
 At startup, `vfsd` sends a console-input subscription. The kernel later sends
-`ConsoleInputAvailable` over IKC. Notifications are accepted only from the kernel sender.
+`ConsoleInputAvailable` over IKC. Notifications are accepted only from the kernel sender. A VM
+restored from a snapshot keeps the subscription, which the snapshot holds (see
+[Snapshotting](../snapshotting.md), §3.1), so `vfsd` does not send it again.
 
 A console read follows this service-side protocol:
 

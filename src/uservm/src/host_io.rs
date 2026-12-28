@@ -15,6 +15,11 @@
 //! or socket open. Messages that the host sends to the guest of its own accord, such as signals,
 //! wait while a snapshot is checked and taken (see [`HostIo::delivery`]).
 //!
+//! The console-input subscription of `vfsd` is host state too, which the snapshot keeps instead:
+//! `vfsd` takes it once, at its startup, so the host of a VM restored from a snapshot that follows
+//! it notifies `vfsd` of console input without a new one (see
+//! [`HostIo::restore_console_subscription`]).
+//!
 
 //==================================================================================================
 // Imports
@@ -39,6 +44,7 @@ use ::std::sync::{
     },
 };
 use ::tokio::sync::{
+    Notify,
     OwnedRwLockReadGuard,
     OwnedRwLockWriteGuard,
     RwLock,
@@ -83,6 +89,10 @@ struct State {
     /// Lock that the host holds for reading while it delivers a message to the guest, and that a
     /// snapshot holds for writing from its check until it is taken.
     deliveries: Arc<RwLock<()>>,
+    /// Whether `vfsd` took the console-input subscription of the guest, which a snapshot keeps.
+    console_subscribed: AtomicBool,
+    /// Notified once a snapshot restored the console-input subscription of `vfsd`.
+    console_restored: Notify,
 }
 
 ///
@@ -108,6 +118,8 @@ pub struct HostRequest {
 pub struct SnapshotGuard {
     /// Write lock of the deliveries of messages to the guest.
     _deliveries: OwnedRwLockWriteGuard<()>,
+    /// Whether `vfsd` took the console-input subscription of the guest.
+    console_subscribed: bool,
 }
 
 ///
@@ -156,6 +168,8 @@ impl HostIo {
                 network_calls: Arc::new(AtomicUsize::new(0)),
                 network: OnceLock::new(),
                 deliveries: Arc::new(RwLock::new(())),
+                console_subscribed: AtomicBool::new(false),
+                console_restored: Notify::new(),
             }),
         }
     }
@@ -171,6 +185,28 @@ impl HostIo {
     /// forwards it to the I/O handler.
     pub fn count_guest_message(&self) {
         self.state.guest_messages.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Records that `vfsd` took the console-input subscription of the guest, which a snapshot
+    /// keeps (see [`SnapshotGuard::console_subscribed`]). The I/O handler records it as it hands
+    /// the subscription to the console input broker.
+    pub fn subscribe_console(&self) {
+        self.state.console_subscribed.store(true, Ordering::SeqCst);
+    }
+
+    /// Restores the console-input subscription that `vfsd` took before the snapshot from which the
+    /// VM was restored, which `vfsd` does not take again. The console input broker then notifies
+    /// `vfsd` of input, as it did before the snapshot (see
+    /// [`HostIo::console_subscription_restored`]).
+    pub fn restore_console_subscription(&self) {
+        self.subscribe_console();
+        self.state.console_restored.notify_one();
+    }
+
+    /// Waits until a snapshot restored the console-input subscription of `vfsd` (see
+    /// [`HostIo::restore_console_subscription`]).
+    pub async fn console_subscription_restored(&self) {
+        self.state.console_restored.notified().await;
     }
 
     ///
@@ -307,6 +343,7 @@ impl HostIo {
             trace!("check_snapshot(): no live host I/O");
             return Ok(SnapshotCheck::Ready(SnapshotGuard {
                 _deliveries: deliveries,
+                console_subscribed: state.console_subscribed.load(Ordering::SeqCst),
             }));
         }
         let live: Vec<String> = live
@@ -331,6 +368,14 @@ impl HostRequest {
         Self {
             requests: requests.clone(),
         }
+    }
+}
+
+impl SnapshotGuard {
+    /// Returns whether `vfsd` took the console-input subscription of the guest, which the snapshot
+    /// must keep.
+    pub fn console_subscribed(&self) -> bool {
+        self.console_subscribed
     }
 }
 

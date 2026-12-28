@@ -337,7 +337,7 @@ struct IoHandlerHarness {
     guest_rx: mpsc::Receiver<IkcFrame>,
     output_rx: mpsc::Receiver<Vec<u8>>,
     error_rx: Option<mpsc::Receiver<Vec<u8>>>,
-    _input_tx: mpsc::Sender<Vec<u8>>,
+    input_tx: mpsc::Sender<Vec<u8>>,
     counters: MessageCounters,
     signal_requests: Arc<SignalRequests>,
     host_io: HostIo,
@@ -385,7 +385,7 @@ impl IoHandlerHarness {
             guest_rx,
             output_rx,
             error_rx: separate_stderr.then_some(error_rx),
-            _input_tx: input_tx,
+            input_tx,
             counters,
             signal_requests,
             host_io,
@@ -601,6 +601,33 @@ async fn io_handler_keeps_stderr_apart_on_request() {
         assert_eq!(harness.output_rx.recv().await.as_deref(), Some(&b"out"[..]));
         harness.shutdown().await;
     }
+}
+
+/// A VM restored from a snapshot keeps the console-input subscription that vfsd took before it,
+/// which vfsd does not take again: the I/O handler notifies vfsd of console input, with no new
+/// subscription.
+#[tokio::test]
+async fn restored_console_subscription_notifies_vfsd_of_input() {
+    let mut harness: IoHandlerHarness = IoHandlerHarness::spawn();
+    harness.host_io.restore_console_subscription();
+    harness
+        .input_tx
+        .send(b"input".to_vec())
+        .await
+        .expect("the console input broker should take input");
+
+    let notification: Message = match harness.recv().await {
+        IkcFrame::Message(notification) => Some(notification),
+        IkcFrame::Bulk(_) => None,
+    }
+    .expect("expected a notification, received a bulk frame");
+    let destination: MessageReceiver = notification.destination;
+    let kind: SystemCallMessageKind = SystemCallMessage::try_from_bytes(notification.payload)
+        .expect("the notification should decode")
+        .kind();
+    assert!(destination.pid == ProcessIdentifier::VFSD, "the notification should target vfsd");
+    assert!(kind == SystemCallMessageKind::ConsoleInputAvailable, "unexpected kind: {kind:?}");
+    harness.shutdown().await;
 }
 
 /// Returns the error of a snapshot that `live`, the live host I/O, prevents.

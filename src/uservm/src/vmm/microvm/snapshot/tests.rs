@@ -64,3 +64,38 @@ async fn request_with_an_open_host_file_is_refused() {
         .expect_err("the snapshot was not refused");
     assert_eq!(error.to_string(), "snapshot refused: live host I/O (open hostfs descriptors: 1)");
 }
+
+/// A snapshot holds the console-input subscription of vfsd, which the VMM restores with it: once
+/// vfsd took it, or once the VM was restored from a snapshot that holds it. A busy request takes no
+/// snapshot, so it holds nothing.
+#[tokio::test]
+async fn request_holds_the_console_subscription() {
+    let counters: MessageCounters = MessageCounters::new();
+    let host_io: HostIo = HostIo::new(counters.clone());
+    let request: SnapshotRequest = check_request(Some(&host_io))
+        .await
+        .expect("the snapshot was refused");
+    assert_eq!(request.console_subscription(), Some(0));
+    drop(request);
+
+    host_io.subscribe_console();
+    let request: SnapshotRequest = check_request(Some(&host_io))
+        .await
+        .expect("the snapshot was refused");
+    assert_eq!(request.console_subscription(), Some(1));
+    drop(request);
+
+    let restored: HostIo = HostIo::new(MessageCounters::new());
+    restored.restore_console_subscription();
+    let request: SnapshotRequest = check_request(Some(&restored))
+        .await
+        .expect("the snapshot was refused");
+    assert_eq!(request.console_subscription(), Some(1));
+    drop(request);
+
+    counters.increment_io_handler_messages_sent();
+    let request: SnapshotRequest = check_request(Some(&host_io))
+        .await
+        .expect("the snapshot was refused");
+    assert_eq!(request.console_subscription(), None);
+}

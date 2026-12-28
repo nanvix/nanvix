@@ -1044,6 +1044,19 @@ program_args = "--early"
 iterations = 1
 expected_exit_code = 32
 
+# A VM restored from a snapshot keeps the console-input subscription that vfsd took before the
+# snapshot: the restoring host tells vfsd of the end of the standard input, which the executor ends
+# in the restore phase only, so that a read of the restored workload returns instead of waiting for
+# good.
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "snapshot-restore"
+program = "./bin/test-rust-snapshot-test.initrd"
+program_args = "--read-stdin"
+iterations = 1
+expected_exit_code = 32
+time_limit_ms = 120000
+
 # The VMM refuses a snapshot while the guest holds a host file open, which a restored guest could
 # not use, and the VM ends with that error, which nanvixd reports with exit status 255.
 [[tests]]
