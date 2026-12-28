@@ -23,6 +23,16 @@
 //! first, no helper starts until it returns, and it starts the helper again if the image is not
 //! replaced and timers remain.
 //!
+//! The library also queues notifications for the helper from user space, such as those of the
+//! asynchronous I/O requests that call a function once they complete: [`expect()`] starts the
+//! helper, as a timer does, and keeps it running until the notifications that it expects were
+//! queued and their functions called; [`post()`] queues one, and wakes the helper with the `End`
+//! request of `timer_wait()`, after which the helper calls the functions of the queued
+//! notifications in turn, like those of the timers, and finishes if nothing is left to do. As the
+//! kernel reports the `End` request before the notifications of the timers, a stream of queued
+//! notifications delays the timers, as a function that blocks does. The child of `fork()` has none
+//! of them either.
+//!
 
 //==================================================================================================
 // Imports
@@ -36,6 +46,7 @@ use crate::{
     pthread,
     rpc::SignalMaskGuard,
 };
+use ::alloc::collections::VecDeque;
 use ::config::{
     kernel::MAX_THREADS,
     memory_layout::USER_THREAD_STACK_SIZE,
@@ -131,6 +142,16 @@ struct Exec {
     depth: usize,
 }
 
+/// Notification that the library queues for the helper thread from user space, such as the
+/// completion of an asynchronous I/O request.
+#[derive(Clone, Copy)]
+pub(crate) struct Notice {
+    /// Function to call.
+    function: extern "C" fn(sigval),
+    /// Argument of the function.
+    value: sigval,
+}
+
 /// Timers that call a function, and the helper thread that calls them.
 struct Notifier {
     /// State of the helper thread.
@@ -144,11 +165,19 @@ struct Notifier {
     timers: [Option<ThreadTimer>; TIMER_MAX],
     /// Cookie of the next timer.
     next_cookie: usize,
+    /// Notifications that the library queued from user space, oldest first.
+    notices: VecDeque<Notice>,
+    /// Number of notifications that the library expects to queue, for which `notices` has room.
+    expected: usize,
 }
 
 // SAFETY: the library never dereferences the value of a timer, which it only passes back to the
 // function of the timer, as `timer_create()` requires.
 unsafe impl Send for ThreadTimer {}
+
+// SAFETY: the library never dereferences the value of a notification, which it only passes back to
+// the function of the notification.
+unsafe impl Send for Notice {}
 
 //==================================================================================================
 // Global Variables
@@ -162,7 +191,33 @@ static NOTIFIER: Mutex<Notifier> = Mutex::new(Notifier {
     execs: [None; MAX_THREADS],
     timers: [None; TIMER_MAX],
     next_cookie: 1,
+    notices: VecDeque::new(),
+    expected: 0,
 });
+
+//==================================================================================================
+// Implementations
+//==================================================================================================
+
+impl Notice {
+    ///
+    /// # Description
+    ///
+    /// Creates a notification that calls `function` with `value`.
+    ///
+    /// # Parameters
+    ///
+    /// - `function`: Function to call.
+    /// - `value`: Argument of the function.
+    ///
+    /// # Returns
+    ///
+    /// The notification.
+    ///
+    pub(crate) const fn new(function: extern "C" fn(sigval), value: sigval) -> Self {
+        Self { function, value }
+    }
+}
 
 //==================================================================================================
 // Standalone Functions
@@ -260,6 +315,85 @@ pub(crate) fn delete_timer(timer_id: u32) -> Result<(), Error> {
 ///
 /// # Description
 ///
+/// Expects `count` notifications that the library queues later with [`post()`]: starts the helper
+/// thread if it does not run, unless `execv()` runs, and makes room for them, so that queuing them
+/// allocates nothing. The helper runs until they were all queued and their functions called, unless
+/// [`forget_expected()`] forgets them.
+///
+/// # Parameters
+///
+/// - `count`: Number of notifications.
+///
+/// # Returns
+///
+/// Upon success, empty is returned. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::TryAgain`] if the helper thread cannot be created, or if there is no room for the
+///   notifications.
+///
+pub(crate) fn expect(count: usize) -> Result<(), Error> {
+    if count == 0 {
+        return Ok(());
+    }
+    let _signal_mask: Option<SignalMaskGuard> = SignalMaskGuard::block_all().ok();
+    let mut notifier: MaskedGuard<'_, Notifier> = reap_finished(lock_masked(&NOTIFIER));
+    let expected: usize = notifier.expected.saturating_add(count);
+    if let Err(_error) = notifier.notices.try_reserve(expected) {
+        let reason: &str = "no room for notifications";
+        ::syslog::warn!("expect(): {reason} ({_error:?})");
+        return Err(Error::new(ErrorCode::TryAgain, reason));
+    }
+    if notifier.helper == Helper::Stopped && !executing(&notifier) {
+        notifier.helper = Helper::Running(start_helper()?);
+    }
+    notifier.expected = expected;
+    Ok(())
+}
+
+///
+/// # Description
+///
+/// Forgets `count` notifications that [`expect()`] expected, which the library does not queue, and
+/// finishes the helper thread if nothing is left for it to do.
+///
+/// # Parameters
+///
+/// - `count`: Number of notifications.
+///
+pub(crate) fn forget_expected(count: usize) {
+    if count == 0 {
+        return;
+    }
+    let mut notifier: MaskedGuard<'_, Notifier> = lock_masked(&NOTIFIER);
+    notifier.expected = notifier.expected.saturating_sub(count);
+    finish_if_idle(&notifier);
+}
+
+///
+/// # Description
+///
+/// Queues a notification that [`expect()`] expected, and wakes the helper thread, or else the next
+/// one, which calls its function.
+///
+/// # Parameters
+///
+/// - `notice`: Notification.
+///
+pub(crate) fn post(notice: Notice) {
+    let mut notifier: MaskedGuard<'_, Notifier> = lock_masked(&NOTIFIER);
+    notifier.expected = notifier.expected.saturating_sub(1);
+    // `expect()` made room for the notification, so this allocates nothing.
+    notifier.notices.push_back(notice);
+    if let Err(_error) = __kcall_timer_end_wait() {
+        ::syslog::warn!("post(): failed to wake the helper ({_error:?})");
+    }
+}
+
+///
+/// # Description
+///
 /// Stops the helper thread before `execv()`, as the kernel replaces the image of a process that has
 /// a single thread only, and joins a helper that finished before, but not itself. The helper first
 /// finishes the function that it runs, if any. A helper that calls `execv()` itself goes on. No
@@ -311,14 +445,14 @@ pub(crate) fn stop_helper() {
 ///
 /// Ends the `execv()` call that [`stop_helper()`] began, once it did not replace the image, and
 /// starts the helper thread again if no other `execv()` call runs, no helper runs, and timers that
-/// call a function remain. The signal mask of the caller is preserved.
+/// call a function, or notifications, remain. The signal mask of the caller is preserved.
 ///
 pub(crate) fn restart_helper() {
     let _signal_mask: Option<SignalMaskGuard> = SignalMaskGuard::block_all().ok();
     let mut notifier: MaskedGuard<'_, Notifier> = lock_masked(&NOTIFIER);
     end_exec(&mut notifier, pthread::pthread_self());
     let mut notifier: MaskedGuard<'_, Notifier> = reap_finished(notifier);
-    if notifier.helper == Helper::Stopped && !executing(&notifier) && has_timers(&notifier) {
+    if notifier.helper == Helper::Stopped && !executing(&notifier) && has_clients(&notifier) {
         // If it cannot start, the next timer that calls a function starts it.
         if let Ok(helper) = start_helper() {
             notifier.helper = Helper::Running(helper);
@@ -354,10 +488,10 @@ pub(crate) unsafe fn unlock_after_fork() {
 ///
 /// # Description
 ///
-/// Forgets the timers, the helper threads and the `execv()` calls of the other threads in the
-/// child, which has none of them, and unlocks the timers. The thread of the child goes on with its
-/// own `execv()` calls, if a signal handler forked during one. This is the `child` fork handler of
-/// the timers.
+/// Forgets the timers, the notifications, the helper threads and the `execv()` calls of the other
+/// threads in the child, which has none of them, and unlocks the timers. The thread of the child
+/// goes on with its own `execv()` calls, if a signal handler forked during one. This is the `child`
+/// fork handler of the timers.
 ///
 /// # Safety
 ///
@@ -377,6 +511,8 @@ pub(crate) unsafe fn reset_in_child() {
         }
     }
     notifier.timers = [None; TIMER_MAX];
+    notifier.notices.clear();
+    notifier.expected = 0;
 }
 
 /// Starts the helper thread, failing with [`ErrorCode::TryAgain`] if it cannot be created. The
@@ -394,9 +530,10 @@ fn start_helper() -> Result<pthread_t, Error> {
     Ok(thread)
 }
 
-/// Ends the wait of the helper once no timer that calls a function remains, so that it finishes.
+/// Ends the wait of the helper once no timer that calls a function, and no notification, remains,
+/// so that it finishes.
 fn finish_if_idle(notifier: &Notifier) {
-    if matches!(notifier.helper, Helper::Running(_)) && !has_timers(notifier) {
+    if matches!(notifier.helper, Helper::Running(_)) && !has_clients(notifier) {
         if let Err(_error) = __kcall_timer_end_wait() {
             ::syslog::warn!("finish_if_idle(): failed to end the wait of the helper ({_error:?})");
         }
@@ -406,6 +543,12 @@ fn finish_if_idle(notifier: &Notifier) {
 /// Reports whether a timer that calls a function remains.
 fn has_timers(notifier: &Notifier) -> bool {
     notifier.timers.iter().any(Option::is_some)
+}
+
+/// Reports whether the helper has something left to do: a timer that calls a function, or a
+/// notification that the library queued or expects.
+fn has_clients(notifier: &Notifier) -> bool {
+    has_timers(notifier) || (notifier.expected != 0) || !notifier.notices.is_empty()
 }
 
 /// Reports whether an `execv()` call is in progress, during which no helper starts.
@@ -488,8 +631,8 @@ fn block_signals() {
     }
 }
 
-/// Helper thread, which takes the notifications of the timers that call a function and calls their
-/// functions, until it finishes.
+/// Helper thread, which takes the notifications of the timers that call a function, and those that
+/// the library queued, and calls their functions, until it finishes.
 extern "C" fn helper(_arg: usize) -> usize {
     // No handler can run on the helper, which thus takes the lock of the timers directly.
     block_signals();
@@ -500,16 +643,27 @@ extern "C" fn helper(_arg: usize) -> usize {
         join(finished);
         NOTIFIER.lock().finished = None;
     }
+    // A helper that has nothing to do finishes at once, as if its wait ended.
+    let mut ended: bool = true;
     loop {
+        // The library queues its notifications without the kernel, and then ends the wait of the
+        // helper, so that it takes them.
+        // TODO (#3924): interleave the queued notifications with those of the timers.
+        while let Some(notice) = take_notice(me) {
+            call(notice.function, notice.value);
+        }
+        if !keeps_running(me, ended) {
+            break;
+        }
         let mut value: sigval = sigval {
             sival_ptr: ptr::null_mut(),
         };
-        let ended: bool = match __kcall_timer_wait(&mut value) {
+        ended = match __kcall_timer_wait(&mut value) {
             Ok(Some(timer_id)) => {
                 // SAFETY: the kernel wrote the whole value, the cookie of the timer.
                 let cookie: usize = unsafe { value.sival_ptr }.addr();
                 if let Some(timer) = find_timer(timer_id, cookie) {
-                    call(timer);
+                    call(timer.function, timer.value);
                 }
                 false
             },
@@ -523,9 +677,6 @@ extern "C" fn helper(_arg: usize) -> usize {
                 break;
             },
         };
-        if !keeps_running(me, ended) {
-            break;
-        }
     }
     0
 }
@@ -538,11 +689,20 @@ fn find_timer(timer_id: u32, cookie: usize) -> Option<ThreadTimer> {
         .filter(|timer| timer.cookie == cookie)
 }
 
-/// Calls the function of a timer, then blocks every signal again, as the function may unblock some.
+/// Takes the oldest notification that the library queued, while `me` is the running helper.
+fn take_notice(me: pthread_t) -> Option<Notice> {
+    let mut notifier: MutexGuard<'_, Notifier> = NOTIFIER.lock();
+    if notifier.helper != Helper::Running(me) {
+        return None;
+    }
+    notifier.notices.pop_front()
+}
+
+/// Calls `function` with `value`, then blocks every signal again, as the function may unblock some.
 /// If the function calls `pthread_exit()`, a new helper takes over (see [`hand_over()`]).
-fn call(timer: ThreadTimer) {
+fn call(function: extern "C" fn(sigval), value: sigval) {
     pthread::pthread_cleanup_push(Some(hand_over), ptr::null_mut());
-    (timer.function)(timer.value);
+    function(value);
     pthread::pthread_cleanup_pop(false);
     block_signals();
 }
@@ -561,7 +721,7 @@ extern "C" fn hand_over(_arg: *mut c_void) {
             let mut notifier: MutexGuard<'_, Notifier> = NOTIFIER.lock();
             if notifier.helper != Helper::Running(me)
                 || executing(&notifier)
-                || !has_timers(&notifier)
+                || !has_clients(&notifier)
             {
                 finish(&mut notifier, me);
                 return;
@@ -580,13 +740,13 @@ extern "C" fn hand_over(_arg: *mut c_void) {
 }
 
 /// Reports whether the helper thread `me` goes on once it took a notification, or once its wait
-/// `ended`. It finishes once `execv()` stopped it and its wait ended, once no timer is left, and if
-/// it is a copy that a function that forked left in a child of `fork()`.
+/// `ended`. It finishes once `execv()` stopped it and its wait ended, once nothing is left for it to
+/// do, and if it is a copy that a function that forked left in a child of `fork()`.
 fn keeps_running(me: pthread_t, ended: bool) -> bool {
     let mut notifier: MutexGuard<'_, Notifier> = NOTIFIER.lock();
     match notifier.helper {
         Helper::Running(helper) if helper == me => {
-            !(ended && !has_timers(&notifier) && finish(&mut notifier, me))
+            !(ended && !has_clients(&notifier) && finish(&mut notifier, me))
         },
         Helper::Stopping(helper) if helper == me => !ended,
         _ => false,

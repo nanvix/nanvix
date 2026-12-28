@@ -412,6 +412,19 @@ impl RequestState {
 ///
 /// The table has one possible entry per kernel thread. Every access must hold this lock, and code
 /// running under the lock must not allocate, deallocate, or re-enter request-state handling.
+///
+/// The table is a single, per-process-image instance, as the cache of the process identifier is
+/// (see `crate::kcall::pm`). A C-linked guest image links several independently-compiled static
+/// archives that each embed their own compilation of this crate, such as `libnvx_crt0.a` and
+/// `libc.a`, and a thread that returns from its start routine exits through the copy of
+/// `_do_exit_thread()` of one archive, which must release the entry that the requests of another
+/// archive claimed. Without a shared symbol, link-time optimization makes the table private to each
+/// archive: the entries of the threads that exited would then stay claimed, and the requests of
+/// later threads would fail with [`ErrorCode::NoBufferSpace`] once the table is full. A stable
+/// export name with `weak` linkage collapses the copies of the archives into one instance at link
+/// time, and is harmless for a single-compilation Rust binary.
+#[cfg_attr(feature = "kcall", unsafe(export_name = "__nanvix_sys_request_states"))]
+#[cfg_attr(feature = "kcall", linkage = "weak")]
 pub(super) static REQUEST_STATES: OwnerLock<[RequestState; ::config::kernel::MAX_THREADS]> =
     OwnerLock::new([const { RequestState::new() }; ::config::kernel::MAX_THREADS]);
 

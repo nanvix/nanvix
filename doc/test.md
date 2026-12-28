@@ -144,6 +144,11 @@ buffered stream was flushed, as if it called `exit(0)`. A thread that such a han
 joins must not exit the child again before the handler returns, while a signal handler that ends
 the exiting thread during an `atexit()` handler must not keep it from exiting the child: the
 `atexit()` handlers that remain must still run, and the stream must still be flushed.
+It also checks that threads that issue a request to `vfsd` (`getcwd()`) and return from their start
+routines, one after another and more of them than may exist at once, all succeed: a thread that
+exits must release the state of its requests, which the C library keeps for at most that many
+threads, also in release builds, where each static archive of the image embeds its own compilation
+of the `sys` crate.
 The `posix/test-c-thread-exit` suite parks a request of a helper thread in a daemon, then ends the
 thread with `pthread_exit()` from a signal handler, which runs before the C library can cancel the
 request, while its siblings keep running. A sibling must still reap the child that the dead thread
@@ -445,7 +450,14 @@ leaves its target open, also as the target is at or above the soft limit on open
 them on its descriptor did; and `lio_listio()`, which waits for its requests with `LIO_WAIT` (and
 fails with `EIO` if one fails, or with `EINTR` once a handler ran), queues none of an invalid list
 (`EINVAL`), or of a list that does not fit in `AIO_MAX` (`EAGAIN`), as well as
-`_POSIX_ASYNCHRONOUS_IO` and `AIO_LISTIO_MAX`, which `sysconf()` reports.
+`_POSIX_ASYNCHRONOUS_IO` and `AIO_LISTIO_MAX`, which `sysconf()` reports. Its `SIGEV_THREAD` cases
+check that a write, a read, a synchronization, and a canceled request call their functions once
+they completed, on another thread than the main one; that a list of `lio_listio()` with
+`LIO_NOWAIT` calls its function once all its requests completed, and an empty list at once, while
+`LIO_WAIT` ignores it; that a child of `fork()` gets no notification of its parent, and that its
+own requests notify theirs; and that `exec()`, while a notification is pending, replaces the image,
+or delivers the notification once it fails as another thread remains. `SIGEV_SIGNAL` still fails
+with `EINVAL`.
 The `posix/test-c-stdio` suite covers formatted input from files, redirected standard input,
 and pipes: integer, floating-point, string, character, scanset, and `%n` conversions, suppression,
 field widths, unread delimiters, relative seeks, and EOF/error indicators. Scansets support byte ranges

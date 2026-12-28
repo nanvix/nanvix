@@ -12,10 +12,12 @@
  * targets the process while the worker waits, fork() with requests in progress, exec() with
  * requests in progress, which must wait for them, also for a read into a shared mapping of a file,
  * which exec() must then write back, waits for requests, their cancellation, close() and dup2() on
- * descriptors with requests in progress, synchronizations, and lists of requests.
+ * descriptors with requests in progress, synchronizations, lists of requests, and the notification of
+ * completions with SIGEV_THREAD, also with fork() and exec() while notifications are pending.
  *
  * The suite ELF is staged a second time in its RAMFS image as /bin/prog, which the exec() test
- * runs with argv[1] == "aio-exec" to check that the requests of the previous image completed.
+ * runs with argv[1] == "aio-exec" to check that the requests of the previous image completed, and
+ * with argv[1] == "aio-exec-notify", with which it exits at once.
  */
 
 //==================================================================================================
@@ -29,6 +31,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -47,6 +50,9 @@
 
 /* argv[1] sentinel that selects the role that checks the requests of the previous image. */
 #define EXEC_MARKER "aio-exec"
+
+/* argv[1] sentinel that selects the role that exits at once, with status zero. */
+#define EXEC_NOTIFY_MARKER "aio-exec-notify"
 
 /* File that the tests read and write. */
 #define FILE_PATH "aio.tmp"
@@ -86,6 +92,17 @@
 /* Thread that ran the handler of SIGUSR1. */
 static volatile pthread_t handler_thread;
 
+/* Main thread of the suite. */
+static pthread_t main_thread;
+
+/* Number of calls of the functions of the notifications of completions (SIGEV_THREAD). */
+static atomic_int notices;
+
+/* Number of these calls that found a request of theirs in progress. */
+static atomic_int early_notices;
+
+/* Number of these calls that ran on the main thread. */
+static atomic_int notices_on_main;
 /* Whether the handler of SIGUSR1 ran. */
 static volatile sig_atomic_t caught = 0;
 
@@ -181,6 +198,50 @@ static void *signal_later(void *arg)
     return (NULL);
 }
 
+/* Records a call of the function of a notification, which `cb` requests, unless it is null. */
+static void record_notice(const struct aiocb *cb)
+{
+    if ((cb != NULL) && (aio_error(cb) == EINPROGRESS)) {
+        atomic_fetch_add(&early_notices, 1);
+    }
+    if (pthread_equal(pthread_self(), main_thread)) {
+        atomic_fetch_add(&notices_on_main, 1);
+    }
+}
+
+/* Function of the notification of a request, whose control block `value` points to. */
+static void on_request(union sigval value)
+{
+    record_notice(value.sival_ptr);
+    atomic_fetch_add(&notices, 1);
+}
+
+/* Function of the notification of a list, whose control blocks `value` points to, up to a null. */
+static void on_list(union sigval value)
+{
+    for (struct aiocb *const *list = value.sival_ptr; *list != NULL; list++) {
+        record_notice(*list);
+    }
+    atomic_fetch_add(&notices, 1);
+}
+
+/* Makes `event` notify a completion by calling `function` with `value`. */
+static void notify_thread(struct sigevent *event, void (*function)(union sigval), void *value)
+{
+    memset(event, 0, sizeof(*event));
+    event->sigev_notify = SIGEV_THREAD;
+    event->sigev_notify_function = function;
+    event->sigev_value.sival_ptr = value;
+}
+
+/* Waits until the functions of `expected` notifications were called in all. */
+static void wait_notices(int expected)
+{
+    for (int i = 0; atomic_load(&notices) < expected; i++) {
+        assert(i < POLL_LIMIT);
+        sleep_ms(POLL_MS);
+    }
+}
 /* Returns a descriptor number that is not open. */
 static int closed_fd(int fd)
 {
@@ -368,7 +429,8 @@ static void test_errors(void)
     assert((aio_return(&cb) == -1) && (errno == EINVAL));
 
     // Invalid requests fail at once: a negative priority offset, a length beyond SSIZE_MAX, a null
-    // buffer, and notifications other than SIGEV_NONE.
+    // buffer, and notifications that are not supported: SIGEV_SIGNAL, SIGEV_THREAD without a
+    // function, and an unknown method.
     int fd = create(FILE_PATH);
     char byte = 'b';
     prepare(&cb, fd, &byte, 1, 0);
@@ -888,7 +950,7 @@ static void test_fsync(void)
     fprintf(stderr, "testing aio_fsync() ... ");
 
     // Errors: an invalid operation, a null control block, a descriptor that is not open, and a
-    // notification other than SIGEV_NONE.
+    // notification that is not supported (SIGEV_SIGNAL).
     int fd = create(FILE_PATH);
     struct aiocb sync;
     prepare(&sync, fd, NULL, 0, 0);
@@ -1105,6 +1167,224 @@ static void test_listio(void)
     fprintf(stderr, "passed\n");
 }
 
+/* Tests the notification of completions with SIGEV_THREAD. */
+static void test_notify(void)
+{
+    fprintf(stderr, "testing SIGEV_THREAD notifications ... ");
+    int base = atomic_load(&notices);
+
+    // A write, a read, and a synchronization call their functions once they completed, on another
+    // thread.
+    int fd = create(FILE_PATH);
+    char data[] = "notify";
+    char got[6] = {0};
+    struct aiocb wr, rd, sync;
+    prepare(&wr, fd, data, 6, 0);
+    notify_thread(&wr.aio_sigevent, on_request, &wr);
+    assert(aio_write(&wr) == 0);
+    wait_notices(base + 1);
+    expect_done(&wr, 6);
+    prepare(&rd, fd, got, 6, 0);
+    notify_thread(&rd.aio_sigevent, on_request, &rd);
+    assert(aio_read(&rd) == 0);
+    wait_notices(base + 2);
+    expect_done(&rd, 6);
+    assert(memcmp(got, data, 6) == 0);
+    prepare(&sync, fd, NULL, 0, 0);
+    notify_thread(&sync.aio_sigevent, on_request, &sync);
+    assert(aio_fsync(O_SYNC, &sync) == 0);
+    wait_notices(base + 3);
+    expect_done(&sync, 0);
+
+    // A request that is canceled notifies its completion too. A read that waits for data from a
+    // pipe holds it in the queue.
+    int gate[2];
+    assert(pipe(gate) == 0);
+    char byte = 0;
+    struct aiocb held, canceled;
+    prepare(&held, gate[0], &byte, 1, 0);
+    assert(aio_read(&held) == 0);
+    prepare(&canceled, fd, got, 1, 0);
+    notify_thread(&canceled.aio_sigevent, on_request, &canceled);
+    assert(aio_read(&canceled) == 0);
+    assert(aio_cancel(fd, &canceled) == AIO_CANCELED);
+    wait_notices(base + 4);
+    assert(aio_error(&canceled) == ECANCELED);
+    assert(write(gate[1], "g", 1) == 1);
+    expect_done(&held, 1);
+
+    // A list notifies its completion once all its requests completed, which notify theirs. An empty
+    // list notifies at once, and LIO_WAIT ignores the notification of the list.
+    struct aiocb cbs[2];
+    struct aiocb *list[] = {&cbs[0], &cbs[1], NULL};
+    for (int i = 0; i < 2; i++) {
+        prepare(&cbs[i], fd, &got[i], 1, i);
+        cbs[i].aio_lio_opcode = LIO_READ;
+        notify_thread(&cbs[i].aio_sigevent, on_request, &cbs[i]);
+    }
+    struct sigevent sig;
+    notify_thread(&sig, on_list, list);
+    assert(lio_listio(LIO_NOWAIT, list, 2, &sig) == 0);
+    wait_notices(base + 7);
+    for (int i = 0; i < 2; i++) {
+        expect_done(&cbs[i], 1);
+    }
+    struct aiocb *none[] = {NULL};
+    notify_thread(&sig, on_list, none);
+    assert(lio_listio(LIO_NOWAIT, none, 1, &sig) == 0);
+    wait_notices(base + 8);
+    assert(lio_listio(LIO_WAIT, list, 2, &sig) == 0);
+    wait_notices(base + 10);
+    for (int i = 0; i < 2; i++) {
+        expect_done(&cbs[i], 1);
+    }
+
+    // Each function ran once, on another thread, once its requests completed.
+    sleep_ms(SETTLE_MS);
+    assert(atomic_load(&notices) == (base + 10));
+    assert(atomic_load(&early_notices) == 0);
+    assert(atomic_load(&notices_on_main) == 0);
+
+    assert(close(gate[0]) == 0);
+    assert(close(gate[1]) == 0);
+    assert(close(fd) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/* Tests fork() while a notification is pending. */
+static void test_notify_fork(void)
+{
+    fprintf(stderr, "testing fork() with notifications pending ... ");
+
+    // A read that waits for data from a pipe notifies its completion.
+    int gate[2];
+    assert(pipe(gate) == 0);
+    char byte = 0;
+    struct aiocb rd;
+    prepare(&rd, gate[0], &byte, 1, 0);
+    notify_thread(&rd.aio_sigevent, on_request, &rd);
+    int base = atomic_load(&notices);
+    assert(aio_read(&rd) == 0);
+
+    // The child gets no notification of the requests of its parent, and its own requests notify
+    // their completions.
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        sleep_ms(2 * SETTLE_MS);
+        if (atomic_load(&notices) != base) {
+            _exit(1);
+        }
+        int fd = create(FILE_PATH);
+        char child[] = "child";
+        struct aiocb wr;
+        prepare(&wr, fd, child, 5, 0);
+        notify_thread(&wr.aio_sigevent, on_request, &wr);
+        if (aio_write(&wr) != 0) {
+            _exit(2);
+        }
+        wait_notices(base + 1);
+        if ((wait_for(&wr) != 0) || (aio_return(&wr) != 5) || (close(fd) != 0)) {
+            _exit(3);
+        }
+        _exit(0);
+    }
+    assert(write(gate[1], "f", 1) == 1);
+    wait_notices(base + 1);
+    expect_done(&rd, 1);
+    join_child(pid);
+    assert(atomic_load(&notices) == (base + 1));
+    assert(atomic_load(&early_notices) == 0);
+
+    assert(close(gate[0]) == 0);
+    assert(close(gate[1]) == 0);
+    assert(unlink(FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
+
+/*
+ * Queues, in a child, a write that notifies its completion behind a read that waits for data from
+ * `gate`, and calls exec(), which waits for them, so that the notification is pending while exec()
+ * runs. The exit status of the child is zero if exec() replaced the image, or if `writer` starts a
+ * thread that writes the data, so that exec() fails, and the notification then arrives.
+ */
+static void exec_with_notice(int gate[2], int ready, int writer)
+{
+    int fd = open(EXEC_FILE_PATH, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    char byte = 0;
+    char data[] = "exec";
+    struct aiocb held, wr;
+    prepare(&held, gate[0], &byte, 1, 0);
+    prepare(&wr, fd, data, 4, 0);
+    notify_thread(&wr.aio_sigevent, on_request, &wr);
+    int base = atomic_load(&notices);
+    if ((fd < 0) || (aio_read(&held) != 0) || (aio_write(&wr) != 0)) {
+        _exit(1);
+    }
+    pthread_t thread;
+    if (writer && (pthread_create(&thread, NULL, write_later, &gate[1]) != 0)) {
+        _exit(2);
+    }
+    if ((ready >= 0) && (write(ready, "r", 1) != 1)) {
+        _exit(3);
+    }
+    char *const argv[] = {(char *)"prog", (char *)EXEC_NOTIFY_MARKER, NULL};
+    (void)execv(TARGET_PATH, argv);
+    if (!writer || (errno != EPERM)) {
+        _exit(4);
+    }
+    wait_notices(base + 1);
+    if ((wait_for(&wr) != 0) || (aio_return(&wr) != 4) || (pthread_join(thread, NULL) != 0)) {
+        _exit(5);
+    }
+    _exit(0);
+}
+
+/* Tests exec() while a notification is pending. */
+static void test_notify_exec(void)
+{
+    fprintf(stderr, "testing exec() with notifications pending ... ");
+
+    // An exec() that fails, as another thread remains, leaves the notification to the helper thread
+    // that starts again.
+    int gate[2];
+    assert(pipe(gate) == 0);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        exec_with_notice(gate, -1, 1);
+    }
+    join_child(pid);
+    assert(close(gate[0]) == 0);
+    assert(close(gate[1]) == 0);
+
+    // An exec() that waits for the requests replaces the image once they completed, as in
+    // test_exec(), although the notification is pending.
+    int ready[2];
+    assert(pipe(gate) == 0);
+    assert(pipe(ready) == 0);
+    pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        exec_with_notice(gate, ready[1], 0);
+    }
+    assert(close(ready[1]) == 0);
+    char byte = 0;
+    if (read(ready[0], &byte, 1) == 1) {
+        sleep_ms(EXEC_SETTLE_MS);
+        assert(write(gate[1], "g", 1) == 1);
+    }
+    join_child(pid);
+    assert(close(gate[0]) == 0);
+    assert(close(gate[1]) == 0);
+    assert(close(ready[0]) == 0);
+    assert(unlink(EXEC_FILE_PATH) == 0);
+
+    fprintf(stderr, "passed\n");
+}
 /*
  * Checks, in the image that exec() started, that the requests of the previous image completed, and
  * that this image runs requests. Returns zero on success, and a distinct non-zero code otherwise.
@@ -1178,6 +1458,10 @@ int main(int argc, char *argv[])
     if ((argc >= 2) && (strcmp(argv[1], EXEC_MARKER) == 0)) {
         return (verify_exec());
     }
+    if ((argc >= 2) && (strcmp(argv[1], EXEC_NOTIFY_MARKER) == 0)) {
+        return (0);
+    }
+    main_thread = pthread_self();
 
     alarm(ALARM_SECONDS);
 
@@ -1194,6 +1478,9 @@ int main(int argc, char *argv[])
     test_close();
     test_fsync();
     test_listio();
+    test_notify();
+    test_notify_fork();
+    test_notify_exec();
 
     return (0);
 }

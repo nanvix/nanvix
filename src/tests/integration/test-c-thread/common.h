@@ -27,6 +27,9 @@ extern void test_pthread_cond_timedwait(void);
 // Tests if threads can be created and joined.
 extern void test_pthread_create_join(void);
 
+// Tests if a thread that issues a request and returns releases the state of its requests.
+extern void test_pthread_exit_ipc(void);
+
 // Tests if statically initialized mutexes can be used for synchronization.
 extern void test_pthread_mutex_static_init(void);
 

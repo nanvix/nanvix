@@ -157,6 +157,7 @@ int main(int argc, const char *argv[])
     test_pthread_getattr_np_garbage();
     test_pthread_getschedparam();
     test_pthread_create_join();
+    test_pthread_exit_ipc();
     test_thread_cputime();
     test_pthread_getcpuclockid();
     test_pthread_mutex_static_init();
