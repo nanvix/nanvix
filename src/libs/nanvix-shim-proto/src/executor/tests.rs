@@ -281,8 +281,10 @@ async fn run_returns_after_shutdown_once_no_task_is_left() {
         "run() returned while a task was left"
     );
 
+    let mut delete: api::DeleteRequest = api::DeleteRequest::new();
+    delete.id = "test".to_string();
     let deleted: api::DeleteResponse = client
-        .delete(context(), &api::DeleteRequest::new())
+        .delete(context(), &delete)
         .await
         .expect("Delete failed");
     assert_eq!(deleted.exit_status, EXIT_STATUS);

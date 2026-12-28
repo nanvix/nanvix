@@ -155,6 +155,7 @@ fn make_sandbox_config(
         stdin: PathBuf::new(),
         stdout: PathBuf::new(),
         stderr: PathBuf::new(),
+        terminal: false,
         rootfs_mounts: vec![],
     }
 }

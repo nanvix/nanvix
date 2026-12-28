@@ -255,6 +255,7 @@ fn sandbox_with_stdio(stdin: &str, stdout: &str, stderr: &str) -> SandboxConfig 
         stdin: PathBuf::from(stdin),
         stdout: PathBuf::from(stdout),
         stderr: PathBuf::from(stderr),
+        terminal: false,
         rootfs_mounts: Vec::new(),
     }
 }
@@ -879,6 +880,7 @@ async fn cancelled_prepare_leaves_nothing_after_cleanup() {
         stdin: PathBuf::new(),
         stdout: PathBuf::new(),
         stderr: PathBuf::new(),
+        terminal: false,
         rootfs_mounts: Vec::new(),
     };
     let runtime: StandaloneRuntime = StandaloneRuntime::new("test".to_string(), config);
@@ -934,6 +936,7 @@ async fn prepare_rejects_rootfs_mounts() {
         stdin: PathBuf::new(),
         stdout: PathBuf::new(),
         stderr: PathBuf::new(),
+        terminal: false,
         // The mount of the default snapshotter (windows): the scratch snapshot of the container, on
         // its image layers.
         rootfs_mounts: vec![(
@@ -996,6 +999,7 @@ async fn prepare_extracts_lcow_rootfs_until_cleanup() {
         stdin: PathBuf::new(),
         stdout: PathBuf::new(),
         stderr: PathBuf::new(),
+        terminal: false,
         rootfs_mounts: vec![(
             "lcow-layer".to_string(),
             dir.path().join("scratch").display().to_string(),
