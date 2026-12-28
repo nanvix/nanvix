@@ -1105,7 +1105,10 @@ impl Service<Request<Incoming>> for HttpClient {
                     match Self::serve_new(state, &msg).await {
                         Ok(response) => message::MessageResponse::New(response),
                         Err(error) => {
-                            let reason: String = format!("failed to process NEW request: {error}");
+                            // The reply names the cause of the failure too, such as why an
+                            // endpoint did not open.
+                            let reason: String =
+                                format!("failed to process NEW request: {error:#}");
                             error!("{reason}");
                             return Ok(Self::error_response(
                                 StatusCode::INTERNAL_SERVER_ERROR,

@@ -121,9 +121,11 @@ done < <(sudo docker image inspect --format \
 [[ ${#label_args[@]} -gt 0 ]] || fail "${DOCKER_IMAGE} has no com.nanvix.* labels."
 
 echo "=== Running ${CONTAINER_ID} with ${RUNTIME} ==="
+# ctr copies its standard input to the task: give it an empty one, as CI does, rather than the
+# terminal of whoever runs the test.
 status=0
 output="$(sudo timeout --kill-after=10 "${SMOKE_TIMEOUT}" ctr run --rm \
-    --runtime "${RUNTIME}" "${label_args[@]}" "${CTR_IMAGE}" "${CONTAINER_ID}" 2>&1)" ||
+    --runtime "${RUNTIME}" "${label_args[@]}" "${CTR_IMAGE}" "${CONTAINER_ID}" 2>&1 </dev/null)" ||
     status=$?
 echo "${output}"
 

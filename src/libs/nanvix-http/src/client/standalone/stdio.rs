@@ -10,6 +10,11 @@
 //! `/dev/null`. Once the guest exits, the relay writes the output that is still queued, and then
 //! closes the endpoints, so that their readers get EOF after the last byte.
 //!
+//! A FIFO of the standard input opens without waiting for a writer, as its client may have closed
+//! its write end already: `ctr run` does so with an empty standard input. A writer may still open
+//! it until the deadline of the request: the guest reads what it writes, and then EOF, once every
+//! writer closed the FIFO. If none opened it by the deadline, the guest gets EOF then.
+//!
 //! The guest does not notice an output endpoint whose reader goes away. On Unix, nanvixd holds a
 //! read end of each output FIFO, which it must be allowed to read, so that the writes of the guest
 //! wait while nobody reads, and a reader that opens the FIFO again gets the rest: the relay closes
@@ -41,11 +46,7 @@ use ::std::{
             FileTypeExt,
             OpenOptionsExt,
         },
-        io::{
-            AsRawFd,
-            FromRawFd,
-        },
-        thread::JoinHandleExt,
+        io::AsRawFd,
     },
     path::PathBuf,
 };
@@ -77,7 +78,7 @@ use ::tokio::{
 #[cfg(unix)]
 use ::tokio::{
     net::unix::pipe,
-    task::JoinHandle,
+    time::sleep_until,
 };
 use ::uservm::standalone::StandaloneVmIo;
 
@@ -85,27 +86,22 @@ use ::uservm::standalone::StandaloneVmIo;
 // Constants
 //==================================================================================================
 
-/// Time within which the host endpoints that a NEW request names must open.
+/// Time within which the host endpoints that a NEW request names must open, and within which a
+/// writer must open a FIFO of the standard input, which otherwise ends.
 pub(super) const ENDPOINT_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Size of the buffer into which the relay reads the standard input endpoint.
 const INPUT_BUFFER_SIZE: usize = 4096;
 
 /// Interval at which an endpoint that cannot be opened yet is opened again: a named pipe whose
-/// instances are busy on Windows, or a FIFO without a reader on Unix. A FIFO open that waits for a
-/// writer past its deadline, or a named pipe write that the relay cancels, is interrupted at this
-/// interval, until it ends.
+/// instances are busy on Windows, or a FIFO without a reader on Unix. The relay checks at this
+/// interval whether a writer opened a FIFO of the standard input, and interrupts a named pipe write
+/// that it cancels, until the write ends.
 const OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Interval at which the relay checks whether a reader took what an output FIFO still holds.
 #[cfg(unix)]
 const FIFO_DRAIN_INTERVAL: Duration = Duration::from_millis(50);
-
-/// Signal that interrupts the open of a FIFO that still waits for its writer past its deadline:
-/// `SIGURG`, which nothing else sends to nanvixd, and which is ignored by default, as the Go
-/// runtime uses it.
-#[cfg(unix)]
-const INTERRUPT_SIGNAL: ::libc::c_int = ::libc::SIGURG;
 
 /// Error with which opening a named pipe whose instances are all busy fails (`ERROR_PIPE_BUSY`).
 #[cfg(windows)]
@@ -115,8 +111,22 @@ const ERROR_PIPE_BUSY: i32 = 231;
 // Structures
 //==================================================================================================
 
+/// Reads the host endpoint of the standard input of a guest.
+type InputReader = Box<dyn AsyncRead + Send + Unpin>;
+
+///
+/// # Description
+///
 /// Host endpoint from which the guest reads its standard input.
-type InputEndpoint = Box<dyn AsyncRead + Send + Unpin>;
+///
+enum InputEndpoint {
+    /// File, or named pipe, which the relay reads.
+    Reader(InputReader),
+    /// FIFO, open for reading without blocking, and the deadline until which a writer may open it
+    /// (see [`wait_for_writer()`]).
+    #[cfg(unix)]
+    Fifo(File, Instant),
+}
 
 /// Write that the thread of a [`PipeWriter`] makes, along with where it reports its result.
 #[cfg(windows)]
@@ -314,7 +324,8 @@ impl StdioEndpoints {
     ///
     /// Opens host endpoints, all at the same time, so that a client may open their other ends in
     /// any order. Standard output and error that name the same file share one endpoint, which then
-    /// gets both streams in the order in which the guest writes them.
+    /// gets both streams in the order in which the guest writes them. A FIFO of the standard input
+    /// opens without waiting for a writer, which may open it until the deadline of the endpoints.
     ///
     /// # Parameters
     ///
@@ -324,7 +335,7 @@ impl StdioEndpoints {
     /// # Returns
     ///
     /// On success, returns the open endpoints. On failure, returns an error if an endpoint cannot
-    /// be opened in time, as a FIFO whose other end nobody opens.
+    /// be opened in time, as an output FIFO that nobody opens for reading.
     ///
     pub(super) async fn open(paths: StdioPaths<'_>, open_timeout: Duration) -> Result<Self> {
         let deadline: Instant = Instant::now() + open_timeout;
@@ -481,13 +492,14 @@ where
 ///
 /// # Description
 ///
-/// Opens the endpoint from which the guest reads its standard input: a FIFO on Unix, or a named
-/// pipe on Windows, opened for reading only, or a file, read from its start.
+/// Opens the endpoint from which the guest reads its standard input: a FIFO on Unix, without
+/// waiting for a writer, or a named pipe on Windows, opened for reading only, or a file, read from
+/// its start.
 ///
 /// # Parameters
 ///
 /// - `path`: Path of the endpoint.
-/// - `deadline`: Time by which the endpoint must open.
+/// - `deadline`: Time by which the endpoint must open, and by which a writer must open a FIFO.
 ///
 /// # Returns
 ///
@@ -498,8 +510,7 @@ async fn open_input(path: &str, deadline: Instant) -> io::Result<InputEndpoint> 
     let file: ::tokio::fs::File = {
         let (pinned, fifo): (File, bool) = pin(path, deadline).await?;
         if fifo {
-            let fifo: File = open_fifo_reader(pinned, deadline).await?;
-            return Ok(Box::new(pipe::Receiver::from_file(fifo)?));
+            return Ok(InputEndpoint::Fifo(open_fifo_reader(&pinned)?, deadline));
         }
         // Anything else opens through the descriptor that pins it, which a FIFO, whose open would
         // wait for a writer past the deadline, cannot replace meanwhile.
@@ -511,11 +522,11 @@ async fn open_input(path: &str, deadline: Instant) -> io::Result<InputEndpoint> 
     let file: ::tokio::fs::File = {
         if ::uservm::is_windows_named_pipe(path) {
             let pipe = || ClientOptions::new().write(false).open(path);
-            return Ok(Box::new(open_named_pipe(deadline, pipe).await?));
+            return Ok(InputEndpoint::Reader(Box::new(open_named_pipe(deadline, pipe).await?)));
         }
         timeout_at(deadline, ::tokio::fs::File::open(path)).await??
     };
-    Ok(Box::new(file))
+    Ok(InputEndpoint::Reader(Box::new(file)))
 }
 
 ///
@@ -630,111 +641,105 @@ async fn pin(path: &str, deadline: Instant) -> io::Result<(File, bool)> {
 ///
 /// # Description
 ///
-/// Opens a pinned FIFO for reading, waiting for its writer, as a blocking open does.
-///
-/// The open blocks a thread of its own, which a task of its own interrupts past the deadline, or as
-/// soon as the caller stops waiting, as once another endpoint failed: the task sends
-/// [`INTERRUPT_SIGNAL`] to the thread until it ends, which needs no permission to open the FIFO for
-/// writing. So no reader outlives its request, to take input that a later request then misses.
+/// Opens a pinned FIFO for reading, without waiting for a writer, as its client may have closed its
+/// write end before nanvixd opened the FIFO, and never open it again: `ctr run` does so with an
+/// empty standard input. The relay waits for a writer instead (see [`wait_for_writer()`]).
 ///
 /// # Parameters
 ///
 /// - `pinned`: FIFO, as [`pin()`] pins it.
-/// - `deadline`: Time by which a writer must open the FIFO.
 ///
 /// # Returns
 ///
-/// On success, returns the open FIFO. On failure, returns the error of the open, or a time-out.
+/// On success, returns the FIFO, open for reading without blocking. On failure, returns the error
+/// of the open, as once nanvixd may not read the FIFO.
 ///
 #[cfg(unix)]
-async fn open_fifo_reader(pinned: File, deadline: Instant) -> io::Result<File> {
-    install_interrupt_handler()?;
-    let fifo: CString = CString::new(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
-    let (opened_tx, mut opened_rx) = oneshot::channel::<io::Result<File>>();
-    let thread: ::std::thread::JoinHandle<()> = ::std::thread::Builder::new()
-        .name("fifo-open".to_string())
-        .spawn(move || {
-            // The thread may inherit the signal blocked, and then could not be interrupted.
-            if let Err(error) = unblock_interrupt_signal() {
-                let _ = opened_tx.send(Err(error));
-                return;
-            }
-            let opened: io::Result<File> = loop {
-                // The FIFO opens only while the task waits for it, which may stop waiting even
-                // before the thread starts.
-                if opened_tx.is_closed() {
-                    break Err(io::ErrorKind::TimedOut.into());
-                }
-                // SAFETY: `fifo` is a NUL-terminated path. Unlike `File::open()`, which opens again
-                // once a signal interrupts it, this open then fails with `EINTR`.
-                let fd: ::libc::c_int =
-                    unsafe { ::libc::open(fifo.as_ptr(), ::libc::O_RDONLY | ::libc::O_CLOEXEC) };
-                if fd >= 0 {
-                    // SAFETY: `fd` is an open descriptor that nothing else owns.
-                    break Ok(unsafe { File::from_raw_fd(fd) });
-                }
-                let error: io::Error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    break Err(error);
-                }
-            };
-            drop(pinned);
-            let _ = opened_tx.send(opened);
-        })?;
-    let (_waiting, mut gone) = oneshot::channel::<()>();
-    let opener: JoinHandle<io::Result<File>> = ::tokio::spawn(async move {
-        let opened: Option<Result<io::Result<File>, _>> = ::tokio::select! {
-            opened = timeout_at(deadline, &mut opened_rx) => opened.ok(),
-            _ = &mut gone => None,
+fn open_fifo_reader(pinned: &File) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(::libc::O_NONBLOCK)
+        .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+}
+
+///
+/// # Description
+///
+/// Waits until a writer opens a FIFO that nanvixd opened for reading without waiting for one, or
+/// until a deadline. A FIFO reads as at its end while it has no writer, so the relay may not take
+/// that for the end of the input before a writer opened the FIFO: a client may open its write end
+/// once nanvixd opened the FIFO, or may have closed it before, which nanvixd cannot tell apart.
+///
+/// The wait checks the FIFO every [`OPEN_RETRY_INTERVAL`]: a poll tells whether it holds data, or
+/// whether a writer opened and closed it meanwhile (`POLLHUP`, which a reader that opened a FIFO
+/// without a writer gets only once one came), and a read tells whether a writer holds it open, as
+/// the read then fails as it would block, unless it reads what the writer wrote.
+///
+/// # Parameters
+///
+/// - `fifo`: FIFO, open for reading without blocking.
+/// - `deadline`: Time until which a writer may open the FIFO.
+/// - `buffer`: Buffer into which the wait reads the FIFO.
+///
+/// # Returns
+///
+/// Once a writer opened the FIFO, returns the number of bytes that the wait read into `buffer`,
+/// which may be zero, or `None` if no writer opened the FIFO by the deadline. On failure, returns
+/// the error of the read.
+///
+#[cfg(unix)]
+async fn wait_for_writer(
+    mut fifo: &File,
+    deadline: Instant,
+    buffer: &mut [u8],
+) -> io::Result<Option<usize>> {
+    loop {
+        let mut polled: ::libc::pollfd = ::libc::pollfd {
+            fd: fifo.as_raw_fd(),
+            events: ::libc::POLLIN,
+            revents: 0,
         };
-        if let Some(opened) = opened {
-            return opened.unwrap_or_else(|_| Err(io::Error::other("FIFO open gave no result")));
+        // SAFETY: `polled` names an open descriptor, and the poll returns at once.
+        if unsafe { ::libc::poll(&mut polled, 1, 0) } > 0 {
+            return Ok(Some(0));
         }
-        drop(opened_rx);
-        while !thread.is_finished() {
-            // SAFETY: `thread` is not joined, so that its handle still names it.
-            unsafe { ::libc::pthread_kill(thread.as_pthread_t(), INTERRUPT_SIGNAL) };
-            sleep(OPEN_RETRY_INTERVAL).await;
+        match io::Read::read(&mut fifo, buffer) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Some(0)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {},
+            Ok(0) if Instant::now() < deadline => {
+                sleep_until(deadline.min(Instant::now() + OPEN_RETRY_INTERVAL)).await;
+            },
+            Ok(0) => return Ok(None),
+            read => return read.map(Some),
         }
-        Err(io::Error::new(io::ErrorKind::TimedOut, "nobody opened the FIFO for writing"))
-    });
-    opener.await?
-}
-
-/// Installs the handler of [`INTERRUPT_SIGNAL`], once: it does nothing, and does not restart the
-/// call that the signal interrupts (no `SA_RESTART`), which then fails with `EINTR`.
-#[cfg(unix)]
-fn install_interrupt_handler() -> io::Result<()> {
-    extern "C" fn interrupt(_signal: ::libc::c_int) {}
-    static INSTALLED: ::std::sync::OnceLock<bool> = ::std::sync::OnceLock::new();
-    let installed: bool = *INSTALLED.get_or_init(|| {
-        // SAFETY: `action` is all zeros, and then names a handler that does nothing.
-        unsafe {
-            let mut action: ::libc::sigaction = ::std::mem::zeroed();
-            action.sa_sigaction = interrupt as extern "C" fn(::libc::c_int) as ::libc::sighandler_t;
-            ::libc::sigaction(INTERRUPT_SIGNAL, &action, ::std::ptr::null_mut()) == 0
-        }
-    });
-    installed
-        .then_some(())
-        .ok_or_else(|| io::Error::other("failed to install the handler of SIGURG"))
-}
-
-/// Unblocks [`INTERRUPT_SIGNAL`] for the calling thread, or fails as `pthread_sigmask()` does.
-#[cfg(unix)]
-fn unblock_interrupt_signal() -> io::Result<()> {
-    // SAFETY: `sigemptyset()` initializes `set`, before the other calls use it.
-    let result: ::libc::c_int = unsafe {
-        let mut set: ::libc::sigset_t = ::std::mem::zeroed();
-        ::libc::sigemptyset(&mut set);
-        ::libc::sigaddset(&mut set, INTERRUPT_SIGNAL);
-        ::libc::pthread_sigmask(::libc::SIG_UNBLOCK, &set, ::std::ptr::null_mut())
-    };
-    // Unlike most calls, `pthread_sigmask()` returns its error instead of setting `errno`.
-    match result {
-        0 => Ok(()),
-        error => Err(io::Error::from_raw_os_error(error)),
     }
+}
+
+///
+/// # Description
+///
+/// Waits for a writer of a FIFO of the standard input, as [`wait_for_writer()`] does, and then
+/// returns a reader of the FIFO, which starts with what the wait read, if anything.
+///
+/// # Parameters
+///
+/// - `fifo`: FIFO, open for reading without blocking.
+/// - `deadline`: Time until which a writer may open the FIFO.
+///
+/// # Returns
+///
+/// On success, returns the reader, or `None` if no writer opened the FIFO by the deadline. On
+/// failure, returns the error of a read of the FIFO, or of its registration with tokio.
+///
+#[cfg(unix)]
+async fn fifo_input(fifo: File, deadline: Instant) -> io::Result<Option<InputReader>> {
+    let mut read: Vec<u8> = vec![0u8; INPUT_BUFFER_SIZE];
+    let Some(length) = wait_for_writer(&fifo, deadline, &mut read).await? else {
+        return Ok(None);
+    };
+    read.truncate(length);
+    let fifo: pipe::Receiver = pipe::Receiver::from_file(fifo)?;
+    Ok(Some(Box::new(::std::io::Cursor::new(read).chain(fifo))))
 }
 
 ///
@@ -934,7 +939,7 @@ fn file_identity(file: &::std::fs::File) -> Option<FileIdentity> {
 ///
 /// Relays the standard input endpoint to the guest, until it reaches its end, or fails, and then
 /// drops `input_tx`, which delivers EOF to the standard input of the guest: at once, without an
-/// endpoint.
+/// endpoint, and at the deadline of a FIFO that no writer opened by then.
 ///
 /// # Parameters
 ///
@@ -942,22 +947,37 @@ fn file_identity(file: &::std::fs::File) -> Option<FileIdentity> {
 /// - `input_tx`: Channel from which the guest reads its standard input.
 ///
 async fn relay_input(endpoint: Option<InputEndpoint>, input_tx: mpsc::Sender<Vec<u8>>) {
-    let Some(mut reader) = endpoint else {
-        return;
-    };
-    let mut buffer: Vec<u8> = vec![0u8; INPUT_BUFFER_SIZE];
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) => break,
-            Ok(n) => {
-                if input_tx.send(buffer[..n].to_vec()).await.is_err() {
-                    break;
-                }
+    let reader: Option<InputReader> = match endpoint {
+        None => return,
+        Some(InputEndpoint::Reader(reader)) => Some(reader),
+        #[cfg(unix)]
+        Some(InputEndpoint::Fifo(fifo, deadline)) => match fifo_input(fifo, deadline).await {
+            Ok(None) => {
+                debug!("relay_input(): no writer opened the stdin endpoint in time");
+                None
             },
+            Ok(reader) => reader,
             Err(error) => {
                 warn!("relay_input(): failed to read stdin endpoint (error={error})");
-                break;
+                None
             },
+        },
+    };
+    if let Some(mut reader) = reader {
+        let mut buffer: Vec<u8> = vec![0u8; INPUT_BUFFER_SIZE];
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if input_tx.send(buffer[..n].to_vec()).await.is_err() {
+                        break;
+                    }
+                },
+                Err(error) => {
+                    warn!("relay_input(): failed to read stdin endpoint (error={error})");
+                    break;
+                },
+            }
         }
     }
     debug!("relay_input(): closing standard input of the guest");

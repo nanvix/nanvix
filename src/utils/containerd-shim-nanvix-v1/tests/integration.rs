@@ -53,6 +53,11 @@ const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 /// Time within which nanvixd and the shim must exit once asked to.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Time within which a guest whose stdin FIFO no writer opens exits at the end of its input, which
+/// nanvixd gives it once the endpoints of its NEW request had 10 seconds to open.
+#[cfg(unix)]
+const CLOSED_STDIN_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Signal with which containerd kills a task (`SIGTERM`, the default of `ctr task kill`).
 const SIGTERM: u32 = 15;
 
@@ -201,6 +206,35 @@ impl HeldStdin {
             _server: server,
         }
     }
+}
+
+/// Creates the stdin FIFO of a task, whose client opened and closed its write end before the task
+/// starts, never to open it again: `ctr run` does so with an empty standard input, as
+/// containerd/fifo releases the open of its write end, which waits for a reader, by opening the
+/// read end itself.
+#[cfg(unix)]
+fn closed_stdin(directory: &Path, id: &str) -> PathBuf {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path: PathBuf = directory.join(format!("{id}-stdin"));
+    let c_path: std::ffi::CString = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .expect("path should have no NUL");
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo failed");
+    let writer: std::thread::JoinHandle<std::io::Result<std::fs::File>> = {
+        let path: PathBuf = path.clone();
+        std::thread::spawn(move || std::fs::OpenOptions::new().write(true).open(path))
+    };
+    while !writer.is_finished() {
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path);
+        drop(reader.expect("failed to open the stdin FIFO for reading"));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let writer: std::io::Result<std::fs::File> = writer.join().expect("writer thread panicked");
+    drop(writer.expect("failed to open the stdin FIFO for writing"));
+    path
 }
 
 // ─── Full lifecycle: no ramfs ────────────────────────────────────────────────
@@ -363,6 +397,53 @@ async fn test_standalone_null_io() {
         .await
         .expect("the guest did not exit at the end of its input");
     assert_eq!(exit_code, 0, "the guest did not exit normally");
+
+    runtime.cleanup().await.unwrap();
+}
+
+// ─── Standard input closed before the task starts ───────────────────────────
+
+/// A client may close its write end of the stdin FIFO of a task before the task starts, as `ctr
+/// run` does with an empty standard input. The task still starts, and its guest, which echoes its
+/// input, exits once it reads the end of its input, which nanvixd gives it once no writer opened the
+/// FIFO in time.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_standalone_stdin_closed_before_start() {
+    let paths = match NanvixPaths::discover() {
+        Some(p) => p,
+        None => {
+            eprintln!("SKIP: Nanvix binaries not found. Set NANVIX_DIR.");
+            return;
+        },
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rootfs = tmp.path().join("rootfs");
+    build_rootfs(&rootfs, &paths.echo_elf, false);
+
+    let id: &str = "test-closed-stdin";
+    let runtime_config = paths.runtime_config(tmp.path());
+    let runtime = StandaloneRuntime::new(id.to_string(), runtime_config.clone());
+    let mut sandbox_config = make_sandbox_config(id, &rootfs, &runtime_config, false);
+    sandbox_config.stdin = closed_stdin(tmp.path(), id);
+    let stdout_file: PathBuf = tmp.path().join("stdout.log");
+    sandbox_config.stdout = stdout_file.clone();
+
+    runtime
+        .prepare(&sandbox_config, &CancellationToken::new())
+        .await
+        .unwrap();
+    runtime
+        .start()
+        .await
+        .expect("the task should start without a writer of its stdin FIFO");
+    let (exit_code, _) = tokio::time::timeout(CLOSED_STDIN_EXIT_TIMEOUT, runtime.wait())
+        .await
+        .expect("the guest did not get the end of its input");
+    assert_eq!(exit_code, 0, "the guest did not exit normally");
+    let stdout_output: String = std::fs::read_to_string(&stdout_file).unwrap_or_default();
+    assert_eq!(stdout_output, "", "the guest should have no input to echo");
 
     runtime.cleanup().await.unwrap();
 }
