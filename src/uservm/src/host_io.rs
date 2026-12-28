@@ -270,6 +270,11 @@ impl HostIo {
         }
     }
 
+    /// Returns whether the host serves a network call of the guest.
+    pub fn network_busy(&self) -> bool {
+        self.state.network_calls.load(Ordering::SeqCst) > 0
+    }
+
     /// Records that the exec supervisor of a session image takes the commands of the host, which
     /// the host that restores a snapshot of the guest could not send it.
     pub fn open_session(&self) {

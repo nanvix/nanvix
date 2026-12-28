@@ -626,7 +626,11 @@ impl StandaloneVmHandle {
             Arc::new(SignalRequests::new(inbound_data_tx.downgrade(), io_counters.clone()));
         let io_signal_requests: IoSignalRequests = IoSignalRequests(signal_requests.clone());
         let (session_relay, session): (SessionRelay, StandaloneVmSession) =
-            StandaloneVmSession::channel(inbound_data_tx.downgrade(), io_counters.clone());
+            StandaloneVmSession::channel(
+                inbound_data_tx.downgrade(),
+                io_counters.clone(),
+                host_io.clone(),
+            );
         let io_handle: JoinHandle<()> = tokio::spawn(async move {
             standalone_io_handler(
                 standalone_data_rx,

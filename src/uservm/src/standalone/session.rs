@@ -41,7 +41,15 @@ use ::syscall::{
         SessionOperationId,
     },
 };
-use ::tokio::sync::mpsc;
+use ::tokio::{
+    sync::mpsc,
+    time::{
+        Duration,
+        Instant,
+        sleep,
+        timeout_at,
+    },
+};
 
 //==================================================================================================
 // Constants
@@ -49,6 +57,15 @@ use ::tokio::sync::mpsc;
 
 /// Number of events that may wait for the host, which reads the few events of each command.
 const SESSION_EVENT_CAPACITY: usize = 64;
+
+/// Maximum time for which the end of a program waits for the host to serve the network calls of the
+/// guest. The host closes the sockets that a program left open in far less, but a call that blocks
+/// on the host, a receive for example, may never complete: one second is also the time for which
+/// the guest retries a snapshot while host I/O settles.
+pub(super) const NETWORK_SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Interval at which the end of a program checks whether the host still serves network calls.
+const NETWORK_SETTLE_INTERVAL: Duration = Duration::from_millis(1);
 
 //==================================================================================================
 // Structures
@@ -71,7 +88,8 @@ pub(super) struct SessionRelay {
 /// The commands fail until the supervisor reports [`SessionEvent::Ready`], and once the guest no
 /// longer runs. Each [`SessionExecRequest`] then gets [`SessionEvent::Busy`], or
 /// [`SessionEvent::Exited`] or [`SessionEvent::Failed`], after [`SessionEvent::Started`] if the
-/// process of its program started.
+/// process of its program started, the last two once the host served the network calls that the
+/// end of the program caused (see [`Self::next_event`]).
 pub struct StandaloneVmSession {
     /// Sends IKC frames to the guest, without keeping its input channel open.
     vm_input: mpsc::WeakSender<IkcFrame>,
@@ -83,6 +101,11 @@ pub struct StandaloneVmSession {
     events_rx: mpsc::Receiver<SessionEvent>,
     /// Keeps the parts of a request together, as the supervisor reassembles them in order.
     send_lock: ::tokio::sync::Mutex<()>,
+    /// Host I/O state of the guest, whose network calls the end of a program waits for.
+    host_io: HostIo,
+    /// End of a program that a dropped call to [`Self::next_event`] held back, and the time until
+    /// which it waits for the host.
+    held: Option<(SessionEvent, Instant)>,
 }
 
 //==================================================================================================
@@ -118,10 +141,12 @@ impl SessionRelay {
 
 impl StandaloneVmSession {
     /// Creates the side of the session that the I/O handler holds, and the one of the host, which
-    /// sends IKC frames to the guest through `vm_input`, and counts them in `counters`.
+    /// sends IKC frames to the guest through `vm_input`, counts them in `counters`, and waits for
+    /// the network calls that `host_io` records.
     pub(super) fn channel(
         vm_input: mpsc::WeakSender<IkcFrame>,
         counters: MessageCounters,
+        host_io: HostIo,
     ) -> (SessionRelay, Self) {
         let control: ControlThread = Arc::new(Mutex::new(None));
         let (events_tx, events_rx) = mpsc::channel(SESSION_EVENT_CAPACITY);
@@ -135,14 +160,39 @@ impl StandaloneVmSession {
             control,
             events_rx,
             send_lock: ::tokio::sync::Mutex::new(()),
+            host_io,
+            held: None,
         };
         (relay, session)
     }
 
     /// Waits for the next event of the exec supervisor, which is `None` once the I/O handler of the
-    /// VM stopped.
+    /// VM stopped. vfsd closes the sockets that a program leaves open without waiting for the host,
+    /// which serves each network call on a task of its own, so the next program could fail to bind
+    /// the address of one of them: [`SessionEvent::Exited`] and [`SessionEvent::Failed`] come once
+    /// the host serves no network call, or after `NETWORK_SETTLE_TIMEOUT`, with a warning. An end
+    /// that a dropped call held back comes first on the next call, which keeps its time limit.
     pub async fn next_event(&mut self) -> Option<SessionEvent> {
-        self.events_rx.recv().await
+        let (event, deadline): (SessionEvent, Instant) = match self.held.take() {
+            Some(held) => held,
+            None => (self.events_rx.recv().await?, Instant::now() + NETWORK_SETTLE_TIMEOUT),
+        };
+        if matches!(event, SessionEvent::Exited { .. } | SessionEvent::Failed { .. }) {
+            self.held = Some((event, deadline));
+            let host_io: &HostIo = &self.host_io;
+            let settled: bool = timeout_at(deadline, async {
+                while host_io.network_busy() {
+                    sleep(NETWORK_SETTLE_INTERVAL).await;
+                }
+            })
+            .await
+            .is_ok();
+            self.held = None;
+            if !settled {
+                warn!("standalone session: host network calls still run (event={event:?})");
+            }
+        }
+        Some(event)
     }
 
     /// Asks the exec supervisor to run a program. [`SessionExecRequest::new`] checked the limits

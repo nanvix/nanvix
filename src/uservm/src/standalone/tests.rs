@@ -397,7 +397,11 @@ impl IoHandlerHarness {
             Arc::new(SignalRequests::new(vm_stdin_tx.downgrade(), counters.clone()));
         let host_io: HostIo = HostIo::new(counters.clone());
         let (session_relay, session): (SessionRelay, StandaloneVmSession) =
-            StandaloneVmSession::channel(vm_stdin_tx.downgrade(), counters.clone());
+            StandaloneVmSession::channel(
+                vm_stdin_tx.downgrade(),
+                counters.clone(),
+                host_io.clone(),
+            );
         let handler: JoinHandle<()> = tokio::spawn(standalone_io_handler(
             vm_stdout_rx,
             vm_stdin_tx,
@@ -1192,4 +1196,78 @@ async fn console_poll_reply_is_in_transit_once_taken() {
     handle_poll_input_request(&vm_stdin_tx, &broker_tx, context, &poll, None, &counters).await;
     assert!(matches!(broker_rx.try_recv(), Ok(ConsoleInputRequest::PollStatus { .. })));
     assert_eq!(counters.get_io_handler_messages_sent(), 1, "the reply should be in transit");
+}
+
+/// The end of a program waits until the host served the network calls of the guest, such as the
+/// closes of the sockets that the program left open, before the session reports it.
+#[tokio::test]
+async fn session_holds_back_program_ends_while_network_calls_run() {
+    let mut harness: IoHandlerHarness = IoHandlerHarness::spawn();
+    harness
+        .send(session_event(SessionEvent::Ready, ProcessIdentifier::INIT))
+        .await;
+    let ready: Option<SessionEvent> =
+        tokio::time::timeout(REPLY_TIMEOUT, harness.session.next_event())
+            .await
+            .expect("READY should be relayed at once");
+    assert_eq!(ready, Some(SessionEvent::Ready));
+
+    let exited: SessionEvent = SessionEvent::Exited { op: 1, status: 0 };
+    let call: HostRequest = harness.host_io.network_call();
+    harness
+        .send(session_event(exited, ProcessIdentifier::INIT))
+        .await;
+    {
+        let next = harness.session.next_event();
+        tokio::pin!(next);
+        let early: Result<Option<SessionEvent>, tokio::time::error::Elapsed> =
+            tokio::time::timeout(Duration::from_millis(200), &mut next).await;
+        assert!(early.is_err(), "EXITED must wait for the network call ({early:?})");
+        drop(call);
+        let event: Option<SessionEvent> = tokio::time::timeout(REPLY_TIMEOUT, next)
+            .await
+            .expect("EXITED should follow the end of the network call");
+        assert_eq!(event, Some(exited));
+    }
+    harness.shutdown().await;
+}
+
+/// A network call that the host never completes holds the end of a program back for a bounded time.
+#[tokio::test]
+async fn session_reports_program_ends_once_the_network_wait_times_out() {
+    let mut harness: IoHandlerHarness = IoHandlerHarness::spawn();
+    let failed: SessionEvent = SessionEvent::Failed { op: 2, errno: 2 };
+    let _call: HostRequest = harness.host_io.network_call();
+    harness
+        .send(session_event(failed, ProcessIdentifier::INIT))
+        .await;
+    let start: ::std::time::Instant = ::std::time::Instant::now();
+    let event: Option<SessionEvent> =
+        tokio::time::timeout(REPLY_TIMEOUT, harness.session.next_event())
+            .await
+            .expect("FAILED should come once the wait times out");
+    assert_eq!(event, Some(failed));
+    assert!(start.elapsed() >= session::NETWORK_SETTLE_TIMEOUT, "FAILED must wait first");
+    harness.shutdown().await;
+}
+
+/// Calls that the caller drops before the time limit of the end of a program do not extend it.
+#[tokio::test]
+async fn session_keeps_the_network_wait_limit_across_dropped_calls() {
+    let mut harness: IoHandlerHarness = IoHandlerHarness::spawn();
+    let exited: SessionEvent = SessionEvent::Exited { op: 3, status: 1 };
+    let _call: HostRequest = harness.host_io.network_call();
+    harness
+        .send(session_event(exited, ProcessIdentifier::INIT))
+        .await;
+    let start: ::std::time::Instant = ::std::time::Instant::now();
+    let poll: Duration = session::NETWORK_SETTLE_TIMEOUT / 4;
+    let event: Option<SessionEvent> = loop {
+        if let Ok(event) = tokio::time::timeout(poll, harness.session.next_event()).await {
+            break event;
+        }
+        assert!(start.elapsed() < REPLY_TIMEOUT, "EXITED should come despite dropped calls");
+    };
+    assert_eq!(event, Some(exited));
+    harness.shutdown().await;
 }
