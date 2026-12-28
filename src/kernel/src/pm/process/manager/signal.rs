@@ -1135,12 +1135,12 @@ impl ProcessManager {
     ///
     /// # Description
     ///
-    /// Demand-allocates the pages of the running process's main-thread stack that the user region
+    /// Demand-allocates the pages of the stacks of the running process that the user region
     /// `[start, start + size)` covers but that are not mapped yet, following the same growth policy
     /// as user stack page faults.
     ///
-    /// This is best effort: pages outside the stack region are left alone, and a failed allocation
-    /// is logged and ends the scan. Either way, the caller's writability check rejects the region.
+    /// This is best effort: pages that lie on no stack are left alone, and a failed allocation is
+    /// logged and ends the scan. Either way, the caller's writability check rejects the region.
     ///
     /// # Parameters
     ///
@@ -1168,7 +1168,9 @@ impl ProcessManager {
                 Ok(Some(pte)) if pte.is_present()
             );
             if !mapped {
-                if let Err(error) = self.grow_user_stack(mm, page) {
+                // The lookup uses an address of the region on the page, which lies on the stack
+                // even if the stack starts in the middle of the page.
+                if let Err(error) = self.grow_user_stack(mm, page.max(start)) {
                     error!(
                         "failed to map stack page for signal frame (vaddr={vaddr:?}, {error:?})"
                     );

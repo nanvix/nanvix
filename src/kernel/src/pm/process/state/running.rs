@@ -250,6 +250,10 @@ impl RunningProcess {
         // slots of the new image.
         self.state.discard_sync_objects();
 
+        // Forget the stacks of the threads of the old image, whose ranges the new image may use for
+        // other memory. The new image runs on the stack region of the main thread.
+        self.state.stacks_mut().clear();
+
         // Carry the calling thread's blocked-signal mask and pending signals over to the initial
         // thread of the new image. A fresh thread starts with an empty mask and no pending signals,
         // which would otherwise unblock every signal and drop those pending against the caller.
@@ -492,6 +496,9 @@ impl RunningProcess {
         let existing_zombies: Option<NonEmptyVecDeque<ZombieThread>> = self.zombie;
 
         let pid: ProcessIdentifier = state.pid();
+        // No code runs on the stack of the thread once it exits, so the pages of the stack are no
+        // longer mapped on demand, before the joining thread releases the stack.
+        state.stacks_mut().remove(self.running.id());
         let (transition, ctx) = self.running.exit(pid, status);
         let (zombie_thread, pending) = transition.into_parts();
         on_thread_termination(pending);
