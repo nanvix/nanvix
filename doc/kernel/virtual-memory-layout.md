@@ -22,12 +22,16 @@ is either the stack region of the main thread, of which the kernel maps only the
 from `create_thread()`, which the kernel keeps until the thread exits. The thread of a child of
 `duplicate()` gets both the stack that it starts on and the range of the thread that duplicated the
 process, on whose copy it resumes, and `execv()` drops the ranges of the threads of the old image.
+The C library maps the top page of the stack of each thread that it creates, which the thread
+touches first, so that the thread does not start with a page fault.
 
-A page of a stack is mapped when a user access to it faults, or when the kernel builds a signal
-frame on it. No other page is mapped this way: an access to the guard area below the stack of a
-thread still faults. The kernel looks the stacks up only when a page is not mapped, so accesses to
-mapped pages cost nothing more. The pages of the stack of a thread stay mapped until the thread that
-joins it unmaps the range, which skips the pages that were never touched.
+A page of a stack is mapped when a user access to it faults, when the kernel builds a signal frame
+on it, or when a kernel call copies data to or from it, so that a buffer on a page that the thread
+never touched is no bad address. No other page is mapped this way: an access to the guard area
+below the stack of a thread still faults. The kernel looks the stacks up only when a page is not
+mapped, so accesses to mapped pages cost nothing more. The pages of the stack of a thread stay
+mapped until the thread that joins it unmaps the range, which skips the pages that were never
+touched.
 
 ## MMIO Window
 

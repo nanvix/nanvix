@@ -321,11 +321,11 @@ pub(crate) unsafe fn unlock_after_fork() {
 ///
 /// Locks the registry, after taking it over for the calling process.
 ///
-/// The lock is held across kernel calls, which map the stacks of threads, and unmap them page by
-/// page, so the signals that the calling thread could catch stay blocked until the registry is
-/// unlocked: a handler may call `fork()`, which takes the lock. The calling thread also waits for
-/// pending forks before it takes the lock, so that a fork does not starve behind threads that take
-/// the lock back to back.
+/// The lock is held across kernel calls, which map the top pages of the stacks of threads, and
+/// unmap the stacks, so the signals that the calling thread could catch stay blocked until the
+/// registry is unlocked: a handler may call `fork()`, which takes the lock. The calling thread also
+/// waits for pending forks before it takes the lock, so that a fork does not starve behind threads
+/// that take the lock back to back.
 ///
 /// # Return Value
 ///
@@ -356,11 +356,12 @@ fn lock() -> LockedThreads {
 ///
 /// # Description
 ///
-/// Reserves and maps the stack of a thread that the calling thread creates, right above an
-/// inaccessible guard area, and holds the stack as pending until [`register()`] or
-/// [`release_stack()`] takes it. The stack is reserved and recorded with the registry locked, so
-/// that a child that `fork()` creates meanwhile releases it (see [`Threads::adopt()`]), as the
-/// calling thread does not exist in the child.
+/// Reserves the stack of a thread that the calling thread creates, right above an inaccessible
+/// guard area, maps its top page, and holds the stack as pending until [`register()`] or
+/// [`release_stack()`] takes it. The kernel maps the other pages of the stack on demand once the
+/// thread runs on it. The stack is reserved and recorded with the registry locked, so that a child
+/// that `fork()` creates meanwhile releases it (see [`Threads::adopt()`]), as the calling thread
+/// does not exist in the child.
 ///
 /// The signals that the calling thread could catch must stay blocked until the stack is taken.
 /// Otherwise, a handler could call `fork()`, and then the creation of the thread would resume in the

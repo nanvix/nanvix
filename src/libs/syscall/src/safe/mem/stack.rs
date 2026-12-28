@@ -5,7 +5,10 @@
 // Imports
 //==================================================================================================
 
-use ::arch::mem::PAGE_ALIGNMENT;
+use ::arch::mem::{
+    PAGE_ALIGNMENT,
+    PAGE_SIZE,
+};
 use ::sys::{
     error::{
         Error,
@@ -31,6 +34,12 @@ use ::sys::{
 /// regardless of how long-lived heap allocations are laid out. The range may start with a guard
 /// area right below the stack, whose pages are never mapped, so that a stack overflow faults
 /// instead of corrupting the range below.
+///
+/// Only the top page of the stack, which a thread touches first, is mapped when the stack is
+/// created, so that the thread does not start with a page fault. Once the stack is the stack of a
+/// thread (see `create_thread()`), the kernel maps the other pages on demand, as the thread touches
+/// them, until the thread exits. So, when the stack is dropped, only its top page and the pages
+/// that the thread touched are mapped.
 pub struct Stack {
     /// Base address of the stack.
     base: VirtualAddress,
@@ -49,8 +58,9 @@ impl Stack {
     /// # Description
     ///
     /// Creates a new user stack of at least the specified size, with no guard area. The size is
-    /// rounded up to a whole number of pages, and the stack is page-aligned. All pages of the stack
-    /// are mapped upfront.
+    /// rounded up to a whole number of pages, and the stack is page-aligned. Only the top page of
+    /// the stack is mapped: the kernel maps the others on demand once the stack is the stack of a
+    /// thread.
     ///
     /// # Parameters
     ///
@@ -77,8 +87,9 @@ impl Stack {
     ///
     /// Creates a new user stack of at least the specified size, right above an inaccessible guard
     /// area of at least the specified size. Both sizes are rounded up to whole numbers of pages,
-    /// and the stack is page-aligned. All pages of the stack are mapped upfront, and the pages of
-    /// the guard area are never mapped, so that an access to them faults.
+    /// and the stack is page-aligned. Only the top page of the stack is mapped: the kernel maps the
+    /// others on demand once the stack is the stack of a thread. The pages of the guard area are
+    /// never mapped, so that an access to them faults.
     ///
     /// # Parameters
     ///
@@ -109,12 +120,14 @@ impl Stack {
         let guard_base: VirtualAddress = ::sysalloc::vaddr::reserve(range_size)?;
         let base: VirtualAddress = VirtualAddress::new(guard_base.into_raw_value() + guard_size);
 
-        // TODO (#1699): Map the pages of the stack on demand, instead of committing them upfront.
-        if let Err(error) = map(base, size) {
+        // Map the top page of the stack, which a thread touches as soon as it starts, as a fault on
+        // it would cost more than mapping it here. The size of the stack is a nonzero whole number
+        // of pages, as `layout()` checks.
+        let top: VirtualAddress = VirtualAddress::new(base.into_raw_value() + size - PAGE_SIZE);
+        if let Err(error) = map(top, PAGE_SIZE) {
             ::syslog::warn!(
                 "with_guard(): failed to map user stack (base={base:?}, size={size:?})"
             );
-            // Nothing is mapped, because the kernel rolls back a mapping that fails part-way.
             if let Err(_error) = ::sysalloc::vaddr::release(guard_base, range_size) {
                 ::syslog::warn!(
                     "with_guard(): failed to release user stack range (error={_error:?})"
@@ -263,19 +276,27 @@ fn map(base: VirtualAddress, size: usize) -> Result<(), Error> {
 ///
 /// # Description
 ///
-/// Unmaps the pages of a range of the calling process.
+/// Unmaps the pages of a stack of the calling process, with one kernel call. The pages that the
+/// thread of the stack never touched are not mapped, which is no failure.
 ///
 /// # Parameters
 ///
-/// - `base`: Base address of the range.
-/// - `size`: Size of the range in bytes.
+/// - `base`: Base address of the stack.
+/// - `size`: Size of the stack in bytes, a nonzero whole number of pages.
 ///
 /// # Return Value
 ///
-/// On success, empty is returned. On failure, an error that contains the reason for the failure is
-/// returned instead, and some pages of the range may still be mapped.
+/// On success, empty is returned, and no page of the stack is mapped. On failure, an error that
+/// contains the reason for the failure is returned instead, and some pages of the stack may still
+/// be mapped.
 ///
 fn unmap(base: VirtualAddress, size: usize) -> Result<(), Error> {
+    // The kernel only unmaps pages of another process with a capability. The cached getpid() is
+    // correct in a forked child too, because every fork path invalidates it.
     let pid: ProcessIdentifier = kcall::pm::getpid()?;
-    ::sysalloc::unmap_range(pid, base, VirtualAddress::new(base.into_raw_value() + size))
+    // The kernel skips the pages that are not mapped, and reports them once it unmapped the others.
+    match kcall::mm::__kcall_munmap_range(pid, base, size / PAGE_SIZE) {
+        Err(error) if error.code != ErrorCode::NoSuchEntry => Err(error),
+        _ => Ok(()),
+    }
 }
