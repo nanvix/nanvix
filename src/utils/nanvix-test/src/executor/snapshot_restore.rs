@@ -40,6 +40,7 @@ use ::std::{
     time::Duration,
 };
 use ::tokio::{
+    process::ChildStdin,
     task::JoinHandle,
     time::sleep,
 };
@@ -141,9 +142,9 @@ async fn run_iterations(
     log_layout: &TestLogLayout,
     extra_nanvixd_args: &[String],
 ) -> Result<()> {
-    // Reject configurations whose expectations this executor cannot honour. Both phases close
-    // stdin and check stdout only for distinct output, so silently accepting these fields would let
-    // misconfigured tests pass for the wrong reason.
+    // Reject configurations whose expectations this executor cannot honour. The workload gets no
+    // input and stdout is checked only for distinct output, so silently accepting these fields
+    // would let misconfigured tests pass for the wrong reason.
     if workload.input().is_some() {
         let reason: String = "snapshot-restore executor does not support workloads with 'input' \
                               configured"
@@ -262,6 +263,7 @@ async fn run_iterations(
             save_combined_args.as_slice(),
             log_directory.as_path(),
             save_extra.as_slice(),
+            true,
         )
         .await
         .map_err(|error| {
@@ -306,6 +308,7 @@ async fn run_iterations(
                 restore_combined_args.as_slice(),
                 log_directory.as_path(),
                 restore_extra.as_slice(),
+                false,
             )
             .await
             .map_err(|error| {
@@ -425,6 +428,8 @@ fn build_extra_args(base: &[String], phase: &[String]) -> Vec<String> {
 /// - `program_args`: Command-line arguments forwarded to the workload.
 /// - `log_directory`: Directory where daemon components emit logs.
 /// - `extra_nanvixd_args`: Additional command-line arguments forwarded to the daemon.
+/// - `keep_stdin_open`: Whether the standard input of the daemon stays open until it exits, rather
+///   than ending at once.
 ///
 /// # Return Value
 ///
@@ -437,15 +442,21 @@ async fn spawn_nanvixd(
     program_args: &[String],
     log_directory: &Path,
     extra_nanvixd_args: &[String],
+    keep_stdin_open: bool,
 ) -> Result<(i32, Vec<u8>)> {
     let nanvixd_args: NanvixdTerminalArgs =
         NanvixdTerminalArgs::new(program_path, program_args, log_directory, extra_nanvixd_args)?;
 
     let mut nanvixd: NanvixdTerminal = NanvixdTerminal::spawn(runner_config, &nanvixd_args).await?;
 
-    // Drop stdin: the snapshot-restore workload does not consume input. Dropping the handle
-    // closes the pipe and signals EOF to the daemon if it ever reads.
-    drop(nanvixd.take_stdin());
+    // The workload gets no input. The save phase keeps the standard input of the daemon open until
+    // the daemon exits, so that the input of the workload does not end before the snapshot. The
+    // restore phase closes it at once, so that a restored workload that reads its input learns of
+    // its end from the restoring host only.
+    let stdin: Option<ChildStdin> = nanvixd.take_stdin();
+    if !keep_stdin_open {
+        drop(stdin);
+    }
 
     // Read stdout and stderr concurrently so that the daemon does not block on a full pipe
     // buffer. Stdout is kept for distinct-output checks, while stderr is discarded; failures are

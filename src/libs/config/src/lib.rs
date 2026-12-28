@@ -446,6 +446,12 @@ pub mod microvm {
     /// request the snapshot again.
     pub const SNAPSHOT_STATUS_BUSY: u32 = 1;
 
+    /// Default base address for the console subscription register (32-bit wide register, which
+    /// only the VMM uses). Before it takes a snapshot, the VMM writes there whether `vfsd` took the
+    /// console-input subscription of the guest, which the snapshot then holds, so that the host of
+    /// a VM restored from it keeps the subscription, which `vfsd` does not take again.
+    pub const DEFAULT_MICROVM_CTRL_CONSOLE_SUBSCRIBED: usize = 0x00000020;
+
     /// Offset of the kernel arguments length field (u16, little-endian).
     pub const DEFAULT_MICROVM_CTRL_KERNEL_ARGS_LEN: usize = 0x00000efc;
 

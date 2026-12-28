@@ -1647,6 +1647,9 @@ impl Vmm {
         // Make the kernel reseed its CSPRNG, so that guests restored from this snapshot diverge.
         entropy::advance_generation(&mut *self.vmem.lock().await)?;
 
+        // Keep the console-input subscription that vfsd took before the snapshot.
+        snapshot::restore_console(&*self.vmem.lock().await, self.host_io.as_ref())?;
+
         // Mark that the next snapshot command from the guest should be skipped,
         // since KVM will re-execute the `out` instruction that triggered the original snapshot.
         locked_inner.skip_next_snapshot = true;

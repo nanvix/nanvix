@@ -1542,6 +1542,9 @@ impl Vmm {
         // Make the kernel reseed its CSPRNG, so that guests restored from this snapshot diverge.
         super::entropy::advance_generation(&mut *self.vmem.lock().await)?;
 
+        // Keep the console-input subscription that vfsd took before the snapshot.
+        snapshot::restore_console(&*self.vmem.lock().await, self.host_io.as_ref())?;
+
         Ok(())
     }
 

@@ -914,8 +914,12 @@ async fn standalone_io_handler(
     signal_requests: IoSignalRequests,
     host_io: HostIo,
 ) {
-    let console_input_tx: mpsc::Sender<ConsoleInputRequest> =
-        spawn_console_input_broker(input_rx, vm_stdin_tx.downgrade(), counters.clone());
+    let console_input_tx: mpsc::Sender<ConsoleInputRequest> = spawn_console_input_broker(
+        input_rx,
+        vm_stdin_tx.downgrade(),
+        counters.clone(),
+        host_io.clone(),
+    );
 
     // Tracks the logical op_id of the long-request multi-part stream currently
     // being forwarded to the hostfsd worker. Captured on part 0 and cleared once
@@ -1224,6 +1228,8 @@ async fn standalone_io_handler(
                             );
                             continue;
                         }
+                        // A snapshot keeps the subscription, which vfsd does not take again.
+                        host_io.subscribe_console();
                         if console_input_tx
                             .send(ConsoleInputRequest::Subscribe)
                             .await
@@ -1967,10 +1973,13 @@ async fn handle_poll_input_request(
 }
 
 /// Starts the task that owns host-console input and completes reads without blocking the I/O loop.
+/// It notifies vfsd of input once vfsd subscribes, or once `host_io` restores the subscription that
+/// vfsd took before a snapshot.
 fn spawn_console_input_broker(
     mut input_rx: mpsc::Receiver<Vec<u8>>,
     vm_stdin_tx: mpsc::WeakSender<IkcFrame>,
     counters: MessageCounters,
+    host_io: HostIo,
 ) -> mpsc::Sender<ConsoleInputRequest> {
     let (request_tx, mut request_rx): (
         mpsc::Sender<ConsoleInputRequest>,
@@ -2048,6 +2057,20 @@ fn spawn_console_input_broker(
                                 notification_pending = true;
                             }
                         },
+                    }
+                },
+                // A VM restored from a snapshot keeps the subscription that vfsd took before it,
+                // which vfsd does not take again.
+                () = host_io.console_subscription_restored(), if !notifications_enabled => {
+                    notifications_enabled = true;
+                    if (!input_buffer.is_empty() || input_closed) && !notification_pending {
+                        let Some(sender) = vm_stdin_tx.upgrade() else {
+                            break;
+                        };
+                        if !notify_console_input_available(&sender, &counters).await {
+                            break;
+                        }
+                        notification_pending = true;
                     }
                 },
                 request = request_rx.recv() => {

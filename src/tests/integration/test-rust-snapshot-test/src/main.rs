@@ -36,7 +36,10 @@ use ::sysapi::{
         c_int,
         c_void,
     },
-    unistd::STDOUT_FILENO,
+    unistd::{
+        STDIN_FILENO,
+        STDOUT_FILENO,
+    },
 };
 use ::syscall::{
     safe::{
@@ -85,6 +88,12 @@ const HOSTFS_OPEN_MARKER: &[u8] = b"hostfs file open\n";
 /// Flag passed by the test harness to request the snapshot first thing, before any request to
 /// vfsd, while replies of the host to the startup of the daemons may still be in transit.
 const EARLY_FLAG: &[u8] = b"--early";
+
+/// Flag passed by the test harness to read the standard input to its end after the restore. The
+/// snapshot-restore executor keeps the input of the save phase open, and ends that of the restore
+/// phase at once: vfsd learns of that end only from the restoring host, under the console-input
+/// subscription that vfsd took before the snapshot.
+const READ_STDIN_FLAG: &[u8] = b"--read-stdin";
 
 /// The snapshot-restore executor waits two seconds before restoring.
 const MIN_SNAPSHOT_AGE: Duration = Duration::from_secs(1);
@@ -164,6 +173,9 @@ fn has_flag(flag: &[u8]) -> bool {
 /// a sample first, while replies of the host to the startup of the daemons may still be in transit:
 /// the VMM then reports the snapshot busy, and the kernel requests it again once they arrived.
 ///
+/// With `--read-stdin`, the workload reads its standard input to its end after the restore, which
+/// waits for good unless the restoring host keeps the console-input subscription of vfsd.
+///
 #[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
     if !should_snapshot() {
@@ -204,6 +216,9 @@ pub fn main() -> Result<(), Error> {
     if hostfs_idle {
         read_host_file()?;
     }
+    if has_flag(READ_STDIN_FLAG) {
+        read_stdin_to_end()?;
+    }
     print_entropy_sample()?;
     let (after, monotonic_after): (SystemTime, SystemTime) = sample_clocks()?;
     let elapsed: Duration = after
@@ -233,6 +248,13 @@ fn read_host_file() -> Result<(), Error> {
     if file.read(&mut buffer)? == 0 {
         return Err(Error::new(ErrorCode::IoErr, "host file is empty"));
     }
+    Ok(())
+}
+
+/// Reads the standard input until a read returns its end.
+fn read_stdin_to_end() -> Result<(), Error> {
+    let mut buffer: [u8; 64] = [0; 64];
+    while unistd::read(STDIN_FILENO, &mut buffer)? != 0 {}
     Ok(())
 }
 

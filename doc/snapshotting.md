@@ -89,6 +89,13 @@ it does when the guest requests a snapshot without the `snapshot` kernel option:
 error and exits with status 255. The guest cannot catch the error, but a snapshot ends the VM
 anyway.
 
+The console-input subscription that vfsd takes at its startup is host state too, but the snapshot
+keeps it: vfsd does not take it again, and without it, the host of a restored VM would never tell
+vfsd of console input, so console reads would wait for good. Before it takes the snapshot, the VMM
+writes the subscription to the console subscription register of the control registers
+(`DEFAULT_MICROVM_CTRL_CONSOLE_SUBSCRIBED`), which the snapshot then holds, and the VMM of a
+restored VM reads it back, so that its host notifies vfsd of console input as before.
+
 A mounted hostfs does not prevent a snapshot: mounting hostfs only turns forwarding on in vfsd,
 as the host starts the hostfs worker before the VM boots. The guest may mount and use hostfs
 before the snapshot, provided that it closes the host files that it opened and that its hostfs
