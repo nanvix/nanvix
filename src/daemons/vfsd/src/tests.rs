@@ -5,6 +5,10 @@
 // Test Doubles
 //==================================================================================================
 
+/// Serializes the tests that drive the VFS library, which share the process that it serves and the
+/// tables of the daemon.
+pub(crate) static VFS_SERIAL: ::spin::Mutex<()> = ::spin::Mutex::new(());
+
 /// Stands in for the POSIX threads of the guest, which the host that runs the unit tests lacks.
 /// Only the HostFS read-retry scheduler uses them, and the unit tests never reach it.
 pub(crate) mod pthread {

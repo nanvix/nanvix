@@ -57,6 +57,7 @@ use ::sys::{
 use ::syscall::{
     SystemCallMessage,
     SystemCallMessageKind,
+    fcntl::message::RecordLockRequest,
     message::SystemCallMessagePart,
     mqueue::message::MessageQueueRequest,
     poll::input_message::{
@@ -216,10 +217,12 @@ fn handle_system_message(
                     pipe_wait.purge_pid(pid);
                     // Exit closes the named semaphores and the message queue descriptors of the
                     // process, as `sem_close()` and `mq_close()` would, and ends its `flock()`
-                    // waits. Its descriptions give their locks up once the event is handled.
+                    // waits. Its descriptions give their locks up once the event is handled. Its
+                    // record locks and their waits end now, granting the requests they held up.
                     handler::semaphore::release_process(pid);
                     handler::mqueue::release_process(pid);
                     handler::flock::purge_pid(pid);
+                    handler::record_lock::release_process(pid);
                     for closure in reclaim.pipe_closures {
                         if closure.was_write {
                             handler::pipe::wake_all_readers_eof(closure.pipe_id, pipe_wait);
@@ -273,11 +276,14 @@ fn handle_system_message(
                     console_wait.purge_pid(pid);
                     pipe_wait.purge_pid(pid);
                     // Exec closes the named semaphores and the message queue descriptors of the
-                    // process, as `sem_close()` and `mq_close()` would, and ends the `flock()`
-                    // waits of the old image. The `flock()` locks stay with their descriptions.
+                    // process, as `sem_close()` and `mq_close()` would, and ends the `flock()` and
+                    // record lock waits of the old image. The `flock()` locks stay with their
+                    // descriptions, and the record locks with the process, but for the files whose
+                    // `FD_CLOEXEC` descriptors it closes, which the VFS library reports.
                     handler::semaphore::release_process(pid);
                     handler::mqueue::release_process(pid);
                     handler::flock::purge_pid(pid);
+                    handler::record_lock::purge_pid(pid);
                     // Bind the VFS to the exec'ing process and seed the root console if this is the
                     // root's first VFS-visible event, mirroring the fork-clone and syscall paths so
                     // close-on-exec is applied against a consistent table. The seed helper is
@@ -633,6 +639,15 @@ pub(crate) fn handle_ipc_message(
             let request: FileLockRequest = FileLockRequest::from_bytes(syscall_msg.payload);
             if let Some(response) =
                 handler::flock::handle_request(response_context, syscall_msg.kind(), request)
+            {
+                response_context.send(&response);
+            }
+        },
+        SystemCallMessageKind::RecordLockRequest
+        | SystemCallMessageKind::RecordLockCancelRequest => {
+            let request: RecordLockRequest = RecordLockRequest::from_bytes(syscall_msg.payload);
+            if let Some(response) =
+                handler::record_lock::handle_request(response_context, syscall_msg.kind(), request)
             {
                 response_context.send(&response);
             }
