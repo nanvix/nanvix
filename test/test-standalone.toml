@@ -747,13 +747,14 @@ program = "./bin/test-rust-env-nostd.elf"
 program_env = "TEST_VAR=hello"
 expected_output = "TEST_VAR=hello\nok"
 
-# Multiple environment variables.
+# Multiple environment variables, and only them: the whole output of the workload is checked.
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "http"
 program = "./bin/test-rust-env-nostd.elf"
 program_env = "FOO=bar BAZ=qux"
 expected_output = "FOO=bar\nBAZ=qux\nok"
+exact_output = true
 
 [[tests]]
 build_modes = ["debug", "release"]

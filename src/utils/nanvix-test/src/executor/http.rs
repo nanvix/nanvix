@@ -68,6 +68,31 @@ const KILL_GRACE_PERIOD: Duration = Duration::from_secs(5);
 const SIGKILL: u32 = 9;
 
 //==================================================================================================
+// Traits
+//==================================================================================================
+
+/// Stream of the gateway of a workload, which the unit tests replace with one of their own.
+trait GatewaySource {
+    /// Reads the next byte of the stream, or fails with the error that ends it.
+    async fn read_byte(&mut self) -> ::std::io::Result<u8>;
+}
+
+//==================================================================================================
+// Trait Implementations
+//==================================================================================================
+
+impl GatewaySource for UserVm {
+    async fn read_byte(&mut self) -> ::std::io::Result<u8> {
+        let mut byte: [u8; 1] = [0u8; 1];
+        self.gateway_stream()
+            .map_err(::std::io::Error::other)?
+            .read_exact(&mut byte)
+            .await?;
+        Ok(byte[0])
+    }
+}
+
+//==================================================================================================
 // Standalone Functions
 //==================================================================================================
 
@@ -204,6 +229,7 @@ pub(crate) async fn test_with_http_executor(
                     let payload: Vec<u8> = receive_payload(
                             &mut user_vm,
                             expected_pattern,
+                            workload.exact_output(),
                             response_timeout,
                             workload.expect_empty_output(),
                         ).await?;
@@ -340,7 +366,7 @@ pub(super) async fn send_payload(user_vm: &mut UserVm, payload: &[u8]) -> Result
     if let Err(error) = user_vm.gateway_stream()?.write_all(payload).await {
         match error.kind() {
             // The guest closed the gateway before consuming its input. Mirror the read path
-            // (collect_uservm_payload) and the terminal executor (send_interactive_input),
+            // (collect_payload) and the terminal executor (send_interactive_input),
             // which also tolerate a peer that closes early.
             ErrorKind::BrokenPipe | ErrorKind::ConnectionReset => {
                 warn!(
@@ -403,6 +429,7 @@ async fn close_gateway_input(user_vm: &mut UserVm) -> Result<()> {
 ///
 /// - `user_vm`: Handle to the running User VM gateway stream.
 /// - `expected_pattern`: Byte pattern that must appear in the payload.
+/// - `exact_output`: Whether the payload, read until the gateway closes, must be the pattern.
 /// - `timeout_duration`: Maximum time allowed while waiting for the expected payload.
 /// - `expect_empty_output`: Indicates whether EOF/connection reset should map to an empty payload.
 ///
@@ -414,12 +441,13 @@ async fn close_gateway_input(user_vm: &mut UserVm) -> Result<()> {
 pub(super) async fn receive_payload(
     user_vm: &mut UserVm,
     expected_pattern: Option<&[u8]>,
+    exact_output: bool,
     timeout_duration: Duration,
     expect_empty_output: bool,
 ) -> Result<Vec<u8>> {
     match timeout(
         timeout_duration,
-        collect_uservm_payload(user_vm, expected_pattern, expect_empty_output),
+        collect_payload(user_vm, expected_pattern, exact_output, expect_empty_output),
     )
     .await
     {
@@ -445,51 +473,57 @@ pub(super) async fn receive_payload(
 ///
 /// # Description
 ///
-/// Collects bytes from the User VM gateway stream until the expected pattern is observed.
+/// Collects bytes from the User VM gateway stream until the expected pattern is observed, or,
+/// for an exact output, until the stream closes.
 ///
 /// # Parameters
 ///
-/// - `user_vm`: Handle to the running User VM gateway stream.
+/// - `source`: Stream of the User VM gateway.
 /// - `expected_pattern`: Byte sequence that must appear in the collected payload.
+/// - `exact_output`: Whether the payload, read until the stream closes, must be the pattern.
 /// - `expect_empty_output`: Allows EOF/connection-reset to be treated as empty output when set.
 ///
 /// # Return Value
 ///
 /// Returns the captured bytes when the expected pattern is found or the stream closes; returns an
-/// error on socket failures or when the pattern never appears.
+/// error on socket failures, when the pattern never appears, or when an exact output differs.
 ///
-async fn collect_uservm_payload(
-    user_vm: &mut UserVm,
+async fn collect_payload(
+    source: &mut impl GatewaySource,
     expected_pattern: Option<&[u8]>,
+    exact_output: bool,
     expect_empty_output: bool,
 ) -> Result<Vec<u8>> {
     trace!(
-        "collect_uservm_payload(): expected_len={}, expected_pattern={:?}",
+        "collect_payload(): expected_len={}, expected_pattern={:?}, exact_output={exact_output}",
         expected_pattern.map_or(0, |pattern| pattern.len()),
         expected_pattern
     );
+    // An exact output is the whole stream, which closes as the workload exits: it is read to its
+    // end, instead of up to the first copy of the pattern.
+    let expected: &[u8] = expected_pattern.unwrap_or_default();
+    let expected_pattern: Option<&[u8]> = expected_pattern.filter(|_| !exact_output);
     let mut response_payload: Vec<u8> = Vec::new();
     let mut pattern_found: bool = expected_pattern.is_none();
 
     loop {
-        let mut byte: [u8; 1] = [0u8; 1];
-        match user_vm.gateway_stream()?.read_exact(&mut byte).await {
-            Ok(_) => {
-                response_payload.push(byte[0]);
+        match source.read_byte().await {
+            Ok(byte) => {
+                response_payload.push(byte);
             },
             Err(error) => match error.kind() {
                 ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => {
                     if expect_empty_output {
                         if response_payload.is_empty() && expected_pattern.is_none() {
                             trace!(
-                                "collect_uservm_payload(): gateway closed with expected empty \
-                                 payload (error_kind={:?})",
+                                "collect_payload(): gateway closed with expected empty payload \
+                                 (error_kind={:?})",
                                 error.kind()
                             );
                         } else if !response_payload.is_empty() {
                             warn!(
-                                "collect_uservm_payload(): gateway closed after emitting \
-                                 unexpected payload (error_kind={:?}, response_len={})",
+                                "collect_payload(): gateway closed after emitting unexpected \
+                                 payload (error_kind={:?}, response_len={})",
                                 error.kind(),
                                 response_payload.len()
                             );
@@ -498,7 +532,7 @@ async fn collect_uservm_payload(
                     break;
                 },
                 _ => {
-                    error!("collect_uservm_payload(): failed to read payload (error={error})");
+                    error!("collect_payload(): failed to read payload (error={error})");
                     return Err(error.into());
                 },
             },
@@ -519,15 +553,32 @@ async fn collect_uservm_payload(
             "echo payload mismatch (expected_pattern={:?}, received={:?})",
             pattern, response_payload
         );
-        error!("collect_uservm_payload(): {reason}");
+        error!("collect_payload(): {reason}");
+        return Err(::anyhow::anyhow!(reason));
+    }
+
+    if exact_output && response_payload != expected {
+        let reason: String = format!(
+            "uservm payload is not exactly the expected output (expected={:?}, received={:?})",
+            String::from_utf8_lossy(expected),
+            String::from_utf8_lossy(&response_payload)
+        );
+        error!("collect_payload(): {reason}");
         return Err(::anyhow::anyhow!(reason));
     }
 
     trace!(
-        "collect_uservm_payload(): response_len={}, response={:?}",
+        "collect_payload(): response_len={}, response={:?}",
         response_payload.len(),
         response_payload
     );
 
     Ok(response_payload)
 }
+
+//==================================================================================================
+// Unit Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

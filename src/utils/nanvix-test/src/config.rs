@@ -601,6 +601,13 @@ pub struct TestCaseConfig {
     /// output must then be exactly `expected_output`, or empty without it. Only supported by the
     /// `http` executor, without `kill_signal`.
     pub expected_error: Option<String>,
+    /// Flag indicating that the `http` executor reads the gateway of the workload until it closes,
+    /// as the workload exits, and requires it to carry exactly `expected_output`, instead of reading
+    /// it up to the first copy of `expected_output`, which tolerates output before and after it.
+    /// Only supported by the `http` executor, with a non-empty `expected_output`, and neither
+    /// `kill_signal`, whose workload keeps the gateway open, nor `expected_error`, whose workload
+    /// has no gateway.
+    pub exact_output: bool,
 }
 
 impl TestCaseConfig {
@@ -655,6 +662,7 @@ impl TestCaseConfig {
         let distinct_output_field: String = format!("{entry_prefix}.distinct_output");
         let time_limit_ms_field: String = format!("{entry_prefix}.time_limit_ms");
         let expected_error_field: String = format!("{entry_prefix}.expected_error");
+        let exact_output_field: String = format!("{entry_prefix}.exact_output");
 
         Ok(Self {
             executor: read_required_string(table, "executor", executor_field.as_str())?,
@@ -729,6 +737,12 @@ impl TestCaseConfig {
                 table,
                 "expected_error",
                 expected_error_field.as_str(),
+            )?,
+            exact_output: read_bool_with_default(
+                table,
+                "exact_output",
+                exact_output_field.as_str(),
+                false,
             )?,
         })
     }
@@ -841,6 +855,21 @@ impl TestCaseConfig {
             let reason: String = format!(
                 "tests[{index}] can set a non-empty 'expected_error' only when executor is \
                  'http', without 'kill_signal' (executor={})",
+                self.executor
+            );
+            return Err(::anyhow::anyhow!(reason));
+        }
+
+        if self.exact_output
+            && (self.executor != "http"
+                || self.expected_output.as_deref().unwrap_or("").is_empty()
+                || self.kill_signal.is_some()
+                || self.expected_error.is_some())
+        {
+            let reason: String = format!(
+                "tests[{index}] can set 'exact_output' only when executor is 'http', with a \
+                 non-empty 'expected_output', and neither 'kill_signal' nor 'expected_error' \
+                 (executor={})",
                 self.executor
             );
             return Err(::anyhow::anyhow!(reason));

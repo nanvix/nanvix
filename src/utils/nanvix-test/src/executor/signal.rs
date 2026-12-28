@@ -328,8 +328,14 @@ async fn signal_nanvixd_while_running(
         .expected_output()
         .filter(|output| !output.is_empty())
     {
-        receive_payload(&mut user_vm, Some(expected_output.as_bytes()), response_timeout, false)
-            .await?;
+        receive_payload(
+            &mut user_vm,
+            Some(expected_output.as_bytes()),
+            false,
+            response_timeout,
+            false,
+        )
+        .await?;
     }
 
     // Keep a WAIT request in flight, if requested. The request waits for a workload that never
