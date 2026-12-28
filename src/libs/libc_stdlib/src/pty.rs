@@ -25,6 +25,10 @@ use ::sysapi::{
         ENOTTY,
         ERANGE,
     },
+    fcntl::{
+        file_access_mode::O_RDWR,
+        file_creation_flags::O_NOCTTY,
+    },
     ffi::{
         c_char,
         c_int,
@@ -33,10 +37,16 @@ use ::sysapi::{
         c_void,
     },
     sys_ioctl::{
+        Winsize,
         TIOCGPTN,
         TIOCSPTLCK,
+        TIOCSWINSZ,
     },
     sys_types::c_size_t,
+    termios::{
+        Termios,
+        TCSANOW,
+    },
 };
 
 //==================================================================================================
@@ -72,7 +82,9 @@ static mut PTSNAME_BUFFER: [c_char; NAME_CAPACITY] = [0; NAME_CAPACITY];
 
 unsafe extern "C" {
     fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+    fn close(fd: c_int) -> c_int;
     fn ioctl(fd: c_int, request: c_ulong, arg: *mut c_void) -> c_int;
+    fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
 }
 
 //==================================================================================================
@@ -238,6 +250,116 @@ pub unsafe extern "C" fn ptsname_r(fd: c_int, buf: *mut c_char, buflen: c_size_t
     // SAFETY: `buf` holds more than `len` bytes, so the name and its terminator fit.
     unsafe { ::core::ptr::copy_nonoverlapping(name.as_ptr(), buf.cast::<u8>(), len + 1) };
     0
+}
+
+///
+/// # Description
+///
+/// Allocates a pseudo-terminal pair and opens both of its ends, as `posix_openpt()`, `grantpt()`,
+/// `unlockpt()`, `ptsname()`, and an `open()` of the slave do, both read-write and without becoming
+/// a controlling terminal. The slave gets the terminal attributes `termp` and the window size
+/// `winp`, unless they are null.
+///
+/// # Parameters
+///
+/// - `amaster`: Receives the descriptor of the master.
+/// - `aslave`: Receives the descriptor of the slave.
+/// - `name`: Receives the NUL-terminated name of the slave, unless it is null.
+/// - `termp`: Terminal attributes of the slave, or null.
+/// - `winp`: Window size of the slave, or null.
+///
+/// # Returns
+///
+/// `0`, or `-1` with `errno` set, to `EINVAL` if `amaster` or `aslave` is a null pointer. No
+/// descriptor is left open on failure.
+///
+/// # Safety
+///
+/// This function is unsafe because it receives raw pointers from foreign callers. `amaster` and
+/// `aslave` must point to writable `int`s, `name` to a buffer that holds the name of a slave (at
+/// most 20 bytes), and `termp` and `winp` to valid structures, unless they are null.
+///
+#[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
+pub unsafe extern "C" fn openpty(
+    amaster: *mut c_int,
+    aslave: *mut c_int,
+    name: *mut c_char,
+    termp: *const Termios,
+    winp: *const Winsize,
+) -> c_int {
+    if amaster.is_null() || aslave.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: the flags are valid.
+    let master: c_int = unsafe { posix_openpt(O_RDWR | O_NOCTTY) };
+    if master < 0 {
+        return -1;
+    }
+    let mut path: [u8; NAME_CAPACITY] = [0; NAME_CAPACITY];
+    // SAFETY: the caller upholds the contract of this function.
+    let slave: c_int = unsafe { open_slave(master, &mut path, termp, winp) };
+    if slave < 0 {
+        let error: c_int = errno();
+        // SAFETY: `master` is a descriptor that this function opened.
+        unsafe { close(master) };
+        set_errno(error);
+        return -1;
+    }
+    // SAFETY: the caller upholds the contract of this function, and `path` is NUL-terminated.
+    unsafe {
+        if !name.is_null() {
+            let len: usize = path.iter().position(|&byte| byte == 0).unwrap_or(0);
+            ::core::ptr::copy_nonoverlapping(path.as_ptr(), name.cast::<u8>(), len + 1);
+        }
+        *amaster = master;
+        *aslave = slave;
+    }
+    0
+}
+
+/// Unlocks and opens the slave of the master `master`, whose name it writes into `path`, and gives
+/// it the terminal attributes `termp` and the window size `winp`, unless they are null.
+///
+/// Returns the descriptor of the slave, or `-1` with `errno` set, leaving no slave open.
+///
+/// # Safety
+///
+/// `termp` and `winp` must point to valid structures, unless they are null.
+unsafe fn open_slave(
+    master: c_int,
+    path: &mut [u8; NAME_CAPACITY],
+    termp: *const Termios,
+    winp: *const Winsize,
+) -> c_int {
+    // SAFETY: `path` holds `NAME_CAPACITY` writable bytes.
+    let named: c_int = unsafe {
+        if grantpt(master) != 0 || unlockpt(master) != 0 {
+            return -1;
+        }
+        ptsname_r(master, path.as_mut_ptr().cast::<c_char>(), NAME_SIZE)
+    };
+    if named != 0 {
+        set_errno(named);
+        return -1;
+    }
+    // SAFETY: `path` is NUL-terminated, and the caller upholds the contract of this function.
+    unsafe {
+        let slave: c_int = open(path.as_ptr().cast::<c_char>(), O_RDWR | O_NOCTTY, OPEN_MODE);
+        if slave < 0 {
+            return -1;
+        }
+        let configured: bool = (termp.is_null() || tcsetattr(slave, TCSANOW, termp) == 0)
+            && (winp.is_null()
+                || ioctl(slave, TIOCSWINSZ as c_ulong, winp.cast_mut().cast::<c_void>()) == 0);
+        if !configured {
+            let error: c_int = errno();
+            close(slave);
+            set_errno(error);
+            return -1;
+        }
+        slave
+    }
 }
 
 /// Returns the index of the pseudo-terminal pair of the master `fd` (`TIOCGPTN`), or the error

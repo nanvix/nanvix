@@ -1,0 +1,23 @@
+# Copyright(c) The Maintainers of Nanvix.
+# Licensed under the MIT License.
+#
+# C header specification for pty.h.
+
+file = "pty.h"
+brief = "Pseudo-terminal utilities."
+description = '''
+Declares `openpty()`, which allocates a pseudo-terminal pair through
+`/dev/ptmx` and opens both of its ends. A slave is never a controlling
+terminal, so `forkpty()` and `login_tty()` are not provided.'''
+includes = ["termios.h", "sys/ioctl.h"]
+guard = "_NANVIX_PTY_H"
+scan_crates = ["libc_stdlib"]
+content_order = ["section:0"]
+
+[[sections]]
+title = "Functions"
+functions = ["openpty"]
+
+[overrides]
+openpty = '''
+extern int openpty(int *amaster, int *aslave, char *name, const struct termios *termp, const struct winsize *winp);'''

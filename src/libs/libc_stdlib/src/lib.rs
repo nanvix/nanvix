@@ -205,6 +205,7 @@ pub use mktemp::mktemp;
 pub use posix_memalign::posix_memalign;
 pub use pty::{
     grantpt,
+    openpty,
     posix_openpt,
     ptsname,
     ptsname_r,

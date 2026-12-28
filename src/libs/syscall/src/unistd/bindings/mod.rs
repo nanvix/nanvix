@@ -87,6 +87,7 @@ cfg_if::cfg_if! {
         pub mod tcgetpgrp;
         pub mod tcsetpgrp;
         pub mod truncate;
+        pub mod ttyname;
         pub mod ttyname_r;
         pub mod unlink;
         pub mod vfork;

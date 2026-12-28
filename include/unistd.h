@@ -240,6 +240,7 @@ extern int syncfs(int fd);
 extern int getgroups(int size, gid_t *list);
 extern long gethostid(void);
 extern int getlogin_r(char *buf, size_t bufsize);
+extern char *ttyname(int fd);
 extern int ttyname_r(int fd, char *buf, size_t buflen);
 extern int getpagesize(void);
 

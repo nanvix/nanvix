@@ -71,6 +71,7 @@ ALL_POSIX_TESTS := \
 	test-c-pthread-atfork \
 	test-c-pthread-cancel \
 	test-c-pthread-kill \
+	test-c-pty \
 	test-c-regex \
 	test-c-rlimit \
 	test-c-semaphore \

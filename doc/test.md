@@ -152,6 +152,20 @@ upload step may not run. `nanvixd` writes its log to the directory of the test a
 failed or hung.
 
 The POSIX C suites use `test/test-posix.toml` and `test/test-posix-windows.toml`.
+The `posix/test-c-pty` suite opens pseudo-terminal pairs with `openpty()`, which must apply the
+terminal attributes and the window size that it is passed, and must leave no descriptor open when it
+fails, and with `posix_openpt()`, `grantpt()`, `unlockpt()`, and `ptsname()`, which reject
+descriptors that are not masters, and with the `TIOCGPTN` and `TIOCSPTLCK` requests behind them. It
+checks that both ends are terminals that `ttyname()`, `stat()`, and `/dev/pts` name, that data flows
+both ways with echo and canonical lines, that each pair has terminal attributes and a window size of
+its own, which its master reaches, and that `poll()`, non-blocking descriptors, and the bound of the
+output of a slave behave as for a pipe. A write of another process or a signal must end a blocked
+read of a slave. Reading an end-of-file that `VEOF` queued must make room for a blocked write, and a
+blocked write must report the bytes that it wrote once the master closes. Closing the slave must
+fail the reads of the master once its output is drained, but not its writes, whose input waits for
+the next slave, and closing the master must hang the slave up without `SIGHUP`. `TIOCSCTTY` and
+`tcgetpgrp()` must fail on a slave, and its signal characters must signal no process. A closed pair
+must leave `/dev/tty`, `/dev/console`, and another pair working, and its index must be reused.
 The `posix/test-c-pthread-kill` suite checks null-signal probes, direct error returns without
 changing `errno`, self-delivery, and delivery only to the named thread. It also checks that
 duplicate blocked signals coalesce, are visible only in the target's pending set, and interrupt
