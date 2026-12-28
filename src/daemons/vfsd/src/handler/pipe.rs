@@ -8,6 +8,11 @@
 //! MINIX VFS `suspend`/`revive` model on vfsd's single-threaded event loop: a parked reader stays
 //! blocked inside its `__kcall_pull`, and a parked writer inside its `__kcall_recv`, until the
 //! counterpart makes progress (or the pipe transitions to EOF/broken).
+//!
+//! They serve the reads and the writes of pseudo-terminals too: each pair has two wait channels,
+//! which take the place of the identity of a pipe, one for each of its queues (see `::vfs::pty`).
+//! A write to a master also adds the echo of its input to the other queue, so reviving the callers
+//! of one channel revives those of the other.
 
 extern crate alloc;
 
@@ -24,6 +29,7 @@ use crate::{
         PipeWaitTable,
     },
 };
+use ::alloc::collections::VecDeque;
 use ::arch::mem::PAGE_SIZE;
 use ::core::time::Duration;
 use ::sys::{
@@ -166,6 +172,16 @@ fn write_response(tid: ThreadIdentifier, n: usize) -> Message {
     WriteResponse::build(tid, n as i32, ProcessIdentifier::VFSD, MessageType::Ipc)
 }
 
+/// Builds the response to a write that failed with `error` after it transferred `written` bytes,
+/// which a pseudo-terminal may have taken: their count, as the last response of the write so that
+/// the caller submits none of the rest, or `error` if it transferred none.
+fn failed_write_response(tid: ThreadIdentifier, written: usize, error: ErrorCode) -> Message {
+    match written {
+        0 => build_error(tid, error),
+        n => WriteResponse::build_last(tid, n as i32, ProcessIdentifier::VFSD, MessageType::Ipc),
+    }
+}
+
 /// Outcome of attempting to serve a reader from the pipe buffer.
 ///
 /// The data push to the caller (for [`Served`](ServeOutcome::Served), [`Eof`](ServeOutcome::Eof),
@@ -179,8 +195,9 @@ enum ServeOutcome {
     Eof,
     /// No data available; the caller is still blocked in `__kcall_pull`.
     WouldBlock,
-    /// The descriptor was not a readable pipe end; pushed an empty buffer.
-    Error,
+    /// The read failed with the error, as on a descriptor that is not a readable pipe end, or on a
+    /// pseudo-terminal master whose slaves are closed; pushed an empty buffer.
+    Error(ErrorCode),
     /// The parked caller has not registered its pull yet and must remain queued.
     Retry,
     /// The parked caller cannot be reached and was dropped.
@@ -247,17 +264,23 @@ fn try_serve_reader(
             ServeOutcome::Served(n)
         },
         Ok(PipeReadOutcome::Eof) => match push_empty(pid, tid, request_id) {
-            PushOutcome::Delivered => ServeOutcome::Eof,
+            PushOutcome::Delivered => {
+                // The end-of-file that a `VEOF` queued on a pseudo-terminal is read once.
+                if let Err(error) = vfs_pipe_consume(fd, 0) {
+                    ::syslog::error!("pipe read: consume failed (fd={}, error={:?})", fd, error);
+                }
+                ServeOutcome::Eof
+            },
             PushOutcome::Retry => ServeOutcome::Retry,
             PushOutcome::Failed if reviving => ServeOutcome::Abandoned,
             PushOutcome::Failed => ServeOutcome::Eof,
         },
         Ok(PipeReadOutcome::WouldBlock) => ServeOutcome::WouldBlock,
-        Err(_) => match push_empty(pid, tid, request_id) {
-            PushOutcome::Delivered => ServeOutcome::Error,
+        Err(error) => match push_empty(pid, tid, request_id) {
+            PushOutcome::Delivered => ServeOutcome::Error(fat32_to_error_code(&error)),
             PushOutcome::Retry => ServeOutcome::Retry,
             PushOutcome::Failed if reviving => ServeOutcome::Abandoned,
-            PushOutcome::Failed => ServeOutcome::Error,
+            PushOutcome::Failed => ServeOutcome::Error(fat32_to_error_code(&error)),
         },
     }
 }
@@ -355,7 +378,12 @@ pub(crate) fn handle_pipe_read(
             rebalance(pipe_id, pipe_wait);
             Some(read_response(source_tid, n))
         },
-        ServeOutcome::Eof => Some(read_response(source_tid, 0)),
+        ServeOutcome::Eof => {
+            // An end-of-file that `VEOF` queued on a pseudo-terminal held a unit of its input,
+            // which a suspended writer may now take.
+            rebalance(pipe_id, pipe_wait);
+            Some(read_response(source_tid, 0))
+        },
         ServeOutcome::WouldBlock => {
             if is_nonblocking(fd) {
                 // The caller is blocked in `__kcall_pull`; release it before the error response.
@@ -371,7 +399,7 @@ pub(crate) fn handle_pipe_read(
                 suspend_reader(pipe_id, reader(None), false, pipe_wait)
             }
         },
-        ServeOutcome::Error => Some(build_error(source_tid, ErrorCode::BadFile)),
+        ServeOutcome::Error(code) => Some(build_error(source_tid, code)),
         ServeOutcome::Retry => suspend_reader(pipe_id, reader(None), true, pipe_wait),
         ServeOutcome::Abandoned => Some(build_error(source_tid, ErrorCode::IoErr)),
     }
@@ -467,9 +495,10 @@ pub(crate) fn handle_pipe_write(
             Some(write_response(source_tid, pulled))
         },
         Ok(PipeWriteOutcome::Wrote(n)) => {
-            // Partial write (only reachable for requests larger than PIPE_BUF, which the atomicity
-            // bound above rules out today). The `n` bytes that fit are already buffered, so revive
-            // readers for them either way.
+            // Partial write, which a pseudo-terminal makes when its queue fills (a pipe would only
+            // make it for requests larger than PIPE_BUF, which the atomicity bound above rules
+            // out). The `n` bytes that fit are already buffered, so revive readers for them either
+            // way.
             if is_nonblocking(fd) {
                 // POSIX: a non-blocking write transfers what fits and returns immediately.
                 rebalance(pipe_id, pipe_wait);
@@ -520,7 +549,7 @@ pub(crate) fn handle_pipe_write(
             }
         },
         Ok(PipeWriteOutcome::BrokenPipe) => Some(build_error(source_tid, ErrorCode::BrokenPipe)),
-        Err(_) => Some(build_error(source_tid, ErrorCode::BadFile)),
+        Err(error) => Some(build_error(source_tid, fat32_to_error_code(&error))),
     }
 }
 
@@ -583,11 +612,11 @@ fn wake_readers(pipe_id: u64, pipe_wait: &mut PipeWaitTable) -> bool {
                 progress = true;
             },
             ServeOutcome::WouldBlock => break,
-            ServeOutcome::Error => {
+            ServeOutcome::Error(code) => {
                 pipe_wait.pop_reader(pipe_id);
                 reader
                     .response_context
-                    .send(&build_error(reader.source_tid, ErrorCode::BadFile));
+                    .send(&build_error(reader.source_tid, code));
                 progress = true;
             },
             ServeOutcome::Retry => {
@@ -686,14 +715,15 @@ fn wake_writers(pipe_id: u64, pipe_wait: &mut PipeWaitTable) -> bool {
                 response_context.send(&build_error(tid, ErrorCode::BrokenPipe));
                 progress = true;
             },
-            Err(_) => {
-                let (response_context, tid): (ResponseContext, ThreadIdentifier) =
+            Err(error) => {
+                let (response_context, tid, written): (ResponseContext, ThreadIdentifier, usize) =
                     match pipe_wait.front_writer(pipe_id) {
-                        Some(w) => (w.response_context, w.source_tid),
+                        Some(w) => (w.response_context, w.source_tid, w.written),
                         None => break,
                     };
                 pipe_wait.pop_writer(pipe_id);
-                response_context.send(&build_error(tid, ErrorCode::BadFile));
+                let error: ErrorCode = fat32_to_error_code(&error);
+                response_context.send(&failed_write_response(tid, written, error));
                 progress = true;
             },
         }
@@ -705,11 +735,18 @@ fn wake_writers(pipe_id: u64, pipe_wait: &mut PipeWaitTable) -> bool {
 ///
 /// Reviving writers adds data (which may free a reader to run) and reviving readers frees space
 /// (which may let a writer run); the loop terminates once neither side can make further progress.
+/// The channel of a pseudo-terminal pair is driven together with the other channel of the pair, to
+/// which a revived write to the master adds its echo.
 pub(crate) fn rebalance(pipe_id: u64, pipe_wait: &mut PipeWaitTable) {
+    let peer: Option<u64> = ::vfs::pty::peer_channel(pipe_id);
     loop {
-        let writers_progressed: bool = wake_writers(pipe_id, pipe_wait);
-        let readers_progressed: bool = wake_readers(pipe_id, pipe_wait);
-        if !writers_progressed && !readers_progressed {
+        let mut progressed: bool = wake_writers(pipe_id, pipe_wait);
+        progressed |= wake_readers(pipe_id, pipe_wait);
+        if let Some(peer) = peer {
+            progressed |= wake_writers(peer, pipe_wait);
+            progressed |= wake_readers(peer, pipe_wait);
+        }
+        if !progressed {
             break;
         }
     }
@@ -732,4 +769,35 @@ pub(crate) fn fail_all_writers_epipe(pipe_id: u64, pipe_wait: &mut PipeWaitTable
             .response_context
             .send(&build_error(writer.source_tid, ErrorCode::BrokenPipe));
     }
+}
+
+/// Fails the requests that process `pid` suspended on its descriptor `fd` of a pseudo-terminal end,
+/// whose wait channels are `channels`, once `close()` or `dup2()` displaced the descriptor, and
+/// revives the callers suspended on the pair.
+///
+/// A revive resolves the descriptor of a suspended request again, so a request that outlived its
+/// descriptor would reach whatever the descriptor refers to next. A displaced reader gets `EBADF`,
+/// and a displaced writer gets the count of the bytes that it wrote, as the last response of the
+/// write, or `EBADF` if it wrote none.
+pub(crate) fn fail_displaced_requests(
+    pid: ProcessIdentifier,
+    fd: i32,
+    channels: (u64, u64),
+    pipe_wait: &mut PipeWaitTable,
+) {
+    let (read_channel, write_channel): (u64, u64) = channels;
+    pipe_wait.fail_readers(
+        read_channel,
+        |reader| reader.source_pid == pid && reader.fd == fd,
+        ErrorCode::BadFile,
+    );
+    let writers: VecDeque<BlockedWriter> =
+        pipe_wait.take_writers(write_channel, |writer| writer.source_pid == pid && writer.fd == fd);
+    for writer in writers {
+        let response: Message =
+            failed_write_response(writer.source_tid, writer.written, ErrorCode::BadFile);
+        writer.response_context.send(&response);
+    }
+    // The failed readers head their queue, and the requests behind a failed writer may proceed.
+    rebalance(read_channel, pipe_wait);
 }

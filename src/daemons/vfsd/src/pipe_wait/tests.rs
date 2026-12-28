@@ -144,3 +144,47 @@ fn requests_of_a_thread_are_bounded_and_distinct() {
     let writers: usize = table.writers.values().map(VecDeque::len).sum();
     assert_eq!((readers, writers), (bound as usize, 1), "refused requests are not parked");
 }
+
+/// Tests that failing readers moves them, with the error, ahead of the readers that keep waiting,
+/// and that taking writers keeps the others queued in order and drops a queue that it empties.
+#[test]
+fn displaced_requests_leave_the_others_queued() {
+    let mut table: PipeWaitTable = PipeWaitTable::new();
+    for tid in 20..24 {
+        let fd: i32 = if tid % 2 == 1 { 7 } else { 3 };
+        let blocked_writer: BlockedWriter = BlockedWriter {
+            fd,
+            written: 1,
+            ..writer(tid, 2)
+        };
+        assert_eq!(
+            table.park_reader(
+                PIPE,
+                BlockedReader {
+                    fd,
+                    ..reader(tid, 1)
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(table.park_writer(OTHER_PIPE, blocked_writer), Ok(()));
+    }
+
+    table.fail_readers(PIPE, |reader| reader.fd == 7, ErrorCode::BadFile);
+    let readers: Vec<(i32, Option<ErrorCode>)> = table.readers[&PIPE]
+        .iter()
+        .map(|reader| (i32::from(reader.source_tid), reader.error))
+        .collect();
+    let failed: Option<ErrorCode> = Some(ErrorCode::BadFile);
+    assert_eq!(readers, [(21, failed), (23, failed), (20, None), (22, None)]);
+
+    let taken: VecDeque<BlockedWriter> = table.take_writers(OTHER_PIPE, |writer| writer.fd == 7);
+    let taken: Vec<i32> = taken
+        .iter()
+        .map(|writer| i32::from(writer.source_tid))
+        .collect();
+    assert_eq!(taken, [21, 23]);
+    assert_eq!(table.front_writer_meta(OTHER_PIPE), Some((pid(), 3)), "the others stay in order");
+    assert_eq!(table.take_writers(OTHER_PIPE, |_| true).len(), 2);
+    assert!(!table.writers.contains_key(&OTHER_PIPE), "an emptied queue is dropped");
+}

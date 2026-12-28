@@ -16,6 +16,7 @@ use crate::{
         fat32_to_error_code,
     },
     pending::prepare_read_error,
+    pipe_wait::PipeWaitTable,
 };
 use ::alloc::{
     boxed::Box,
@@ -46,7 +47,9 @@ use ::sysapi::{
     sys_ioctl::{
         TCGETS,
         TCSETS,
+        TIOCGPTN,
         TIOCGWINSZ,
+        TIOCSPTLCK,
         TIOCSWINSZ,
         Winsize,
     },
@@ -859,18 +862,20 @@ fn tty_error_code(error: TtyError) -> ErrorCode {
     }
 }
 
-/// Handles a terminal-control `ioctl` (`TCGETS`/`TCSETS`/`TIOCGWINSZ`/`TIOCSWINSZ`).
+/// Handles a terminal-control `ioctl` (`TCGETS`/`TCSETS`/`TIOCGWINSZ`/`TIOCSWINSZ`, and
+/// `TIOCGPTN`/`TIOCSPTLCK` on a pseudo-terminal master).
 ///
-/// The `termios`/`winsize` payload is transferred out of band via the push/pull rendezvous, the same
-/// way `read`/`write` carry their bulk data: a *get* fetches the attributes from the shared console
-/// terminal and pushes them to the caller, while a *set* pulls the attributes from the caller and
-/// stores them. As with `read`/`write`, an error path still completes the rendezvous (an empty push
-/// to release a *get* caller blocked in `__kcall_pull`) before the error response is sent, so the
-/// caller never deadlocks.
+/// The payload is transferred out of band via the push/pull rendezvous, the same way `read`/`write`
+/// carry their bulk data: a *get* fetches the attributes from the terminal and pushes them to the
+/// caller, while a *set* pulls the attributes from the caller and stores them. As with
+/// `read`/`write`, an error path still completes the rendezvous (an empty push to release a *get*
+/// caller blocked in `__kcall_pull`) before the error response is sent, so the caller never
+/// deadlocks.
 pub(crate) fn handle_tty_control(
     response_context: ResponseContext,
     msg: SystemCallMessage,
     console_wait: &mut ConsoleWaitTable,
+    pipe_wait: &mut PipeWaitTable,
 ) -> Option<Message> {
     let source_pid: ProcessIdentifier = response_context.source_pid();
     let source_tid: ThreadIdentifier = response_context.source_tid();
@@ -881,8 +886,8 @@ pub(crate) fn handle_tty_control(
     let len: usize = req.len as usize;
 
     match request {
-        // Set requests pull the payload from the caller, then store it on the shared terminal.
-        TCSETS | TIOCSWINSZ => {
+        // Set requests pull the payload from the caller, then store it on the terminal.
+        TCSETS | TIOCSWINSZ | TIOCSPTLCK => {
             // The console payload never exceeds a `termios`; cap the pull at its size.
             let mut buf: [u8; Termios::SIZE] = [0u8; Termios::SIZE];
             let pull_len: usize = if len > buf.len() { buf.len() } else { len };
@@ -894,17 +899,35 @@ pub(crate) fn handle_tty_control(
                 Some(BULK_REQUEST_TIMEOUT),
             ) {
                 Ok(pulled) => {
-                    let outcome: Result<(), ErrorCode> = if request == TCSETS {
-                        let termios: Termios = Termios::from_bytes(&buf[..pulled]);
-                        ::vfs::fd::vfs_tty_set_termios(fd, termios).map_err(tty_error_code)
-                    } else {
-                        let winsize: Winsize = Winsize::from_bytes(&buf[..pulled]);
-                        ::vfs::fd::vfs_tty_set_winsize(fd, winsize).map_err(tty_error_code)
+                    let outcome: Result<(), ErrorCode> = match request {
+                        TCSETS => {
+                            let termios: Termios = Termios::from_bytes(&buf[..pulled]);
+                            ::vfs::fd::vfs_tty_set_termios(fd, termios).map_err(tty_error_code)
+                        },
+                        TIOCSWINSZ => {
+                            let winsize: Winsize = Winsize::from_bytes(&buf[..pulled]);
+                            ::vfs::fd::vfs_tty_set_winsize(fd, winsize).map_err(tty_error_code)
+                        },
+                        _ => {
+                            let mut lock: [u8; 4] = [0; 4];
+                            copy_into(&mut lock, &buf[..pulled]);
+                            let locked: bool = i32::from_ne_bytes(lock) != 0;
+                            ::vfs::fd::vfs_pty_set_locked(fd, locked).map_err(tty_error_code)
+                        },
                     };
                     Some(match outcome {
                         Ok(()) => {
                             if request == TCSETS {
-                                wake_console_readers(console_wait);
+                                // Resolve `fd` first: waking console readers switches the current
+                                // process to theirs.
+                                match ::vfs::fd::vfs_pty_channels(fd) {
+                                    // Leaving canonical mode may complete the pending line of a
+                                    // slave.
+                                    Some((read_channel, _)) => {
+                                        super::pipe::rebalance(read_channel, pipe_wait)
+                                    },
+                                    None => wake_console_readers(console_wait),
+                                }
                             }
                             TtyControlResponse::build(
                                 source_tid,
@@ -926,17 +949,19 @@ pub(crate) fn handle_tty_control(
                 },
             }
         },
-        // Get requests fetch the payload from the shared terminal, then push it to the caller.
-        TCGETS | TIOCGWINSZ => {
+        // Get requests fetch the payload from the terminal, then push it to the caller.
+        TCGETS | TIOCGWINSZ | TIOCGPTN => {
             let mut buf: [u8; Termios::SIZE] = [0u8; Termios::SIZE];
-            let payload: Result<usize, ErrorCode> = if request == TCGETS {
-                ::vfs::fd::vfs_tty_get_termios(fd)
+            let payload: Result<usize, ErrorCode> = match request {
+                TCGETS => ::vfs::fd::vfs_tty_get_termios(fd)
                     .map(|termios| copy_into(&mut buf, &termios.to_bytes()))
-                    .map_err(tty_error_code)
-            } else {
-                ::vfs::fd::vfs_tty_get_winsize(fd)
+                    .map_err(tty_error_code),
+                TIOCGWINSZ => ::vfs::fd::vfs_tty_get_winsize(fd)
                     .map(|winsize| copy_into(&mut buf, winsize.as_bytes()))
-                    .map_err(tty_error_code)
+                    .map_err(tty_error_code),
+                _ => ::vfs::fd::vfs_pty_index(fd)
+                    .map(|index| copy_into(&mut buf, &index.to_ne_bytes()))
+                    .map_err(tty_error_code),
             };
             match payload {
                 Ok(n) => {

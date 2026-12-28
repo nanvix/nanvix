@@ -326,7 +326,8 @@ unsafe fn write_chunk(
             }
             Ok(WriteReply {
                 count: count as usize,
-                interrupted: interrupted.is_some(),
+                // A response that ends the write stops it as an interruption does.
+                interrupted: interrupted.is_some() || response.ends_write(),
             })
         },
         header => {

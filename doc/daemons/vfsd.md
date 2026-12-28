@@ -408,6 +408,46 @@ all free blocks as available, and no file nodes. Devices, pipes, sockets, and co
 descriptors, and aliases of HostFS descriptors report the statistics of the host file system, which
 `vfsd` asks `hostfsd` for.
 
+### Pseudo-Terminals
+
+Opening `/dev/ptmx` allocates a pseudo-terminal pair at the lowest free index `n`, below 64, and
+returns its master. Its slave is `/dev/pts/<n>`, which `/dev/pts` lists while the master is open.
+The slave is locked until a `TIOCSPTLCK` request on the master unlocks it (`unlockpt()`), and
+opening it while it is locked fails with `EIO`. `TIOCGPTN` on the master returns `n` (`ptsname()`).
+Both ends resolve to the pseudo-terminal route, which makes them terminals for `isatty()`, and
+`fstat` reports them as character devices: `/dev/ptmx` with the device number `makedev(5, 2)`, and
+`/dev/pts/<n>` with `makedev(136, n)`, from which `ttyname_r()` names the slave.
+
+Each pair has a line discipline of its own, which starts with the terminal attributes of the console
+and an empty window size. `TCGETS`, `TCSETS`, `TIOCGWINSZ`, and `TIOCSWINSZ` on either end reach it.
+The bytes written to the master are the input of the slave: the line discipline cooks them, echoes
+them to the master, and a read of the slave returns them. The bytes written to the slave, and the
+echo, are read from the master, with each newline preceded by a carriage return while `OPOST` and
+`ONLCR` are set. Each direction is a queue of 4096 bytes. The pipe handlers serve the reads and the
+writes of both ends, and park the callers that would block on the wait channel of the queue, as on
+the identity of a pipe, so `O_NONBLOCK`, `poll`, and signal cancellation behave as for a pipe. Each
+pair has two channels, which never take the identity of a pipe, and the callers parked on both are
+revived together, as a write to the master adds echo to the other queue. A write that does not fit
+is partial, echo that does not fit is dropped, and the bytes that would make a canonical line longer
+than the input queue are dropped, though echoed. As on the console, `VMIN` and `VTIME` only matter
+when both are zero, where a read of an empty slave in non-canonical mode returns 0 at once;
+otherwise such a read returns once a byte is queued, and `poll` reports the slave readable once a
+read returns a byte or end-of-file.
+
+Closing the master hangs the slave up: the slave leaves `/dev/pts`, a read of it returns the input
+left and then end-of-file, a write to it fails with `EIO`, and `poll` reports `POLLHUP`. Once every
+slave that was opened is closed, a read of the master returns the output left and then fails with
+`EIO`, and `poll` reports `POLLHUP`, until the slave is opened again. The master can still write,
+as on Linux: its input waits for the next slave. A pair, and its index, are reclaimed once its
+master and every slave are closed, by `close`, `dup2`, `exec`, or the exit of their processes. A
+parked request finds its descriptor again by number, so closing a descriptor, or replacing it with
+`dup2`, fails the reads and the writes that its process parked on it with `EBADF`. A parked write
+that fails after it transferred part of its bytes returns their count instead.
+
+The pairs carry data only: a slave is never a controlling terminal. `TIOCSCTTY` fails on either end
+with `EPERM`, and `TIOCGPGRP`/`TIOCSPGRP` with `ENOTTY`. The characters that `ISIG` enables flush
+the input of the slave but signal no process, and closing the master sends no `SIGHUP`.
+
 ### HostFS Protocol
 
 HostFS forwarding is disabled at boot. A client enables it with
@@ -1032,6 +1072,8 @@ failures in essential identity, signup, or sending the console subscription and 
 - Parallelizing `vfsd` requires replacing the global VFS process selector and static bulk buffers.
 - `/dev/stdin`, `/dev/stdout`, and `/dev/stderr` are not symbolic links, and `/proc/self/fd` does
   not exist.
+- Pseudo-terminals carry data only: a slave never becomes a controlling terminal, so `forkpty()`,
+  `login_tty()`, and job control on a pseudo-terminal are not available.
 
 ## Source Guide
 
@@ -1043,6 +1085,7 @@ failures in essential identity, signup, or sending the console subscription and 
 - [HostFS operation table](../../src/libs/hostfs-api/src/table.rs)
 - [Console wait state](../../src/daemons/vfsd/src/console_wait.rs)
 - [Pipe wait state](../../src/daemons/vfsd/src/pipe_wait.rs)
+- [Pseudo-terminal pairs](../../src/libs/vfs/src/pty.rs)
 - [Bound on parked requests](../../src/libs/vfs/src/parking.rs)
 - [Thread termination](../../src/daemons/vfsd/src/thread_exit.rs)
 - [Read and write handlers](../../src/daemons/vfsd/src/handler/readwrite.rs)
