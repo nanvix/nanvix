@@ -11,19 +11,31 @@
 //! the file, and all of them once it exits; `exec()` keeps them, and the child of `fork()` gets none.
 //!
 //! The VFS daemon keeps the locks in a [`RecordLockTable`], which knows a file by the key of its
-//! `flock()` locks (see [`FileKey`]). Record locks and `flock()` locks are independent of each
-//! other, as on Linux.
+//! `flock()` locks (see [`FileKey`]), and learns from [`take_closed()`] which descriptors the
+//! processes that lock records closed, whatever closed them: `close()`, `dup2()`, or `exec()`.
+//! Record locks and `flock()` locks are independent of each other, as on Linux.
 
 //==================================================================================================
 // Imports
 //==================================================================================================
 
 use crate::{
+    fd::{
+        description_access,
+        entry_arc,
+    },
     flock::{
+        file_key,
         FileKey,
         FileLockWaiter,
     },
     parking,
+    process::{
+        current_pid,
+        OpenFile,
+        VfsEntry,
+        PROCESSES,
+    },
 };
 use ::alloc::{
     collections::{
@@ -33,7 +45,12 @@ use ::alloc::{
     },
     vec::Vec,
 };
-use ::core::cmp::Ordering;
+use ::core::{
+    cmp::Ordering,
+    mem,
+};
+use ::fat32::Fat32Error;
+use ::spin::Mutex;
 use ::sys::{
     error::ErrorCode,
     pm::{
@@ -88,6 +105,26 @@ pub struct RecordLock {
     pub kind: RecordKind,
     /// Bytes that the lock locks.
     pub range: ByteRange,
+}
+
+/// File of a descriptor that locks records, with the offset of its open file description.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordTarget {
+    /// File that the descriptor refers to.
+    pub key: FileKey,
+    /// Offset of the open file description of the descriptor.
+    pub offset: off_t,
+}
+
+/// Descriptor that a process which locks records closed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClosedDescriptor {
+    /// Process that closed the descriptor.
+    pub pid: ProcessIdentifier,
+    /// Number of the descriptor.
+    pub fd: c_int,
+    /// File that the descriptor referred to.
+    pub key: FileKey,
 }
 
 /// Request of `F_SETLKW` that waits for its lock.
@@ -557,6 +594,68 @@ impl RecordLockTable {
         if self.files.get(&key).is_some_and(FileRecords::is_empty) {
             self.files.remove(&key);
         }
+    }
+}
+
+//==================================================================================================
+// Global Variables
+//==================================================================================================
+
+/// Descriptors that the processes which lock records closed, in that order.
+///
+/// It is the innermost lock of the crate: it is only taken to move descriptors in or out.
+static CLOSED: Mutex<Vec<ClosedDescriptor>> = Mutex::new(Vec::new());
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+/// Returns the file of descriptor `fd` of the current process, with the offset of its open file
+/// description, which must permit the locks of `kind`, if any. From then on, the descriptors that
+/// the process closes are reported by [`take_closed()`].
+///
+/// # Errors
+///
+/// - [`Fat32Error::InvalidFd`]: The process has no descriptor `fd`, or its description does not
+///   permit reads and `kind` is a read lock, or writes and `kind` is a write lock.
+/// - [`Fat32Error::NotSupported`]: The descriptor refers to a file that has no key (see
+///   [`crate::flock::lock_target()`]).
+pub fn lock_target(fd: c_int, kind: Option<RecordKind>) -> Result<RecordTarget, Fat32Error> {
+    let file: OpenFile = entry_arc(fd)?;
+    let target: RecordTarget = {
+        let entry: ::spin::MutexGuard<'_, VfsEntry> = file.lock();
+        let (readable, writable): (bool, bool) = description_access(&entry);
+        let permitted: bool = match kind {
+            Some(RecordKind::Read) => readable,
+            Some(RecordKind::Write) => writable,
+            None => true,
+        };
+        if !permitted {
+            return Err(Fat32Error::InvalidFd);
+        }
+        RecordTarget {
+            key: file_key(&entry)?,
+            offset: entry.virtual_pos,
+        }
+    };
+    if let Some(state) = PROCESSES.lock().get_mut(&current_pid()) {
+        state.record_locks = true;
+    }
+    Ok(target)
+}
+
+/// Returns the descriptors that the processes which lock records closed since the last call, in
+/// that order.
+pub fn take_closed() -> Vec<ClosedDescriptor> {
+    mem::take(&mut *CLOSED.lock())
+}
+
+/// Records that process `pid`, which locks records, closed descriptor `fd` of the open file
+/// description `file`, if the description refers to a file that has a key.
+pub(crate) fn closed(pid: ProcessIdentifier, fd: c_int, file: &OpenFile) {
+    let key: Result<FileKey, Fat32Error> = file_key(&file.lock());
+    if let Ok(key) = key {
+        CLOSED.lock().push(ClosedDescriptor { pid, fd, key });
     }
 }
 

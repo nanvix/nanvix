@@ -554,7 +554,7 @@ pub(crate) fn release(target: LockTarget) {
 }
 
 /// Returns the file that an open file description refers to.
-fn file_key(entry: &VfsEntry) -> Result<FileKey, Fat32Error> {
+pub(crate) fn file_key(entry: &VfsEntry) -> Result<FileKey, Fat32Error> {
     if let Some(file) = &entry.file {
         return Ok(FileKey::Named(file.value()));
     }

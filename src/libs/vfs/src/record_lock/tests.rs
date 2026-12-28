@@ -2,7 +2,42 @@
 // Licensed under the MIT License.
 
 use super::*;
+use crate::{
+    fd::{
+        set_current_process,
+        vfs_close,
+        vfs_dup,
+        vfs_dup2,
+        vfs_exec_cloexec,
+        vfs_fork_clone,
+        vfs_lseek,
+        vfs_open,
+        vfs_process_exit,
+        vfs_set_fd_flags,
+        FdFlags,
+        ProcessExitReclaim,
+    },
+    state::{
+        create_mount,
+        unmount,
+        MIN_FAT_SIZE,
+    },
+    tests::{
+        init_vfs,
+        FORK_TEST_GUARD,
+    },
+};
 use ::sys::ipc::RequestIdentifier;
+use ::sysapi::{
+    fcntl::{
+        file_access_mode::{
+            O_RDONLY,
+            O_RDWR,
+        },
+        file_creation_flags::O_CREAT,
+    },
+    unistd::file_seek::SEEK_SET,
+};
 
 /// Returns the key of file `file`.
 fn file(file: u64) -> FileKey {
@@ -310,4 +345,58 @@ fn exit_releases_every_lock_of_the_process() {
     assert_eq!(table.count, 1);
     assert!(!table.cancel(waiter(1, 1, 1)), "the request should be withdrawn");
     assert_eq!(table.files.len(), 1, "only the file of process 2 should have locks");
+}
+
+/// Tests that a lock target names the file of its descriptor and the offset of its description,
+/// that it checks the access mode of the description, and that the descriptors that a process
+/// closes are reported once it locks records, whatever closes them, but not those of its children.
+#[test]
+fn closed_descriptors_of_locking_processes_are_reported() {
+    let _guard = FORK_TEST_GUARD.lock();
+    let (parent, child): (ProcessIdentifier, ProcessIdentifier) =
+        (ProcessIdentifier::from(0x3779), ProcessIdentifier::from(0x377a));
+    init_vfs();
+    set_current_process(parent);
+    create_mount("/record-lock", MIN_FAT_SIZE).expect("create mount");
+    take_closed();
+    let fd: c_int = vfs_open("/record-lock/file", O_RDWR | O_CREAT).expect("open file");
+    let reader: c_int = vfs_open("/record-lock/file", O_RDONLY).expect("open file");
+    let early: c_int = vfs_dup(fd).expect("duplicate descriptor");
+    vfs_close(early).expect("close descriptor");
+    assert_eq!(take_closed(), [], "the process does not lock records yet");
+
+    assert_eq!(vfs_lseek(fd, 7, SEEK_SET), Ok(7));
+    let target: RecordTarget = lock_target(fd, Some(RecordKind::Write)).expect("lock target");
+    assert_eq!(target.offset, 7, "the target should have the offset of its description");
+    let write: Result<RecordTarget, Fat32Error> = lock_target(reader, Some(RecordKind::Write));
+    assert_eq!(write, Err(Fat32Error::InvalidFd), "a read-only description");
+    assert_eq!(lock_target(reader, Some(RecordKind::Read)).map(|read| read.key), Ok(target.key));
+
+    let duplicate: c_int = vfs_dup(fd).expect("duplicate descriptor");
+    let replaced: c_int = vfs_dup(fd).expect("duplicate descriptor");
+    let mut flags: FdFlags = FdFlags::default();
+    flags.set_close_on_exec(true);
+    vfs_set_fd_flags(reader, flags).expect("set close-on-exec");
+    vfs_fork_clone(parent, child).expect("fork");
+    vfs_close(duplicate).expect("close descriptor");
+    vfs_dup2(fd, replaced).expect("replace descriptor");
+    let _reclaim: ProcessExitReclaim = vfs_exec_cloexec(parent);
+    let closed = |fd: c_int| ClosedDescriptor {
+        pid: parent,
+        fd,
+        key: target.key,
+    };
+    assert_eq!(take_closed(), [closed(duplicate), closed(replaced), closed(reader)]);
+
+    set_current_process(child);
+    vfs_close(fd).expect("close descriptor of the child");
+    assert_eq!(take_closed(), [], "the child does not lock records");
+    let _reclaim: ProcessExitReclaim = vfs_process_exit(child);
+    set_current_process(parent);
+    for fd in [fd, replaced] {
+        vfs_close(fd).expect("close descriptor");
+    }
+    take_closed();
+    unmount("/record-lock").expect("unmount");
+    PROCESSES.lock().remove(&parent);
 }

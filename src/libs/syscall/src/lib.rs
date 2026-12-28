@@ -479,6 +479,13 @@ pub enum SystemCallMessageKind {
     /// Request to cancel a `FileLockRequest` that a signal interrupted.
     FileLockCancelRequest = 238,
     FileLockCancelResponse = 239,
+    /// Request of a record lock command of `fcntl()`, which vfsd answers once it completes if it
+    /// may wait for its lock.
+    RecordLockRequest = 240,
+    RecordLockResponse = 241,
+    /// Request to cancel a `RecordLockRequest` that a signal interrupted.
+    RecordLockCancelRequest = 242,
+    RecordLockCancelResponse = 243,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -737,6 +744,10 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == FileLockResponse as u16 => Ok(FileLockResponse),
             x if x == FileLockCancelRequest as u16 => Ok(FileLockCancelRequest),
             x if x == FileLockCancelResponse as u16 => Ok(FileLockCancelResponse),
+            x if x == RecordLockRequest as u16 => Ok(RecordLockRequest),
+            x if x == RecordLockResponse as u16 => Ok(RecordLockResponse),
+            x if x == RecordLockCancelRequest as u16 => Ok(RecordLockCancelRequest),
+            x if x == RecordLockCancelResponse as u16 => Ok(RecordLockCancelResponse),
             _ => Err(()),
         }
     }
