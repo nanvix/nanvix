@@ -192,6 +192,13 @@ extern ssize_t readlink(const char *path, char *buf, size_t bufsize);
 extern int getentropy(void *buffer, size_t length);
 extern int symlink(const char *target, const char *linkpath);
 
+/* lockf() commands. */
+#define F_ULOCK 0
+#define F_LOCK 1
+#define F_TLOCK 2
+#define F_TEST 3
+extern int lockf(int fd, int cmd, off_t len);
+
 /*==================================================================================================
  * Command-Line Option Parsing State
  *==================================================================================================*/
