@@ -37,7 +37,9 @@ use ::syslog::trace_libcall;
 ///
 /// # Parameters
 ///
-/// - `aiocbp`: Control block of the request. Its notification method must be `SIGEV_NONE`, and its
+/// - `aiocbp`: Control block of the request. Its notification method must be `SIGEV_NONE`, or
+///   `SIGEV_THREAD` with a function, which a helper thread of the C library calls with
+///   `sigev_value` once the request completed (`sigev_notify_attributes` is ignored), and its
 ///   priority offset non-negative. Requests are not prioritized, and `aio_lio_opcode` is ignored.
 ///
 /// # Returns
@@ -45,8 +47,9 @@ use ::syslog::trace_libcall;
 /// Upon successful completion, `0` is returned once the request is queued. Otherwise, `-1` is
 /// returned and `errno` is set to indicate the error: `EINVAL` if the control block is null or
 /// invalid, or `EAGAIN` if the process has `AIO_MAX` requests in progress already, if no descriptor
-/// is free below the soft limit on open files for the duplicate of `aio_fildes`, or if the worker
-/// cannot start. Other errors, such as `EBADF`, end the request instead.
+/// is free below the soft limit on open files for the duplicate of `aio_fildes`, or if the worker,
+/// or the helper thread that calls the function of the notification, cannot start. Other errors,
+/// such as `EBADF`, end the request instead.
 ///
 /// # Safety
 ///
@@ -55,8 +58,9 @@ use ::syslog::trace_libcall;
 ///
 /// It is safe to call this function if `aiocbp` is null or points to a control block whose
 /// `aio_fildes`, `aio_offset`, `aio_buf`, `aio_nbytes`, `aio_reqprio`, and
-/// `aio_sigevent.sigev_notify` members are set, and if the control block and the buffer stay valid,
-/// and unused, until the request completes.
+/// `aio_sigevent.sigev_notify` members are set, and also `aio_sigevent.sigev_notify_function` and
+/// `aio_sigevent.sigev_value` with `SIGEV_THREAD`, and if the control block and the buffer stay
+/// valid, and unused, until the request completes.
 ///
 /// # References
 ///
@@ -271,8 +275,8 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
 /// # Parameters
 ///
 /// - `op`: `O_SYNC` or `O_DSYNC`, which are the same flag.
-/// - `aiocbp`: Control block of the request. Its notification method must be `SIGEV_NONE`. Its
-///   other members than `aio_fildes` and `aio_sigevent` are ignored.
+/// - `aiocbp`: Control block of the request. Its notification is as for `aio_read()`. Its other
+///   members than `aio_fildes` and `aio_sigevent` are ignored.
 ///
 /// # Returns
 ///
@@ -280,7 +284,8 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
 /// returned and `errno` is set to indicate the error: `EINVAL` if `op` is invalid, or if the control
 /// block is null or invalid, `EBADF` if `aio_fildes` is not open, or `EAGAIN` if the process has
 /// `AIO_MAX` requests in progress already, if no descriptor is free below the soft limit on open
-/// files for the duplicate of `aio_fildes`, or if the worker thread cannot start.
+/// files for the duplicate of `aio_fildes`, or if the worker thread, or the helper thread that
+/// calls the function of the notification, cannot start.
 ///
 /// # Safety
 ///
@@ -288,8 +293,8 @@ pub unsafe extern "C" fn aio_cancel(fildes: c_int, aiocbp: *mut aiocb) -> c_int 
 /// the control block once it returns.
 ///
 /// It is safe to call this function if `aiocbp` is null or points to a control block whose
-/// `aio_fildes` and `aio_sigevent.sigev_notify` members are set, and if the control block stays
-/// valid, and unused, until the request completes.
+/// `aio_fildes` and `aio_sigevent` members are set as for `aio_read()`, and if the control block
+/// stays valid, and unused, until the request completes.
 ///
 /// # References
 ///
@@ -318,17 +323,18 @@ pub unsafe extern "C" fn aio_fsync(op: c_int, aiocbp: *mut aiocb) -> c_int {
 ///   are queued.
 /// - `list`: Control blocks of the requests.
 /// - `nent`: Number of entries of `list`, at most `AIO_LISTIO_MAX`.
-/// - `sig`: Notification of the completion of the list with `LIO_NOWAIT`, which must be null or
-///   `SIGEV_NONE`. `LIO_WAIT` ignores it.
+/// - `sig`: Notification of the completion of the list with `LIO_NOWAIT`: null or `SIGEV_NONE` for
+///   none, or `SIGEV_THREAD` with a function, which a helper thread of the C library calls with
+///   `sigev_value` once all the requests completed. `LIO_WAIT` ignores it.
 ///
 /// # Returns
 ///
 /// Upon successful completion, `0` is returned. Otherwise, `-1` is returned and `errno` is set to
 /// indicate the error: `EINVAL` if an argument or a control block is invalid, in which case no
-/// request was queued, `EAGAIN` if the process cannot have all the requests in progress, in which
-/// case their control blocks report `EAGAIN`, or, with `LIO_WAIT`, `EIO` if one of the requests
-/// failed, or `EINTR` if the handler of a caught signal ran, in which case the requests stay in
-/// progress.
+/// request was queued, `EAGAIN` if the process cannot have all the requests in progress, or if the
+/// helper thread that calls the functions of the notifications cannot start, in which case their
+/// control blocks report `EAGAIN`, or, with `LIO_WAIT`, `EIO` if one of the requests failed, or
+/// `EINTR` if the handler of a caught signal ran, in which case the requests stay in progress.
 ///
 /// # Safety
 ///
@@ -338,8 +344,8 @@ pub unsafe extern "C" fn aio_fsync(op: c_int, aiocbp: *mut aiocb) -> c_int {
 /// It is safe to call this function if `list` is null or points to `nent` entries, each of which is
 /// null or points to a control block whose `aio_lio_opcode` member is set, and also the members that
 /// `aio_read()` requires, unless it is `LIO_NOP`, if `sig` is null or points to a notification whose
-/// `sigev_notify` member is set, and if the control blocks and the buffers stay valid, and unused,
-/// until the requests complete.
+/// members that its method uses are set, and if the control blocks and the buffers stay valid, and
+/// unused, until the requests complete.
 ///
 /// # References
 ///
