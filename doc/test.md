@@ -144,6 +144,11 @@ buffered stream was flushed, as if it called `exit(0)`. A thread that such a han
 joins must not exit the child again before the handler returns, while a signal handler that ends
 the exiting thread during an `atexit()` handler must not keep it from exiting the child: the
 `atexit()` handlers that remain must still run, and the stream must still be flushed.
+It also checks that threads that issue a request to `vfsd` (`getcwd()`) and return from their start
+routines, one after another and more of them than may exist at once, all succeed: a thread that
+exits must release the state of its requests, which the C library keeps for at most that many
+threads, also in release builds, where each static archive of the image embeds its own compilation
+of the `sys` crate.
 The `posix/test-c-thread-exit` suite parks a request of a helper thread in a daemon, then ends the
 thread with `pthread_exit()` from a signal handler, which runs before the C library can cancel the
 request, while its siblings keep running. A sibling must still reap the child that the dead thread
