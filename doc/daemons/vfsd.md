@@ -776,7 +776,12 @@ or inherited across fork share its open description, and therefore its identity 
 
 When the final reference disappears, `vfsd` sends an IKC `CloseRequest` to `networkd`. This close
 is best effort and fire-and-forget; the event loop recognizes and discards the later
-`CloseResponse`.
+`CloseResponse`. It still takes effect before the calls that follow it: `vfsd` sends it before it
+answers the `close()`, the `dup2()`, or the exec barrier that dropped the reference, and UserVM
+handles a close, which never blocks, in the order in which the guest sent its messages, before the
+next one. So once `close()` returns, a `bind()` to the address of the socket finds it free, unless
+a request in flight still holds the endpoint (see below). The close of the sockets of an exited
+process has no such order with the `waitpid()` of its parent.
 
 `networkd` serves only the descriptors of the endpoints that it created, and a request on any other
 descriptor fails with `EBADF`. Every request holds its endpoint until its host call returns. The

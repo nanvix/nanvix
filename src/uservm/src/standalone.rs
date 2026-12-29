@@ -1372,10 +1372,13 @@ async fn standalone_io_handler(
                         let destination = { msg.destination };
                         if destination == MessageReceiver::NETWORKD {
                             if let Some(ref nd) = network_daemon {
-                                // Handle a cancellation here, in the order in which the guest sent
-                                // its messages, so that it finds the call that it targets, which
-                                // was admitted below even if it has not started yet.
-                                if header == SystemCallMessageKind::SocketCancelRequest {
+                                // Handle a cancellation or a close here, in the order in which the
+                                // guest sent its messages, before the next one: a cancellation
+                                // finds the call that it targets, which was admitted below even if
+                                // it has not started yet, and the later calls of every guest
+                                // thread, such as a bind() to the address of a closed socket, find
+                                // the socket closed (see `NetworkDaemon::is_handled_in_order()`).
+                                if NetworkDaemon::is_handled_in_order(&header) {
                                     if let Some(response) = nd.handle_message(msg) {
                                         counters.increment_io_handler_messages_sent();
                                         if vm_stdin_tx
@@ -1384,8 +1387,8 @@ async fn standalone_io_handler(
                                             .is_err()
                                         {
                                             error!(
-                                                "standalone io_handler: failed to send \
-                                                 cancellation response (VM input channel closed)"
+                                                "standalone io_handler: failed to send networking \
+                                                 response (VM input channel closed)"
                                             );
                                         }
                                     }
@@ -1750,9 +1753,12 @@ async fn send_hostfs_error(
 /// Spawns a blocking task to handle a networking system call message.
 ///
 /// Each networking operation runs on its own thread from tokio's blocking thread pool, preventing
-/// blocking libc calls (accept, recv, connect, etc.) from stalling the main IO handler loop. The
-/// call ends once its response counts as in transit to the guest, before the guest can see it, so
-/// that a snapshot that follows the response does not find the call in progress.
+/// blocking libc calls (accept, recv, connect, etc.) from stalling the main IO handler loop, so
+/// the operations of different messages run in no particular order. The requests that must run in
+/// the order in which the guest sent them, which never block, are handled in the loop instead (see
+/// `NetworkDaemon::is_handled_in_order()`). The call ends once its response counts as in transit
+/// to the guest, before the guest can see it, so that a snapshot that follows the response does
+/// not find the call in progress.
 ///
 fn spawn_networking_task(
     network_daemon: Arc<NetworkDaemon>,
