@@ -12,6 +12,13 @@ mod stdio;
 //==================================================================================================
 
 use self::stdio::run_with_endpoints;
+use super::snapshot_restore::{
+    BIN_DIR,
+    KERNEL_ELF_FILENAME,
+    SNAPSHOT_AGE_DURATION_MS,
+    SNAPSHOT_WORKLOAD_FLAG,
+    SNAPSHOTS_DIR,
+};
 use crate::{
     DEFAULT_TENANT_ID,
     config::RunnerConfig,
@@ -38,8 +45,12 @@ use ::log::{
     warn,
 };
 use ::std::{
+    fs,
     io::ErrorKind,
-    path::Path,
+    path::{
+        Path,
+        PathBuf,
+    },
     time::{
         Duration,
         SystemTime,
@@ -48,7 +59,10 @@ use ::std::{
 };
 use ::tokio::{
     task::JoinHandle,
-    time::timeout,
+    time::{
+        sleep,
+        timeout,
+    },
 };
 use ::tokio_util::sync::CancellationToken;
 
@@ -66,6 +80,10 @@ const KILL_GRACE_PERIOD: Duration = Duration::from_secs(5);
 
 /// Number of `SIGKILL`, the only signal of a KILL request that stops a workload at once.
 const SIGKILL: u32 = 9;
+
+/// Snapshot artifacts that the VMM writes under the snapshots directory: the memory of the VM, and
+/// the state of the VM on KVM or on WHP.
+const SNAPSHOT_ARTIFACTS: [&str; 3] = ["kernel.vmem", "kernel.kvm.json", "kernel.whp.cbor"];
 
 //==================================================================================================
 // Traits
@@ -151,6 +169,23 @@ pub(crate) async fn test_with_http_executor(
                 stderr: stderr_file_path,
             } = log_layout.allocate_runner_logs(None);
 
+            // The Nanvix Daemon of a snapshot test restores the snapshot of the workload (see
+            // `save_snapshot`), whose run logs as the iteration after the last one.
+            let extra_nanvixd_args: Vec<String> = if workload.snapshot() {
+                save_snapshot(
+                    runner_config,
+                    &workload,
+                    log_layout,
+                    &guest_log_tracker,
+                    extra_nanvixd_args,
+                    iterations,
+                    response_timeout,
+                )
+                .await?
+            } else {
+                extra_nanvixd_args.to_vec()
+            };
+
             // Resolve an available port, searching for alternatives if the configured port is in use.
             // Run in a blocking task to avoid stalling the Tokio runtime with synchronous bind calls.
             let ipv4_addr_clone: String = runner_config.ipv4_addr.clone();
@@ -175,7 +210,7 @@ pub(crate) async fn test_with_http_executor(
                 (stdout_file_path.as_path(), stderr_file_path.as_path()),
                 (runner_config.ipv4_addr.as_str(), resolved_port),
                 log_layout.test_directory(),
-                extra_nanvixd_args,
+                &extra_nanvixd_args,
             )?;
 
             // Run tests within a scoped block to ensure logs are captured before moving them.
@@ -274,6 +309,126 @@ pub(crate) async fn test_with_http_executor(
             Err(::anyhow::anyhow!("cancelled"))
         }
     }
+}
+
+///
+/// # Description
+///
+/// Runs the workload of a snapshot test with `--snapshot`, under a Nanvix Daemon whose kernel takes
+/// the snapshot that the workload requests, as the `snapshot-restore` executor does, until the
+/// snapshot ends the User VM. The input of the workload stays open meanwhile, so that the snapshot
+/// does not hold its end, and the snapshot then ages as in that executor.
+///
+/// # Parameters
+///
+/// - `runner_config`: Configuration required to spawn the Nanvix Daemon and the User VM.
+/// - `workload`: Workload of the test.
+/// - `log_layout`: Layout of the logs of the test.
+/// - `guest_log_tracker`: Tracker of the component logs that the Nanvix Daemon writes.
+/// - `extra_nanvixd_args`: Command-line arguments passed directly to nanvixd.
+/// - `log_iteration`: Iteration whose logs are those of this run.
+/// - `response_timeout`: Maximum time for the User VM to end.
+///
+/// # Return Value
+///
+/// Returns the command-line arguments of the Nanvix Daemon that restores the snapshot; returns an
+/// error when a step fails, or when the User VM does not exit with status 0.
+///
+async fn save_snapshot(
+    runner_config: &RunnerConfig,
+    workload: &WorkloadSpec<'_>,
+    log_layout: &TestLogLayout,
+    guest_log_tracker: &GuestLogTracker,
+    extra_nanvixd_args: &[String],
+    log_iteration: usize,
+    response_timeout: Duration,
+) -> Result<Vec<String>> {
+    // The Nanvix Daemon writes the snapshot under its working directory, where no snapshot of an
+    // earlier run may stand in for the one of this run.
+    let working_directory: &Path = Path::new(runner_config.working_directory.as_str());
+    let snapshots_directory: PathBuf = working_directory.join(SNAPSHOTS_DIR);
+    let mut prepared: ::std::io::Result<()> = fs::create_dir_all(&snapshots_directory);
+    for artifact in SNAPSHOT_ARTIFACTS {
+        if let Err(error) = fs::remove_file(snapshots_directory.join(artifact))
+            && error.kind() != ErrorKind::NotFound
+        {
+            prepared = Err(error);
+        }
+    }
+    if let Err(error) = prepared {
+        let reason: String = format!(
+            "failed to prepare snapshots directory (path={}, error={error})",
+            snapshots_directory.display()
+        );
+        error!("save_snapshot(): {reason}");
+        return Err(::anyhow::anyhow!(reason));
+    }
+
+    let mut runner_config: RunnerConfig = runner_config.clone();
+    let (ipv4_addr, port_num): (String, u16) =
+        (runner_config.ipv4_addr.clone(), runner_config.port_num);
+    runner_config.port_num =
+        ::tokio::task::spawn_blocking(move || resolve_http_port(ipv4_addr.as_str(), port_num))
+            .await
+            .map_err(|error| {
+                let reason: String = format!("port resolution task failed (error={error})");
+                error!("save_snapshot(): {reason}");
+                ::anyhow::anyhow!(reason)
+            })??;
+    let mut save_args: Vec<String> = extra_nanvixd_args.to_vec();
+    save_args.extend([
+        "-kernel-args".to_string(),
+        ::koptions::SNAPSHOT_TOKEN.to_string(),
+    ]);
+    let RunnerLogPaths { stdout, stderr } = log_layout.allocate_runner_logs(Some(log_iteration));
+    let nanvixd_args: NanvixdHttpArgs = NanvixdHttpArgs::new(
+        (stdout.as_path(), stderr.as_path()),
+        (runner_config.ipv4_addr.as_str(), runner_config.port_num),
+        log_layout.test_directory(),
+        &save_args,
+    )?;
+    let nanvixd: NanvixdHttp = NanvixdHttp::spawn(&runner_config, &nanvixd_args).await?;
+
+    let program_args: String = match workload.program_args() {
+        Some(args) if !args.is_empty() => format!("{args} {SNAPSHOT_WORKLOAD_FLAG}"),
+        _ => SNAPSHOT_WORKLOAD_FLAG.to_string(),
+    };
+    let uservm_args: UserVmArgs = UserVmArgs::new(
+        DEFAULT_TENANT_ID,
+        "snapshot",
+        workload.program_path(),
+        Some(program_args.as_str()),
+        workload.program_env(),
+    )?;
+    let mut user_vm: UserVm = UserVm::spawn(&runner_config, &uservm_args).await?;
+    let output: Vec<u8> =
+        receive_payload(&mut user_vm, None, false, response_timeout, false).await?;
+    let exit_code: i32 = user_vm.wait().await?;
+    drop(user_vm);
+    drop(nanvixd);
+    log_layout.persist_program_output(log_iteration, output.as_slice())?;
+    guest_log_tracker.move_new_logs(log_layout.test_directory())?;
+    log_layout.normalize_component_logs(log_iteration)?;
+    // The run must end by the snapshot, which holds the memory of the VM and its state.
+    let saved: bool = snapshots_directory.join(SNAPSHOT_ARTIFACTS[0]).is_file()
+        && SNAPSHOT_ARTIFACTS[1..]
+            .iter()
+            .any(|artifact| snapshots_directory.join(artifact).is_file());
+    if exit_code != 0 || !saved {
+        let reason: String =
+            format!("snapshot save run exited with status {exit_code} (snapshot saved: {saved})");
+        error!("save_snapshot(): {reason}");
+        return Err(::anyhow::anyhow!(reason));
+    }
+    sleep(Duration::from_millis(SNAPSHOT_AGE_DURATION_MS)).await;
+
+    let kernel: PathBuf = working_directory.join(BIN_DIR).join(KERNEL_ELF_FILENAME);
+    let mut restore_args: Vec<String> = extra_nanvixd_args.to_vec();
+    restore_args.extend([
+        "-snapshot".to_string(),
+        kernel.to_string_lossy().into_owned(),
+    ]);
+    Ok(restore_args)
 }
 
 ///

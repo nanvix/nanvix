@@ -174,7 +174,8 @@ fn has_flag(flag: &[u8]) -> bool {
 /// the VMM then reports the snapshot busy, and the kernel requests it again once they arrived.
 ///
 /// With `--read-stdin`, the workload reads its standard input to its end after the restore, which
-/// waits for good unless the restoring host keeps the console-input subscription of vfsd.
+/// waits for good unless the restoring host keeps the console-input subscription of vfsd, and
+/// writes what it read to its standard output.
 ///
 #[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
@@ -251,11 +252,17 @@ fn read_host_file() -> Result<(), Error> {
     Ok(())
 }
 
-/// Reads the standard input until a read returns its end.
+/// Reads the standard input until a read returns its end, and writes what it read to the standard
+/// output.
 fn read_stdin_to_end() -> Result<(), Error> {
     let mut buffer: [u8; 64] = [0; 64];
-    while unistd::read(STDIN_FILENO, &mut buffer)? != 0 {}
-    Ok(())
+    loop {
+        let count: usize = unistd::read(STDIN_FILENO, &mut buffer)? as usize;
+        if count == 0 {
+            return Ok(());
+        }
+        unistd::write(STDOUT_FILENO, &buffer[..count])?;
+    }
 }
 
 /// Records the guest clock for host-side comparison with the restore time.

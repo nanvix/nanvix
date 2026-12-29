@@ -51,17 +51,17 @@ use ::tokio_util::sync::CancellationToken;
 //==================================================================================================
 
 /// Ages the snapshot enough to distinguish a refreshed wall clock from a restored uptime.
-const SNAPSHOT_AGE_DURATION_MS: u64 = 2_000;
+pub(super) const SNAPSHOT_AGE_DURATION_MS: u64 = 2_000;
 /// Brief pause (milliseconds) between iterations to let nanvixd resources drain.
 const CLEANUP_SLEEP_DURATION_MS: u64 = 200;
 /// Path (relative to nanvixd's working directory) at which the VMM stores snapshot artifacts.
-const SNAPSHOTS_DIR: &str = "snapshots";
+pub(super) const SNAPSHOTS_DIR: &str = "snapshots";
 /// Subdirectory under `working_directory` that holds built guest binaries.
-const BIN_DIR: &str = "bin";
+pub(super) const BIN_DIR: &str = "bin";
 /// Filename of the kernel ELF used as the snapshot restore source.
-const KERNEL_ELF_FILENAME: &str = "kernel.elf";
+pub(super) const KERNEL_ELF_FILENAME: &str = "kernel.elf";
 /// Flag passed to the guest workload to trigger snapshot capture during phase 1.
-const SNAPSHOT_WORKLOAD_FLAG: &str = "--snapshot";
+pub(super) const SNAPSHOT_WORKLOAD_FLAG: &str = "--snapshot";
 /// Number of times each snapshot is restored when every guest run must print distinct output.
 const DISTINCT_OUTPUT_RESTORES: usize = 2;
 

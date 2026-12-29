@@ -99,6 +99,7 @@ fn validate_accepts_expected_exit_code() -> Result<()> {
         time_limit_ms: None,
         expected_error: None,
         exact_output: false,
+        snapshot: false,
     };
     config.validate(0)?;
     Ok(())
@@ -130,6 +131,7 @@ fn validate_accepts_absent_expected_exit_code() -> Result<()> {
         time_limit_ms: None,
         expected_error: None,
         exact_output: false,
+        snapshot: false,
     };
     config.validate(0)?;
     Ok(())
@@ -229,6 +231,7 @@ fn validate_rejects_both_program_args_and_padding_len() {
         time_limit_ms: None,
         expected_error: None,
         exact_output: false,
+        snapshot: false,
     };
     let result = config.validate(0);
     assert!(
@@ -263,6 +266,7 @@ fn config_with_build_modes(build_modes: Vec<String>) -> TestCaseConfig {
         time_limit_ms: None,
         expected_error: None,
         exact_output: false,
+        snapshot: false,
     }
 }
 
@@ -608,6 +612,23 @@ fn validate_rejects_misplaced_exact_output() {
     config.exact_output = true;
     config.expected_output = Some("hello".to_string());
     assert!(config.validate(0).is_err(), "validate() must reject it for other executors");
+}
+
+/// A snapshot is a mode of the `http` executor, which restores the snapshot that a first run of the
+/// workload takes.
+#[test]
+fn from_table_parses_snapshot() -> Result<()> {
+    let mut table: Table = build_test_table("http", None);
+    table.insert("program".to_string(), Value::String("./bin/test-program".to_string()));
+    assert!(!TestCaseConfig::from_table(&table, 0)?.snapshot, "the default is a cold boot");
+    table.insert("snapshot".to_string(), Value::Boolean(true));
+    let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
+    assert!(config.snapshot);
+    config.validate(0)?;
+    let mut config: TestCaseConfig = config_with_signal("terminal", None);
+    config.snapshot = true;
+    assert!(config.validate(0).is_err(), "validate() must reject it for other executors");
+    Ok(())
 }
 
 #[test]
