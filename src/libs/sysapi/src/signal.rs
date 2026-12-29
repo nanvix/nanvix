@@ -274,6 +274,11 @@ pub const SIGIO: c_int = 29;
 /// Bad system call.
 pub const SIGSYS: c_int = 31;
 
+/// Signal that the threads library reserves to carry cancellation requests (see `pthread_cancel()`),
+/// as glibc does. The C library neither lets applications catch, block, nor send it, nor includes it
+/// in the signal sets that it fills, and `<signal.h>` does not declare it.
+pub const SIGCANCEL: c_int = 32;
+
 /// Number above the highest supported signal number.
 pub const _NSIG: c_int = 65;
 

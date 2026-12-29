@@ -51,6 +51,7 @@ use ::sysapi::{
     signal::{
         sigevent,
         sigval,
+        SIGCANCEL,
         SIGEV_NONE,
         SIGEV_SIGNAL,
         SIGEV_THREAD,
@@ -96,7 +97,8 @@ use ::sysapi::{
 ///   requests `SIGEV_THREAD` and the helper thread that calls the functions cannot be created.
 /// - [`ErrorCode::InvalidArgument`] if `clock_id` names an unknown clock, or if `event` requests
 ///   another notification method than `SIGEV_NONE`, `SIGEV_SIGNAL` and `SIGEV_THREAD`, an invalid
-///   signal, or `SIGEV_THREAD` without a function.
+///   signal, such as the one that the library reserves for cancellation requests, or
+///   `SIGEV_THREAD` without a function.
 /// - [`ErrorCode::OperationNotSupported`] if `clock_id` names the CPU-time clock of a thread, or
 ///   of another process.
 ///
@@ -267,7 +269,8 @@ fn kernel_clock(clock_id: clockid_t) -> Result<clockid_t, Error> {
 /// Converts the notification of a new timer into its kernel representation. A `SIGEV_SIGNAL`
 /// notification keeps its value as is: the caller may have set any member of the union, and only
 /// that one, so the value is copied as a whole and never read. A `SIGEV_NONE` notification delivers
-/// no value, which the caller need not set, so it is replaced by a null one.
+/// no value, which the caller need not set, so it is replaced by a null one. A `SIGEV_SIGNAL`
+/// notification cannot post the signal that the library reserves for cancellation requests.
 fn to_timer_event(event: &sigevent) -> Result<TimerEvent<sigval>, Error> {
     match event.sigev_notify {
         SIGEV_NONE => Ok(TimerEvent {
@@ -277,6 +280,11 @@ fn to_timer_event(event: &sigevent) -> Result<TimerEvent<sigval>, Error> {
                 sival_ptr: ptr::null_mut(),
             },
         }),
+        SIGEV_SIGNAL if event.sigev_signo == SIGCANCEL => {
+            let reason: &str = "reserved signal";
+            ::syslog::warn!("timer_create(): {reason} (signo={:?})", event.sigev_signo);
+            Err(Error::new(ErrorCode::InvalidArgument, reason))
+        },
         SIGEV_SIGNAL => Ok(TimerEvent {
             notify: SIGEV_SIGNAL,
             signo: event.sigev_signo,

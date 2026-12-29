@@ -5,6 +5,7 @@
 // Imports
 //==================================================================================================
 
+use ::sys::error::ErrorCode;
 use ::sysapi::{
     ffi::{
         c_int,
@@ -21,7 +22,7 @@ use ::syslog::trace_libcall;
 ///
 /// # Description
 ///
-/// Waits for a thread to terminate.
+/// Waits for a thread to terminate. A caught signal does not end the wait.
 ///
 /// # Parameters
 ///
@@ -43,14 +44,18 @@ use ::syslog::trace_libcall;
 #[unsafe(no_mangle)]
 #[trace_libcall]
 pub unsafe extern "C" fn pthread_join(thread: pthread_t, retval_ptr: *mut *mut c_void) -> c_int {
-    match crate::pthread::pthread_join(thread) {
-        Ok(retval) => {
-            ::syslog::trace!("pthread_join(): retval={:#x?}", retval);
-            if !retval_ptr.is_null() {
-                *retval_ptr = retval as *mut c_void;
-            }
-            0
-        },
-        Err(error) => error.code.get(),
+    loop {
+        match crate::pthread::pthread_join(thread) {
+            Ok(retval) => {
+                ::syslog::trace!("pthread_join(): retval={:#x?}", retval);
+                if !retval_ptr.is_null() {
+                    *retval_ptr = retval as *mut c_void;
+                }
+                return 0;
+            },
+            // POSIX forbids `EINTR`.
+            Err(error) if error.code == ErrorCode::Interrupted => continue,
+            Err(error) => return error.code.get(),
+        }
     }
 }

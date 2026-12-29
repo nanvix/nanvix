@@ -6,7 +6,10 @@
 //==================================================================================================
 
 use crate::signal::sigset_t;
-use ::sysapi::ffi::c_int;
+use ::sysapi::{
+    ffi::c_int,
+    signal::SIGCANCEL,
+};
 use ::syslog::trace_libcall;
 
 //==================================================================================================
@@ -32,7 +35,8 @@ use ::syslog::trace_libcall;
 /// `pthread_sigmask()` has the same semantics as `sigprocmask()`, differing only in how it reports
 /// errors: it returns the error number directly instead of setting `errno`. Nanvix keeps the
 /// blocked-signal mask per thread in the kernel, so both calls funnel through the same
-/// `sigprocmask()` kernel call.
+/// `sigprocmask()` kernel call. The signal that the library reserves for cancellation requests is
+/// left out of `set`, so that it is never blocked.
 ///
 /// # Parameters
 ///
@@ -60,6 +64,14 @@ pub unsafe extern "C" fn pthread_sigmask(
     set: *const sigset_t,
     oldset: *mut sigset_t,
 ) -> c_int {
+    let reserved: sigset_t = 1 << (SIGCANCEL - 1);
+    let allowed: sigset_t;
+    let set: *const sigset_t = if set.is_null() {
+        set
+    } else {
+        allowed = unsafe { *set } & !reserved;
+        &allowed
+    };
     match unsafe {
         ::sys::kcall::pm::__kcall_sigprocmask(
             how,

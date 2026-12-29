@@ -22,7 +22,8 @@ use ::syslog::trace_libcall;
 ///
 /// # Description
 ///
-/// Waits on a condition variable.
+/// Waits on a condition variable. A caught signal wakes the caller up spuriously, with the mutex
+/// held.
 ///
 /// # Parameters
 ///
@@ -61,6 +62,8 @@ pub unsafe extern "C" fn pthread_cond_wait(
     }
 
     match crate::pthread::pthread_cond_wait(&*cond, &*mutex) {
+        // POSIX forbids `EINTR`: the kernel took the mutex back, as on a spurious wakeup.
+        Err(error) if error.code == ErrorCode::Interrupted => 0,
         Ok(()) => 0,
         Err(error) => error.code.get(),
     }
