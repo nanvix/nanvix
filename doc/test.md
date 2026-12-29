@@ -181,6 +181,20 @@ and another thread can cancel it while it sleeps: another helper thread then cal
 A timed wait on a condition variable, and one on an unnamed semaphore, act upon a request that
 interrupts the reacquisition of their lock once their deadline passed, while the main thread held
 the lock.
+The `posix/test-c-sigqueue` suite checks `SIGQUEUE_MAX` and the realtime signals option, which
+`sysconf()` reports, and that a process that queues realtime signals to itself with `sigqueue()`
+takes them with `sigtimedwait()` lowest-numbered signal first, and the instances of a signal in
+turn, each with its value, `SI_QUEUE`, and the process as its sender, while a standard signal keeps
+the value of its first instance and `kill()` reports `SI_USER` and its sender. A value that sets
+only the integer member of the union arrives as such. It also checks that an `SA_SIGINFO` handler
+receives the queued instances of a signal in turn once it is unblocked, that `sigqueue()` fails with
+`EAGAIN` once `SIGQUEUE_MAX` signals are queued to the process while `kill()` still posts the
+signal, that two instances that are queued while two threads that may take them sleep go one to each
+thread, even though the handler that the first one runs waits for the other one, that a child takes
+the signals that its parent sends it with `sigqueue()`, with a value that sets either member of the
+union, and `kill()`, with the parent as their sender, and that `sigqueue()` rejects an invalid
+signal and the one that the C library reserves for cancellation requests with `EINVAL`, and a
+process group or a process that does not exist with `ESRCH`.
 The `posix/test-c-sigwait` suite checks `SIGRTMIN`, `SIGRTMAX`, and `RTSIG_MAX`, which `sysconf()`
 reports, and that `sigwait()`, `sigwaitinfo()`, and `sigtimedwait()` take a pending signal of their
 set at once, even one whose default action terminates the process, without changing `errno`, while

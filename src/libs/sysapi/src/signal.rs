@@ -11,9 +11,15 @@
 // Imports
 //==================================================================================================
 
-use crate::ffi::{
-    c_int,
-    c_void,
+use crate::{
+    ffi::{
+        c_int,
+        c_void,
+    },
+    sys_types::{
+        pid_t,
+        uid_t,
+    },
 };
 
 //==================================================================================================
@@ -64,6 +70,10 @@ pub struct siginfo_t {
     pub si_errno: c_int,
     /// Signal value.
     pub si_value: sigval,
+    /// Process that sent the signal.
+    pub si_pid: pid_t,
+    /// Real user of the process that sent the signal.
+    pub si_uid: uid_t,
 }
 
 /// Signal action structure.

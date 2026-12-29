@@ -36,6 +36,7 @@ use ::sysapi::{
         MQ_OPEN_MAX,
         MQ_PRIO_MAX,
         RTSIG_MAX,
+        SIGQUEUE_MAX,
         TIMER_MAX,
     },
     sys_resource::{
@@ -127,7 +128,12 @@ impl System {
             SysConfigName::AioListioMax => Ok(AIO_LISTIO_MAX.try_into()?),
             // Asynchronous I/O is supported (POSIX.1-2008 option value).
             SysConfigName::AsynchronousIo => Ok(SysConfigValue::from(200809_i32)),
+            // Realtime signals, which queue each of their instances, are supported (POSIX.1-2008
+            // option value).
+            SysConfigName::RealtimeSignals => Ok(SysConfigValue::from(200809_i32)),
             SysConfigName::RtSigMax => Ok(RTSIG_MAX.try_into()?),
+            // The limit holds per receiving process, rather than per sender as in POSIX.
+            SysConfigName::SigqueueMax => Ok(SIGQUEUE_MAX.try_into()?),
             // The soft limit on open files bounds the descriptors that the process may allocate.
             SysConfigName::OpenMax => {
                 let limits: rlimit = crate::sys::resource::getrlimit(RLIMIT_NOFILE)?;

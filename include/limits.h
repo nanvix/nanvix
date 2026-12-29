@@ -66,6 +66,7 @@ extern "C" {
 #define PTHREAD_KEYS_MAX 128
 #define RTSIG_MAX 32
 #define SEM_VALUE_MAX 0x7fffffff
+#define SIGQUEUE_MAX 32
 #define SSIZE_MAX INT_MAX
 
 /* Minimum values that POSIX requires (sysapi/limits.rs). */
@@ -74,6 +75,7 @@ extern "C" {
 #define _POSIX_MQ_OPEN_MAX 8
 #define _POSIX_MQ_PRIO_MAX 32
 #define _POSIX_RTSIG_MAX 8
+#define _POSIX_SIGQUEUE_MAX 32
 
 #ifdef __cplusplus
 }

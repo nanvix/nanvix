@@ -45,16 +45,19 @@ union sigval {
  * @brief Information passed to an SA_SIGINFO signal handler.
  *
  * Minimal POSIX subset: only the members common to every signal are provided.
- * The kernel fills si_signo and si_code (SI_TIMER for a signal that a timer
- * generated, SI_USER otherwise), and si_value for a signal that a timer
- * generated; the other members are zero. sigwaitinfo() and sigtimedwait()
- * report the same information.
+ * The kernel fills si_signo, si_code (SI_USER for kill(), SI_QUEUE for
+ * sigqueue(), SI_TIMER for a timer), si_value (the value of sigqueue() or of
+ * the timer), and si_pid and si_uid (the sender, if known); si_errno is zero.
+ * A synchronous signal, which a fault generates, reports si_signo alone.
+ * sigwaitinfo() and sigtimedwait() report the same information.
  */
 typedef struct {
     int si_signo;          /**< Signal number.                        */
     int si_code;           /**< Signal code (one of the SI_* values). */
     int si_errno;          /**< errno value associated with signal.   */
     union sigval si_value; /**< Signal value.                         */
+    pid_t si_pid;          /**< Process that sent the signal.         */
+    uid_t si_uid;          /**< Real user of the sending process.     */
 } siginfo_t;
 
 /** @brief Structure for sigaction(). */
@@ -497,7 +500,7 @@ emit = false
 
 [[sections]]
 title = "Signal Functions"
-functions = ["signal", "raise", "kill", "killpg"]
+functions = ["signal", "raise", "kill", "killpg", "sigqueue"]
 
 [[sections]]
 title = "Signal Set Functions"
@@ -526,6 +529,8 @@ kill = '''
 extern int kill(pid_t pid, int sig);'''
 killpg = '''
 extern int killpg(pid_t pgrp, int sig);'''
+sigqueue = '''
+extern int sigqueue(pid_t pid, int signo, const union sigval value);'''
 sigaction = '''
 extern int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);'''
 pthread_sigmask = '''

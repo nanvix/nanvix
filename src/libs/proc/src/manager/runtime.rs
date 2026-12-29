@@ -9,7 +9,10 @@ use ::core::fmt;
 use ::sys::{
     error::Error,
     ipc::Message,
-    pm::ProcessIdentifier,
+    pm::{
+        ProcessIdentifier,
+        SigQueueRequest,
+    },
 };
 
 //==================================================================================================
@@ -76,6 +79,22 @@ pub(crate) trait Runtime {
     /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
     ///
     fn kill(&self, pid: ProcessIdentifier, signum: i32) -> Result<(), Error>;
+
+    ///
+    /// # Description
+    ///
+    /// Posts a signal with information to a process on behalf of its sender, which the receiver
+    /// reports (see `__kcall_sigqueue()`).
+    ///
+    /// # Parameters
+    ///
+    /// - `request`: Signal to post, with its target, sender, origin and value.
+    ///
+    /// # Returns
+    ///
+    /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+    ///
+    fn sigqueue(&self, request: &SigQueueRequest) -> Result<(), Error>;
 
     ///
     /// # Description

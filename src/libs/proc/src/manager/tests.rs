@@ -9,9 +9,17 @@ use crate::{
 use ::core::{
     cell::RefCell,
     fmt,
+    mem::MaybeUninit,
+    ptr,
 };
 use ::sys::{
-    pm::SIGTERM,
+    pm::{
+        sigval,
+        SigQueueRequest,
+        SIGTERM,
+        SI_QUEUE,
+        SI_USER,
+    },
     ExitStatus,
 };
 
@@ -24,6 +32,8 @@ struct TestRuntime {
     cpu_time_added: RefCell<Vec<(ProcessIdentifier, u64)>>,
     /// Signals posted, in order, as `(process, signum)` pairs.
     signals: RefCell<Vec<(ProcessIdentifier, i32)>>,
+    /// Signals posted with information on behalf of their senders, in order.
+    queued: RefCell<Vec<SigQueueRequest>>,
     /// Receivers whose thread is gone.
     gone: RefCell<Vec<MessageReceiver>>,
     /// Diagnostics reported, in order.
@@ -46,6 +56,14 @@ impl Runtime for TestRuntime {
 
     fn kill(&self, pid: ProcessIdentifier, signum: i32) -> Result<(), Error> {
         self.signals.borrow_mut().push((pid, signum));
+        Ok(())
+    }
+
+    /// Records the signal among the signals posted, and the request.
+    fn sigqueue(&self, request: &SigQueueRequest) -> Result<(), Error> {
+        let signum: i32 = i32::try_from(request.signo).unwrap_or(i32::MAX);
+        self.signals.borrow_mut().push((request.target, signum));
+        self.queued.borrow_mut().push(*request);
         Ok(())
     }
 
@@ -1670,6 +1688,70 @@ fn kill_posts_signal_only_to_targets_that_the_caller_may_signal() {
             (receiver, RequestIdentifier::from_raw(2), ErrorCode::PermissionDenied.get()),
         ],
         "each kill should be answered with its own outcome"
+    );
+}
+
+/// Builds a request of `sigqueue()` whose value sets the pointer member of the union, all of it.
+fn sigqueue_message(
+    caller: ProcessIdentifier,
+    target: ProcessIdentifier,
+    signum: i32,
+    value: usize,
+) -> Message {
+    let value: sigval = sigval {
+        sival_ptr: ptr::without_provenance_mut(value),
+    };
+    let request: MaybeUninit<Message> =
+        message::sigqueue_request(caller, target, signum, value).expect("sigqueue request");
+    // SAFETY: the value sets the whole union, so every byte of the request is initialized.
+    unsafe { request.assume_init() }
+}
+
+#[test]
+fn kill_and_sigqueue_relay_their_sender_and_value() {
+    let caller: ProcessIdentifier = ProcessIdentifier::from(10);
+    let peer: ProcessIdentifier = ProcessIdentifier::from(11);
+    let thread: ThreadIdentifier = ThreadIdentifier::from(20);
+    let signum: i32 = SIGTERM as i32;
+    let mut daemon: ProcessManager<TestRuntime> = process_daemon(&[
+        (caller, Some(process_identity(1000))),
+        (peer, Some(process_identity(1000))),
+    ]);
+
+    let requests: [Message; 3] = [
+        message::kill_request(caller, peer, signum).expect("kill request"),
+        sigqueue_message(caller, peer, signum, 7),
+        sigqueue_message(caller, ProcessIdentifier::from(0), signum, 8),
+    ];
+    for (raw_id, request) in (1..).zip(requests) {
+        daemon.handle_message(sent_by(
+            request,
+            caller,
+            thread,
+            RequestIdentifier::from_raw(raw_id),
+        ));
+    }
+
+    let errors: Vec<i32> = sent_messages(&daemon)
+        .iter()
+        .map(|(_, _, response)| KillResponseMessage::from_bytes(response.payload).error)
+        .collect();
+    let relayed = |code: i32, value: usize| SigQueueRequest {
+        target: peer,
+        sender: caller,
+        signo: SIGTERM as u32,
+        code,
+        value,
+    };
+    assert_eq!(
+        *daemon.runtime.queued.borrow(),
+        [relayed(SI_USER, 0), relayed(SI_QUEUE, 7)],
+        "kill() and sigqueue() should be relayed with their sender, origin and value"
+    );
+    assert_eq!(
+        errors,
+        [0, 0, ErrorCode::NoSuchProcess.get()],
+        "sigqueue() should not signal a process group"
     );
 }
 
