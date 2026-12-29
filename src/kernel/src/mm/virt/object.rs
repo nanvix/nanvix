@@ -5,8 +5,9 @@
 //!
 //! A memory object holds the frames of a range of memory that several processes may map, such as a
 //! POSIX shared-memory object. The process that creates an object owns it: only that process may
-//! resize it, map it, and destroy it. A mapping of an object is shared, so that its pages write the
-//! frames of the object in place, or private, so that they copy them on write.
+//! resize it, grant processes the right to map it, and destroy it. The owner and the processes that
+//! hold a grant map the pages of the object: shared, so that the pages write the frames of the
+//! object in place, or private, so that they copy them on write.
 //!
 //! An object holds a reference to each of its frames, and so does each page that maps one, so a
 //! frame outlives the object, or leaves it when the object shrinks, until its last page is unmapped.
@@ -275,6 +276,74 @@ impl Drop for FrameIndex {
 // Memory Object
 //==================================================================================================
 
+/// Grants for a memory object, in a kernel page once the owner gives one, as the kernel heap cannot
+/// hold one for each process that may exist. Each entry of the page holds the identifier of a
+/// process plus one, shifted left by one, with the lowest bit set if the grant is writable; a free
+/// entry holds zero.
+struct Grants {
+    /// Entry that holds the page, if any (see [`fill_index_page()`]).
+    page: u32,
+}
+
+// A grant page holds a grant for each process that may exist.
+::static_assert::assert_eq!(::config::kernel::MAX_PROCESSES <= INDEX_ENTRIES);
+
+impl Grants {
+    /// Returns the key of the entry of the grant of process `pid`.
+    fn key(pid: ProcessIdentifier) -> Option<u32> {
+        let key: u32 = u32::try_from(i32::from(pid)).ok()?.checked_add(1)?;
+        (key <= u32::MAX >> 1).then_some(key)
+    }
+
+    /// Returns whether process `pid` holds a writable grant, if it holds one.
+    fn get(&self, pid: ProcessIdentifier) -> Option<bool> {
+        let key: u32 = Self::key(pid)?;
+        // SAFETY: the grants own their page, and no reference to its entries outlives this call.
+        let entries: &[u32] = unsafe { entries(self.page) }?;
+        entries
+            .iter()
+            .find(|entry| **entry >> 1 == key)
+            .map(|entry| entry & 1 != 0)
+    }
+
+    /// Grants process `pid` the right to map the object, writable if `writable` is set. A process
+    /// that holds a grant already keeps the broader of the two.
+    fn insert(&mut self, pid: ProcessIdentifier, writable: bool) -> Result<(), Error> {
+        let key: u32 = Self::key(pid).ok_or_else(|| index_error("invalid process identifier"))?;
+        // The page counts against the kernel watermark, as the frames of user pages do.
+        if self.page == 0 {
+            PhysMemoryManager::check_user_watermark(1)?;
+        }
+        fill_index_page(&mut self.page)?;
+        // SAFETY: the grants own their page, and no reference to its entries outlives this call.
+        let entries: &mut [u32] =
+            unsafe { entries(self.page) }.ok_or_else(|| index_error("missing grant page"))?;
+        let index: usize = entries
+            .iter()
+            .position(|entry| *entry >> 1 == key)
+            .or_else(|| entries.iter().position(|entry| *entry == 0))
+            .ok_or_else(|| index_error("grant page is full"))?;
+        entries[index] |= key << 1 | u32::from(writable);
+        Ok(())
+    }
+
+    /// Drops the grant of process `pid`, if it holds one.
+    fn remove(&mut self, pid: ProcessIdentifier) {
+        // SAFETY: the grants own their page, and no reference to its entries outlives this call.
+        if let (Some(key), Some(entries)) = (Self::key(pid), unsafe { entries(self.page) }) {
+            for entry in entries.iter_mut().filter(|entry| **entry >> 1 == key) {
+                *entry = 0;
+            }
+        }
+    }
+}
+
+impl Drop for Grants {
+    fn drop(&mut self) {
+        free_index_page(&mut self.page);
+    }
+}
+
 /// Memory object.
 struct MemoryObject {
     /// Identifier of the object.
@@ -285,6 +354,8 @@ struct MemoryObject {
     size: usize,
     /// Frames of the object.
     index: FrameIndex,
+    /// Grants for the object.
+    grants: Grants,
 }
 
 impl MemoryObject {
@@ -384,6 +455,7 @@ impl MemoryObjectTable {
             owner,
             size: 0,
             index: FrameIndex { root: 0 },
+            grants: Grants { page: 0 },
         })?);
         self.next = id.raw().wrapping_add(1);
         Ok(id)
@@ -420,21 +492,58 @@ impl MemoryObjectTable {
     ///
     /// # Description
     ///
-    /// Maps `npages` pages of a memory object, which `caller` must own, from page `offset` on, at
-    /// `vaddr` in `vmem`. The object gets a zeroed frame for each page that has none yet, and each
-    /// mapped page takes a reference to its frame.
+    /// Grants process `pid` the right to map a memory object, which `caller` must own (see
+    /// [`Self::map()`]). A writable grant lets the process map the object shared and writable. A
+    /// process that already holds a grant for the object keeps the broader of the two. The grant
+    /// lasts until the object is destroyed, or the process is released.
     ///
-    /// A shared mapping maps the frames as shared pages (see [`Vmem::map_shared()`]), which write
-    /// the frames of the object in place, also when their protection changes or the process forks.
-    /// A private mapping maps them as private pages, which see the writes of the shared ones until
-    /// they are written: a writable one is copy-on-write, and a read-only one becomes so if its
-    /// protection changes, as the object holds a reference to its frame. A mapping that fails maps
-    /// no page, and the object keeps the zeroed frames that it got.
+    /// # Errors
+    ///
+    /// - [`ErrorCode::InvalidArgument`]: `access` is not readable.
+    /// - [`ErrorCode::NoSuchEntry`]: No object has the identifier `id`.
+    /// - [`ErrorCode::OperationNotPermitted`]: `caller` does not own the object.
+    /// - [`ErrorCode::OutOfMemory`]: Memory is short.
+    ///
+    pub fn grant(
+        &mut self,
+        caller: ProcessIdentifier,
+        id: MemoryObjectIdentifier,
+        pid: ProcessIdentifier,
+        access: AccessPermission,
+    ) -> Result<(), Error> {
+        if !access.is_readable() {
+            let reason: &str = "grant is not readable";
+            error!("{reason} (id={id:?}, pid={pid:?}, access={access:?})");
+            return Err(Error::new(ErrorCode::InvalidArgument, reason));
+        }
+        self.find(id, Some(caller))?
+            .grants
+            .insert(pid, access.is_writable())
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Maps `npages` pages of a memory object, from page `offset` on, at `vaddr` in `vmem`, for
+    /// `caller`, which must own the object or hold a grant for it. The object gets a zeroed frame
+    /// for each page that has none yet, and each mapped page takes a reference to its frame.
+    ///
+    /// A shared mapping of the owner, or of a process with a writable grant, maps the frames as
+    /// shared pages (see [`Vmem::map_shared()`]), which write the frames of the object in place,
+    /// also when their protection changes or the process forks. Any other mapping maps them as
+    /// private pages, which see the writes of the shared ones until they are written: a writable
+    /// one is copy-on-write, and a read-only one becomes so if its protection changes, as the
+    /// object holds a reference to its frame. So no process with a read-only grant ever writes the
+    /// frames of the object. A mapping that fails maps no page, and the object keeps the zeroed
+    /// frames that it got.
     ///
     /// # Errors
     ///
     /// - [`ErrorCode::NoSuchEntry`]: No object has the identifier `id`.
-    /// - [`ErrorCode::OperationNotPermitted`]: `caller` does not own the object.
+    /// - [`ErrorCode::OperationNotPermitted`]: `caller` neither owns the object nor holds a grant
+    ///   for it.
+    /// - [`ErrorCode::PermissionDenied`]: The mapping is shared and writable, and the grant of
+    ///   `caller` is read-only.
     /// - [`ErrorCode::InvalidArgument`]: `npages` is zero.
     /// - [`ErrorCode::NoSuchDeviceOrAddress`]: The pages extend past the last page of the object.
     /// - [`ErrorCode::BadAddress`]: The mapping does not lie in user space, outside the MMIO window.
@@ -453,8 +562,17 @@ impl MemoryObjectTable {
         access: AccessPermission,
         shared: bool,
     ) -> Result<(), Error> {
-        let object: &mut MemoryObject = self.find(id, Some(caller))?;
-        let reason: Option<(ErrorCode, &str)> = match () {
+        let object: &mut MemoryObject = self.find(id, None)?;
+        // The owner may map the object as if it held a writable grant.
+        let writable: Option<bool> = match object.owner == caller {
+            true => Some(true),
+            false => object.grants.get(caller),
+        };
+        let reason: Option<(ErrorCode, &str)> = match writable {
+            None => Some((ErrorCode::OperationNotPermitted, "process may not map object")),
+            Some(false) if shared && access.is_writable() => {
+                Some((ErrorCode::PermissionDenied, "process holds a read-only grant"))
+            },
             _ if npages == 0 => Some((ErrorCode::InvalidArgument, "zero page count")),
             _ if offset
                 .checked_add(npages)
@@ -473,10 +591,11 @@ impl MemoryObjectTable {
         let tables: usize = vmem.check_unmapped_user_range(vaddr, npages)?;
         PhysMemoryManager::check_user_watermark(tables + object.index.missing(offset, npages))?;
 
+        let in_place: bool = shared && writable == Some(true);
         for index in 0..npages {
             let mapped: Result<(), Error> =
                 PageAligned::from_raw_value(vaddr.into_raw_value() + index * PAGE_SIZE)
-                    .and_then(|page| object.map_page(vmem, offset + index, page, access, shared));
+                    .and_then(|page| object.map_page(vmem, offset + index, page, access, in_place));
             if let Err(error) = mapped {
                 // Unmapping the pages releases their references.
                 vmem.unmap_range(vaddr, index);
@@ -490,7 +609,7 @@ impl MemoryObjectTable {
     /// # Description
     ///
     /// Destroys a memory object, which `caller` must own. The object releases its frames, which the
-    /// pages that map them keep.
+    /// pages that map them keep, and the grants for it end.
     ///
     /// # Errors
     ///
@@ -511,12 +630,16 @@ impl MemoryObjectTable {
         Ok(())
     }
 
-    /// Destroys the objects of process `pid`, which is gone.
+    /// Releases what process `pid`, which is gone, holds: its objects, which are destroyed, and its
+    /// grants.
     pub fn release_process(&mut self, pid: ProcessIdentifier) {
-        self.objects
-            .iter_mut()
-            .filter(|slot| slot.as_ref().is_some_and(|object| object.owner == pid))
-            .for_each(|slot| *slot = None);
+        for slot in self.objects.iter_mut() {
+            match slot {
+                Some(object) if object.owner == pid => *slot = None,
+                Some(object) => object.grants.remove(pid),
+                None => {},
+            }
+        }
     }
 
     /// Returns the memory object `id`, which `owner` must own, if given.

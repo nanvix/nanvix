@@ -22,3 +22,26 @@ impl MemoryObjectIdentifier {
         self.0
     }
 }
+
+///
+/// # Description
+///
+/// Arguments of the kernel call that maps pages of a memory object in the address space of the
+/// calling process, in the form that the kernel copies from user space. Every field is a `u32`, so
+/// every bit pattern is valid, and the kernel validates the values.
+///
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct MemoryObjectMapArgs {
+    /// Raw identifier of the memory object.
+    pub object: u32,
+    /// Index of the first page of the object to map.
+    pub offset: u32,
+    /// Number of pages to map.
+    pub npages: u32,
+    /// Page-aligned virtual address of the first page of the mapping.
+    pub vaddr: u32,
+    /// Encoded access permissions of the pages, with
+    /// [`MEMORY_MAP_SHARED`](crate::mm::MEMORY_MAP_SHARED) set for a shared mapping.
+    pub access: u32,
+}
