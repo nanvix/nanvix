@@ -848,3 +848,84 @@ async fn io_handler_routes_session_messages() {
     assert_eq!(harness.counters.get_io_handler_messages_sent(), frames + 1);
     harness.shutdown().await;
 }
+
+/// Returns the system-call message that a frame of the I/O handler carries.
+fn system_call_message(frame: IkcFrame) -> SystemCallMessage {
+    let message: Message = match frame {
+        IkcFrame::Message(message) => Some(message),
+        IkcFrame::Bulk(_) => None,
+    }
+    .expect("expected a message, received a bulk frame");
+    SystemCallMessage::try_from_bytes(message.payload).expect("message should carry a system call")
+}
+
+/// A console poll of vfsd that takes the last input of an ended stream gets one more notification,
+/// of the end, which vfsd polls only once notified, even if the console input broker saw the end
+/// before the restored subscription of vfsd resumed the notifications: a restored vfsd may poll the
+/// console before, and take only part of the input then. No notification follows the end.
+#[tokio::test]
+async fn draining_ended_input_notifies_its_end() {
+    let (input_tx, input_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
+        mpsc::channel(CHANNEL_CAPACITY);
+    let (vm_stdin_tx, mut guest_rx): (mpsc::Sender<IkcFrame>, mpsc::Receiver<IkcFrame>) =
+        mpsc::channel(CHANNEL_CAPACITY);
+    let counters: MessageCounters = MessageCounters::new();
+    let host_io: HostIo = HostIo::new(counters.clone());
+    let weak: mpsc::WeakSender<IkcFrame> = vm_stdin_tx.downgrade();
+    let broker: mpsc::Sender<ConsoleInputRequest> =
+        spawn_console_input_broker(input_rx, weak, counters, host_io.clone());
+    input_tx
+        .send(b"end".to_vec())
+        .await
+        .expect("the broker should take input");
+    drop(input_tx);
+    let tid: ThreadIdentifier = ThreadIdentifier::from(21);
+    let poll = |max_bytes: usize| ConsoleInputRequest::Poll {
+        source_pid: ProcessIdentifier::VFSD,
+        pull_header: DataChunkHeader::new_tagged(
+            ProcessIdentifier::VFSD,
+            tid,
+            ProcessIdentifier::KERNEL,
+            ThreadIdentifier::KERNEL,
+            0,
+            PULL_LEN,
+            1,
+        ),
+        max_bytes,
+    };
+    // Returns the next poll reply that the guest gets, or `None` for an input notification.
+    let mut next = async || {
+        let frame: IkcFrame = tokio::time::timeout(REPLY_TIMEOUT, guest_rx.recv())
+            .await
+            .expect("the guest should get a frame before the timeout")
+            .expect("the broker should keep the guest channel open");
+        if let IkcFrame::Bulk(reply) = frame {
+            return Some(reply.data().to_vec());
+        }
+        let kind: SystemCallMessageKind = system_call_message(frame).kind();
+        assert_eq!(kind, SystemCallMessageKind::ConsoleInputAvailable, "unexpected message");
+        None
+    };
+    let (data, eof): (u8, u8) = (PollInputRequest::STATUS_DATA, PollInputRequest::STATUS_EOF);
+
+    broker
+        .send(poll(1))
+        .await
+        .expect("the broker should take the poll");
+    assert_eq!(next().await, Some(vec![data, b'e']), "the poll should take one byte");
+    host_io.restore_console_subscription();
+    assert_eq!(next().await, None, "the rest of the input should be notified");
+    broker
+        .send(poll(8))
+        .await
+        .expect("the broker should take the poll");
+    assert_eq!(next().await, Some(vec![data, b'n', b'd']), "the poll should take the rest");
+    assert_eq!(next().await, None, "the end of the input should be notified");
+    for _ in 0..2 {
+        broker
+            .send(poll(8))
+            .await
+            .expect("the broker should take the poll");
+        assert_eq!(next().await, Some(vec![eof]), "no notification should follow the end");
+    }
+}
