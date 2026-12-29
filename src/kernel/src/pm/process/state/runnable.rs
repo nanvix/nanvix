@@ -397,8 +397,9 @@ impl RunnableProcess {
     /// Also services the process's timers (see [`ProcessRefMut::expire_timers`]), waking an eligible
     /// sleeper for each pending timer signal that no ready thread can accept, and the thread that
     /// waits for the notifications of the timers that notify a thread once it must take one (see
-    /// [`TimerTable::notified_waiter`](super::signal::TimerTable::notified_waiter)). Retained
-    /// interrupted threads do not count: they cannot run before the ready ones block.
+    /// [`TimerTable::notified_waiter`](super::signal::TimerTable::notified_waiter)). A sleeper that
+    /// waits for a timer signal in `sigtimedwait()` is eligible even if it blocks the signal.
+    /// Retained interrupted threads do not count: they cannot run before the ready ones block.
     ///
     /// # Parameters
     ///
@@ -432,9 +433,10 @@ impl RunnableProcess {
                 self.ready_threads.push_back(thread.wakeup());
                 continue;
             }
-            let blocked: SigSet = thread.thread_state().blocked();
-            if (wake_signals & !blocked) != 0 {
-                wake_signals &= blocked;
+            let state = thread.thread_state();
+            let accepted: SigSet = !state.blocked() | state.awaited();
+            if (wake_signals & accepted) != 0 {
+                wake_signals &= !accepted;
                 self.ready_threads
                     .push_back(thread.interrupt(InterruptReason::Signaled).resume());
                 continue;

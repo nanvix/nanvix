@@ -33,6 +33,7 @@ pub use ::sysapi::signal::{
     SIG_IGN,
     SIG_SETMASK,
     SIG_UNBLOCK,
+    SI_USER,
 };
 
 /// Signal number of `SIGKILL`, which can never be caught, blocked, or ignored.
@@ -128,3 +129,30 @@ pub struct SigAction {
     /// slot as the handler entry when [`SA_SIGINFO`] is present.
     pub sa_sigaction: usize,
 }
+
+///
+/// # Description
+///
+/// Information about a signal that the `sigtimedwait()` kernel call takes, which the C library
+/// copies into the `siginfo_t` of `sigwaitinfo()` and `sigtimedwait()`.
+///
+/// The fields are ordered so that the structure has no padding, which would carry kernel data to
+/// user space.
+///
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SigInfo {
+    /// Signal number.
+    pub signo: u32,
+    /// Origin of the signal: `SI_TIMER` for the expiration of a timer, `SI_USER` otherwise.
+    pub code: i32,
+    /// Value that accompanies the signal (`si_value`): the value of the timer for `SI_TIMER`, and
+    /// zero otherwise.
+    pub value: u64,
+}
+
+// The size of the information is the sum of the sizes of its fields, so it has no padding.
+::static_assert::assert_eq_size!(
+    SigInfo,
+    2 * ::core::mem::size_of::<u32>() + ::core::mem::size_of::<u64>()
+);

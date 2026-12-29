@@ -295,6 +295,21 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
         KcallNumber::Sigreturn => pm::sigreturn(),
         KcallNumber::Sigpending => pm::sigpending(pid, tid, arg0),
         KcallNumber::Sigsuspend => pm::sigsuspend(pid, tid, arg0),
+        // SAFETY: The calling thread is not the kernel, no resources are held, and the calling
+        // process does not hold a reference to the process manager.
+        KcallNumber::Sigtimedwait => {
+            match unsafe { pm::sigtimedwait(pid, tid, arg0, arg1, arg2, arg3) } {
+                Ok(signum) => KcallResult::Success(signum.into()),
+                // As on Linux, a caught signal ends the wait for good, even with `SA_RESTART`.
+                Err(SleepError::Interrupted(InterruptReason::Signaled)) => {
+                    KcallResult::Error(ErrorCode::Interrupted.into())
+                },
+                Err(SleepError::Interrupted(InterruptReason::TimedOut)) => {
+                    KcallResult::Error(ErrorCode::TryAgain.into())
+                },
+                Err(sleep_error) => handle_sleep_error(sleep_error, call),
+            }
+        },
         KcallNumber::SigRestorer => pm::sig_restorer(pid, arg0),
         KcallNumber::Alarm => pm::alarm(pid, arg0),
         KcallNumber::Sigcheckpoint => pm::sigcheckpoint(pid, tid, arg0, arg1),
@@ -422,6 +437,7 @@ const fn polls_ikc_messages(kcall: KcallNumber) -> bool {
         | KcallNumber::Kill
         | KcallNumber::Sigreturn
         | KcallNumber::Sigsuspend
+        | KcallNumber::Sigtimedwait
         | KcallNumber::SigRestorer
         | KcallNumber::Alarm
         | KcallNumber::RecvRestoringSignals

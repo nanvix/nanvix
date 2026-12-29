@@ -606,7 +606,7 @@ impl SignalControl {
     ///
     /// - `now`: Current wall-clock time.
     /// - `kept`: Whether SIGALRM stays pending even if it is ignored, because every live thread
-    ///   blocks it.
+    ///   blocks it or a thread waits for it.
     ///
     /// # Returns
     ///
@@ -664,7 +664,7 @@ impl SignalControl {
     ///
     /// - `now`: Current times of the timer clocks.
     /// - `kept`: Signals that stay pending whatever their actions: those that every live thread of
-    ///   the process blocks.
+    ///   the process blocks, and those that a thread waits for.
     ///
     /// # Returns
     ///

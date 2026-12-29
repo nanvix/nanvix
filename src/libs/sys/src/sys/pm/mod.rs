@@ -31,6 +31,7 @@ pub use host_signal::{
 pub use pid::ProcessIdentifier;
 pub use signal::{
     SigAction,
+    SigInfo,
     SigSet,
     SA_NODEFER,
     SA_RESETHAND,
@@ -71,6 +72,7 @@ pub use signal::{
     SIG_MAX,
     SIG_SETMASK,
     SIG_UNBLOCK,
+    SI_USER,
 };
 pub use sync::{
     ConditionAddress,

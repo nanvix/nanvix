@@ -26,6 +26,7 @@ use crate::{
         ProcessIdentifier,
         RawThreadCreateArgs,
         SigAction,
+        SigInfo,
         SigSet,
         ThreadCreateArgs,
         ThreadIdentifier,
@@ -562,6 +563,67 @@ pub unsafe fn __kcall_sigsuspend(mask: *const SigSet) -> Result<(), Error> {
         Err(Error::new(ErrorCode::try_from(result)?, "sigsuspend() interrupted"))
     } else {
         Ok(())
+    }
+}
+
+//==================================================================================================
+// Sigtimedwait
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Takes a pending signal of `set` for the calling thread, or waits until one is generated.
+///
+/// The lowest-numbered pending signal of `set` is taken, whether it is pending against the calling
+/// thread or against its process. It is taken even if its action is to ignore it, and its handler,
+/// if any, does not run. The signals of `set` should be blocked, so that they are taken rather than
+/// delivered. `SIGKILL` and `SIGSTOP` cannot be taken.
+///
+/// # Parameters
+///
+/// - `set`: Signals to take.
+/// - `info`: Storage for the information about the signal taken, or `None`.
+/// - `timeout`: Longest time to wait, or `None` to wait without bound. A zero timeout takes a
+///   pending signal without waiting. A timeout too long for the kernel call waits without bound.
+///
+/// # Returns
+///
+/// Upon successful completion, the number of the signal taken is returned. Upon failure, an error
+/// is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::TryAgain`] if no signal of `set` was generated before the timeout expired.
+/// - [`ErrorCode::Interrupted`] if a caught signal that the calling thread does not block
+///   interrupted the wait.
+///
+pub fn __kcall_sigtimedwait(
+    set: &SigSet,
+    info: Option<&mut SigInfo>,
+    timeout: Option<Duration>,
+) -> Result<usize, Error> {
+    let info_ptr: *mut SigInfo = info.map_or(::core::ptr::null_mut(), |info| info as *mut SigInfo);
+    // A pair of all-ones seconds and nanoseconds stands for no timeout.
+    let (seconds, nanoseconds): (u32, u32) =
+        match timeout.map(|timeout| (u32::try_from(timeout.as_secs()), timeout.subsec_nanos())) {
+            Some((Ok(seconds), nanoseconds)) => (seconds, nanoseconds),
+            _ => (u32::MAX, u32::MAX),
+        };
+
+    let result: i64 = kcall4!(
+        KcallNumber::Sigtimedwait.into(),
+        address_argument(set as *const SigSet as usize)?,
+        address_argument(info_ptr as usize)?,
+        seconds,
+        nanoseconds
+    );
+
+    if result < 0 {
+        Err(Error::new(ErrorCode::try_from(result)?, "failed to sigtimedwait()"))
+    } else {
+        usize::try_from(result)
+            .map_err(|_| Error::new(ErrorCode::InvalidMessage, "invalid signal number"))
     }
 }
 
