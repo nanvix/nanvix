@@ -1058,6 +1058,20 @@ iterations = 1
 expected_exit_code = 32
 time_limit_ms = 120000
 
+# The http executor restores the snapshot that a first run of the workload takes, through a NEW
+# request, whose gateway input the restored workload reads to its end and writes back.
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "http"
+name = "http/snapshot-read-stdin"
+program = "./bin/test-rust-snapshot-test.initrd"
+program_args = "--read-stdin"
+snapshot = true
+input = "hello\n"
+expected_output = "hello\n"
+expected_exit_code = 32
+time_limit_ms = 120000
+
 # The VMM refuses a snapshot while the guest holds a host file open, which a restored guest could
 # not use, and the VM ends with that error, which nanvixd reports with exit status 255.
 [[tests]]

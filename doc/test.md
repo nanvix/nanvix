@@ -115,6 +115,12 @@ of `expected_output`, which tolerates output before and after it. A test that se
 must be `expected_output`: a copy of the input that the console echoes, for example, fails it. A
 test whose standard streams use host endpoints (`expected_error`) checks its output exactly anyway.
 
+A test of the `http` executor that sets `snapshot = true` first runs its program with `--snapshot`,
+under a `nanvixd` whose kernel takes the snapshot that the program requests, as the
+`snapshot-restore` executor does, and then restores that snapshot in each iteration, under a
+`nanvixd` started with `-snapshot`: the restored program gets the input of the test through the
+`NEW` request that restores it, and must produce its expected output and exit code.
+
 In CI, the Windows test jobs do not get the whole `bin/` directory of the build: they get
 `nanvix-test.exe`, `nanvixd.exe`, `kernel.elf`, `hello-rust-nostd.elf`, and the files and
 directories that `test-standalone.toml` and `test-posix-windows.toml` name as `./bin/<name>`. Name

@@ -91,6 +91,12 @@ pub struct WorkloadSpec<'a> {
     /// expected output, instead of holding it.
     ///
     exact_output: bool,
+    ///
+    /// # Description
+    ///
+    /// Indicates whether the workload is restored from the snapshot that a first run of it takes.
+    ///
+    snapshot: bool,
 }
 
 impl<'a> WorkloadSpec<'a> {
@@ -132,6 +138,7 @@ impl<'a> WorkloadSpec<'a> {
             expected_exit_code,
             expected_error: None,
             exact_output: false,
+            snapshot: false,
         }
     }
 
@@ -194,6 +201,35 @@ impl<'a> WorkloadSpec<'a> {
     /// Returns `true` when the whole stdout payload must be the expected output.
     pub const fn exact_output(&self) -> bool {
         self.exact_output
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Sets whether the workload is restored from the snapshot that a first run of it takes.
+    ///
+    /// # Parameters
+    ///
+    /// - `snapshot`: Whether the workload is restored from a snapshot.
+    ///
+    /// # Return Value
+    ///
+    /// Returns the workload specification with the given start.
+    pub const fn with_snapshot(mut self, snapshot: bool) -> Self {
+        self.snapshot = snapshot;
+        self
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Indicates whether the workload is restored from the snapshot that a first run of it takes.
+    ///
+    /// # Return Value
+    ///
+    /// Returns `true` when the workload is restored from a snapshot.
+    pub const fn snapshot(&self) -> bool {
+        self.snapshot
     }
 
     ///
