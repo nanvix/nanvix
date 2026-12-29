@@ -64,6 +64,7 @@ extern "C" {
 #define PATH_MAX 1024
 #define PTHREAD_DESTRUCTOR_ITERATIONS 4
 #define PTHREAD_KEYS_MAX 128
+#define RTSIG_MAX 32
 #define SEM_VALUE_MAX 0x7fffffff
 #define SSIZE_MAX INT_MAX
 
@@ -72,6 +73,7 @@ extern "C" {
 #define _POSIX_AIO_MAX 1
 #define _POSIX_MQ_OPEN_MAX 8
 #define _POSIX_MQ_PRIO_MAX 32
+#define _POSIX_RTSIG_MAX 8
 
 #ifdef __cplusplus
 }

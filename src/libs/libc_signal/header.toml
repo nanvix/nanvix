@@ -8,7 +8,7 @@ brief = "Signal handling."
 description = '''
 Declares functions and types for signal delivery and management.
 Implemented by the libc_signal Rust crate.'''
-includes = ["stdint.h", "sys/types.h"]
+includes = ["stdint.h", "sys/types.h", "time.h"]
 guard = "_NANVIX_SIGNAL_H"
 symbol_crates = ["sysapi"]
 content_order = [
@@ -17,6 +17,7 @@ content_order = [
     "rust_constants:signal_numbers",
     "section:0",
     "section:1",
+    "section:2",
 ]
 
 [[rust_types]]
@@ -44,8 +45,10 @@ union sigval {
  * @brief Information passed to an SA_SIGINFO signal handler.
  *
  * Minimal POSIX subset: only the members common to every signal are provided.
- * The kernel fills si_signo, and also si_code (SI_TIMER) and si_value for a
- * signal that a timer generated; the other members are zero.
+ * The kernel fills si_signo and si_code (SI_TIMER for a signal that a timer
+ * generated, SI_USER otherwise), and si_value for a signal that a timer
+ * generated; the other members are zero. sigwaitinfo() and sigtimedwait()
+ * report the same information.
  */
 typedef struct {
     int si_signo;          /**< Signal number.                        */
@@ -294,7 +297,11 @@ c_declaration = '''
 #define SIGSYS 31
 #define _NSIG 65
 #define NSIG _NSIG
-#endif'''
+#endif
+
+/* Realtime signals. The C library reserves signal 32. */
+#define SIGRTMIN 33
+#define SIGRTMAX 64'''
 no_comment = true
 
 [[rust_constants]]
@@ -476,6 +483,18 @@ group = "signal_numbers"
 c_value = "_NSIG"
 emit = false
 
+[[rust_constants]]
+path = "sysapi::signal::SIGRTMIN"
+group = "signal_numbers"
+c_value = "33"
+emit = false
+
+[[rust_constants]]
+path = "sysapi::signal::SIGRTMAX"
+group = "signal_numbers"
+c_value = "64"
+emit = false
+
 [[sections]]
 title = "Signal Functions"
 functions = ["signal", "raise", "kill", "killpg"]
@@ -496,6 +515,10 @@ functions = [
     "pthread_sigmask",
 ]
 
+[[sections]]
+title = "Signal Wait Functions"
+functions = ["sigwait", "sigwaitinfo", "sigtimedwait"]
+
 [overrides]
 signal = '''
 extern sighandler_t signal(int signum, sighandler_t handler);'''
@@ -507,3 +530,7 @@ sigaction = '''
 extern int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);'''
 pthread_sigmask = '''
 extern int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset);'''
+sigwaitinfo = '''
+extern int sigwaitinfo(const sigset_t *set, siginfo_t *info);'''
+sigtimedwait = '''
+extern int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *timeout);'''

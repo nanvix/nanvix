@@ -16,6 +16,7 @@
 
 #include <stdint.h>
 #include <sys/types.h>
+#include <time.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,8 +45,10 @@ union sigval {
  * @brief Information passed to an SA_SIGINFO signal handler.
  *
  * Minimal POSIX subset: only the members common to every signal are provided.
- * The kernel fills si_signo, and also si_code (SI_TIMER) and si_value for a
- * signal that a timer generated; the other members are zero.
+ * The kernel fills si_signo and si_code (SI_TIMER for a signal that a timer
+ * generated, SI_USER otherwise), and si_value for a signal that a timer
+ * generated; the other members are zero. sigwaitinfo() and sigtimedwait()
+ * report the same information.
  */
 typedef struct {
     int si_signo;          /**< Signal number.                        */
@@ -144,6 +147,10 @@ struct sigevent {
 #define NSIG _NSIG
 #endif
 
+/* Realtime signals. The C library reserves signal 32. */
+#define SIGRTMIN 33
+#define SIGRTMAX 64
+
 /*==================================================================================================
  * Signal Functions
  *==================================================================================================*/
@@ -168,6 +175,14 @@ extern int sigpending(sigset_t *set);
 extern int sigsuspend(const sigset_t *mask);
 extern int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);
 extern int pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset);
+
+/*==================================================================================================
+ * Signal Wait Functions
+ *==================================================================================================*/
+
+extern int sigwait(const sigset_t *set, int *sig);
+extern int sigwaitinfo(const sigset_t *set, siginfo_t *info);
+extern int sigtimedwait(const sigset_t *set, siginfo_t *info, const struct timespec *timeout);
 
 #ifdef __cplusplus
 }
