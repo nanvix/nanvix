@@ -11,6 +11,7 @@ use ::sys::{
         PushArgs,
         RecvArgs,
     },
+    mm::MemoryObjectMapArgs,
     pm::{
         ExecvArgs,
         RawThreadCreateArgs,
@@ -99,4 +100,6 @@ impl_any_bit_pattern!(
     RawTimerSpec,
     // `usize`s and a `u32`.
     RawThreadCreateArgs,
+    // `u32`s.
+    MemoryObjectMapArgs,
 );

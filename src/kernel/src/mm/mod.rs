@@ -29,6 +29,7 @@ use ::arch::mem::{
 };
 pub use virt::{
     KernelPage,
+    MemoryObjectTable,
     PageTableStorage,
     VirtMemoryManager,
     Vmem,
