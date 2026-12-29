@@ -2184,6 +2184,11 @@ fn spawn_console_input_broker(
                                     core::cmp::min(input_buffer.len(), max_bytes);
                                 data.extend(input_buffer.drain(..available));
                             }
+                            // vfsd polls only once notified, so a reply that takes the last input
+                            // of an ended stream calls for one more notification, of its end.
+                            let drained: bool = input_closed
+                                && input_buffer.is_empty()
+                                && data.first() == Some(&PollInputRequest::STATUS_DATA);
                             let Some(sender) = vm_stdin_tx.upgrade() else {
                                 break;
                             };
@@ -2194,10 +2199,10 @@ fn spawn_console_input_broker(
                                 &counters,
                             )
                             .await;
-                            if acknowledge_notification
-                                && notifications_enabled
-                                && !input_buffer.is_empty()
+                            if notifications_enabled
                                 && !notification_pending
+                                && (drained
+                                    || (acknowledge_notification && !input_buffer.is_empty()))
                             {
                                 if !notify_console_input_available(&sender, &counters).await {
                                     break;
