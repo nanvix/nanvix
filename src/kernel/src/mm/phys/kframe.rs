@@ -96,6 +96,22 @@ impl KernelFrame {
             e
         })
     }
+
+    /// Consumes the kernel frame without freeing it, and returns its base address, for a structure
+    /// that keeps frames by address until [`Self::from_leaked()`] takes the ownership back.
+    pub fn leak(self) -> FrameAddress {
+        ::core::mem::ManuallyDrop::new(self).base
+    }
+
+    /// Takes back the ownership of the kernel frame at `base`, which [`Self::leak()`] gave away.
+    ///
+    /// # Safety
+    ///
+    /// `base` must be the address that [`Self::leak()`] returned for a kernel frame whose ownership
+    /// was not taken back yet, so that the frame has a single owner and is freed once.
+    pub unsafe fn from_leaked(base: FrameAddress) -> Self {
+        Self { base }
+    }
 }
 
 /// # Safety
