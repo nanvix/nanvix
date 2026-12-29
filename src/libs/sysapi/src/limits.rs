@@ -111,3 +111,14 @@ pub const AIO_LISTIO_MAX: usize = AIO_MAX;
 
 /// Maximum number of timer expiration overruns.
 pub const DELAYTIMER_MAX: c_int = 0x7fffffff;
+
+/// Minimum number of realtime signals that POSIX requires.
+pub const _POSIX_RTSIG_MAX: usize = 8;
+
+/// Number of realtime signals: those from `SIGRTMIN` to `SIGRTMAX`.
+pub const RTSIG_MAX: usize = 32;
+
+// The realtime signals are those from `SIGRTMIN` to `SIGRTMAX`.
+::static_assert::assert_eq!(
+    RTSIG_MAX == (crate::signal::SIGRTMAX - crate::signal::SIGRTMIN + 1).unsigned_abs() as usize
+);

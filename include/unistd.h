@@ -75,6 +75,7 @@ extern "C" {
 #define _SC_AVPHYS_PAGES 12 /**< Number of available physical pages. */
 #define _SC_MQ_OPEN_MAX 13 /**< Maximum number of open message queue descriptors per process. */
 #define _SC_MQ_PRIO_MAX 14 /**< Number of message priorities. */
+#define _SC_RTSIG_MAX 15 /**< Number of realtime signals. */
 #define _SC_TIMER_MAX 19 /**< Maximum number of timers per process. */
 #define _SC_ASYNCHRONOUS_IO 21 /**< Asynchronous input and output option. */
 #define _SC_TIMERS 33 /**< Timers option. */

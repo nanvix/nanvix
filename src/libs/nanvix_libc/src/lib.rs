@@ -386,6 +386,89 @@ pub unsafe extern "C" fn __nanvix_sigsuspend(_mask: *const libc_signal::signal::
     -1
 }
 
+/// `sigtimedwait` backend: takes a pending signal of `set`, or waits until one is generated or
+/// `timeout` elapses, via the `sigtimedwait()` kernel call, and copies the information about it
+/// into `info`. The caller validates `timeout`. It leaves `errno` unchanged. The signal that the
+/// threads library reserves for cancellation requests is left out of `set`, so that it is never
+/// taken. It is a cancellation point, which acts upon a request on entry and after `EINTR`.
+///
+/// # Returns
+///
+/// The number of the signal taken, or the negated error number on failure.
+///
+/// # Safety
+///
+/// `set` must be a valid pointer to a `sigset_t`, and `info` and `timeout` valid pointers to a
+/// `siginfo_t` and to a valid `timespec`, or null.
+#[cfg(feature = "backend-nanvix")]
+#[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
+pub unsafe extern "C" fn __nanvix_sigtimedwait(
+    set: *const libc_signal::signal::sigset_t,
+    info: *mut libc_signal::signal::siginfo_t,
+    timeout: *const ::sysapi::time::timespec,
+) -> c_int {
+    // SAFETY: `set` is a valid pointer, as the caller guarantees.
+    let set: ::sys::pm::SigSet = unsafe { set.read() } & !RESERVED_SIGNALS;
+    // SAFETY: `timeout` is a valid pointer or null, as the caller guarantees.
+    let timeout: Option<::core::time::Duration> = unsafe { timeout.as_ref() }.map(|timeout| {
+        // A valid timeout has a non-negative number of seconds, and a number of nanoseconds below a
+        // second.
+        ::core::time::Duration::new(
+            timeout.tv_sec.unsigned_abs(),
+            u32::try_from(timeout.tv_nsec).unwrap_or(0),
+        )
+    });
+    let mut raw: ::sys::pm::SigInfo = ::sys::pm::SigInfo::default();
+    ::syscall::pthread::testcancel();
+    match ::sys::kcall::pm::__kcall_sigtimedwait(&set, Some(&mut raw), timeout) {
+        Ok(signum) => {
+            // `info` is output storage, which may be uninitialized, so it is written whole rather
+            // than borrowed.
+            if !info.is_null() {
+                let value: usize = usize::try_from(raw.value).unwrap_or(0);
+                // SAFETY: `info` is a valid pointer, as the caller guarantees.
+                unsafe {
+                    info.write(libc_signal::signal::siginfo_t {
+                        si_signo: c_int::try_from(raw.signo).unwrap_or(0),
+                        si_code: raw.code,
+                        si_errno: 0,
+                        // The value is that of a `union sigval`, which is as wide as a pointer, and
+                        // may be the address of an object of the application.
+                        si_value: libc_signal::signal::sigval {
+                            sival_ptr: ::core::ptr::with_exposed_provenance_mut(value),
+                        },
+                    })
+                };
+            }
+            c_int::try_from(signum).unwrap_or(0)
+        },
+        Err(error) if error.code == ::sys::error::ErrorCode::Interrupted => {
+            ::syscall::pthread::testcancel();
+            -error.code.get()
+        },
+        Err(error) => -error.code.get(),
+    }
+}
+
+/// Stub `sigtimedwait` backend for builds that supply their own backend.
+///
+/// # Returns
+///
+/// The negated `ENOSYS`.
+///
+/// # Safety
+///
+/// This function does not dereference its arguments.
+#[cfg(not(feature = "backend-nanvix"))]
+#[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
+pub unsafe extern "C" fn __nanvix_sigtimedwait(
+    _set: *const libc_signal::signal::sigset_t,
+    _info: *mut libc_signal::signal::siginfo_t,
+    _timeout: *const ::sysapi::time::timespec,
+) -> c_int {
+    -::sysapi::errno::ENOSYS
+}
+
 /// Wrapper to make a raw pointer `Sync` for use as a static.
 #[allow(dead_code)]
 #[repr(transparent)]

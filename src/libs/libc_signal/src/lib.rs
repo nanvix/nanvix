@@ -36,7 +36,7 @@ macro_rules! modules {
     };
 }
 
-modules!(killpg, raise, signal, sigpending, sigprocmask, sigset, sigsuspend);
+modules!(killpg, raise, signal, sigpending, sigprocmask, sigset, sigsuspend, sigwait);
 
 //==================================================================================================
 // Imports

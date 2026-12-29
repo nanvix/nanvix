@@ -153,6 +153,19 @@ no request.
 `pthread_cancel()` fails with `ESRCH` for an unknown thread and leaves the exit status of a finished
 thread alone, and the child of `fork()` does not inherit the request pending for the thread that
 forked.
+The `posix/test-c-sigwait` suite checks `SIGRTMIN`, `SIGRTMAX`, and `RTSIG_MAX`, which `sysconf()`
+reports, and that `sigwait()`, `sigwaitinfo()`, and `sigtimedwait()` take a pending signal of their
+set at once, even one whose default action terminates the process, without changing `errno`, while
+the signals outside the set stay pending. A signal that another thread sends later, to the process
+or to the waiting thread, wakes the waiting thread up to take it, and so does the `SIGCHLD` of an
+exiting child, which stays pending while it is blocked although its default action ignores it. It
+also checks that a zero timeout and an expired timeout fail with `EAGAIN`, that an invalid timeout
+fails with `EINVAL`, that a caught signal that the waiting thread does not block runs its handler
+and makes `sigwaitinfo()` fail with `EINTR` while `sigwait()` goes on waiting, that the `SIGALRM` of
+a timer, whose default action terminates the process, terminates a child that waits for another
+signal, that the notification of a timer reports `SI_TIMER` and the value of the timer, that the
+lowest-numbered pending realtime signal is taken first, and that `sigwait()` is a cancellation
+point, which acts upon a request that is pending when it is called or that comes during the wait.
 The `posix/test-c-thread` suite checks that a thread gets a guard area below its stack of the guard
 size of its attributes, rounded up to whole pages, without taking space from the stack, and none
 with the default attributes or with attributes that provide a stack. Child processes then access

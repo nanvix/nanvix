@@ -287,3 +287,13 @@ pub const NSIG: c_int = _NSIG;
 
 /// Maximum supported signal number.
 pub const SIG_MAX: c_int = NSIG - 1;
+
+/// Lowest realtime signal number. The C library reserves the signals below it that follow the
+/// standard ones, as glibc does, so the realtime signals start above them.
+pub const SIGRTMIN: c_int = 33;
+
+/// Highest realtime signal number: the highest supported signal number.
+pub const SIGRTMAX: c_int = 64;
+
+// The realtime signals end with the highest supported signal.
+::static_assert::assert_eq!(SIGRTMAX == SIG_MAX);
