@@ -17,6 +17,7 @@ name = "test-rust-session-target"
 libc_string = { workspace = true }
 nvx = { workspace = true }
 nvx-crt0 = { workspace = true, features = ["rust-main", "provides-allocator"] }
+proc = { workspace = true, features = ["syscall"] }
 sys = { workspace = true, features = ["kcall"] }
 sysalloc = { workspace = true }
 sysapi = { workspace = true }

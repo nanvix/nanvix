@@ -91,6 +91,9 @@ impl ::std::error::Error for VmNotStopped {}
 /// Start of the line that the `wait` mode of the target writes once it runs, before its tag.
 const WAIT_READY: &str = "session-target: wait ready";
 
+/// Start of the line that the `orphan` mode of the target writes, before the child that it forked.
+const ORPHAN_CHILD: &str = "session-target: orphan child";
+
 /// Path of the program of the test in the ramfs image.
 const TARGET: &str = "/target";
 
@@ -318,9 +321,27 @@ async fn drive(session: &mut StandaloneVmSession, console: &mut Console) -> Resu
         check(exec(session, op, &["/hello"]).await, SessionEvent::Failed { op, errno })?;
     }
 
-    // The supervisor reclaims the child that each program leaves behind before the next one starts.
-    for op in 7..7 + ORPHAN_RUNS {
-        run_to_exit(session, op, &[TARGET, "orphan"], 0).await?;
+    // The supervisor reclaims the child that each program leaves behind, with its descriptors,
+    // before the next one starts, which takes the lock that the child held, and checks that procd
+    // reaped the child, which the previous program names on the console; a last program checks the
+    // child of the last of them.
+    let mut child: Option<String> = None;
+    for op in 7..=7 + ORPHAN_RUNS {
+        let mode: &str = if op < 7 + ORPHAN_RUNS {
+            "orphan"
+        } else {
+            "lock"
+        };
+        let argv: Vec<&str> = [TARGET, mode].into_iter().chain(child.as_deref()).collect();
+        run_to_exit(session, op, &argv, 0).await?;
+        if op < 7 + ORPHAN_RUNS {
+            let prefix: &[u8] = ORPHAN_CHILD.as_bytes();
+            let line: Vec<u8> = wait_for_line(console, |line| line.starts_with(prefix))
+                .await
+                .with_context(|| format!("no line `{ORPHAN_CHILD}` of request {op}"))?;
+            let pid: &[u8] = line.strip_prefix(prefix).unwrap_or_default();
+            child = Some(String::from_utf8_lossy(pid).trim().to_string());
+        }
     }
 
     // SHUTDOWN stops the program that runs, and powers the guest off.
