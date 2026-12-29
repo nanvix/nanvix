@@ -67,6 +67,7 @@ use crate::{
                 signal::{
                     compute_blocked,
                     default_action,
+                    user_signal_info,
                     DefaultAction,
                     KillOutcome,
                     SignalControl,
@@ -149,11 +150,18 @@ use ::sys::{
         MutexAddress,
         ProcessIdentifier,
         SigAction,
+        SigInfo,
+        SigQueueRequest,
         SigSet,
         ThreadCreateArgs,
         ThreadIdentifier,
         SIGKILL,
+        SIGRTMIN,
         SIG_MAX,
+        SI_ASYNCIO,
+        SI_MESGQ,
+        SI_QUEUE,
+        SI_USER,
     },
     time::SystemTime,
     ExitStatus,
@@ -1274,6 +1282,11 @@ impl ProcessManager {
     /// thread blocks it, and takes its action once a thread permits delivery. A thread that waits
     /// for the signal in `sigtimedwait()` is woken instead, to take it, whatever its action.
     ///
+    /// A process that signals itself is reported as the sender of the signal (`SI_USER`). A
+    /// privileged process that signals another one posts the signal without information: the
+    /// process-manager daemon relays the signals of other processes with [`Self::sigqueue`], which
+    /// records their senders.
+    ///
     /// # Parameters
     ///
     /// - `caller`: Identifier of the calling process.
@@ -1292,15 +1305,82 @@ impl ProcessManager {
         signum: usize,
     ) -> Result<KillOutcome, Error> {
         trace!("caller={caller:?}, target={target:?}, signum={signum}");
+        self.check_signal_permission(caller, target, caller)?;
+        let info: Option<SigInfo> =
+            (target == caller).then(|| user_signal_info(signum, Some(caller)));
+        self.post_signal(caller, target, None, signum, info, false)
+    }
 
-        // A process may always signal itself; cross-process posting is privileged.
-        if target != caller && !self.has_capability(caller, Capability::ProcessManagement)? {
+    ///
+    /// # Description
+    ///
+    /// Posts a signal with information to a target process (`sigqueue()`), as [`Self::kill`] does.
+    /// The receiver reports the origin of the signal, its value, and its sender.
+    ///
+    /// A process may signal itself on its own behalf; signaling another process, or on behalf of
+    /// another sender, requires the [`Capability::ProcessManagement`] capability, which the
+    /// process-manager daemon holds to relay the `kill()` and `sigqueue()` of other processes. An
+    /// instance of a realtime signal of another origin than `SI_USER` must be queued: it fails if
+    /// the queue of the target is full, whereas a relayed `kill()` then posts the signal without
+    /// information.
+    ///
+    /// # Parameters
+    ///
+    /// - `caller`: Identifier of the calling process.
+    /// - `request`: The signal to post, with its target, sender, origin and value.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, a [`KillOutcome`] describing the remaining work for the kernel-call handler.
+    /// Upon failure, an error is returned instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::InvalidArgument`] for an invalid signal number or origin.
+    /// - [`ErrorCode::PermissionDenied`] if the caller may not signal the target or on behalf of the
+    ///   sender.
+    /// - [`ErrorCode::TryAgain`] if an instance that must be queued cannot be.
+    ///
+    pub fn sigqueue(
+        &mut self,
+        caller: ProcessIdentifier,
+        request: &SigQueueRequest,
+    ) -> Result<KillOutcome, Error> {
+        trace!("caller={caller:?}, request={request:?}");
+        if !matches!(request.code, SI_USER | SI_QUEUE | SI_MESGQ | SI_ASYNCIO) {
+            let reason: &str = "invalid signal origin";
+            error!("{reason} (code={})", request.code);
+            return Err(Error::new(ErrorCode::InvalidArgument, reason));
+        }
+        self.check_signal_permission(caller, request.target, request.sender)?;
+        let signum: usize = request.signo as usize;
+        let info: SigInfo = SigInfo {
+            signo: request.signo,
+            code: request.code,
+            value: request.value as u64,
+            pid: request.sender.into(),
+            uid: 0,
+        };
+        let must_queue: bool = request.code != SI_USER;
+        self.post_signal(caller, request.target, None, signum, Some(info), must_queue)
+    }
+
+    /// Checks that a process may post a signal to a target on behalf of a sender: a process may
+    /// always signal itself on its own behalf, while anything else is privileged.
+    fn check_signal_permission(
+        &self,
+        caller: ProcessIdentifier,
+        target: ProcessIdentifier,
+        sender: ProcessIdentifier,
+    ) -> Result<(), Error> {
+        if (target != caller || sender != caller)
+            && !self.has_capability(caller, Capability::ProcessManagement)?
+        {
             let reason: &str = "process does not have process management capability";
-            error!("{reason} (caller={caller:?}, target={target:?})");
+            error!("{reason} (caller={caller:?}, target={target:?}, sender={sender:?})");
             return Err(Error::new(ErrorCode::PermissionDenied, reason));
         }
-
-        self.post_signal(caller, target, None, signum)
+        Ok(())
     }
 
     ///
@@ -1329,17 +1409,21 @@ impl ProcessManager {
         signum: usize,
     ) -> Result<KillOutcome, Error> {
         let caller: ProcessIdentifier = self.get_pid();
-        self.post_signal(caller, caller, Some(tid), signum)
+        self.post_signal(caller, caller, Some(tid), signum, None, false)
     }
 
     /// Shares signal generation and default actions between process- and thread-directed posting.
-    /// A thread target is only supplied by `kill_thread()` for the currently running process.
+    /// A thread target is only supplied by `kill_thread()` for the currently running process. The
+    /// information about a process-directed signal, if any, is recorded with its pending instance
+    /// (see [`SignalControl::post_info`]); a thread-directed instance records none.
     fn post_signal(
         &mut self,
         caller: ProcessIdentifier,
         target: ProcessIdentifier,
         target_tid: Option<ThreadIdentifier>,
         signum: usize,
+        info: Option<SigInfo>,
+        must_queue: bool,
     ) -> Result<KillOutcome, Error> {
         let blocked: SigSet = {
             let mut process: ProcessRefMut = self.find_process_mut(target)?;
@@ -1426,6 +1510,18 @@ impl ProcessManager {
             }
         };
 
+        // An instance of a realtime signal that must be queued is queued before its default action
+        // terminates the target, as on Linux, so that it fails rather than terminate the target if
+        // it cannot be queued. The other actions queue it below.
+        if must_queue && signum >= SIGRTMIN && matches!(action, PostAction::Terminate) {
+            if let Some(info) = info {
+                self.find_process_mut(target)?
+                    .state_mut()
+                    .signals_mut()
+                    .post_info(info, true)?;
+            }
+        }
+
         if matches!(action, PostAction::Interrupt | PostAction::Pending) {
             match target_tid {
                 Some(tid) => self
@@ -1433,10 +1529,14 @@ impl ProcessManager {
                     .thread_state_mut()
                     .post_pending(signum),
                 None => {
-                    self.find_process_mut(target)?
-                        .state_mut()
-                        .signals_mut()
-                        .post(signum);
+                    let mut process: ProcessRefMut = self.find_process_mut(target)?;
+                    let signals: &mut SignalControl = process.state_mut().signals_mut();
+                    match info {
+                        Some(info) => signals.post_info(info, must_queue)?,
+                        None => {
+                            signals.post(signum);
+                        },
+                    }
                 },
             }
         }

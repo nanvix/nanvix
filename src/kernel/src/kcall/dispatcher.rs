@@ -298,6 +298,7 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
         KcallNumber::Sigprocmask => pm::sigprocmask(pid, tid, arg0, arg1, arg2),
         KcallNumber::Kill => pm::kill(pid, arg0, arg1),
         KcallNumber::KillThread => pm::kill_thread(arg0, arg1),
+        KcallNumber::Sigqueue => pm::sigqueue(pid, arg0),
         KcallNumber::Sigreturn => pm::sigreturn(),
         KcallNumber::Sigpending => pm::sigpending(pid, tid, arg0),
         KcallNumber::Sigsuspend => pm::sigsuspend(pid, tid, arg0),
@@ -446,6 +447,7 @@ const fn polls_ikc_messages(kcall: KcallNumber) -> bool {
         | KcallNumber::Execv
         | KcallNumber::Sigaction
         | KcallNumber::Kill
+        | KcallNumber::Sigqueue
         | KcallNumber::Sigreturn
         | KcallNumber::Sigsuspend
         | KcallNumber::Sigtimedwait

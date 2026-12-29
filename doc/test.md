@@ -307,6 +307,12 @@ place once the timer is deleted or the image of the process is replaced, or, if 
 coalesces with the older instances of its signal rather than precede them; that a full queue refuses
 the instances that must be queued and strips the others of their information; and that discarding or
 ignoring a signal, or a `fork()`, drops its queued instances.
+The `sigqueue()` kernel-call tests check that a signal that a process sends itself with `kill()`
+reports it as its sender, that the instances of a realtime signal that a process queues to itself
+report their origin, values and sender in turn, that a forged sender or an invalid origin is
+refused, and that a full queue refuses `sigqueue()`, even for a signal whose default action would
+terminate the process, but not a relayed `kill()`. The frame tests check that a signal frame reports
+the origin, value, sender and user of its signal.
 The `test-rust-kernel`, `test-rust-fork-kcall`, `test-rust-fork-guestfs` and `test-rust-fork-hostfs`
 programs run their modules in order and stop at the first one that fails. Each exits with status 210
 once every module passed, a status that no error code, signal or failure of the kernel produces, so

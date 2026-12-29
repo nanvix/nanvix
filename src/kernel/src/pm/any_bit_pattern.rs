@@ -17,6 +17,7 @@ use ::sys::{
         RawThreadCreateArgs,
         RawTimerSpec,
         SigAction,
+        SigQueueRequest,
         SigSet,
         TimerEvent,
     },
@@ -94,6 +95,8 @@ impl_any_bit_pattern!(
     ExecvArgs,
     // `usize`s, a `SigSet`, and an `i32`.
     SigAction,
+    // Identifiers (`i32`s), a `u32`, an `i32`, and a `u64`.
+    SigQueueRequest,
     // `i32`s and a `usize`.
     TimerEvent,
     // `u64`s and `u32`s.

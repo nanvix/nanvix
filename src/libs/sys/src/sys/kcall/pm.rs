@@ -27,6 +27,7 @@ use crate::{
         RawThreadCreateArgs,
         SigAction,
         SigInfo,
+        SigQueueRequest,
         SigSet,
         ThreadCreateArgs,
         ThreadIdentifier,
@@ -42,6 +43,7 @@ use ::core::{
     },
     time::Duration,
 };
+use ::sysapi::signal::sigval;
 
 //==================================================================================================
 // Get Process Identifier
@@ -359,6 +361,47 @@ pub fn __kcall_kill_thread(tid: ThreadIdentifier, signum: i32) -> Result<(), Err
     let result: i64 = kcall2!(KcallNumber::KillThread.into(), u32::try_from(tid)?, signum as u32);
     if result < 0 {
         Err(Error::new(ErrorCode::try_from(result)?, "failed to kill_thread()"))
+    } else {
+        Ok(())
+    }
+}
+
+///
+/// # Description
+///
+/// Posts a signal with information to a target process, as [`__kcall_kill`] does: the receiver
+/// reports the origin of the signal, its value, and its sender.
+///
+/// An instance of a realtime signal is queued, while one of a standard signal that is already
+/// pending coalesces with it. A process may signal itself on its own behalf; signaling another
+/// process, or on behalf of another sender, requires the [`Capability::ProcessManagement`]
+/// capability, so the process-manager daemon relays the signals of other processes.
+///
+/// # Parameters
+///
+/// - `request`: Signal to post, with its target, sender, origin and value. Its value is the C
+///   `union sigval`, which is copied without being read, because the caller may have set only one
+///   of its members.
+///
+/// # Returns
+///
+/// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+///
+/// # Errors
+///
+/// - [`ErrorCode::TryAgain`] if an instance of a realtime signal of another origin than `SI_USER`
+///   cannot be queued, because the queue of the target is full.
+/// - [`ErrorCode::InvalidArgument`] for an invalid signal number or origin.
+/// - [`ErrorCode::PermissionDenied`] if the caller may not signal the target or on behalf of the
+///   sender.
+///
+pub fn __kcall_sigqueue(request: &SigQueueRequest<sigval>) -> Result<(), Error> {
+    let result: i64 = kcall1!(
+        KcallNumber::Sigqueue.into(),
+        address_argument(request as *const SigQueueRequest<sigval> as usize)?
+    );
+    if result < 0 {
+        Err(Error::new(ErrorCode::try_from(result)?, "failed to sigqueue()"))
     } else {
         Ok(())
     }

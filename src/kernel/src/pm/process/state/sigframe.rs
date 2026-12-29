@@ -24,7 +24,7 @@ use crate::{
     pm::KcallRestart,
 };
 use ::sys::{
-    pm::SI_TIMER,
+    pm::SigInfo,
     time::SystemTime,
 };
 
@@ -108,6 +108,13 @@ const SI_VALUE_INDEX: usize = 3;
 #[cfg(target_arch = "x86_64")]
 const SI_VALUE_INDEX: usize = 4;
 
+/// Index of `si_pid` in the `siginfo` image of a [`SigFrame`], which follows `si_value`. `si_uid`
+/// follows it.
+#[cfg(target_arch = "x86")]
+const SI_PID_INDEX: usize = 4;
+#[cfg(target_arch = "x86_64")]
+const SI_PID_INDEX: usize = 6;
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
@@ -115,19 +122,23 @@ const SI_VALUE_INDEX: usize = 4;
 ///
 /// # Description
 ///
-/// Records in the `siginfo` image of a signal frame that a timer expiration generated the signal:
-/// sets `si_code` to `SI_TIMER` and `si_value` to the value of the timer.
+/// Records in the `siginfo` image of a signal frame where the signal comes from: sets `si_code`,
+/// `si_value`, `si_pid` and `si_uid` to those of the information about the signal.
 ///
 /// # Parameters
 ///
 /// - `frame`: The frame to update.
-/// - `value`: The value of the timer.
+/// - `info`: The information about the signal.
 ///
-pub fn set_timer_origin(frame: &mut SigFrame, value: usize) {
-    let value: u64 = value as u64;
-    frame.siginfo[SI_CODE_INDEX] = u32::from_ne_bytes(SI_TIMER.to_ne_bytes());
-    frame.siginfo[SI_VALUE_INDEX] = value as u32;
-    frame.siginfo[SI_VALUE_INDEX + 1] = (value >> 32) as u32;
+pub fn set_origin(frame: &mut SigFrame, info: &SigInfo) {
+    frame.siginfo[SI_CODE_INDEX] = u32::from_ne_bytes(info.code.to_ne_bytes());
+    frame.siginfo[SI_VALUE_INDEX] = info.value as u32;
+    #[cfg(target_arch = "x86_64")]
+    {
+        frame.siginfo[SI_VALUE_INDEX + 1] = (info.value >> 32) as u32;
+    }
+    frame.siginfo[SI_PID_INDEX] = u32::from_ne_bytes(info.pid.to_ne_bytes());
+    frame.siginfo[SI_PID_INDEX + 1] = info.uid;
 }
 
 ///

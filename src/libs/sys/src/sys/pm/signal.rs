@@ -2,6 +2,12 @@
 // Licensed under the MIT License.
 
 //==================================================================================================
+// Imports
+//==================================================================================================
+
+use crate::pm::ProcessIdentifier;
+
+//==================================================================================================
 // Types
 //==================================================================================================
 
@@ -40,6 +46,8 @@ pub use ::sysapi::signal::{
     SIG_IGN,
     SIG_SETMASK,
     SIG_UNBLOCK,
+    SI_ASYNCIO,
+    SI_MESGQ,
     SI_QUEUE,
     SI_USER,
 };
@@ -172,4 +180,41 @@ pub struct SigInfo {
     3 * ::core::mem::size_of::<u32>()
         + ::core::mem::size_of::<i32>()
         + ::core::mem::size_of::<u64>()
+);
+
+///
+/// # Description
+///
+/// Signal that the `sigqueue()` kernel call posts to a process, with the information that the
+/// receiver reports in a `siginfo_t`.
+///
+/// User space passes the value as the C `union sigval` (`V` is `sigval`), which is copied without
+/// being read: a caller may set only one of its members. The kernel reads the same bytes from user
+/// memory as a `usize`, the default `V`, as for a [`TimerEvent`](crate::pm::TimerEvent). The fields
+/// are ordered so that the structure has no padding.
+///
+#[repr(C)]
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq)]
+pub struct SigQueueRequest<V = usize> {
+    /// Process to signal.
+    pub target: ProcessIdentifier,
+    /// Process that sends the signal (`si_pid`): the calling process, unless a process that holds
+    /// the process-management capability relays the signal of another one.
+    pub sender: ProcessIdentifier,
+    /// Signal number, or zero to check only that the signal may be sent.
+    pub signo: u32,
+    /// Origin of the signal (`si_code`): `SI_USER` for a relayed `kill()`, `SI_QUEUE` for
+    /// `sigqueue()`, or `SI_MESGQ` or `SI_ASYNCIO` for a notification of the C library.
+    pub code: i32,
+    /// Value that accompanies the signal (`si_value`).
+    pub value: V,
+}
+
+// The size of the request is the sum of the sizes of its fields, so it has no padding.
+::static_assert::assert_eq_size!(
+    SigQueueRequest,
+    2 * ::core::mem::size_of::<ProcessIdentifier>()
+        + ::core::mem::size_of::<u32>()
+        + ::core::mem::size_of::<i32>()
+        + ::core::mem::size_of::<usize>()
 );

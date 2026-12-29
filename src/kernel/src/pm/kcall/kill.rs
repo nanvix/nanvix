@@ -8,6 +8,7 @@
 use crate::{
     kcall::KcallResult,
     pm::{
+        self,
         process::state::signal::KillOutcome,
         ProcessManager,
     },
@@ -19,6 +20,7 @@ use ::sys::{
     },
     pm::{
         ProcessIdentifier,
+        SigQueueRequest,
         ThreadIdentifier,
     },
     ExitStatus,
@@ -70,6 +72,38 @@ pub fn kill(caller_pid: ProcessIdentifier, arg0: u32, arg1: u32) -> KcallResult 
         pm.kill(caller_pid, target, signum)
     };
 
+    finish_kill(outcome)
+}
+
+///
+/// # Description
+///
+/// Kernel call handler for `sigqueue()`, which posts a signal with information to a target process
+/// (see [`ProcessManager::sigqueue`]). A self-directed fatal signal is completed as for `kill()`.
+///
+/// # Parameters
+///
+/// - `caller_pid`: Identifier of the calling process.
+/// - `arg0`: User-space address of the [`SigQueueRequest`].
+///
+/// # Returns
+///
+/// A [`KcallResult`] indicating success or the error code.
+///
+pub fn sigqueue(caller_pid: ProcessIdentifier, arg0: u32) -> KcallResult {
+    let outcome: Result<KillOutcome, Error> = {
+        // SAFETY: the process manager is initialized and access is synchronized.
+        let pm: &mut ProcessManager = unsafe { ProcessManager::get_mut() };
+        let mut request: SigQueueRequest = SigQueueRequest::default();
+        let source: *const SigQueueRequest = arg0 as usize as *const SigQueueRequest;
+        match pm::copy_from_user(pm, caller_pid, &mut request, source) {
+            Ok(()) => pm.sigqueue(caller_pid, &request),
+            Err(error) => {
+                error!("sigqueue(): failed to copy the request (error={error:?})");
+                Err(error)
+            },
+        }
+    };
     finish_kill(outcome)
 }
 
