@@ -29,7 +29,8 @@ use ::syslog::trace_libcall;
 ///
 /// # Description
 ///
-/// Sets the cancellability type of the calling thread.
+/// Sets the cancellability type of the calling thread. A thread that has cancellation enabled and
+/// sets the asynchronous type acts upon its pending cancellation request at once, if any.
 ///
 /// # Parameters
 ///
@@ -70,16 +71,20 @@ pub unsafe extern "C" fn pthread_setcanceltype(type_: c_int, oldtype: *mut c_int
         },
     }
 
-    // Atomically update the cancellation type of the calling thread. Cancellation requests are not
-    // supported, so no request can be pending for the asynchronous type to act upon right away.
+    // Store the previous type first: the signal of a request may end the thread as soon as the
+    // atomic update below enables asynchronous cancellation. Only the calling thread changes it.
     let previous_type: c_int =
-        unsafe { arch::swap_tda_u32(TDA_CANCEL_TYPE_OFFSET as u32, type_ as u32) as c_int };
-
-    // Store the previous cancellation type if requested.
+        unsafe { arch::read_tda_u32(TDA_CANCEL_TYPE_OFFSET as u32) as c_int };
     if !oldtype.is_null() {
         unsafe {
             *oldtype = previous_type;
         }
+    }
+    unsafe { arch::swap_tda_u32(TDA_CANCEL_TYPE_OFFSET as u32, type_ as u32) };
+
+    // A thread with cancellation enabled acts upon a pending cancellation request at once.
+    if type_ == PTHREAD_CANCEL_ASYNCHRONOUS {
+        crate::pthread::act_if_asynchronous();
     }
 
     0
