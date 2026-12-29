@@ -4,7 +4,11 @@
 use super::*;
 use crate::host_io::SnapshotCheck;
 use ::syscall::{
-    netinet::in_::Protocol,
+    netinet::in_::{
+        Ipv4Addr,
+        Protocol,
+        SocketAddrV4,
+    },
     session::{
         SessionCommand,
         SessionEvent,
@@ -13,10 +17,14 @@ use ::syscall::{
     },
     sys::socket::{
         AddressFamily,
+        SocketAddr,
+        SocketAddress,
         SocketType,
         message::{
+            BindSocketRequest,
             CreateSocketRequest,
             CreateSocketResponse,
+            SocketCancel,
         },
     },
     unistd::message::CloseRequest,
@@ -340,7 +348,8 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Number of bytes requested by test pulls.
 const PULL_LEN: u32 = 16;
 
-/// Guest-side channels of an I/O handler running without networking or HostFS.
+/// Guest-side channels of an I/O handler running without HostFS, and without networking unless
+/// asked to.
 struct IoHandlerHarness {
     guest_tx: mpsc::Sender<IkcFrame>,
     guest_rx: mpsc::Receiver<IkcFrame>,
@@ -361,6 +370,18 @@ impl IoHandlerHarness {
 
     /// Spawns an I/O handler that keeps the guest's stderr apart from its stdout, if asked to.
     fn spawn_with_stderr(separate_stderr: bool) -> Self {
+        Self::spawn_with(separate_stderr, NetworkingMode::Disabled)
+    }
+
+    /// Spawns an I/O handler that serves the networking calls of the guest with a network daemon
+    /// of its own, which exposes no guest endpoint.
+    fn spawn_with_networking() -> Self {
+        Self::spawn_with(false, NetworkingMode::Enabled)
+    }
+
+    /// Spawns an I/O handler that keeps the guest's stderr apart from its stdout, if asked to, with
+    /// `networking_mode`.
+    fn spawn_with(separate_stderr: bool, networking_mode: NetworkingMode) -> Self {
         let (guest_tx, vm_stdout_rx): (mpsc::Sender<IkcFrame>, mpsc::Receiver<IkcFrame>) =
             mpsc::channel(CHANNEL_CAPACITY);
         let (vm_stdin_tx, guest_rx): (mpsc::Sender<IkcFrame>, mpsc::Receiver<IkcFrame>) =
@@ -384,7 +405,7 @@ impl IoHandlerHarness {
             separate_stderr.then_some(error_tx),
             input_rx,
             counters.clone(),
-            NetworkingMode::Disabled,
+            networking_mode,
             HostFilter::default(),
             HostIngress::default(),
             Vec::new(),
@@ -421,6 +442,32 @@ impl IoHandlerHarness {
             .expect("I/O handler should keep its guest channel open")
     }
 
+    /// Receives the next reply of the host, which must be a message, and counts it as received, as
+    /// the vCPU does.
+    async fn recv_message(&mut self) -> Message {
+        let reply: Option<Message> = match self.recv().await {
+            IkcFrame::Message(reply) => Some(reply),
+            IkcFrame::Bulk(_) => None,
+        };
+        self.counters.increment_vmm_thread_messages_received();
+        reply.expect("the host should reply with a message")
+    }
+
+    /// Sends `message` as request `request_id` of the guest thread `tid`, and returns its reply,
+    /// which must report success.
+    async fn call(
+        &mut self,
+        message: Message,
+        tid: ThreadIdentifier,
+        request_id: u32,
+    ) -> SystemCallMessage {
+        self.send(guest_request(message, tid, request_id)).await;
+        let reply: Message = self.recv_message().await;
+        let status: i32 = reply.status;
+        assert_eq!(status, 0, "request {request_id} must succeed");
+        SystemCallMessage::try_from_bytes(reply.payload).expect("the reply must be a system call")
+    }
+
     /// Queues ordinary bulk metadata until the next ordinary request is rejected.
     async fn fill_pending_bulk_requests(&self) {
         let tid: ThreadIdentifier = ThreadIdentifier::from(20);
@@ -448,6 +495,14 @@ impl IoHandlerHarness {
 /// Stamps a guest request with its kernel-attested sender and request identifier.
 fn guest_request(mut message: Message, tid: ThreadIdentifier, request_id: u32) -> IkcFrame {
     message.source = MessageSender::new(test_pid(), tid);
+    RequestIdentifier::from_raw(request_id).write_to(&mut message);
+    IkcFrame::Message(message)
+}
+
+/// Stamps a request of vfsd, such as the close of the endpoint of a socket whose last descriptor
+/// went away, with its kernel-attested sender and request identifier.
+fn vfsd_request(mut message: Message, request_id: u32) -> IkcFrame {
+    message.source = MessageSender::new(ProcessIdentifier::VFSD, ThreadIdentifier::VFSD);
     RequestIdentifier::from_raw(request_id).write_to(&mut message);
     IkcFrame::Message(message)
 }
@@ -766,6 +821,93 @@ async fn snapshot_follows_the_network_calls_of_the_guest() {
         busy, None,
         "a VM whose sockets are closed and whose calls replied can take a snapshot"
     );
+}
+
+/// Returns the IPv4 loopback address with `port`.
+fn loopback(port: u16) -> SocketAddress {
+    let address: SocketAddr =
+        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new([127, 0, 0, 1]), port));
+    SocketAddress::try_from(&address).expect("an IPv4 address should encode")
+}
+
+/// Returns the kind of the system call that `reply` carries.
+fn reply_kind(reply: &Message) -> SystemCallMessageKind {
+    SystemCallMessage::try_from_bytes(reply.payload)
+        .expect("the reply must be a system call")
+        .kind()
+}
+
+/// The close of a socket takes effect before the I/O handler handles the next message of the
+/// guest, whichever thread sends it, even while the networking calls that the handler runs on the
+/// blocking pool cannot start: vfsd closes the endpoint of a socket without waiting for the reply,
+/// so a `bind()` to the address of the socket that follows its `close()` would otherwise find the
+/// address in use.
+#[test]
+fn io_handler_closes_sockets_before_the_next_message() {
+    // The blocking pool has a single thread, which the test holds below.
+    let runtime: ::tokio::runtime::Runtime = ::tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("the test runtime should build");
+    runtime.block_on(async {
+        let tid: ThreadIdentifier = ThreadIdentifier::from(21);
+        let mut harness: IoHandlerHarness = IoHandlerHarness::spawn_with_networking();
+
+        // The guest binds a stream socket to a port of the loopback address.
+        let open: Message =
+            CreateSocketRequest::build(tid, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp);
+        let reply: SystemCallMessage = harness.call(open, tid, 1).await;
+        let sockfd: i32 = CreateSocketResponse::from_bytes(reply.payload).sockfd;
+        harness
+            .call(BindSocketRequest::build(tid, sockfd, &loopback(0)), tid, 2)
+            .await;
+
+        // Hold the thread of the blocking pool, as when its threads are slow to start.
+        let (held_tx, held_rx): (oneshot::Sender<()>, oneshot::Receiver<()>) = oneshot::channel();
+        let (release_tx, release_rx): (
+            ::std::sync::mpsc::Sender<()>,
+            ::std::sync::mpsc::Receiver<()>,
+        ) = ::std::sync::mpsc::channel();
+        let holder: JoinHandle<()> = tokio::task::spawn_blocking(move || {
+            let _ = held_tx.send(());
+            let _ = release_rx.recv_timeout(REPLY_TIMEOUT);
+        });
+        held_rx
+            .await
+            .expect("the thread of the blocking pool should be held");
+
+        // vfsd closes the endpoint of the socket, and the guest thread then sends a message that the
+        // handler answers at once: the cancellation of a call that does not exist.
+        let close: Message = CloseRequest::build(
+            ThreadIdentifier::VFSD,
+            sockfd,
+            ::syscall::NETWORKD,
+            MessageType::Ikc,
+        );
+        harness.send(vfsd_request(close, 3)).await;
+        let cancel: Message =
+            SocketCancel::build_request(tid, sockfd, RequestIdentifier::from_raw(9));
+        harness.send(guest_request(cancel, tid, 4)).await;
+        let first: SystemCallMessageKind = reply_kind(&harness.recv_message().await);
+        assert_eq!(
+            first,
+            SystemCallMessageKind::CloseResponse,
+            "the close must be answered before the message that follows it"
+        );
+        let second: SystemCallMessageKind = reply_kind(&harness.recv_message().await);
+        assert_eq!(second, SystemCallMessageKind::SocketCancelResponse);
+        let busy: Option<String> = snapshot_busy(&harness.host_io).await;
+        assert_eq!(busy, None, "the socket must be closed before the next message is handled");
+
+        release_tx
+            .send(())
+            .expect("the holder of the blocking pool should wait");
+        holder
+            .await
+            .expect("the holder of the blocking pool should finish");
+        harness.shutdown().await;
+    });
 }
 
 /// Returns the frame of a session event that thread 7 of process `pid` reports.

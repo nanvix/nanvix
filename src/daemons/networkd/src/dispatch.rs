@@ -192,6 +192,17 @@ pub fn is_cancellable(syscall_msg: &SystemCallMessage) -> bool {
 ///
 /// # Description
 ///
+/// Determines whether the host runtime must handle a networking system call message in the order
+/// in which the guest sent its messages, before the next one (see
+/// [`crate::NetworkDaemon::is_handled_in_order`]). These requests never block.
+///
+pub fn is_handled_in_order(kind: &SystemCallMessageKind) -> bool {
+    matches!(kind, SystemCallMessageKind::SocketCancelRequest | SystemCallMessageKind::CloseRequest)
+}
+
+///
+/// # Description
+///
 /// Dispatches a networking system call message to the appropriate handler.
 ///
 /// # Parameters

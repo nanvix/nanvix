@@ -185,7 +185,9 @@ impl NetworkDaemon {
     /// A `SocketCancelRequest` cancels a call of the same guest thread (see the `calls` module),
     /// and is answered at once: the host runtime handles it in the order in which the guest sent its
     /// messages, after it admitted the call that the request targets (see
-    /// [`NetworkDaemon::admit`]).
+    /// [`NetworkDaemon::admit`]). A `CloseRequest` does not wait either, and the host runtime
+    /// handles it in order too, so that the later calls of the guest find the socket closed (see
+    /// [`NetworkDaemon::is_handled_in_order`]).
     ///
     /// # Parameters
     ///
@@ -384,6 +386,26 @@ impl NetworkDaemon {
     ///
     pub fn is_networking_message(kind: &SystemCallMessageKind) -> bool {
         dispatch::is_networking_kind(kind)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns `true` if the host runtime must handle a networking message of the given kind in the
+    /// order in which the guest sent its messages, before it handles the next one, instead of on a
+    /// thread of its own. Such a request never blocks:
+    ///
+    /// - A `SocketCancelRequest` must find the call that it targets, which the runtime admitted
+    ///   before it (see [`NetworkDaemon::admit`]), even if that call has not started yet.
+    /// - A `CloseRequest` must take effect before the later messages of every guest thread, since
+    ///   vfsd sends it without waiting for its response: a `bind()` that follows a `close()` must
+    ///   find the address of the closed socket free. The close does not wait for the calls in
+    ///   flight on the socket, if any: it cancels them, and the last of them to return closes the
+    ///   host socket. Nor does closing the host socket wait for its data to go out: only an
+    ///   abortive `SO_LINGER` applies to it, and a graceful close completes in the background.
+    ///
+    pub fn is_handled_in_order(kind: &SystemCallMessageKind) -> bool {
+        dispatch::is_handled_in_order(kind)
     }
 
     ///
