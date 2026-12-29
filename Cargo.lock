@@ -986,6 +986,8 @@ dependencies = [
  "nvx-crt0",
  "sys",
  "sysalloc",
+ "sysapi",
+ "syscall",
 ]
 
 [[package]]
