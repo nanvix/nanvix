@@ -62,6 +62,9 @@ WHP alike) checks that the host holds no I/O state of the guest:
   guest.
 - No network call is in progress, and the network daemon holds no endpoint (socket) for the
   guest.
+- No exec supervisor of a session image took commands of the host (`::syscall::session`): the new
+  host could not send commands to the restored supervisor, so the VMM refuses such a snapshot at
+  once, without reporting it busy.
 
 From this check until the snapshot files are written, the VMM also holds back the messages that
 the host sends to the guest of its own accord, such as a signal that `nanvixd` delivers: a message

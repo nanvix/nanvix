@@ -86,6 +86,8 @@ struct State {
     network_calls: Arc<AtomicUsize>,
     /// Network daemon of the VM, whose endpoints are host sockets.
     network: OnceLock<Weak<NetworkDaemon>>,
+    /// Whether the exec supervisor of a session image takes the commands of the host.
+    session: AtomicBool,
     /// Lock that the host holds for reading while it delivers a message to the guest, and that a
     /// snapshot holds for writing from its check until it is taken.
     deliveries: Arc<RwLock<()>>,
@@ -167,6 +169,7 @@ impl HostIo {
                 hostfs_descriptors: AtomicUsize::new(0),
                 network_calls: Arc::new(AtomicUsize::new(0)),
                 network: OnceLock::new(),
+                session: AtomicBool::new(false),
                 deliveries: Arc::new(RwLock::new(())),
                 console_subscribed: AtomicBool::new(false),
                 console_restored: Notify::new(),
@@ -267,6 +270,12 @@ impl HostIo {
         }
     }
 
+    /// Records that the exec supervisor of a session image takes the commands of the host, which
+    /// the host that restores a snapshot of the guest could not send it.
+    pub fn open_session(&self) {
+        self.state.session.store(true, Ordering::SeqCst);
+    }
+
     ///
     /// # Description
     ///
@@ -295,7 +304,7 @@ impl HostIo {
     /// # Errors
     ///
     /// Fails with an error that names the live host I/O of the guest while it holds a host file or
-    /// socket open, and no other host I/O is live.
+    /// socket open, and no other host I/O is live, or while an exec session is open.
     ///
     pub async fn check_snapshot(&self) -> Result<SnapshotCheck> {
         let deliveries: OwnedRwLockWriteGuard<()> =
@@ -333,9 +342,11 @@ impl HostIo {
             .get()
             .and_then(Weak::upgrade)
             .map_or(0, |network_daemon| network_daemon.endpoint_count());
+        let sessions: usize = usize::from(state.session.load(Ordering::SeqCst));
         live.extend([
             ("open hostfs descriptors", descriptors),
             ("open network endpoints", endpoints),
+            ("open exec sessions", sessions),
         ]);
         live.retain(|(_, count)| *count > 0);
 
@@ -351,7 +362,7 @@ impl HostIo {
             .map(|(name, count)| format!("{name}: {count}"))
             .collect();
         let reason: String = format!("live host I/O ({})", live.join(", "));
-        if settling {
+        if settling && sessions == 0 {
             debug!("check_snapshot(): snapshot busy: {reason}");
             return Ok(SnapshotCheck::Busy(reason));
         }
