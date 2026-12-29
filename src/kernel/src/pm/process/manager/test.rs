@@ -2799,7 +2799,7 @@ fn test_timer_sigcont_precedes_stop_timers() -> bool {
     if stopped
         || thread_pending != Some(0)
         || signals.pending() != signal_bit(SIGTSTP)
-        || signals.take_pending(SIGTSTP) != Some(0)
+        || signals.take_pending(SIGTSTP) != signal_info(SIGTSTP, SI_TIMER, 0)
         || signals.pending() != 0
     {
         error!("a SIGCONT timer did not discard only the older instances of a stop signal");
@@ -2967,12 +2967,13 @@ fn test_thread_timer_wakes_waiter() -> bool {
     true
 }
 
-/// Returns the information that `sigtimedwait()` reports for a signal.
+/// Returns the information that `sigtimedwait()` reports for a signal without sender.
 fn signal_info(signum: usize, code: i32, value: u64) -> SigInfo {
     SigInfo {
         signo: signum as u32,
         code,
         value,
+        ..SigInfo::default()
     }
 }
 
@@ -3280,7 +3281,8 @@ fn test_blocked_ignored_signals_stay_pending() -> bool {
 }
 
 /// Verifies that a timer signal that a sleeping thread waits for wakes the thread up to take it,
-/// even though every thread blocks it, whether its process is runnable or suspended.
+/// even though every thread blocks it, whether its process is runnable or suspended, and even once
+/// the timer is deleted.
 fn test_timer_signal_wakes_waiter() -> bool {
     let Some(past) = SystemTime::new(1, 0) else {
         return false;
@@ -3298,7 +3300,11 @@ fn test_timer_signal_wakes_waiter() -> bool {
         value: 0,
     };
     let bit: SigSet = signal_bit(SIGUSR2);
-    for location in [SleeperLocation::Ready, SleeperLocation::Suspended] {
+    for (location, delete) in [
+        (SleeperLocation::Ready, false),
+        (SleeperLocation::Suspended, false),
+        (SleeperLocation::Ready, true),
+    ] {
         let Some((mut manager, pid, tid)) = sleeping_sibling_manager(location, bit, bit) else {
             return false;
         };
@@ -3306,19 +3312,24 @@ fn test_timer_signal_wakes_waiter() -> bool {
             error!("failed to record the awaited signals (error={error:?})");
             return false;
         }
-        let armed: Result<TimerSpec, Error> = manager.with_timers(pid, |signals, now| {
+        let armed: Result<u32, Error> = manager.with_timers(pid, |signals, now| {
             let timers: &mut TimerTable = signals.timers_mut();
             let id: u32 = timers.create(TimerClock::Realtime, Some(&event))?;
-            timers.set(id, true, &setting, now)
+            timers.set(id, true, &setting, now).map(|_| id)
         });
-        if let Err(error) = armed {
-            error!("failed to arm an expired timer (error={error:?})");
+        // The timer expires as the call that arms it ends, before any thread is woken.
+        let deleted: Result<(), Error> = match armed {
+            Ok(id) if delete => manager.with_timers(pid, |signals, _| signals.delete_timer(id)),
+            armed => armed.map(|_| ()),
+        };
+        if let Err(error) = deleted {
+            error!("failed to arm or delete an expired timer (error={error:?})");
             return false;
         }
         manager.check_alarm();
         if !check_sleeper_resumption(&mut manager, pid, tid, Some(InterruptReason::Signaled), false)
         {
-            error!("a timer signal did not wake its waiter (location={location:?})");
+            error!("a timer signal did not wake its waiter ({location:?}, delete={delete})");
             return false;
         }
     }

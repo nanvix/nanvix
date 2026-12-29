@@ -27,6 +27,7 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= test_detach::test();
     passed &= signal_test::test();
     passed &= signal::timer_test();
+    passed &= signal::queue_test();
     passed &= sigframe::test();
     passed &= kill_test::test();
     passed &= sync_test::test();

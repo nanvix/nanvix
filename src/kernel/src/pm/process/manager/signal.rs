@@ -113,12 +113,14 @@ use ::sys::{
     mm::VirtualAddress,
     pm::{
         ProcessIdentifier,
+        SigInfo,
         ThreadIdentifier,
         SA_NODEFER,
         SA_RESETHAND,
         SA_RESTART,
         SA_SIGINFO,
         SIG_MAX,
+        SI_TIMER,
     },
     time::SystemTime,
     ExitStatus,
@@ -834,10 +836,12 @@ impl ProcessManager {
         let timer_value: Option<usize> = if thread_directed {
             None
         } else {
-            self.get_running_mut()
+            let info: SigInfo = self
+                .get_running_mut()
                 .state_mut()
                 .signals_mut()
-                .take_pending(signum)
+                .take_pending(signum);
+            (info.code == SI_TIMER).then_some(info.value as usize)
         };
 
         // Build the signal frame on the interrupted thread's user stack.

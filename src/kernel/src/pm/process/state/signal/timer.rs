@@ -157,8 +157,6 @@ struct PosixTimers {
     /// Timers, indexed by identifier minus one. Each timer is allocated separately, so that every
     /// allocation stays small.
     slots: [Option<Box<PosixTimer>>; TIMER_MAX],
-    /// Sequence number of the next notification that a timer queues.
-    sequence: u64,
     /// Signals whose process-directed pending instance stands only for timer notifications: no
     /// other instance of the signal was pending when a timer queued the first of them.
     owned: SigSet,
@@ -175,6 +173,9 @@ pub struct TimerTable {
     alarm: Option<SystemTime>,
     /// POSIX timers, allocated by the first `timer_create()`.
     timers: Option<Box<PosixTimers>>,
+    /// Sequence number of the next notification that a timer queues, which the signal queue of the
+    /// process shares (see [`Self::next_sequence`]).
+    sequence: u64,
     /// Thread that sleeps until a POSIX timer that notifies a thread queues a notification, if any.
     waiter: Option<ThreadIdentifier>,
     /// Whether the wait for the notifications of the POSIX timers that notify a thread was ended,
@@ -331,6 +332,15 @@ impl PosixTimer {
             self.overrun = expirations.saturating_sub(1).min(OVERRUN_MAX);
         }
     }
+
+    /// Returns the notification of a signal that the timer queued and that was not delivered yet:
+    /// its signal, the value of the timer, and its sequence number.
+    fn signal_notification(&self) -> Option<(usize, usize, u64)> {
+        if self.notifies_thread || self.signo == 0 {
+            return None;
+        }
+        Some((self.signo, self.value, self.queued?))
+    }
 }
 
 impl TimerTable {
@@ -397,7 +407,6 @@ impl TimerTable {
         if self.timers.is_none() {
             self.timers = Some(try_allocate(PosixTimers {
                 slots: ::core::array::from_fn(|_| None),
-                sequence: 0,
                 owned: 0,
             })?);
         }
@@ -430,8 +439,8 @@ impl TimerTable {
     ///
     /// # Description
     ///
-    /// Deletes a POSIX timer. A signal that the timer posted stays pending, but a notification that
-    /// it queued for the thread that waits for them is discarded.
+    /// Deletes a POSIX timer. A notification that it queued for the thread that waits for them is
+    /// discarded.
     ///
     /// # Parameters
     ///
@@ -439,19 +448,18 @@ impl TimerTable {
     ///
     /// # Returns
     ///
-    /// Upon success, empty is returned. Upon failure, an error is returned instead.
+    /// Upon success, the notification of a signal that the timer queued and that was not delivered
+    /// yet, if any, is returned: its signal, the value of the timer, and its sequence number. The
+    /// caller must keep it pending. Upon failure, an error is returned instead.
     ///
     /// # Errors
     ///
     /// - [`ErrorCode::InvalidArgument`] if `id` names no timer.
     ///
-    pub fn delete(&mut self, id: u32) -> Result<(), Error> {
-        match self.slot_mut(id) {
-            Some(slot) if slot.is_some() => {
-                *slot = None;
-                Ok(())
-            },
-            _ => Err(invalid_argument("invalid timer identifier")),
+    pub fn delete(&mut self, id: u32) -> Result<Option<(usize, usize, u64)>, Error> {
+        match self.slot_mut(id).and_then(Option::take) {
+            Some(timer) => Ok(timer.signal_notification()),
+            None => Err(invalid_argument("invalid timer identifier")),
         }
     }
 
@@ -577,7 +585,8 @@ impl TimerTable {
     /// # Parameters
     ///
     /// - `now`: Current times of the timer clocks.
-    /// - `pending`: Process-directed pending signals.
+    /// - `pending`: Process-directed pending signals whose pending instance of another source is
+    ///   delivered before the notifications that the timers queue now.
     /// - `discarded`: Reports whether a generated signal is discarded rather than left pending, for
     ///   example because the process ignores it.
     ///
@@ -602,7 +611,7 @@ impl TimerTable {
                 continue;
             };
             if timer.notifies_thread {
-                timer.queue(expirations, &mut timers.sequence);
+                timer.queue(expirations, &mut self.sequence);
                 continue;
             }
             if timer.signo == 0 {
@@ -616,7 +625,7 @@ impl TimerTable {
             if timer.queued.is_none() && (pending & bit) == 0 {
                 timers.owned |= bit;
             }
-            timer.queue(expirations, &mut timers.sequence);
+            timer.queue(expirations, &mut self.sequence);
         }
         generated
     }
@@ -692,6 +701,44 @@ impl TimerTable {
             timers.owned |= bit;
         }
         (value, remaining)
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the sequence number of the oldest notification of a signal that the POSIX timers
+    /// queued and that was not delivered yet.
+    ///
+    /// # Parameters
+    ///
+    /// - `signum`: Signal number (1-based).
+    ///
+    /// # Returns
+    ///
+    /// The sequence number, or [`None`] if no notification of the signal awaits delivery.
+    ///
+    pub fn oldest_notification(&self, signum: usize) -> Option<u64> {
+        self.iter()
+            .filter(|timer| timer.signo == signum && !timer.notifies_thread)
+            .filter_map(|timer| timer.queued)
+            .min()
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Returns the next sequence number of the process, which orders the notifications that the
+    /// POSIX timers queue and the instances of signals that the signal queue of the process holds,
+    /// so that the instances of a signal are delivered in the order in which they were generated.
+    ///
+    /// # Returns
+    ///
+    /// The sequence number.
+    ///
+    pub fn next_sequence(&mut self) -> u64 {
+        let sequence: u64 = self.sequence;
+        self.sequence = sequence.wrapping_add(1);
+        sequence
     }
 
     ///
@@ -828,11 +875,7 @@ impl TimerTable {
     pub fn wake_wait(&mut self) -> Option<ThreadIdentifier> {
         if self.wake.is_none() {
             // The wake-up takes the next sequence number of the notifications of the timers.
-            let sequence: u64 = self.timers.as_deref_mut().map_or(0, |timers| {
-                let sequence: u64 = timers.sequence;
-                timers.sequence = sequence.wrapping_add(1);
-                sequence
-            });
+            let sequence: u64 = self.next_sequence();
             self.wake = Some(sequence);
         }
         self.waiter
@@ -876,13 +919,21 @@ impl TimerTable {
     /// # Description
     ///
     /// Deletes all POSIX timers, and the state of the wait for the notifications of those that
-    /// notify a thread, leaving the `alarm()` timer in place.
+    /// notify a thread, leaving the `alarm()` timer in place. Returns the notifications of signals
+    /// that the timers queued and that were not delivered yet, which the caller must keep pending.
     ///
-    pub fn delete_posix_timers(&mut self) {
+    pub fn delete_posix_timers(&mut self) -> impl Iterator<Item = (usize, usize, u64)> {
+        let timers: Option<Box<PosixTimers>> = self.timers.take();
         *self = Self {
             alarm: self.alarm,
+            sequence: self.sequence,
             ..Self::default()
         };
+        timers
+            .into_iter()
+            .flat_map(|timers| timers.slots)
+            .flatten()
+            .filter_map(|timer| timer.signal_notification())
     }
 
     /// Takes the oldest notification that a POSIX timer that notifies a thread queued, if any, and

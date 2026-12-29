@@ -23,6 +23,7 @@ use ::sys::{
         ErrorCode,
     },
     pm::{
+        SigInfo,
         SigSet,
         ThreadIdentifier,
         TimerEvent,
@@ -33,6 +34,7 @@ use ::sys::{
         SIGEV_THREAD,
         SIGUSR1,
         SIG_MAX,
+        SI_TIMER,
         TIMER_MAX,
     },
     time::{
@@ -102,6 +104,16 @@ fn fails_with<T>(result: Result<T, Error>, code: ErrorCode) -> bool {
 /// Disposition query under which no signal is ignored.
 fn none_ignored(_signum: usize) -> bool {
     false
+}
+
+/// Builds the information about the notification of a timer of signal `signum` with `value`.
+fn timer_info(signum: usize, value: u64) -> SigInfo {
+    SigInfo {
+        signo: u32::try_from(signum).unwrap_or_default(),
+        code: SI_TIMER,
+        value,
+        ..SigInfo::default()
+    }
 }
 
 //==================================================================================================
@@ -705,9 +717,9 @@ fn test_signal_control_queues_notifications() -> bool {
     if timers.set(first, true, &spec(0, 1), &now(0, 0)).is_err()
         || timers.set(second, true, &spec(0, 1), &now(0, 0)).is_err()
         || control.expire_posix_timers(&now(0, 1), 0) != 0
-        || control.take_pending(SIGUSR1) != Some(1)
+        || control.take_pending(SIGUSR1) != timer_info(SIGUSR1, 1)
         || control.pending() != bit(SIGUSR1)
-        || control.take_pending(SIGUSR1) != Some(2)
+        || control.take_pending(SIGUSR1) != timer_info(SIGUSR1, 2)
         || control.pending() != 0
     {
         error!("the signal of timer notifications did not stay pending until the last delivery");
@@ -732,7 +744,7 @@ fn test_signal_control_queues_notifications() -> bool {
             control.clear_pending(SIGUSR1);
         }
         control.post(SIGUSR1);
-        if control.take_pending(SIGUSR1).is_some() || control.pending() != 0 {
+        if control.take_pending(SIGUSR1).code == SI_TIMER || control.pending() != 0 {
             error!("a discarded timer notification was delivered (ignore={ignore})");
             return false;
         }
