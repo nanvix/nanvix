@@ -94,6 +94,9 @@ const WAIT_READY: &str = "session-target: wait ready";
 /// Start of the line that the `orphan` mode of the target writes, before the child that it forked.
 const ORPHAN_CHILD: &str = "session-target: orphan child";
 
+/// Line that the child of the `group` mode of the target writes once `SIGTERM` would end it.
+const GROUP_READY: &str = "session-target: group ready";
+
 /// Path of the program of the test in the ramfs image.
 const TARGET: &str = "/target";
 
@@ -349,6 +352,14 @@ async fn drive(session: &mut StandaloneVmSession, console: &mut Console) -> Resu
             child = Some(String::from_utf8_lossy(pid).trim().to_string());
         }
     }
+
+    // A CANCEL signals the whole process group of the program, which ends only once its child died
+    // of the signal (sent once the child reports that the signal would end it).
+    let op: SessionOperationId = 8 + ORPHAN_RUNS;
+    check(exec(session, op, &[TARGET, "group"]).await, SessionEvent::Started { op, pid: 0 })?;
+    wait_for_line(console, |line| line == GROUP_READY.as_bytes()).await?;
+    session.cancel(op, SIGTERM.0).await?;
+    check(next_event(session).await, SessionEvent::Exited { op, status: 0 })?;
 
     // SHUTDOWN stops the program that runs, and powers the guest off.
     start_waiting(session, console, 102, true).await?;
