@@ -16,6 +16,8 @@ name = "hello-rust-nostd"
 [dependencies]
 libc_string = { workspace = true }
 sys = { workspace = true }
+sysapi = { workspace = true }
+syscall = { workspace = true, features = ["syscall"] }
 nvx = { workspace = true }
 nvx-crt0 = { workspace = true, features = ["rust-main", "provides-allocator"] }
 sysalloc = { workspace = true }

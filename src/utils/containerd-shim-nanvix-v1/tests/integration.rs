@@ -67,6 +67,9 @@ const KILLED_EXIT_STATUS: u32 = 128 + SIGTERM;
 /// Input that the lifecycle tests give the guest, which echoes it to its standard output.
 const INPUT: &str = "Hello from the standard input of the task!\n";
 
+/// Greeting that the guest of the image of the Docker smoke test writes to its standard output.
+const GREETING: &str = "Hello, world from Rust!";
+
 /// Configuration of the shim that `scripts/install-shim.sh` installs, which the shim prefers over
 /// the one in its working directory (see `NanvixRuntimeConfig::load_or_default()`).
 const INSTALLED_SHIM_CONFIG: &str = "/etc/nanvix/shim-config.toml";
@@ -78,6 +81,9 @@ struct NanvixPaths {
     /// Guest program that echoes its standard input to its standard output, until its end: it runs
     /// until it is killed if its input never ends.
     echo_elf: PathBuf,
+    /// Guest program of the image of the Docker smoke test (`docker/nanvix-hello`), which writes
+    /// [`GREETING`] to its standard output, and exits.
+    hello_elf: PathBuf,
 }
 
 impl NanvixPaths {
@@ -97,9 +103,14 @@ impl NanvixPaths {
             nanvixd: base.join(format!("nanvixd{HOST_EXE_SUFFIX}")),
             mkramfs: base.join(format!("mkramfs{HOST_EXE_SUFFIX}")),
             echo_elf: base.join("echo-rust-nostd.elf"),
+            hello_elf: base.join("hello-rust-nostd.elf"),
         };
 
-        if paths.nanvixd.exists() && paths.mkramfs.exists() && paths.echo_elf.exists() {
+        if paths.nanvixd.exists()
+            && paths.mkramfs.exists()
+            && paths.echo_elf.exists()
+            && paths.hello_elf.exists()
+        {
             Some(paths)
         } else {
             None
@@ -217,10 +228,7 @@ impl HeldStdin {
 fn closed_stdin(directory: &Path, id: &str) -> PathBuf {
     use std::os::unix::fs::OpenOptionsExt;
     let path: PathBuf = directory.join(format!("{id}-stdin"));
-    let c_path: std::ffi::CString = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-        .expect("path should have no NUL");
-    // SAFETY: `c_path` is a valid NUL-terminated path.
-    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo failed");
+    mkfifo(&path);
     let writer: std::thread::JoinHandle<std::io::Result<std::fs::File>> = {
         let path: PathBuf = path.clone();
         std::thread::spawn(move || std::fs::OpenOptions::new().write(true).open(path))
@@ -236,6 +244,106 @@ fn closed_stdin(directory: &Path, id: &str) -> PathBuf {
     let writer: std::io::Result<std::fs::File> = writer.join().expect("writer thread panicked");
     drop(writer.expect("failed to open the stdin FIFO for writing"));
     path
+}
+
+/// Creates a FIFO at `path`.
+#[cfg(unix)]
+fn mkfifo(path: &Path) {
+    let c_path: std::ffi::CString = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .expect("path should have no NUL");
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0, "mkfifo failed");
+}
+
+/// Standard streams of a task as `ctr run` gives them with an empty standard input, as in CI: `ctr`
+/// creates them before it creates the task, reads stdout and stderr to their end, and gives the
+/// task no input.
+struct CtrStdio {
+    /// Paths of stdin, stdout, and stderr, as containerd names them.
+    paths: [String; 3],
+    /// Reads of stdout and stderr to their end.
+    outputs: [tokio::task::JoinHandle<std::io::Result<Vec<u8>>>; 2],
+    /// Server of stdin on Windows, which closes the input once the task connects to it.
+    #[cfg(windows)]
+    _input: tokio::task::JoinHandle<()>,
+}
+
+impl CtrStdio {
+    /// Creates FIFOs, as containerd does on Unix: `ctr` opens the read ends of stdout and stderr
+    /// without waiting, and opens and closes the write end of stdin (see [`closed_stdin()`]).
+    #[cfg(unix)]
+    fn open(directory: &Path, id: &str) -> Self {
+        let stdin: PathBuf = closed_stdin(directory, id);
+        let [stdout, stderr]: [PathBuf; 2] =
+            ["stdout", "stderr"].map(|stream| directory.join(format!("{id}-{stream}")));
+        let read = |path: &PathBuf| {
+            mkfifo(path);
+            let mut fifo: tokio::net::unix::pipe::Receiver =
+                tokio::net::unix::pipe::OpenOptions::new()
+                    .open_receiver(path)
+                    .expect("failed to open an output FIFO for reading");
+            tokio::spawn(async move {
+                let mut output: Vec<u8> = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut fifo, &mut output).await?;
+                std::io::Result::Ok(output)
+            })
+        };
+        Self {
+            outputs: [read(&stdout), read(&stderr)],
+            paths: [stdin, stdout, stderr].map(|path: PathBuf| path.display().to_string()),
+        }
+    }
+
+    /// Creates named pipes that `ctr` serves, as containerd does on Windows: each accepts one
+    /// connection, and the one of stdin closes at once, as `ctr` has no input to copy to it.
+    #[cfg(windows)]
+    fn open(_directory: &Path, id: &str) -> Self {
+        use tokio::net::windows::named_pipe::{
+            NamedPipeServer,
+            ServerOptions,
+        };
+        let paths: [String; 3] = ["stdin", "stdout", "stderr"].map(|stream| {
+            format!(r"\\.\pipe\nanvix-shim-test-{}-{id}-{stream}", std::process::id())
+        });
+        let server = |path: &String, input: bool| -> NamedPipeServer {
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .access_inbound(!input)
+                .access_outbound(input)
+                .create(path)
+                .expect("failed to create a named pipe")
+        };
+        let input: NamedPipeServer = server(&paths[0], true);
+        let read = |mut pipe: NamedPipeServer| {
+            tokio::spawn(async move {
+                pipe.connect().await?;
+                let mut output: Vec<u8> = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut pipe, &mut output).await?;
+                std::io::Result::Ok(output)
+            })
+        };
+        Self {
+            outputs: [
+                read(server(&paths[1], false)),
+                read(server(&paths[2], false)),
+            ],
+            _input: tokio::spawn(async move {
+                let _ = input.connect().await;
+            }),
+            paths,
+        }
+    }
+
+    /// Reads stdout and stderr to their end, as `ctr` does until the task exits.
+    async fn read_outputs(self) -> [Vec<u8>; 2] {
+        let [stdout, stderr] = self.outputs;
+        let (stdout, stderr) = tokio::join!(stdout, stderr);
+        [stdout, stderr].map(|output| {
+            output
+                .expect("the read of an output stream panicked")
+                .expect("failed to read an output stream")
+        })
+    }
 }
 
 // ─── Full lifecycle: no ramfs ────────────────────────────────────────────────
@@ -555,6 +663,126 @@ async fn test_shim_task_lifecycle() {
         .await
         .expect("Delete failed");
     assert_eq!(deleted.exit_status, KILLED_EXIT_STATUS);
+    assert!(common::wait_for_exit(nanvixd, EXIT_TIMEOUT).await, "nanvixd outlived its task");
+
+    client
+        .shutdown(common::context(), &api::ShutdownRequest::new())
+        .await
+        .expect("Shutdown failed");
+    drop(client);
+    assert!(common::wait_for_exit(shim.pid, EXIT_TIMEOUT).await, "the shim did not exit");
+}
+
+// ─── The image of the Docker smoke test, as `ctr run` runs it ───────────────
+
+/// `ctr run` of the image of the Docker smoke test (`docker/nanvix-hello`) through the shim, with
+/// an empty standard input, as in CI: `ctr` creates the standard streams of the task, waits for the
+/// task before it starts it, and shows what it writes to its stdout. The guest writes its greeting
+/// there, while its console goes where `extra_args` send it, as `scripts/install-shim.sh`
+/// configures the shim (the null device), and the task exits 0.
+#[tokio::test]
+async fn test_shim_ctr_run_hello() {
+    let paths = match NanvixPaths::discover() {
+        Some(p) => p,
+        None => {
+            eprintln!("SKIP: Nanvix binaries not found. Set NANVIX_DIR.");
+            return;
+        },
+    };
+    if !common::can_listen() {
+        eprintln!("SKIP: the shim needs root to create its socket in /run/containerd.");
+        return;
+    }
+
+    let tmp: tempfile::TempDir = tempfile::tempdir().expect("failed to create a directory");
+    let bundle: PathBuf = tmp.path().join("bundle");
+    // On Windows, the shim looks for the installed configuration on the drive of the bundle.
+    let installed_config: PathBuf = bundle.join(INSTALLED_SHIM_CONFIG);
+    if installed_config.exists() {
+        eprintln!(
+            "SKIP: the shim would use the configuration installed at {}, not the one of the test.",
+            installed_config.display()
+        );
+        return;
+    }
+    build_rootfs(&bundle.join("rootfs"), &paths.hello_elf, false);
+    std::fs::write(
+        bundle.join("config.json"),
+        r#"{"root":{"path":"rootfs"},"annotations":{"com.nanvix.os":"nanvix",
+            "com.nanvix.arch":"x86","com.nanvix.initrd.path":"/initrd/app.elf"}}"#,
+    )
+    .expect("failed to write the OCI spec");
+    // The shim reads its configuration in its working directory, which is the bundle.
+    let mut config: toml::Table = toml::Table::new();
+    for (key, path) in [
+        ("kernel_path", paths.nanvixd.as_path()),
+        ("mkramfs_path", paths.mkramfs.as_path()),
+        ("temp_dir", tmp.path()),
+    ] {
+        config.insert(key.to_string(), toml::Value::String(path.display().to_string()));
+    }
+    let extra_args: Vec<toml::Value> = ["-console-file", NULL_DEVICE]
+        .map(|arg: &str| toml::Value::String(arg.to_string()))
+        .to_vec();
+    config.insert("extra_args".to_string(), toml::Value::Array(extra_args));
+    std::fs::write(bundle.join("shim-config.toml"), config.to_string())
+        .expect("failed to write the configuration of the shim");
+
+    let id: &str = "ctr-run-hello";
+    let mut shim: common::Shim = common::start(&bundle, id);
+    let client: TaskClient = common::connect(&shim).await;
+
+    let stdio: CtrStdio = CtrStdio::open(tmp.path(), id);
+    let mut create: api::CreateTaskRequest = api::CreateTaskRequest::new();
+    create.id = id.to_string();
+    create.bundle = bundle.display().to_string();
+    [create.stdin, create.stdout, create.stderr] = stdio.paths.clone();
+    client
+        .create(common::context(), &create)
+        .await
+        .expect("Create failed");
+
+    // `ctr run` waits for the task before it starts it.
+    let waiting = {
+        let client: TaskClient = client.clone();
+        let mut wait: api::WaitRequest = api::WaitRequest::new();
+        wait.id = id.to_string();
+        tokio::spawn(async move { client.wait(common::context(), &wait).await })
+    };
+    let mut start: api::StartRequest = api::StartRequest::new();
+    start.id = id.to_string();
+    let nanvixd: u32 = client
+        .start(common::context(), &start)
+        .await
+        .expect("Start failed")
+        .pid;
+    shim.daemon = Some(nanvixd);
+
+    let [stdout, stderr]: [Vec<u8>; 2] = tokio::time::timeout(EXIT_TIMEOUT, stdio.read_outputs())
+        .await
+        .expect("the standard streams of the task did not reach their end");
+    let (stdout, stderr): (String, String) = (
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+    );
+    assert!(
+        stdout.contains(GREETING),
+        "the greeting did not reach the stdout of the task (stdout={stdout:?}, stderr={stderr:?})"
+    );
+    let waited: api::WaitResponse = tokio::time::timeout(EXIT_TIMEOUT, waiting)
+        .await
+        .expect("the task did not exit")
+        .expect("the wait for the task panicked")
+        .expect("Wait failed");
+    assert_eq!(waited.exit_status, 0, "the task did not exit normally");
+
+    let mut delete: api::DeleteRequest = api::DeleteRequest::new();
+    delete.id = id.to_string();
+    let deleted: api::DeleteResponse = client
+        .delete(common::context(), &delete)
+        .await
+        .expect("Delete failed");
+    assert_eq!(deleted.exit_status, 0);
     assert!(common::wait_for_exit(nanvixd, EXIT_TIMEOUT).await, "nanvixd outlived its task");
 
     client
