@@ -28,7 +28,7 @@ use ::syslog::trace_libcall;
 /// # Description
 ///
 /// Locks the semaphore referred to by `sem` like `sem_wait()`, but fails if the semaphore cannot be
-/// locked before the real-time clock reaches `abstime`.
+/// locked before the real-time clock reaches `abstime`. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -53,6 +53,8 @@ use ::syslog::trace_libcall;
 #[unsafe(no_mangle)]
 #[trace_libcall]
 pub unsafe extern "C" fn sem_timedwait(sem: *mut sem_t, abstime: *const timespec) -> c_int {
+    crate::pthread::testcancel();
+
     // Check if `sem` and `abstime` are not valid.
     if sem.is_null() || abstime.is_null() {
         ::syslog::warn!("sem_timedwait(): invalid pointer (sem={sem:?}, abstime={abstime:?})");
@@ -80,7 +82,7 @@ pub unsafe extern "C" fn sem_timedwait(sem: *mut sem_t, abstime: *const timespec
     } else {
         crate::pthread::sem_timedwait(&mut *sem, deadline)
     };
-    match result {
+    match crate::pthread::testcancel_if_interrupted(result) {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::trace!("sem_timedwait(): {error:?}");

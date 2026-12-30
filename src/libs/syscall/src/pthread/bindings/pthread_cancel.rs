@@ -33,9 +33,7 @@ use ::syslog::trace_libcall;
 ///
 /// # Errors
 ///
-/// Returns `ESRCH` if no thread with the identifier `thread` exists in the calling process. Only the
-/// calling thread can cancel a thread that `pthread_create()` did not create, such as the main
-/// thread.
+/// Returns `ESRCH` if no thread with the identifier `thread` exists in the calling process.
 ///
 #[unsafe(no_mangle)]
 #[trace_libcall]

@@ -27,7 +27,8 @@ use ::syslog::trace_syscall;
 /// Suspends the calling thread until the time interval `req` elapses or, if `flags` contains
 /// `TIMER_ABSTIME`, until the clock `clock_id` reaches the absolute time `req`. A signal whose
 /// action is to invoke a handler cuts the sleep short, even if the handler was installed with
-/// `SA_RESTART`. Only `CLOCK_REALTIME` and `CLOCK_MONOTONIC` can be slept on.
+/// `SA_RESTART`. Only `CLOCK_REALTIME` and `CLOCK_MONOTONIC` can be slept on. This is a
+/// cancellation point.
 ///
 /// # Parameters
 ///
@@ -73,6 +74,8 @@ pub unsafe extern "C" fn clock_nanosleep(
     req: *const timespec,
     rem: *mut timespec,
 ) -> c_int {
+    crate::pthread::testcancel();
+
     if req.is_null() {
         ::syslog::warn!("clock_nanosleep(): invalid req pointer");
         return ErrorCode::BadAddress.get();
@@ -91,7 +94,9 @@ pub unsafe extern "C" fn clock_nanosleep(
         unsafe { rem.cast::<MaybeUninit<timespec>>().as_mut() }
     };
 
-    match crate::time::clock_nanosleep(clock_id, flags, &req, rem) {
+    match crate::pthread::testcancel_if_interrupted(crate::time::clock_nanosleep(
+        clock_id, flags, &req, rem,
+    )) {
         Ok(()) => 0,
         Err(error) => {
             ::syslog::warn!(

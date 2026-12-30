@@ -348,7 +348,7 @@ pub unsafe extern "C" fn __nanvix_sigpending(_set: *mut libc_signal::signal::sig
 /// `sigsuspend` backend installs `mask` and suspends until a caught signal is delivered via the
 /// `sigsuspend()` kernel call. It always returns `-1`; on the expected path `errno` is `EINTR`.
 /// The signal that the threads library reserves for cancellation requests is left out of `mask`,
-/// so that it is never blocked.
+/// so that it is never blocked. This is a cancellation point.
 ///
 /// # Safety
 ///
@@ -357,6 +357,7 @@ pub unsafe extern "C" fn __nanvix_sigpending(_set: *mut libc_signal::signal::sig
 #[cfg(feature = "backend-nanvix")]
 #[cfg_attr(not(feature = "std"), unsafe(no_mangle))]
 pub unsafe extern "C" fn __nanvix_sigsuspend(mask: *const libc_signal::signal::sigset_t) -> c_int {
+    ::syscall::pthread::testcancel();
     let allowed: ::sys::pm::SigSet;
     let mask: *const ::sys::pm::SigSet = if mask.is_null() {
         ::core::ptr::null()
@@ -364,7 +365,9 @@ pub unsafe extern "C" fn __nanvix_sigsuspend(mask: *const libc_signal::signal::s
         allowed = unsafe { *mask } & !RESERVED_SIGNALS;
         &allowed
     };
-    match unsafe { ::sys::kcall::pm::__kcall_sigsuspend(mask) } {
+    match ::syscall::pthread::testcancel_if_interrupted(unsafe {
+        ::sys::kcall::pm::__kcall_sigsuspend(mask)
+    }) {
         // sigsuspend() never succeeds; this arm is unreachable but keeps the match total.
         Ok(()) => 0,
         Err(error) => {
