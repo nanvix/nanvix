@@ -541,6 +541,13 @@ expected_exit_code = 0
 [[tests]]
 build_modes = ["debug", "release"]
 executor = "terminal"
+name = "posix/test-c-sigqueue"
+program = "./bin/test-c-sigqueue.initrd"
+expected_exit_code = 0
+
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "terminal"
 name = "posix/test-c-sigwait"
 program = "./bin/test-c-sigwait.initrd"
 expected_exit_code = 0

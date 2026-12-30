@@ -74,11 +74,13 @@ use ::sys::{
     pm::{
         GroupIdentifier,
         ProcessIdentifier,
+        SigQueueRequest,
         ThreadIdentifier,
         UserIdentifier,
         SIGCHLD,
         SIGTTIN,
         SIGTTOU,
+        SI_USER,
     },
 };
 
@@ -1252,8 +1254,10 @@ impl<R: Runtime> ProcessManager<R> {
     ///
     /// The daemon is the privileged gateway for cross-process signalling: it holds
     /// [`Capability::ProcessManagement`], so it authorizes the request before forwarding it to the
-    /// in-kernel posting primitive. The current standalone identity model treats processes as root;
-    /// if richer credentials are recorded later, the usual same-user or root policy is enforced.
+    /// in-kernel posting primitive, with `caller` as the sender that the receiver reports. The
+    /// current standalone identity model treats processes as root; if richer credentials are
+    /// recorded later, the usual same-user or root policy is enforced. A request of `sigqueue()`
+    /// (any origin other than `SI_USER`) names a single process and carries a value.
     ///
     /// # Parameters
     ///
@@ -1273,6 +1277,8 @@ impl<R: Runtime> ProcessManager<R> {
         // Copy the fields out of the packed message before use to avoid unaligned references.
         let target: ProcessIdentifier = message.target;
         let signum: i32 = message.signum;
+        let code: i32 = message.code;
+        let value: usize = message.value;
 
         log_info!(
             self.runtime,
@@ -1288,24 +1294,55 @@ impl<R: Runtime> ProcessManager<R> {
         // group selectors fan the signal out across every matching member.
         let raw_target: i32 = target.into();
         let error: i32 = if raw_target > 0 {
-            self.kill_one(caller, target, signum)
-        } else {
+            self.kill_one(caller, target, signum, code, value)
+        } else if code == SI_USER {
             self.kill_group(caller, raw_target, signum)
+        } else {
+            // `sigqueue()` signals a single process.
+            ErrorCode::NoSuchProcess.get()
         };
 
         message::kill_response(caller, error)
     }
 
-    /// Posts `signum` to a single `target` process on behalf of `caller`, authorizing the request
-    /// first. Returns `0` on success or the error code otherwise.
-    fn kill_one(&self, caller: ProcessIdentifier, target: ProcessIdentifier, signum: i32) -> i32 {
-        match self.authorize_kill(caller, target) {
-            Ok(()) => match self.runtime.kill(target, signum) {
-                Ok(()) => 0,
-                Err(e) => e.code.get(),
-            },
+    /// Posts `signum` to a single `target` process on behalf of `caller`, with origin `code` and
+    /// `value`, authorizing the request first. Returns `0` on success or the error code otherwise.
+    fn kill_one(
+        &self,
+        caller: ProcessIdentifier,
+        target: ProcessIdentifier,
+        signum: i32,
+        code: i32,
+        value: usize,
+    ) -> i32 {
+        match self
+            .authorize_kill(caller, target)
+            .and_then(|()| self.relay_signal(caller, target, signum, code, value))
+        {
+            Ok(()) => 0,
             Err(e) => e.code.get(),
         }
+    }
+
+    /// Posts `signum` to `target` with origin `code` and `value` on behalf of `caller`, which the
+    /// receiver reports as the sender of the signal.
+    fn relay_signal(
+        &self,
+        caller: ProcessIdentifier,
+        target: ProcessIdentifier,
+        signum: i32,
+        code: i32,
+        value: usize,
+    ) -> Result<(), Error> {
+        let signo: u32 = u32::try_from(signum)
+            .map_err(|_| Error::new(ErrorCode::InvalidArgument, "invalid signal number"))?;
+        self.runtime.sigqueue(&SigQueueRequest {
+            target,
+            sender: caller,
+            signo,
+            code,
+            value,
+        })
     }
 
     /// Posts `signum` to a process group selected by the sign of `raw_target`, on behalf of
@@ -1350,7 +1387,10 @@ impl<R: Runtime> ProcessManager<R> {
             if self.authorize_kill(caller, target).is_err() {
                 continue;
             }
-            if self.runtime.kill(target, signum).is_ok() {
+            if self
+                .relay_signal(caller, target, signum, SI_USER, 0)
+                .is_ok()
+            {
                 any_sent = true;
             }
         }

@@ -30,6 +30,7 @@ pub use host_signal::{
 };
 pub use pid::ProcessIdentifier;
 pub use signal::{
+    sigval,
     SigAction,
     SigInfo,
     SigQueueRequest,

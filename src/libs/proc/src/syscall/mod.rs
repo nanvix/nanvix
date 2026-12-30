@@ -33,7 +33,10 @@ pub use job_control::{
     tcgetpgrp,
     tcsetpgrp,
 };
-pub use kill::kill;
+pub use kill::{
+    kill,
+    sigqueue,
+};
 pub use lookup::lookup;
 pub use signup::signup;
 pub use wait::{

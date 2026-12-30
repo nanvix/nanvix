@@ -37,6 +37,7 @@ pub const SIGRTMIN: usize = ::sysapi::signal::SIGRTMIN as usize;
 pub const SIGQUEUE_MAX: usize = ::sysapi::limits::SIGQUEUE_MAX;
 
 pub use ::sysapi::signal::{
+    sigval,
     SA_NODEFER,
     SA_RESETHAND,
     SA_RESTART,

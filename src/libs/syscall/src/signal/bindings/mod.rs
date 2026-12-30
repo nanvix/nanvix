@@ -10,3 +10,4 @@ pub mod kill;
 pub mod sigaction;
 #[cfg(feature = "rustc-dep-of-std")]
 pub mod sigprocmask;
+pub mod sigqueue;

@@ -20,8 +20,10 @@ use ::sys::{
     },
     ipc::Message,
     pm::{
+        sigval,
         Capability,
         ProcessIdentifier,
+        SigQueueRequest,
     },
 };
 
@@ -56,6 +58,19 @@ impl Runtime for KernelRuntime {
 
     fn kill(&self, pid: ProcessIdentifier, signum: i32) -> Result<(), Error> {
         ::sys::kcall::pm::__kcall_kill(pid, signum)
+    }
+
+    fn sigqueue(&self, request: &SigQueueRequest) -> Result<(), Error> {
+        // The kernel call takes the value as the C `union sigval` that it holds.
+        ::sys::kcall::pm::__kcall_sigqueue(&SigQueueRequest {
+            target: request.target,
+            sender: request.sender,
+            signo: request.signo,
+            code: request.code,
+            value: sigval {
+                sival_ptr: ::core::ptr::without_provenance_mut(request.value),
+            },
+        })
     }
 
     fn add_children_cpu_time(&self, pid: ProcessIdentifier, cpu_time_ns: u64) -> Result<(), Error> {

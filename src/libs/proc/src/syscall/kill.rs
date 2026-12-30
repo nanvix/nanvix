@@ -11,6 +11,7 @@ use crate::message::{
     ProcessManagementMessage,
     ProcessManagementMessageHeader,
 };
+use ::core::mem::MaybeUninit;
 use ::sys::{
     error::{
         Error,
@@ -19,10 +20,14 @@ use ::sys::{
     ipc::{
         Message,
         MessageType,
+        RequestToken,
         SystemMessage,
         SystemMessageHeader,
     },
-    pm::ProcessIdentifier,
+    pm::{
+        sigval,
+        ProcessIdentifier,
+    },
 };
 
 //==================================================================================================
@@ -45,15 +50,49 @@ use ::sys::{
 /// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
 ///
 pub fn kill(target: ProcessIdentifier, signum: i32) -> Result<(), Error> {
-    // Retrieve process identifier of the calling process.
     let caller: ProcessIdentifier = ::sys::kcall::pm::getpid()?;
+    post(message::kill_request(caller, target, signum)?)
+}
 
-    // Build kill message and send it.
-    let mut message: Message = message::kill_request(caller, target, signum)?;
-    let token = super::rpc::send_request(&mut message)?;
+///
+/// # Description
+///
+/// Posts a signal with a value to a target process by routing the request through the process
+/// manager daemon, which enforces the cross-process permission policy and reports the calling
+/// process as the sender of the signal (`sigqueue()`).
+///
+/// # Parameters
+///
+/// - `target`: Process identifier of the target process.
+/// - `signum`: Signal number to post, or zero for the null-signal probe.
+/// - `value`: Value that accompanies the signal, which is copied without being read, as the caller
+///   may have set only one member of the union.
+///
+/// # Returns
+///
+/// Upon successful completion, empty is returned. Upon failure, an error is returned instead.
+///
+pub fn sigqueue(target: ProcessIdentifier, signum: i32, value: sigval) -> Result<(), Error> {
+    let caller: ProcessIdentifier = ::sys::kcall::pm::getpid()?;
+    let mut request: MaybeUninit<Message> =
+        message::sigqueue_request(caller, target, signum, value)?;
+    // SAFETY: the header of the request holds valid values: only the value in its payload may hold
+    // uninitialized bytes.
+    let token: RequestToken = unsafe { super::rpc::send_request_uninit(&mut request) }?;
+    outcome(&token)
+}
 
+/// Sends a kill request to the process manager daemon and waits for its outcome.
+fn post(mut message: Message) -> Result<(), Error> {
+    let token: RequestToken = super::rpc::send_request(&mut message)?;
+    outcome(&token)
+}
+
+/// Waits for the response of the process manager daemon to the kill request of `token`, and returns
+/// its outcome.
+fn outcome(token: &RequestToken) -> Result<(), Error> {
     // Wait response from the process manager daemon.
-    let message: Message = super::rpc::recv_response(&token)?;
+    let message: Message = super::rpc::recv_response(token)?;
 
     // Parse response.
     match message.message_type {

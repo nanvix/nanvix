@@ -45,6 +45,9 @@ extern "C" {
 #ifndef _POSIX_ASYNCHRONOUS_IO
 #define _POSIX_ASYNCHRONOUS_IO 200809L
 #endif
+#ifndef _POSIX_REALTIME_SIGNALS
+#define _POSIX_REALTIME_SIGNALS 200809L
+#endif
 
 #define STDIN_FILENO 0 /**< File descriptor of standard input. */
 #define STDOUT_FILENO 1 /**< File descriptor of standard output. */
@@ -76,8 +79,10 @@ extern "C" {
 #define _SC_MQ_OPEN_MAX 13 /**< Maximum number of open message queue descriptors per process. */
 #define _SC_MQ_PRIO_MAX 14 /**< Number of message priorities. */
 #define _SC_RTSIG_MAX 15 /**< Number of realtime signals. */
+#define _SC_SIGQUEUE_MAX 18 /**< Maximum number of queued signals per receiving process. */
 #define _SC_TIMER_MAX 19 /**< Maximum number of timers per process. */
 #define _SC_ASYNCHRONOUS_IO 21 /**< Asynchronous input and output option. */
+#define _SC_REALTIME_SIGNALS 29 /**< Realtime signals option. */
 #define _SC_TIMERS 33 /**< Timers option. */
 #define _SC_AIO_LISTIO_MAX 34 /**< Maximum number of asynchronous I/O operations per list. */
 #define _SC_AIO_MAX 35 /**< Maximum number of asynchronous I/O operations in progress per process. */

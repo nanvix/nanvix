@@ -257,6 +257,8 @@ unsafe fn sigtimedwait_impl(
                 si_code: SI_USER,
                 si_errno: 0,
                 si_value: sigval { sival_int: 0 },
+                si_pid: 0,
+                si_uid: 0,
             })
         };
     }

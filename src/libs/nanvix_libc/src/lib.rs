@@ -440,6 +440,8 @@ pub unsafe extern "C" fn __nanvix_sigtimedwait(
                         si_value: libc_signal::signal::sigval {
                             sival_ptr: ::core::ptr::with_exposed_provenance_mut(value),
                         },
+                        si_pid: raw.pid,
+                        si_uid: raw.uid,
                     })
                 };
             }

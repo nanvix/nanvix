@@ -82,6 +82,7 @@ ALL_POSIX_TESTS := \
 	test-c-signal-rpc \
 	test-c-signal-socket \
 	test-c-sigmask \
+	test-c-sigqueue \
 	test-c-sigwait \
 	test-c-stdio \
 	test-c-syslog \
