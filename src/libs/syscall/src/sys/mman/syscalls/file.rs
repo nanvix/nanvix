@@ -38,7 +38,10 @@ use crate::{
         segments::Segment,
         syscalls::{
             lock_segments,
-            mmap::mmap,
+            mmap::{
+                mmap,
+                mmap_object,
+            },
             mprotect::mprotect,
             munmap::munmap,
             LockedSegments,
@@ -51,10 +54,16 @@ use ::alloc::{
     collections::BTreeMap,
     sync::Arc,
 };
-use ::arch::mem::PAGE_ALIGNMENT;
+use ::arch::mem::{
+    PAGE_ALIGNMENT,
+    PAGE_SIZE,
+};
 use ::config::{
     fds::MAX_OPEN_FDS,
-    memory_layout::USER_MMAP_END_RAW,
+    memory_layout::{
+        USER_MMAP_END_RAW,
+        USER_MMAP_SIZE,
+    },
 };
 use ::core::{
     ops::Range,
@@ -76,6 +85,7 @@ use ::sys::{
     },
     mm::{
         Address,
+        MemoryObjectIdentifier,
         VirtualAddress,
     },
 };
@@ -92,6 +102,7 @@ use ::sysapi::{
     sys_stat,
     sys_types::{
         c_size_t,
+        mode_t,
         off_t,
     },
     unistd::STDERR_FILENO,
@@ -175,11 +186,16 @@ impl Drop for SharedFile {
 ///
 /// # Description
 ///
-/// Maps a regular file. The mapping covers the bytes of the file from `offset`, in as many whole
-/// pages as `length` spans. Its pages hold the bytes that the file has when this function runs, and
-/// zeros past the end of the file, and later changes of the file are not visible in them. Writes to
-/// a private mapping never reach the file. The bytes of a shared mapping that the process changes
-/// are written back to the file (see [`write_back()`]).
+/// Maps a regular file or a shared-memory object. The mapping covers the bytes of the file from
+/// `offset`, in as many whole pages as `length` spans.
+///
+/// The pages of the mapping of a regular file hold the bytes that the file has when this function
+/// runs, and zeros past the end of the file, and later changes of the file are not visible in them.
+/// Writes to a private mapping never reach the file. The bytes of a shared mapping that the process
+/// changes are written back to the file (see [`write_back()`]).
+///
+/// The mapping of a shared-memory object maps its memory (see [`map_object()`]): a shared mapping
+/// sees the changes of the object at once, and a private one sees them until it writes the page.
 ///
 /// # Parameters
 ///
@@ -204,11 +220,14 @@ impl Drop for SharedFile {
 /// - [`ErrorCode::BadFile`]: `fd` is not an open descriptor, or the mapping is shared, `fd` is
 ///   open for writing, and the duplicate of `fd` that the mapping writes back through cannot be
 ///   resolved.
-/// - [`ErrorCode::NoSuchDevice`]: `fd` does not refer to a regular file, or the file ended before
-///   the size that `fstat()` reported for it, as when it shrank while it was read.
+/// - [`ErrorCode::NoSuchDevice`]: `fd` refers to neither a regular file nor a shared-memory object,
+///   or the file ended before the size that `fstat()` reported for it, as when it shrank while it
+///   was read.
 /// - [`ErrorCode::PermissionDenied`]: `fd` is not open for reading, or the mapping is shared and
 ///   writable, and `fd` is not open for writing.
-/// - Any error of `mmap()`, `pread()`, `mprotect()`, or `fcntl(F_DUPFD_CLOEXEC)`.
+/// - Any error of `mmap()`, `pread()`, `mprotect()`, or `fcntl(F_DUPFD_CLOEXEC)`, and for a
+///   shared-memory object, any error of [`map_object()`], such as
+///   [`ErrorCode::NoSuchDeviceOrAddress`] for a mapping past its last page.
 ///
 pub fn mmap_file(
     length: usize,
@@ -230,9 +249,14 @@ pub fn mmap_file(
         ::syslog::warn!("mmap_file(): {} (length={length}, offset={offset})", error.reason);
         return Err(error);
     }
+    let mut status: sys_stat::stat = sys_stat::stat::default();
+    crate::sys::stat::fstat(fd, &mut status)?;
+    if sys_stat::file_type::S_TYPEISSHM(status.st_mode) {
+        return map_object(aligned_length, prot, shared, fd, offset);
+    }
     // A shared mapping that may be written writes back through a duplicate of the descriptor, which
     // is closed if a step fails, as the last reference to it is then dropped.
-    let file: Option<Arc<SharedFile>> = match check_file(fd, shared, prot)? {
+    let file: Option<Arc<SharedFile>> = match check_file(fd, status.st_mode, shared, prot)? {
         true => Some(share_file(fd)?),
         false => None,
     };
@@ -267,6 +291,59 @@ pub fn mmap_file(
     }
 
     Ok(base)
+}
+
+///
+/// # Description
+///
+/// Maps a shared-memory object. The mapping asks `vfsd` for the memory object of `fd` and for the
+/// right to map it, and maps the memory object: a shared mapping shares its pages with every process
+/// that maps them, and a private one copies them on write.
+///
+/// # Errors
+///
+/// - [`ErrorCode::PermissionDenied`]: The mapping is shared and writable, and `fd` is not open for
+///   writing.
+/// - [`ErrorCode::NoSuchDeviceOrAddress`]: The mapping extends past the last page of the object.
+/// - [`ErrorCode::BadFile`]: Another thread closed `fd` meanwhile.
+/// - Any error of the request to `vfsd`, or of [`mmap_object()`].
+///
+fn map_object(
+    length: usize,
+    prot: MemoryMapProtectionFlags,
+    shared: bool,
+    fd: RawFileDescriptor,
+    offset: off_t,
+) -> Result<VirtualAddress, Error> {
+    let (object, writable): (MemoryObjectIdentifier, bool) = crate::shm::map_request(fd)?;
+    if shared && !writable && (c_int::from(prot) & PROT_WRITE) != 0 {
+        let reason: &str = "descriptor is not open for writing";
+        ::syslog::warn!("map_object(): {reason} (fd={fd}, prot={prot:?})");
+        return Err(Error::new(ErrorCode::PermissionDenied, reason));
+    }
+    // The offset is a multiple of the page size that is not negative (see `check_range()`). No
+    // object is larger than the region where processes map memory, so a mapping from an offset no
+    // lower than the size of the region, such as one that takes no `usize`, starts past the last
+    // page of its object.
+    let first: usize = usize::try_from(offset)
+        .ok()
+        .filter(|offset| *offset < USER_MMAP_SIZE)
+        .ok_or_else(|| {
+            let reason: &str = "mapping starts past the object";
+            ::syslog::warn!("map_object(): {reason} (fd={fd}, offset={offset})");
+            Error::new(ErrorCode::NoSuchDeviceOrAddress, reason)
+        })?
+        / PAGE_SIZE;
+    // The memory object is gone only if another thread closed the last descriptor of the object,
+    // which was unlinked, after `vfsd` answered.
+    mmap_object(length, prot, shared, object, first, writable).map_err(|error| {
+        if error.code != ErrorCode::NoSuchEntry {
+            return error;
+        }
+        let reason: &str = "descriptor was closed";
+        ::syslog::warn!("map_object(): {reason} (fd={fd}, object={object:?})");
+        Error::new(ErrorCode::BadFile, reason)
+    })
 }
 
 ///
@@ -441,20 +518,19 @@ pub(super) fn overlapping(
 ///
 /// # Description
 ///
-/// Checks that a descriptor refers to a regular file, and that it gives the access that a mapping
-/// needs. Returns whether the mapping is shared and the descriptor is open for writing, so that the
-/// mapping may be written, and written back.
+/// Checks that a descriptor, whose file has the mode `mode`, refers to a regular file, and that it
+/// gives the access that a mapping needs. Returns whether the mapping is shared and the descriptor
+/// is open for writing, so that the mapping may be written, and written back.
 ///
 fn check_file(
     fd: RawFileDescriptor,
+    mode: mode_t,
     shared: bool,
     prot: MemoryMapProtectionFlags,
 ) -> Result<bool, Error> {
     // The type of the file is checked first, as `fcntl()` rejects some descriptors, such as those
     // of sockets, that `fstat()` reports.
-    let mut status: sys_stat::stat = sys_stat::stat::default();
-    crate::sys::stat::fstat(fd, &mut status)?;
-    check_file_type(status.st_mode)
+    check_file_type(mode)
         .and_then(|()| crate::fcntl::fcntl(fd, F_GETFL, None))
         .and_then(|status_flags| {
             check_access(status_flags)?;
