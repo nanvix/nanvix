@@ -32,6 +32,7 @@ pub use pid::ProcessIdentifier;
 pub use signal::{
     SigAction,
     SigInfo,
+    SigQueueRequest,
     SigSet,
     SA_NODEFER,
     SA_RESETHAND,
@@ -74,6 +75,8 @@ pub use signal::{
     SIG_MAX,
     SIG_SETMASK,
     SIG_UNBLOCK,
+    SI_ASYNCIO,
+    SI_MESGQ,
     SI_QUEUE,
     SI_USER,
 };

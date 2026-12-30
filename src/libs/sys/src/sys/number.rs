@@ -175,6 +175,8 @@ pub enum KcallNumber {
     MemoryObjectMap = KcallNumber::NR_MEMORY_OBJECT_MAP_SYSCALL,
     /// Destroys a memory object that the calling process owns.
     MemoryObjectDestroy = KcallNumber::NR_MEMORY_OBJECT_DESTROY_SYSCALL,
+    /// Posts a signal with information to a process.
+    Sigqueue = KcallNumber::NR_SIGQUEUE_SYSCALL,
     /// Invalid kernel call.
     Invalid = KcallNumber::NR_INVALID_SYSCALL,
 }
@@ -252,6 +254,7 @@ impl KcallNumber {
     const NR_MEMORY_OBJECT_GRANT_SYSCALL: u32 = 68;
     const NR_MEMORY_OBJECT_MAP_SYSCALL: u32 = 69;
     const NR_MEMORY_OBJECT_DESTROY_SYSCALL: u32 = 70;
+    const NR_SIGQUEUE_SYSCALL: u32 = 71;
     const NR_INVALID_SYSCALL: u32 = u32::MAX;
 }
 
@@ -330,6 +333,7 @@ impl From<u32> for KcallNumber {
             Self::NR_MEMORY_OBJECT_GRANT_SYSCALL => KcallNumber::MemoryObjectGrant,
             Self::NR_MEMORY_OBJECT_MAP_SYSCALL => KcallNumber::MemoryObjectMap,
             Self::NR_MEMORY_OBJECT_DESTROY_SYSCALL => KcallNumber::MemoryObjectDestroy,
+            Self::NR_SIGQUEUE_SYSCALL => KcallNumber::Sigqueue,
             _ => KcallNumber::Invalid,
         }
     }
@@ -410,6 +414,7 @@ impl From<KcallNumber> for u32 {
             KcallNumber::MemoryObjectGrant => KcallNumber::NR_MEMORY_OBJECT_GRANT_SYSCALL,
             KcallNumber::MemoryObjectMap => KcallNumber::NR_MEMORY_OBJECT_MAP_SYSCALL,
             KcallNumber::MemoryObjectDestroy => KcallNumber::NR_MEMORY_OBJECT_DESTROY_SYSCALL,
+            KcallNumber::Sigqueue => KcallNumber::NR_SIGQUEUE_SYSCALL,
             KcallNumber::Invalid => KcallNumber::NR_INVALID_SYSCALL,
         }
     }

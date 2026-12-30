@@ -51,8 +51,8 @@ impl ProcessManager {
     ///
     /// Takes the lowest-numbered pending signal of a set for a thread, whether it is pending against
     /// the thread or against its process, and whether or not the thread blocks it. The instance
-    /// pending against the thread is taken first, as for a delivery. An instance pending against the
-    /// process reports its origin, value and sender (see
+    /// pending against the thread is taken first, as for a delivery, which a thread of the process
+    /// sent. An instance pending against the process reports its origin, value and sender (see
     /// [`crate::pm::process::state::signal::SignalControl::take_pending`]). The thread may have been
     /// woken up for another signal, which then goes to another thread.
     ///
@@ -97,7 +97,7 @@ impl ProcessManager {
             if let Some(mut thread) = process.find_thread_mut(tid) {
                 thread.thread_state_mut().clear_pending(signum);
             }
-            user_signal_info(signum, None)
+            user_signal_info(signum, Some(pid))
         } else {
             process.state_mut().signals_mut().take_pending(signum)
         };
@@ -135,7 +135,7 @@ impl ProcessManager {
     /// for a caught signal, to a thread that does not block it, as on Linux. A default action is
     /// taken once the running thread returns to user space (see
     /// [`ProcessManager::deliver_pending_default_signal`]).
-    fn retarget_pending_signals(&mut self, pid: ProcessIdentifier) -> Result<(), Error> {
+    pub(super) fn retarget_pending_signals(&mut self, pid: ProcessIdentifier) -> Result<(), Error> {
         let mut pending: SigSet =
             self.find_process_mut(pid)?.state_mut().signals().pending() & !UNBLOCKABLE;
         while pending != 0 {

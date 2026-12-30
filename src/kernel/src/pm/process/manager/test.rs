@@ -122,6 +122,7 @@ use ::sys::{
         MutexAddress,
         ProcessIdentifier,
         SigInfo,
+        SigQueueRequest,
         SigSet,
         ThreadCreateArgs,
         ThreadIdentifier,
@@ -133,7 +134,9 @@ use ::sys::{
         SIGEV_SIGNAL,
         SIGEV_THREAD,
         SIGKILL,
+        SIGQUEUE_MAX,
         SIGQUIT,
+        SIGRTMIN,
         SIGSTOP,
         SIGTERM,
         SIGTSTP,
@@ -143,6 +146,7 @@ use ::sys::{
         SIGWINCH,
         SIG_BLOCK,
         SIG_UNBLOCK,
+        SI_QUEUE,
         SI_TIMER,
         SI_USER,
     },
@@ -3003,7 +3007,13 @@ fn test_awaited_signals_are_taken_lowest_first() -> bool {
         .into_iter()
         .enumerate()
     {
-        let expected: Option<SigInfo> = (signum != 0).then(|| signal_info(signum, SI_USER, 0));
+        // The instance pending against the thread, which a thread of the process sent, reports the
+        // process as its sender, while those posted without information report none.
+        let sender: i32 = if step == 0 { i32::from(pid) } else { 0 };
+        let expected: Option<SigInfo> = (signum != 0).then(|| SigInfo {
+            pid: sender,
+            ..signal_info(signum, SI_USER, 0)
+        });
         let taken: Result<Option<SigInfo>, Error> = manager.take_awaited_signal(pid, tid, set);
         if !matches!(&taken, Ok(info) if *info == expected) {
             error!("unexpected signal taken (step={step}, taken={taken:?}, expected={expected:?})");
@@ -3332,6 +3342,128 @@ fn test_timer_signal_wakes_waiter() -> bool {
             error!("a timer signal did not wake its waiter ({location:?}, delete={delete})");
             return false;
         }
+    }
+    true
+}
+
+/// Verifies that a process that signals itself with `kill()` is reported as the sender of the
+/// signal.
+fn test_kill_reports_sender() -> bool {
+    let Some(mut manager) = new_user_process_manager() else {
+        return false;
+    };
+    let pid: ProcessIdentifier = manager.get_pid();
+    let tid: ThreadIdentifier = manager.get_tid();
+    let set: SigSet = signal_bit(SIGUSR1);
+    manager
+        .get_running_mut()
+        .running_mut()
+        .thread_state_mut()
+        .set_blocked(set);
+    let expected: SigInfo = SigInfo {
+        pid: i32::from(pid),
+        ..signal_info(SIGUSR1, SI_USER, 0)
+    };
+    if !matches!(manager.kill(pid, pid, SIGUSR1), Ok(KillOutcome::Done))
+        || !matches!(manager.take_awaited_signal(pid, tid, set), Ok(Some(info)) if info == expected)
+    {
+        error!("a signal that a process sent itself did not report its sender");
+        return false;
+    }
+    true
+}
+
+/// Builds a request of `sigqueue()` of `SIGRTMIN` that `sender` sends to `target`.
+fn sigqueue_request(
+    target: ProcessIdentifier,
+    sender: ProcessIdentifier,
+    code: i32,
+    value: usize,
+) -> SigQueueRequest {
+    SigQueueRequest {
+        target,
+        sender,
+        signo: SIGRTMIN as u32,
+        code,
+        value,
+    }
+}
+
+/// Verifies that the instances of a realtime signal that a process queues to itself with
+/// `sigqueue()` report their origin, values and sender in turn. Queuing a signal on behalf of
+/// another sender requires a capability that a user process lacks, and an invalid origin is
+/// refused. A full queue refuses the instances that `sigqueue()` sends, but not a relayed `kill()`.
+fn test_sigqueue_reports_values() -> bool {
+    let Some(mut manager) = new_user_process_manager() else {
+        return false;
+    };
+    let pid: ProcessIdentifier = manager.get_pid();
+    let tid: ThreadIdentifier = manager.get_tid();
+    let set: SigSet = signal_bit(SIGRTMIN);
+    manager
+        .get_running_mut()
+        .running_mut()
+        .thread_state_mut()
+        .set_blocked(set);
+    for value in [1, 2] {
+        let request: SigQueueRequest = sigqueue_request(pid, pid, SI_QUEUE, value);
+        if !matches!(manager.sigqueue(pid, &request), Ok(KillOutcome::Done)) {
+            error!("failed to queue a signal (value={value})");
+            return false;
+        }
+    }
+    for value in [1, 2] {
+        let expected: SigInfo = SigInfo {
+            pid: i32::from(pid),
+            ..signal_info(SIGRTMIN, SI_QUEUE, value)
+        };
+        let taken: Result<Option<SigInfo>, Error> = manager.take_awaited_signal(pid, tid, set);
+        if !matches!(&taken, Ok(Some(info)) if *info == expected) {
+            error!("unexpected signal taken (taken={taken:?}, expected={expected:?})");
+            return false;
+        }
+    }
+
+    let other: ProcessIdentifier = ProcessIdentifier::from(i32::from(pid) + 1);
+    let forged: Result<KillOutcome, Error> =
+        manager.sigqueue(pid, &sigqueue_request(pid, other, SI_QUEUE, 0));
+    let invalid: Result<KillOutcome, Error> =
+        manager.sigqueue(pid, &sigqueue_request(pid, pid, SI_TIMER, 0));
+    if !matches!(forged, Err(error) if error.code == ErrorCode::PermissionDenied)
+        || !matches!(invalid, Err(error) if error.code == ErrorCode::InvalidArgument)
+    {
+        error!("a forged sender or an invalid origin was accepted");
+        return false;
+    }
+
+    for value in 0..SIGQUEUE_MAX {
+        if manager
+            .sigqueue(pid, &sigqueue_request(pid, pid, SI_QUEUE, value))
+            .is_err()
+        {
+            error!("the queue refused an instance (value={value})");
+            return false;
+        }
+    }
+    let full: Result<KillOutcome, Error> =
+        manager.sigqueue(pid, &sigqueue_request(pid, pid, SI_QUEUE, 0));
+    // A signal that the process does not block, and whose default action terminates it, must not
+    // terminate the process instead of failing.
+    let fatal: Result<KillOutcome, Error> = manager.sigqueue(
+        pid,
+        &SigQueueRequest {
+            signo: SIGRTMIN as u32 + 1,
+            ..sigqueue_request(pid, pid, SI_QUEUE, 0)
+        },
+    );
+    let relayed: Result<KillOutcome, Error> =
+        manager.sigqueue(pid, &sigqueue_request(pid, pid, SI_USER, 0));
+    if !matches!(full, Err(error) if error.code == ErrorCode::TryAgain)
+        || !matches!(fatal, Err(error) if error.code == ErrorCode::TryAgain)
+        || !matches!(relayed, Ok(KillOutcome::Done))
+    {
+        error!("a full queue did not refuse sigqueue() alone");
+        return false;
     }
     true
 }
@@ -4881,6 +5013,8 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_left_signal_is_retargeted);
     passed &= run_test!(test_blocked_ignored_signals_stay_pending);
     passed &= run_test!(test_timer_signal_wakes_waiter);
+    passed &= run_test!(test_kill_reports_sender);
+    passed &= run_test!(test_sigqueue_reports_values);
     passed &= run_test!(test_cpu_time_timers_expire_on_cpu_time);
     passed &= run_test!(test_rendezvous_mask_reconciles_pending_defaults);
     passed &= super::signal::test();

@@ -90,6 +90,7 @@ use crate::{
             },
             signal::{
                 default_action,
+                user_signal_info,
                 DefaultAction,
                 SignalControl,
                 SignalDisposition,
@@ -120,7 +121,6 @@ use ::sys::{
         SA_RESTART,
         SA_SIGINFO,
         SIG_MAX,
-        SI_TIMER,
     },
     time::SystemTime,
     ExitStatus,
@@ -439,8 +439,8 @@ impl ProcessManager {
             return Err(Error::new(ErrorCode::NoSuchProcess, reason));
         };
         // The kernel, which posts the signal, is never the initial process, so the outcome never
-        // asks the caller to terminate itself.
-        self.post_signal(ProcessIdentifier::KERNEL, pid, None, signum)
+        // asks the caller to terminate itself. A signal of the host has no sender in the guest.
+        self.post_signal(ProcessIdentifier::KERNEL, pid, None, signum, None, false)
             .map(|_| ())
     }
 
@@ -829,19 +829,17 @@ impl ProcessManager {
             prepare_kcall_restart(&mut cpu, restart.number, restart.args);
         }
 
-        // One delivery consumes one pending instance: the thread-directed one first, else the
-        // process-directed one, which reports the value of the POSIX timer whose notification it is.
-        // An instance pending in both sets runs the handler again on a later delivery.
+        // One delivery consumes one pending instance: the thread-directed one first, which a thread
+        // of the process sent, else the process-directed one, which reports its origin, value and
+        // sender. An instance pending in both sets runs the handler again on a later delivery.
         let thread_directed: bool = (thread_pending & (1u64 << (signum - 1))) != 0;
-        let timer_value: Option<usize> = if thread_directed {
-            None
+        let origin: SigInfo = if thread_directed {
+            user_signal_info(signum, Some(pid))
         } else {
-            let info: SigInfo = self
-                .get_running_mut()
+            self.get_running_mut()
                 .state_mut()
                 .signals_mut()
-                .take_pending(signum);
-            (info.code == SI_TIMER).then_some(info.value as usize)
+                .take_pending(signum)
         };
 
         // Build the signal frame on the interrupted thread's user stack.
@@ -854,7 +852,7 @@ impl ProcessManager {
             signum,
             sa_flags,
             restorer,
-            timer_value,
+            Some(&origin),
             restart,
         ) {
             Some(frame) => frame,
@@ -886,6 +884,7 @@ impl ProcessManager {
         if (sa_flags & SA_RESETHAND) != 0 && default_action(signum) == DefaultAction::Ignore {
             ProcessRefMut::Running(self.get_running_mut()).discard_pending(signum);
         }
+        self.retarget_after_delivery(pid);
 
         // Redirect the interrupted thread into its handler. The signal number is placed in the
         // handler's first argument register and, for `SA_SIGINFO` handlers, `info_ptr`/`ctx_ptr` in
@@ -894,6 +893,15 @@ impl ProcessManager {
         ctx.redirect(entry, frame_top, signum, info_ptr, ctx_ptr);
 
         SignalDeliveryOutcome::Delivered
+    }
+
+    /// Hands the signals pending against a process to other threads once the mask of a handler that
+    /// the running thread runs blocks them, such as the further instances of its signal, which the
+    /// thread would otherwise keep until the handler returns, as Linux does.
+    fn retarget_after_delivery(&mut self, pid: ProcessIdentifier) {
+        if let Err(error) = self.retarget_pending_signals(pid) {
+            error!("failed to retarget pending signals (pid={pid:?}, error={error:?})");
+        }
     }
 
     ///
@@ -1017,6 +1025,7 @@ impl ProcessManager {
         if (sa_flags & SA_RESETHAND) != 0 && default_action(signum) == DefaultAction::Ignore {
             ProcessRefMut::Running(self.get_running_mut()).discard_pending(signum);
         }
+        self.retarget_after_delivery(pid);
 
         SyncSignalOutcome::Delivered {
             entry,
@@ -1050,8 +1059,8 @@ impl ProcessManager {
     /// - `sa_flags`: The handler flags (consulted for `SA_SIGINFO`).
     /// - `restorer`: Address of the user-space restorer trampoline used as the handler's return
     ///   address.
-    /// - `timer_value`: Value of the POSIX timer that posted the signal, or [`None`] if no timer
-    ///   posted it.
+    /// - `origin`: Information about where the signal comes from, or [`None`] for a synchronous
+    ///   signal, which reports none.
     /// - `restart`: The interrupted call that `cpu` restarts once it resumes, or [`None`] if this
     ///   delivery restarts none, in which case the frame records the restart that `sigreturn()`
     ///   armed, if any.
@@ -1076,7 +1085,7 @@ impl ProcessManager {
         signum: usize,
         sa_flags: i32,
         restorer: usize,
-        timer_value: Option<usize>,
+        origin: Option<&SigInfo>,
         restart: Option<KcallRestart>,
     ) -> Option<(usize, usize, usize)> {
         let user_sp: usize = cpu.sp as usize;
@@ -1108,8 +1117,8 @@ impl ProcessManager {
             .unwrap_or(blocked);
         let has_siginfo: bool = (sa_flags & SA_SIGINFO) != 0;
         let mut frame: SigFrame = build_frame(cpu, restore_mask, fpu, signum, has_siginfo);
-        if let Some(value) = timer_value {
-            sigframe::set_timer_origin(&mut frame, value);
+        if let Some(origin) = origin {
+            sigframe::set_origin(&mut frame, origin);
         }
         // The frame records the restart that its context performs once it resumes, so that the
         // restart keeps its deadline: the call that this delivery restarts, or else the restart

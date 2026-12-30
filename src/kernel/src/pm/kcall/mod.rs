@@ -60,6 +60,7 @@ pub use join_thread::join_thread;
 pub use kill::{
     kill,
     kill_thread,
+    sigqueue,
 };
 pub use lock_mutex::lock_mutex;
 pub use mcopy::mcopy;

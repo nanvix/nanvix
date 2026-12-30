@@ -534,9 +534,6 @@ impl SignalControl {
     /// - [`ErrorCode::InvalidArgument`] if the signal number is out of range.
     /// - [`ErrorCode::TryAgain`] if an instance of a realtime signal that must be queued cannot be.
     ///
-    // Exercised by the in-kernel unit tests until the posting paths that carry information
-    // (`kill()` and the `sigqueue()` kernel call) use it.
-    #[allow(dead_code)]
     pub fn post_info(&mut self, info: SigInfo, must_queue: bool) -> Result<(), Error> {
         let signum: usize = info.signo as usize;
         if signum == 0 || signum > SIG_MAX {
