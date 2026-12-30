@@ -17,6 +17,7 @@ mod host_fs_handle;
 mod null_handle;
 mod pipe_closure;
 mod process_exit_reclaim;
+mod shared_memory_handle;
 mod socket_handle;
 mod terminal_handle;
 mod tty_error;
@@ -38,6 +39,7 @@ pub use self::{
     null_handle::NullHandle,
     pipe_closure::PipeClosure,
     process_exit_reclaim::ProcessExitReclaim,
+    shared_memory_handle::SharedMemoryHandle,
     socket_handle::SocketHandle,
     terminal_handle::{
         TerminalDevice,

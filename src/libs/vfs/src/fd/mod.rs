@@ -72,6 +72,7 @@ use crate::{
         ROOT_CONSOLE_SEEDED,
     },
     record_lock,
+    shm::SharedMemoryStatus,
     state::VfsState,
 };
 use ::alloc::{
@@ -233,6 +234,7 @@ pub use crate::{
         NullHandle,
         PipeClosure,
         ProcessExitReclaim,
+        SharedMemoryHandle,
         SocketHandle,
         TerminalDevice,
         TerminalHandle,
@@ -296,14 +298,34 @@ fn alloc_named_fd_with_flags(
     fd_flags: FdFlags,
     status_flags: c_int,
 ) -> Result<c_int, Fat32Error> {
+    let entry = || Ok(VfsEntry::new(handle, file, status_flags));
+    alloc_fd_for(Fat32Error::TooManyOpenFiles, entry, fd_flags)
+}
+
+/// Allocates the lowest free descriptor of the current process, as [`alloc_fd_with_flags()`] does,
+/// for the open file description that `make` returns. `make` runs with the registry locked, which
+/// it must not take, and only once a descriptor is free, so that it may do what only an allocation
+/// that succeeds may do: if it fails, no descriptor is allocated.
+///
+/// # Errors
+///
+/// - `full`: The process has no free descriptor. `make` does not run then.
+/// - Any error of `make`.
+pub(crate) fn alloc_fd_for<E>(
+    full: E,
+    make: impl FnOnce() -> Result<VfsEntry, E>,
+    fd_flags: FdFlags,
+) -> Result<c_int, E> {
     let mut procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
         PROCESSES.lock();
     let state: &mut ProcessState = procs.entry(current_pid()).or_insert_with(ProcessState::new);
     // Lowest free descriptor below the soft limit on open files.
-    let fd: c_int = (0..state.descriptor_bound())
-        .find(|candidate| !state.slots.contains_key(candidate))
-        .ok_or(Fat32Error::TooManyOpenFiles)?;
-    let file: OpenFile = Arc::new(Mutex::new(VfsEntry::new(handle, file, status_flags)));
+    let Some(fd) =
+        (0..state.descriptor_bound()).find(|candidate| !state.slots.contains_key(candidate))
+    else {
+        return Err(full);
+    };
+    let file: OpenFile = Arc::new(Mutex::new(make()?));
     state.slots.insert(fd, Slot::with_fd_flags(file, fd_flags));
     // Allocating a descriptor graduates a lazily-inserted placeholder into an active state: a
     // process holding a real descriptor must never be overwritten by a later fork-clone.
@@ -1161,7 +1183,8 @@ pub fn vfs_resolve(fd: c_int) -> Option<(VfsRoute, c_int)> {
         | VfsFileHandle::Directory(_)
         | VfsFileHandle::HostFs(_)
         | VfsFileHandle::Null(_)
-        | VfsFileHandle::Pipe(_) => (VfsRoute::Vfs, fd),
+        | VfsFileHandle::Pipe(_)
+        | VfsFileHandle::SharedMemory(_) => (VfsRoute::Vfs, fd),
     };
     Some(resolution)
 }
@@ -1179,7 +1202,8 @@ pub fn vfs_poll(fd: c_int, events: c_short) -> Result<c_short, Fat32Error> {
             VfsFileHandle::Fat32(_)
             | VfsFileHandle::Fat32ReadOnly(_)
             | VfsFileHandle::DirectRead(_)
-            | VfsFileHandle::HostFs(_) => return Ok(events & (READ_EVENTS | WRITE_EVENTS)),
+            | VfsFileHandle::HostFs(_)
+            | VfsFileHandle::SharedMemory(_) => return Ok(events & (READ_EVENTS | WRITE_EVENTS)),
             VfsFileHandle::Null(handle) => return Ok(handle.poll(events)),
             VfsFileHandle::Terminal(handle) => {
                 let mut ready: c_short = 0;
@@ -1250,11 +1274,14 @@ pub(crate) fn description_access(entry: &VfsEntry) -> (bool, bool) {
         | VfsFileHandle::DirectRead(_)
         | VfsFileHandle::Directory(_)
         | VfsFileHandle::HostFs(_)
-        | VfsFileHandle::Null(_) => match entry.status_flags & file_access_mode::O_ACCMODE {
-            file_access_mode::O_EXEC => (false, false),
-            file_access_mode::O_WRONLY => (false, true),
-            file_access_mode::O_RDWR => (true, true),
-            _ => (true, false),
+        | VfsFileHandle::Null(_)
+        | VfsFileHandle::SharedMemory(_) => {
+            match entry.status_flags & file_access_mode::O_ACCMODE {
+                file_access_mode::O_EXEC => (false, false),
+                file_access_mode::O_WRONLY => (false, true),
+                file_access_mode::O_RDWR => (true, true),
+                _ => (true, false),
+            }
         },
     }
 }
@@ -1932,6 +1959,38 @@ fn populate_socket_stat_fields(buf: &mut ::sysapi::sys_stat::stat, socket_id: u6
     };
 }
 
+/// Populates stat fields for a shared-memory descriptor.
+///
+/// A shared-memory object reports `S_IFSHM` with its permission bits, so that `S_TYPEISSHM()`
+/// recognizes it, its size, and one link while its name is linked. `st_ino` carries the identifier
+/// of the object, which no other object has had, and `st_dev` a synthetic shmfs device, so distinct
+/// objects report distinct `(st_dev, st_ino)` pairs. Its times are those of its creation, and of the
+/// last changes of its size and of its status.
+fn populate_shared_memory_stat_fields(
+    buf: &mut ::sysapi::sys_stat::stat,
+    status: &SharedMemoryStatus,
+) {
+    buf.st_size = status.size as off_t;
+    buf.st_nlink = if status.linked { 1 } else { 0 };
+    buf.st_dev = FilesystemDeviceId::ShmFs.into();
+    buf.st_ino = status.id;
+    buf.st_mode = file_type::S_IFSHM | status.mode;
+    buf.st_blksize = STAT_BLOCK_SIZE;
+    buf.st_blocks = status.size.div_ceil(STAT_SECTOR_SIZE) as off_t;
+    buf.st_atim = timespec {
+        tv_sec: status.created,
+        tv_nsec: 0,
+    };
+    buf.st_mtim = timespec {
+        tv_sec: status.modified,
+        tv_nsec: 0,
+    };
+    buf.st_ctim = timespec {
+        tv_sec: status.changed,
+        tv_nsec: 0,
+    };
+}
+
 /// Gets file status for a VFS file descriptor.
 pub fn vfs_fstat(fd: c_int, buf: &mut ::sysapi::sys_stat::stat) -> Result<(), Fat32Error> {
     let file: OpenFile = entry_arc(fd)?;
@@ -1997,6 +2056,11 @@ pub fn vfs_fstat(fd: c_int, buf: &mut ::sysapi::sys_stat::stat) -> Result<(), Fa
         VfsFileHandle::Socket(handle) => {
             populate_socket_stat_fields(buf, handle.socket_id(), handle.created());
         },
+        VfsFileHandle::SharedMemory(handle) => {
+            let status: SharedMemoryStatus =
+                crate::shm::status(handle.id()).ok_or(Fat32Error::InvalidFd)?;
+            populate_shared_memory_stat_fields(buf, &status);
+        },
     }
     set_root_ownership(buf);
 
@@ -2037,6 +2101,25 @@ pub fn vfs_close(fd: c_int) -> Result<(), Fat32Error> {
         },
         None => Err(Fat32Error::InvalidFd),
     }
+}
+
+/// Removes descriptor `fd` of the current process as [`vfs_close()`] does, but without reporting it
+/// to the record-lock table: the process never learned of the descriptor, so it closed none that
+/// would give its record locks up (see [`crate::shm::withdraw()`]).
+pub(crate) fn vfs_discard(fd: c_int) -> Result<(), Fat32Error> {
+    let pid: ProcessIdentifier = current_pid();
+    // The open file description is dropped once the registry lock is released, as in `vfs_close()`.
+    let removed: Option<Slot> = {
+        let mut procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
+            PROCESSES.lock();
+        let state: &mut ProcessState = procs.get_mut(&pid).ok_or(Fat32Error::InvalidFd)?;
+        let removed: Option<Slot> = state.slots.remove(&fd);
+        if removed.is_some() {
+            state.bump_generation();
+        }
+        removed
+    };
+    removed.map(drop).ok_or(Fat32Error::InvalidFd)
 }
 
 /// Duplicates a descriptor into the lowest free slot at or above `min_fd`.
@@ -2424,11 +2507,13 @@ pub fn vfs_ftruncate(fd: c_int, length: off_t) -> Result<(), Fat32Error> {
         },
         VfsFileHandle::Fat32ReadOnly(_) | VfsFileHandle::DirectRead(_) => Err(Fat32Error::ReadOnly),
         VfsFileHandle::Null(_) | VfsFileHandle::Terminal(_) => Err(Fat32Error::InvalidArgument),
+        // vfsd resizes a shared-memory object through its memory object (see `crate::shm`).
         VfsFileHandle::Directory(_)
         | VfsFileHandle::HostFs(_)
         | VfsFileHandle::Pipe(_)
         | VfsFileHandle::Console(_)
-        | VfsFileHandle::Socket(_) => Err(Fat32Error::NotSupported),
+        | VfsFileHandle::Socket(_)
+        | VfsFileHandle::SharedMemory(_) => Err(Fat32Error::NotSupported),
     }
 }
 
@@ -2506,7 +2591,8 @@ pub fn vfs_fallocate(fd: c_int, offset: off_t, len: off_t) -> Result<(), Fat32Er
         | VfsFileHandle::Pipe(_)
         | VfsFileHandle::Console(_)
         | VfsFileHandle::Terminal(_)
-        | VfsFileHandle::Socket(_) => Err(Fat32Error::NotSupported),
+        | VfsFileHandle::Socket(_)
+        | VfsFileHandle::SharedMemory(_) => Err(Fat32Error::NotSupported),
     }
 }
 
@@ -2527,7 +2613,8 @@ pub fn vfs_fsync(fd: c_int) -> Result<(), Fat32Error> {
         | VfsFileHandle::HostFs(_)
         | VfsFileHandle::Pipe(_)
         | VfsFileHandle::Console(_)
-        | VfsFileHandle::Socket(_) => Ok(()),
+        | VfsFileHandle::Socket(_)
+        | VfsFileHandle::SharedMemory(_) => Ok(()),
     }
 }
 
