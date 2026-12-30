@@ -168,6 +168,7 @@ async fn prepare_workload(runtime: &StandaloneRuntime, nanvixd: &FakeNanvixd) {
         initrd_args: Vec::new(),
         _ramfs_image: None,
         stdio: StdioPaths::default(),
+        terminal: false,
     });
     let addr: String = nanvixd
         .listener
@@ -228,7 +229,8 @@ fn new_request_body_keeps_program_and_arguments() {
     let program: &str = r"C:\ProgramData\nanvix\Zoë's rootfs\initrd\app.elf";
     let program_args: &str = r#"--greeting "say \"hi\"" C:\data\in.txt;NAME=Zoë"#;
 
-    let body: String = new_request_body("test", program, program_args, &StdioPaths::default());
+    let body: String =
+        new_request_body("test", program, program_args, &StdioPaths::default(), false);
     let message: serde_json::Value = serde_json::from_str(&body).expect("invalid NEW request");
     assert_eq!(message["tenant_id"], "test", "{body}");
     assert_eq!(message["app_name"], "test", "{body}");
@@ -323,6 +325,7 @@ async fn start_names_stdio_endpoints_in_new_request() {
         initrd_args: Vec::new(),
         _ramfs_image: None,
         stdio: stdio.clone(),
+        terminal: false,
     });
     let addr: String = nanvixd
         .listener
@@ -344,6 +347,37 @@ async fn start_names_stdio_endpoints_in_new_request() {
 
     // start() waits for the guest: its WAIT request gets the exit status of the guest.
     reply_exit_status(nanvixd.accept("WAIT").await, 0).await;
+}
+
+/// The body of a NEW request asks for a terminal for the console of the guest only if containerd
+/// asks for one for the task: the console then behaves as a pipe by default.
+#[test]
+fn new_request_body_asks_for_terminal_on_request() {
+    for terminal in [false, true] {
+        let body: String =
+            new_request_body("test", "/initrd/app.elf", "", &StdioPaths::default(), terminal);
+        let message: serde_json::Value = serde_json::from_str(&body).expect("invalid NEW request");
+        let expected: Option<serde_json::Value> = terminal.then_some(serde_json::Value::Bool(true));
+        assert_eq!(message.get("terminal"), expected.as_ref(), "{body}");
+    }
+}
+
+/// A terminal is a single stream: the standard error of a task with a terminal goes to its standard
+/// output, or nowhere without one, whatever containerd names for the standard error, which it never
+/// reads then, and which the shim does not check.
+#[test]
+fn stdio_paths_route_terminal_stderr_to_stdout() {
+    for (stdout, stderr, terminal, expected) in [
+        ("out", "", true, "out"),
+        ("out", "binary:///usr/bin/logger", true, "out"),
+        ("", "err", true, ""),
+        ("out", "err", false, "err"),
+    ] {
+        let mut config: SandboxConfig = sandbox_with_stdio("in", stdout, stderr);
+        config.terminal = terminal;
+        let paths: StdioPaths = StdioPaths::of(&config).expect("failed to take paths");
+        assert_eq!(paths.stderr, expected, "stdout={stdout:?} stderr={stderr:?} {terminal}");
+    }
 }
 
 /// The WAIT request of `start()` names the User VM, and the KILL request of `kill()` also names the

@@ -142,6 +142,7 @@ impl UserVm {
             stdin: uservm_args.stdio[0].clone(),
             stdout: uservm_args.stdio[1].clone(),
             stderr: uservm_args.stdio[2].clone(),
+            terminal: uservm_args.terminal,
         };
 
         let mut request_headers: HeaderMap = uservm_args.headers();
@@ -978,6 +979,8 @@ pub struct UserVmArgs {
     program_env: Option<String>,
     /// Host endpoints of the standard input, output, and error of the workload, if any.
     stdio: [Option<String>; 3],
+    /// Whether the console of the workload is a terminal, rather than a pipe.
+    terminal: bool,
 }
 
 impl UserVmArgs {
@@ -1030,6 +1033,7 @@ impl UserVmArgs {
             program_args: program_args.map(|value| value.to_string()),
             program_env: program_env.map(|value| value.to_string()),
             stdio: [None, None, None],
+            terminal: false,
         })
     }
 
@@ -1049,6 +1053,24 @@ impl UserVmArgs {
     ///
     pub fn with_stdio(mut self, stdio: [&str; 3]) -> Self {
         self.stdio = stdio.map(|path| Some(path.to_string()));
+        self
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Sets whether the console of the workload is a terminal, rather than a pipe.
+    ///
+    /// # Parameters
+    ///
+    /// - `terminal`: Whether the console of the workload is a terminal.
+    ///
+    /// # Return Value
+    ///
+    /// Returns the argument bundle with the mode of the console.
+    ///
+    pub fn with_terminal(mut self, terminal: bool) -> Self {
+        self.terminal = terminal;
         self
     }
 

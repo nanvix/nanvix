@@ -557,6 +557,68 @@ async fn test_standalone_stdin_closed_before_start() {
     runtime.cleanup().await.unwrap();
 }
 
+// ─── Terminal: as `ctr run -t` asks for ─────────────────────────────────────
+
+/// A task with a terminal (`ctr run -t`) gets one for the console of its guest, which echoes the
+/// input, and its standard error goes to its standard output, whatever containerd names for it.
+#[tokio::test]
+async fn test_standalone_terminal() {
+    let paths = match NanvixPaths::discover() {
+        Some(p) => p,
+        None => {
+            eprintln!("SKIP: Nanvix binaries not found. Set NANVIX_DIR.");
+            return;
+        },
+    };
+    // The guest echoes its input to its standard output, and then reports on its standard error how
+    // many bytes it echoed.
+    let stdio_initrd: PathBuf = paths.nanvixd.with_file_name("test-rust-stdio.initrd");
+    if !stdio_initrd.exists() {
+        eprintln!("SKIP: {} not found.", stdio_initrd.display());
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rootfs = tmp.path().join("rootfs");
+    build_rootfs(&rootfs, &stdio_initrd, false);
+
+    let runtime_config = paths.runtime_config(tmp.path());
+    let runtime = StandaloneRuntime::new("test-terminal".to_string(), runtime_config.clone());
+    let mut sandbox_config = make_sandbox_config("test-terminal", &rootfs, &runtime_config, false);
+    let stdin_file: PathBuf = tmp.path().join("stdin.txt");
+    std::fs::write(&stdin_file, "hello world!\n").expect("failed to write the input of the task");
+    sandbox_config.stdin = stdin_file;
+    let stdout_file: PathBuf = tmp.path().join("stdout.log");
+    sandbox_config.stdout = stdout_file.clone();
+    sandbox_config.terminal = true;
+    // Nothing opens the stderr FIFO that the CRI names for a terminal task: Start needs no reader.
+    #[cfg(unix)]
+    {
+        sandbox_config.stderr = tmp.path().join("stderr");
+        mkfifo(&sandbox_config.stderr);
+    }
+
+    // The runtime is cleaned up before any check, so that a failed one leaves no nanvixd behind.
+    let run = async {
+        runtime
+            .prepare(&sandbox_config, &CancellationToken::new())
+            .await?;
+        runtime.start().await?;
+        tokio::time::timeout(EXIT_TIMEOUT, runtime.wait())
+            .await
+            .map_err(|_| anyhow::anyhow!("the guest did not exit at the end of its input"))
+    };
+    let exited: anyhow::Result<(u32, _)> = run.await;
+    runtime.cleanup().await.unwrap();
+    let (exit_code, _) = exited.expect("the task failed");
+    assert_eq!(exit_code, 0, "the guest did not exit normally");
+
+    let stdout: String = std::fs::read_to_string(&stdout_file).expect("failed to read stdout");
+    // The terminal echoes the line as it comes, before the guest reads it, echoes it to its stdout,
+    // and reports on its stderr how many bytes it echoed.
+    assert_eq!(stdout, "hello world!\r\nhello world!\nechoed 13 bytes\n");
+}
+
 // ─── Full lifecycle: through the shim, as containerd runs it ────────────────
 
 /// containerd runs a task through the shim: it starts the shim, creates and starts the task, which

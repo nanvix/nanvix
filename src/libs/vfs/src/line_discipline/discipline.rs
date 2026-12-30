@@ -35,7 +35,8 @@
 //! ## Raw mode (`ICANON` cleared)
 //!
 //! There is no line editing: every byte becomes readable as soon as it arrives, so a reader is
-//! served immediately. This is the mode used by `readline`, editors, and the REPL.
+//! served immediately. This is the mode used by `readline`, editors, and the REPL, and the one of a
+//! console that is not a terminal, which behaves as a pipe (see [`LineDiscipline::set_pipe_mode`]).
 //!
 //! ## Echo (`ECHO`)
 //!
@@ -156,6 +157,28 @@ impl LineDiscipline {
         if was_canonical && !self.canonical() && !self.pending.is_empty() {
             self.commit_pending_line();
         }
+    }
+
+    /// Makes the console behave as a pipe instead of as a terminal, as the host asks for, whatever
+    /// its stream: no line editing (`ICANON`), no echo (`ECHO`, `ECHOE`, `ECHOK`, `ECHONL`), no
+    /// terminal-generated signals or extended input processing (`ISIG`, `IEXTEN`), no translation
+    /// of carriage returns (`ICRNL`) or flow control (`IXON`), and a read waits for a byte at least
+    /// (`VMIN` = 1, `VTIME` = 0). Every input byte that comes next reaches readers as it is, and
+    /// only the end of the host stream ends the input, though input or an end already queued stays.
+    /// The console stays a terminal, whose attributes a program may still change.
+    pub fn set_pipe_mode(&mut self) {
+        let mut termios: Termios = self.termios;
+        termios.c_iflag &= !(termios::ICRNL | termios::IXON);
+        termios.c_lflag &= !(termios::ICANON
+            | termios::ECHO
+            | termios::ECHOE
+            | termios::ECHOK
+            | termios::ECHONL
+            | termios::ISIG
+            | termios::IEXTEN);
+        termios.c_cc[termios::VMIN] = 1;
+        termios.c_cc[termios::VTIME] = 0;
+        self.set_termios(termios);
     }
 
     /// Returns `true` when canonical-mode line editing is enabled (`ICANON`).

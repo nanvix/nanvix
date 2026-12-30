@@ -100,6 +100,7 @@ fn validate_accepts_expected_exit_code() -> Result<()> {
         expected_error: None,
         exact_output: false,
         snapshot: false,
+        terminal: None,
     };
     config.validate(0)?;
     Ok(())
@@ -132,6 +133,7 @@ fn validate_accepts_absent_expected_exit_code() -> Result<()> {
         expected_error: None,
         exact_output: false,
         snapshot: false,
+        terminal: None,
     };
     config.validate(0)?;
     Ok(())
@@ -232,6 +234,7 @@ fn validate_rejects_both_program_args_and_padding_len() {
         expected_error: None,
         exact_output: false,
         snapshot: false,
+        terminal: None,
     };
     let result = config.validate(0);
     assert!(
@@ -267,6 +270,7 @@ fn config_with_build_modes(build_modes: Vec<String>) -> TestCaseConfig {
         expected_error: None,
         exact_output: false,
         snapshot: false,
+        terminal: None,
     }
 }
 
@@ -628,6 +632,27 @@ fn from_table_parses_snapshot() -> Result<()> {
     let mut config: TestCaseConfig = config_with_signal("terminal", None);
     config.snapshot = true;
     assert!(config.validate(0).is_err(), "validate() must reject it for other executors");
+    Ok(())
+}
+
+#[test]
+fn validate_rejects_terminal_for_other_executors() -> Result<()> {
+    let mut table: Table = build_test_table("http", None);
+    table.insert("program".to_string(), Value::String("./bin/test-program".to_string()));
+    table.insert("terminal".to_string(), Value::Boolean(true));
+    let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
+    assert_eq!(config.terminal, Some(true));
+    config.validate(0)?;
+    // Even `false` is rejected, which other executors could not honor either.
+    let mut table: Table = build_test_table("terminal", None);
+    table.insert("program".to_string(), Value::String("./bin/test-program".to_string()));
+    TestCaseConfig::from_table(&table, 0)?.validate(0)?;
+    for terminal in [false, true] {
+        table.insert("terminal".to_string(), Value::Boolean(terminal));
+        let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
+        assert_eq!(config.terminal, Some(terminal));
+        assert!(config.validate(0).is_err(), "validate() must reject 'terminal' ({terminal})");
+    }
     Ok(())
 }
 

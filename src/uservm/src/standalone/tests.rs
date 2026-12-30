@@ -370,18 +370,18 @@ impl IoHandlerHarness {
 
     /// Spawns an I/O handler that keeps the guest's stderr apart from its stdout, if asked to.
     fn spawn_with_stderr(separate_stderr: bool) -> Self {
-        Self::spawn_with(separate_stderr, NetworkingMode::Disabled)
+        Self::spawn_with(separate_stderr, NetworkingMode::Disabled, true)
     }
 
     /// Spawns an I/O handler that serves the networking calls of the guest with a network daemon
     /// of its own, which exposes no guest endpoint.
     fn spawn_with_networking() -> Self {
-        Self::spawn_with(false, NetworkingMode::Enabled)
+        Self::spawn_with(false, NetworkingMode::Enabled, true)
     }
 
     /// Spawns an I/O handler that keeps the guest's stderr apart from its stdout, if asked to, with
-    /// `networking_mode`.
-    fn spawn_with(separate_stderr: bool, networking_mode: NetworkingMode) -> Self {
+    /// `networking_mode`, and whose console is a terminal, or a pipe.
+    fn spawn_with(separate_stderr: bool, networking_mode: NetworkingMode, terminal: bool) -> Self {
         let (guest_tx, vm_stdout_rx): (mpsc::Sender<IkcFrame>, mpsc::Receiver<IkcFrame>) =
             mpsc::channel(CHANNEL_CAPACITY);
         let (vm_stdin_tx, guest_rx): (mpsc::Sender<IkcFrame>, mpsc::Receiver<IkcFrame>) =
@@ -404,6 +404,7 @@ impl IoHandlerHarness {
             output_tx,
             separate_stderr.then_some(error_tx),
             input_rx,
+            terminal,
             counters.clone(),
             networking_mode,
             HostFilter::default(),
@@ -677,7 +678,9 @@ async fn io_handler_keeps_stderr_apart_on_request() {
 /// subscription.
 #[tokio::test]
 async fn restored_console_subscription_notifies_vfsd_of_input() {
-    let mut harness: IoHandlerHarness = IoHandlerHarness::spawn();
+    // The restoring host asks for a pipe, unlike the snapshot tests: vfsd keeps the saved mode.
+    let mut harness: IoHandlerHarness =
+        IoHandlerHarness::spawn_with(false, NetworkingMode::Disabled, false);
     harness.host_io.restore_console_subscription();
     harness
         .input_tx
@@ -696,6 +699,14 @@ async fn restored_console_subscription_notifies_vfsd_of_input() {
         .kind();
     assert!(destination.pid == ProcessIdentifier::VFSD, "the notification should target vfsd");
     assert!(kind == SystemCallMessageKind::ConsoleInputAvailable, "unexpected kind: {kind:?}");
+    // A vfsd that the snapshot caught before its startup poll gets the reply next, and no mode.
+    let mut poll: Message = PollInputRequest::build(ThreadIdentifier::from(21), 0);
+    poll.source = MessageSender::new(ProcessIdentifier::VFSD, ThreadIdentifier::from(21));
+    harness.send(IkcFrame::Message(poll)).await;
+    let reply: SystemCallMessage = system_call_message(harness.recv().await);
+    assert_eq!(reply.kind(), SystemCallMessageKind::PollInputResponse, "no mode should follow");
+    let status: u8 = PollInputResponse::from_bytes(reply.payload).status();
+    assert_eq!(status, PollInputRequest::STATUS_DATA, "vfsd should see the input");
     harness.shutdown().await;
 }
 
@@ -1015,7 +1026,7 @@ async fn draining_ended_input_notifies_its_end() {
     let host_io: HostIo = HostIo::new(counters.clone());
     let weak: mpsc::WeakSender<IkcFrame> = vm_stdin_tx.downgrade();
     let broker: mpsc::Sender<ConsoleInputRequest> =
-        spawn_console_input_broker(input_rx, weak, counters, host_io.clone());
+        spawn_console_input_broker(input_rx, weak, counters, host_io.clone(), false);
     input_tx
         .send(b"end".to_vec())
         .await
@@ -1070,4 +1081,115 @@ async fn draining_ended_input_notifies_its_end() {
             .expect("the broker should take the poll");
         assert_eq!(next().await, Some(vec![eof]), "no notification should follow the end");
     }
+}
+
+/// The I/O handler tells vfsd the mode of the console once vfsd subscribes to console input, before
+/// it notifies vfsd of any input, even of input that its console input broker took before the
+/// subscription, of which the broker notifies vfsd at once: the broker sends the mode first.
+#[tokio::test]
+async fn console_subscription_gets_mode_before_input() {
+    let tid: ThreadIdentifier = ThreadIdentifier::from(21);
+    for terminal in [false, true] {
+        let mut harness: IoHandlerHarness =
+            IoHandlerHarness::spawn_with(false, NetworkingMode::Disabled, terminal);
+        harness
+            .input_tx
+            .send(b"input".to_vec())
+            .await
+            .expect("I/O handler should take input");
+        // A poll of the status of the input makes the broker take the input.
+        harness
+            .send(guest_request(PollInputRequest::build(tid, 0), tid, 1))
+            .await;
+        let status: SystemCallMessage = system_call_message(harness.recv().await);
+        let status: u8 = PollInputResponse::from_bytes(status.payload).status();
+        assert_eq!(status, PollInputRequest::STATUS_DATA, "the broker should hold the input");
+        harness
+            .send(IkcFrame::Message(PollInputRequest::build_subscription(tid)))
+            .await;
+
+        let mode: SystemCallMessage = system_call_message(harness.recv().await);
+        assert_eq!(mode.kind(), SystemCallMessageKind::ConsoleMode, "terminal={terminal}");
+        assert_eq!(ConsoleMode::from_bytes(mode.payload).terminal(), terminal);
+        let available: SystemCallMessage = system_call_message(harness.recv().await);
+        assert_eq!(available.kind(), SystemCallMessageKind::ConsoleInputAvailable);
+        harness.shutdown().await;
+    }
+}
+
+/// vfsd polls the console right after its subscription and waits for the reply, which the console
+/// input broker sends after the mode, at once, even if stdin stays open and idle.
+#[tokio::test]
+async fn console_mode_comes_before_poll_reply() {
+    let tid: ThreadIdentifier = ThreadIdentifier::from(21);
+    let mut harness: IoHandlerHarness =
+        IoHandlerHarness::spawn_with(false, NetworkingMode::Disabled, false);
+    let subscription: IkcFrame = IkcFrame::Message(PollInputRequest::build_subscription(tid));
+    harness.send(subscription).await;
+    let mut poll: Message = PollInputRequest::build(tid, 0);
+    poll.source = MessageSender::new(ProcessIdentifier::VFSD, tid);
+    harness.send(IkcFrame::Message(poll)).await;
+    let mode: SystemCallMessage = system_call_message(harness.recv().await);
+    assert_eq!(mode.kind(), SystemCallMessageKind::ConsoleMode, "the mode should come first");
+    assert!(!ConsoleMode::from_bytes(mode.payload).terminal(), "the console should be a pipe");
+    let reply: SystemCallMessage = system_call_message(harness.recv().await);
+    assert_eq!(reply.kind(), SystemCallMessageKind::PollInputResponse);
+    let status: u8 = PollInputResponse::from_bytes(reply.payload).status();
+    assert_eq!(status, PollInputRequest::STATUS_EMPTY, "stdin is open and idle");
+    harness.shutdown().await;
+}
+
+/// The I/O handler counts the mode as in transit once it takes the subscription of vfsd, so that no
+/// snapshot misses it, even while the console input broker waits to send an earlier reply: the
+/// snapshot is busy until the guest receives the mode.
+#[tokio::test]
+async fn snapshot_is_busy_until_the_guest_receives_the_mode() {
+    let tid: ThreadIdentifier = ThreadIdentifier::from(21);
+    let mut harness: IoHandlerHarness = IoHandlerHarness::spawn();
+    // The replies to these polls fill the channel to the guest: the broker waits to send the last.
+    let polls: usize = CHANNEL_CAPACITY + 1;
+    for request_id in (0u32..).take(polls) {
+        let poll: IkcFrame = guest_request(PollInputRequest::build(tid, 0), tid, request_id);
+        harness.host_io.count_guest_message();
+        harness.send(poll).await;
+    }
+    // The I/O handler counts each reply as it takes the poll.
+    tokio::time::timeout(REPLY_TIMEOUT, async {
+        while harness.counters.get_io_handler_messages_sent() < polls {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the I/O handler should count the reply to every poll");
+    let subscription: IkcFrame = IkcFrame::Message(PollInputRequest::build_subscription(tid));
+    harness.host_io.count_guest_message();
+    harness.send(subscription).await;
+    let live: String = format!("live host I/O (messages in transit to the guest: {})", polls + 1);
+    assert_eq!(snapshot_busy(&harness.host_io).await, Some(live));
+
+    // Like the vCPU, count each reply, the mode last, once the guest receives it.
+    for _ in 0..=polls {
+        harness.recv().await;
+        harness.counters.increment_vmm_thread_messages_received();
+    }
+    let busy: Option<String> = snapshot_busy(&harness.host_io).await;
+    assert_eq!(busy, None, "a guest that received the mode can take a snapshot");
+    harness.shutdown().await;
+}
+
+/// The status reply to a console poll is in transit once the I/O handler takes the poll, before the
+/// console input broker replies, so that a snapshot taken meanwhile waits for it.
+#[tokio::test]
+async fn console_poll_reply_is_in_transit_once_taken() {
+    let counters: MessageCounters = MessageCounters::new();
+    let (vm_stdin_tx, _vm_stdin_rx) = mpsc::channel::<IkcFrame>(CHANNEL_CAPACITY);
+    let (broker_tx, mut broker_rx) = mpsc::channel::<ConsoleInputRequest>(CHANNEL_CAPACITY);
+    let tid: ThreadIdentifier = ThreadIdentifier::from(21);
+    let source: MessageSender = MessageSender::new(ProcessIdentifier::VFSD, tid);
+    let context: ConsoleResponseContext =
+        ConsoleResponseContext::new(source, RequestIdentifier::from_raw(1));
+    let poll: PollInputRequest = PollInputRequest::new(0);
+    handle_poll_input_request(&vm_stdin_tx, &broker_tx, context, &poll, None, &counters).await;
+    assert!(matches!(broker_rx.try_recv(), Ok(ConsoleInputRequest::PollStatus { .. })));
+    assert_eq!(counters.get_io_handler_messages_sent(), 1, "the reply should be in transit");
 }

@@ -13,6 +13,7 @@
 //==================================================================================================
 
 mod assembler;
+mod console_mode;
 mod console_wait;
 mod error;
 mod handler;
@@ -202,6 +203,24 @@ pub fn main() {
         ::syscall::message::SystemCallLongMessage,
         ::hostfs_api::OperationId,
     )> = None;
+
+    // The host replies to the subscription with the mode of the console, before any input. vfsd
+    // applies it before it serves any request, so that no input is cooked in another mode.
+    let poll: Message = ::syscall::poll::input_message::PollInputRequest::build(tid, 0);
+    ::sys::kcall::ipc::__kcall_send(&poll).expect("failed to poll the console");
+    let (mode, input_awaits): (Option<bool>, bool) = console_mode::wait(
+        || ::sys::kcall::ipc::__kcall_recv().expect("failed to receive the console mode"),
+        &mut buffered_messages,
+    );
+    if let Some(terminal) = mode {
+        if !terminal {
+            ::vfs::fd::vfs_console_device_set_pipe_mode();
+        }
+        ::syslog::info!("received console mode (terminal={})", terminal);
+    }
+    if input_awaits {
+        console_wait.mark_input_available();
+    }
 
     // Process any messages that were buffered during the signup phase.
     while let Some(message) = buffered_messages.pop_front() {

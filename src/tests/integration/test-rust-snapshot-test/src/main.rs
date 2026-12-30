@@ -175,7 +175,7 @@ fn has_flag(flag: &[u8]) -> bool {
 ///
 /// With `--read-stdin`, the workload reads its standard input to its end after the restore, which
 /// waits for good unless the restoring host keeps the console-input subscription of vfsd, and
-/// writes what it read to its standard output.
+/// writes what it read to its standard output, instead of a sample.
 ///
 #[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
@@ -219,8 +219,9 @@ pub fn main() -> Result<(), Error> {
     }
     if has_flag(READ_STDIN_FLAG) {
         read_stdin_to_end()?;
+    } else {
+        print_entropy_sample()?;
     }
-    print_entropy_sample()?;
     let (after, monotonic_after): (SystemTime, SystemTime) = sample_clocks()?;
     let elapsed: Duration = after
         .checked_sub(&before)

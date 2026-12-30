@@ -93,14 +93,22 @@ Startup in [`main.rs`](../../src/daemons/vfsd/src/main.rs) proceeds as follows:
 4. Send a signup request to `procd`.
 5. Wait for `SignupResponse`, buffering guest IPC and thread-termination events that arrive before
    signup completes.
-6. Send a one-way `ConsoleInputSubscribe` IKC request.
+6. Send a `ConsoleInputSubscribe` IKC request, which the host replies to with `ConsoleMode`.
 7. Start the HostFS read-retry timer thread.
 8. Create the request assemblers, HostFS pending queue, and console and pipe wait tables.
-9. Dispatch the buffered messages, in arrival order, and enter the main receive loop.
+9. Poll the console (a `PollInputRequest` of no byte), and wait for the reply of the host
+   (`PollInputResponse`), which comes after its `ConsoleMode`, if it sends one, to apply the mode
+   (a terminal, or a pipe: `vfs_console_device_set_pipe_mode()`) before serving any request, so
+   that no input is cooked in another mode. A `ConsoleInputAvailable` that arrives meanwhile is
+   kept, guest IPC and thread-termination events are buffered, as during signup, and other messages
+   are logged and discarded. A shutdown request of `procd` ends the wait too.
+10. Dispatch the buffered messages, in arrival order, and enter the main receive loop.
 
 Root-image initialization failures are logged and startup continues. Failure to send the console
-subscription is fatal, but the subscription has no acknowledgement; a later host-side registration
-failure is visible only in UserVM logs.
+subscription or the poll, or to receive a message while waiting for the reply, is fatal. A host that
+sends no `ConsoleMode` (one of an older Nanvix version) expects a terminal, which `vfsd` keeps, with
+a warning: as the host serves the subscription and the poll in order, no mode comes after the reply.
+That host must speak the console protocol of `vfsd` and answer the poll: else, `vfsd` may wait.
 
 The main loop receives every message through `__kcall_recv()` and dispatches by transport:
 
@@ -487,10 +495,18 @@ by itself.
 
 ### Console Protocol
 
-At startup, `vfsd` sends a console-input subscription. The kernel later sends
-`ConsoleInputAvailable` over IKC. Notifications are accepted only from the kernel sender. A VM
+At startup, `vfsd` sends a console-input subscription, which the host answers with `ConsoleMode`
+before any input notification: whether the console is a terminal (line editing, echo, and
+terminal-generated signals), or a pipe, which passes every input byte as it is
+(see [Startup and Event Loop](#startup-and-event-loop)). The console-input broker of the host then
+sends `ConsoleInputAvailable` over IKC whenever input awaits, after `ConsoleMode`. Both reach `vfsd`
+from the kernel sender, the only sender from which it accepts them. A VM
 restored from a snapshot keeps the subscription, which the snapshot holds (see
 [Snapshotting](../snapshotting.md), §3.1), so `vfsd` does not send it again.
+It keeps its mode too, as the host sends no `ConsoleMode`, unless the snapshot predates the
+subscription: `vfsd` then subscribes, and gets the mode of the restoring request. A snapshot that a
+build before Nanvix 0.24.472 took after the subscription does not hold it, so the host of the
+restored VM never notifies `vfsd` of input: recreate such a snapshot with a newer build.
 
 A console read follows this service-side protocol:
 
@@ -954,7 +970,7 @@ table refuses a request beyond its per-thread bound, or with the identity of a p
 `ResourceBusy` too (see [State Ownership](#state-ownership)).
 
 Most runtime failures are logged and isolated to one request so the daemon can continue. Startup
-failures in essential identity, signup, or sending the console subscription are fatal.
+failures in essential identity, signup, or sending the console subscription and poll are fatal.
 
 ## Current Limits
 

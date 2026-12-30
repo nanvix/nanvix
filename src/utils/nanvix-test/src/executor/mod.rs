@@ -97,6 +97,12 @@ pub struct WorkloadSpec<'a> {
     /// Indicates whether the workload is restored from the snapshot that a first run of it takes.
     ///
     snapshot: bool,
+    ///
+    /// # Description
+    ///
+    /// Whether the console of the workload is a terminal, rather than a pipe.
+    ///
+    terminal: bool,
 }
 
 impl<'a> WorkloadSpec<'a> {
@@ -139,6 +145,7 @@ impl<'a> WorkloadSpec<'a> {
             expected_error: None,
             exact_output: false,
             snapshot: false,
+            terminal: false,
         }
     }
 
@@ -193,6 +200,23 @@ impl<'a> WorkloadSpec<'a> {
     ///
     /// # Description
     ///
+    /// Sets whether the console of the workload is a terminal, rather than a pipe.
+    ///
+    /// # Parameters
+    ///
+    /// - `terminal`: Whether the console of the workload is a terminal.
+    ///
+    /// # Return Value
+    ///
+    /// Returns the workload specification with the mode of its console.
+    pub const fn with_terminal(mut self, terminal: bool) -> Self {
+        self.terminal = terminal;
+        self
+    }
+
+    ///
+    /// # Description
+    ///
     /// Indicates whether the stdout payload, read until the workload exits, must be exactly the
     /// expected output.
     ///
@@ -230,6 +254,18 @@ impl<'a> WorkloadSpec<'a> {
     /// Returns `true` when the workload is restored from a snapshot.
     pub const fn snapshot(&self) -> bool {
         self.snapshot
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Retrieves whether the console of the workload is a terminal.
+    ///
+    /// # Return Value
+    ///
+    /// Returns `true` if the console of the workload is a terminal.
+    pub const fn terminal(&self) -> bool {
+        self.terminal
     }
 
     ///
