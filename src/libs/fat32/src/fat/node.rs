@@ -119,6 +119,11 @@ impl NodeTable {
             .ok_or(Fat32Error::IoError)
     }
 
+    /// Returns the node of the file whose short entry is at an offset, if the file has one.
+    pub(crate) fn find(&self, location: usize) -> Option<NodeIndex> {
+        self.by_location.get(&location).copied()
+    }
+
     /// Returns the node of the file whose short entry is at an offset, which it creates if the file
     /// has none yet.
     ///
