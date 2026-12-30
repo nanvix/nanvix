@@ -127,6 +127,16 @@ under a `nanvixd` whose kernel takes the snapshot that the program requests, as 
 `nanvixd` started with `-snapshot`: the restored program gets the input of the test through the
 `NEW` request that restores it, and must produce its expected output and exit code.
 
+The `session` executor boots its program, a `session-init` image, in a User VM of `nanvix-test`,
+with the image that `extra_nanvixd_args` names, which must be `"-ramfs <image>"` and nothing else,
+and runs a fixed scenario of its `/hello` and `/target`: its tests set no arguments, environment,
+input, expected output, or expected exit code. As the VM runs in `nanvix-test`, rather than under a
+`nanvixd` that it could reap, an iteration that ends or runs out of time asks it to stop and waits
+for it: if it does not stop in time, the test fails, and `nanvix-test` stops the run, without the
+other tests, which the VM could disturb. A scenario that fails before the time limit expires, or an
+output that the teardown fails to collect or save, fails the test, even if the limit expires as its
+VM stops.
+
 In CI, the Windows test jobs do not get the whole `bin/` directory of the build: they get
 `nanvix-test.exe`, `nanvixd.exe`, `kernel.elf`, `hello-rust-nostd.elf`, and the files and
 directories that `test-standalone.toml` and `test-posix-windows.toml` name as `./bin/<name>`. Name

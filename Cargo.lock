@@ -3741,6 +3741,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "test-rust-session-target"
+version = "0.24.520"
+dependencies = [
+ "libc_string",
+ "nvx",
+ "nvx-crt0",
+ "sys",
+ "sysalloc",
+ "sysapi",
+ "syscall",
+]
+
+[[package]]
 name = "test-rust-setenv"
 version = "0.24.523"
 dependencies = [

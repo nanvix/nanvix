@@ -56,4 +56,5 @@ ALL_GUEST_TESTS := \
 	test-rust-fork-exec-pipe-loop-target \
 	test-rust-fork-exec-argv-space-test \
 	test-rust-fork-exec-argv-space-target \
+	test-rust-session-target \
 	test-rust-dlfcn

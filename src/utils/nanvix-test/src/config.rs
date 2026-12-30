@@ -795,7 +795,7 @@ impl TestCaseConfig {
             return Err(::anyhow::anyhow!(reason));
         }
 
-        if (self.executor == "http" || self.executor == "terminal" || self.executor == "signal")
+        if ["http", "terminal", "signal", "session"].contains(&self.executor.as_str())
             && self.program.is_none()
         {
             let reason: String = format!(
@@ -897,6 +897,40 @@ impl TestCaseConfig {
                  non-empty 'expected_output', and neither 'kill_signal' nor 'expected_error' \
                  (executor={})",
                 self.executor
+            );
+            return Err(::anyhow::anyhow!(reason));
+        }
+
+        // The session executor runs a fixed scenario, which sets the arguments, environment, and
+        // input of each program, and checks its outcome.
+        if self.executor == "session"
+            && (self.program_args.is_some()
+                || self.program_args_padding_len.is_some()
+                || self.program_env.is_some()
+                || self.input.is_some()
+                || self.expected_output.is_some()
+                || self.expect_empty_output
+                || self.expected_exit_code.is_some())
+        {
+            let reason: String = format!(
+                "tests[{index}] cannot set the arguments, environment, input, or expected output \
+                 or exit code of its program when executor is 'session' (its scenario sets them)"
+            );
+            return Err(::anyhow::anyhow!(reason));
+        }
+
+        // The session executor takes its ramfs image, and nothing else, from the daemon arguments.
+        if self.executor == "session"
+            && session_ramfs(
+                &::shell_words::split(self.extra_nanvixd_args.as_deref().unwrap_or_default())
+                    .unwrap_or_default(),
+            )
+            .is_none()
+        {
+            let reason: String = format!(
+                "tests[{index}] must set 'extra_nanvixd_args' to '-ramfs <image>', and nothing \
+                 else, when executor is 'session' (extra_nanvixd_args={:?})",
+                self.extra_nanvixd_args
             );
             return Err(::anyhow::anyhow!(reason));
         }
@@ -1154,6 +1188,16 @@ impl TestCaseConfig {
 //==================================================================================================
 // Helper Functions
 //==================================================================================================
+
+/// Returns the image of `extra_nanvixd_args`, the arguments of a test of the `session` executor, if
+/// they are `-ramfs <image>`, with a non-empty image, and nothing else, the only ones that the
+/// executor takes.
+pub(crate) fn session_ramfs(extra_nanvixd_args: &[String]) -> Option<&str> {
+    match extra_nanvixd_args {
+        [option, ramfs] if option == "-ramfs" && !ramfs.is_empty() => Some(ramfs.as_str()),
+        _ => None,
+    }
+}
 
 /// Returns the host-native daemon path when the runner omits `nanvixd_binary_path`.
 fn default_nanvixd_binary_path() -> String {
