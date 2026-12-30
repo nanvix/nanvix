@@ -50,7 +50,9 @@ pub use signal::{
     SIGKILL,
     SIGPIPE,
     SIGPROF,
+    SIGQUEUE_MAX,
     SIGQUIT,
+    SIGRTMIN,
     SIGSEGV,
     SIGSTOP,
     SIGSYS,
@@ -72,6 +74,7 @@ pub use signal::{
     SIG_MAX,
     SIG_SETMASK,
     SIG_UNBLOCK,
+    SI_QUEUE,
     SI_USER,
 };
 pub use sync::{

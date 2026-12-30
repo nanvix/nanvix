@@ -23,6 +23,13 @@ pub type SigSet = ::sysapi::signal::sigset_t;
 /// Maximum supported signal number. Signal numbers are `1..=SIG_MAX`.
 pub const SIG_MAX: usize = ::sysapi::signal::SIG_MAX as usize;
 
+/// Lowest realtime signal number. A realtime signal queues each of its instances, while an instance
+/// of a lower-numbered (standard) signal that is already pending coalesces with it.
+pub const SIGRTMIN: usize = ::sysapi::signal::SIGRTMIN as usize;
+
+/// Maximum number of instances of signals with information that are queued to a process at once.
+pub const SIGQUEUE_MAX: usize = ::sysapi::limits::SIGQUEUE_MAX;
+
 pub use ::sysapi::signal::{
     SA_NODEFER,
     SA_RESETHAND,
@@ -33,6 +40,7 @@ pub use ::sysapi::signal::{
     SIG_IGN,
     SIG_SETMASK,
     SIG_UNBLOCK,
+    SI_QUEUE,
     SI_USER,
 };
 
@@ -144,15 +152,24 @@ pub struct SigAction {
 pub struct SigInfo {
     /// Signal number.
     pub signo: u32,
-    /// Origin of the signal: `SI_TIMER` for the expiration of a timer, `SI_USER` otherwise.
+    /// Origin of the signal (`si_code`): `SI_USER` for `kill()`, `SI_QUEUE` for `sigqueue()`,
+    /// `SI_TIMER` for the expiration of a timer, or `SI_MESGQ` or `SI_ASYNCIO` for a notification
+    /// of the C library. A signal posted without information reports `SI_USER`.
     pub code: i32,
-    /// Value that accompanies the signal (`si_value`): the value of the timer for `SI_TIMER`, and
-    /// zero otherwise.
+    /// Value that accompanies the signal (`si_value`): the value of the timer for `SI_TIMER`, the
+    /// value of the sender for the other origins, and zero for a signal without one.
     pub value: u64,
+    /// Process that sent the signal (`si_pid`), or zero if it is unknown.
+    pub pid: i32,
+    /// Real user of the process that sent the signal (`si_uid`). Every process runs as the root
+    /// user, so it is always zero.
+    pub uid: u32,
 }
 
 // The size of the information is the sum of the sizes of its fields, so it has no padding.
 ::static_assert::assert_eq_size!(
     SigInfo,
-    2 * ::core::mem::size_of::<u32>() + ::core::mem::size_of::<u64>()
+    3 * ::core::mem::size_of::<u32>()
+        + ::core::mem::size_of::<i32>()
+        + ::core::mem::size_of::<u64>()
 );

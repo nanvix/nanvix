@@ -5,6 +5,7 @@
 // Modules
 //==================================================================================================
 
+mod queue;
 mod timer;
 
 //==================================================================================================
@@ -24,7 +25,9 @@ use ::sys::{
         ErrorCode,
     },
     pm::{
+        ProcessIdentifier,
         SigAction,
+        SigInfo,
         SigSet,
         SIGABRT,
         SIGALRM,
@@ -35,6 +38,7 @@ use ::sys::{
         SIGILL,
         SIGKILL,
         SIGQUIT,
+        SIGRTMIN,
         SIGSEGV,
         SIGSTOP,
         SIGSYS,
@@ -52,14 +56,19 @@ use ::sys::{
         SIG_MAX,
         SIG_SETMASK,
         SIG_UNBLOCK,
+        SI_TIMER,
+        SI_USER,
     },
     time::SystemTime,
 };
+use queue::SignalQueue;
 
 //==================================================================================================
 // Exports
 //==================================================================================================
 
+#[cfg(feature = "test")]
+pub(super) use queue::test as queue_test;
 #[cfg(feature = "test")]
 pub(super) use timer::test as timer_test;
 pub use timer::{
@@ -136,6 +145,14 @@ pub struct SignalControl {
     ///
     /// Set by the signal-posting primitive (`kill()`) and read when delivery is evaluated.
     pending: u64,
+    /// Process-directed pending signals whose oldest pending instance carries no information (see
+    /// [`SignalControl::post`]).
+    anonymous: u64,
+    /// Process-directed pending signals that keep the notification of a deleted POSIX timer, which
+    /// still wakes the threads that can take it (see [`Self::pending_timer_signals`]).
+    kept_notifications: u64,
+    /// Process-directed pending instances that carry information, allocated by the first of them.
+    queue: Option<Box<SignalQueue>>,
     /// Address of the user-space return trampoline (restorer).
     ///
     /// Registered by the `SigRestorer` kernel call and read when an asynchronous signal frame is
@@ -342,6 +359,34 @@ pub fn exception_to_signal(vector: u32) -> Option<usize> {
 }
 
 //==================================================================================================
+// Signal Information
+//==================================================================================================
+
+///
+/// # Description
+///
+/// Returns the information that a receiver reports for an instance of a signal that `kill()` sent
+/// (`SI_USER`), with its sender if it is known. An instance posted without information has none.
+///
+/// # Parameters
+///
+/// - `signum`: The signal number (1-based).
+/// - `sender`: The process that sent the signal, if it is known.
+///
+/// # Returns
+///
+/// The information about the instance.
+///
+pub fn user_signal_info(signum: usize, sender: Option<ProcessIdentifier>) -> SigInfo {
+    SigInfo {
+        signo: u32::try_from(signum).unwrap_or_default(),
+        code: SI_USER,
+        pid: sender.map_or(0, i32::from),
+        ..SigInfo::default()
+    }
+}
+
+//==================================================================================================
 // Implementations
 //==================================================================================================
 
@@ -408,9 +453,9 @@ impl SignalControl {
     /// # Description
     ///
     /// Installs `disposition` for signal `signum`, returning the disposition it replaced.
-    /// Installing [`SignalDisposition::Ignore`] discards its process-directed pending instance, and
-    /// the notifications of POSIX timers that it stands for. The caller must discard
-    /// thread-directed instances and signals newly ignored by default.
+    /// Installing [`SignalDisposition::Ignore`] discards its process-directed pending instances (see
+    /// [`Self::clear_pending`]). The caller must discard thread-directed instances and signals newly
+    /// ignored by default.
     ///
     /// # Parameters
     ///
@@ -432,8 +477,7 @@ impl SignalControl {
             self.dispositions.get_mut(idx / 32)?.get_mut(idx % 32)?;
         let previous: SignalDisposition = ::core::mem::replace(slot, disposition);
         if matches!(slot, SignalDisposition::Ignore) {
-            self.pending &= !(1u64 << idx);
-            self.timers.discard_signal(signum);
+            self.clear_pending(signum);
         }
         Some(previous)
     }
@@ -441,7 +485,8 @@ impl SignalControl {
     ///
     /// # Description
     ///
-    /// Adds `signum` to the process-directed pending set.
+    /// Adds `signum` to the process-directed pending set, with an instance that carries no
+    /// information. The instance coalesces with the pending instances of the signal, if any.
     ///
     /// # Parameters
     ///
@@ -458,8 +503,120 @@ impl SignalControl {
         }
         let bit: u64 = 1u64 << (signum - 1);
         let newly: bool = (self.pending & bit) == 0;
-        self.pending |= bit;
+        if newly {
+            self.pending |= bit;
+            self.anonymous |= bit;
+        }
         newly
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Adds a process-directed pending instance of a signal that carries information. A realtime
+    /// signal queues each of its instances, while an instance of a standard signal that is already
+    /// pending coalesces with it, as on Linux: the pending instance keeps its information. An
+    /// instance that cannot be queued, because the queue of the process is full or the kernel heap
+    /// is out of memory, is posted without information, unless it must be queued.
+    ///
+    /// # Parameters
+    ///
+    /// - `info`: Information about the instance, its signal number included.
+    /// - `must_queue`: Whether an instance of a realtime signal must fail rather than lose its
+    ///   information.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Upon failure, an error is returned instead.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::InvalidArgument`] if the signal number is out of range.
+    /// - [`ErrorCode::TryAgain`] if an instance of a realtime signal that must be queued cannot be.
+    ///
+    // Exercised by the in-kernel unit tests until the posting paths that carry information
+    // (`kill()` and the `sigqueue()` kernel call) use it.
+    #[allow(dead_code)]
+    pub fn post_info(&mut self, info: SigInfo, must_queue: bool) -> Result<(), Error> {
+        let signum: usize = info.signo as usize;
+        if signum == 0 || signum > SIG_MAX {
+            let reason: &str = "invalid signal number";
+            error!("{reason} (signum={signum})");
+            return Err(Error::new(ErrorCode::InvalidArgument, reason));
+        }
+        let bit: u64 = 1u64 << (signum - 1);
+        if signum < SIGRTMIN && (self.pending & bit) != 0 {
+            return Ok(());
+        }
+        let sequence: u64 = self.timers.next_sequence();
+        match self.queue_instance(info, sequence) {
+            Ok(()) => self.pending |= bit,
+            Err(error) if must_queue && signum >= SIGRTMIN => return Err(error),
+            Err(_) => {
+                self.post(signum);
+            },
+        }
+        Ok(())
+    }
+
+    /// Queues an instance of a signal with its sequence number, allocating the queue of the process
+    /// if it has none.
+    fn queue_instance(&mut self, info: SigInfo, sequence: u64) -> Result<(), Error> {
+        match self.queue.as_deref_mut() {
+            Some(queue) => queue.push(info, sequence),
+            None => SignalQueue::new().and_then(|mut queue| {
+                queue.push(info, sequence)?;
+                self.queue = Some(queue);
+                Ok(())
+            }),
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Deletes a POSIX timer (see [`TimerTable::delete`]). The notification of a signal that it
+    /// queued stays pending: it is queued with its information and its place in the order of the
+    /// instances of the signal. If the queue is full, it coalesces with the other pending instances
+    /// of the signal, as POSIX leaves the pending signals of a deleted timer unspecified, or stays
+    /// pending without information if there are none.
+    ///
+    /// # Parameters
+    ///
+    /// - `id`: Identifier of the timer.
+    ///
+    /// # Returns
+    ///
+    /// Upon success, empty is returned. Upon failure, an error is returned instead.
+    ///
+    pub fn delete_timer(&mut self, id: u32) -> Result<(), Error> {
+        if let Some(notification) = self.timers.delete(id)? {
+            self.keep_notification(notification);
+        }
+        Ok(())
+    }
+
+    /// Keeps pending the notification of a signal of a POSIX timer that is deleted, given its
+    /// signal, the value of the timer, and its sequence number (see [`Self::delete_timer`]).
+    fn keep_notification(&mut self, (signum, value, sequence): (usize, usize, u64)) {
+        let info: SigInfo = SigInfo {
+            code: SI_TIMER,
+            value: value as u64,
+            ..user_signal_info(signum, None)
+        };
+        let bit: SigSet = 1u64 << (signum - 1);
+        if self.queue_instance(info, sequence).is_err() && (self.instances() & bit) == 0 {
+            self.anonymous |= bit;
+        }
+        self.kept_notifications |= bit;
+    }
+
+    /// Returns the signals that have process-directed pending instances: instances without
+    /// information, queued instances, and notifications of POSIX timers.
+    fn instances(&self) -> SigSet {
+        self.anonymous
+            | self.timers.pending_signals()
+            | self.queue.as_deref().map_or(0, SignalQueue::signals)
     }
 
     ///
@@ -481,8 +638,8 @@ impl SignalControl {
     ///
     /// # Description
     ///
-    /// Removes `signum` from the process-directed pending set, discarding the notifications of POSIX
-    /// timers that it stands for.
+    /// Removes `signum` from the process-directed pending set, discarding its queued instances and
+    /// the notifications of POSIX timers that it stands for.
     ///
     /// # Parameters
     ///
@@ -491,16 +648,23 @@ impl SignalControl {
     pub fn clear_pending(&mut self, signum: usize) {
         if signum != 0 && signum <= SIG_MAX {
             self.pending &= !(1u64 << (signum - 1));
+            self.anonymous &= !(1u64 << (signum - 1));
+            self.kept_notifications &= !(1u64 << (signum - 1));
             self.timers.discard_signal(signum);
+            if let Some(queue) = self.queue.as_deref_mut() {
+                queue.discard(signum);
+            }
         }
     }
 
     ///
     /// # Description
     ///
-    /// Takes the process-directed pending instance of `signum` that is delivered next (see
-    /// [`TimerTable::take_notification`]). The signal stays pending while notifications of POSIX
-    /// timers remain.
+    /// Takes the process-directed pending instance of `signum` that is delivered next, in the order
+    /// in which the instances were generated: the instance without information, if any, which is
+    /// the oldest, as it coalesces with any instance posted after it, or else the oldest queued
+    /// instance or notification of a POSIX timer (see [`TimerTable::take_notification`]). The signal
+    /// stays pending while instances remain.
     ///
     /// # Parameters
     ///
@@ -508,18 +672,37 @@ impl SignalControl {
     ///
     /// # Returns
     ///
-    /// The value of the POSIX timer whose notification is taken, or [`None`] if the instance is not
-    /// the notification of a timer.
+    /// The information about the instance: `SI_TIMER` and the value of its timer for the
+    /// notification of a POSIX timer, the recorded information for a queued instance, and
+    /// `SI_USER` without sender for an instance without information.
     ///
-    pub fn take_pending(&mut self, signum: usize) -> Option<usize> {
+    pub fn take_pending(&mut self, signum: usize) -> SigInfo {
+        let mut info: SigInfo = user_signal_info(signum, None);
         if signum == 0 || signum > SIG_MAX {
-            return None;
+            return info;
         }
-        let (value, remaining): (Option<usize>, bool) = self.timers.take_notification(signum);
-        if !remaining {
-            self.pending &= !(1u64 << (signum - 1));
+        let bit: u64 = 1u64 << (signum - 1);
+        let queued: Option<u64> = self.queue.as_deref().and_then(|queue| queue.oldest(signum));
+        let notified: Option<u64> = self.timers.oldest_notification(signum);
+        if (self.anonymous & bit) != 0 {
+            self.anonymous &= !bit;
+        } else if notified.is_some_and(|notified| queued.is_none_or(|queued| notified < queued)) {
+            if let (Some(value), _) = self.timers.take_notification(signum) {
+                info.code = SI_TIMER;
+                info.value = value as u64;
+            }
+        } else if let Some(queued) = self
+            .queue
+            .as_deref_mut()
+            .and_then(|queue| queue.take(signum))
+        {
+            info = queued;
         }
-        value
+        if (self.instances() & bit) == 0 {
+            self.pending &= !bit;
+            self.kept_notifications &= !bit;
+        }
+        info
     }
 
     ///
@@ -673,7 +856,8 @@ impl SignalControl {
     pub fn expire_posix_timers(&mut self, now: &TimerNow, kept: SigSet) -> SigSet {
         let dispositions: &[Box<[SignalDisposition; 32]>; 2] = &self.dispositions;
         let mut stops: SigSet = 0;
-        self.timers.expire(now, self.pending, |signum| {
+        // `take_pending()` orders the notifications that the timers queue after older instances.
+        self.timers.expire(now, 0, |signum| {
             let bit: SigSet = 1u64 << (signum - 1);
             match disposition_in(dispositions, signum) {
                 None => true,
@@ -699,14 +883,15 @@ impl SignalControl {
     ///
     /// Returns the pending signals that timers posted: `SIGALRM`, whatever posted it, and the
     /// signals of the notifications of POSIX timers that await delivery. A sleeping thread that can
-    /// take one of them must be woken.
+    /// take one of them must be woken. The notifications of deleted timers count among them.
     ///
     /// # Returns
     ///
     /// The set of signals.
     ///
     pub fn pending_timer_signals(&self) -> SigSet {
-        self.pending & ((1u64 << (SIGALRM - 1)) | self.timers.pending_signals())
+        self.pending
+            & ((1u64 << (SIGALRM - 1)) | self.timers.pending_signals() | self.kept_notifications)
     }
 
     ///
@@ -728,6 +913,9 @@ impl SignalControl {
         Self {
             dispositions: self.dispositions.clone(),
             pending: 0,
+            anonymous: 0,
+            kept_notifications: 0,
+            queue: None,
             restorer: self.restorer,
             timers: TimerTable::default(),
         }
@@ -746,7 +934,8 @@ impl SignalControl {
     /// signal action is set to [`SIG_DFL`]. The restorer lives in the outgoing image, so it is
     /// dropped — the freshly loaded image re-registers its own restorer at startup.
     /// The process alarm deadline survives the image replacement, but the POSIX timers are deleted,
-    /// as POSIX requires.
+    /// as POSIX requires, while their pending notifications stay pending (see
+    /// [`Self::delete_timer`]).
     ///
     /// # Returns
     ///
@@ -763,11 +952,13 @@ impl SignalControl {
             self.set_disposition(signum, SignalDisposition::Default);
             if default_action(signum) == DefaultAction::Ignore {
                 ignored |= 1u64 << (signum - 1);
+                self.clear_pending(signum);
             }
         }
-        self.pending &= !ignored;
         self.restorer = None;
-        self.timers.delete_posix_timers();
+        for notification in self.timers.delete_posix_timers() {
+            self.keep_notification(notification);
+        }
         ignored
     }
 }
@@ -780,6 +971,9 @@ impl Default for SignalControl {
                 Box::new(::core::array::from_fn(|_| SignalDisposition::Default)),
             ],
             pending: 0,
+            anonymous: 0,
+            kept_notifications: 0,
+            queue: None,
             restorer: None,
             timers: TimerTable::default(),
         }

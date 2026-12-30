@@ -144,8 +144,7 @@ pub fn timer_gettime(pid: ProcessIdentifier, arg0: u32, arg1: u32) -> KcallResul
 pub fn timer_delete(pid: ProcessIdentifier, arg0: u32) -> KcallResult {
     // SAFETY: the process manager is initialized and access is synchronized.
     let pm: &mut ProcessManager = unsafe { ProcessManager::get_mut() };
-    let result: Result<(), Error> =
-        pm.with_timers(pid, |signals, _| signals.timers_mut().delete(arg0));
+    let result: Result<(), Error> = pm.with_timers(pid, |signals, _| signals.delete_timer(arg0));
     kcall_result("timer_delete", pid, result.map(|()| 0))
 }
 

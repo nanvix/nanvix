@@ -290,9 +290,17 @@ against a thread that still blocks it.
 They also check that a thread waiting in `sigtimedwait()` takes the lowest-numbered pending signal
 of its set, the instance pending against the thread before the one pending against its process, with
 the value of the timer for the notification of a timer, and that a signal of its set that `kill()`,
-a thread-directed `kill()` or a timer generates wakes it up, whatever the state of its process, that
-a signal that it leaves pending goes to another thread, and that a caught signal that ended its sleep
-interrupts the wait, even once the deadline passed.
+a thread-directed `kill()` or a timer generates wakes it up, whatever the state of its process, even
+once the timer is deleted, that a signal that it leaves pending goes to another thread, and that a
+caught signal that ended its sleep interrupts the wait, even once the deadline passed.
+The signal-queue tests check that a realtime signal queues each of its instances with its
+information, which are taken in the order in which they were generated, after an instance posted
+without information and in turn with the notifications of the timers, while a standard signal keeps
+the information of its first pending instance; that the notification of a timer stays pending in its
+place once the timer is deleted or the image of the process is replaced, or, if the queue is full,
+coalesces with the older instances of its signal rather than precede them; that a full queue refuses
+the instances that must be queued and strips the others of their information; and that discarding or
+ignoring a signal, or a `fork()`, drops its queued instances.
 The `test-rust-kernel`, `test-rust-fork-kcall`, `test-rust-fork-guestfs` and `test-rust-fork-hostfs`
 programs run their modules in order and stop at the first one that fails. Each exits with status 210
 once every module passed, a status that no error code, signal or failure of the kernel produces, so

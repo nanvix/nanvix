@@ -19,6 +19,7 @@ use super::ProcessManager;
 use crate::pm::{
     process::state::{
         signal::{
+            user_signal_info,
             SignalDisposition,
             UNBLOCKABLE,
         },
@@ -36,8 +37,6 @@ use ::sys::{
         SigInfo,
         SigSet,
         ThreadIdentifier,
-        SI_TIMER,
-        SI_USER,
     },
     time::SystemTime,
 };
@@ -53,8 +52,9 @@ impl ProcessManager {
     /// Takes the lowest-numbered pending signal of a set for a thread, whether it is pending against
     /// the thread or against its process, and whether or not the thread blocks it. The instance
     /// pending against the thread is taken first, as for a delivery. An instance pending against the
-    /// process may be the notification of a POSIX timer, which reports the value of its timer. The
-    /// thread may have been woken up for another signal, which then goes to another thread.
+    /// process reports its origin, value and sender (see
+    /// [`crate::pm::process::state::signal::SignalControl::take_pending`]). The thread may have been
+    /// woken up for another signal, which then goes to another thread.
     ///
     /// # Parameters
     ///
@@ -93,20 +93,16 @@ impl ProcessManager {
             return Ok(None);
         }
         let signum: usize = (candidates.trailing_zeros() as usize) + 1;
-        let value: Option<usize> = if (thread_pending & (1u64 << (signum - 1))) != 0 {
+        let info: SigInfo = if (thread_pending & (1u64 << (signum - 1))) != 0 {
             if let Some(mut thread) = process.find_thread_mut(tid) {
                 thread.thread_state_mut().clear_pending(signum);
             }
-            None
+            user_signal_info(signum, None)
         } else {
             process.state_mut().signals_mut().take_pending(signum)
         };
         self.retarget_pending_signals(pid)?;
-        Ok(Some(SigInfo {
-            signo: signum as u32,
-            code: if value.is_some() { SI_TIMER } else { SI_USER },
-            value: value.map_or(0, |value| value as u64),
-        }))
+        Ok(Some(info))
     }
 
     ///

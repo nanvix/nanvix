@@ -122,3 +122,10 @@ pub const RTSIG_MAX: usize = 32;
 ::static_assert::assert_eq!(
     RTSIG_MAX == (crate::signal::SIGRTMAX - crate::signal::SIGRTMIN + 1).unsigned_abs() as usize
 );
+
+/// Minimum number of queued signals that POSIX requires.
+pub const _POSIX_SIGQUEUE_MAX: usize = 32;
+
+/// Maximum number of signals with information that can be queued to a process at any time: the
+/// pending instances of the signals of a process that record their origin, value and sender.
+pub const SIGQUEUE_MAX: usize = 32;
