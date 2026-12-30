@@ -225,9 +225,11 @@ pub fn main() {
     // Process any messages that were buffered during the signup phase.
     while let Some(message) = buffered_messages.pop_front() {
         // A message may drop the last descriptor of a description that holds a `flock()` lock, or
-        // close a descriptor of a process that holds record locks.
+        // of an unlinked shared-memory object, or close a descriptor of a process that holds record
+        // locks.
         handler::flock::serve_released();
         handler::record_lock::serve_closed();
+        handler::shm::destroy_released();
         if message.message_type == MessageType::ThreadTerminationEvent {
             if let Err(e) = thread_exit::handle_thread_termination(
                 &message,
@@ -263,9 +265,12 @@ pub fn main() {
     // from hostfsd without nesting or blocking waits.
     loop {
         // Grant the `flock()` requests that the descriptions which the last event dropped held up,
-        // and the record lock requests that the descriptors which it closed held up.
+        // and the record lock requests that the descriptors which it closed held up, and destroy
+        // the memory objects of the shared-memory objects that it released: closes, `dup2()`,
+        // `exec()`, and process exit drop descriptions.
         handler::flock::serve_released();
         handler::record_lock::serve_closed();
+        handler::shm::destroy_released();
         match ::sys::kcall::ipc::__kcall_recv() {
             Ok(message) => match message.message_type {
                 MessageType::Ipc => {

@@ -24,6 +24,8 @@ the protocols used at its boundaries, and the state machines observed by clients
 - Keeping the POSIX message queues and parking blocked `mq_send()` and `mq_receive()` calls.
 - Keeping the `flock()` locks of open file descriptions and parking blocked `flock()` calls.
 - Keeping the record locks of `fcntl()` and parking blocked `F_SETLKW` requests.
+- Keeping the namespace of POSIX shared-memory objects and owning the kernel memory objects that
+  hold their memory.
 - Cloning and reclaiming filesystem state on fork, exec, and process exit.
 - Reclaiming the requests of client threads that terminate while their siblings keep running.
 - Tracking socket descriptors in the flat descriptor table and forwarding final endpoint closes to
@@ -156,6 +158,7 @@ The daemon keeps protocol state separate from filesystem object state:
 | Message queues        | Name, or PID and descriptor | Messages, FIFO senders and receivers.            |
 | `flock()` locks       | File identity, host file ID, or device and inode | Lock of each description, FIFO waiters. |
 | Record locks          | Same as the `flock()` locks | Locked ranges of each process, FIFO waiters.          |
+| Shared-memory objects | Name, or PID and descriptor | Mode, size, open descriptions, memory object.    |
 
 Pipe bytes and endpoint reference counts live in the VFS library, not in the wait table. File
 descriptor slots reference shared open-file descriptions, so duplicated and inherited descriptors
@@ -253,6 +256,7 @@ Multipart guest requests cover:
 - Path metadata operations: `fstatat`, `statvfs`, `utimensat`, `fchownat`, and `fchmodat`.
 - `mount`, `umount`, and `poll`.
 - `sem_open` and `sem_unlink`.
+- `shm_open` and `shm_unlink`.
 
 Multipart responses use the same framing for `fstat`, `fstatat`, `fstatvfs`, `statvfs`, `getcwd`,
 `getdents`, `readlinkat`, and `poll`. A client sends all request parts before waiting and receives
@@ -719,8 +723,48 @@ a descriptor that its process closes fails with `EBADF`, before `vfsd` grants an
 that the close gave up. Whether a request waited or not, `vfsd` changes its locks only once the
 response reaches its thread, as no thread would know of the change otherwise.
 
-### Process-Management Protocol
+### Shared Memory Protocol
 
+`vfsd` keeps POSIX shared-memory objects in the namespace of the VFS library (`vfs::shm`), which
+holds the name, permission bits, size, and open descriptions of each object. The permission bits,
+which the file mode creation mask of the creator restricts, are only reported by `fstat()`: Nanvix
+has a single user, so they deny no process an object. The memory of an object lives in a kernel
+memory object, which `vfsd` creates, owns, resizes, and destroys with kernel calls, and which other
+processes map only with a grant from `vfsd`. `vfsd` needs no capability for this.
+
+`shm_open()` and `shm_unlink()` send the name, without its leading slashes, in multipart requests,
+and `shm_open()` also sends its flags and mode. `shm_open()` creates the object and its memory
+object with `O_CREAT`, empties both with `O_TRUNC` on an object opened for reading and writing, and
+answers with the lowest free descriptor of the caller, with `FD_CLOEXEC` set, for a new open file
+description of the object, and with the generation of the descriptor table, which the client records
+with the descriptor in its resolution cache, as for `open()`. It changes nothing if the caller has
+no free descriptor (`EMFILE`). If the kernel rejects the answer, as when the thread of the caller
+terminated, `vfsd` withdraws the descriptor, as no thread would know of it, and leaves the record
+locks of the process in place, as no thread closed it. An answer that the kernel delivers but that
+the thread terminates without reading leaves the descriptor open, as an answer of `open()` does,
+until `exec()` or process exit closes it. The descriptor is an ordinary one: `dup()`, `fork()`,
+`close()`, `dup2()`, `exec()`, and process exit share and drop it as they do the others, `fstat()`
+reports `S_IFSHM` with the permission bits and the size, and `ftruncate()` resizes the memory
+object, if the descriptor is open for writing. Shrinking an object does not unmap the pages wholly
+past its new end from the mappings that hold them: they keep their frames, which the object
+releases, so they raise no `SIGBUS` when touched, and once the object grows again, they no longer
+share those pages with its new mappings. Seeks, and reads and writes of at least a byte, fail with
+`ENOTSUP`, but such a write through a descriptor open for reading only fails with `EBADF`.
+
+`mmap()` of a shared-memory descriptor sends a `SharedMemoryMapRequest`. `vfsd` grants the caller
+the right to map the memory object, writable if the descriptor is open for writing, and answers with
+the identifier of the memory object and whether the descriptor is open for writing; the client then
+maps the memory object with a kernel call. The client enforces the access of the descriptor, as the
+kernel enforces only that of the grant, which never narrows: a grant lasts, writable if any grant to
+the process was, until the memory object is destroyed or the process exits. An object lives until
+its name is unlinked and its last open description is dropped: the namespace then releases its
+memory object, which `vfsd` destroys before it receives the next message. A grant does not keep the
+memory object alive: if `vfsd` destroys it before the client maps it, as it does once another
+thread closed the last descriptor of an unlinked object, the mapping fails, as it would have if
+that `close()` had come first. The pages that map the memory object keep their frames, so mappings
+outlive the object.
+
+### Process-Management Protocol
 Process-management messages are nested under `SystemMessageHeader::ProcessManagement`. Only IPC
 whose kernel-stamped source PID is `PROCD` can enter the state-mutating handler.
 

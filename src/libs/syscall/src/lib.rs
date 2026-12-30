@@ -86,6 +86,9 @@ pub mod session;
 /// Named semaphores.
 pub mod semaphore;
 
+/// POSIX shared-memory objects.
+pub mod shm;
+
 /// Signals.
 pub mod signal;
 
@@ -500,6 +503,15 @@ pub enum SystemCallMessageKind {
     SessionBusy = 251,
     /// Host notification of the mode of the console (see `poll::input_message::ConsoleMode`).
     ConsoleMode = 252,
+    /// Multi-part request of `shm_open()`.
+    SharedMemoryOpenRequestPart = 253,
+    SharedMemoryOpenResponse = 254,
+    /// Multi-part request of `shm_unlink()`.
+    SharedMemoryUnlinkRequestPart = 255,
+    SharedMemoryUnlinkResponse = 256,
+    /// Request of `mmap()` for the memory object of a shared-memory descriptor.
+    SharedMemoryMapRequest = 257,
+    SharedMemoryMapResponse = 258,
 }
 // Manual TryFrom<u16> implementation for SystemCallMessageKind.
 impl TryFrom<u16> for SystemCallMessageKind {
@@ -771,6 +783,12 @@ impl TryFrom<u16> for SystemCallMessageKind {
             x if x == SessionFailed as u16 => Ok(SessionFailed),
             x if x == SessionBusy as u16 => Ok(SessionBusy),
             x if x == ConsoleMode as u16 => Ok(ConsoleMode),
+            x if x == SharedMemoryOpenRequestPart as u16 => Ok(SharedMemoryOpenRequestPart),
+            x if x == SharedMemoryOpenResponse as u16 => Ok(SharedMemoryOpenResponse),
+            x if x == SharedMemoryUnlinkRequestPart as u16 => Ok(SharedMemoryUnlinkRequestPart),
+            x if x == SharedMemoryUnlinkResponse as u16 => Ok(SharedMemoryUnlinkResponse),
+            x if x == SharedMemoryMapRequest as u16 => Ok(SharedMemoryMapRequest),
+            x if x == SharedMemoryMapResponse as u16 => Ok(SharedMemoryMapResponse),
             _ => Err(()),
         }
     }

@@ -129,6 +129,10 @@ where
         message_type: MessageType,
     ) -> Result<Vec<Message>, Error> {
         let bytes: Vec<u8> = self.to_bytes();
+        // An empty body has no part, so the destination would never receive a request.
+        if bytes.is_empty() {
+            return Err(Error::new(::sys::error::ErrorCode::InvalidMessage, "message is empty"));
+        }
         let num_parts: u16 = bytes
             .len()
             .div_ceil(SystemCallMessagePart::PAYLOAD_SIZE)

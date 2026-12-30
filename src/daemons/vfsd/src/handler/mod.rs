@@ -15,6 +15,7 @@ mod poll;
 mod readwrite;
 pub(crate) mod record_lock;
 pub(crate) mod semaphore;
+pub(crate) mod shm;
 mod short;
 
 //==================================================================================================
