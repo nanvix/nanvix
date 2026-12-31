@@ -1,0 +1,38 @@
+# Copyright(c) The Maintainers of Nanvix.
+# Licensed under the MIT License.
+
+[package]
+name = "session-init"
+version.workspace = true
+license-file.workspace = true
+edition = "2024"
+authors.workspace = true
+description = "Resident Exec Supervisor of Session Images"
+homepage.workspace = true
+
+[[bin]]
+name = "session-init"
+
+[dependencies]
+config = { workspace = true }
+libc_string = { workspace = true }
+nvx = { workspace = true }
+nvx-crt0 = { workspace = true, features = ["rust-main", "provides-allocator"] }
+proc = { workspace = true, features = ["syscall"] }
+sys = { workspace = true, features = ["kcall"] }
+sysalloc = { workspace = true }
+sysapi = { workspace = true }
+syscall = { workspace = true, features = ["syscall"] }
+syslog = { workspace = true, default-features = true }
+
+[features]
+default = ["panic"]
+trace = ["nvx/trace", "syscall/trace", "syslog/trace", "nvx-crt0/trace"]
+debug = ["nvx/debug", "syscall/debug", "syslog/debug", "nvx-crt0/debug"]
+info = ["nvx/info", "syscall/info", "syslog/info", "nvx-crt0/info"]
+warn = ["nvx/warn", "syscall/warn", "syslog/warn", "nvx-crt0/warn"]
+error = ["nvx/error", "syscall/error", "syslog/error", "nvx-crt0/error"]
+panic = ["nvx/panic", "syscall/panic", "syslog/panic", "nvx-crt0/panic"]
+
+[lints]
+workspace = true
