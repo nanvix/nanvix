@@ -2672,9 +2672,12 @@ fn open_files_follow_renames_and_unlinks() {
     }
     assert!(vfs_unlink("/open-moves/renamed/file").is_err(), "the root has no room left");
     assert!(vfs_rename("/open-moves/renamed/file", "/open-moves/moved").is_err());
-    vfs_rename("/open-moves/0", "/open-moves/z").expect("rename in place, in the full root");
-    // Hiding an open file that a rename replaces can take the room that the rename needs.
-    for filler in [7, 6, 5, 3, 2] {
+    // `Z`, as `0`, is its own short name, so it takes the room of `0`, its single directory entry.
+    vfs_rename("/open-moves/0", "/open-moves/Z").expect("rename in place, in the full root");
+    // Hiding an open file that a rename replaces can take the room that the rename needs. Each
+    // filler takes one directory entry: this frees a run of five, for the long name, and one of
+    // three, for the hidden name.
+    for filler in [10, 9, 8, 7, 6, 4, 3, 2] {
         vfs_unlink(&format!("/open-moves/{}", count - filler)).expect("unlink a filler");
     }
     let long: String = format!("/open-moves/{}", "t".repeat(40));

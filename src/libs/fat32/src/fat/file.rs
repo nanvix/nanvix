@@ -3,10 +3,9 @@
 
 //! FAT file handle implementation.
 //!
-//! Provides a `FatFile` type that wraps a `fatfs::File`, or a [`ReadOnlyFatFile`] on a read-only
-//! filesystem, tracks read/write permissions, writes the directory entry of the file back on every
-//! change, and caches the file size. This type is deliberately marked `!Send + !Sync` to prevent
-//! accidental sharing across threads.
+//! Provides a `FatFile` type that reads and writes a file through its node, and tracks read/write
+//! permissions and the position of the handle in the file. This type is deliberately marked
+//! `!Send + !Sync` to prevent accidental sharing across threads.
 
 //==================================================================================================
 // Imports
@@ -16,23 +15,17 @@ use crate::{
     error::Fat32Error,
     fat::{
         epoch::Epoch,
-        error::{
-            map_fatfs_error,
-            MemoryIoError,
+        node::NodeIndex,
+        tree::{
+            Cursor,
+            Tree,
         },
-        readonly_file::ReadOnlyFatFile,
-        InternalFatFile,
         MAX_FILE_SIZE,
     },
 };
 use ::core::{
     fmt,
     marker::PhantomData,
-};
-use ::fatfs::{
-    Read,
-    Seek,
-    Write,
 };
 
 //==================================================================================================
@@ -51,84 +44,28 @@ pub enum SeekFrom {
 }
 
 //==================================================================================================
-// Internal Enum
-//==================================================================================================
-
-/// Internal file handle that wraps either a `fatfs::File` of a read-write filesystem, or a file of a
-/// read-only filesystem, which the native FAT implementation reads in place.
-pub(super) enum FatFileInner<'a> {
-    /// Wraps a file from a read-write FAT filesystem.
-    ReadWrite(InternalFatFile<'a>),
-    /// Wraps a file from a read-only FAT filesystem.
-    ReadOnly(ReadOnlyFatFile<'a>),
-}
-
-/// Conversion trait for wrapping a `fatfs::File` into [`FatFileInner`].
-pub(super) trait IntoFileInner<'a> {
-    /// Wraps this `fatfs::File` into the appropriate [`FatFileInner`] variant.
-    fn into_file_inner(self) -> FatFileInner<'a>;
-}
-
-impl<'a> IntoFileInner<'a> for InternalFatFile<'a> {
-    fn into_file_inner(self) -> FatFileInner<'a> {
-        FatFileInner::ReadWrite(self)
-    }
-}
-
-impl<'a> IntoFileInner<'a> for ReadOnlyFatFile<'a> {
-    fn into_file_inner(self) -> FatFileInner<'a> {
-        FatFileInner::ReadOnly(self)
-    }
-}
-
-/// Dispatches a method call on `FatFileInner`: the first body runs on a `fatfs::File`, and the
-/// second one on a file of a read-only filesystem.
-macro_rules! dispatch_file {
-    ($self:expr, |$file:ident| $body:expr, |$native:ident| $native_body:expr) => {
-        match &mut $self.inner {
-            FatFileInner::ReadWrite($file) => $body,
-            FatFileInner::ReadOnly($native) => $native_body,
-        }
-    };
-}
-
-//==================================================================================================
 // Structures
 //==================================================================================================
 
 /// A file handle for a file on a FAT filesystem.
 ///
-/// Wraps a `fatfs::File` of a read-write filesystem, or a [`ReadOnlyFatFile`] of a read-only one,
-/// and tracks read/write permissions. The sections below describe the former.
+/// Reads and writes the file through its node, and tracks read/write permissions.
 ///
-/// # Directory Entry
+/// # Node
 ///
-/// Each `fatfs::File` works on a private copy of the directory entry of the
-/// file, which holds the size of the file and its first cluster, and fatfs
-/// writes this copy back to the filesystem only when the file is flushed or
-/// dropped. Writes and truncations through this handle therefore write it back
-/// right away, so that the data and the size of the file are visible to handles
-/// opened afterwards and to `Fat::stat()` while this handle is still open.
-/// Handles that are already open keep their own copies, and do not see changes
-/// made through other handles.
-///
-/// The copy is written back to where the entry was when the file was opened.
-/// Writing to the file after it is removed or renamed therefore overwrites
-/// whatever is there by then, which fatfs warns can corrupt the filesystem.
-///
-/// # File Size
-///
-/// fatfs exposes the size of an open file only through seeking, which walks the
-/// cluster chain of the file. This handle therefore queries the size once, the
-/// first time that it is needed, and caches it. Only writes and truncations
-/// through this handle change the size that it sees, and these keep the cached
-/// size up to date.
+/// The node of the file keeps its directory entry, which holds the size of the file, its first
+/// cluster and its timestamps, and writes the entry to the filesystem on every change. Every handle
+/// of the file, [`Fat::stat()`](super::Fat::stat) and the handles opened afterwards therefore see
+/// the changes made through this handle right away. The node follows the entry of the file when the
+/// file is renamed, and a file that is removed while this handle is open keeps its data until the
+/// last of its handles is dropped.
 ///
 /// # Modification Epoch
 ///
 /// A write or a truncation through this handle modifies the filesystem without
-/// going through [`Fat`](super::Fat) again, so this handle advances the
-/// modification epoch of the filesystem, see [`Fat::epoch()`](super::Fat::epoch),
+/// going through [`Fat`](super::Fat) again, and so does dropping the last handle
+/// of a removed file, which frees the data of the file, so this handle advances
+/// the modification epoch of the filesystem, see [`Fat::epoch()`](super::Fat::epoch),
 /// before it modifies anything.
 ///
 /// # Thread Safety
@@ -139,14 +76,18 @@ macro_rules! dispatch_file {
 /// multi-threading is ever added to guests, code that tries to share file
 /// handles across threads will fail to compile.
 pub struct FatFile<'a> {
-    /// The underlying fatfs file.
-    inner: FatFileInner<'a>,
+    /// Files and directories of the filesystem of the file.
+    tree: &'a Tree,
+    /// Node of the file.
+    node: NodeIndex,
+    /// Position of the handle in the file.
+    position: u64,
+    /// Where the handle was last in the chain of the file.
+    cursor: Cursor,
     /// Whether this file is open for reading.
     can_read: bool,
     /// Whether this file is open for writing.
     can_write: bool,
-    /// Cached file size in bytes, or `None` if it must be queried by seeking.
-    cached_len: Option<u64>,
     /// Modification epoch of the filesystem that this file belongs to.
     epoch: &'a Epoch,
     /// Marker to make this type `!Send + !Sync`.
@@ -158,28 +99,38 @@ pub struct FatFile<'a> {
 //==================================================================================================
 
 impl<'a> FatFile<'a> {
-    /// Creates a new file handle.
+    /// Opens a handle of a file.
     ///
     /// # Parameters
     ///
-    /// - `inner`: The underlying fatfs file handle (read-write or read-only).
+    /// - `tree`: Files and directories of the filesystem of the file.
+    /// - `node`: Node of the file.
     /// - `can_read`: Whether the file is open for reading.
     /// - `can_write`: Whether the file is open for writing.
     /// - `epoch`: Modification epoch of the filesystem that the file belongs to.
-    pub(super) fn new(
-        inner: FatFileInner<'a>,
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::TooManyOpenFiles`] if the file has as many handles as it can count.
+    /// - [`Fat32Error::IoError`] if the node does not exist.
+    pub(super) fn open(
+        tree: &'a Tree,
+        node: NodeIndex,
         can_read: bool,
         can_write: bool,
         epoch: &'a Epoch,
-    ) -> Self {
-        Self {
-            inner,
+    ) -> Result<Self, Fat32Error> {
+        tree.open(node)?;
+        Ok(Self {
+            tree,
+            node,
+            position: 0,
+            cursor: Cursor::default(),
             can_read,
             can_write,
-            cached_len: None,
             epoch,
             _not_send_sync: PhantomData,
-        }
+        })
     }
 
     /// Returns true if this file is open for reading.
@@ -198,23 +149,15 @@ impl<'a> FatFile<'a> {
 
     /// Gets the current file size in bytes.
     ///
-    /// The first call queries the size by seeking, and later calls return the
-    /// cached size without seeking.
-    ///
     /// # Returns
     ///
-    /// The file size, or an error if seeking fails.
+    /// The file size, which the node of the file keeps.
     ///
     /// # Errors
     ///
-    /// - [`Fat32Error::IoError`] if seeking fails.
+    /// - [`Fat32Error::IoError`] if the node of the file does not exist.
     pub fn len(&mut self) -> Result<u64, Fat32Error> {
-        if let Some(len) = self.cached_len {
-            return Ok(len);
-        }
-        let len: u64 = dispatch_file!(self, |file| { seek_len(file) }, |file| file.len())?;
-        self.cached_len = Some(len);
-        Ok(len)
+        Ok(self.tree.stat(self.node)?.size)
     }
 
     /// Returns true if the file is empty.
@@ -244,14 +187,16 @@ impl<'a> FatFile<'a> {
         if !self.can_read {
             return Err(Fat32Error::PermissionDenied);
         }
-        dispatch_file!(self, |file| { file.read(buf).map_err(map_fatfs_error) }, |file| file
-            .read(buf))
+        let count: usize = self
+            .tree
+            .read_at(self.node, self.position, buf, &mut self.cursor)?;
+        self.position += count as u64;
+        Ok(count)
     }
 
     /// Writes data to the file.
     ///
-    /// Writes the directory entry of the file back to the filesystem, so that
-    /// the data is visible to handles opened afterwards.
+    /// The file grows as the write needs, and the write stamps it as modified.
     ///
     /// # Parameters
     ///
@@ -259,29 +204,24 @@ impl<'a> FatFile<'a> {
     ///
     /// # Returns
     ///
-    /// The number of bytes written, or an error.
+    /// The number of bytes written, which is less than the size of `buf` if the filesystem fills up.
     ///
     /// # Errors
     ///
     /// - [`Fat32Error::ReadOnly`] if file is not open for writing.
     /// - [`Fat32Error::NoSpace`] if filesystem is full.
+    /// - [`Fat32Error::FileTooLarge`] if the position is at the largest size of a file.
     /// - [`Fat32Error::IoError`] on write failure.
     pub fn write(&mut self, buf: &[u8]) -> Result<usize, Fat32Error> {
         if !self.can_write {
             return Err(Fat32Error::ReadOnly);
         }
         self.epoch.advance();
-        let result: Result<usize, Fat32Error> =
-            dispatch_file!(self, |file| { file.write(buf).map_err(map_fatfs_error) }, |_file| Err(
-                Fat32Error::ReadOnly
-            ));
-        // A write that ends past the end of the file grows the file up to where the write ends.
-        // Drop the cached size if the write fails, so that it is queried again.
-        self.cached_len = match self.cached_len {
-            Some(len) if result.is_ok() => self.position().ok().map(|end| end.max(len)),
-            _ => None,
-        };
-        self.write_back(result)
+        let count: usize = self
+            .tree
+            .write_at(self.node, self.position, buf, &mut self.cursor)?;
+        self.position += count as u64;
+        Ok(count)
     }
 
     /// Seeks to a position in the file.
@@ -300,26 +240,25 @@ impl<'a> FatFile<'a> {
     ///
     /// - [`Fat32Error::InvalidPath`] if the target position is negative, or past the largest size
     ///   of a file, [`MAX_FILE_SIZE`].
-    /// - [`Fat32Error::IoError`] if seeking to an invalid position.
+    /// - [`Fat32Error::IoError`] if the node of the file does not exist.
     pub fn seek(&mut self, pos: SeekFrom) -> Result<u64, Fat32Error> {
-        dispatch_file!(self, |file| { file.seek(pos.into()).map_err(map_fatfs_error) }, |file| {
-            file.seek(pos)
-        })
+        let size: u64 = self.len()?;
+        self.position = seek_target(self.position, size, pos)?;
+        Ok(self.position)
     }
 
     /// Flushes any buffered data to the filesystem.
     ///
+    /// Writes go to the filesystem right away, so there is nothing to flush.
+    ///
     /// # Errors
     ///
-    /// - [`Fat32Error::IoError`] on flush failure.
+    /// None.
     pub fn flush(&mut self) -> Result<(), Fat32Error> {
-        dispatch_file!(self, |file| { file.flush().map_err(map_fatfs_error) }, |_file| Ok(()))
+        Ok(())
     }
 
     /// Truncates the file at the current position.
-    ///
-    /// Writes the directory entry of the file back to the filesystem, so that
-    /// the truncation is visible to handles opened afterwards.
     ///
     /// # Errors
     ///
@@ -330,77 +269,14 @@ impl<'a> FatFile<'a> {
             return Err(Fat32Error::ReadOnly);
         }
         self.epoch.advance();
-        let result: Result<(), Fat32Error> =
-            dispatch_file!(self, |file| { file.truncate().map_err(map_fatfs_error) }, |_file| Err(
-                Fat32Error::ReadOnly
-            ));
-        // Truncating sets the size of the file to the current position. Drop the cached size if
-        // the truncation fails, so that it is queried again.
-        self.cached_len = if result.is_ok() {
-            self.position().ok()
-        } else {
-            None
-        };
-        self.write_back(result)
-    }
-
-    /// Writes the directory entry of the file back to the filesystem after an
-    /// operation that may have changed it.
-    ///
-    /// # Parameters
-    ///
-    /// - `result`: The result of the operation.
-    ///
-    /// # Returns
-    ///
-    /// The result of the operation, or an error if it succeeded but writing the
-    /// directory entry back failed.
-    ///
-    /// # Errors
-    ///
-    /// - [`Fat32Error::IoError`] if writing the directory entry back fails.
-    fn write_back<T>(&mut self, result: Result<T, Fat32Error>) -> Result<T, Fat32Error> {
-        // Write the entry back even if the operation failed, because fatfs may change the entry
-        // before failing, for example when it allocates the first cluster of the file.
-        let flushed: Result<(), Fat32Error> = self.flush();
-        let value: T = result?;
-        flushed?;
-        Ok(value)
-    }
-
-    /// Returns the current position in the file.
-    ///
-    /// Seeking zero bytes from the current position does not walk the cluster
-    /// chain of the file, so this is cheap.
-    ///
-    /// # Errors
-    ///
-    /// - [`Fat32Error::IoError`] if seeking fails.
-    fn position(&mut self) -> Result<u64, Fat32Error> {
-        dispatch_file!(
-            self,
-            |file| {
-                file.seek(::fatfs::SeekFrom::Current(0))
-                    .map_err(map_fatfs_error)
-            },
-            |file| file.seek(SeekFrom::Current(0))
-        )
+        self.tree
+            .set_len(self.node, self.position, &mut self.cursor)
     }
 }
 
 //==================================================================================================
 // Trait Implementations
 //==================================================================================================
-
-impl From<SeekFrom> for ::fatfs::SeekFrom {
-    fn from(pos: SeekFrom) -> Self {
-        match pos {
-            SeekFrom::Start(offset) => Self::Start(offset),
-            SeekFrom::End(offset) => Self::End(offset),
-            SeekFrom::Current(offset) => Self::Current(offset),
-        }
-    }
-}
 
 impl fmt::Debug for FatFile<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -411,40 +287,20 @@ impl fmt::Debug for FatFile<'_> {
     }
 }
 
+impl Drop for FatFile<'_> {
+    fn drop(&mut self) {
+        if self.tree.frees_on_close(self.node) {
+            self.epoch.advance();
+        }
+        // Closing fails only if the chain of a file that was removed while it was open is broken,
+        // whose clusters then stay allocated, which a handle that is dropped cannot report.
+        let _ = self.tree.close(self.node);
+    }
+}
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
-
-/// Queries the size of a file by seeking, and restores its position.
-///
-/// fatfs exposes the size of an open file only through seeking to its end, which walks the cluster
-/// chain of the file.
-///
-/// # Parameters
-///
-/// - `file`: The file to query.
-///
-/// # Returns
-///
-/// The size of the file in bytes, or an error if seeking fails.
-///
-/// # Errors
-///
-/// - [`Fat32Error::IoError`] if seeking fails.
-pub(super) fn seek_len<F>(file: &mut F) -> Result<u64, Fat32Error>
-where
-    F: Seek<Error = ::fatfs::Error<MemoryIoError>>,
-{
-    let current: u64 = file
-        .seek(::fatfs::SeekFrom::Current(0))
-        .map_err(map_fatfs_error)?;
-    let size: u64 = file
-        .seek(::fatfs::SeekFrom::End(0))
-        .map_err(map_fatfs_error)?;
-    file.seek(::fatfs::SeekFrom::Start(current))
-        .map_err(map_fatfs_error)?;
-    Ok(size)
-}
 
 /// Returns the position that a seek reaches in a file.
 ///
