@@ -20,8 +20,8 @@ use ::core::mem::ManuallyDrop;
 use ::fat32::{
     Fat32Error,
     ReadOnlyFatFile,
+    SeekFrom,
 };
-use ::fatfs::SeekFrom;
 use ::sysapi::unistd::file_seek;
 
 //==================================================================================================
@@ -364,7 +364,7 @@ impl ReadOnlyFile {
     ///   file.
     /// - [`Fat32Error::IoError`] if seeking fails.
     pub fn seek(&mut self, whence: i32, offset: i64) -> Result<u64, Fat32Error> {
-        let pos: ::fatfs::SeekFrom = seek_from(whence, offset)?;
+        let pos: SeekFrom = seek_from(whence, offset)?;
         state::with_storage_lock(|| self.inner.seek(pos))
     }
 
@@ -411,16 +411,16 @@ impl Drop for ReadOnlyFile {
 /// # Errors
 ///
 /// - [`Fat32Error::InvalidArgument`] if `whence` is invalid or offset is negative for `SEEK_SET`.
-fn seek_from(whence: i32, offset: i64) -> Result<::fatfs::SeekFrom, Fat32Error> {
+fn seek_from(whence: i32, offset: i64) -> Result<SeekFrom, Fat32Error> {
     match whence {
         file_seek::SEEK_SET => {
             if offset < 0 {
                 return Err(Fat32Error::InvalidArgument);
             }
-            Ok(::fatfs::SeekFrom::Start(offset as u64))
+            Ok(SeekFrom::Start(offset as u64))
         },
-        file_seek::SEEK_CUR => Ok(::fatfs::SeekFrom::Current(offset)),
-        file_seek::SEEK_END => Ok(::fatfs::SeekFrom::End(offset)),
+        file_seek::SEEK_CUR => Ok(SeekFrom::Current(offset)),
+        file_seek::SEEK_END => Ok(SeekFrom::End(offset)),
         _ => Err(Fat32Error::InvalidArgument),
     }
 }

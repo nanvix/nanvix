@@ -143,7 +143,10 @@ impl Tree {
             (Err(error), None) => return Err(error),
         };
         let offset: usize = self.place(parent_directory, first_slot, &entry_slots(name, &entry))?;
-        Ok(self.nodes()?.find_or_insert(offset, &entry))
+        let mut nodes: RefMut<'_, NodeTable> = self.nodes()?;
+        let node: NodeIndex = nodes.find_or_insert(offset, &entry);
+        nodes.get_mut(node)?.slots = count;
+        Ok(node)
     }
 
     /// Removes a file.
@@ -322,7 +325,9 @@ impl Tree {
         if let Some(node) = node {
             let mut nodes: RefMut<'_, NodeTable> = self.nodes()?;
             nodes.relocate(node, Some(offset))?;
-            nodes.get_mut(node)?.entry = entry;
+            let moved: &mut Node = nodes.get_mut(node)?;
+            moved.entry = entry;
+            moved.slots = count;
         }
         if let Some((at, mut dot_dot)) = dot_dot {
             dot_dot.set_first_cluster(fat_type, self.parent_cluster(new_parent, target));

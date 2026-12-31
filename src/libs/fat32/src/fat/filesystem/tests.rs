@@ -205,12 +205,12 @@ fn file_len_follows_writes() {
     file.write(b" world").expect("write should succeed");
     assert_eq!(file.len().expect("len should succeed"), 11, "append should grow the file");
 
-    file.seek(::fatfs::SeekFrom::Start(0))
+    file.seek(crate::SeekFrom::Start(0))
         .expect("seek should succeed");
     file.write(b"J").expect("write should succeed");
     assert_eq!(file.len().expect("len should succeed"), 11, "overwrite should keep the size");
 
-    file.seek(::fatfs::SeekFrom::Start(0))
+    file.seek(crate::SeekFrom::Start(0))
         .expect("seek should succeed");
     let mut buf: [u8; 64] = [0u8; 64];
     let n: usize = file.read(&mut buf).expect("read should succeed");
@@ -246,12 +246,12 @@ fn file_len_follows_truncation() {
     file.write(b"hello world").expect("write should succeed");
     assert_eq!(file.len().expect("len should succeed"), 11, "write should grow the file");
 
-    file.seek(::fatfs::SeekFrom::Start(5))
+    file.seek(crate::SeekFrom::Start(5))
         .expect("seek should succeed");
     file.truncate().expect("truncate should succeed");
     assert_eq!(file.len().expect("len should succeed"), 5, "truncate should shrink the file");
 
-    file.seek(::fatfs::SeekFrom::Start(0))
+    file.seek(crate::SeekFrom::Start(0))
         .expect("seek should succeed");
     file.truncate().expect("truncate should succeed");
     assert_eq!(file.len().expect("len should succeed"), 0, "truncate should empty the file");
@@ -441,7 +441,7 @@ fn truncation_visible_to_new_handles() {
     let expectations: [(u64, &[u8]); 2] = [(5, b"hello"), (0, b"")];
     for (position, expected) in expectations {
         writer
-            .seek(::fatfs::SeekFrom::Start(position))
+            .seek(crate::SeekFrom::Start(position))
             .expect("seek should succeed");
         writer.truncate().expect("truncate should succeed");
         let mut reader: FatFile<'_> = fat
@@ -521,6 +521,32 @@ fn stat_file() {
     assert_eq!(info.size, 5, "file size should be 5");
 }
 
+/// Tests that stat reports the number of directory entries that an entry spans: none for the root,
+/// and one for the short name and one per 13 characters of the long name of a file or directory.
+#[test]
+fn stat_reports_entry_spans() {
+    let fat: FatHandle = FatHandle::new();
+    fat.mkdir(&test_path("Long Directory Name"))
+        .expect("mkdir should succeed");
+    for name in [
+        "a.txt",
+        "Long Directory Name/abcdefghijklmnopqrstuvwxyz0123.txt",
+    ] {
+        fat.open(&test_path(name), false, true, true, false)
+            .expect("create should succeed");
+    }
+    let entries = |path: &str| {
+        fat.stat(&test_path(path))
+            .expect("stat should succeed")
+            .entries
+    };
+    assert_eq!(entries(""), 0, "root");
+    assert_eq!(entries("a.txt"), 2, "one long entry");
+    assert_eq!(entries("LONGDI~1"), 3, "directory with two long entries, by its short name");
+    let name: &str = "LONGDI~1/abcdefghijklmnopqrstuvwxyz0123.txt";
+    assert_eq!(entries(name), 4, "file with three long entries, through a short name");
+}
+
 /// Tests stat on a non-existent path.
 #[test]
 fn stat_nonexistent() {
@@ -529,6 +555,17 @@ fn stat_nonexistent() {
     assert_eq!(result.unwrap_err(), Fat32Error::NotFound);
 }
 
+/// Tests that a path through a file names no directory.
+#[test]
+fn paths_through_files_fail() {
+    let fat: FatHandle = FatHandle::new();
+    fat.create_new(&test_path("file.txt"), false, true)
+        .expect("create should succeed");
+    let stat: Result<FatStat, Fat32Error> = fat.stat(&test_path("file.txt/child"));
+    assert_eq!(stat.unwrap_err(), Fat32Error::NotADirectory);
+    let listing: Result<Vec<FatDirEntry>, Fat32Error> = fat.read_dir(&test_path("file.txt"));
+    assert_eq!(listing.unwrap_err(), Fat32Error::NotADirectory);
+}
 /// Tests lookup through a long file name's short alias.
 #[test]
 fn stat_short_name_alias() {
@@ -918,6 +955,55 @@ fn non_ascii_name_outside_bmp_fails() {
     assert!(sorted_names(&fat, "").is_empty(), "no file should be created");
 }
 
+/// Helper: creates `z.txt`, with `wrong`, and then `\u{FFFD}.txt`, with `right file`, in the
+/// formatted image, and puts an unpaired surrogate in place of the `z` of the long name of the
+/// former, which then shows as `\u{FFFD}.txt` too. Shared with the read-only tests.
+pub(super) fn seed_surrogate_collision(image: &mut [u8]) {
+    {
+        let fat: Fat = unsafe { Fat::from_memory(image.as_mut_ptr(), image.len()) }.expect("fat");
+        for (name, data) in [
+            ("z.txt", b"wrong" as &[u8]),
+            ("\u{FFFD}.txt", b"right file"),
+        ] {
+            let mut file: FatFile<'_> = fat
+                .create_new(&test_path(name), false, true)
+                .expect("create should succeed");
+            write_all(&mut file, data);
+        }
+    }
+    let short: usize = image
+        .windows(11)
+        .position(|name: &[u8]| name == b"Z       TXT")
+        .expect("short entry");
+    // The first UTF-16 unit of the long entry right before the short entry.
+    image[short - 31..short - 29].copy_from_slice(&0xD800u16.to_le_bytes());
+}
+
+/// Tests that a long name that holds an unpaired surrogate, which shows as U+FFFD, names nothing:
+/// the file whose long name is `\u{FFFD}.txt` is the one that `stat()`, `file_raw_region()` and
+/// `open()` find by that name, although the other one comes first, which only its short name names.
+#[test]
+fn unpaired_surrogates_name_nothing() {
+    let (fat, mut image): (Fat, Vec<u8>) = make_fat(IMG_SIZE);
+    drop(fat);
+    seed_surrogate_collision(&mut image);
+    let fat: Fat = unsafe { Fat::from_memory(image.as_mut_ptr(), IMG_SIZE) }.expect("fat");
+    let path: FatResolvedPath = test_path("\u{FFFD}.txt");
+    assert_eq!(fat.stat(&path).expect("stat").size, 10, "stat");
+    let (data, len): (*const u8, usize) = fat.file_raw_region(&path).expect("region");
+    // SAFETY: The region lies in the image, which outlives this borrow.
+    assert_eq!(unsafe { core::slice::from_raw_parts(data, len) }, b"right file", "region");
+    {
+        let mut reader: FatFile<'_> = fat
+            .open(&path, true, false, false, false)
+            .expect("open for read should succeed");
+        assert_eq!(read_to_end(&mut reader), b"right file", "open");
+    }
+    assert_eq!(fat.stat(&test_path("Z.TXT")).expect("stat").size, 5, "short name");
+    assert_eq!(fat.canonical_path(&test_path("z.txt")), "Z.TXT", "canonical spelling");
+    drop(fat);
+}
+
 // -- rejected name tests -----------------------------------------------------
 
 /// Helper: returns names that fatfs rejects, with a reserved character, with a character outside
@@ -1149,7 +1235,7 @@ fn epoch_advances_on_handle_changes() {
     assert_advances_epoch(&fat, "write()", || {
         file.write(b"hello world").expect("write should succeed");
     });
-    file.seek(::fatfs::SeekFrom::Start(5))
+    file.seek(crate::SeekFrom::Start(5))
         .expect("seek should succeed");
     assert_advances_epoch(&fat, "truncate()", || {
         file.truncate().expect("truncate should succeed");

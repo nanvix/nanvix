@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 use super::{
-    tests::test_path,
+    tests::{
+        seed_surrogate_collision,
+        test_path,
+    },
     *,
 };
 use crate::fat::RawMemoryStorage;
@@ -187,6 +190,39 @@ fn readonly_read_dir() {
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     assert!(names.contains(&"hello.txt"), "should contain hello.txt");
     assert!(names.contains(&"subdir"), "should contain subdir");
+}
+
+/// Tests that on a read-only filesystem, a long name that holds an unpaired surrogate, which shows
+/// as U+FFFD, names nothing: the read-only opens, `stat()` and `file_raw_region()` find the file
+/// whose long name is `\u{FFFD}.txt` by that name, although the other one comes first.
+#[test]
+fn readonly_unpaired_surrogates_name_nothing() {
+    let mut image: Vec<u8> = vec![0u8; IMG_SIZE];
+    {
+        let mut storage: RawMemoryStorage =
+            unsafe { RawMemoryStorage::new(image.as_mut_ptr(), IMG_SIZE).expect("valid storage") };
+        ::fatfs::format_volume(&mut storage, ::fatfs::FormatVolumeOptions::new())
+            .expect("format should succeed");
+    }
+    seed_surrogate_collision(&mut image);
+    let fat: Fat = unsafe { Fat::from_memory_readonly(image.as_ptr(), IMG_SIZE) }.expect("fat");
+    let path: FatResolvedPath = test_path("\u{FFFD}.txt");
+    let mut buf: [u8; 64] = [0u8; 64];
+    {
+        let mut file: ReadOnlyFatFile<'_> = fat.open_readonly(&path).expect("open_readonly");
+        let n: usize = file.read(&mut buf).expect("read should succeed");
+        assert_eq!(&buf[..n], b"right file", "open_readonly");
+        let mut file = fat
+            .open(&path, true, false, false, false)
+            .expect("open for read should succeed");
+        let n: usize = file.read(&mut buf).expect("read should succeed");
+        assert_eq!(&buf[..n], b"right file", "open");
+    }
+    assert_eq!(fat.stat(&path).expect("stat").size, 10, "stat");
+    let (data, len): (*const u8, usize) = fat.file_raw_region(&path).expect("region");
+    // SAFETY: The region lies in the image, which outlives this borrow.
+    assert_eq!(unsafe { core::slice::from_raw_parts(data, len) }, b"right file", "region");
+    drop(fat);
 }
 
 // -- Read-only epoch ---------------------------------------------------------

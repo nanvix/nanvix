@@ -3,10 +3,10 @@
 
 //! FAT file handle implementation.
 //!
-//! Provides a `FatFile` type that wraps a `fatfs::File`, tracks read/write
-//! permissions, writes the directory entry of the file back on every change,
-//! and caches the file size. This type is deliberately marked `!Send + !Sync`
-//! to prevent accidental sharing across threads.
+//! Provides a `FatFile` type that wraps a `fatfs::File`, or a [`ReadOnlyFatFile`] on a read-only
+//! filesystem, tracks read/write permissions, writes the directory entry of the file back on every
+//! change, and caches the file size. This type is deliberately marked `!Send + !Sync` to prevent
+//! accidental sharing across threads.
 
 //==================================================================================================
 // Imports
@@ -20,8 +20,9 @@ use crate::{
             map_fatfs_error,
             MemoryIoError,
         },
+        readonly_file::ReadOnlyFatFile,
         InternalFatFile,
-        ReadOnlyInternalFatFile,
+        MAX_FILE_SIZE,
     },
 };
 use ::core::{
@@ -31,20 +32,35 @@ use ::core::{
 use ::fatfs::{
     Read,
     Seek,
-    SeekFrom,
     Write,
 };
+
+//==================================================================================================
+// Enumerations
+//==================================================================================================
+
+/// A position in a file to seek to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeekFrom {
+    /// An offset from the start of the file.
+    Start(u64),
+    /// An offset from the end of the file.
+    End(i64),
+    /// An offset from the current position.
+    Current(i64),
+}
 
 //==================================================================================================
 // Internal Enum
 //==================================================================================================
 
-/// Internal file handle that wraps either a read-write or read-only `fatfs::File`.
+/// Internal file handle that wraps either a `fatfs::File` of a read-write filesystem, or a file of a
+/// read-only filesystem, which the native FAT implementation reads in place.
 pub(super) enum FatFileInner<'a> {
     /// Wraps a file from a read-write FAT filesystem.
     ReadWrite(InternalFatFile<'a>),
     /// Wraps a file from a read-only FAT filesystem.
-    ReadOnly(ReadOnlyInternalFatFile<'a>),
+    ReadOnly(ReadOnlyFatFile<'a>),
 }
 
 /// Conversion trait for wrapping a `fatfs::File` into [`FatFileInner`].
@@ -59,19 +75,19 @@ impl<'a> IntoFileInner<'a> for InternalFatFile<'a> {
     }
 }
 
-impl<'a> IntoFileInner<'a> for ReadOnlyInternalFatFile<'a> {
+impl<'a> IntoFileInner<'a> for ReadOnlyFatFile<'a> {
     fn into_file_inner(self) -> FatFileInner<'a> {
         FatFileInner::ReadOnly(self)
     }
 }
 
-/// Dispatches a method call on `FatFileInner`, executing the same body
-/// regardless of the storage variant.
+/// Dispatches a method call on `FatFileInner`: the first body runs on a `fatfs::File`, and the
+/// second one on a file of a read-only filesystem.
 macro_rules! dispatch_file {
-    ($self:expr, |$file:ident| $body:expr) => {
+    ($self:expr, |$file:ident| $body:expr, |$native:ident| $native_body:expr) => {
         match &mut $self.inner {
             FatFileInner::ReadWrite($file) => $body,
-            FatFileInner::ReadOnly($file) => $body,
+            FatFileInner::ReadOnly($native) => $native_body,
         }
     };
 }
@@ -82,7 +98,8 @@ macro_rules! dispatch_file {
 
 /// A file handle for a file on a FAT filesystem.
 ///
-/// Wraps a `fatfs::File` and tracks read/write permissions.
+/// Wraps a `fatfs::File` of a read-write filesystem, or a [`ReadOnlyFatFile`] of a read-only one,
+/// and tracks read/write permissions. The sections below describe the former.
 ///
 /// # Directory Entry
 ///
@@ -195,7 +212,7 @@ impl<'a> FatFile<'a> {
         if let Some(len) = self.cached_len {
             return Ok(len);
         }
-        let len: u64 = dispatch_file!(self, |file| { seek_len(file) })?;
+        let len: u64 = dispatch_file!(self, |file| { seek_len(file) }, |file| file.len())?;
         self.cached_len = Some(len);
         Ok(len)
     }
@@ -227,7 +244,8 @@ impl<'a> FatFile<'a> {
         if !self.can_read {
             return Err(Fat32Error::PermissionDenied);
         }
-        dispatch_file!(self, |file| { file.read(buf).map_err(map_fatfs_error) })
+        dispatch_file!(self, |file| { file.read(buf).map_err(map_fatfs_error) }, |file| file
+            .read(buf))
     }
 
     /// Writes data to the file.
@@ -254,7 +272,9 @@ impl<'a> FatFile<'a> {
         }
         self.epoch.advance();
         let result: Result<usize, Fat32Error> =
-            dispatch_file!(self, |file| { file.write(buf).map_err(map_fatfs_error) });
+            dispatch_file!(self, |file| { file.write(buf).map_err(map_fatfs_error) }, |_file| Err(
+                Fat32Error::ReadOnly
+            ));
         // A write that ends past the end of the file grows the file up to where the write ends.
         // Drop the cached size if the write fails, so that it is queried again.
         self.cached_len = match self.cached_len {
@@ -266,6 +286,8 @@ impl<'a> FatFile<'a> {
 
     /// Seeks to a position in the file.
     ///
+    /// A position past the end of the file is clamped to the end of the file.
+    ///
     /// # Parameters
     ///
     /// - `pos`: The target seek position.
@@ -276,9 +298,13 @@ impl<'a> FatFile<'a> {
     ///
     /// # Errors
     ///
+    /// - [`Fat32Error::InvalidPath`] if the target position is negative, or past the largest size
+    ///   of a file, [`MAX_FILE_SIZE`].
     /// - [`Fat32Error::IoError`] if seeking to an invalid position.
     pub fn seek(&mut self, pos: SeekFrom) -> Result<u64, Fat32Error> {
-        dispatch_file!(self, |file| { file.seek(pos).map_err(map_fatfs_error) })
+        dispatch_file!(self, |file| { file.seek(pos.into()).map_err(map_fatfs_error) }, |file| {
+            file.seek(pos)
+        })
     }
 
     /// Flushes any buffered data to the filesystem.
@@ -287,7 +313,7 @@ impl<'a> FatFile<'a> {
     ///
     /// - [`Fat32Error::IoError`] on flush failure.
     pub fn flush(&mut self) -> Result<(), Fat32Error> {
-        dispatch_file!(self, |file| { file.flush().map_err(map_fatfs_error) })
+        dispatch_file!(self, |file| { file.flush().map_err(map_fatfs_error) }, |_file| Ok(()))
     }
 
     /// Truncates the file at the current position.
@@ -305,7 +331,9 @@ impl<'a> FatFile<'a> {
         }
         self.epoch.advance();
         let result: Result<(), Fat32Error> =
-            dispatch_file!(self, |file| { file.truncate().map_err(map_fatfs_error) });
+            dispatch_file!(self, |file| { file.truncate().map_err(map_fatfs_error) }, |_file| Err(
+                Fat32Error::ReadOnly
+            ));
         // Truncating sets the size of the file to the current position. Drop the cached size if
         // the truncation fails, so that it is queried again.
         self.cached_len = if result.is_ok() {
@@ -349,13 +377,30 @@ impl<'a> FatFile<'a> {
     ///
     /// - [`Fat32Error::IoError`] if seeking fails.
     fn position(&mut self) -> Result<u64, Fat32Error> {
-        dispatch_file!(self, |file| { file.seek(SeekFrom::Current(0)).map_err(map_fatfs_error) })
+        dispatch_file!(
+            self,
+            |file| {
+                file.seek(::fatfs::SeekFrom::Current(0))
+                    .map_err(map_fatfs_error)
+            },
+            |file| file.seek(SeekFrom::Current(0))
+        )
     }
 }
 
 //==================================================================================================
 // Trait Implementations
 //==================================================================================================
+
+impl From<SeekFrom> for ::fatfs::SeekFrom {
+    fn from(pos: SeekFrom) -> Self {
+        match pos {
+            SeekFrom::Start(offset) => Self::Start(offset),
+            SeekFrom::End(offset) => Self::End(offset),
+            SeekFrom::Current(offset) => Self::Current(offset),
+        }
+    }
+}
 
 impl fmt::Debug for FatFile<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -390,9 +435,41 @@ pub(super) fn seek_len<F>(file: &mut F) -> Result<u64, Fat32Error>
 where
     F: Seek<Error = ::fatfs::Error<MemoryIoError>>,
 {
-    let current: u64 = file.seek(SeekFrom::Current(0)).map_err(map_fatfs_error)?;
-    let size: u64 = file.seek(SeekFrom::End(0)).map_err(map_fatfs_error)?;
-    file.seek(SeekFrom::Start(current))
+    let current: u64 = file
+        .seek(::fatfs::SeekFrom::Current(0))
+        .map_err(map_fatfs_error)?;
+    let size: u64 = file
+        .seek(::fatfs::SeekFrom::End(0))
+        .map_err(map_fatfs_error)?;
+    file.seek(::fatfs::SeekFrom::Start(current))
         .map_err(map_fatfs_error)?;
     Ok(size)
+}
+
+/// Returns the position that a seek reaches in a file.
+///
+/// # Parameters
+///
+/// - `position`: The current position in the file.
+/// - `size`: The size of the file.
+/// - `pos`: The target seek position.
+///
+/// # Returns
+///
+/// The target position, clamped to the end of the file.
+///
+/// # Errors
+///
+/// - [`Fat32Error::InvalidPath`] if the target position is negative, or past the largest size of a
+///   file, [`MAX_FILE_SIZE`].
+pub(super) fn seek_target(position: u64, size: u64, pos: SeekFrom) -> Result<u64, Fat32Error> {
+    let target: Option<u64> = match pos {
+        SeekFrom::Start(offset) => Some(offset),
+        SeekFrom::End(offset) => size.checked_add_signed(offset),
+        SeekFrom::Current(offset) => position.checked_add_signed(offset),
+    };
+    target
+        .filter(|&target: &u64| target <= MAX_FILE_SIZE)
+        .map(|target: u64| target.min(size))
+        .ok_or(Fat32Error::InvalidPath)
 }

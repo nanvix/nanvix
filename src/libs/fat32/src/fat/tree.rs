@@ -24,6 +24,7 @@ use crate::{
             NodeTable,
             ROOT,
         },
+        short_name,
         table::ClusterEntry,
         timestamp::date_to_unix,
         volume::Volume,
@@ -124,6 +125,11 @@ impl Tree {
         }
     }
 
+    /// Returns the volume of the tree.
+    pub(crate) fn volume(&self) -> &Volume {
+        &self.volume
+    }
+
     /// Looks a path up.
     ///
     /// # Parameters
@@ -151,7 +157,9 @@ impl Tree {
                 .directory(node)?
                 .find(&self.volume, name)?
                 .ok_or(Fat32Error::NotFound)?;
-            node = self.nodes()?.find_or_insert(found.offset, &found.entry);
+            let mut nodes: RefMut<'_, NodeTable> = self.nodes()?;
+            node = nodes.find_or_insert(found.offset, &found.entry);
+            nodes.get_mut(node)?.slots = found.slot_count;
         }
         Ok(node)
     }
@@ -163,6 +171,16 @@ impl Tree {
     /// - [`Fat32Error::IoError`] if the node does not exist.
     pub(crate) fn stat(&self, node: NodeIndex) -> Result<NodeStat, Fat32Error> {
         Ok(stat_of(self.nodes()?.get(node)?))
+    }
+
+    /// Returns the number of slots that the entry of a node takes in its directory: its long entries
+    /// and its short entry, none for the root directory.
+    ///
+    /// # Errors
+    ///
+    /// - [`Fat32Error::IoError`] if the node does not exist.
+    pub(crate) fn slots(&self, node: NodeIndex) -> Result<u32, Fat32Error> {
+        Ok(self.nodes()?.get(node)?.slots)
     }
 
     /// Lists the files and directories of a directory, but `.` and `..`, which get nodes.
@@ -180,6 +198,7 @@ impl Tree {
             }
             let mut nodes: RefMut<'_, NodeTable> = self.nodes()?;
             let index: NodeIndex = nodes.find_or_insert(entry.offset, &entry.entry);
+            nodes.get_mut(index)?.slots = entry.slot_count;
             listings.push(Listing {
                 stat: stat_of(nodes.get(index)?),
                 name: entry.name,
@@ -189,7 +208,8 @@ impl Tree {
     }
 
     /// Returns the canonical spelling of a path, in which each component that names an entry is the
-    /// name of the entry: its long name, or its short name if it has none.
+    /// name of the entry: its long name, or its short name if it has none, or if no path spells its
+    /// long name (see [`NamedEntry::exact`]).
     ///
     /// The paths that name an entry by its short name, or in another case of ASCII letters, thus
     /// have one spelling. The component that names no entry, if any, and those that follow it keep
@@ -212,7 +232,11 @@ impl Tree {
             {
                 directory = Some(Directory::of(&self.volume, &found.entry));
             }
-            parts.push(found.name);
+            parts.push(if found.exact {
+                found.name
+            } else {
+                short_name::decode(&found.entry.name, found.entry.case)
+            });
         }
         parts.extend(components.map(String::from));
         parts.join("/")
