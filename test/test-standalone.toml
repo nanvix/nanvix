@@ -1133,3 +1133,18 @@ program_args = "--snapshot --hostfs-open"
 extra_nanvixd_args = "-mount ./bin/mount-test-data -kernel-args snapshot"
 expected_output = "hostfs file open"
 expected_exit_code = 255
+
+#===================================================================================================
+# Session Tests
+#===================================================================================================
+
+# The exec supervisor of a session image runs the programs of a ramfs image in one boot. Its time
+# limit leaves the teardown of a VM that does not stop, which may take three times the 2-minute
+# grace period of the executor, the time to end within the budget of a CI shard. A step of the test
+# waits for half of it at most, so that a step that stalls reports what it waited for.
+[[tests]]
+build_modes = ["debug", "release"]
+executor = "session"
+program = "./bin/session-init.initrd"
+extra_nanvixd_args = "-ramfs ./bin/session-init-test.img"
+time_limit_ms = 120000

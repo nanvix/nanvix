@@ -43,6 +43,29 @@ pub(crate) enum TestOutcome {
 ///
 /// # Description
 ///
+/// Error of a test that its time limit does not make a timeout, which its executor may still be
+/// stopping once the limit expires: the test failed before the limit expired, or in its teardown,
+/// which the limit does not cover. [`TestDeadline::outcome()`] reports it as a failure. It reads as
+/// the error that it holds.
+///
+#[derive(Debug)]
+pub(crate) struct DeadlineExempt(pub(crate) ::anyhow::Error);
+
+impl ::std::fmt::Display for DeadlineExempt {
+    fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        ::std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl ::std::error::Error for DeadlineExempt {
+    fn source(&self) -> Option<&(dyn ::std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+///
+/// # Description
+///
 /// Time limit of a running test.
 ///
 /// The deadline hands a cancellation token to the executor of the test, and cancels it once the
@@ -125,12 +148,15 @@ impl TestDeadline {
     /// # Return Value
     ///
     /// Returns [`TestOutcome::TimedOut`] when the test failed after its time limit expired, which
-    /// makes its executor stop it, and the result of the test otherwise.
+    /// makes its executor stop it, unless its error is exempt from the limit ([`DeadlineExempt`]),
+    /// and the result of the test otherwise.
     ///
     pub(crate) fn outcome(&self, result: Result<()>) -> TestOutcome {
         match result {
             Ok(()) => TestOutcome::Passed,
-            Err(_) if self.expired.load(Ordering::SeqCst) => TestOutcome::TimedOut,
+            Err(error) if self.expired.load(Ordering::SeqCst) && !error.is::<DeadlineExempt>() => {
+                TestOutcome::TimedOut
+            },
             Err(error) => TestOutcome::Failed(error),
         }
     }

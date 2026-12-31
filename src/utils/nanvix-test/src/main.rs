@@ -67,6 +67,7 @@ use crate::{
         WorkloadSpec,
         empty::empty,
         http::test_with_http_executor,
+        session::test_with_session_executor,
         signal::{
             SignalSpec,
             test_with_signal_executor,
@@ -240,10 +241,21 @@ fn main() -> Result<()> {
         }
     });
 
+    // A VM that a test could not stop, or that a forced exit left behind, may hold a thread of the
+    // runtime, which must not keep the process from exiting.
+    if force_exit_token.is_cancelled()
+        || result
+            .as_ref()
+            .is_err_and(|error| error.is::<executor::session::VmNotStopped>())
+    {
+        runtime.shutdown_background();
+    } else {
+        drop(runtime);
+    }
+
     // If a signal was caught, override the exit code to 128+signum.
     let signum: i32 = received_signal.load(Ordering::SeqCst);
     if signum != 0 {
-        drop(runtime);
         process::exit(BASE_RETURN_CODE.saturating_add(signum));
     }
 
@@ -652,6 +664,32 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
                 error!("main(): {reason}");
                 return Err(::anyhow::anyhow!(reason));
             },
+            (ExecutorName::Session, Some(program_path)) => {
+                if !Path::new(program_path.as_str()).exists() {
+                    warn_with_policy!("main(): session program missing (path={program_path})");
+                    warning::fail_if_triggered("session executor missing program")?;
+                    continue;
+                }
+                let log_layout: TestLogLayout = TestLogLayout::for_program(
+                    log_root,
+                    ExecutorName::Session.to_str(),
+                    program_path.as_str(),
+                )?;
+                test_with_session_executor(
+                    &runner_config,
+                    iterations,
+                    program_path.as_str(),
+                    &log_layout,
+                    &extra_nanvixd_args,
+                    deadline.token(),
+                )
+                .await
+            },
+            (ExecutorName::Session, None) => {
+                let reason: String = String::from("the session executor needs a 'program' field");
+                error!("main(): {reason}");
+                return Err(::anyhow::anyhow!(reason));
+            },
             (ExecutorName::Signal, Some(program_path)) => {
                 if !Path::new(program_path.as_str()).exists() {
                     warn_with_policy!(
@@ -851,6 +889,14 @@ async fn run(cancellation_token: CancellationToken) -> Result<()> {
             let context: String = format!("test completed (name={name}, executor={executor})");
             warning::fail_if_triggered(context.as_str())
         });
+        // A VM that its executor could not stop may still run, so no other test may run with it.
+        if result
+            .as_ref()
+            .is_err_and(|error| error.is::<executor::session::VmNotStopped>())
+        {
+            error!("main(): stopping, as a test may have left a VM running (name={name})");
+            return result;
+        }
         let duration_ms: u128 = start.elapsed().as_millis();
         match deadline.outcome(result) {
             TestOutcome::Passed => {

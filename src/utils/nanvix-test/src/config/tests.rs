@@ -686,3 +686,43 @@ fn time_limit_rejects_zero_negative_and_malformed_values() {
         assert!(result.is_err(), "invalid time limits must not fail every test at once");
     }
 }
+
+/// Returns the table of a valid test of the session executor.
+fn build_session_table() -> Table {
+    let mut table: Table = build_test_table("session", None);
+    table.insert("program".to_string(), Value::String("./bin/session-init.initrd".to_string()));
+    let args: Value = Value::String("-ramfs ./bin/session-init-test.img".to_string());
+    table.insert("extra_nanvixd_args".to_string(), args);
+    table
+}
+
+/// The session executor runs a fixed scenario, so a test of it cannot expect an exit code.
+#[test]
+fn validate_rejects_session_tests_that_expect_an_exit_code() -> Result<()> {
+    let mut table: Table = build_session_table();
+    TestCaseConfig::from_table(&table, 0)?.validate(0)?;
+    table.insert("expected_exit_code".to_string(), Value::Integer(0));
+    let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
+    assert!(config.validate(0).is_err(), "the expected exit code should be refused");
+    Ok(())
+}
+
+/// The session executor takes its ramfs image, and nothing else, from the daemon arguments.
+#[test]
+fn validate_rejects_session_tests_without_a_ramfs_image() -> Result<()> {
+    let mut table: Table = build_session_table();
+    table.remove("extra_nanvixd_args");
+    let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
+    assert!(config.validate(0).is_err(), "a test without arguments should be refused");
+    for args in [
+        "-ramfs",
+        "-ramfs ''",
+        "-mount ./bin/data",
+        "-ramfs ./a.img -ramfs",
+    ] {
+        table.insert("extra_nanvixd_args".to_string(), Value::String(args.to_string()));
+        let config: TestCaseConfig = TestCaseConfig::from_table(&table, 0)?;
+        assert!(config.validate(0).is_err(), "the arguments should be refused ({args})");
+    }
+    Ok(())
+}

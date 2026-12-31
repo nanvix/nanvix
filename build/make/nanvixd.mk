@@ -92,6 +92,11 @@ endif
 	@mkdir -p $(BINARIES_DIR)/test-rust-fork-exec-argv-space-test-seed
 	@cp -f $(BINARIES_DIR)/test-rust-fork-exec-argv-space-target.$(EXEC_FORMAT) $(BINARIES_DIR)/test-rust-fork-exec-argv-space-test-seed/target
 	$(BINARIES_DIR)/mkramfs.$(HOST_BIN_EXT) -o $(BINARIES_DIR)/test-rust-fork-exec-argv-space-test.img $(BINARIES_DIR)/test-rust-fork-exec-argv-space-test-seed/
+	# Build the ramfs image of the session-init test, with two programs: "hello" and "target".
+	@mkdir -p $(BINARIES_DIR)/session-init-test-seed
+	@cp -f $(BINARIES_DIR)/hello-rust-nostd.$(EXEC_FORMAT) $(BINARIES_DIR)/session-init-test-seed/hello
+	@cp -f $(BINARIES_DIR)/test-rust-session-target.$(EXEC_FORMAT) $(BINARIES_DIR)/session-init-test-seed/target
+	$(BINARIES_DIR)/mkramfs.$(HOST_BIN_EXT) -o $(BINARIES_DIR)/session-init-test.img $(BINARIES_DIR)/session-init-test-seed/
 
 # The dlfcn fixtures are test-only. Stage them after the normal nanvixd build and
 # regenerate the rootfs so unrelated full builds (notably benchmarks) do not need
