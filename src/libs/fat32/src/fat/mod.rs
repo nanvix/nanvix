@@ -35,6 +35,8 @@ mod dir_entry;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod directory;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
+mod format;
+#[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod image;
 #[cfg_attr(not(all(test, feature = "std")), allow(dead_code))]
 mod node;
