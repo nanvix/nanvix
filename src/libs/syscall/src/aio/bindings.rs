@@ -176,7 +176,7 @@ pub unsafe extern "C" fn aio_return(aiocbp: *mut aiocb) -> c_ssize_t {
 /// It returns at once if one of them, null entries aside, is not in progress, or if none is listed.
 /// It checks the requests at intervals of up to ten milliseconds. It is async-signal-safe. It is not
 /// traced, as a handler that ran on return from the kernel call of the trace, before the wait
-/// counts the handlers, would not interrupt the wait.
+/// counts the handlers, would not interrupt the wait. It is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -208,8 +208,10 @@ pub unsafe extern "C" fn aio_suspend(
     nent: c_int,
     timeout: *const timespec,
 ) -> c_int {
-    // SAFETY: the caller guarantees the requirements of `aio_suspend()`.
+    // SAFETY: the caller guarantees the requirements of `aio_suspend()`, which checks for a
+    // cancellation request on entry itself, once it counts the handlers that interrupt its wait.
     let result: Result<(), Error> = unsafe { crate::aio::aio_suspend(list, nent, timeout) };
+    let result: Result<(), Error> = crate::pthread::testcancel_if_interrupted(result);
     to_status("aio_suspend", result.map_err(|error| error.code))
 }
 

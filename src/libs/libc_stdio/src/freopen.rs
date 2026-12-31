@@ -87,6 +87,9 @@ pub unsafe extern "C" fn freopen(
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     }
 
+    // The stdio functions are not cancellation points (see `cancellation`).
+    let _cancellation: crate::cancellation::CancellationDisabled = crate::cancellation::disable();
+
     if mode.is_null() || stream.is_null() {
         return core::ptr::null_mut();
     }

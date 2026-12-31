@@ -35,6 +35,10 @@
 //==================================================================================================
 
 use crate::{
+    cancellation::{
+        self,
+        CancellationDisabled,
+    },
     streams::{
         stderr,
         stdin,
@@ -194,6 +198,9 @@ pub(crate) unsafe fn release(stream: *mut FILE) {
 /// `stream` must be a valid stream, and `data` must be valid for reads of `len` bytes.
 ///
 unsafe fn write_fd(stream: *mut FILE, data: *const u8, len: usize) -> usize {
+    // A thread that acted upon a cancellation request after a short write would leave the bytes
+    // that it wrote pending, and the memory of its caller allocated (see `cancellation`).
+    let _cancellation: CancellationDisabled = cancellation::disable();
     let mut written: usize = 0;
     while written < len {
         let remaining: usize = len - written;
@@ -398,6 +405,8 @@ unsafe fn begin_input(stream: *mut FILE) -> bool {
 ///
 /// `stream` must be a valid stream, and `dst` must be valid for writes of `len` bytes.
 unsafe fn read_fd(stream: *mut FILE, dst: *mut u8, len: usize) -> usize {
+    // The stdio functions are not cancellation points (see `cancellation`).
+    let _cancellation: CancellationDisabled = cancellation::disable();
     let ret: c_ssize_t = unsafe { read((*stream).fd, dst.cast::<c_void>(), len as c_size_t) };
     if ret < 0 {
         unsafe { (*stream).error = 1 };

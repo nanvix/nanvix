@@ -70,7 +70,7 @@ fn validate_msync_flags(flags: c_int) -> Result<(), ErrorCode> {
 /// # Description
 ///
 /// Synchronizes the whole pages containing any part of the address range that starts at `addr` and
-/// spans `length` bytes with their backing store.
+/// spans `length` bytes with their backing store. This is a cancellation point.
 ///
 /// The bytes of shared mappings of files in the range that the process changed are written back to
 /// their files. Other mappings are anonymous memory, or private copies of files, which have nothing
@@ -104,6 +104,8 @@ fn validate_msync_flags(flags: c_int) -> Result<(), ErrorCode> {
 #[cfg(feature = "syscall")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn msync(addr: *mut c_void, length: c_size_t, flags: c_int) -> c_int {
+    crate::pthread::testcancel();
+
     if let Err(code) = validate_msync_flags(flags) {
         unsafe {
             *__errno_location() = code.get();
@@ -115,7 +117,7 @@ pub unsafe extern "C" fn msync(addr: *mut c_void, length: c_size_t, flags: c_int
         Ok(None) => 0,
         Ok(Some((addr, length))) => {
             let addr: VirtualAddress = VirtualAddress::from_raw_value(addr);
-            match mman::msync(addr, length) {
+            match crate::pthread::testcancel_if_interrupted(mman::msync(addr, length)) {
                 Ok(()) => 0,
                 Err(error) => {
                     unsafe {

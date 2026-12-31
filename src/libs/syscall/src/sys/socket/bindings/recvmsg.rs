@@ -49,7 +49,7 @@ use ::syslog::trace_syscall;
 /// Unlike `recv()` and `recvfrom()`, `recvmsg()` can receive multiple buffers in a single call
 /// through scatter-gather I/O, access ancillary data (control messages), and retrieve detailed
 /// information about the received message. This function is particularly useful for advanced socket
-/// programming where additional message metadata is required.
+/// programming where additional message metadata is required. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -87,6 +87,7 @@ use ::syslog::trace_syscall;
 #[unsafe(no_mangle)]
 #[trace_syscall]
 pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) -> c_ssize_t {
+    crate::pthread::testcancel();
     {
         // Check if `msg` is valid.
         if msg.is_null() {
@@ -174,7 +175,8 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
             return -1;
         }
 
-        // Receive the datagram into a single contiguous staging buffer.
+        // Receive the datagram into a single contiguous staging buffer, which a canceled caller
+        // releases before it acts upon the request.
         let mut buffer: Vec<u8> = ::alloc::vec![0u8; total];
         let (received, source): (usize, Option<SocketAddr>) = if want_source {
             match socket::syscall::recvfrom(sockfd, &mut buffer, flags) {
@@ -182,6 +184,8 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
                 Err(error) => {
                     ::syslog::warn!("recvmsg(): {error:?} (sockfd={sockfd:?}, flags={flags:?})");
                     *__errno_location() = error.code.get();
+                    drop(buffer);
+                    let _ = crate::pthread::testcancel_if_interrupted::<()>(Err(error));
                     return -1;
                 },
             }
@@ -191,6 +195,8 @@ pub unsafe extern "C" fn recvmsg(sockfd: c_int, msg: *mut msghdr, flags: c_int) 
                 Err(error) => {
                     ::syslog::warn!("recvmsg(): {error:?} (sockfd={sockfd:?}, flags={flags:?})");
                     *__errno_location() = error.code.get();
+                    drop(buffer);
+                    let _ = crate::pthread::testcancel_if_interrupted::<()>(Err(error));
                     return -1;
                 },
             }

@@ -31,7 +31,8 @@ use ::syslog::trace_syscall;
 /// Accepts a connection on a socket. The `accept()` function extracts the first connection request
 /// on the queue of pending connections for the listening socket, `sockfd`, creates a new connected
 /// socket, and returns a new file descriptor referring to that socket. The newly created socket is
-/// not in the listening state. The original socket `sockfd` is unaffected by this call.
+/// not in the listening state. The original socket `sockfd` is unaffected by this call. This is a
+/// cancellation point.
 ///
 /// # Parameters
 ///
@@ -68,6 +69,7 @@ pub unsafe extern "C" fn accept(
     sockaddr: *mut sockaddr,
     len: *mut socklen_t,
 ) -> c_int {
+    crate::pthread::testcancel();
     accept_with_flags(sockfd, sockaddr, len, SocketFlags::default())
 }
 
@@ -76,7 +78,8 @@ pub unsafe extern "C" fn accept(
 ///
 /// Accepts a connection on the listening socket `sockfd`, creating the descriptor of the accepted
 /// socket with the socket creation flags `flags`, and stores the address of its peer in `sockaddr`
-/// and `len`, if requested. This is the body of `accept()` and `accept4()`.
+/// and `len`, if requested. This is the body of `accept()` and `accept4()`, which check for a
+/// cancellation request on entry: it acts upon a request that ends its wait.
 ///
 /// # Returns
 ///
@@ -102,7 +105,9 @@ pub(super) unsafe fn accept_with_flags(
     }
 
     // Accept connection and check for errors.
-    match crate::sys::socket::syscall::accept_with_flags(sockfd, flags) {
+    match crate::pthread::testcancel_if_interrupted(crate::sys::socket::syscall::accept_with_flags(
+        sockfd, flags,
+    )) {
         Ok((sockfd, sockaddr_)) => {
             // Store socket address, if requested.
             let (sockaddr_, len_) = From::<&SocketAddr>::from(&sockaddr_);

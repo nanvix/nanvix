@@ -30,7 +30,8 @@ use ::syslog::trace_syscall;
 /// file referred to by the file descriptor `fd` into the buffer pointed to by `buffer`. The
 /// number of bytes read may be less than `count` if, for example, fewer bytes are available
 /// in the file, the read was interrupted by a signal, or the file is a pipe or FIFO and has
-/// insufficient data immediately available. A return value of `0` indicates end-of-file.
+/// insufficient data immediately available. A return value of `0` indicates end-of-file. This is a
+/// cancellation point.
 ///
 /// # Parameters
 ///
@@ -63,6 +64,8 @@ use ::syslog::trace_syscall;
 #[trace_syscall]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: c_size_t) -> c_ssize_t {
+    crate::pthread::testcancel();
+
     // Check if buffer is invalid.
     if buffer.is_null() {
         ::syslog::warn!("read(): invalid buffer (fd={fd:?}, buffer={buffer:?}, count={count:?})");
@@ -77,7 +80,9 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: c_size_t) -
 
     // Attempt to read from the file descriptor and check for errors. The buffer may be
     // uninitialized, so it is passed on as a raw pointer rather than as a slice.
-    match unsafe { crate::unistd::read_raw(fd, buffer.cast::<u8>(), count as usize) } {
+    match crate::pthread::testcancel_if_interrupted(unsafe {
+        crate::unistd::read_raw(fd, buffer.cast::<u8>(), count as usize)
+    }) {
         Ok(bytes_read) => bytes_read as c_ssize_t,
         Err(error) => {
             ::syslog::warn!(

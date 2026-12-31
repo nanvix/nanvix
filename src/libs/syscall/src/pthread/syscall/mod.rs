@@ -109,6 +109,7 @@ pub use cancel::{
 };
 pub(crate) use cancel::{
     disable as disable_cancellation,
+    must_act as cancellation_pending,
     reset as reset_cancellation,
 };
 pub use cleanup::{

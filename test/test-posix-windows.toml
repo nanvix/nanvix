@@ -470,6 +470,7 @@ build_modes = ["debug", "release"]
 executor = "terminal"
 name = "posix/test-c-pthread-cancel"
 program = "./bin/test-c-pthread-cancel.initrd"
+extra_nanvixd_args = "-ramfs ./bin/posix-tests-ramfs.img"
 expected_exit_code = 0
 
 [[tests]]

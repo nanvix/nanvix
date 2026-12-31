@@ -218,7 +218,7 @@ pub fn testcancel() {
 ///
 /// `true` if a cancellation point acts upon a request, or `false` otherwise.
 ///
-fn must_act() -> bool {
+pub(crate) fn must_act() -> bool {
     if !REQUESTED.load(Ordering::SeqCst) || !super::has_thread_data_area() {
         return false;
     }

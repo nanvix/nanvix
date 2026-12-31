@@ -28,7 +28,7 @@ use ::syslog::trace_syscall;
 /// # Description
 ///
 /// Creates a new file or rewrites an existing one. It is equivalent to calling `open()` with the
-/// flags `O_WRONLY | O_CREAT | O_TRUNC`.
+/// flags `O_WRONLY | O_CREAT | O_TRUNC`. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -52,6 +52,8 @@ use ::syslog::trace_syscall;
 #[trace_syscall]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn creat(path: *const c_char, mode: mode_t) -> c_int {
+    crate::pthread::testcancel();
+
     // Check if `path` is null.
     if path.is_null() {
         ::syslog::trace!("creat(): null path pointer (path={path:?}, mode={mode:?})");
@@ -70,7 +72,7 @@ pub unsafe extern "C" fn creat(path: *const c_char, mode: mode_t) -> c_int {
     };
 
     // Run system call and check for errors.
-    match fcntl::creat(pathname, mode) {
+    match crate::pthread::testcancel_if_interrupted(fcntl::creat(pathname, mode)) {
         Ok(fd) => fd,
         Err(error) => {
             ::syslog::warn!("creat(): {error:?} (path={path:?}, mode={mode:?})");
