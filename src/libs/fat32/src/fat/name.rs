@@ -53,5 +53,5 @@ pub(crate) fn is_entry_name(name: &str) -> bool {
 // Unit Tests
 //==================================================================================================
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests;

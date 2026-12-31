@@ -8,7 +8,7 @@ use super::{
     },
     *,
 };
-use crate::fat::RawMemoryStorage;
+use crate::fat::format_volume;
 use ::alloc::{
     vec,
     vec::Vec,
@@ -22,15 +22,11 @@ const IMG_SIZE: usize = 128 * 1024;
 /// Returns the read-only `Fat` and the backing buffer (which must outlive `Fat`).
 fn make_readonly_fat() -> (Fat, Vec<u8>) {
     let mut buf: Vec<u8> = vec![0u8; IMG_SIZE];
+    format_volume(&mut buf).expect("format should succeed");
     let ptr: *mut u8 = buf.as_mut_ptr();
 
-    // Format and seed with content using the read-write path.
+    // Seed with content using the read-write path.
     {
-        let mut storage: RawMemoryStorage =
-            unsafe { RawMemoryStorage::new(ptr, IMG_SIZE).expect("valid storage") };
-        ::fatfs::format_volume(&mut storage, ::fatfs::FormatVolumeOptions::new())
-            .expect("format should succeed");
-
         let fat: Fat = unsafe { Fat::from_memory(ptr, IMG_SIZE).expect("valid fat") };
         {
             let mut file = fat
@@ -198,12 +194,7 @@ fn readonly_read_dir() {
 #[test]
 fn readonly_unpaired_surrogates_name_nothing() {
     let mut image: Vec<u8> = vec![0u8; IMG_SIZE];
-    {
-        let mut storage: RawMemoryStorage =
-            unsafe { RawMemoryStorage::new(image.as_mut_ptr(), IMG_SIZE).expect("valid storage") };
-        ::fatfs::format_volume(&mut storage, ::fatfs::FormatVolumeOptions::new())
-            .expect("format should succeed");
-    }
+    format_volume(&mut image).expect("format should succeed");
     seed_surrogate_collision(&mut image);
     let fat: Fat = unsafe { Fat::from_memory_readonly(image.as_ptr(), IMG_SIZE) }.expect("fat");
     let path: FatResolvedPath = test_path("\u{FFFD}.txt");
