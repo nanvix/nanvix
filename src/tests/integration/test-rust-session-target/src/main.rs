@@ -7,8 +7,8 @@
 //! what it does:
 //!
 //! - `exit <status>`: exits with `status`.
-//! - `wait <tag>`: writes [`WAIT_READY`], `tag`, and its process identifier on a line, and waits
-//!   until a signal terminates it.
+//! - `wait <tag>`: ignores the realtime signals, writes [`WAIT_READY`], `tag`, and its process
+//!   identifier on a line, and waits until a signal terminates it.
 //! - `orphan [child]`: fails unless procd reaped `child`, the child of a previous run, if given,
 //!   takes a lock on its own file, which fails while the child of a previous run holds it, forks a
 //!   child that holds the lock and waits until a signal terminates it, fails unless the lock stays
@@ -43,11 +43,19 @@ use ::sys::{
         ErrorCode,
     },
     kcall::pm,
-    pm::ProcessIdentifier,
+    pm::{
+        ProcessIdentifier,
+        SigAction,
+    },
 };
 use ::sysapi::{
     fcntl::file_access_mode::O_RDONLY,
     ffi::c_int,
+    signal::{
+        SIG_IGN,
+        SIGRTMAX,
+        SIGRTMIN,
+    },
     sys_file::{
         LOCK_EX,
         LOCK_NB,
@@ -79,6 +87,10 @@ pub fn main() -> Result<(), Error> {
     match (argument(1), argument(2)) {
         (Some("exit"), Some(status)) => exit(status.parse().unwrap_or(FAILED)),
         (Some("wait"), Some(tag)) => {
+            // The test sends a burst of realtime signals, which must not end the program.
+            for signum in SIGRTMIN..=SIGRTMAX {
+                set_action(signum, SIG_IGN)?;
+            }
             // The tag tells this run apart from earlier ones, whose lines may come later, and the
             // process identifier tells whether `STARTED` named this process.
             let pid: i32 = i32::from(pm::getpid()?);
@@ -140,6 +152,16 @@ fn reaped(child: Option<&str>) -> Result<(), Error> {
 fn lock() -> Result<c_int, Error> {
     let lock: c_int = open(argument(0).unwrap_or_default(), O_RDONLY, 0)?;
     flock(lock, LOCK_EX | LOCK_NB).map(|()| lock)
+}
+
+/// Sets the action of signal `signum` to `handler`, such as [`SIG_IGN`].
+fn set_action(signum: c_int, handler: usize) -> Result<(), Error> {
+    let action: SigAction = SigAction {
+        sa_handler: handler,
+        ..SigAction::default()
+    };
+    // SAFETY: `action` is a valid signal action, and the old-action pointer is null.
+    unsafe { pm::__kcall_sigaction(signum, &raw const action, ::core::ptr::null_mut()) }
 }
 
 /// Returns argument `index` of the program, if it has one.

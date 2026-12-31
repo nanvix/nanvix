@@ -107,6 +107,11 @@ const SIGTERM: (u32, i32) = (15, 128 + 15);
 /// Number of `SIGCONT`, which changes nothing for a program that is not stopped.
 const SIGCONT: u32 = 18;
 
+/// Signals of the `CANCEL`s of a burst, which the `wait` mode of the target ignores: realtime
+/// signals (33 to 35), each request of which waits in the queue of the supervisor, up to
+/// `SIGQUEUE_MAX` of them, and `SIGCONT`, `SIGURG` and `SIGWINCH`, which wait once each.
+const BURST_SIGNALS: [u32; 6] = [33, SIGCONT, 34, 23, 35, 28];
+
 /// Number of `CANCEL`s in a burst, more than the queue of signals of the supervisor has slots.
 const CANCEL_BURST: usize = 150;
 
@@ -295,10 +300,11 @@ async fn drive(session: &mut StandaloneVmSession, console: &mut Console) -> Resu
     if let Ok(event) = timeout(QUIET_TIME, next_event(session)).await {
         return Err(anyhow!("a stale CANCEL had an effect (event={:?})", event?));
     }
-    // A burst of CANCELs, more than the queue of the supervisor has slots, stresses the queue, which
-    // must not lose the SIGTERM that follows.
-    for _ in 0..CANCEL_BURST {
-        session.cancel(4, SIGCONT).await?;
+    // A burst of CANCELs, more than the queue of the supervisor has slots, of signals that the
+    // program ignores, with more realtime ones than `SIGQUEUE_MAX`, leaves a backlog of distinct
+    // requests in the queue, which must not lose the SIGTERM that follows.
+    for signal in BURST_SIGNALS.into_iter().cycle().take(CANCEL_BURST) {
+        session.cancel(4, signal).await?;
     }
     session.cancel(4, SIGTERM.0).await?;
     let status: i32 = SIGTERM.1;
