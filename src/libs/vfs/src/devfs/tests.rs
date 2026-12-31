@@ -9,7 +9,6 @@ use crate::mount::{
 use ::fat32::{
     Fat,
     FatResolvedPath,
-    RawMemoryStorage,
 };
 
 fn resolve(path: &str) -> Result<Option<DevicePath>, Fat32Error> {
@@ -21,9 +20,8 @@ fn make_root_vfs() -> (Vfs, Vec<u8>) {
     let size: usize = 64 * 1024;
     let mut buffer: Vec<u8> = alloc::vec![0u8; size];
     let pointer: *mut u8 = buffer.as_mut_ptr();
-    let mut storage: RawMemoryStorage =
-        unsafe { RawMemoryStorage::new(pointer, size).expect("valid storage") };
-    ::fatfs::format_volume(&mut storage, ::fatfs::FormatVolumeOptions::new())
+    // SAFETY: The buffer outlives the call, and nothing else accesses it meanwhile.
+    ::fat32::format_volume(unsafe { core::slice::from_raw_parts_mut(pointer, size) })
         .expect("format should succeed");
     let fat: Fat = unsafe { Fat::from_memory(pointer, size).expect("valid FAT") };
     let mount: Mount = Mount::new(String::from("/"), fat, false).expect("valid mount");

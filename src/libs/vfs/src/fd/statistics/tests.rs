@@ -85,12 +85,9 @@ fn leak_image_with_files() -> (*mut u8, usize) {
     let size: usize = MIN_FAT_SIZE;
     let ptr: *mut u8 = Box::leak(vec![0u8; size].into_boxed_slice()).as_mut_ptr();
     // SAFETY: The image is leaked, and nothing else uses it.
-    let mut storage: ::fat32::RawMemoryStorage =
-        unsafe { ::fat32::RawMemoryStorage::new(ptr, size).expect("valid storage") };
-    ::fatfs::format_volume(&mut storage, ::fatfs::FormatVolumeOptions::new())
+    ::fat32::format_volume(unsafe { core::slice::from_raw_parts_mut(ptr, size) })
         .expect("format image");
 
-    // Dropping the filesystem flushes it to the image.
     let fat: ::fat32::Fat = unsafe { ::fat32::Fat::from_memory(ptr, size).expect("valid fat") };
     let path = |name: &str| ::fat32::FatResolvedPath::new(String::from(name)).expect("valid path");
     let mut data = fat

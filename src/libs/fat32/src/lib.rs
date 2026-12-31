@@ -39,8 +39,10 @@ mod path;
 pub use crate::{
     error::Fat32Error,
     fat::{
+        format_volume,
         Fat,
         FatFile,
+        FatNode,
         FatStats,
         RawMemoryStorage,
         ReadOnlyFatFile,
