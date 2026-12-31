@@ -97,6 +97,72 @@ impl SocketAddrV4 {
     }
 }
 
+/// Represents an IPv6 address.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ipv6Addr {
+    /// Address, in network byte order.
+    octets: [u8; 16],
+}
+
+impl Ipv6Addr {
+    /// Creates a new IPv6 address from its octets, in network byte order.
+    pub fn new(octets: [u8; 16]) -> Self {
+        Ipv6Addr { octets }
+    }
+
+    /// Returns the octets of the target IPv6 address, in network byte order.
+    pub fn octets(&self) -> [u8; 16] {
+        self.octets
+    }
+}
+
+/// Represents an IPv6 socket address.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocketAddrV6 {
+    /// IPv6 address.
+    addr: Ipv6Addr,
+    /// Port number.
+    port: u16,
+    /// Traffic class and flow label.
+    flowinfo: u32,
+    /// Identifier of the scope of the address, such as the interface of a link-local address.
+    scope_id: u32,
+}
+
+impl SocketAddrV6 {
+    /// Creates a new IPv6 socket address from its address, its port, its flow information (traffic
+    /// class and flow label), and the identifier of its scope, all of them in host byte order.
+    pub fn new(addr: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> Self {
+        SocketAddrV6 {
+            addr,
+            port,
+            flowinfo,
+            scope_id,
+        }
+    }
+
+    /// Returns the IP address of the target IPv6 socket address.
+    pub fn addr(&self) -> Ipv6Addr {
+        self.addr
+    }
+
+    /// Returns the port number of the target IPv6 socket address.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Returns the flow information (traffic class and flow label) of the target IPv6 socket
+    /// address, in host byte order.
+    pub fn flowinfo(&self) -> u32 {
+        self.flowinfo
+    }
+
+    /// Returns the identifier of the scope of the target IPv6 socket address.
+    pub fn scope_id(&self) -> u32 {
+        self.scope_id
+    }
+}
+
 impl FromStr for SocketAddrV4 {
     type Err = Error;
 
