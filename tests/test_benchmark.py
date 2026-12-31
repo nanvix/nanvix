@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
 import io
 import os
 import subprocess
@@ -74,6 +75,57 @@ background-load    warning  42.0% CPU utilization exceeds 10%
 
 # Timings of one iteration that `nanvix-bench` prints to stderr when built with PROFILER=yes.
 PERF_TIMINGS_RECORD = 'PERF_TIMINGS:{"total_us":1500}'
+
+# Report on the performance counters that `nanvix-bench -counters` prints to stderr on Linux before
+# the benchmark, followed by an empty line.
+COUNTERS_REPORT = """\
+Counter            Status       Details
+--------------------------------------------------------------
+cycles             unavailable  No such file or directory (os error 2) (perf_event_paranoid=2)
+                                hint: the CPU exposes no such event to this host
+task-clock (ns)    ok           user mode only (perf_event_paranoid=2)
+
+"""
+
+# Tables of performance counters that `nanvix-bench -counters` prints to stderr after the results,
+# one per group of samples.
+COUNTERS_TABLES = """
+Counters of nanvixd, per round trip, 32B (user mode only)
+Counter                 Samples            p50            p95            p99
+----------------------------------------------------------------------------
+instructions                 20        1500000        1600000        1700000
+ipc                          20           1.50           1.75           1.80
+task-clock (ns)              18         250000         260000         270000
+branch-misses                 0              -              -              -
+some iterations have no counts: Bad file descriptor (os error 9)
+
+Counters of nanvixd, per round trip, 1KiB (user mode only)
+Counter                 Samples            p50            p95            p99
+----------------------------------------------------------------------------
+task-clock (ns)              20         300000         310000         320000
+"""
+
+# stderr of `nanvix-bench -counters`, with a PERF_TIMINGS record between the report and the tables.
+COUNTERS_STDERR = (
+    ENVIRONMENT_REPORT
+    + "\n"
+    + COUNTERS_REPORT
+    + PERF_TIMINGS_RECORD
+    + "\n"
+    + COUNTERS_TABLES
+)
+
+# Rows of the tables of COUNTERS_STDERR, in CSV (see COUNTERS_COLUMNS).
+COUNTERS_CSV_ROWS = [
+    f'"nanvixd, per round trip, {size}",user mode only,{statistics}'
+    for size, statistics in [
+        ("32B", "instructions,20,1500000,1600000,1700000"),
+        ("32B", "ipc,20,1.50,1.75,1.80"),
+        ("32B", "task-clock (ns),18,250000,260000,270000"),
+        ("32B", "branch-misses,0,-,-,-"),
+        ("1KiB", "task-clock (ns),20,300000,310000,320000"),
+    ]
+]
 
 # Order in which base and head run in two consecutive rounds of an A/B comparison.
 ABBA = ["base", "head", "head", "base"]
@@ -241,6 +293,74 @@ class RunBenchmarkTest(unittest.TestCase):
         tokens = run.call_args.args[0].split()
         self.assertEqual(tokens[tokens.index("-vms") + 1], "2")
         self.assertEqual(run.call_count, 1)
+
+    def test_counters_are_saved_next_to_the_results(self) -> None:
+        result = subprocess.CompletedProcess(
+            args="",
+            returncode=0,
+            stdout=BOOT_TIME_STDOUT.encode(),
+            stderr=COUNTERS_STDERR.encode(),
+        )
+        with contextlib.ExitStack() as stack:
+            # A directory whose name ends with the extension of the results.
+            tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            output_dir = tmp / "results.csv"
+            run = stack.enter_context(
+                mock.patch.object(benchmark, "_run_with_timeout", return_value=result)
+            )
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            args = argparse.Namespace(
+                benchmark="boot-time",
+                machine_type="microvm",
+                hwloc=None,
+                bin_dir="bin",
+                iterations=20,
+                payload_size=None,
+                output_dir=str(output_dir),
+                commit="abc123",
+                strict=False,
+                counters=True,
+            )
+            benchmark.run_benchmark(args)
+            name = "nanvix_bench_boot_time_standalone_microvm_X64"
+            results = (output_dir / f"{name}.csv").read_text()
+            records = (output_dir / f"{name}-stderr.txt").read_text()
+            counters = (output_dir / f"{name}-counters.csv").read_text()
+            report = (output_dir / f"{name}-counters.txt").read_text()
+
+        self.assertIn("-counters", run.call_args.args[0].split())
+        self.assertEqual(
+            results.splitlines(), ["commit,p50,p95,p99", "abc123,1500,1800,2100"]
+        )
+        self.assertEqual(records, PERF_TIMINGS_RECORD + "\n")
+        self.assertEqual(
+            counters.splitlines(),
+            [f"commit,{','.join(benchmark.COUNTERS_COLUMNS)}"]
+            + [f"abc123,{row}" for row in COUNTERS_CSV_ROWS],
+        )
+        self.assertEqual(report, COUNTERS_REPORT + COUNTERS_TABLES.lstrip("\n"))
+
+
+class ParseCountersTest(unittest.TestCase):
+    """Tests for the parsing of the performance counters that `nanvix-bench -counters` prints."""
+
+    def test_rows_and_report_of_each_table(self) -> None:
+        rows, report = benchmark._parse_counters(COUNTERS_STDERR)
+
+        self.assertEqual(
+            [list(row.items()) for row in rows],
+            [
+                list(zip(benchmark.COUNTERS_COLUMNS, fields))
+                for fields in csv.reader(COUNTERS_CSV_ROWS)
+            ],
+        )
+        # Without the environment report and the PERF_TIMINGS records.
+        self.assertEqual(report, COUNTERS_REPORT + COUNTERS_TABLES.lstrip("\n"))
+
+    def test_output_without_counters_has_none(self) -> None:
+        stderr = ENVIRONMENT_REPORT + PERF_TIMINGS_RECORD + "\n"
+
+        self.assertEqual(benchmark._parse_counters(stderr), ([], ""))
 
 
 class BinDirSupportTest(unittest.TestCase):
@@ -459,6 +579,174 @@ class AbBenchmarkTest(unittest.TestCase):
 
         self.assertEqual(list(self.output_dir.iterdir()), [])
 
+    def run_ab_counting(
+        self,
+        counting_sides: tuple[str, ...],
+        counting_fails: bool = False,
+        counting_secs: float = 10,
+    ) -> list[str]:
+        """
+        Run the ab command with --counters on boot-time and cold-start, over 2 rounds, with a fake
+        nanvix-bench whose runs print COUNTERS_STDERR with -counters, and a fake clock, on which
+        each run of a round takes 100 s.
+
+        # Parameters
+
+        - `counting_sides`: Sides whose nanvix-bench accepts -counters.
+        - `counting_fails`: Whether the runs with -counters fail.
+        - `counting_secs`: Time that each run with -counters takes, unless it times out first.
+
+        # Returns
+
+        The command lines of the runs of nanvix-bench, in the order in which they ran.
+        """
+        commands: list[str] = []
+        clock = [0.0]
+
+        def fake_run(
+            command: str, timeout: float, **_: object
+        ) -> subprocess.CompletedProcess:
+            commands.append(command)
+            if "-counters" not in command.split():
+                clock[0] += 100
+                return subprocess.CompletedProcess(
+                    command, 0, percentile_stdout(100), b""
+                )
+            if counting_secs > timeout:
+                clock[0] += timeout
+                raise subprocess.TimeoutExpired(command, timeout)
+            clock[0] += counting_secs
+            if counting_fails:
+                return subprocess.CompletedProcess(
+                    command, 1, b"", b"error: no counters"
+                )
+            stderr = COUNTERS_STDERR.encode()
+            return subprocess.CompletedProcess(
+                command, 0, percentile_stdout(150), stderr
+            )
+
+        args = argparse.Namespace(
+            base_bin_dir="base",
+            head_bin_dir="head",
+            benchmarks="boot-time,cold-start",
+            rounds=2,
+            iterations=3,
+            hwloc=None,
+            strict=False,
+            resamples=1000,
+            seed=0,
+            output_dir=str(self.output_dir),
+            counters=True,
+        )
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(benchmark, "_run_with_timeout", side_effect=fake_run)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    benchmark,
+                    "_nanvix_bench_accepts_counters",
+                    side_effect=lambda bin_dir: bin_dir in counting_sides,
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    benchmark.time, "monotonic", side_effect=lambda: clock[0]
+                )
+            )
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            benchmark.ab_benchmark(args)
+        return commands
+
+    def test_counters_are_collected_after_the_rounds(self) -> None:
+        commands = self.run_ab_counting(("base", "head"))
+
+        self.assertEqual(
+            [
+                (os.path.dirname(c.split()[0]), c.split()[2], "-counters" in c.split())
+                for c in commands
+            ],
+            [(side, "boot-time", False) for side in ABBA]
+            + [(side, "cold-start", False) for side in ABBA]
+            + [
+                (side, name, True)
+                for name in ("boot-time", "cold-start")
+                for side in ("base", "head")
+            ],
+        )
+        # The counting runs are not rounds.
+        rounds = (
+            (self.output_dir / benchmark.AB_ROUNDS_FILENAME).read_text().splitlines()
+        )
+        self.assertEqual([line.split(",")[3] for line in rounds[1:]], ["100"] * 8)
+        counters = (self.output_dir / benchmark.AB_COUNTERS_FILENAME).read_text()
+        self.assertEqual(
+            counters.splitlines(),
+            [",".join(benchmark.AB_COUNTERS_COLUMNS)]
+            + [
+                f"{name},{side},{row}"
+                for name in ("boot-time", "cold-start")
+                for side in ("base", "head")
+                for row in COUNTERS_CSV_ROWS
+            ],
+        )
+        summary = (self.output_dir / benchmark.AB_COUNTERS_SUMMARY_FILENAME).read_text()
+        table = "nanvixd, per round trip, 32B (user mode only)"
+        for row in (
+            f"| boot-time | {table} | instructions | 1500000 | 1500000 | 1.0000 |",
+            f"| cold-start | {table} | ipc | 1.50 | 1.50 | 1.0000 |",
+            f"| cold-start | {table} | branch-misses | - | - | - |",
+        ):
+            self.assertIn(row, summary.splitlines())
+
+    def test_builds_without_counters_do_not_stop_the_comparison(self) -> None:
+        # The base predates -counters, and the runs of the head with -counters fail.
+        commands = self.run_ab_counting(("head",), counting_fails=True)
+
+        self.assertEqual(
+            [
+                (os.path.dirname(c.split()[0]), c.split()[2])
+                for c in commands
+                if "-counters" in c.split()
+            ],
+            [("head", "boot-time"), ("head", "cold-start")],
+        )
+        self.assertTrue((self.output_dir / benchmark.AB_SUMMARY_FILENAME).exists())
+        counters = (self.output_dir / benchmark.AB_COUNTERS_FILENAME).read_text()
+        self.assertEqual(
+            counters.splitlines(), [",".join(benchmark.AB_COUNTERS_COLUMNS)]
+        )
+        summary = (self.output_dir / benchmark.AB_COUNTERS_SUMMARY_FILENAME).read_text()
+        self.assertIn("No build has counters.", summary)
+        self.assertIn("The `nanvix-bench` of base predates `-counters`.", summary)
+        self.assertIn("No counters of `cold-start` on head", summary)
+
+    def test_counting_stops_when_it_runs_out_of_time(self) -> None:
+        # The 8 runs of the rounds take 800 s, which the counting pass may take too, and each of its
+        # runs takes 500 s: the first one counts, the second one times out after the 300 s left,
+        # and the other two do not run.
+        commands = self.run_ab_counting(("base", "head"), counting_secs=500)
+
+        self.assertEqual(
+            [
+                (os.path.dirname(c.split()[0]), c.split()[2])
+                for c in commands
+                if "-counters" in c.split()
+            ],
+            [("base", "boot-time"), ("head", "boot-time")],
+        )
+        counters = (self.output_dir / benchmark.AB_COUNTERS_FILENAME).read_text()
+        self.assertEqual(len(counters.splitlines()), 1 + len(COUNTERS_CSV_ROWS))
+        summary = (self.output_dir / benchmark.AB_COUNTERS_SUMMARY_FILENAME).read_text()
+        self.assertIn(
+            "No counters of `boot-time` on head: Benchmark 'boot-time' timed out after 300s.",
+            summary,
+        )
+        self.assertIn(
+            "The counting pass ran out of time (800 s): 2 run(s) did not count.",
+            summary,
+        )
+
 
 class BootstrapRatioCiTest(unittest.TestCase):
     """Tests for the bootstrap confidence interval of the ratio of medians."""
@@ -622,6 +910,42 @@ class AbPersistTest(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             self.persist("c1", "2026-12-21")
+
+    def test_counters_of_the_head_are_appended_once_per_commit(self) -> None:
+        counters = self.tmp / benchmark.AB_COUNTERS_FILENAME
+        base = '"nanvix-bench, per iteration",user mode only,task-clock (ns),20,1,2,3'
+        rows = [f"boot-time,base,{base}"]
+        rows += [f"boot-time,head,{row}" for row in COUNTERS_CSV_ROWS]
+        counters.write_text(
+            "\n".join([",".join(benchmark.AB_COUNTERS_COLUMNS)] + rows) + "\n"
+        )
+
+        for commit, date in (
+            ("c1", "2026-12-21"),
+            ("c1", "2026-12-22"),
+            ("c2", "2026-12-22"),
+        ):
+            args = argparse.Namespace(
+                summary=self.summary,
+                rounds=self.rounds,
+                commit=commit,
+                anchor="anchor",
+                date=date,
+                target_dir=self.target,
+                machine_type="microvm",
+                arch="X64",
+                counters=counters,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                benchmark.ab_persist(args)
+
+        history = self.target / "nanvix_bench_ab_counters_microvm_X64.csv"
+        self.assertEqual(
+            history.read_text().splitlines(),
+            [",".join(benchmark.AB_COUNTERS_HISTORY_COLUMNS)]
+            + [f"2026-12-21,c1,boot-time,{row}" for row in COUNTERS_CSV_ROWS]
+            + [f"2026-12-22,c2,boot-time,{row}" for row in COUNTERS_CSV_ROWS],
+        )
 
 
 if __name__ == "__main__":
