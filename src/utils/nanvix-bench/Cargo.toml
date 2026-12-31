@@ -13,7 +13,7 @@ homepage.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 build-utils = { workspace = true }
-fatfs = { workspace = true, features = ["std", "alloc", "lfn"] }
+fat32 = { workspace = true, features = ["std"] }
 indicatif = { workspace = true }
 koptions = { workspace = true, features = ["std"] }
 log = { workspace = true }

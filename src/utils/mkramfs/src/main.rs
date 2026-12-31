@@ -11,8 +11,10 @@
 // Imports
 //==================================================================================================
 
+use ::fat32::FatImage;
 use std::{
     fs,
+    io::Write,
     path::{
         Path,
         PathBuf,
@@ -112,36 +114,31 @@ fn main() {
 //==================================================================================================
 
 /// Creates a FAT32 image at `output` populated with the contents of `source_dir`.
+///
+/// The image is built in memory, and written to `output` once it is complete. The output file is
+/// created first, so that an output path that cannot be written fails before anything else.
 fn generate_image(output: &Path, source_dir: &Path, size: u64) {
-    // Create and format a zeroed FAT image.
-    if let Err(e) = mkramfs::mkfatfs(output, size as usize) {
+    let mut file: fs::File = fs::File::create(output).unwrap_or_else(|e| {
         eprintln!("mkramfs: failed to create/format FAT image: {e}");
         process::exit(EXIT_FAT);
-    }
+    });
+    let image: FatImage = FatImage::format(size as usize).unwrap_or_else(|e| {
+        eprintln!("mkramfs: failed to create/format FAT image: {e}");
+        process::exit(EXIT_FAT);
+    });
 
     // Populate the image with the source directory contents.
-    {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(output)
-            .unwrap_or_else(|e| {
-                eprintln!("mkramfs: failed to open image for writing: {e}");
-                process::exit(EXIT_IO);
-            });
-        let storage = fatfs::StdIoWrapper::new(file);
-        let filesystem =
-            fatfs::FileSystem::new(storage, fatfs::FsOptions::new()).unwrap_or_else(|e| {
-                eprintln!("mkramfs: failed to open FAT filesystem: {e}");
-                process::exit(EXIT_FAT);
-            });
-        let root = filesystem.root_dir();
+    copy_dir_recursive(&image, "", source_dir, source_dir);
 
-        copy_dir_recursive(&root, source_dir, source_dir);
-    }
+    // Writes to the image are writes to the FAT filesystem.
+    file.write_all(&image.into_bytes()).unwrap_or_else(|e| {
+        eprintln!("mkramfs: failed to write FAT image: {e}");
+        process::exit(EXIT_FAT);
+    });
 }
 
-/// Recursively copies the contents of `current` into the FAT directory `fat_dir`.
+/// Recursively copies the contents of `current` into the directory at `fat_dir` of `image`, which
+/// is relative to the root of the image, and empty for the root.
 ///
 /// `base` is the original source root, used to compute relative paths for error messages.
 ///
@@ -149,12 +146,7 @@ fn generate_image(output: &Path, source_dir: &Path, size: u64) {
 /// contiguous cluster allocation in FAT.  This improves the hit rate of
 /// the VFS `DirectReadHandle` zero-copy path, which reads only files that are
 /// one extent: mkramfs fails if a file is not (see [`mkramfs::check_one_extent()`]).
-fn copy_dir_recursive<IO, TP, OCC>(fat_dir: &fatfs::Dir<IO, TP, OCC>, current: &Path, base: &Path)
-where
-    IO: fatfs::ReadWriteSeek,
-    TP: fatfs::TimeProvider,
-    OCC: fatfs::OemCpConverter,
-{
+fn copy_dir_recursive(image: &FatImage, fat_dir: &str, current: &Path, base: &Path) {
     let entries = fs::read_dir(current).unwrap_or_else(|e| {
         eprintln!("mkramfs: failed to read directory {}: {e}", current.display());
         process::exit(EXIT_IO);
@@ -204,19 +196,12 @@ where
             eprintln!("mkramfs: failed to read {}: {e}", file.rel.display());
             process::exit(EXIT_IO);
         });
-        let mut fat_file = fat_dir.create_file(&file.name).unwrap_or_else(|e| {
-            eprintln!("mkramfs: failed to create {}: {e:?}", file.rel.display());
+        let target: String = mkramfs::fat_path(fat_dir, &file.name);
+        image.create_file(&target, &data).unwrap_or_else(|e| {
+            eprintln!("mkramfs: failed to write {}: {e}", file.rel.display());
             process::exit(EXIT_FAT);
         });
-        fatfs::Write::write_all(&mut fat_file, &data).unwrap_or_else(|e| {
-            eprintln!("mkramfs: failed to write {}: {e:?}", file.rel.display());
-            process::exit(EXIT_FAT);
-        });
-        fatfs::Write::flush(&mut fat_file).unwrap_or_else(|e| {
-            eprintln!("mkramfs: failed to flush {}: {e:?}", file.rel.display());
-            process::exit(EXIT_FAT);
-        });
-        mkramfs::check_one_extent(&mut fat_file, &file.rel).unwrap_or_else(|e| {
+        mkramfs::check_one_extent(image.fat(), &target, &file.rel).unwrap_or_else(|e| {
             eprintln!("mkramfs: {e}");
             process::exit(EXIT_FAT);
         });
@@ -224,15 +209,12 @@ where
 
     // Then recurse into subdirectories.
     for dir in &dirs {
-        fat_dir.create_dir(&dir.name).unwrap_or_else(|e| {
-            eprintln!("mkramfs: failed to create directory {}: {e:?}", dir.rel.display());
+        let target: String = mkramfs::fat_path(fat_dir, &dir.name);
+        image.create_dir(&target).unwrap_or_else(|e| {
+            eprintln!("mkramfs: failed to create directory {}: {e}", dir.rel.display());
             process::exit(EXIT_FAT);
         });
-        let sub_dir = fat_dir.open_dir(&dir.name).unwrap_or_else(|e| {
-            eprintln!("mkramfs: failed to open directory {}: {e:?}", dir.rel.display());
-            process::exit(EXIT_FAT);
-        });
-        copy_dir_recursive(&sub_dir, &dir.path, base);
+        copy_dir_recursive(image, &target, &dir.path, base);
     }
 }
 

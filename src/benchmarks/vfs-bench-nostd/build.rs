@@ -11,6 +11,10 @@
 // Imports
 //==================================================================================================
 
+use ::fat32::{
+    FatImage,
+    FatStats,
+};
 use ::std::{
     env,
     path::Path,
@@ -152,24 +156,8 @@ fn generate_dense_fat_image(path: &Path, image_size: usize) {
     let max_file_size: usize =
         (tree_budget / TARGET_TREE_FILES).clamp(MIN_FILE_SIZE, MAX_FILE_SIZE_CAP);
 
-    // Create and format a zeroed FAT image.
-    mkramfs::mkfatfs(path, image_size).expect("failed to create/format FAT image");
-
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .expect("failed to open FAT image for writing");
-    let storage = fatfs::StdIoWrapper::new(file);
-    let fs = fatfs::FileSystem::new(storage, fatfs::FsOptions::new())
-        .expect("failed to open FAT filesystem");
-
-    let root: fatfs::Dir<
-        '_,
-        fatfs::StdIoWrapper<std::fs::File>,
-        fatfs::NullTimeProvider,
-        fatfs::LossyOemCpConverter,
-    > = fs.root_dir();
+    // Format a FAT image in memory.
+    let image: FatImage = FatImage::format(image_size).expect("failed to format FAT image");
 
     let mut rng = StdRng::seed_from_u64(RNG_SEED);
 
@@ -185,36 +173,16 @@ fn generate_dense_fat_image(path: &Path, image_size: usize) {
             break;
         }
 
-        let dir: fatfs::Dir<
-            '_,
-            fatfs::StdIoWrapper<std::fs::File>,
-            fatfs::NullTimeProvider,
-            fatfs::LossyOemCpConverter,
-        > = if dir_path.is_empty() {
-            fs.root_dir()
-        } else {
-            match root.open_dir(&dir_path) {
-                Ok(d) => d,
-                Err(_) => break,
-            }
-        };
-
         let files_per_dir: usize = rng.random_range(1..=MAX_FILES_PER_DIR);
         for i in 0..files_per_dir {
             if bytes_written >= tree_budget {
                 break 'tree;
             }
             let size: usize = rng.random_range(MIN_FILE_SIZE..=max_file_size);
-            let name: String = format!("f{i}.dat");
-            let Ok(mut file) = dir.create_file(&name) else {
-                break 'tree;
-            };
+            let name: String = child_path(&dir_path, &format!("f{i}.dat"));
             let pattern: u8 = rng.random_range(0..=u8::MAX);
             let data: Vec<u8> = vec![pattern; size];
-            if fatfs::Write::write_all(&mut file, &data).is_err() {
-                break 'tree;
-            }
-            if fatfs::Write::flush(&mut file).is_err() {
+            if image.create_file(&name, &data).is_err() {
                 break 'tree;
             }
             bytes_written += size;
@@ -223,16 +191,11 @@ fn generate_dense_fat_image(path: &Path, image_size: usize) {
         if depth < MAX_TREE_DEPTH {
             let dirs_per_level: usize = rng.random_range(1..=MAX_DIRS_PER_LEVEL);
             for i in 0..dirs_per_level {
-                let dirname: String = format!("d{i}");
-                if dir.create_dir(&dirname).is_err() {
+                let child: String = child_path(&dir_path, &format!("d{i}"));
+                if image.create_dir(&child).is_err() {
                     break 'tree;
                 }
-                let child_path: String = if dir_path.is_empty() {
-                    dirname
-                } else {
-                    format!("{dir_path}/{dirname}")
-                };
-                stack.push((child_path, depth + 1));
+                stack.push((child, depth + 1));
             }
         }
     }
@@ -242,21 +205,33 @@ fn generate_dense_fat_image(path: &Path, image_size: usize) {
     // files, leaving FREE_SPACE_RESERVE bytes free.
     //==============================================================================================
 
-    root.create_dir(vfs_bench_common::SCRATCH_DIR.trim_start_matches('/'))
+    image
+        .create_dir(vfs_bench_common::SCRATCH_DIR.trim_start_matches('/'))
         .expect("failed to create scratch directory");
 
-    let stats: fatfs::FileSystemStats = fs
+    let stats: FatStats = image
+        .fat()
         .stats()
         .expect("failed to query FAT filesystem statistics");
-    let free_bytes: usize = stats.free_clusters() as usize * stats.cluster_size() as usize;
+    let free_bytes: usize = stats.free_clusters as usize * stats.cluster_size as usize;
     let bulk_files: usize = free_bytes.saturating_sub(FREE_SPACE_RESERVE) / BULK_FILE_SIZE;
 
     let bulk_data: Vec<u8> = vec![0xAA; BULK_FILE_SIZE];
     for i in 0..bulk_files {
-        let mut file = root
-            .create_file(&format!("bulk{i}.dat"))
-            .expect("failed to create bulk file");
-        fatfs::Write::write_all(&mut file, &bulk_data).expect("failed to write bulk file");
-        fatfs::Write::flush(&mut file).expect("failed to flush bulk file");
+        image
+            .create_file(&format!("bulk{i}.dat"), &bulk_data)
+            .expect("failed to write bulk file");
+    }
+
+    std::fs::write(path, image.into_bytes()).expect("failed to write FAT image");
+}
+
+/// Returns the path of the entry `name` of the directory at `dir_path`, both relative to the root
+/// of the image, which `dir_path` names if it is empty.
+fn child_path(dir_path: &str, name: &str) -> String {
+    if dir_path.is_empty() {
+        String::from(name)
+    } else {
+        format!("{dir_path}/{name}")
     }
 }
