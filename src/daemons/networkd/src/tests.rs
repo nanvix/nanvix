@@ -77,6 +77,7 @@ use ::syscall::{
                 ReceiveSocketRequest,
                 ReceiveSocketResponse,
                 SendSocketRequest,
+                SendSocketResponse,
                 SendToSocketRequest,
                 ShutdownSocketRequest,
                 SocketCancel,
@@ -610,9 +611,9 @@ fn cancel_before_start_sends_nothing() {
 
     // The host ignores the destination of a `sendto()` on a connected TCP socket.
     let sends: [(u32, Message, bool); 3] = [
-        (1, SendSocketRequest::build(tid(), stream, 1, 0), true),
+        (1, SendSocketRequest::build(tid(), stream, 1, 1, 0), true),
         (2, SendToSocketRequest::build(tid(), stream, 0, &loopback(port)), true),
-        (3, SendSocketRequest::build(tid(), stream, 1, 0), false),
+        (3, SendSocketRequest::build(tid(), stream, 1, 1, 0), false),
     ];
     for (request_id, request, cancelled) in sends {
         let request: Message = with_id(request, request_id);
@@ -639,6 +640,71 @@ fn cancel_before_start_sends_nothing() {
     peer.read_to_end(&mut received)
         .expect("the peer should see the end of the stream");
     assert_eq!(received, [3], "the peer should receive only the byte of the completed send");
+}
+
+/// Sends the payload `data` of a message of `length` bytes on the socket `sockfd` through `daemon`,
+/// and returns how many bytes it sent.
+fn send_payload(
+    daemon: &NetworkDaemon,
+    sockfd: i32,
+    data: &[u8],
+    length: u32,
+) -> Result<usize, ErrorCode> {
+    let count: u32 = u32::try_from(data.len()).expect("the data should fit a request");
+    let request: Message = SendSocketRequest::build(tid(), sockfd, count, length, 0);
+    let source: MessageSender = request.source;
+    let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
+        .expect("the request should carry a system call message");
+    let response: Message = daemon
+        .handle_send(source, syscall_msg, data)
+        .expect("networkd should answer the send");
+    match response.status {
+        0 => {
+            let response: SystemCallMessage = SystemCallMessage::try_from_bytes(response.payload)
+                .expect("the response should carry a system call message");
+            let count: i32 = SendSocketResponse::from_bytes(response.payload).count;
+            Ok(usize::try_from(count).expect("a count"))
+        },
+        status => Err(ErrorCode::try_from(status).expect("the status should be an error code")),
+    }
+}
+
+/// Tests that a datagram socket refuses a payload that is not the whole message with `EMSGSIZE`,
+/// before it sends any byte, and sends a whole message as one datagram, while a stream socket sends
+/// the payload of a longer message.
+#[test]
+fn datagrams_are_sent_whole() {
+    let daemon: NetworkDaemon = unrestricted();
+    let host: UdpSocket = UdpSocket::bind("127.0.0.1:0").expect("bind a host socket");
+    host.set_read_timeout(Some(RETURN_TIMEOUT))
+        .expect("set the read timeout of the host socket");
+    let port: u16 = host.local_addr().expect("host socket address").port();
+    let datagram: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Datagram, Protocol::Udp)
+        .expect("create the datagram socket");
+    connect(&daemon, datagram, &loopback(port)).expect("connect to the host socket");
+    let message: [u8; 3] = [1, 2, 3];
+    let part: Result<usize, ErrorCode> = send_payload(&daemon, datagram, &message[..2], 3);
+    assert_eq!(part, Err(ErrorCode::MessageTooLong), "a partial datagram should be refused");
+    assert_eq!(send_payload(&daemon, datagram, &message, 3), Ok(3), "a whole datagram");
+    let mut received: [u8; 8] = [0; 8];
+    let count: usize = host
+        .recv(&mut received)
+        .expect("the host should receive a datagram");
+    assert_eq!(received.get(..count), Some(&message[..]), "only the whole datagram should arrive");
+    close(&daemon, datagram).expect("close the datagram socket");
+
+    let listener: TcpListener = TcpListener::bind("127.0.0.1:0").expect("bind a host listener");
+    let port: u16 = listener.local_addr().expect("host listener address").port();
+    let stream: i32 = socket(&daemon, AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create the stream socket");
+    connect(&daemon, stream, &loopback(port)).expect("connect to the host listener");
+    let (mut peer, _): (TcpStream, _) = listener.accept().expect("accept the stream socket");
+    assert_eq!(send_payload(&daemon, stream, &message[..2], 3), Ok(2), "a stream sends a part");
+    close(&daemon, stream).expect("close the stream socket");
+    let mut bytes: Vec<u8> = Vec::new();
+    peer.read_to_end(&mut bytes)
+        .expect("the peer should see the end of the stream");
+    assert_eq!(bytes, message[..2], "the peer should receive the part");
 }
 
 //==================================================================================================

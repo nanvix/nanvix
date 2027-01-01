@@ -488,8 +488,13 @@ duplicates that send and receive through the socket, with the descriptor flags t
 sets, which `F_GETFD` and `F_SETFD` read and set per descriptor, and which the child of `fork()`
 must inherit, but for those flagged close-on-fork; the socket must stay open while one of its
 descriptors does. `read()` and `write()` must transfer as `recv()` and `send()` with no flags do,
-and `lseek()` must fail with `ESPIPE`. Asynchronous I/O requests on the socket must hold a duplicate
-of it until they complete: with a single descriptor free below the soft limit on open files, a read
+also a datagram that spans several pages, which `write()` must send whole, while a datagram larger
+than UDP allows must fail with `EMSGSIZE`, and `lseek()` must fail with `ESPIPE`; `writev()` must
+send its buffers as one datagram, also one of several pages, and `readv()` must receive one
+datagram into its buffers, in order, leaving the next one queued, as `sendmsg()` and `recvmsg()`
+do, while a vector larger than UDP allows must fail with `EMSGSIZE`. Asynchronous I/O requests
+on the socket must hold a duplicate of it until they complete: with a single descriptor free below
+the soft limit on open files, a read
 that waits for a datagram takes it, so that `dup()` fails with `EMFILE` and a write is not queued
 (`EAGAIN`) until the read gets the datagram; an empty read must transfer nothing.
 The `posix/test-c-signal-socket` suite has another thread signal the main thread, without

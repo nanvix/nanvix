@@ -20,8 +20,29 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+//==================================================================================================
+// Constants
+//==================================================================================================
+
+// Length of a datagram that spans several pages.
+#define MULTI_PAGE_DATAGRAM (3 * 4096)
+
+// Length of a message that exceeds the largest UDP datagram (65507 bytes over IPv4).
+#define OVERSIZED_DATAGRAM 70000
+
+//==================================================================================================
+// Global Variables
+//==================================================================================================
+
+// Bytes that the tests send, which an oversized datagram fills.
+static char datagram[OVERSIZED_DATAGRAM];
+
+// Buffer for the datagrams that the tests receive, longer than a multi-page datagram.
+static char received[MULTI_PAGE_DATAGRAM + 4096];
 
 //==================================================================================================
 // Private Functions
@@ -146,9 +167,61 @@ static void test_io(struct in_addr sin_addr)
     assert(read(sockfd, buffer, sizeof(buffer)) == 4);
     assert(memcmp(buffer, "read", 4) == 0);
 
+    // A datagram longer than a page is sent whole, and a datagram larger than UDP allows fails with
+    // EMSGSIZE.
+    memset(datagram, 'd', MULTI_PAGE_DATAGRAM);
+    assert(write(sockfd, datagram, MULTI_PAGE_DATAGRAM) == MULTI_PAGE_DATAGRAM);
+    assert(recv(sockfd, received, sizeof(received), 0) == MULTI_PAGE_DATAGRAM);
+    assert(memcmp(received, datagram, MULTI_PAGE_DATAGRAM) == 0);
+    errno = 0;
+    assert((write(sockfd, datagram, sizeof(datagram)) == -1) && (errno == EMSGSIZE));
+
     // A socket cannot seek.
     errno = 0;
     assert((lseek(sockfd, 0, SEEK_CUR) == -1) && (errno == ESPIPE));
+
+    assert(close(sockfd) == 0);
+}
+
+// Tests readv() and writev() on a datagram socket, which transfer a single datagram, as recvmsg()
+// and sendmsg() do.
+static void test_vectors(struct in_addr sin_addr)
+{
+    int sockfd = new_looped_socket(sin_addr);
+    char buffer[16] = {0};
+
+    // writev() sends its buffers as one datagram.
+    char ab[] = "ab", cd[] = "cd";
+    struct iovec out[2] = {{.iov_base = ab, .iov_len = 2}, {.iov_base = cd, .iov_len = 2}};
+    assert(writev(sockfd, out, 2) == 4);
+    assert(recv(sockfd, buffer, sizeof(buffer), 0) == 4);
+    assert(memcmp(buffer, "abcd", 4) == 0);
+
+    // readv() receives one datagram into its buffers, in order, and leaves the next one queued.
+    char first[2] = {0}, second[8] = {0};
+    struct iovec in[2] = {{.iov_base = first, .iov_len = sizeof(first)},
+                          {.iov_base = second, .iov_len = sizeof(second)}};
+    assert(send(sockfd, "efgh", 4, 0) == 4);
+    assert(send(sockfd, "ij", 2, 0) == 2);
+    assert(readv(sockfd, in, 2) == 4);
+    assert((memcmp(first, "ef", 2) == 0) && (memcmp(second, "gh", 2) == 0));
+    assert(recv(sockfd, buffer, sizeof(buffer), 0) == 2);
+    assert(memcmp(buffer, "ij", 2) == 0);
+
+    // A datagram of several pages in two buffers is sent whole and received whole into two buffers,
+    // while one larger than UDP allows fails with EMSGSIZE.
+    memset(datagram, 'v', MULTI_PAGE_DATAGRAM);
+    struct iovec pages[2] = {{.iov_base = datagram, .iov_len = 100},
+                             {.iov_base = datagram + 100, .iov_len = MULTI_PAGE_DATAGRAM - 100}};
+    assert(writev(sockfd, pages, 2) == MULTI_PAGE_DATAGRAM);
+    memset(received, 0, sizeof(received));
+    struct iovec halves[2] = {{.iov_base = received, .iov_len = 5000},
+                              {.iov_base = received + 5000, .iov_len = sizeof(received) - 5000}};
+    assert(readv(sockfd, halves, 2) == MULTI_PAGE_DATAGRAM);
+    assert(memcmp(received, datagram, MULTI_PAGE_DATAGRAM) == 0);
+    pages[1].iov_len = sizeof(datagram) - 100;
+    errno = 0;
+    assert((writev(sockfd, pages, 2) == -1) && (errno == EMSGSIZE));
 
     assert(close(sockfd) == 0);
 }
@@ -204,14 +277,15 @@ static void test_aio(struct in_addr sin_addr)
 // Standalone Functions
 //==================================================================================================
 
-// Tests the descriptors of sockets: their duplication and descriptor flags, read(), write(), and
-// lseek() on them, and asynchronous I/O on them.
+// Tests the descriptors of sockets: their duplication and descriptor flags, read(), write(),
+// readv(), writev(), and lseek() on them, and asynchronous I/O on them.
 void test_socket_descriptors(struct in_addr sin_addr)
 {
     fprintf(stderr, "testing descriptors of sockets ... ");
 
     test_dup(sin_addr);
     test_io(sin_addr);
+    test_vectors(sin_addr);
     test_aio(sin_addr);
 
     fprintf(stderr, "passed\n");

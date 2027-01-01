@@ -1065,7 +1065,8 @@ fn do_send(
 ) -> Option<Message> {
     trace!("networkd::send(): tid={tid:?}, request={request:?}, data.len={}", data.len());
     let count: usize = { request.count } as usize;
-    if data.len() != count {
+    let length: usize = { request.length } as usize;
+    if (data.len() != count) || (length < count) {
         return answer(call, build_error(tid, ErrorCode::InvalidArgument));
     }
 
@@ -1074,6 +1075,12 @@ fn do_send(
             Ok(endpoint) => endpoint,
             Err(code) => return answer(call, build_error(tid, code)),
         };
+    // A datagram is sent all at once, so a payload that is not the whole message is refused before
+    // any byte is sent, and the guest sends the message again whole.
+    if (length > count) && (endpoint.info().typ() != SocketType::Stream) {
+        trace!("networkd::send(): datagram did not arrive whole (count={count}, length={length})");
+        return answer(call, build_error(tid, ErrorCode::MessageTooLong));
+    }
     // A cancellation that comes after the first bytes stops the send, which then returns their
     // count, and is answered (see the `calls` module).
     call.time_out();

@@ -22,7 +22,16 @@ use ::sys::error::{
 use ::sysapi::ffi::c_int;
 use ::syscall::{
     errno::__errno_location,
-    sys::uio::transfer_vector,
+    sys::{
+        socket::syscall::{
+            recv_vector_raw,
+            send_vector_raw,
+        },
+        uio::{
+            is_socket,
+            transfer_vector,
+        },
+    },
     unistd,
 };
 use ::syslog::trace_syscall;
@@ -317,7 +326,8 @@ pub unsafe extern "C" fn preadv(
 ///
 /// Reads a vector of data from a file. The buffers are filled in array order, each one completely
 /// before the next, so a short read into a buffer ends the call: a read from a stream returns the
-/// bytes that it holds instead of waiting for more. This is a cancellation point.
+/// bytes that it holds instead of waiting for more. A socket receives a single message, which fills
+/// the buffers in order, as `recvmsg()` does. This is a cancellation point.
 ///
 /// # Parameters
 ///
@@ -401,13 +411,19 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
     // are passed on as raw pointers rather than as slices.
     let mut vector: [iovec; IOV_MAX] = [EMPTY_IOVEC; IOV_MAX];
     ptr::copy_nonoverlapping(iov, vector.as_mut_ptr(), iovcnt as usize);
-    match ::syscall::pthread::testcancel_if_interrupted(transfer_vector(
-        &vector[..iovcnt as usize],
-        |buffer, _read| {
+    let vector: &[iovec] = &vector[..iovcnt as usize];
+    let result: Result<usize, Error> = if is_socket(fd) {
+        // A socket receives a single message into the buffers, as `recvmsg()` does: a receive per
+        // buffer would cut a datagram short, and take the next one into the next buffer.
+        // SAFETY: the caller guarantees that the buffers of the vector are valid for writes.
+        unsafe { recv_vector_raw(fd, vector) }
+    } else {
+        transfer_vector(vector, |buffer, _read| {
             unsafe { unistd::read_raw(fd, buffer.iov_base, buffer.iov_len) }
                 .map(|count| count as usize)
-        },
-    )) {
+        })
+    };
+    match ::syscall::pthread::testcancel_if_interrupted(result) {
         Ok(count) => count as c_ssize_t,
         Err(error) => {
             ::syslog::warn!("readv(): read failed (errno={:?})", error);
@@ -423,8 +439,8 @@ pub unsafe extern "C" fn readv(fd: i32, iov: *const iovec, iovcnt: i32) -> c_ssi
 /// Performs a *gather* write: writes data from a list of `iovcnt` buffers (an `iovec`
 /// array) to the file referred to by `fd`, advancing the file offset. The buffers are
 /// written in array order, each one completely before the next, so a short write of a
-/// buffer ends the call, and the bytes written are a prefix of the concatenated data. This is a
-/// cancellation point.
+/// buffer ends the call, and the bytes written are a prefix of the concatenated data. A socket
+/// sends the buffers as a single message, as `sendmsg()` does. This is a cancellation point.
 ///
 /// # Standard
 ///
@@ -530,13 +546,18 @@ pub unsafe extern "C" fn writev(fd: c_int, iov: *const iovec, iovcnt: c_int) -> 
     // uninitialized bytes, such as the padding of a structure, so they are passed on as raw pointers
     // rather than as slices.
     let vector: &[iovec] = slice::from_raw_parts(iov, iovcnt as usize);
-    match ::syscall::pthread::testcancel_if_interrupted(transfer_vector(
-        vector,
-        |buffer, _written| {
+    let result: Result<usize, Error> = if is_socket(fd) {
+        // A socket sends the buffers as a single message, as `sendmsg()` does: a send per buffer
+        // would split a datagram.
+        // SAFETY: the caller guarantees that the buffers of the vector are valid for reads.
+        unsafe { send_vector_raw(fd, vector, 0) }
+    } else {
+        transfer_vector(vector, |buffer, _written| {
             unsafe { unistd::syscall::write_raw(fd, buffer.iov_base.cast_const(), buffer.iov_len) }
                 .map(|count| count as usize)
-        },
-    )) {
+        })
+    };
+    match ::syscall::pthread::testcancel_if_interrupted(result) {
         Ok(count) => count as c_ssize_t,
         Err(error) => {
             ::syslog::warn!("writev(): write failed (errno={:?})", error);

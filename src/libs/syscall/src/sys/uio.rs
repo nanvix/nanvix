@@ -7,6 +7,8 @@
 
 use ::core::cmp;
 use ::sys::error::Error;
+#[cfg(feature = "syscall")]
+use ::sysapi::ffi::c_int;
 use ::sysapi::sys_uio;
 
 //==================================================================================================
@@ -69,6 +71,22 @@ pub fn transfer_vector(
     }
 
     Ok(total)
+}
+
+///
+/// # Description
+///
+/// Returns whether `fd` is a socket, whose vectored I/O moves a single message, as `recvmsg()` and
+/// `sendmsg()` do, rather than a message per buffer, as [`transfer_vector()`] would, which would
+/// split a datagram, or cut it short. A descriptor that is not open, or that cannot be resolved,
+/// counts as no socket, so that the transfers report its error.
+///
+#[cfg(feature = "syscall")]
+pub fn is_socket(fd: c_int) -> bool {
+    matches!(
+        crate::fdtable::resolve_result(fd),
+        Ok(Some(resolution)) if resolution.route == crate::fdtable::Route::Socket
+    )
 }
 
 //==================================================================================================

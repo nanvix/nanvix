@@ -39,6 +39,7 @@ pub use self::{
     recv::{
         recv,
         recv_raw,
+        recv_vector_raw,
     },
     recvfrom::{
         recvfrom,
@@ -47,6 +48,7 @@ pub use self::{
     send::{
         send,
         send_raw,
+        send_vector_raw,
     },
     sendto::{
         sendto,
