@@ -3,16 +3,13 @@
 
 //! Table of the files of the mounts that are open.
 //!
-//! A [`FatFile`] works on a private copy of the directory entry of its file, which holds the size
-//! and the first cluster of the file, so two handles of one file would not see each other's
-//! changes, and their writes could destroy each other. The VFS therefore opens a file of a mount
-//! once, however many open file descriptions refer to it: the [`File`](super::File) of each
-//! description names the [`OpenFile`] that this table keeps for the file, and keeps its own
-//! position and access mode.
+//! The VFS opens a file of a mount once, however many open file descriptions refer to it: the
+//! [`File`](super::File) of each description names the [`OpenFile`] that this table keeps for the
+//! file, and keeps its own position and access mode.
 //!
 //! The table knows an open file by the canonical spelling of its path in its mount (see
 //! [`Fat::canonical_path()`]), which all the names of its entry share, as FAT has no hard links,
-//! and compares paths regardless of the case of ASCII letters, as fatfs does. It follows renames
+//! and compares paths regardless of the case of ASCII letters, as FAT does. It follows renames
 //! of open files, and of the directories that hold them. A file that is unlinked while it is open
 //! keeps its data under a hidden name in the root of its mount, which is removed once the file is
 //! closed. So no handle ever writes its directory entry back to where its entry no longer is.
@@ -246,8 +243,8 @@ impl OpenFiles {
         }
     }
 
-    /// Opens an open file again where it is, so that its FAT file reads its directory entry, which
-    /// another FAT file changed, instead of writing its own copy of the entry back.
+    /// Opens an open file again where it is, so that its FAT file starts again from its directory
+    /// entry, which another FAT file changed.
     pub(crate) fn refresh(&mut self, fat: &Fat, id: OpenFileId) {
         if let Some(file) = self.files.get_mut(&id) {
             file.reopen(fat, file.path.clone());
@@ -271,8 +268,8 @@ impl OpenFiles {
     /// left in place.
     pub(crate) fn unlink(&mut self, fat: &Fat, id: OpenFileId) -> Result<(), Fat32Error> {
         let file: &mut OpenFile = self.files.get_mut(&id).ok_or(Fat32Error::NotFound)?;
-        // fatfs removes the entry of the source before it creates the new one, so the hidden entry
-        // is reserved first, under a name that no entry has: no room fails it before any move.
+        // The hidden entry is reserved first, under a name that no entry has, which skips the names
+        // that entries have: no room fails it before any move.
         let mut suffix: u64 = id.0;
         let hidden: FatResolvedPath = loop {
             let name: String = format!("{UNLINKED_PREFIX}{suffix:x}");
@@ -296,7 +293,7 @@ impl OpenFiles {
 
 impl OpenFile {
     /// Opens the file again at the path where its directory entry moved, so that the FAT file
-    /// writes the entry back there. If the file cannot be opened there, it is not used anymore.
+    /// follows the entry there. If the file cannot be opened there, it is not used anymore.
     ///
     /// # Parameters
     ///
@@ -331,7 +328,7 @@ fn same_path(path: &FatResolvedPath, other: &str) -> bool {
     same_name(path.as_str(), other)
 }
 
-/// Tells whether two names are equal regardless of the case of ASCII letters, as fatfs tells.
+/// Tells whether two names are equal regardless of the case of ASCII letters, as FAT tells.
 fn same_name(name: &str, other: &str) -> bool {
     name.eq_ignore_ascii_case(other)
 }

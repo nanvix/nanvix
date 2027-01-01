@@ -550,7 +550,8 @@ pub(crate) fn set_times(
         let open: Option<OpenFileId> =
             open_files.find(fat_path.mount_id, &open_file_path(fat, &fat_path.path))?;
         fat.set_times(&fat_path.path, atime, mtime)?;
-        // The FAT file of an open file reads the entry again, lest its next write put back old times.
+        // The FAT file of an open file starts again from the entry, which has the times that were
+        // set.
         if let Some(id) = open {
             open_files.refresh(fat, id);
         }
@@ -840,11 +841,11 @@ pub(crate) fn rename(old_path: AnchoredPath, new_path: AnchoredPath) -> Result<(
         }
 
         // POSIX rename(2): if destination exists, replace it.
-        // rust-fatfs returns AlreadyExists instead, so we must remove the
-        // target first after validating type compatibility.
+        // The FAT filesystem returns AlreadyExists instead, so we must remove
+        // the target first after validating type compatibility.
         // NOTE: unlink + rename is not atomic — if rename fails after
-        // unlink, the destination is lost. Fixing this requires upstream
-        // rust-fatfs changes.
+        // unlink, the destination is lost. Fixing this requires the FAT
+        // filesystem to replace the destination itself.
         let replaced: bool = match fat.stat(&new_fat_path.path) {
             Ok(dst_stat) => {
                 if src_stat.is_dir && !dst_stat.is_dir {

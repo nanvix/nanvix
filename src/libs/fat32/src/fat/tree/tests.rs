@@ -4,26 +4,14 @@
 use super::*;
 use crate::fat::{
     boot_sector::FatType,
+    format::FormatOptions,
     image::Image,
     node::ROOT_NUMBER,
     table::write_entry,
-    test_images::{
-        format,
-        mount,
-        OracleFs,
-    },
+    test_images::formatted,
     timestamp::FAT_EPOCH_SECS,
 };
-use ::fatfs::{
-    Date,
-    DateTime,
-    FatType as OracleType,
-    FormatVolumeOptions,
-    Time,
-    Write as _,
-};
 use ::std::{
-    string::String,
     vec,
     vec::Vec,
 };
@@ -51,43 +39,46 @@ fn pattern(seed: u8, len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Formats a volume with clusters of 512 bytes, and populates it with rust-fatfs.
-fn populated(fat_type: OracleType) -> Vec<u8> {
+/// Formats a volume with clusters of 512 bytes, and populates it, as rust-fatfs populated it before:
+/// [`FRAGMENTED`] and [`OTHER`] grow by turns, a cluster at a time, and [`FRAGMENTED`] is created on
+/// 2026-08-11 at 21:02:05, modified on 2024-01-01 at 00:00:04, and accessed on 2025-12-25.
+fn populated(fat_type: FatType) -> Vec<u8> {
     let len: usize = match fat_type {
-        OracleType::Fat12 => 256 * 1024,
-        OracleType::Fat16 => 4096 * 1024,
-        OracleType::Fat32 => 40960 * 1024,
+        FatType::Fat12 => 256 * 1024,
+        FatType::Fat16 => 4096 * 1024,
+        FatType::Fat32 => 40960 * 1024,
     };
-    let mut image: Vec<u8> = format(
-        len,
-        FormatVolumeOptions::new()
-            .fat_type(fat_type)
-            .bytes_per_cluster(512),
-    );
+    let options: FormatOptions = FormatOptions {
+        fat_type: Some(fat_type),
+        bytes_per_cluster: Some(512),
+        ..FormatOptions::default()
+    };
+    let mut image: Vec<u8> = formatted(len, options);
     {
-        let fs: OracleFs<'_> = mount(&mut image);
-        let root = fs.root_dir();
-        root.create_file("foo.").expect("create");
-        root.create_dir(DIRECTORY).expect("create directory");
-        let (mut fragmented, mut other) = (
-            root.create_file(FRAGMENTED).expect("create"),
-            root.create_file(OTHER).expect("create"),
-        );
-        let (data, other_data): (Vec<u8>, Vec<u8>) = (pattern(1, FRAGMENTED_LEN), pattern(2, 1200));
-        for (part, other_part) in data
-            .chunks(512)
-            .zip(other_data.chunks(512).chain([[].as_slice()]))
-        {
-            fragmented.write_all(part).expect("write");
-            other.write_all(other_part).expect("write");
+        // SAFETY: The image outlives the tree.
+        let raw: Image =
+            unsafe { Image::new(image.as_mut_ptr(), image.len(), true) }.expect("image");
+        let tree: Tree = Tree::new(Volume::new(raw).expect("volume"), || 1_786_482_125);
+        tree.create(ROOT, "foo.", false).expect("create");
+        let directory: NodeIndex = tree.create(ROOT, DIRECTORY, true).expect("directory");
+        let files: [NodeIndex; 2] = ["Long File Name.txt", "other.bin"]
+            .map(|name: &str| tree.create(directory, name, false).expect("create"));
+        let data: [Vec<u8>; 2] = [pattern(1, FRAGMENTED_LEN), pattern(2, 1200)];
+        let mut cursors: [Cursor; 2] = [Cursor::default(); 2];
+        for offset in (0..FRAGMENTED_LEN).step_by(512) {
+            for index in 0..2 {
+                let end: usize = data[index].len().min(offset + 512);
+                if let Some(part) = data[index].get(offset..end) {
+                    tree.write_at(files[index], offset as u64, part, &mut cursors[index])
+                        .expect("write");
+                }
+            }
         }
-        fragmented.set_created(DateTime::new(Date::new(2026, 8, 11), Time::new(21, 2, 5, 370)));
-        fragmented.set_modified(DateTime::new(Date::new(2024, 1, 1), Time::new(0, 0, 4, 0)));
-        fragmented.set_accessed(Date::new(2025, 12, 25));
-        drop(fragmented);
-        drop(other);
-        let mut contiguous = root.create_file(CONTIGUOUS).expect("create");
-        contiguous.write_all(&pattern(3, 1500)).expect("write");
+        tree.set_times(files[0], Some(1_766_620_800), Some(1_704_067_204))
+            .expect("times");
+        let contiguous: NodeIndex = tree.create(ROOT, CONTIGUOUS, false).expect("create");
+        tree.write_at(contiguous, 0, &pattern(3, 1500), &mut Cursor::default())
+            .expect("write");
     }
     image
 }
@@ -100,19 +91,14 @@ fn tree(image: &mut [u8]) -> Tree {
     Tree::new(Volume::new(image).expect("volume"), || FAT_EPOCH_SECS)
 }
 
-/// Tests that paths are looked up, by long and short names, to nodes whose metadata is what
-/// rust-fatfs wrote and whose numbers tell them apart, for every variant.
+/// Tests that paths are looked up, by long and short names, to nodes whose metadata is what was
+/// written and whose numbers tell them apart, for every variant, and that the root directory lists
+/// what rust-fatfs listed in the volume that it populated.
 #[test]
 fn looks_up_what_rust_fatfs_wrote() {
-    for fat_type in [OracleType::Fat12, OracleType::Fat16, OracleType::Fat32] {
+    let names: [&str; 3] = ["foo.", DIRECTORY, CONTIGUOUS];
+    for fat_type in [FatType::Fat12, FatType::Fat16, FatType::Fat32] {
         let mut image: Vec<u8> = populated(fat_type);
-        let names: Vec<String> = {
-            let fs: OracleFs<'_> = mount(&mut image);
-            let entries = fs.root_dir().iter();
-            entries
-                .map(|entry| entry.expect("entry").file_name())
-                .collect()
-        };
         let tree: Tree = tree(&mut image);
         let file: NodeIndex = tree.lookup(FRAGMENTED).expect("file");
         assert_eq!(tree.lookup("long directory/LONGFI~1.TXT"), Ok(file), "{fat_type:?}");
@@ -147,7 +133,7 @@ fn looks_up_what_rust_fatfs_wrote() {
 /// Tests that paths that name nothing, or that go through files, are rejected.
 #[test]
 fn rejects_invalid_paths() {
-    let mut image: Vec<u8> = populated(OracleType::Fat12);
+    let mut image: Vec<u8> = populated(FatType::Fat12);
     let tree: Tree = tree(&mut image);
     assert_eq!(tree.lookup("missing"), Err(Fat32Error::NotFound));
     assert_eq!(tree.lookup("Long Directory/missing"), Err(Fat32Error::NotFound));
@@ -162,11 +148,12 @@ fn rejects_invalid_paths() {
     );
 }
 
-/// Tests that files read as rust-fatfs wrote them, in order and out of order, for every variant.
+/// Tests that fragmented files read as they were written, in order and out of order, for every
+/// variant.
 #[test]
 fn reads_what_rust_fatfs_wrote() {
     let data: Vec<u8> = pattern(1, FRAGMENTED_LEN);
-    for fat_type in [OracleType::Fat12, OracleType::Fat16, OracleType::Fat32] {
+    for fat_type in [FatType::Fat12, FatType::Fat16, FatType::Fat32] {
         let mut image: Vec<u8> = populated(fat_type);
         let tree: Tree = tree(&mut image);
         let file: NodeIndex = tree.lookup(FRAGMENTED).expect("file");
@@ -205,7 +192,7 @@ fn reads_what_rust_fatfs_wrote() {
 /// clusters of the volume, which only a chain that loops reaches.
 #[test]
 fn rejects_reads_of_broken_chains() {
-    let mut image: Vec<u8> = populated(OracleType::Fat12);
+    let mut image: Vec<u8> = populated(FatType::Fat12);
     {
         // SAFETY: The image outlives the volume.
         let raw: Image =
@@ -246,11 +233,12 @@ fn rejects_reads_of_broken_chains() {
     let past: u64 = u64::from(tree.volume.boot().cluster_count()) * 512;
     assert_eq!(read(FRAGMENTED, past), Err(Fat32Error::IoError), "past the volume");
 }
+
 /// Tests that only files whose clusters are contiguous are served in place, and that their canonical
 /// paths spell them by their names.
 #[test]
 fn serves_contiguous_files_in_place() {
-    let mut image: Vec<u8> = populated(OracleType::Fat16);
+    let mut image: Vec<u8> = populated(FatType::Fat16);
     let tree: Tree = tree(&mut image);
     let region = |path: &str| {
         tree.raw_region(tree.lookup(path).expect("lookup"))
@@ -278,7 +266,7 @@ fn serves_contiguous_files_in_place() {
 /// Tests that canonical paths resolve nothing in a directory without a cluster, as lookups do not.
 #[test]
 fn canonical_paths_resolve_what_lookups_do() {
-    let mut image: Vec<u8> = populated(OracleType::Fat12);
+    let mut image: Vec<u8> = populated(FatType::Fat12);
     let before: Tree = tree(&mut image);
     let node: NodeIndex = before.lookup(DIRECTORY).expect("lookup");
     let nodes: RefMut<'_, NodeTable> = before.nodes().expect("nodes");
@@ -293,7 +281,7 @@ fn canonical_paths_resolve_what_lookups_do() {
 /// Tests that a node counts its open handles.
 #[test]
 fn counts_open_handles() {
-    let mut image: Vec<u8> = populated(OracleType::Fat12);
+    let mut image: Vec<u8> = populated(FatType::Fat12);
     let tree: Tree = tree(&mut image);
     let file: NodeIndex = tree.lookup(CONTIGUOUS).expect("file");
     tree.open(file).expect("open");

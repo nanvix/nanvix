@@ -7,17 +7,13 @@ use crate::fat::{
         FatType,
         RootDirectory,
     },
-    test_images::{
-        format,
-        mount,
-        OracleFs,
+    format::FormatOptions,
+    node::ROOT,
+    test_images::formatted,
+    tree::{
+        Cursor,
+        Tree,
     },
-};
-use ::fatfs::{
-    FatType as OracleType,
-    FormatVolumeOptions,
-    Read as _,
-    Write as _,
 };
 use ::std::{
     vec,
@@ -30,24 +26,24 @@ const KIB: usize = 1024;
 /// Size of the clusters of the test volumes.
 const CLUSTER: usize = 512;
 
-/// Formats a volume of a variant with rust-fatfs.
-fn image(fat_type: OracleType) -> Vec<u8> {
+/// Formats a volume of a variant.
+fn image(fat_type: FatType) -> Vec<u8> {
     let len: usize = match fat_type {
-        OracleType::Fat12 => 256 * KIB,
-        OracleType::Fat16 => 4096 * KIB,
-        OracleType::Fat32 => 40960 * KIB,
+        FatType::Fat12 => 256 * KIB,
+        FatType::Fat16 => 4096 * KIB,
+        FatType::Fat32 => 40960 * KIB,
     };
-    format(
-        len,
-        FormatVolumeOptions::new()
-            .fat_type(fat_type)
-            .bytes_per_cluster(CLUSTER as u32),
-    )
+    let options: FormatOptions = FormatOptions {
+        fat_type: Some(fat_type),
+        bytes_per_cluster: Some(CLUSTER as u32),
+        ..FormatOptions::default()
+    };
+    formatted(len, options)
 }
 
-/// Formats a volume of each variant with rust-fatfs.
+/// Formats a volume of each variant.
 fn images() -> [Vec<u8>; 3] {
-    [OracleType::Fat12, OracleType::Fat16, OracleType::Fat32].map(image)
+    [FatType::Fat12, FatType::Fat16, FatType::Fat32].map(image)
 }
 
 /// Opens the volume of an image.
@@ -66,17 +62,10 @@ fn offset(volume: &Volume, cluster: u32) -> u64 {
         .expect("cluster offset") as u64
 }
 
-/// Returns the offsets of the clusters of a file of the root directory that rust-fatfs reads.
-fn oracle_clusters(fs: &OracleFs<'_>, name: &str) -> Vec<u64> {
-    let mut file = fs.root_dir().open_file(name).expect("open");
-    let extents: Vec<::fatfs::Extent> = file.extents().collect::<Result<_, _>>().expect("extents");
-    extents
-        .iter()
-        .flat_map(|extent: &::fatfs::Extent| {
-            let clusters: u64 = u64::from(extent.size).div_ceil(CLUSTER as u64);
-            (0..clusters).map(move |cluster: u64| extent.offset + cluster * CLUSTER as u64)
-        })
-        .collect()
+/// Returns the number of free clusters that the FS Information Sector of a FAT32 volume holds.
+fn fs_info_free_clusters(volume: &Volume) -> Option<u32> {
+    let offset: usize = volume.boot().fs_info_offset()?;
+    volume.image().read_u32(offset + fs_info::FREE_COUNT).ok()
 }
 
 /// Returns the offset of the short entry of a file of the root directory of a fresh volume.
@@ -91,55 +80,48 @@ fn short_entry(volume: &Volume, name: &[u8; 11]) -> usize {
         .expect("short entry")
 }
 
-/// Tests that the chains and the free clusters of volumes that rust-fatfs writes are what
-/// rust-fatfs reads.
+/// Tests that two files that grow by turns get the chains that rust-fatfs gave them, which are
+/// read back, and that the free clusters are those that rust-fatfs counted.
 #[test]
 fn chains_and_free_clusters_match_rust_fatfs() {
-    for mut image in images() {
-        {
-            // Interleave the clusters of two files.
-            let fs: OracleFs<'_> = mount(&mut image);
-            let mut a = fs.root_dir().create_file("A.TXT").expect("create");
-            let mut b = fs.root_dir().create_file("B.TXT").expect("create");
-            for _ in 0..3 {
-                a.write_all(&[1; CLUSTER]).expect("write");
-                b.write_all(&[2; CLUSTER]).expect("write");
+    // The offsets of the clusters of the two files, and the free clusters, that rust-fatfs gave
+    // and counted when the files grew by turns, by a cluster at a time.
+    let expected: [([u64; 3], [u64; 3], u32); 3] = [
+        ([18944, 19968, 20992], [19456, 20480, 21504], 469),
+        ([49664, 50688, 51712], [50176, 51200, 52224], 8089),
+        ([650752, 651776, 652800], [651264, 652288, 653312], 80643),
+    ];
+    for (mut image, (a, b, free)) in images().into_iter().zip(expected) {
+        let volume: Volume = open(&mut image, true);
+        let fat_type: FatType = volume.boot().fat_type();
+        let mut chains: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+        for _ in 0..3 {
+            for chain in &mut chains {
+                let cluster: u32 = volume.allocate(chain.last().copied()).expect("allocate");
+                chain.push(cluster);
             }
         }
-        let fs: OracleFs<'_> = mount(&mut image);
-        let files: [Vec<u64>; 2] = ["A.TXT", "B.TXT"].map(|name: &str| oracle_clusters(&fs, name));
-        let free: u32 = fs.stats().expect("stats").free_clusters();
-        drop(fs);
-
-        let volume: Volume = open(&mut image, false);
-        let data: u64 = offset(&volume, FIRST_CLUSTER);
-        for clusters in files {
-            let first: u32 = u32::try_from((clusters[0] - data) / CLUSTER as u64).expect("first");
-            let chain: Vec<u64> = volume
-                .chain(first + FIRST_CLUSTER)
+        for (chain, clusters) in chains.iter().zip([a, b]) {
+            let read: Vec<u64> = volume
+                .chain(chain[0])
                 .map(|cluster: Result<u32, Fat32Error>| offset(&volume, cluster.expect("chain")))
                 .collect();
-            assert_eq!(chain, clusters, "chain of {:?}", volume.boot().fat_type());
-            assert_eq!(chain.len(), 3, "fragmented chain of {:?}", volume.boot().fat_type());
+            assert_eq!(read, clusters, "chain of {fat_type:?}");
         }
-        assert_eq!(
-            volume.free_clusters(),
-            Ok(free),
-            "free clusters of {:?}",
-            volume.boot().fat_type()
-        );
+        assert_eq!(volume.free_clusters(), Ok(free), "free clusters of {fat_type:?}");
+        let reopened: Volume = open(&mut image, false);
+        assert_eq!(reopened.free_clusters(), Ok(free), "free clusters of {fat_type:?}, counted");
     }
 }
 
-/// Tests that rust-fatfs reads the chains that the allocator writes, and agrees on the number of
-/// free clusters, which the FS Information Sector of FAT32 holds.
+/// Tests that a file reads the chains that the allocator writes, and that the FS Information
+/// Sector of FAT32 holds the number of free clusters.
 #[test]
-fn rust_fatfs_reads_the_chains_of_the_allocator() {
+fn files_read_the_chains_of_the_allocator() {
     for mut image in images() {
-        mount(&mut image)
-            .root_dir()
-            .create_file("A.TXT")
-            .expect("create");
+        let tree: Tree = Tree::new(open(&mut image, true), || 0);
+        tree.create(ROOT, "A.TXT", false).expect("create");
+        drop(tree);
         let volume: Volume = open(&mut image, true);
         let fat_type: FatType = volume.boot().fat_type();
 
@@ -166,29 +148,22 @@ fn rust_fatfs_reads_the_chains_of_the_allocator() {
         raw.write_u32(entry + 28, u32::try_from(data.len()).expect("size"))
             .expect("size");
         let free: u32 = volume.free_clusters().expect("free clusters");
-        let expected: Vec<u64> = [first, second, third]
-            .map(|cluster: u32| offset(&volume, cluster))
-            .to_vec();
+        let expected: Option<u32> = (fat_type == FatType::Fat32).then_some(free);
+        assert_eq!(fs_info_free_clusters(&volume), expected, "FS Information of {fat_type:?}");
 
-        let fs: OracleFs<'_> = mount(&mut image);
-        assert_eq!(oracle_clusters(&fs, "A.TXT"), expected, "chain of {fat_type:?}");
+        let tree: Tree = Tree::new(open(&mut image, false), || 0);
+        let file = tree.lookup("A.TXT").expect("lookup");
         let mut read: Vec<u8> = vec![0; data.len()];
-        let mut file = fs.root_dir().open_file("A.TXT").expect("open");
-        file.read_exact(&mut read).expect("read");
+        assert_eq!(tree.read_at(file, 0, &mut read, &mut Cursor::default()), Ok(data.len()));
         assert!(read == data, "data of {fat_type:?}");
-        assert_eq!(
-            fs.stats().expect("stats").free_clusters(),
-            free,
-            "free clusters of {fat_type:?}"
-        );
+        assert_eq!(tree.volume().free_clusters(), Ok(free), "free clusters of {fat_type:?}");
     }
 }
-
 /// Tests that the allocator allocates every free cluster but bad ones, then fails, and that the
 /// clusters that it frees can be allocated again.
 #[test]
 fn allocates_every_free_cluster() {
-    let mut image: Vec<u8> = image(OracleType::Fat12);
+    let mut image: Vec<u8> = image(FatType::Fat12);
     let volume: Volume = open(&mut image, true);
     table::write_entry(volume.image(), volume.boot(), FIRST_CLUSTER, ClusterEntry::Bad)
         .expect("bad");
@@ -211,14 +186,14 @@ fn allocates_every_free_cluster() {
 
     volume.free_chain(first).expect("free chain");
     assert_eq!(volume.free_clusters(), Ok(free));
-    assert_eq!(mount(&mut image).stats().expect("stats").free_clusters(), free);
+    assert_eq!(open(&mut image, false).free_clusters(), Ok(free), "counted again");
 }
 
 /// Tests that FAT12 packs the entries of a pair of clusters in three bytes, in every allocation
 /// table, and that entries that are not valid are rejected.
 #[test]
 fn packs_fat12_entries() {
-    let mut image: Vec<u8> = image(OracleType::Fat12);
+    let mut image: Vec<u8> = image(FatType::Fat12);
     let volume: Volume = open(&mut image, true);
     let write = |cluster: u32, entry: ClusterEntry| -> Result<(), Fat32Error> {
         table::write_entry(volume.image(), volume.boot(), cluster, entry)
@@ -244,7 +219,7 @@ fn packs_fat12_entries() {
 /// Tests that a chain is extended at its end only, and that a failed extension allocates nothing.
 #[test]
 fn extends_chains_at_their_end_only() {
-    let mut image: Vec<u8> = image(OracleType::Fat12);
+    let mut image: Vec<u8> = image(FatType::Fat12);
     let volume: Volume = open(&mut image, true);
     let first: u32 = volume.allocate(None).expect("first cluster");
     let second: u32 = volume.allocate(Some(first)).expect("second cluster");
@@ -253,15 +228,14 @@ fn extends_chains_at_their_end_only() {
     assert_eq!(volume.allocate(Some(first)), Err(Fat32Error::InvalidArgument), "inner cluster");
     assert_eq!(volume.allocate(Some(second + 1)), Err(Fat32Error::InvalidArgument), "free cluster");
     assert_eq!(volume.chain(first).collect::<Result<Vec<u32>, _>>(), Ok(vec![first, second]));
-    let oracle: u32 = mount(&mut image).stats().expect("stats").free_clusters();
-    assert_eq!(oracle, free, "nothing allocated");
+    assert_eq!(open(&mut image, false).free_clusters(), Ok(free), "nothing allocated");
 }
 
 /// Tests that FAT32 entries are read without their reserved high bits, which each allocation table
 /// keeps as they are.
 #[test]
 fn keeps_the_reserved_bits_of_fat32_entries() {
-    let mut image: Vec<u8> = image(OracleType::Fat32);
+    let mut image: Vec<u8> = image(FatType::Fat32);
     let volume: Volume = open(&mut image, true);
     let cluster: u32 = volume.allocate(None).expect("cluster");
     let entries: Vec<(usize, u32)> = volume
@@ -290,7 +264,7 @@ fn keeps_the_reserved_bits_of_fat32_entries() {
 /// is not valid is not freed at all.
 #[test]
 fn rejects_invalid_chains() {
-    let mut image: Vec<u8> = image(OracleType::Fat12);
+    let mut image: Vec<u8> = image(FatType::Fat12);
     let volume: Volume = open(&mut image, true);
     let first: u32 = volume.allocate(None).expect("first cluster");
     let second: u32 = volume.allocate(Some(first)).expect("second cluster");
@@ -306,10 +280,11 @@ fn rejects_invalid_chains() {
     assert_eq!(volume.free_chain(first), Err(Fat32Error::IoError), "chain to a free cluster");
     assert_eq!(volume.entry(first), Ok(ClusterEntry::Next(second)), "chain left as it is");
 }
+
 /// Tests that a read-only volume counts its free clusters but neither allocates nor frees any.
 #[test]
 fn read_only_volume_allocates_nothing() {
-    let mut image: Vec<u8> = image(OracleType::Fat12);
+    let mut image: Vec<u8> = image(FatType::Fat12);
     let volume: Volume = open(&mut image, false);
     assert!(volume.free_clusters().is_ok_and(|free: u32| free > 0));
     assert_eq!(volume.allocate(None), Err(Fat32Error::ReadOnly));

@@ -2832,7 +2832,7 @@ fn rename_of_short_entry_into_full_root_keeps_it() {
         .windows(11)
         .position(|name| name == b"DATA    TXT")
         .expect("entry");
-    // fatfs ignores a long name whose checksum is wrong, but its slot stays in use.
+    // FAT ignores a long name whose checksum is wrong, but its slot stays in use.
     image[entry - 19] ^= 0xff;
     // SAFETY: The image is leaked, and nothing else uses it.
     unsafe { crate::state::mount_image("/short-entry", ptr, size, false) }.expect("mount image");
