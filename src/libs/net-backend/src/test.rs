@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::cancel::Cancellation;
+#[cfg(any(windows, target_os = "linux"))]
+use ::std::io::Read;
 use ::std::{
     net::{
         TcpListener,
@@ -11,6 +13,11 @@ use ::std::{
     sync::mpsc,
     thread,
     time::Duration,
+};
+#[cfg(any(windows, target_os = "linux"))]
+use ::std::process::{
+    Child,
+    Command,
 };
 use ::syscall::{
     netinet::in_::{
@@ -198,4 +205,90 @@ fn default_creates_backend() {
 #[test]
 fn new_creates_backend() {
     let _backend: NetBackend = NetBackend::new().expect("platform initialization should succeed");
+}
+
+/// Spawns a child that stays alive for a few seconds with inherited standard handles, so that any
+/// inheritable handle of this process (including Winsock sockets) is duplicated into it.
+#[cfg(windows)]
+fn spawn_holding_child() -> Child {
+    Command::new("cmd.exe")
+        .args(["/C", "ping -n 4 127.0.0.1 >nul"])
+        .spawn()
+        .expect("spawn a child process")
+}
+
+/// Spawns a child that stays alive for a few seconds with inherited standard descriptors, so that
+/// any descriptor without `FD_CLOEXEC` is duplicated into it.
+#[cfg(target_os = "linux")]
+fn spawn_holding_child() -> Child {
+    Command::new("sleep")
+        .arg("3")
+        .spawn()
+        .expect("spawn a child process")
+}
+
+/// Tests that sockets created by the backend are not inherited by child processes.
+///
+/// A child spawned while a host socket is open must not hold a duplicate of it: once the backend
+/// closes the socket, its loopback address must be free again while the child is still running.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn created_sockets_are_not_inherited_by_child_processes() {
+    let backend: NetBackend = NetBackend::new().expect("initialize networking");
+    let fd: i32 = backend
+        .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create a socket");
+    backend.bind(fd, &loopback(0)).expect("bind the socket");
+    let bound_port: u16 = port(&backend.getsockname(fd).expect("get the address"));
+
+    let mut child: Child = spawn_holding_child();
+    assert!(
+        child.try_wait().expect("poll child").is_none(),
+        "child should still be running"
+    );
+
+    backend.close(fd).expect("close the socket");
+
+    let replacement: i32 = backend
+        .socket(AddressFamily::Inet, SocketType::Stream, Protocol::Tcp)
+        .expect("create a replacement socket");
+    let result = backend.bind(replacement, &loopback(bound_port));
+    backend
+        .close(replacement)
+        .expect("close the replacement socket");
+    let _ = child.kill();
+    let _ = child.wait();
+    result.expect("port should be free after the backend closes the socket");
+}
+
+/// Tests that sockets returned by `accept()` are not inherited by child processes.
+///
+/// If the accepted socket leaked into a child, closing it in the backend would not send EOF to the
+/// peer until the child exited.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn accepted_sockets_are_not_inherited_by_child_processes() {
+    let backend: NetBackend = NetBackend::new().expect("initialize networking");
+    let (listener, addr): (i32, SocketAddress) = listening_socket(&backend, 1);
+    let mut peer: TcpStream = TcpStream::connect(("127.0.0.1", port(&addr)))
+        .expect("connect to the listening socket");
+    let (accepted, _): (i32, SocketAddress) = backend
+        .accept(listener, Some(&WAIT))
+        .expect("accept the connection");
+
+    let mut child: Child = spawn_holding_child();
+    assert!(
+        child.try_wait().expect("poll child").is_none(),
+        "child should still be running"
+    );
+
+    backend.close(accepted).expect("close the accepted socket");
+    backend.close(listener).expect("close the listening socket");
+    peer.set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set a read timeout");
+    let mut buf: [u8; 1] = [0];
+    let result = peer.read(&mut buf);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(result.expect("peer should observe EOF"), 0, "connection should be closed");
 }

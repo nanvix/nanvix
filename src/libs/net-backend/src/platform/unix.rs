@@ -278,8 +278,8 @@ pub(crate) unsafe fn raw_shutdown(fd: RawSocket, how: libc::c_int) -> libc::c_in
     libc::shutdown(fd, how)
 }
 
-/// Raw operation to create a socket, in non-blocking mode. Returns [`INVALID_SOCKET`] on failure,
-/// with the platform errno set.
+/// Raw operation to create a socket, in non-blocking and close-on-exec mode. Returns
+/// [`INVALID_SOCKET`] on failure, with the platform errno set.
 #[inline]
 pub(crate) fn raw_socket(
     domain: libc::c_int,
@@ -287,10 +287,10 @@ pub(crate) fn raw_socket(
     protocol: libc::c_int,
 ) -> RawSocket {
     // SAFETY: `socket()` takes no pointer.
-    unsafe { libc::socket(domain, typ | libc::SOCK_NONBLOCK, protocol) }
+    unsafe { libc::socket(domain, typ | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, protocol) }
 }
 
-/// Raw socketpair operation, which creates the sockets in non-blocking mode.
+/// Raw socketpair operation, which creates the sockets in non-blocking and close-on-exec mode.
 #[inline]
 pub(crate) unsafe fn raw_socketpair(
     domain: libc::c_int,
@@ -298,17 +298,22 @@ pub(crate) unsafe fn raw_socketpair(
     protocol: libc::c_int,
     sv: &mut [libc::c_int; 2],
 ) -> libc::c_int {
-    libc::socketpair(domain, typ | libc::SOCK_NONBLOCK, protocol, sv.as_mut_ptr())
+    libc::socketpair(
+        domain,
+        typ | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        protocol,
+        sv.as_mut_ptr(),
+    )
 }
 
-/// Raw accept operation, which creates the accepted socket in non-blocking mode.
+/// Raw accept operation, which creates the accepted socket in non-blocking and close-on-exec mode.
 #[inline]
 pub(crate) unsafe fn raw_accept(
     fd: RawSocket,
     addr: *mut libc::sockaddr,
     addrlen: *mut SocklenT,
 ) -> RawSocket {
-    libc::accept4(fd, addr, addrlen, libc::SOCK_NONBLOCK)
+    libc::accept4(fd, addr, addrlen, libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC)
 }
 
 /// Level of the options that apply to sockets of every protocol.
