@@ -120,6 +120,10 @@ encoded into the fixed-size IPC message payload. Each message carries:
   asynchronous responses with pending operations.
 - 42 bytes of operation-specific data.
 
+Each path of a multi-part request follows its base: the remote descriptor of the directory that the
+path is relative to, as for the directory descriptor of an `*at()` call, or `HOSTFS_NO_BASE` for a
+path relative to the hostfs mount point, as the paths of single-message requests are.
+
 #### Asynchronous Request/Response Model
 
 vfsd uses a non-blocking send model:

@@ -393,6 +393,71 @@ fn test_multipart_paths_reject_invalid_wire_spelling() {
     assert_eq!(fs::read_dir(tmp.path()).expect("list sandbox").count(), 1);
 }
 
+/// A base, the remote descriptor of a directory, that no descriptor has.
+const UNKNOWN_BASE: i32 = 999;
+
+/// Every request that carries a path with a base fails with `ENOTSUP`, whichever path of a rename
+/// or a link has it, without reaching the host: hostfsd resolves no base yet, whatever descriptor
+/// it names, so no handler treats such a path as relative to the hostfs mount point.
+#[test]
+fn test_multipart_paths_with_a_base_fail() {
+    use SystemCallMessageKind::*;
+    use long_msg::*;
+
+    let (mut handler, tmp) = setup();
+    fs::write(tmp.path().join("file"), b"unchanged").expect("create sentinel");
+    let op_id = OperationId::from_raw(94);
+    let times = [timespec {
+        tv_sec: 0,
+        tv_nsec: UTIME_OMIT,
+    }; 2];
+    let at = |path: &'static [u8]| RequestPath::at(UNKNOWN_BASE, path);
+    let requests = [
+        (
+            HostFsOpenRequestPart,
+            serialize_long_open_request(op_id, O_RDWR | O_TRUNC, 0, at(b"file")),
+        ),
+        (HostFsMkdirRequestPart, serialize_long_mkdir_request(op_id, 0o700, at(b"new"))),
+        (HostFsRmdirRequestPart, serialize_long_rmdir_request(op_id, at(b"file"))),
+        (HostFsUnlinkRequestPart, serialize_long_unlink_request(op_id, at(b"file"))),
+        (HostFsLstatRequestPart, serialize_long_lstat_request(op_id, at(b"file"))),
+        (HostFsPathStatRequestPart, serialize_long_lstat_request(op_id, at(b"file"))),
+        (HostFsStatVfsRequestPart, serialize_long_lstat_request(op_id, at(b"file"))),
+        (HostFsReadlinkRequestPart, serialize_long_readlink_request(op_id, at(b"file"))),
+        (HostFsRenameRequestPart, serialize_long_rename_request(op_id, at(b"file"), b"new")),
+        (HostFsRenameRequestPart, serialize_long_rename_request(op_id, b"file", at(b"new"))),
+        (HostFsLinkRequestPart, serialize_long_link_request(op_id, 0, at(b"file"), b"new")),
+        (HostFsLinkRequestPart, serialize_long_link_request(op_id, 0, b"file", at(b"new"))),
+        (HostFsSymlinkRequestPart, serialize_long_symlink_request(op_id, b"file", at(b"new"))),
+        (
+            HostFsChownAtRequestPart,
+            serialize_long_chownat_request(op_id, u32::MAX, u32::MAX, 0, at(b"file")),
+        ),
+        (
+            HostFsUpdateTimesAtRequestPart,
+            serialize_long_update_times_request(op_id, 0, &times, at(b"file")),
+        ),
+        (HostFsChmodRequestPart, serialize_long_mode_path_request(op_id, 0o600, 0, at(b"file"))),
+        (HostFsAccessRequestPart, serialize_long_mode_path_request(op_id, 0, 0, at(b"file"))),
+    ];
+    for (kind, data) in requests {
+        let parts = split_into_parts(kind, &data.expect("serialize path request"));
+        let response = feed_parts(&mut handler, &parts);
+        let response_kind = kind.hostfs_response_kind().expect("path response kind");
+        assert_eq!(u16::from_ne_bytes([response[0], response[1]]), response_kind as u16);
+        assert_eq!(get_op_id(&response), op_id);
+        let status = i32::from_le_bytes(
+            response[HOSTFS_DATA_START..HOSTFS_DATA_START + 4]
+                .try_into()
+                .expect("response status"),
+        );
+        assert_eq!(status, HOSTFS_ERR_NOT_SUPPORTED, "path with a base in {kind:?}");
+        assert!(handler.take_next_response_part().is_none(), "no reply may follow a failure");
+    }
+    assert_eq!(fs::read(tmp.path().join("file")).expect("read sentinel"), b"unchanged");
+    assert_eq!(fs::read_dir(tmp.path()).expect("list sandbox").count(), 1);
+}
+
 #[test]
 fn test_decoded_paths_do_not_strip_a_second_mount_prefix() {
     let (mut handler, tmp) = setup();
@@ -2123,9 +2188,10 @@ fn make_long_open_parts(
     let path_bytes: &[u8] = path.as_bytes();
     let path_len: u16 = path_bytes.len() as u16;
 
-    // Serialize: [op_id:4][flags:4][mode:4][path_len:2][path:N]
+    // Serialize: [op_id:4][base:4][flags:4][mode:4][path_len:2][path:N]
     let mut data: Vec<u8> = Vec::new();
     data.extend_from_slice(&op_id.to_le_bytes());
+    data.extend_from_slice(&HOSTFS_NO_BASE.to_le_bytes());
     data.extend_from_slice(&flags.to_le_bytes());
     data.extend_from_slice(&mode.to_le_bytes());
     data.extend_from_slice(&path_len.to_le_bytes());
@@ -2326,7 +2392,7 @@ fn test_long_open_nonexistent_file() {
     let (mut handler, _tmp) = setup();
 
     let parts = make_long_open_parts("does-not-exist.txt", O_RDONLY, 0, OperationId::from_raw(10));
-    let response = handler.handle_request(&parts[0]).unwrap();
+    let response = feed_parts(&mut handler, &parts);
     assert_eq!(get_op_id(&response), OperationId::from_raw(10));
     let ds: usize = HOSTFS_DATA_START;
     let status: i32 = i32::from_le_bytes(response[ds..ds + 4].try_into().unwrap());
@@ -2425,7 +2491,7 @@ fn test_assembler_rejects_stray_part_zero_mid_stream() {
     // replacement response should be queued rather than dropped.
     let replacement_op_id: OperationId = OperationId::from_raw(100);
     let replacement_parts: Vec<[u8; Message::PAYLOAD_SIZE]> =
-        make_long_open_parts("replacement.txt", O_RDONLY, 0, replacement_op_id);
+        make_long_open_parts("new.txt", O_RDONLY, 0, replacement_op_id);
     assert_eq!(replacement_parts.len(), 1, "replacement request should fit in one part");
     let response = handler.handle_request(&replacement_parts[0]);
     assert!(response.is_some(), "stray part 0 should produce error response");
@@ -2467,29 +2533,31 @@ fn split_into_parts(
     parts
 }
 
-/// Serializes a long UNLINK request: `[op_id:4][path_len:2][path:N]`.
+/// Serializes a long UNLINK request: `[op_id:4][base:4][path_len:2][path:N]`.
 fn make_long_unlink_parts(path: &str, op_id: OperationId) -> Vec<[u8; Message::PAYLOAD_SIZE]> {
     let path_bytes: &[u8] = path.as_bytes();
     let path_len: u16 = path_bytes.len() as u16;
     let mut data: Vec<u8> = Vec::new();
     data.extend_from_slice(&op_id.to_le_bytes());
+    data.extend_from_slice(&HOSTFS_NO_BASE.to_le_bytes());
     data.extend_from_slice(&path_len.to_le_bytes());
     data.extend_from_slice(path_bytes);
     split_into_parts(SystemCallMessageKind::HostFsUnlinkRequestPart, &data)
 }
 
-/// Serializes a long RMDIR request: `[op_id:4][path_len:2][path:N]`.
+/// Serializes a long RMDIR request: `[op_id:4][base:4][path_len:2][path:N]`.
 fn make_long_rmdir_parts(path: &str, op_id: OperationId) -> Vec<[u8; Message::PAYLOAD_SIZE]> {
     let path_bytes: &[u8] = path.as_bytes();
     let path_len: u16 = path_bytes.len() as u16;
     let mut data: Vec<u8> = Vec::new();
     data.extend_from_slice(&op_id.to_le_bytes());
+    data.extend_from_slice(&HOSTFS_NO_BASE.to_le_bytes());
     data.extend_from_slice(&path_len.to_le_bytes());
     data.extend_from_slice(path_bytes);
     split_into_parts(SystemCallMessageKind::HostFsRmdirRequestPart, &data)
 }
 
-/// Serializes a long MKDIR request: `[op_id:4][mode:4][path_len:2][path:N]`.
+/// Serializes a long MKDIR request: `[op_id:4][base:4][mode:4][path_len:2][path:N]`.
 fn make_long_mkdir_parts(
     path: &str,
     mode: u32,
@@ -2499,13 +2567,13 @@ fn make_long_mkdir_parts(
     let path_len: u16 = path_bytes.len() as u16;
     let mut data: Vec<u8> = Vec::new();
     data.extend_from_slice(&op_id.to_le_bytes());
+    data.extend_from_slice(&HOSTFS_NO_BASE.to_le_bytes());
     data.extend_from_slice(&mode.to_le_bytes());
     data.extend_from_slice(&path_len.to_le_bytes());
     data.extend_from_slice(path_bytes);
     split_into_parts(SystemCallMessageKind::HostFsMkdirRequestPart, &data)
 }
 
-/// Serializes a long RENAME request: `[op_id:4][old_path_len:2][new_path_len:2][old_path][new_path]`.
 fn make_long_update_times_parts(
     path: &str,
     flags: i32,
@@ -2522,6 +2590,8 @@ fn make_long_update_times_parts(
     split_into_parts(SystemCallMessageKind::HostFsUpdateTimesAtRequestPart, &data)
 }
 
+/// Serializes a long RENAME request:
+/// `[op_id:4][old_base:4][new_base:4][old_path_len:2][new_path_len:2][old_path][new_path]`.
 fn make_long_rename_parts(
     old_path: &str,
     new_path: &str,
@@ -2533,6 +2603,8 @@ fn make_long_rename_parts(
     let new_len: u16 = new_bytes.len() as u16;
     let mut data: Vec<u8> = Vec::new();
     data.extend_from_slice(&op_id.to_le_bytes());
+    data.extend_from_slice(&HOSTFS_NO_BASE.to_le_bytes());
+    data.extend_from_slice(&HOSTFS_NO_BASE.to_le_bytes());
     data.extend_from_slice(&old_len.to_le_bytes());
     data.extend_from_slice(&new_len.to_le_bytes());
     data.extend_from_slice(old_bytes);
@@ -2856,7 +2928,7 @@ fn make_pathstat_request(path: &str) -> [u8; Message::PAYLOAD_SIZE] {
     )
 }
 
-/// Serializes a long PATHSTAT (following stat) request: `[op_id:4][path_len:2][path:N]`.
+/// Serializes a long PATHSTAT (following stat) request: `[op_id:4][base:4][path_len:2][path:N]`.
 ///
 /// Reuses the lstat wire body but tags the parts with the PathStat part header so the
 /// handler dispatches to `handle_long_pathstat` (the multi-part following-stat path).
@@ -2865,6 +2937,7 @@ fn make_long_pathstat_parts(path: &str, op_id: OperationId) -> Vec<[u8; Message:
     let path_len: u16 = path_bytes.len() as u16;
     let mut data: Vec<u8> = Vec::new();
     data.extend_from_slice(&op_id.to_le_bytes());
+    data.extend_from_slice(&HOSTFS_NO_BASE.to_le_bytes());
     data.extend_from_slice(&path_len.to_le_bytes());
     data.extend_from_slice(path_bytes);
     split_into_parts(SystemCallMessageKind::HostFsPathStatRequestPart, &data)
@@ -2881,7 +2954,7 @@ fn make_readlink_request(path: &str) -> [u8; Message::PAYLOAD_SIZE] {
 }
 
 /// Serializes a long Symlink request:
-/// `[op_id:4][target_len:2][linkpath_len:2][target:N][linkpath:M]`.
+/// `[op_id:4][base:4][target_len:2][linkpath_len:2][target:N][linkpath:M]`.
 fn make_long_symlink_parts(
     target: &str,
     linkpath: &str,
@@ -2891,6 +2964,7 @@ fn make_long_symlink_parts(
     let l: &[u8] = linkpath.as_bytes();
     let mut data: Vec<u8> = Vec::new();
     data.extend_from_slice(&op_id.to_le_bytes());
+    data.extend_from_slice(&HOSTFS_NO_BASE.to_le_bytes());
     data.extend_from_slice(&(t.len() as u16).to_le_bytes());
     data.extend_from_slice(&(l.len() as u16).to_le_bytes());
     data.extend_from_slice(t);
