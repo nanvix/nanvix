@@ -3,13 +3,19 @@
 
 use super::*;
 use crate::tests::VFS_SERIAL;
-use ::sys::ipc::RequestIdentifier;
+use ::sys::ipc::{
+    MessageType,
+    RequestIdentifier,
+};
 use ::sysapi::fcntl::{
     file_access_mode::O_RDWR,
     file_control_request::F_DUPFD_CLOEXEC,
     file_creation_flags::O_CREAT,
 };
-use ::syscall::SystemCallMessage;
+use ::syscall::{
+    SystemCallMessage,
+    unistd::message::CloseRequest,
+};
 
 //==================================================================================================
 // Doubles
@@ -159,6 +165,26 @@ fn cancel_request(pid: i32, tid: i32, request: u32) -> bool {
 /// Returns the deliveries that the doubles recorded since the last call.
 fn deliveries() -> Vec<Delivery> {
     ::core::mem::take(&mut *DELIVERIES.lock())
+}
+
+/// Closes descriptor `fd` of process `pid` as vfsd serves a close request with `flags`, and then
+/// serves the closed descriptors.
+fn close(pid: i32, fd: c_int, flags: u32) {
+    ::vfs::fd::set_current_process(ProcessIdentifier::from(pid));
+    let thread: ThreadIdentifier = ThreadIdentifier::from(pid);
+    let message: Message = CloseRequest::build_with_flags(
+        thread,
+        fd,
+        flags,
+        ProcessIdentifier::VFSD,
+        MessageType::Ipc,
+    );
+    let message: SystemCallMessage =
+        SystemCallMessage::try_from_bytes(message.payload).expect("request should decode");
+    let response: Message = crate::handler::short::handle_close(thread, message);
+    let status: i32 = response.status;
+    assert_eq!(status, 0, "the close should succeed");
+    serve_closed();
 }
 
 /// Opens a description of the null device in each process of the tests, after forgetting the
@@ -368,5 +394,25 @@ fn exit_releases_the_locks_of_the_process() {
     release_process(ProcessIdentifier::from(one));
     let granted: [Delivery; 2] = [Delivery::Push(3, 7), Delivery::Response(3, Ok(()))];
     assert_eq!(deliveries(), granted);
+    tear_down();
+}
+
+/// Tests that the close of a descriptor that the C library holds for its own use, such as the
+/// duplicate of the descriptor of an asynchronous I/O request, gives up no lock of its process, as
+/// the close of a descriptor of the program does.
+#[test]
+fn internal_closes_keep_the_locks_of_their_process() {
+    let _serial = VFS_SERIAL.lock();
+    let [first, second]: [c_int; 2] = set_up();
+    let [one, two]: [i32; 2] = PROCESSES;
+    assert_eq!(set_lock(one, first, lock(F_WRLCK, 0, 0)), Ok(()));
+    ::vfs::fd::set_current_process(ProcessIdentifier::from(one));
+    let held: c_int = ::vfs::fd::vfs_dup(first).expect("duplicate descriptor");
+
+    close(one, held, CloseRequest::KEEP_RECORD_LOCKS);
+    let kept: Result<(), ErrorCode> = set_lock(two, second, lock(F_WRLCK, 0, 0));
+    assert_eq!(kept, Err(ErrorCode::TryAgain), "the lock should outlive the internal close");
+    close(one, first, 0);
+    assert_eq!(set_lock(two, second, lock(F_WRLCK, 0, 0)), Ok(()), "a close of the program");
     tear_down();
 }

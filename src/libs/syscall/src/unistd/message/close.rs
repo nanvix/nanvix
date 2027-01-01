@@ -33,16 +33,25 @@ use ::sys::{
 #[repr(C, packed)]
 pub struct CloseRequest {
     pub fd: i32,
+    /// Flags of the close, such as [`CloseRequest::KEEP_RECORD_LOCKS`].
+    pub flags: u32,
     _padding: [u8; Self::PADDING_SIZE],
 }
 ::static_assert::assert_eq_size!(CloseRequest, SystemCallMessage::PAYLOAD_SIZE);
 
 impl CloseRequest {
-    pub const PADDING_SIZE: usize = SystemCallMessage::PAYLOAD_SIZE - mem::size_of::<i32>();
+    /// Flag of the close of a descriptor that the C library holds for its own use, such as the
+    /// duplicate of the descriptor of an asynchronous I/O request, which gives up no record lock of
+    /// the process, as the program closes no descriptor of the file.
+    pub const KEEP_RECORD_LOCKS: u32 = 1;
 
-    fn new(fd: i32) -> Self {
+    pub const PADDING_SIZE: usize =
+        SystemCallMessage::PAYLOAD_SIZE - mem::size_of::<i32>() - mem::size_of::<u32>();
+
+    fn new(fd: i32, flags: u32) -> Self {
         Self {
             fd,
+            flags,
             _padding: [0; Self::PADDING_SIZE],
         }
     }
@@ -61,7 +70,18 @@ impl CloseRequest {
         destination: ProcessIdentifier,
         message_type: MessageType,
     ) -> Message {
-        let message: CloseRequest = CloseRequest::new(fd);
+        Self::build_with_flags(tid, fd, 0, destination, message_type)
+    }
+
+    /// Builds the request to close descriptor `fd` with `flags` (see [`CloseRequest::flags`]).
+    pub fn build_with_flags(
+        tid: ThreadIdentifier,
+        fd: i32,
+        flags: u32,
+        destination: ProcessIdentifier,
+        message_type: MessageType,
+    ) -> Message {
+        let message: CloseRequest = CloseRequest::new(fd, flags);
         let message: SystemCallMessage =
             SystemCallMessage::new(SystemCallMessageKind::CloseRequest, message.into_bytes());
         Message::new(
@@ -77,7 +97,8 @@ impl CloseRequest {
 impl fmt::Debug for CloseRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let fd: i32 = self.fd;
-        write!(f, "{{ fd: {fd} }}")
+        let flags: u32 = self.flags;
+        write!(f, "{{ fd: {fd}, flags: {flags:#x} }}")
     }
 }
 

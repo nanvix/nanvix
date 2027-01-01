@@ -30,10 +30,44 @@ use ::sys::{
 };
 
 //==================================================================================================
+// Enumerations
+//==================================================================================================
+
+/// Who closes a descriptor, which tells how [`close_with()`] ends the asynchronous I/O requests on
+/// it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closer {
+    /// The program, through [`close()`], which waits for the request that the worker runs on the
+    /// descriptor without interruption.
+    Program,
+    /// The program, through `close()` of the C library, which is a cancellation point: a
+    /// cancellation request that the calling thread must act upon ends the wait for the request
+    /// that the worker runs on the descriptor, which then stays open.
+    CancellableProgram,
+    /// The C library, which holds the descriptor for its own use (see [`close_internal()`]).
+    Library,
+}
+
+//==================================================================================================
 // Standalone Functions
 //==================================================================================================
 
 pub fn close(fd: i32) -> Result<(), Error> {
+    close_with(fd, Closer::Program)
+}
+
+/// Closes the descriptor `fd`, which the C library holds for its own use, as [`close()`] does, but
+/// without ending the asynchronous I/O requests on its number, which no request names, nor giving up
+/// the record locks of the process on its file, as the program closes no descriptor of the file.
+/// The C library closes with it the duplicates of the descriptors of requests.
+pub(crate) fn close_internal(fd: i32) -> Result<(), Error> {
+    close_with(fd, Closer::Library)
+}
+
+/// Closes the descriptor `fd` for `closer`, after it ends the asynchronous I/O requests on it once,
+/// unless the C library holds it for its own use: a request that another thread queues on the
+/// descriptor meanwhile completes through its duplicate of the descriptor.
+fn close_with(fd: i32, closer: Closer) -> Result<(), Error> {
     use crate::{
         close_route::{
             close_target,
@@ -43,12 +77,20 @@ pub fn close(fd: i32) -> Result<(), Error> {
     };
     let result: Result<(), Error> = match resolve_result(fd)? {
         Some(res) => {
-            // End the asynchronous I/O requests on the descriptor first, so that none reaches the
-            // file that a later `open()` gives the same descriptor.
-            crate::aio::end_requests(fd, false)?;
+            // End the asynchronous I/O requests on the descriptor first: cancel the queued ones, and
+            // wait for the one that runs.
+            if closer != Closer::Library {
+                crate::aio::end_requests(fd, closer == Closer::CancellableProgram)?;
+            }
+            let flags: u32 = if closer == Closer::Library {
+                CloseRequest::KEEP_RECORD_LOCKS
+            } else {
+                0
+            };
             let target: CloseTarget = close_target(fd, res);
             close_ipc(
                 target.fd,
+                flags,
                 target.destination,
                 target.message_type,
                 target.tolerate_missing_backend,
@@ -68,7 +110,8 @@ pub fn close(fd: i32) -> Result<(), Error> {
     }
     result
 }
-/// Forwards a `close` request via IPC to the given destination.
+/// Forwards a `close` request with `flags` (see [`CloseRequest::flags`]) via IPC to the given
+/// destination.
 ///
 /// When `tolerate_missing_backend` is set, a failure to deliver the request (no such backend
 /// process) is reported as success rather than an error. This is used for console descriptors,
@@ -77,6 +120,7 @@ pub fn close(fd: i32) -> Result<(), Error> {
 /// error returned by a reachable backend still propagates.
 fn close_ipc(
     fd: i32,
+    flags: u32,
     destination: ProcessIdentifier,
     message_type: MessageType,
     tolerate_missing_backend: bool,
@@ -93,7 +137,8 @@ fn close_ipc(
     };
 
     // Build request and send it.
-    let mut request: Message = CloseRequest::build(tid, fd, destination, message_type);
+    let mut request: Message =
+        CloseRequest::build_with_flags(tid, fd, flags, destination, message_type);
     let token: RequestToken = match crate::rpc::send_request(&mut request) {
         Ok(token) => token,
         Err(error) => {
@@ -128,6 +173,7 @@ fn close_ipc(
 }
 pub mod bindings {
     use crate::errno::__errno_location;
+    use ::sys::error::Error;
     use ::sysapi::ffi::c_int;
     use ::syslog::trace_syscall;
 
@@ -151,10 +197,10 @@ pub mod bindings {
     #[trace_syscall]
     pub extern "C" fn close(fd: c_int) -> c_int {
         crate::pthread::testcancel();
-        // A cancellation request also ends the wait for the asynchronous I/O request on `fd`.
-        match crate::pthread::testcancel_if_interrupted(
-            crate::aio::end_requests(fd, true).and_then(|()| crate::unistd::close(fd)),
-        ) {
+        // A cancellation request also ends the wait for the asynchronous I/O request on `fd`, whose
+        // requests `close()` ends once, so that those that other threads queue meanwhile complete.
+        let result: Result<(), Error> = super::close_with(fd, super::Closer::CancellableProgram);
+        match crate::pthread::testcancel_if_interrupted(result) {
             Ok(()) => 0,
             Err(error) => {
                 ::syslog::warn!("close(): failed ({:?})", error);

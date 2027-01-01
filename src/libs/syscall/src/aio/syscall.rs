@@ -14,6 +14,20 @@
 //! its control block, from which `aio_return()` and `aio_error()` read them without taking any lock,
 //! so that they are async-signal-safe, as POSIX requires.
 //!
+//! A request holds a duplicate of its descriptor from when it is queued until it completes, which
+//! the worker runs it through, so that it reaches the open file description that its descriptor
+//! referred to when it was queued, even if the descriptor is closed, and its number reused by a later
+//! `open()`, before the worker runs it. The duplicates are close-on-fork, and they take descriptors
+//! from [`HELD_MIN_FD`] up, clear of those that programs expect `open()` to return, unless none is
+//! free there below the soft limit on open files. They are descriptors of the program that it did
+//! not open, so `dup2()`, `dup3()`, and `close()` on one of them are undefined, as on those that
+//! shared mappings of files hold: the request may reach the file that takes its place, which the C
+//! library then closes. The C library closes a duplicate without giving up the record locks of the
+//! process on its file, as the program closes no descriptor of the file. A request whose descriptor
+//! was not open when it was queued fails with `EBADF`. A request on a socket, which `fcntl()` does
+//! not duplicate, or on a console descriptor while no guest vfsd runs, whose number no `open()`
+//! reuses, uses its descriptor.
+//!
 //! A request that finds no worker running starts one, and the worker exits once it emptied the
 //! queue, so that a process keeps no thread for asynchronous I/O while it has no request in
 //! progress. A worker that exited still holds its thread until it is joined, so the next request
@@ -35,14 +49,16 @@
 //! the request that the worker runs, which it reports as `AIO_NOTCANCELED`. `close()`, and `dup2()`
 //! and `dup3()`, which close their target, cancel the queued requests on the descriptor in the same
 //! way, and then wait until the worker completed the request that it runs on the descriptor, if any,
-//! so that no request reaches the file that a later `open()` gives the same descriptor. A request
-//! that another thread queues on the descriptor while it closes is not ended, as using a descriptor
-//! that another thread closes is a race of the application, also with `read()` and `write()`: the
-//! request runs once the descriptor is closed, and fails with `EBADF`, unless its number was reused.
+//! so that none of the requests queued on the descriptor before is in progress once they return. A
+//! request that another thread queues on the descriptor meanwhile completes as if the descriptor had
+//! not been closed, as POSIX requires of the requests that are not canceled. These calls find the
+//! requests on a descriptor by its number, and so does `aio_fsync()` to report the failures of the
+//! requests queued before it, so they count such a request as one on the descriptor that a later
+//! `open()` gives its number.
 //!
-//! - The child of `fork()` has no request in progress and no worker. The copies of the control
-//!   blocks of the requests that were in progress in its parent stay in progress in the child, as
-//!   POSIX leaves them undefined there.
+//! - The child of `fork()` has no request in progress, no worker, and no duplicate of descriptors of
+//!   requests. The copies of the control blocks of the requests that were in progress in its parent
+//!   stay in progress in the child, as POSIX leaves them undefined there.
 //! - The kernel replaces the image of a process with a single thread only, so `exec()` first waits
 //!   until the worker ran every request and exited, before it writes back the shared mappings of
 //!   files and reads the executable, which the requests may change. A request that never completes,
@@ -52,7 +68,8 @@
 //!   runs completes or not, as POSIX allows.
 //!
 //! A process has at most `AIO_MAX` requests in progress, and further ones fail with `EAGAIN`, as do
-//! the requests of a list of `lio_listio()` that does not fit whole.
+//! the requests of a list of `lio_listio()` that does not fit whole, and the requests that find no
+//! descriptor free to duplicate theirs.
 //!
 //! A request whose notification is `SIGEV_THREAD` calls its function with its value once it
 //! completed, also when it is canceled, and so does a list of `lio_listio()` with `LIO_NOWAIT` once
@@ -71,6 +88,7 @@
 //==================================================================================================
 
 use crate::{
+    fdtable::Route,
     rpc::SignalMaskGuard,
     time::timer_thread::{
         self,
@@ -125,7 +143,10 @@ use ::sysapi::{
         LIO_WRITE,
     },
     fcntl::{
-        file_control_request::F_GETFL,
+        file_control_request::{
+            F_DUPFD_CLOFORK,
+            F_GETFL,
+        },
         file_status_flags::{
             O_APPEND,
             O_DSYNC,
@@ -158,12 +179,20 @@ use ::sysapi::{
         pthread_t,
     },
     time::timespec,
-    unistd::file_seek::SEEK_CUR,
+    unistd::{
+        file_seek::SEEK_CUR,
+        STDERR_FILENO,
+    },
 };
 
 //==================================================================================================
 // Constants
 //==================================================================================================
+
+/// Lowest descriptor that the duplicate of the descriptor of a request takes, so that it stays clear
+/// of the low descriptors that programs expect `open()` to return, unless none is free from it below
+/// the soft limit on open files (see [`hold()`]).
+const HELD_MIN_FD: c_int = MAX_OPEN_FDS / 2;
 
 /// State of a control block whose request is queued, or run by the worker.
 const STATE_IN_PROGRESS: c_int = 1;
@@ -201,6 +230,17 @@ enum Operation {
     Sync,
 }
 
+/// Descriptor that the worker runs a request through.
+#[derive(Clone, Copy)]
+enum Handle {
+    /// Duplicate of the descriptor of the request, which the request holds until it completes.
+    Duplicate(c_int),
+    /// The descriptor of the request, which was not duplicated (see [`hold()`]).
+    Descriptor,
+    /// None, as the descriptor of the request was not open when the request was queued.
+    Closed,
+}
+
 /// Request that a control block describes, as it was queued.
 #[derive(Clone, Copy)]
 struct Request {
@@ -210,6 +250,8 @@ struct Request {
     operation: Operation,
     /// File descriptor.
     fildes: c_int,
+    /// Descriptor that the worker runs the request through.
+    handle: Handle,
     /// File offset.
     offset: off_t,
     /// Location of the buffer.
@@ -252,8 +294,9 @@ struct Requests {
 struct Cancellation {
     /// Whether some requests were canceled.
     canceled: bool,
-    /// Whether the worker runs a request that was to be canceled, which it cannot cancel.
-    running: bool,
+    /// Value of [`RAN`] while the worker runs a request that was to be canceled, which it cannot
+    /// cancel, or `None` if it runs none.
+    running: Option<usize>,
 }
 
 //==================================================================================================
@@ -276,6 +319,13 @@ static REQUESTS: Mutex<Requests> = Mutex::new(Requests {
 /// return at once while no request is in progress, so they observe the completions.
 static IN_PROGRESS: AtomicUsize = AtomicUsize::new(0);
 
+/// Number of requests that the worker ran and completed, which wraps around. The worker raises it
+/// with release ordering once it completed a request, while it holds the lock of the requests.
+/// `close()`, `dup2()`, and `dup3()` read it with acquire ordering, without the lock, to tell when
+/// the request that the worker ran on their descriptor completed. The child of `fork()` raises it
+/// too, as it has no worker to complete the request that such a wait of its parent waits for.
+static RAN: AtomicUsize = AtomicUsize::new(0);
+
 /// Worker that runs, or that exited and that no thread joined yet, or [`NO_WORKER`]. The thread that
 /// swaps a worker out of it joins the worker.
 static WORKER: AtomicU32 = AtomicU32::new(NO_WORKER);
@@ -290,6 +340,7 @@ impl Request {
         control: ptr::null_mut(),
         operation: Operation::Read,
         fildes: -1,
+        handle: Handle::Closed,
         offset: 0,
         buffer: ptr::null_mut(),
         length: 0,
@@ -328,6 +379,7 @@ impl Request {
                 control,
                 operation,
                 fildes,
+                handle: Handle::Closed,
                 offset: 0,
                 buffer: ptr::null_mut(),
                 length: 0,
@@ -363,6 +415,7 @@ impl Request {
             control,
             operation,
             fildes,
+            handle: Handle::Closed,
             offset,
             buffer: buffer.cast::<u8>(),
             length,
@@ -378,13 +431,20 @@ impl Request {
     ///
     /// The buffer of the request must be valid for the transfer until the call returns.
     unsafe fn run(&self) -> Result<c_size_t, Error> {
+        let fd: c_int = match self.handle {
+            Handle::Duplicate(duplicate) => duplicate,
+            Handle::Descriptor => self.fildes,
+            Handle::Closed => {
+                return Err(Error::new(ErrorCode::BadFile, "descriptor was not open"))
+            },
+        };
         let reads: bool = match self.operation {
             Operation::Read => true,
             Operation::Write => false,
             // `O_DSYNC` and `O_SYNC` are the same flag, so a request synchronizes the data and the
             // metadata of the file. It then fails as a request queued before it did, if one did.
             Operation::Sync => {
-                let synced: Result<c_size_t, Error> = crate::unistd::fsync(self.fildes).map(|()| 0);
+                let synced: Result<c_size_t, Error> = crate::unistd::fsync(fd).map(|()| 0);
                 return match self.failure {
                     Some(code) => Err(Error::new(code, "request queued before failed")),
                     None => synced,
@@ -395,21 +455,27 @@ impl Request {
         // A descriptor that cannot seek, such as a pipe, ignores the offset of the request, and a
         // description opened with `O_APPEND` appends every write. An empty request goes on too, so
         // that it checks the descriptor as `read()` and `write()` do.
-        let seekable: bool = super::seekable(crate::unistd::lseek(self.fildes, 0, SEEK_CUR))?;
-        let positional: bool = seekable && (reads || !appends(self.fildes)?);
+        let seekable: bool = super::seekable(crate::unistd::lseek(fd, 0, SEEK_CUR))?;
+        let positional: bool = seekable && (reads || !appends(fd)?);
 
         // SAFETY: the caller guarantees that the buffer is valid for the transfer.
         unsafe {
             match (reads, positional) {
-                (true, true) => {
-                    crate::unistd::pread_raw(self.fildes, self.buffer, self.length, self.offset)
-                },
-                (true, false) => crate::unistd::read_raw(self.fildes, self.buffer, self.length),
+                (true, true) => crate::unistd::pread_raw(fd, self.buffer, self.length, self.offset),
+                (true, false) => crate::unistd::read_raw(fd, self.buffer, self.length),
                 (false, true) => {
-                    crate::unistd::pwrite_raw(self.fildes, self.buffer, self.length, self.offset)
+                    crate::unistd::pwrite_raw(fd, self.buffer, self.length, self.offset)
                 },
-                (false, false) => crate::unistd::write_raw(self.fildes, self.buffer, self.length),
+                (false, false) => crate::unistd::write_raw(fd, self.buffer, self.length),
             }
+        }
+    }
+
+    /// Closes the duplicate of the descriptor of the request, if it holds one, once the request ran,
+    /// or was not queued.
+    fn release(&self) {
+        if let Handle::Duplicate(duplicate) = self.handle {
+            close_duplicate(duplicate);
         }
     }
 
@@ -450,12 +516,14 @@ unsafe impl Send for Request {}
 //==================================================================================================
 
 /// Queues the asynchronous read that the control block `control` describes, at its offset if its
-/// descriptor can seek. It fails with [`ErrorCode::InvalidArgument`] if `control` is null, if the
-/// notification of the request is neither `SIGEV_NONE` nor `SIGEV_THREAD`, or has no function, if
-/// its priority offset is negative, if its length exceeds `SSIZE_MAX`, or if its buffer is null and
-/// its length is not zero, and with [`ErrorCode::TryAgain`] if the process has `AIO_MAX` requests
-/// in progress already, or if the worker, or the helper thread that calls the function of the
-/// notification, cannot start.
+/// descriptor can seek. The request holds a duplicate of its descriptor until it completes, so that
+/// it reads from the file that the descriptor referred to when it was queued. It fails with
+/// [`ErrorCode::InvalidArgument`] if `control` is null, if the notification of the request is
+/// neither `SIGEV_NONE` nor `SIGEV_THREAD`, or has no function, if its priority offset is negative,
+/// if its length exceeds `SSIZE_MAX`, or if its buffer is null and its length is not zero, and with
+/// [`ErrorCode::TryAgain`] if the process has `AIO_MAX` requests in progress already, if no
+/// descriptor is free for the duplicate, or if the worker, or the helper thread that calls the
+/// function of the notification, cannot start.
 ///
 /// # Safety
 ///
@@ -466,7 +534,7 @@ pub unsafe fn aio_read(control: *mut aiocb) -> Result<(), Error> {
     // SAFETY: the caller guarantees the requirements of `Request::read()`.
     let request: Request = unsafe { Request::read(control, Operation::Read) }?;
     // SAFETY: the caller guarantees the requirements of `submit()`.
-    unsafe { submit(&[request], None) }
+    unsafe { submit(&mut [request], None) }
 }
 
 /// Queues the asynchronous write that the control block `control` describes, at its offset if its
@@ -480,7 +548,7 @@ pub unsafe fn aio_write(control: *mut aiocb) -> Result<(), Error> {
     // SAFETY: the caller guarantees the requirements of `Request::read()`.
     let request: Request = unsafe { Request::read(control, Operation::Write) }?;
     // SAFETY: the caller guarantees the requirements of `submit()`.
-    unsafe { submit(&[request], None) }
+    unsafe { submit(&mut [request], None) }
 }
 
 /// Returns the error status of the request of the control block `control`: `EINPROGRESS` until it
@@ -627,7 +695,7 @@ pub unsafe fn aio_cancel(fildes: c_int, control: *mut aiocb) -> Result<c_int, Er
     }
 
     let cancellation: Cancellation = cancel(fildes, control);
-    Ok(if cancellation.running {
+    Ok(if cancellation.running.is_some() {
         AIO_NOTCANCELED
     } else if cancellation.canceled {
         AIO_CANCELED
@@ -665,7 +733,7 @@ pub unsafe fn aio_fsync(op: c_int, control: *mut aiocb) -> Result<(), Error> {
         return Err(Error::new(ErrorCode::BadFile, reason));
     }
     // SAFETY: the caller guarantees the requirements of `submit()`.
-    unsafe { submit(&[request], None) }
+    unsafe { submit(&mut [request], None) }
 }
 
 /// Queues the requests of the control blocks of `list`, which has `nent` entries: a read or a write,
@@ -737,7 +805,7 @@ pub unsafe fn lio_listio(
             count += 1;
         }
     }
-    let requests: &[Request] = list.get(..count).unwrap_or_default();
+    let requests: &mut [Request] = list.get_mut(..count).unwrap_or_default();
     if requests.is_empty() {
         // The requests of an empty list all completed already. The signals stay blocked until the
         // notification is posted, as a child that a handler forked meanwhile would keep it.
@@ -794,37 +862,29 @@ pub unsafe fn lio_listio(
 
 /// Ends the requests on the descriptor `fd`, which `close()` is about to close: cancels the queued
 /// ones, and waits until the worker completed the one that it runs on the descriptor, if any, so
-/// that no request reaches the file that a later `open()` gives the same descriptor. The handlers
-/// of caught signals run meanwhile, but do not end the wait, unless `cancellable` is set and the
-/// calling thread must act upon a cancellation request: it then fails with
-/// [`ErrorCode::Interrupted`], and the descriptor must stay open.
+/// that none of the requests queued on the descriptor before the call is in progress once it
+/// returns. The requests that other threads queue on the descriptor meanwhile run through their
+/// duplicates of it, as if it had not been closed. The handlers of caught signals run meanwhile, but
+/// do not end the wait, unless `cancellable` is set and the calling thread must act upon a
+/// cancellation request: it then fails with [`ErrorCode::Interrupted`], and the descriptor must
+/// stay open.
 pub(crate) fn end_requests(fd: c_int, cancellable: bool) -> Result<(), Error> {
-    // TODO (#3883): end the requests that other threads queue on the descriptor while it closes.
     // Keep `close()` fast while no request is in progress.
     if IN_PROGRESS.load(Ordering::Acquire) == 0 {
         return Ok(());
     }
+    let Some(ran) = cancel(fd, ptr::null()).running else {
+        return Ok(());
+    };
     let canceled = || cancellable && crate::pthread::cancellation_pending();
-    // Cancel again the requests that other threads queue meanwhile on the descriptor.
-    while cancel(fd, ptr::null()).running {
-        let left = || {
-            if canceled() {
-                return true;
-            }
-            // `fork()` takes the lock of the requests.
-            let _signal_mask: Option<SignalMaskGuard> = block_signals("end_requests");
-            let requests: MutexGuard<'_, Requests> = REQUESTS.lock();
-            requests.current.is_none_or(|request| request.fildes != fd)
-        };
-        if let Err(_error) = wait_until(left, None, None) {
-            ::syslog::warn!(
-                "end_requests(): failed to wait for request (fd={fd}, error={_error:?})"
-            );
-            return Ok(());
-        }
-        if canceled() {
-            return Err(Error::new(ErrorCode::Interrupted, "cancellation request pending"));
-        }
+    // The worker counts the request among those that it ran once it completed it.
+    let completed = || canceled() || (RAN.load(Ordering::Acquire) != ran);
+    if let Err(_error) = wait_until(completed, None, None) {
+        ::syslog::warn!("end_requests(): failed to wait for request (fd={fd}, error={_error:?})");
+        return Ok(());
+    }
+    if canceled() {
+        return Err(Error::new(ErrorCode::Interrupted, "cancellation request pending"));
     }
     Ok(())
 }
@@ -889,7 +949,8 @@ pub(crate) unsafe fn unlock_in_parent() {
 }
 
 /// Unlocks the requests in a child that `fork()` created, and drops the requests of the parent,
-/// which the child does not run, and its worker, which does not exist in the child. This is the
+/// which the child does not run, and its worker, which does not exist in the child, as the
+/// duplicates of the descriptors of the requests do not, which are close-on-fork. This is the
 /// `child` fork handler of the requests.
 ///
 /// # Safety
@@ -906,23 +967,28 @@ pub(crate) unsafe fn unlock_in_child() {
     requests.running = false;
     requests.lists = [None; AIO_MAX];
     IN_PROGRESS.store(0, Ordering::Relaxed);
+    // A handler that called `fork()` may have interrupted a wait of `close()` for the request that
+    // the worker of the parent runs, which no worker completes in the child, so end the wait.
+    RAN.fetch_add(1, Ordering::Relaxed);
     WORKER.store(NO_WORKER, Ordering::Relaxed);
 }
 
-/// Queues the requests of `batch`, all of them or none, starts a worker if none runs, and notifies
-/// the completion of the whole batch with `notice`, if any, as `lio_listio()` requires. The helper
-/// thread of the timers calls the functions of the notifications, so it starts first, as the lock
-/// of the timers comes before that of the requests. It fails with [`ErrorCode::TryAgain`] if the
-/// process would have more than `AIO_MAX` requests in progress, or if the queue cannot grow, the
-/// worker cannot start, or the helper cannot expect the notifications.
+/// Queues the requests of `batch`, all of them or none, each of which holds a duplicate of its
+/// descriptor (see [`hold_all()`]), starts a worker if none runs, and notifies the completion of
+/// the whole batch with `notice`, if any, as `lio_listio()` requires. The helper thread of the
+/// timers calls the functions of the notifications, so it starts first, as the lock of the timers
+/// comes before that of the requests. It fails with [`ErrorCode::TryAgain`] if the process would
+/// have more than `AIO_MAX` requests in progress, if no descriptor is free for a duplicate, or if
+/// the queue cannot grow, the worker cannot start, or the helper cannot expect the notifications.
 ///
 /// # Safety
 ///
 /// The control blocks of the requests must be valid, and they and the buffers of the requests must
 /// stay valid, and unused, until the requests complete.
-unsafe fn submit(batch: &[Request], notice: Option<Notice>) -> Result<(), Error> {
+unsafe fn submit(batch: &mut [Request], notice: Option<Notice>) -> Result<(), Error> {
     // The handlers of this thread stay blocked until the requests are queued: `fork()` takes the
-    // lock of the requests, and an `exec()` would miss a worker that this thread owns.
+    // lock of the requests, and an `exec()` would miss a worker that this thread owns, and keep the
+    // duplicates that it holds.
     let _signal_mask: Option<SignalMaskGuard> = block_signals("submit");
     let notices: usize = batch
         .iter()
@@ -930,16 +996,23 @@ unsafe fn submit(batch: &[Request], notice: Option<Notice>) -> Result<(), Error>
         .count()
         .saturating_add(usize::from(notice.is_some()));
     timer_thread::expect(notices)?;
-    // SAFETY: the caller guarantees the requirements of `enqueue()`.
-    let result: Result<(), Error> = unsafe { enqueue(batch, notice) };
+    // Duplicating a descriptor takes the descriptor cache, which `fork()` takes before the lock of
+    // the requests, so the requests hold their descriptors before this thread takes that lock.
+    let mut result: Result<(), Error> = hold_all(batch);
+    if result.is_ok() {
+        // SAFETY: the caller guarantees the requirements of `enqueue()`.
+        result = unsafe { enqueue(batch, notice) };
+    }
     if result.is_err() {
+        batch.iter().for_each(Request::release);
         timer_thread::forget_expected(notices);
     }
     result
 }
 
 /// Queues the requests of `batch` on behalf of [`submit()`], which blocks the signals that the
-/// calling thread could catch.
+/// calling thread could catch: all of them or none, and starts a worker if none runs. It fails as
+/// [`submit()`] does.
 ///
 /// # Safety
 ///
@@ -952,13 +1025,13 @@ unsafe fn enqueue(batch: &[Request], notice: Option<Notice>) -> Result<(), Error
             let count: usize = batch.len();
             if in_progress.saturating_add(count) > AIO_MAX {
                 let reason: &str = "too many requests in progress";
-                ::syslog::warn!("submit(): {reason} (in_progress={in_progress}, count={count})");
+                ::syslog::warn!("enqueue(): {reason} (in_progress={in_progress}, count={count})");
                 return Err(Error::new(ErrorCode::TryAgain, reason));
             }
             // Make room for the requests first, so that queueing them cannot fail once a worker runs.
             if let Err(_error) = requests.queue.try_reserve(count) {
                 let reason: &str = "cannot queue requests";
-                ::syslog::warn!("submit(): {reason} ({_error:?})");
+                ::syslog::warn!("enqueue(): {reason} ({_error:?})");
                 return Err(Error::new(ErrorCode::TryAgain, reason));
             }
             // A worker that stopped holds its thread until it is joined, which a new worker may
@@ -975,7 +1048,7 @@ unsafe fn enqueue(batch: &[Request], notice: Option<Notice>) -> Result<(), Error
                         Some(index) => Some(index),
                         None => {
                             let reason: &str = "too many lists in progress";
-                            ::syslog::warn!("submit(): {reason}");
+                            ::syslog::warn!("enqueue(): {reason}");
                             return Err(Error::new(ErrorCode::TryAgain, reason));
                         },
                     },
@@ -1029,9 +1102,9 @@ fn take_notices(
 }
 
 /// Cancels the queued requests on the descriptor `fildes`, or only the request of the control block
-/// `control` unless it is null, which complete with `ECANCELED`, and reports whether the worker runs
-/// one of these requests. Their completions are notified, as those of the requests that the worker
-/// completes are.
+/// `control` unless it is null, which complete with `ECANCELED`, closes the duplicates of their
+/// descriptors, and reports whether the worker runs one of these requests. Their completions are
+/// notified, as those of the requests that the worker completes are.
 fn cancel(fildes: c_int, control: *const aiocb) -> Cancellation {
     let selected = |request: &Request| {
         (request.fildes == fildes)
@@ -1045,6 +1118,10 @@ fn cancel(fildes: c_int, control: *const aiocb) -> Cancellation {
     // notifications are posted would post those of its parent, so the signals stay blocked until
     // then.
     let _signal_mask: Option<SignalMaskGuard> = block_signals("cancel");
+    // Closing a descriptor takes the descriptor cache, which `fork()` takes before the lock of the
+    // requests, so the duplicates of the requests are closed once this thread released that lock.
+    let mut duplicates: [c_int; AIO_MAX] = [-1; AIO_MAX];
+    let mut count: usize = 0;
     let cancellation: Cancellation = {
         let mut requests: MutexGuard<'_, Requests> = REQUESTS.lock();
         let Requests {
@@ -1068,17 +1145,30 @@ fn cancel(fildes: c_int, control: *const aiocb) -> Cancellation {
                     taken += 1;
                 }
             }
+            // At most `AIO_MAX` requests are in progress.
+            if let (Handle::Duplicate(duplicate), Some(entry)) =
+                (request.handle, duplicates.get_mut(count))
+            {
+                *entry = duplicate;
+                count += 1;
+            }
             false
         });
         let canceled: usize = queued - queue.len();
         // The release ordering publishes the completions above before the count drops.
         let in_progress: usize = IN_PROGRESS.load(Ordering::Relaxed);
         IN_PROGRESS.store(in_progress.saturating_sub(canceled), Ordering::Release);
+        let running: bool = current.as_ref().is_some_and(selected);
         Cancellation {
             canceled: canceled != 0,
-            running: current.as_ref().is_some_and(selected),
+            running: running.then(|| RAN.load(Ordering::Relaxed)),
         }
     };
+    duplicates
+        .iter()
+        .take(count)
+        .copied()
+        .for_each(close_duplicate);
     // The lock of the timers comes before that of the requests.
     for notice in notices.into_iter().flatten() {
         timer_thread::post(notice);
@@ -1131,10 +1221,11 @@ extern "C" fn run_worker(_arg: usize) -> usize {
                 // request completes, and only the worker completes the request that it ran.
                 unsafe { request.complete(result) };
                 notices = take_notices(&mut requests.lists, &request);
-                // The release ordering publishes the completion before the count drops, as
-                // `close()` reads the count without the lock.
+                // The release ordering publishes the completion before the counts change, as
+                // `close()` reads them without the lock.
                 let in_progress: usize = IN_PROGRESS.load(Ordering::Relaxed);
                 IN_PROGRESS.store(in_progress.saturating_sub(1), Ordering::Release);
+                RAN.fetch_add(1, Ordering::Release);
             }
             requests.current = requests.queue.pop_front();
             if requests.current.is_none() {
@@ -1151,7 +1242,10 @@ extern "C" fn run_worker(_arg: usize) -> usize {
             return 0;
         };
         // SAFETY: the application keeps the buffer of a request valid until the request completes.
-        finished = Some((request, unsafe { request.run() }));
+        let result: Result<c_size_t, Error> = unsafe { request.run() };
+        // The request holds its duplicate no longer once it completes.
+        request.release();
+        finished = Some((request, result));
     }
 }
 
@@ -1279,6 +1373,102 @@ unsafe fn read_notice(event: *const sigevent) -> Result<Option<Notice>, Error> {
         // TODO (#3921): notify completions with `SIGEV_SIGNAL`, which needs to queue a signal with
         // its value.
         _ => Err(invalid("notification is not supported")),
+    }
+}
+
+/// Makes each request of `batch` hold a duplicate of its descriptor, as [`hold()`] does. It finds
+/// first which of the descriptors are not open, as a duplicate may take the number of one of them,
+/// which would then look open, and a request whose number a duplicate takes then fails as on a
+/// descriptor that is not open (see [`super::hold_list()`]). It fails as [`hold()`] does, and leaves
+/// the duplicates that it made to their requests.
+fn hold_all(batch: &mut [Request]) -> Result<(), Error> {
+    // A batch is a list of `lio_listio()`, which has at most `AIO_LISTIO_MAX` requests, or a single
+    // request.
+    let count: usize = batch.len();
+    let mut fds: [c_int; AIO_LISTIO_MAX] = [-1; AIO_LISTIO_MAX];
+    let mut open: [bool; AIO_LISTIO_MAX] = [false; AIO_LISTIO_MAX];
+    if count > AIO_LISTIO_MAX {
+        let reason: &str = "too many requests in a batch";
+        ::syslog::warn!("hold_all(): {reason} (count={count})");
+        return Err(Error::new(ErrorCode::TryAgain, reason));
+    }
+    // Mark the requests whose descriptors are open, which `hold()` then duplicates.
+    for ((request, fd), open) in batch.iter_mut().zip(fds.iter_mut()).zip(open.iter_mut()) {
+        request.handle = Handle::Closed;
+        *fd = request.fildes;
+        *open = match crate::fdtable::resolve_result(request.fildes) {
+            Ok(resolution) => resolution.is_some(),
+            Err(_error) => {
+                let reason: &str = "cannot resolve descriptor";
+                ::syslog::warn!("hold_all(): {reason} (fd={}, error={_error:?})", request.fildes);
+                return Err(Error::new(ErrorCode::TryAgain, reason));
+            },
+        };
+    }
+    let fds: &[c_int] = fds.get(..count).unwrap_or_default();
+    let open: &mut [bool] = open.get_mut(..count).unwrap_or_default();
+    super::hold_list(fds, open, |index| {
+        let Some(request) = batch.get_mut(index) else {
+            return Ok(None);
+        };
+        request.handle = hold(request.fildes)?;
+        Ok(match request.handle {
+            Handle::Duplicate(duplicate) => Some(duplicate),
+            Handle::Descriptor | Handle::Closed => None,
+        })
+    })
+}
+
+/// Returns the descriptor that the worker runs a request on the descriptor `fd` through: a duplicate
+/// of `fd`, close-on-fork, from [`HELD_MIN_FD`] up if a descriptor is free there below the soft
+/// limit on open files, and else from the lowest one above the standard streams, or `fd` itself if
+/// it is a socket, or a console descriptor while no guest vfsd runs, or none if it is not open. It
+/// fails with [`ErrorCode::TryAgain`] if no descriptor is free for the duplicate, or if `fd` cannot
+/// be resolved or duplicated otherwise.
+fn hold(fd: c_int) -> Result<Handle, Error> {
+    let duplicated: Result<c_int, Error> = match crate::fdtable::resolve_for_poll(fd) {
+        Ok(None) => return Ok(Handle::Closed),
+        // TODO (#3903): hold the descriptors of sockets too, once `fcntl()` duplicates them.
+        // No `open()` reuses the number of a console descriptor while no guest vfsd runs.
+        Ok(Some((resolution, via_vfsd))) if (resolution.route == Route::Socket) || !via_vfsd => {
+            return Ok(Handle::Descriptor);
+        },
+        // TODO (#3910): hold internal descriptors, which programs cannot target.
+        Ok(Some(_)) => match crate::fcntl::fcntl(fd, F_DUPFD_CLOFORK, Some(HELD_MIN_FD)) {
+            // No descriptor is free from the usual minimum (`EMFILE`), or the soft limit on open
+            // files is at or below it (`EINVAL`), so take the lowest free one above the standard
+            // streams.
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::TooManyOpenFiles | ErrorCode::InvalidArgument
+                ) =>
+            {
+                crate::fcntl::fcntl(fd, F_DUPFD_CLOFORK, Some(STDERR_FILENO + 1))
+            },
+            duplicated => duplicated,
+        },
+        Err(error) => Err(error),
+    };
+    match duplicated {
+        Ok(duplicate) => Ok(Handle::Duplicate(duplicate)),
+        // The descriptor was closed meanwhile.
+        Err(error) if error.code == ErrorCode::BadFile => Ok(Handle::Closed),
+        Err(_error) => {
+            let reason: &str = "cannot duplicate descriptor";
+            ::syslog::warn!("hold(): {reason} (fd={fd}, error={_error:?})");
+            Err(Error::new(ErrorCode::TryAgain, reason))
+        },
+    }
+}
+
+/// Closes `duplicate`, the duplicate of the descriptor of a request, without ending the requests on
+/// its number, which no request names, nor giving up the record locks of the process on its file
+/// (see `close_internal()`). A failure is logged, but the close is not tried again, as the
+/// descriptor may have been released, and its number reused, also when the close fails.
+fn close_duplicate(duplicate: c_int) {
+    if let Err(_error) = crate::unistd::syscall::close_internal(duplicate) {
+        ::syslog::warn!("close_duplicate(): failed to close (fd={duplicate}, error={_error:?})");
     }
 }
 

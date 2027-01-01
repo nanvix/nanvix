@@ -2098,6 +2098,18 @@ pub fn vfs_fstat(fd: c_int, buf: &mut ::sysapi::sys_stat::stat) -> Result<(), Fa
 /// The descriptor is reported if the process locks records (see [`record_lock::take_closed()`]), as
 /// is the descriptor that [`vfs_dup2`] replaces.
 pub fn vfs_close(fd: c_int) -> Result<(), Fat32Error> {
+    close_slot(fd, true)
+}
+
+/// Closes descriptor `fd`, which the C library holds for its own use, such as the duplicate of the
+/// descriptor of an asynchronous I/O request, as [`vfs_close`] does, but without reporting it: the
+/// program closed no descriptor of the file, so its process keeps its record locks on the file.
+pub fn vfs_close_internal(fd: c_int) -> Result<(), Fat32Error> {
+    close_slot(fd, false)
+}
+
+/// Closes descriptor `fd`, which is reported if `report` is set and the process locks records.
+fn close_slot(fd: c_int, report: bool) -> Result<(), Fat32Error> {
     let pid: ProcessIdentifier = current_pid();
     // Detach the descriptor while holding the registry lock, but defer dropping the open file
     // description until the lock is released. Its drop may run backend teardown (e.g. `File::drop`,
@@ -2118,7 +2130,7 @@ pub fn vfs_close(fd: c_int) -> Result<(), Fat32Error> {
         // The slot — and the open file description it holds — is dropped here, after the registry
         // lock has been released.
         Some((slot, record_locks)) => {
-            if record_locks {
+            if record_locks && report {
                 record_lock::closed(pid, fd, &slot.file);
             }
             Ok(())
