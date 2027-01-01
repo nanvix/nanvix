@@ -2,15 +2,18 @@
 // Licensed under the MIT License.
 
 use super::*;
+use ::std::net::Ipv6Addr;
 use ::windows_sys::Win32::Networking::WinSock::{
     IpDadStateDuplicate,
     IpDadStateInvalid,
     IpDadStateTentative,
+    IN6_ADDR,
+    IN6_ADDR_0,
     IN_ADDR,
     IN_ADDR_0,
     NL_DAD_STATE,
     SOCKADDR_IN,
-    SOCKADDR_INET,
+    SOCKADDR_IN6,
 };
 
 // ---- Boolean helpers ------------------------------------------------------------------------
@@ -82,7 +85,46 @@ fn owned_addresses_exclude_unconfirmed_ones() {
         address_row([10, 0, 0, 4], IpDadStateDeprecated),
         address_row([10, 0, 0, 5], IpDadStateInvalid),
     ];
-    assert_eq!(owned_ipv4_addresses(&rows), [[10, 0, 0, 1], [10, 0, 0, 4]]);
+    let owned: [IpAddr; 2] = [IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 4])];
+    assert_eq!(owned_addresses(&rows), owned);
+}
+
+/// Returns a row of the table of unicast addresses for the IPv6 address `octets`, in the duplicate
+/// address detection state `state`.
+fn ipv6_address_row(octets: [u8; 16], state: NL_DAD_STATE) -> MIB_UNICASTIPADDRESS_ROW {
+    let address: SOCKADDR_IN6 = SOCKADDR_IN6 {
+        sin6_family: WINSOCK_AF_INET6,
+        sin6_addr: IN6_ADDR {
+            u: IN6_ADDR_0 { Byte: octets },
+        },
+        ..Default::default()
+    };
+    MIB_UNICASTIPADDRESS_ROW {
+        Address: SOCKADDR_INET { Ipv6: address },
+        DadState: state,
+        ..Default::default()
+    }
+}
+
+/// Tests that the IPv6 addresses that the host uses lead to it along with the IPv4 ones, which
+/// duplicate address detection confirms in the same way.
+#[test]
+fn owned_addresses_include_ipv6_ones() {
+    let loopback: Ipv6Addr = Ipv6Addr::LOCALHOST;
+    let link_local: Ipv6Addr = "fe80::1".parse().expect("a valid address");
+    let tentative: Ipv6Addr = "fe80::2".parse().expect("a valid address");
+    let rows: [MIB_UNICASTIPADDRESS_ROW; 4] = [
+        ipv6_address_row(loopback.octets(), IpDadStatePreferred),
+        address_row([10, 0, 0, 1], IpDadStatePreferred),
+        ipv6_address_row(link_local.octets(), IpDadStateDeprecated),
+        ipv6_address_row(tentative.octets(), IpDadStateTentative),
+    ];
+    let owned: [IpAddr; 3] = [
+        IpAddr::V6(loopback),
+        IpAddr::from([10, 0, 0, 1]),
+        IpAddr::V6(link_local),
+    ];
+    assert_eq!(owned_addresses(&rows), owned);
 }
 
 /// Tests that the host registers the callback of a watch of its addresses, which takes the changes

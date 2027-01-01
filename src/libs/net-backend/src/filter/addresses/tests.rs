@@ -6,9 +6,12 @@
 //==================================================================================================
 
 use super::*;
-use ::std::cell::{
-    Cell,
-    RefCell,
+use ::std::{
+    cell::{
+        Cell,
+        RefCell,
+    },
+    net::Ipv4Addr,
 };
 
 //==================================================================================================
@@ -16,10 +19,16 @@ use ::std::cell::{
 //==================================================================================================
 
 /// Addresses that the fake listing returns until they change.
-const BEFORE: [[u8; 4]; 2] = [[127, 0, 0, 1], [192, 168, 1, 10]];
+const BEFORE: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+    IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+];
 
 /// Addresses that the fake listing returns after they change.
-const AFTER: [[u8; 4]; 2] = [[127, 0, 0, 1], [10, 0, 0, 2]];
+const AFTER: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+];
 
 /// Error of a failed fake listing.
 const LISTING_ERROR: i32 = 105;
@@ -32,7 +41,7 @@ const LISTING_ERROR: i32 = 105;
 fn addresses_are_listed_again_only_after_a_change() {
     let changed: Cell<bool> = Cell::new(false);
     let mut cache = AddressCache::new(Some(|| changed.replace(false)));
-    let addresses: RefCell<Vec<[u8; 4]>> = RefCell::new(BEFORE.to_vec());
+    let addresses: RefCell<Vec<IpAddr>> = RefCell::new(BEFORE.to_vec());
     let listings: Cell<usize> = Cell::new(0);
     let list = || {
         listings.set(listings.get() + 1);
