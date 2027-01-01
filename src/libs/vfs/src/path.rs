@@ -169,9 +169,10 @@ impl ResolvedPath {
 ///
 /// # Limitations
 ///
-/// For hostfs directory descriptors, resolution uses the path stored at open time. If the directory
-/// is renamed after being opened, subsequent operations using this descriptor resolve against the
-/// stale path.
+/// For hostfs directory descriptors, resolution uses the guest path that the descriptor was opened
+/// with, as `fchdir()` does: if the directory is renamed after it was opened, a relative path
+/// resolves against its old path, whatever is there now. Listings and `fstat()` of such a
+/// descriptor follow the directory, as hostfsd serves them through its host handle.
 ///
 /// # References
 ///
@@ -196,6 +197,7 @@ fn resolve_directory(dirfd: c_int) -> Result<String, Fat32Error> {
     let guard = file.lock();
     let path: &str = match &guard.handle {
         VfsFileHandle::Directory(handle) => handle.path(),
+        // TODO (#3930): Resolve relative to the host handle of the directory, which follows it.
         VfsFileHandle::HostFs(handle) if handle.is_dir() => {
             handle.path().ok_or(Fat32Error::InvalidFd)?
         },

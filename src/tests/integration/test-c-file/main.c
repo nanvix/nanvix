@@ -213,6 +213,7 @@ int main(int argc, const char *argv[])
         test_faccessat(); // requires open(), close() and unlinkat().
         test_access();    // requires open(), close() and unlink().
         test_dirent_streams(); // requires mkdir(), open(), openat(), dup() and unlinkat().
+        test_dirent_rename();  // requires mkdir(), rename(), futimens(), fstat() and stat().
         assert(fchdir(cwd) == 0);
         assert(close(cwd) == 0);
         errno = 0;

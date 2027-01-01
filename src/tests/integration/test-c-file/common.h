@@ -21,6 +21,9 @@ extern void test_dirent(void);
 // directory.
 extern void test_dirent_streams(void);
 
+// Tests if a directory descriptor follows its directory across a rename in the working directory.
+extern void test_dirent_rename(void);
+
 // Tests whether we can open and close a file.
 extern void test_open_close(void);
 

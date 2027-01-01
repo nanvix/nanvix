@@ -246,7 +246,17 @@ handles. The table:
 - Tracks whether each FD refers to a file or directory.
 - Caches directory listings for readdir operations (rebuilt whenever a listing starts at its first
   entry, so a rewound directory lists its current contents). A listing reads the open directory
-  through its handle, so it follows the directory if the host renames it.
+  through its handle, and so does `fstat()`, so both follow the directory when the guest or a host
+  process renames it, even if another directory then takes its old path. A listing that starts
+  once the directory no longer lies in the root of its mount, because it was removed or a host
+  process moved it out of the root, fails with `ENOENT`, so that no listing shows entries outside
+  the root; hostfsd checks the current path of the directory once it has listed it. A listing that
+  started before goes on from its cache, which holds only entries that it read in the root.
+  `fstat()` still reports such a directory, as reads and writes still reach an open file that a
+  host process moves out of the root: a descriptor exposes the object that the guest opened, while
+  a listing would show names that the guest never opened. `*at()` calls and `fchdir()` on a hostfs
+  directory descriptor still resolve the guest path that the descriptor was opened with, so they
+  do not follow a rename.
 - Invalidates directory caches when mutating operations (mkdir, rmdir, unlink, rename) occur.
 
 ### 3.4 Mount Lifecycle

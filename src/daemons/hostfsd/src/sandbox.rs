@@ -183,6 +183,44 @@ impl Sandbox {
         &self.root
     }
 
+    /// Lists the entries of an open directory of the sandbox: name, whether it is a directory, and
+    /// size, without the entries that the nodes named `nodes` hide: those that the names of the
+    /// nodes reach, however the host lists them, such as an entry whose Windows short name names a
+    /// node.
+    ///
+    /// The listing reads the directory that `dir` refers to, so renaming it or one of its ancestors
+    /// cannot redirect the listing to another directory. The records of the entries tell their
+    /// other names, so the listing needs no other query, which the host may deny once the directory
+    /// is open. It reports a size of zero for the entries listed under one of the `denied` names,
+    /// and reads nothing more of them than their type wherever the directory itself records their
+    /// type.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a not-found error if the directory no longer lies in the root once listed, as
+    /// its current path tells: a host process moved it out of the root, or removed it. The listing
+    /// would then show entries outside the root. The check comes after the listing, so a directory
+    /// that a host process moves out of the root and back while it is listed goes unnoticed. Fails
+    /// as the host fails to list the directory otherwise.
+    pub(crate) fn read_dir(
+        &self,
+        dir: &File,
+        nodes: &[OsString],
+        denied: &[OsString],
+    ) -> io::Result<Vec<(OsString, bool, u64)>> {
+        let entries: io::Result<Vec<(OsString, bool, u64)>> = sys::read_dir(
+            dir,
+            |name| nodes.iter().any(|node| same_name(node, name)),
+            |name| denied.iter().any(|denied| same_name(denied, name)),
+        );
+        // A directory that left the root fails as missing, even if the host failed to list it.
+        let root: PathBuf = sys::current_path(&self.dir)?;
+        if !sys::current_path(dir)?.starts_with(root) {
+            return Err(ErrorKind::NotFound.into());
+        }
+        entries
+    }
+
     ///
     /// # Description
     ///
@@ -334,27 +372,6 @@ fn look_up<'a>(
         },
         Err(error) => Err(error),
     }
-}
-
-/// Lists the entries of an open directory: name, whether it is a directory, and size, without the
-/// entries that the nodes named `nodes` hide: those that the names of the nodes reach, however the
-/// host lists them, such as an entry whose Windows short name names a node.
-///
-/// The listing reads the directory that `dir` refers to, so renaming it or one of its ancestors
-/// cannot redirect the listing to another directory. The records of the entries tell their other
-/// names, so the listing needs no other query, which the host may deny once the directory is open.
-/// It reports a size of zero for the entries listed under one of the `denied` names, and reads
-/// nothing more of them than their type wherever the directory itself records their type.
-pub(crate) fn read_dir(
-    dir: &File,
-    nodes: &[OsString],
-    denied: &[OsString],
-) -> io::Result<Vec<(OsString, bool, u64)>> {
-    sys::read_dir(
-        dir,
-        |name| nodes.iter().any(|node| same_name(node, name)),
-        |name| denied.iter().any(|denied| same_name(denied, name)),
-    )
 }
 
 /// Returns the identifier of the host file that `file` refers to, which every handle of that file

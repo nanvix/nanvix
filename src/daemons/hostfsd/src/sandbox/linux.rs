@@ -228,29 +228,34 @@ pub(super) fn file_id(file: &File) -> io::Result<(u64, u128)> {
 
 /// Lists an open directory through its `/proc/self/fd` entry, which reopens that directory, without
 /// the entries that `hidden` names, and with a size of zero for the entries that `denied` names,
-/// whose type is all that it reads of them.
+/// whose type is all that it reads of them. Fails if the host fails to read the directory, even
+/// after it read some of its entries.
 pub(super) fn read_dir(
     dir: &File,
     hidden: impl Fn(&OsStr) -> bool,
     denied: impl Fn(&OsStr) -> bool,
 ) -> io::Result<Vec<(OsString, bool, u64)>> {
     let entries: fs::ReadDir = fs::read_dir(proc_path(dir))?;
-    Ok(entries
-        .filter_map(Result::ok)
-        .filter(|entry| !hidden(&entry.file_name()))
+    entries
+        .filter(|entry| {
+            !entry
+                .as_ref()
+                .is_ok_and(|listed| hidden(&listed.file_name()))
+        })
         .map(|entry| {
+            let entry: fs::DirEntry = entry?;
             let name: OsString = entry.file_name();
             if denied(&name) {
                 // The type of the entry, which the directory records on most file systems.
                 let is_dir: bool = entry.file_type().is_ok_and(|kind| kind.is_dir());
-                return (name, is_dir, 0);
+                return Ok((name, is_dir, 0));
             }
             // The metadata describes the entry itself, not the target of a link.
             let metadata: Option<Metadata> = entry.metadata().ok();
             let is_dir: bool = metadata.as_ref().is_some_and(Metadata::is_dir);
-            (name, is_dir, metadata.map_or(0, |metadata| metadata.len()))
+            Ok((name, is_dir, metadata.map_or(0, |metadata| metadata.len())))
         })
-        .collect())
+        .collect()
 }
 
 /// Whether a trailing separator or `/.` requires `path` to name a directory, as for the kernel.

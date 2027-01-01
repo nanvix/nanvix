@@ -2450,6 +2450,7 @@ pub fn vfs_fchdir(fd: c_int) -> Result<(), Fat32Error> {
             VfsFileHandle::HostFs(dir)
                 if dir.is_dir() && guard.status_flags & file_access_mode::O_SEARCH != 0 =>
             {
+                // TODO (#3930): Change to the current path of the directory, which follows it.
                 let path: String = String::from(dir.path().ok_or(Fat32Error::InvalidFd)?);
                 drop(guard);
                 vfs_set_cwd(vfs_resolve_path(AT_FDCWD, &path)?);

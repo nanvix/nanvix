@@ -7,13 +7,19 @@
 
 use crate::{
     mount::MountAccess,
-    namespace::MountId,
+    namespace::{
+        MountId,
+        Namespace,
+    },
 };
 use std::{
     collections::HashMap,
     ffi::OsString,
     fs::File,
-    io,
+    io::{
+        self,
+        ErrorKind,
+    },
 };
 
 /// Maximum number of open file descriptors per guest.
@@ -145,38 +151,58 @@ impl FdEntry {
     /// of the directory when it starts, as POSIX `rewinddir()` requires. Later offsets read the
     /// cache, so they may miss files that are created or deleted outside hostfsd after the listing
     /// started. Every listing reads the directory that the descriptor refers to, so it follows a
-    /// rename of the open directory.
-    pub fn readdir_at(&mut self, offset: usize) -> Option<&DirCacheEntry> {
+    /// rename of the open directory, by the guest or by a host process, even if another directory
+    /// takes its old name.
+    ///
+    /// # Errors
+    ///
+    /// Fails as the sandbox of the mount of the directory, which `namespace` holds, fails to list
+    /// it: with a not-found error if the directory no longer lies in the root of that mount when
+    /// the listing starts, because it was removed or a host process moved it out of the root. A
+    /// listing that started before then goes on from the cache, which holds only the entries that
+    /// it read in the root, as it goes on after other changes to the directory.
+    pub fn readdir_at(
+        &mut self,
+        offset: usize,
+        namespace: &Namespace,
+    ) -> io::Result<Option<&DirCacheEntry>> {
         if offset == 0 || self.dir_cache.is_none() {
-            let entries: Vec<DirCacheEntry> = self.build_dir_cache();
-            self.dir_cache = Some(entries);
+            // A failed listing leaves no cache, so that the next one reads the directory again.
+            self.dir_cache = None;
+            self.dir_cache = Some(self.build_dir_cache(namespace)?);
         }
-        self.dir_cache
+        Ok(self
+            .dir_cache
             .as_ref()
-            .and_then(|entries| entries.get(offset))
+            .and_then(|entries| entries.get(offset)))
     }
 
     /// Lists the nodes below the directory, then its host entries, without those that the nodes
     /// hide: those that the names of the nodes reach, however the host lists them.
-    fn build_dir_cache(&self) -> Vec<DirCacheEntry> {
+    fn build_dir_cache(&self, namespace: &Namespace) -> io::Result<Vec<DirCacheEntry>> {
         let nodes = self.nodes.iter().map(|name| DirCacheEntry {
             name: name.clone(),
             is_dir: true,
             size: 0,
         });
-        let host: Vec<(OsString, bool, u64)> = match &self.file {
-            Some(dir) => {
-                crate::sandbox::read_dir(dir, &self.nodes, &self.denied).unwrap_or_default()
+        let host: Vec<(OsString, bool, u64)> = match (&self.file, self.mount) {
+            (Some(dir), Some(mount)) => {
+                namespace
+                    .mount(mount)
+                    .sandbox()
+                    .read_dir(dir, &self.nodes, &self.denied)?
             },
-            None => Vec::new(),
+            // A host directory belongs to a mount, whose root it must lie in to be listed.
+            (Some(_), None) => return Err(ErrorKind::NotFound.into()),
+            (None, _) => Vec::new(),
         };
-        nodes
+        Ok(nodes
             .chain(host.into_iter().map(|(name, is_dir, size)| DirCacheEntry {
                 name,
                 is_dir,
                 size,
             }))
-            .collect()
+            .collect())
     }
 }
 

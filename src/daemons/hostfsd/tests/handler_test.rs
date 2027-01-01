@@ -1642,6 +1642,147 @@ fn test_readdir_lists_the_open_directory_after_it_moves() {
     assert_eq!(list_directory(&mut handler, fd), ["inside"]);
 }
 
+/// Modification time that a test gives the directory that a descriptor is opened on.
+const OPENED_MTIME: i64 = 1_000_000_000;
+
+/// Modification time that a test gives the directory that takes the old name of another one.
+const REPLACEMENT_MTIME: i64 = 1_100_000_000;
+
+/// Sets the modification time of the directory that `fd` refers to through that descriptor.
+fn set_mtime(handler: &mut HostFsHandler, fd: i32, seconds: i64) {
+    let times: [timespec; 2] = [
+        timespec {
+            tv_sec: 0,
+            tv_nsec: UTIME_OMIT,
+        },
+        timespec {
+            tv_sec: seconds,
+            tv_nsec: 0,
+        },
+    ];
+    let response: [u8; Message::PAYLOAD_SIZE] = handler
+        .handle_request(&make_update_times_request(fd, times))
+        .unwrap();
+    let ds: usize = HOSTFS_DATA_START;
+    assert_eq!(i32::from_le_bytes(response[ds..ds + 4].try_into().unwrap()), 0, "set mtime");
+}
+
+/// Returns whether `fstat()` of `fd` reports a directory, and the modification time that it reports.
+fn stat_mtime(handler: &mut HostFsHandler, fd: i32) -> (bool, i64) {
+    let response: [u8; Message::PAYLOAD_SIZE] =
+        handler.handle_request(&make_stat_request(fd)).unwrap();
+    let stat: StatResponse = StatResponse::decode(&response);
+    assert_eq!(stat.status, 0, "fstat");
+    let times: [u8; Message::PAYLOAD_SIZE] = handler
+        .take_next_response_part()
+        .expect("missing stat timestamps");
+    let times: StatTimesResponse = StatTimesResponse::decode(&times).expect("valid timestamps");
+    (stat.is_dir != 0, times.mtim.tv_sec)
+}
+
+/// Returns the status of a listing of `fd` from its first entry, as after a guest `rewinddir()`.
+fn readdir_status(handler: &mut HostFsHandler, fd: i32) -> i32 {
+    let response: [u8; Message::PAYLOAD_SIZE] =
+        handler.handle_request(&make_readdir_request(fd)).unwrap();
+    let entry: ReadDirEntry = ReadDirEntry::decode(&response);
+    assert_eq!(entry.name_len, 0, "a failed listing reports no entry");
+    entry.status
+}
+
+/// A directory descriptor keeps listing and reporting the directory that it was opened on after the
+/// guest or a host process renames that directory and creates another one at its old path: a
+/// listing that starts again from the first entry, as after `rewinddir()`, lists it, and `fstat()`
+/// reports it.
+#[test]
+fn test_directory_descriptor_follows_renames() {
+    for guest in [true, false] {
+        let who: &str = if guest { "guest" } else { "host" };
+        let (mut handler, tmp) = setup();
+        fs::create_dir(tmp.path().join("dir")).unwrap();
+        fs::write(tmp.path().join("dir").join("opened"), b"o").unwrap();
+        let fd: i32 = open_file(&mut handler, "dir", O_RDONLY | O_DIRECTORY);
+        assert!(fd > 0, "{who}: open the directory");
+        set_mtime(&mut handler, fd, OPENED_MTIME);
+        assert_eq!(list_directory(&mut handler, fd), ["opened"], "{who}");
+
+        let ds: usize = HOSTFS_DATA_START;
+        if guest {
+            for request in [
+                make_rename_request("dir", "moved"),
+                make_mkdir_request("dir", 0o755),
+            ] {
+                let response: [u8; Message::PAYLOAD_SIZE] =
+                    handler.handle_request(&request).unwrap();
+                assert_eq!(i32::from_le_bytes(response[ds..ds + 4].try_into().unwrap()), 0);
+            }
+        } else {
+            fs::rename(tmp.path().join("dir"), tmp.path().join("moved")).expect("move directory");
+            fs::create_dir(tmp.path().join("dir")).expect("create replacement");
+        }
+        fs::write(tmp.path().join("dir").join("replacement"), b"r").unwrap();
+        let other: i32 = open_file(&mut handler, "dir", O_RDONLY | O_DIRECTORY);
+        assert!(other > 0, "{who}: open the replacement");
+        set_mtime(&mut handler, other, REPLACEMENT_MTIME);
+
+        assert_eq!(list_directory(&mut handler, fd), ["opened"], "{who}");
+        assert_eq!(stat_mtime(&mut handler, fd), (true, OPENED_MTIME), "{who}");
+        assert_eq!(list_directory(&mut handler, other), ["replacement"], "{who}");
+        assert_eq!(stat_mtime(&mut handler, other), (true, REPLACEMENT_MTIME), "{who}");
+    }
+}
+
+/// A directory descriptor fails to list its directory with `ENOENT` while a host process keeps the
+/// directory out of the root, so that no listing shows the entries outside the root, and lists it
+/// again once it is back; a listing that started in the root goes on from its cache. `fstat()`
+/// reports the directory all along, as it reports an open file.
+#[test]
+fn test_readdir_fails_while_the_directory_is_out_of_the_root() {
+    let (mut handler, tmp) = setup();
+    let outside: TempDir = TempDir::new().expect("create outside directory");
+    fs::create_dir(tmp.path().join("dir")).unwrap();
+    fs::write(tmp.path().join("dir").join("inside"), b"i").unwrap();
+    let fd: i32 = open_file(&mut handler, "dir", O_RDONLY | O_DIRECTORY);
+    assert!(fd > 0);
+    assert_eq!(list_directory(&mut handler, fd), ["inside"]);
+
+    let moved: PathBuf = outside.path().join("moved");
+    fs::rename(tmp.path().join("dir"), &moved).expect("move the open directory out of the root");
+    fs::write(moved.join("secret"), b"s").unwrap();
+    // The listing that started in the root goes on from its cache, without the entry added outside.
+    let response: [u8; Message::PAYLOAD_SIZE] = handler
+        .handle_request(&make_readdir_request_at(fd, 1))
+        .unwrap();
+    let entry: ReadDirEntry = ReadDirEntry::decode(&response);
+    assert_eq!((entry.status, entry.name_len), (0, 0), "the cached listing ends");
+    assert_eq!(readdir_status(&mut handler, fd), HOSTFS_ERR_NOT_FOUND);
+    // A listing that the failure left uncached fails at any offset.
+    let response: [u8; Message::PAYLOAD_SIZE] = handler
+        .handle_request(&make_readdir_request_at(fd, 1))
+        .unwrap();
+    assert_eq!(ReadDirEntry::decode(&response).status, HOSTFS_ERR_NOT_FOUND);
+    assert!(stat_mtime(&mut handler, fd).0, "fstat reports the directory");
+
+    fs::rename(&moved, tmp.path().join("back")).expect("move the directory back into the root");
+    assert_eq!(list_directory(&mut handler, fd), ["inside", "secret"]);
+}
+
+/// A directory descriptor fails to list its directory with `ENOENT` once the directory is removed,
+/// as on Linux, instead of listing it as empty.
+#[test]
+fn test_readdir_fails_once_the_directory_is_removed() {
+    let (mut handler, tmp) = setup();
+    fs::create_dir(tmp.path().join("dir")).unwrap();
+    let fd: i32 = open_file(&mut handler, "dir", O_RDONLY | O_DIRECTORY);
+    assert!(fd > 0);
+    assert!(list_directory(&mut handler, fd).is_empty());
+
+    let response: [u8; Message::PAYLOAD_SIZE] =
+        handler.handle_request(&make_rmdir_request("dir")).unwrap();
+    let ds: usize = HOSTFS_DATA_START;
+    assert_eq!(i32::from_le_bytes(response[ds..ds + 4].try_into().unwrap()), 0, "rmdir");
+    assert_eq!(readdir_status(&mut handler, fd), HOSTFS_ERR_NOT_FOUND);
+}
+
 #[test]
 fn test_readdir_invalid_fd_reports_error() {
     let (mut handler, _tmp) = setup();

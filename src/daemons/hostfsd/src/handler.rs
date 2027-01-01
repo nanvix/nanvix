@@ -2425,36 +2425,39 @@ impl HostFsHandler {
 
         // Copy the entry out of the cache so the mutable borrow of `self.fd_table` is
         // released before we may need `&mut self` to emit a multi-part response.
-        let cached: Option<(String, bool, u64)> = match self.fd_table.get_mut(req.fd) {
+        let cached: Result<Option<(String, bool, u64)>, i32> = match self.fd_table.get_mut(req.fd) {
             Some(entry) if !entry.execute_only => entry
-                .readdir_at(req.offset as usize)
-                .map(|c| (c.name.to_string_lossy().into_owned(), c.is_dir, c.size)),
+                .readdir_at(req.offset as usize, &self.namespace)
+                .map(|cached| {
+                    cached.map(|c| (c.name.to_string_lossy().into_owned(), c.is_dir, c.size))
+                })
+                .map_err(|e| {
+                    log::debug!(
+                        "hostfsd: readdir failed (fd={}, kind={:?}): {}",
+                        req.fd,
+                        e.kind(),
+                        e
+                    );
+                    io_error_to_code(&e)
+                }),
             entry => {
                 log::warn!("hostfsd: readdir on unreadable fd {} (offset={})", req.fd, req.offset);
-                ReadDirEntry {
-                    status: if entry.is_some() {
-                        HOSTFS_ERR_BAD_FD
-                    } else {
-                        HOSTFS_ERR_IO
-                    },
-                    name_len: 0,
-                    is_dir: 0,
-                    size: 0,
-                    name: [0u8; MAX_DIR_ENTRY_NAME_LEN],
-                }
-                .encode(response);
-                set_kind(response, SystemCallMessageKind::HostFsReadDirResponse as u16);
-                return;
+                Err(if entry.is_some() {
+                    HOSTFS_ERR_BAD_FD
+                } else {
+                    HOSTFS_ERR_IO
+                })
             },
         };
 
         let (name, is_dir, size) = match cached {
-            Some(t) => t,
-            None => {
-                // Past end of directory: name_len=0 with a successful status signals end.
+            Ok(Some(t)) => t,
+            // A zero name_len signals the end of the directory with a successful status, or else
+            // the failure that its status reports.
+            other => {
                 set_kind(response, SystemCallMessageKind::HostFsReadDirResponse as u16);
                 ReadDirEntry {
-                    status: 0,
+                    status: other.err().unwrap_or(0),
                     name_len: 0,
                     is_dir: 0,
                     size: 0,
