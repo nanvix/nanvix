@@ -1,0 +1,4 @@
+date,commit,benchmark,table,mode,counter,samples,p50,p95,p99
+2027-01-01,8940ce8322548010c097466b5afb4aa5a5d9fe55,boot-time,"nanvix-bench, per iteration",user mode only,task-clock (ns),20,6240397,6645780,6645780
+2027-01-01,8940ce8322548010c097466b5afb4aa5a5d9fe55,cold-start,"the nanvixd of each iteration, over its whole life",user mode only,task-clock (ns),20,21254058,25723051,25723051
+2027-01-01,8940ce8322548010c097466b5afb4aa5a5d9fe55,cold-start-uvm,"the persistent nanvixd, per iteration",user mode only,task-clock (ns),20,18833628,19290764,19290764
