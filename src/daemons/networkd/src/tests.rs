@@ -36,8 +36,10 @@ use ::sysapi::{
         poll_flags::POLLIN,
     },
     sys_socket::{
+        SOL_SOCKET,
         sa_family_t,
         socket_address_family::AF_INET6,
+        sockopt_option_names::SO_RCVTIMEO,
     },
 };
 use ::syscall::{
@@ -58,6 +60,7 @@ use ::syscall::{
             Shutdown,
             SocketAddr,
             SocketAddress,
+            SocketOptionValue,
             SocketType,
             message::{
                 AcceptSocketRequest,
@@ -77,6 +80,7 @@ use ::syscall::{
                 SendToSocketRequest,
                 ShutdownSocketRequest,
                 SocketCancel,
+                SocketOptionRequest,
             },
         },
         un::SocketAddrUnix,
@@ -446,6 +450,92 @@ fn cancel_ends_only_the_cancelled_accept() {
     assert!(!cancel(&daemon, listener, 2), "a completed accept() should not be cancelled");
     close(&daemon, accepted).expect("close the accepted socket");
     close(&daemon, listener).expect("close the listening socket");
+}
+
+/// Cancels the call `request_id` on `sockfd` through `daemon` only if a timeout of the socket bounds
+/// the call, as the thread of the tests does when a handler installed with `SA_RESTART` interrupts
+/// it, and returns whether the cancellation came before the call completed.
+fn cancel_if_timed(daemon: &NetworkDaemon, sockfd: i32, request_id: u32) -> bool {
+    let target: RequestIdentifier = RequestIdentifier::from_raw(request_id);
+    let request: Message = SocketCancel::build_request_with(tid(), sockfd, target, true);
+    let response: SystemCallMessage =
+        call(daemon, with_id(request, u32::MAX)).expect("networkd should answer a cancellation");
+    SocketCancel::cancelled(&response.payload)
+}
+
+/// Tests that a call keeps the timeout that it captured when it was admitted, whatever the guest
+/// sets afterwards, for its wait, and for a cancellation that applies only to the calls that a
+/// timeout bounds: the receive timeout of the listener of an `accept()`, and what a receive may
+/// still wait for a poll with which the receive waits again. The calls that such a cancellation
+/// does not cancel go on.
+#[test]
+fn calls_keep_the_captured_timeout() {
+    let daemon: Arc<NetworkDaemon> = Arc::new(unrestricted());
+    let (listener, _): (i32, u16) = listening_socket(&daemon);
+    let set = |sockfd: i32, value: SocketOptionValue| {
+        let request: Message =
+            SocketOptionRequest::build(tid(), sockfd, (SOL_SOCKET, SO_RCVTIMEO), Some(value));
+        call(&daemon, request).expect("set the receive timeout");
+    };
+    let admit = |request_id: u32, captured: SocketOptionValue, later: SocketOptionValue| {
+        set(listener, captured);
+        let request: Message = with_id(AcceptSocketRequest::build(tid(), listener), request_id);
+        daemon.admit(&request);
+        set(listener, later);
+        spawn_call(&daemon, move |daemon| daemon.handle_message(request))
+    };
+
+    let timed_out: mpsc::Receiver<Option<Message>> = admit(1, [0, 200_000], [0, 0]);
+    let answer: Message = timed_out
+        .recv_timeout(RETURN_TIMEOUT)
+        .expect("the accept() should wait with the timeout that it captured")
+        .expect("an accept() that timed out should be answered");
+    assert_eq!(ErrorCode::try_from(answer.status).ok(), Some(ErrorCode::TryAgain), "timed out");
+
+    for (request_id, timed) in [(2, false), (3, true)] {
+        let accepted: mpsc::Receiver<Option<Message>> = if timed {
+            admit(request_id, [60, 0], [0, 0])
+        } else {
+            admit(request_id, [0, 0], [60, 0])
+        };
+        thread::sleep(BLOCK_DELAY);
+        let cancelled: bool = cancel_if_timed(&daemon, listener, request_id);
+        assert_eq!(cancelled, timed, "the accept() should keep its timeout (timed={timed})");
+        if !timed {
+            assert!(accepted.try_recv().is_err(), "an untimed accept() should go on");
+            assert!(cancel(&daemon, listener, request_id), "the accept() should be cancelled");
+        }
+        let answer: Option<Message> = accepted
+            .recv_timeout(RETURN_TIMEOUT)
+            .expect("the cancelled accept() should return promptly");
+        assert!(answer.is_none(), "a cancelled accept() should not be answered");
+    }
+    close(&daemon, listener).expect("close the listening socket");
+
+    let (sockfd, _peer): (i32, TcpStream) = connected_stream(&daemon);
+    set(sockfd, [60, 0]);
+    let left: Option<Duration> = Some(Duration::from_secs(60));
+    for (request_id, budget) in [(4, WaitBudget::Left(None)), (5, WaitBudget::Left(left))] {
+        let polled: mpsc::Receiver<Option<Message>> = spawn_call(&daemon, move |daemon| {
+            let request: Message = PollSocketRequest::build_waiting(tid(), sockfd, POLLIN, budget);
+            let request: Message = with_id(request, request_id);
+            daemon.admit(&request);
+            daemon.handle_message(request)
+        });
+        thread::sleep(BLOCK_DELAY);
+        let timed: bool = budget != WaitBudget::Left(None);
+        let cancelled: bool = cancel_if_timed(&daemon, sockfd, request_id);
+        assert_eq!(cancelled, timed, "the poll should keep the budget of its receive ({budget:?})");
+        if !timed {
+            assert!(polled.try_recv().is_err(), "an untimed poll should go on");
+            assert!(cancel(&daemon, sockfd, request_id), "the poll should be cancelled");
+        }
+        let answer: Option<Message> = polled
+            .recv_timeout(RETURN_TIMEOUT)
+            .expect("the cancelled poll should return promptly");
+        assert!(answer.is_none(), "a cancelled poll should not be answered");
+    }
+    close(&daemon, sockfd).expect("close the stream socket");
 }
 
 /// Tests that cancelling a `connect()` that waits for a listener that does not answer ends it

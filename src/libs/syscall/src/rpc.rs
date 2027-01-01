@@ -186,34 +186,44 @@ pub(crate) fn recv_response_interruptible_since(
     token: &RequestToken,
     initial_epoch: &mut Option<u32>,
 ) -> Result<Message, Error> {
-    recv_response_restoring_signals(token, None, initial_epoch)
+    recv_response_restoring_signals(token, None, initial_epoch, false)
 }
 
 /// Does what [`recv_response_interruptible_since`] does, but the first receive restores the mask
 /// that `signal_mask` saved, without checking the epoch first: a signal delivered since
-/// `signal_mask` blocked signals, for example while the request was sent, interrupts that receive,
-/// which restarts if the handler of the signal was installed with `SA_RESTART`.
-pub(crate) fn recv_response_interruptible_after(
+/// `signal_mask` blocked signals, for example while the request was sent, interrupts that receive.
+/// A handler installed with `SA_RESTART` does not restart a receive that it interrupts, which fails
+/// with [`ErrorCode::RestartRequested`] once the handler returned instead, so that the caller decides
+/// whether to wait again.
+pub(crate) fn recv_response_reporting_restart_after(
     token: &RequestToken,
     signal_mask: SignalMaskGuard,
     initial_epoch: &mut Option<u32>,
 ) -> Result<Message, Error> {
-    recv_response_restoring_signals(token, Some(signal_mask), initial_epoch)
+    recv_response_restoring_signals(token, Some(signal_mask), initial_epoch, true)
 }
 
 /// Receives correlated responses, restoring signals atomically while waiting. The first receive
-/// restores the mask of `signal_mask`, if given; every other receive checks the epoch first.
+/// restores the mask of `signal_mask`, if given; every other receive checks the epoch first. The
+/// receives report the restarts that handlers installed with `SA_RESTART` request, if
+/// `reports_restart`, instead of restarting.
 fn recv_response_restoring_signals(
     token: &RequestToken,
     mut signal_mask: Option<SignalMaskGuard>,
     initial_epoch: &mut Option<u32>,
+    reports_restart: bool,
 ) -> Result<Message, Error> {
     recv_response_with(token, |guard| {
         let signal_mask: SignalMaskGuard = match signal_mask.take() {
             Some(signal_mask) => signal_mask,
             None => SignalMaskGuard::block_all_since(initial_epoch)?,
         };
-        ::sys::kcall::ipc::__kcall_recv_guarded(guard, Some(signal_mask.previous()))
+        let mask: Option<SigSet> = Some(signal_mask.previous());
+        if reports_restart {
+            ::sys::kcall::ipc::__kcall_recv_guarded_reporting_restart(guard, mask)
+        } else {
+            ::sys::kcall::ipc::__kcall_recv_guarded(guard, mask)
+        }
     })
 }
 

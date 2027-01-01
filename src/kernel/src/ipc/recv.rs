@@ -178,6 +178,31 @@ pub unsafe fn recv_restoring_signals(
 ///
 /// # Description
 ///
+/// Copies the descriptor of a guarded receive from user space.
+///
+/// # Parameters
+///
+/// - `pid`: Calling process.
+/// - `args_ptr`: User-space pointer to the [`RecvArgs`] descriptor.
+///
+/// # Returns
+///
+/// The descriptor, or an error if it does not lie in the mapped memory of the caller.
+///
+/// # Safety
+///
+/// The calling thread must not be the kernel thread and must not hold a reference to the process
+/// manager.
+///
+pub unsafe fn read_recv_args(pid: ProcessIdentifier, args_ptr: u32) -> Result<RecvArgs, Error> {
+    let mut args: RecvArgs = RecvArgs::zeroed();
+    pm::copy_from_user(ProcessManager::get_mut(), pid, &mut args, args_ptr as *const RecvArgs)?;
+    Ok(args)
+}
+
+///
+/// # Description
+///
 /// Receives a message, as [`recv`] does, unless the guard word that the arguments name is nonzero,
 /// and restores the signal mask that they name before waiting, if any, as
 /// [`recv_restoring_signals`] does. A client thread points the guard at the number of responses that
@@ -191,7 +216,7 @@ pub unsafe fn recv_restoring_signals(
 ///
 /// - `tid`: Calling thread.
 /// - `pid`: Calling process.
-/// - `args_ptr`: User-space pointer to the [`RecvArgs`] descriptor.
+/// - `args`: Descriptor of the receive, which [`read_recv_args`] copied from user space.
 ///
 /// # Returns
 ///
@@ -206,11 +231,8 @@ pub unsafe fn recv_restoring_signals(
 pub unsafe fn recv_guarded(
     tid: ThreadIdentifier,
     pid: ProcessIdentifier,
-    args_ptr: u32,
+    args: &RecvArgs,
 ) -> Result<GuardedReceive, SleepError> {
-    let mut args: RecvArgs = RecvArgs::zeroed();
-    pm::copy_from_user(ProcessManager::get_mut(), pid, &mut args, args_ptr as *const RecvArgs)
-        .map_err(SleepError::Generic)?;
     let mask: Option<SigSet> = args
         .signal_mask_restore
         .mask()

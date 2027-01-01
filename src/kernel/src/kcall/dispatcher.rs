@@ -32,6 +32,7 @@ use ::sys::{
         Error,
         ErrorCode,
     },
+    ipc::RecvArgs,
     number::KcallNumber,
     pm::{
         ProcessIdentifier,
@@ -202,13 +203,25 @@ pub extern "C" fn do_kcall(number: u32, arg0: u32, arg1: u32, arg2: u32, arg3: u
             Ok(()) => KcallResult::ok(),
             Err(sleep_error) => handle_sleep_error(sleep_error, call),
         },
-        // SAFETY: The calling thread is not the kernel and no resources are held.
-        KcallNumber::RecvGuarded => match unsafe { ipc::recv_guarded(tid, pid, arg0) } {
-            Ok(ipc::GuardedReceive::Received) => KcallResult::ok(),
-            // The caller set a response aside for the request that it waits for, which it takes
-            // instead of waiting.
-            Ok(ipc::GuardedReceive::Guarded) => KcallResult::Error(ErrorCode::TryAgain.into()),
-            Err(sleep_error) => handle_sleep_error(sleep_error, call),
+        KcallNumber::RecvGuarded => {
+            // SAFETY: The calling thread is not the kernel and no resources are held.
+            let args: Result<RecvArgs, Error> = unsafe { ipc::read_recv_args(pid, arg0) };
+            match args.and_then(|args| Ok((args, args.reports_restart()?))) {
+                // SAFETY: The calling thread is not the kernel and no resources are held.
+                Ok((args, reports)) => match unsafe { ipc::recv_guarded(tid, pid, &args) } {
+                    Ok(ipc::GuardedReceive::Received) => KcallResult::ok(),
+                    // The caller set a response aside for the request that it waits for, which it
+                    // takes instead of waiting.
+                    Ok(ipc::GuardedReceive::Guarded) => {
+                        KcallResult::Error(ErrorCode::TryAgain.into())
+                    },
+                    // A receive that reports restarts leaves it to its caller to wait again.
+                    Err(sleep_error) => {
+                        handle_sleep_error(sleep_error, KcallRestart { reports, ..call })
+                    },
+                },
+                Err(error) => handle_sleep_error(SleepError::Generic(error), call),
+            }
         },
         // SAFETY: The calling thread is not the kernel and no resources are held.
         KcallNumber::Push => {
@@ -490,7 +503,8 @@ fn handle_sleep_error(sleep_error: SleepError, restart: KcallRestart) -> KcallRe
                 // A deliverable, caught signal interrupted the blocking call. Record the call's
                 // number, arguments, and deadline so the asynchronous-delivery checkpoint can
                 // transparently restart it, with the same deadline, when the interrupting handler is
-                // installed with `SA_RESTART`. Without `SA_RESTART`, the checkpoint discards this
+                // installed with `SA_RESTART`, or make it fail with `ERESTARTSYS` instead if the
+                // call reports restarts. Without `SA_RESTART`, the checkpoint discards this
                 // record and the `EINTR` reported here is what the call returns. The current blocking
                 // calls make no observable partial progress before interruption, so reporting
                 // `EINTR` (rather than a short count) is always correct here.

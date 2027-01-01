@@ -1449,9 +1449,11 @@ impl PullArgs {
 /// word before it waits, also when it restarts the receive after a handler installed with
 /// `SA_RESTART` interrupted it, and fails with [`ErrorCode::TryAgain`] instead if the word is
 /// nonzero. A client thread points the guard at the number of responses that it set aside for the
-/// request that it waits for, so that it never waits for a response that it holds already. All
-/// fields are fixed-width and naturally aligned, so the layout is identical on the 32-bit guest and
-/// the kernel.
+/// request that it waits for, so that it never waits for a response that it holds already. A
+/// receive with [`RecvArgs::FLAG_REPORT_RESTART`] is not restarted: once such a handler returns, it
+/// fails with [`ErrorCode::RestartRequested`], so that the caller decides whether to wait again.
+/// All fields are fixed-width and naturally aligned, so the layout is identical on the 32-bit guest
+/// and the kernel.
 ///
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -1462,10 +1464,16 @@ pub struct RecvArgs {
     pub guard: u32,
     /// Signal mask to restore before waiting.
     pub signal_mask_restore: SignalMaskRestore,
+    /// Receive behavior flags.
+    pub flags: u32,
 }
-::static_assert::assert_eq_size!(RecvArgs, 5 * mem::size_of::<u32>());
+::static_assert::assert_eq_size!(RecvArgs, 6 * mem::size_of::<u32>());
 
 impl RecvArgs {
+    /// Reports a restart that a handler installed with `SA_RESTART` requests, instead of
+    /// restarting the receive.
+    pub const FLAG_REPORT_RESTART: u32 = 1;
+
     ///
     /// # Description
     ///
@@ -1480,6 +1488,29 @@ impl RecvArgs {
             message: 0,
             guard: 0,
             signal_mask_restore: SignalMaskRestore::none(),
+            flags: 0,
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Tells whether the receive reports a restart that a handler installed with `SA_RESTART`
+    /// requests, instead of restarting (see [`RecvArgs::FLAG_REPORT_RESTART`]).
+    ///
+    /// # Returns
+    ///
+    /// Whether the receive reports restarts.
+    ///
+    /// # Errors
+    ///
+    /// - [`ErrorCode::InvalidArgument`]: the flags hold an unknown flag.
+    ///
+    pub fn reports_restart(&self) -> Result<bool, Error> {
+        match self.flags {
+            0 => Ok(false),
+            Self::FLAG_REPORT_RESTART => Ok(true),
+            _ => Err(Error::new(ErrorCode::InvalidArgument, "invalid receive flags")),
         }
     }
 }

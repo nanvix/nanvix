@@ -62,8 +62,9 @@ use ::syslog::trace_syscall;
 /// and sets `errno` to indicate the error. The number of bytes sent may be less than the
 /// requested amount if the socket send buffer becomes full. A caught signal that interrupts the
 /// wait for room in the send buffer makes it fail with `EINTR` if it sent nothing, and return the
-/// number of bytes that it sent otherwise, unless its handler was installed with `SA_RESTART`,
-/// which resumes the wait. A datagram is sent whole or not at all.
+/// number of bytes that it sent otherwise, unless its handler was installed with `SA_RESTART` and
+/// the socket has no send timeout (`SO_SNDTIMEO`), which resumes the wait, as on Linux. A datagram
+/// is sent whole or not at all.
 ///
 /// # Safety
 ///

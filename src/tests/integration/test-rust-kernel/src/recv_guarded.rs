@@ -3,7 +3,8 @@
 
 //! Tests the guarded receive: it neither waits nor restores the signal mask while its guard word is
 //! nonzero, and the kernel reads the word again when it restarts a receive that a handler installed
-//! with `SA_RESTART` interrupted, so that a handler that sets the word ends the wait.
+//! with `SA_RESTART` interrupted, so that a handler that sets the word ends the wait. A receive that
+//! reports restarts is not restarted: it fails with `ERESTARTSYS` once such a handler returned.
 
 //==================================================================================================
 // Imports
@@ -83,11 +84,17 @@ fn address(address: usize) -> Result<u32, Error> {
 
 /// Receives a message with [`GUARD`] as guard word, restoring `mask` before waiting, if given.
 fn recv_guarded(mask: Option<SigSet>) -> Result<Message, Error> {
+    recv_guarded_with(mask, 0)
+}
+
+/// Does what [`recv_guarded`] does, with the receive flags `flags`.
+fn recv_guarded_with(mask: Option<SigSet>, flags: u32) -> Result<Message, Error> {
     let mut message: Message = Message::default();
     let args: RecvArgs = RecvArgs {
         message: address(&mut message as *mut Message as usize)?,
         guard: address(GUARD.as_ptr() as usize)?,
         signal_mask_restore: mask.map_or(SignalMaskRestore::none(), SignalMaskRestore::new),
+        flags,
     };
     let args_raw: u32 = address(&args as *const RecvArgs as usize)?;
     let result: i64 = ::sys::kcall1!(KcallNumber::RecvGuarded.into(), args_raw);
@@ -191,12 +198,61 @@ fn test_restart_checks_guard() -> Result<(), Error> {
     Ok(())
 }
 
+/// A receive that reports restarts fails with `ERESTARTSYS` once a handler installed with
+/// `SA_RESTART` that interrupted it returned, instead of restarting, which would read the guard that
+/// the handler set and fail with `EAGAIN`. Signals stay blocked until the receive restores them, so
+/// that the signal interrupts the receive even if it comes before the receive waits.
+fn test_reported_restart() -> Result<(), Error> {
+    let action: SigAction = SigAction {
+        sa_handler: set_guard as *const () as usize,
+        sa_flags: SA_RESTART,
+        ..SigAction::default()
+    };
+    let mut previous: SigAction = SigAction::default();
+    // SAFETY: both action buffers are valid for the duration of the kernel call.
+    unsafe { pm::__kcall_sigaction(SIGUSR1 as i32, &action, &mut previous)? };
+    // Leave the watchdog deliverable, in case the receive waits.
+    let watchdog: SigSet = 1 << (SIGALRM - 1);
+    let mut mask: SigSet = 0;
+    pm::__kcall_sigcheckpoint(Some(&!watchdog), Some(&mut mask))?;
+
+    GUARD.store(0, Ordering::Relaxed);
+    let main: usize = usize::try_from(pm::__kcall_gettid()?)?;
+    let mut result: Option<Result<Message, Error>> = None;
+    let status: usize = with_worker(interrupter, main, |_| {
+        result = Some(recv_guarded_with(Some(mask), RecvArgs::FLAG_REPORT_RESTART));
+        Ok(())
+    })?;
+
+    pm::__kcall_sigcheckpoint(Some(&mask), None)?;
+    // SAFETY: the saved action remains valid and no output buffer is requested.
+    unsafe { pm::__kcall_sigaction(SIGUSR1 as i32, &previous, ::core::ptr::null_mut())? };
+    let handled: bool = GUARD.swap(0, Ordering::Relaxed) != 0;
+    assert_eq!(status, 0, "the interrupter failed");
+    assert!(handled, "the handler did not run");
+    let error: Error = result
+        .ok_or_else(|| Error::new(ErrorCode::InvalidArgument, "the receive did not run"))?
+        .expect_err("a receive that reports restarts must not restart");
+    assert_eq!(error.code, ErrorCode::RestartRequested);
+    Ok(())
+}
+
+/// A receive with an unknown flag fails at once.
+fn test_unknown_flags_rejected() -> Result<(), Error> {
+    let flags: u32 = RecvArgs::FLAG_REPORT_RESTART << 1;
+    let error: Error = recv_guarded_with(None, flags).expect_err("unknown flags must be rejected");
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+    Ok(())
+}
+
 /// Tests the guarded receive.
 pub fn run() -> Result<(), Error> {
     pm::__kcall_alarm(WATCHDOG_SECONDS)?;
     test_set_guard_ends_receive()?;
     test_clear_guard_receives()?;
     test_restart_checks_guard()?;
+    test_reported_restart()?;
+    test_unknown_flags_rejected()?;
     pm::__kcall_alarm(0)?;
     Ok(())
 }

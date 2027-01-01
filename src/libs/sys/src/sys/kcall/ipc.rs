@@ -155,6 +155,36 @@ pub fn __kcall_recv_restoring_signals(mask: SigSet) -> Result<Message, Error> {
 /// - [`ErrorCode::BadAddress`]: the guard word does not lie in mapped memory.
 ///
 pub fn __kcall_recv_guarded(guard: RequestGuard, mask: Option<SigSet>) -> Result<Message, Error> {
+    recv_guarded(guard, mask, 0)
+}
+
+///
+/// # Description
+///
+/// Does what [`__kcall_recv_guarded`] does, but does not let a handler installed with `SA_RESTART`
+/// restart the receive that it interrupts: the receive fails with
+/// [`ErrorCode::RestartRequested`] once the handler returned instead, so that the caller decides
+/// whether to wait again (see [`RecvArgs::FLAG_REPORT_RESTART`]). A handler installed without
+/// `SA_RESTART` makes it fail with [`ErrorCode::Interrupted`], as it does the other receives.
+///
+/// # Parameters
+///
+/// - `guard`: Guard of the request whose response the caller waits for.
+/// - `mask`: Signal mask to restore before waiting, if any.
+///
+/// # Returns
+///
+/// The received message, or an error.
+///
+pub fn __kcall_recv_guarded_reporting_restart(
+    guard: RequestGuard,
+    mask: Option<SigSet>,
+) -> Result<Message, Error> {
+    recv_guarded(guard, mask, RecvArgs::FLAG_REPORT_RESTART)
+}
+
+/// Receives a message with a guarded receive, as [`__kcall_recv_guarded`] does, with `flags`.
+fn recv_guarded(guard: RequestGuard, mask: Option<SigSet>, flags: u32) -> Result<Message, Error> {
     let mut message: Message = Message::default();
     let args: RecvArgs = RecvArgs {
         message: address_argument(&mut message as *mut Message as usize)?,
@@ -163,6 +193,7 @@ pub fn __kcall_recv_guarded(guard: RequestGuard, mask: Option<SigSet>) -> Result
             Some(mask) => SignalMaskRestore::new(mask),
             None => SignalMaskRestore::none(),
         },
+        flags,
     };
     let args_raw: u32 = address_argument(&args as *const RecvArgs as usize)?;
     let result: i64 = kcall1!(KcallNumber::RecvGuarded.into(), args_raw);

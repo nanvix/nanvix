@@ -18,6 +18,12 @@
 //! cannot act on a socket that took the descriptor of the one that the caller closed after the
 //! cancellation: a `connect()` then makes no connection, as if the signal had come before the call.
 //!
+//! A cancellation may apply only if a timeout of the socket bounds the call, as when a handler
+//! installed with `SA_RESTART` interrupts the call, which goes on otherwise, as on Linux. Each call
+//! captures the timeout that bounds it once, when it is admitted, and waits with that timeout, so
+//! that a later change of the options of its socket changes neither its wait nor how a signal
+//! interrupts it.
+//!
 //! [`SocketTable::pin_with`]: net_backend::table::SocketTable::pin_with
 
 //==================================================================================================
@@ -33,6 +39,7 @@ use ::std::{
         MutexGuard,
         PoisonError,
     },
+    time::Duration,
 };
 use ::sys::{
     ipc::{
@@ -78,15 +85,18 @@ enum Outcome {
 struct CallState {
     /// Cancellation with which the call waits.
     cancellation: Arc<Cancellation>,
+    /// Timeout of the socket that bounds the call, if any.
+    timeout: Option<Duration>,
     /// Outcome of the call.
     outcome: Mutex<Outcome>,
 }
 
 impl CallState {
-    /// Creates the state of a call that is about to run.
-    fn new() -> Arc<Self> {
+    /// Creates the state of a call that is about to run, which `timeout` bounds, if any.
+    fn new(timeout: Option<Duration>) -> Arc<Self> {
         Arc::new(Self {
             cancellation: Arc::new(Cancellation::new()),
+            timeout,
             outcome: Mutex::new(Outcome::Running),
         })
     }
@@ -107,19 +117,29 @@ pub(crate) struct CallTable {
 
 impl CallTable {
     /// Records the call `key` before it runs, so that a cancellation that comes before the call
-    /// starts finds it, and cancels it before it waits.
-    pub(crate) fn admit(&self, key: CallKey) {
+    /// starts finds it, and cancels it before it waits. `timeout` bounds the call, if any.
+    pub(crate) fn admit(&self, key: CallKey, timeout: Option<Duration>) {
         // A thread does not reuse the identifier of a request that is still in flight.
-        if self.calls().insert(key, CallState::new()).is_some() {
+        if self.calls().insert(key, CallState::new(timeout)).is_some() {
             ::log::warn!("admit(): replaced a call in flight (key={key:?})");
         }
     }
 
-    /// Takes the call `key` that [`CallTable::admit`] recorded, or records it now. The call leaves
-    /// the table when the returned guard is dropped.
-    pub(crate) fn claim(self: &Arc<Self>, key: CallKey) -> Call {
-        let state: Arc<CallState> =
-            Arc::clone(self.calls().entry(key).or_insert_with(CallState::new));
+    /// Takes the call `key` that [`CallTable::admit`] recorded, or records it now, with the timeout
+    /// that `timeout` returns. The call leaves the table when the returned guard is dropped.
+    pub(crate) fn claim(
+        self: &Arc<Self>,
+        key: CallKey,
+        timeout: impl FnOnce() -> Option<Duration>,
+    ) -> Call {
+        let admitted: Option<Arc<CallState>> = self.calls().get(&key).cloned();
+        let state: Arc<CallState> = match admitted {
+            Some(state) => state,
+            None => {
+                let state: Arc<CallState> = CallState::new(timeout());
+                Arc::clone(self.calls().entry(key).or_insert(state))
+            },
+        };
         Call {
             table: Arc::clone(self),
             key,
@@ -143,6 +163,16 @@ impl CallTable {
             *outcome = Outcome::Cancelled;
         }
         cancelled
+    }
+
+    /// Does what [`CallTable::cancel`] does, but, if `if_timed`, only if a timeout of its socket
+    /// bounds the call (see the [module](self) documentation). Otherwise, the call goes on.
+    pub(crate) fn cancel_with(&self, key: CallKey, if_timed: bool) -> bool {
+        let untimed = |state: &Arc<CallState>| state.timeout.is_none();
+        if if_timed && self.calls().get(&key).is_some_and(untimed) {
+            return false;
+        }
+        self.cancel(key)
     }
 
     /// Locks the calls.
@@ -170,6 +200,16 @@ impl Call {
     /// Returns the cancellation with which the call waits.
     pub(crate) fn cancellation(&self) -> Arc<Cancellation> {
         Arc::clone(&self.state.cancellation)
+    }
+
+    /// Returns the timeout of the socket that bounds the call, as the call captured it, if any.
+    pub(crate) fn timeout(&self) -> Option<Duration> {
+        self.state.timeout
+    }
+
+    /// Bounds the waits of the call with the timeout that it captured, if any, from now on.
+    pub(crate) fn time_out(&self) {
+        self.state.cancellation.set_timeout(self.state.timeout);
     }
 
     /// Finishes the call, once it has its result, and returns whether to answer it: not if a

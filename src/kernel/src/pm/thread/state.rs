@@ -69,6 +69,10 @@ pub struct KcallRestart {
     pub args: [u32; 4],
     /// Absolute deadline that bounds the call, if any, which its restart keeps.
     pub deadline: Option<SystemTime>,
+    /// Whether the call reports the restart instead of performing it: the checkpoint then makes the
+    /// call fail with [`ErrorCode::RestartRequested`](::sys::error::ErrorCode::RestartRequested),
+    /// so that its caller decides whether to make it again.
+    pub reports: bool,
 }
 
 ///
@@ -162,6 +166,7 @@ impl KcallRestart {
             number,
             args,
             deadline,
+            reports: false,
         }
     }
 

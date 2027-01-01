@@ -56,9 +56,12 @@ pub fn connect(sockfd: c_int, sockaddr: &SocketAddr) -> Result<(), Error> {
     let sockfd = crate::fdtable::resolve_socket(sockfd, "connect")?;
 
     // Build request and send it, and receive the response, unless a caught signal cancels the call
-    // first. The connection then goes on in the background.
+    // first. The connection then goes on in the background, as it does once the send timeout
+    // expires, which fails the call with `EINPROGRESS`, or with `EAGAIN` while a Unix socket waits
+    // for room in the backlog of its listener.
     let mut request: Message = ConnectSocketRequest::build(tid, sockfd, &address);
-    let response: Message = super::cancel::call(tid, sockfd, &mut request, None)?;
+    let timed_out: &[ErrorCode] = &[ErrorCode::OperationInProgress, ErrorCode::TryAgain];
+    let response: Message = super::cancel::call(tid, sockfd, &mut request, None, timed_out)?;
 
     // Check whether system call succeeded or not.
     if response.status != 0 {

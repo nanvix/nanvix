@@ -199,15 +199,12 @@ pub(super) enum Timeout {
 pub(super) fn time_out(endpoint: &PinnedEndpoint<'_>, timeout: Timeout) {
     endpoint
         .cancellation()
-        .set_timeout(recorded_timeout(endpoint, timeout));
+        .set_timeout(recorded_timeout(endpoint.info(), timeout));
 }
 
-/// Returns the timeout `timeout` that the guest set on the endpoint that `endpoint` pins, if any.
-pub(super) fn recorded_timeout(
-    endpoint: &PinnedEndpoint<'_>,
-    timeout: Timeout,
-) -> Option<Duration> {
-    let info: EndpointInfo = endpoint.info();
+/// Returns the timeout `timeout` that the guest set on the endpoint whose information is `info`, if
+/// any.
+pub(super) fn recorded_timeout(info: EndpointInfo, timeout: Timeout) -> Option<Duration> {
     let value: SocketOptionValue = match timeout {
         Timeout::Receive => info.receive_timeout(),
         Timeout::Send => info.send_timeout(),

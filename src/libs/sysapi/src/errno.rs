@@ -257,6 +257,10 @@ pub const ENOTRECOVERABLE: c_int = 141;
 pub const EOWNERDEAD: c_int = 142;
 /// Streams pipe error.
 pub const ESTRPIPE: c_int = 143;
+/// Restart requested: a handler installed with `SA_RESTART` interrupted a kernel call that reports
+/// such a request instead of restarting, so that its caller decides whether to make the call again.
+/// Only kernel calls return it, and it never reaches `errno`.
+pub const ERESTARTSYS: c_int = 512;
 
 unsafe extern "C" {
     pub unsafe fn __errno_location() -> *mut c_int;

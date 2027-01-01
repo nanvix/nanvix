@@ -26,6 +26,7 @@ pub use push::push;
 #[cfg(feature = "test")]
 pub(crate) use recv::recv_with;
 pub use recv::{
+    read_recv_args,
     recv,
     recv_guarded,
     recv_restoring_signals,

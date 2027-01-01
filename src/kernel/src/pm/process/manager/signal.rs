@@ -67,6 +67,7 @@ use crate::{
             PageAligned,
         },
     },
+    kcall::KcallError,
     mm::{
         VirtMemoryManager,
         Vmem,
@@ -244,6 +245,22 @@ impl InterruptedContext<'_> {
             // frame of the kernel call being returned from.
             Self::KernelCall { esp0, result } => unsafe { read_trap_context(*esp0, *result) },
             Self::Trap(ctx) => ctx.to_signal_context(),
+        }
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Replaces the value that the interrupted kernel call returns, if the context is that of a
+    /// kernel call.
+    ///
+    /// # Parameters
+    ///
+    /// - `value`: Value that the kernel call returns instead.
+    ///
+    fn set_result(&mut self, value: i64) {
+        if let Self::KernelCall { result, .. } = self {
+            *result = value;
         }
     }
 
@@ -816,15 +833,22 @@ impl ProcessManager {
             },
         };
 
-        // Snapshot the interrupted CPU context and place the frame on the user stack.
-        let mut cpu: SignalCpuContext = ctx.snapshot();
-
         // If a blocking call was interrupted by this signal and the handler that is about to run is
         // installed with SA_RESTART, rewind the saved context to the kernel-call trap and reload the
         // original argument registers, so the call transparently re-executes after the handler
-        // returns. Without SA_RESTART the recorded EINTR result (already in the saved accumulator)
-        // stands and the record is simply discarded.
-        let restart: Option<KcallRestart> = restart.filter(|_| (sa_flags & SA_RESTART) != 0);
+        // returns, unless the call reports restarts: it then fails with ERESTARTSYS instead, so that
+        // its caller decides whether to make it again. Without SA_RESTART the recorded EINTR result
+        // (already in the saved accumulator) stands and the record is simply discarded.
+        let restart: Option<KcallRestart> = match restart {
+            Some(restart) if (sa_flags & SA_RESTART) != 0 && restart.reports => {
+                ctx.set_result(KcallError::from(ErrorCode::RestartRequested).into());
+                None
+            },
+            restart => restart.filter(|_| (sa_flags & SA_RESTART) != 0),
+        };
+
+        // Snapshot the interrupted CPU context and place the frame on the user stack.
+        let mut cpu: SignalCpuContext = ctx.snapshot();
         if let Some(restart) = restart {
             prepare_kcall_restart(&mut cpu, restart.number, restart.args);
         }

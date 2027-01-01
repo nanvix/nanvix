@@ -15,7 +15,10 @@
  * must return them, and one whose buffer takes several transfers must fill it. With SA_RESTART,
  * accept(), send() and recv() must go on waiting, also after a handler that let an accept() or a
  * recv() complete and then called networkd again, which received the response of the interrupted
- * call before its own. The final fork() detects a response left in the mailbox of the caller.
+ * call before its own, unless the socket has a timeout for them: as on Linux, accept(), connect(),
+ * the sends and the receives then return as they do without SA_RESTART, also if the timeout expires
+ * while the handler runs, and a recv() whose handler requests the cancellation of its thread acts
+ * upon the request. The final fork() detects a response left in the mailbox of the caller.
  */
 
 #include <arpa/inet.h>
@@ -71,6 +74,10 @@
 
 // Byte that a handler sends to the socket on which the main thread waits in recv().
 #define NESTED_BYTE 0x5a
+
+// Receive timeout of a socket that expires while the handler of a signal that came before runs,
+// which sleeps twice as long.
+#define SHORT_TIMEOUT_MS 600
 
 static pthread_t main_thread;
 // Number of signals whose handler ran. It is a lock-free atomic, which a handler may update, so
@@ -203,6 +210,14 @@ static int new_listener(int backlog, int *port)
     return (listener);
 }
 
+// Gives the socket `sockfd` the timeout `name`, SO_RCVTIMEO or SO_SNDTIMEO, longer than the
+// watchdog, so that a call that it bounds returns because of a signal, and not because it expired.
+static void set_long_timeout(int sockfd, int name)
+{
+    const struct timeval timeout = {.tv_sec = 2 * WATCHDOG_SECONDS, .tv_usec = 0};
+    assert(setsockopt(sockfd, SOL_SOCKET, name, &timeout, sizeof(timeout)) == 0);
+}
+
 // Gives networkd time to answer the call that the signal interrupted, and then calls networkd
 // again, on the socket `sockfd`: this call receives the response of the interrupted call before
 // its own, which the restarted call must still return.
@@ -244,13 +259,23 @@ static void handle_signal_send(int signum)
     errno = saved_errno;
 }
 
-// Installs `handler` for SIGUSR1 with SA_RESTART.
-static void install_nested_handler(void (*handler)(int))
+// Outlasts the timeout of the socket on which the main thread waits.
+static void handle_signal_slowly(int signum)
+{
+    (void)signum;
+    int saved_errno = errno;
+    sleep_ms(2 * SHORT_TIMEOUT_MS);
+    atomic_fetch_add(&signals, 1);
+    errno = saved_errno;
+}
+
+// Installs `handler` for SIGUSR1 with `flags`.
+static void install_handler_with(void (*handler)(int), int flags)
 {
     struct sigaction action;
     memset(&action, 0, sizeof(action));
     action.sa_handler = handler;
-    action.sa_flags = SA_RESTART;
+    action.sa_flags = flags;
     assert(sigemptyset(&action.sa_mask) == 0);
     assert(sigaction(SIGUSR1, &action, NULL) == 0);
 }
@@ -504,12 +529,16 @@ static void close_stream(struct stream *stream)
     assert(close(stream->listener) == 0);
 }
 
-// An interrupted accept() fails with EINTR, and the next accept() gets the next connection.
-static void test_accept_interrupted(void)
+// An interrupted accept() fails with EINTR, and the next accept() gets the next connection. So does
+// one whose listener has a receive timeout (`timed`), even with SA_RESTART, as on Linux.
+static void test_accept_interrupted(int timed)
 {
-    install_handler(0);
+    install_handler(timed ? SA_RESTART : 0);
     int port = 0;
     int listener = new_listener(4, &port);
+    if (timed) {
+        set_long_timeout(listener, SO_RCVTIMEO);
+    }
 
     struct interrupter interrupter;
     start_interrupter(&interrupter, 0);
@@ -551,10 +580,11 @@ static void test_accept_restarted(void)
     assert(close(listener) == 0);
 }
 
-// An interrupted connect() fails with EINTR, and its connection goes on in the background.
-static void test_connect_interrupted(void)
+// An interrupted connect() fails with EINTR, and its connection goes on in the background. So does
+// one whose socket has a send timeout (`timed`), even with SA_RESTART, as on Linux.
+static void test_connect_interrupted(int timed)
 {
-    install_handler(0);
+    install_handler(timed ? SA_RESTART : 0);
     int port = 0;
     int listener = new_listener(1, &port);
 
@@ -566,6 +596,9 @@ static void test_connect_interrupted(void)
     while (count < MAX_CONNECTIONS && interrupted < 0) {
         int client = socket(AF_INET, SOCK_STREAM, 0);
         assert(client >= 0);
+        if (timed) {
+            set_long_timeout(client, SO_SNDTIMEO);
+        }
         clients[count++] = client;
         struct interrupter interrupter;
         start_interrupter(&interrupter, 0);
@@ -596,12 +629,16 @@ static void test_connect_interrupted(void)
 
 // An interrupted send fails with EINTR if it sent nothing, and returns the count that it sent
 // otherwise, which a later send goes on from: the peer receives exactly the bytes that the sends
-// reported.
-static void test_send_interrupted(sender_t sender)
+// reported. So does one whose socket has a send timeout (`timed`), even with SA_RESTART, as on
+// Linux.
+static void test_send_interrupted(sender_t sender, int timed)
 {
-    install_handler(0);
+    install_handler(timed ? SA_RESTART : 0);
     struct stream stream;
     open_stream(&stream, sender, 0);
+    if (timed) {
+        set_long_timeout(stream.client, SO_SNDTIMEO);
+    }
     int error = 0;
     ssize_t count = send_until_signaled(&stream, &error);
     assert(signals == 1);
@@ -786,7 +823,7 @@ static void test_recv_waitall_bulk(void)
 // called networkd again, and returns the connection of the handler.
 static void test_accept_restarted_nested_rpc(void)
 {
-    install_nested_handler(handle_signal_connect);
+    install_handler_with(handle_signal_connect, SA_RESTART);
     nested_listener = new_listener(4, &nested_port);
     nested_client = -1;
 
@@ -806,7 +843,7 @@ static void test_accept_restarted_nested_rpc(void)
 // called networkd again, and returns that byte.
 static void test_recv_restarted_nested_rpc(void)
 {
-    install_nested_handler(handle_signal_send);
+    install_handler_with(handle_signal_send, SA_RESTART);
     int sockets[2];
     new_stream_pair(sockets);
     nested_peer = sockets[1];
@@ -826,25 +863,92 @@ static void test_recv_restarted_nested_rpc(void)
 }
 
 // A receive with a receive timeout longer than the watchdog fails with EINTR when a signal
-// interrupts it, before the timeout expires.
-static void test_recv_timeout_interrupted(void)
+// interrupts it, before the timeout expires, even if the handler was installed with SA_RESTART
+// (`restarted`), as on Linux, and the next receive gets the datagram that arrives afterwards.
+static void test_recv_timeout_interrupted(receiver_t receiver, int restarted)
 {
-    install_handler(0);
+    install_handler(restarted ? SA_RESTART : 0);
     int sockets[2];
     new_datagram_pair(sockets);
-    const struct timeval timeout = {.tv_sec = 2 * WATCHDOG_SECONDS, .tv_usec = 0};
-    assert(setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+    set_long_timeout(sockets[0], SO_RCVTIMEO);
 
     struct interrupter interrupter;
     start_interrupter(&interrupter, 0);
     char buffer[8] = {0};
     errno = 0;
-    ssize_t count = recv(sockets[0], buffer, sizeof(buffer), 0);
+    ssize_t count = receiver(sockets[0], buffer, sizeof(buffer), 0);
     int error = errno;
     stop_interrupter(&interrupter);
     assert(count == -1);
     assert(error == EINTR);
     assert(signals >= 1);
+    assert(send(sockets[1], "pong", 4, 0) == 4);
+    assert(receiver(sockets[0], buffer, sizeof(buffer), 0) == 4);
+    assert(memcmp(buffer, "pong", 4) == 0);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+}
+
+// A recv() and an accept() whose receive timeout expires while the handler of the signal that
+// interrupted them runs fail with EINTR, even with SA_RESTART (`restarted`), as on Linux, where the
+// signal ends their wait first.
+static void test_timeout_outlasted(int restarted)
+{
+    install_handler_with(handle_signal_slowly, restarted ? SA_RESTART : 0);
+    int sockets[2];
+    new_datagram_pair(sockets);
+    int port = 0;
+    int listener = new_listener(4, &port);
+    const struct timeval timeout = {.tv_sec = 0, .tv_usec = SHORT_TIMEOUT_MS * 1000};
+    for (int i = 0; i < 2; i++) {
+        int sockfd = (i == 0) ? sockets[0] : listener;
+        assert(setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0);
+        struct interrupter interrupter;
+        start_interrupter(&interrupter, 0);
+        char buffer[8];
+        errno = 0;
+        ssize_t result =
+            (i == 0) ? recv(sockfd, buffer, sizeof(buffer), 0) : accept(sockfd, NULL, NULL);
+        int error = errno;
+        stop_interrupter(&interrupter);
+        assert(result == -1);
+        assert(error == EINTR);
+        assert(signals == 1);
+    }
+    assert(close(listener) == 0);
+    assert(close(sockets[0]) == 0);
+    assert(close(sockets[1]) == 0);
+}
+
+// Requests the cancellation of the thread that runs the handler, which only records the request.
+static void handle_signal_cancel(int signum)
+{
+    (void)signum;
+    assert(pthread_cancel(pthread_self()) == 0);
+}
+
+// Receives on the socket at `arg`, until a cancellation request ends the receive.
+static void *recv_until_canceled(void *arg)
+{
+    char buffer[8];
+    (void)recv(*(int *)arg, buffer, sizeof(buffer), 0);
+    return (NULL);
+}
+
+// With SA_RESTART, a recv() whose handler requests the cancellation of its thread acts upon the
+// request instead of waiting again, as a cancellation point must.
+static void test_recv_canceled_by_handler(void)
+{
+    install_handler_with(handle_signal_cancel, SA_RESTART);
+    int sockets[2];
+    new_datagram_pair(sockets);
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, recv_until_canceled, &sockets[0]) == 0);
+    sleep_ms(SIGNAL_INTERVAL_MS);
+    assert(pthread_kill(thread, SIGUSR1) == 0);
+    void *status = NULL;
+    assert(pthread_join(thread, &status) == 0);
+    assert(status == PTHREAD_CANCELED);
     assert(close(sockets[0]) == 0);
     assert(close(sockets[1]) == 0);
 }
@@ -859,17 +963,23 @@ int main(void)
     assert(sigaction(SIGALRM, &watchdog, NULL) == 0);
 
     alarm(WATCHDOG_SECONDS);
-    test_accept_interrupted();
+    test_accept_interrupted(0);
+    alarm(WATCHDOG_SECONDS);
+    test_accept_interrupted(1);
     alarm(WATCHDOG_SECONDS);
     test_accept_restarted();
     alarm(WATCHDOG_SECONDS);
-    test_connect_interrupted();
+    test_connect_interrupted(0);
     alarm(WATCHDOG_SECONDS);
-    test_send_interrupted(send_with_send);
+    test_connect_interrupted(1);
     alarm(WATCHDOG_SECONDS);
-    test_send_interrupted(send_with_sendto);
+    test_send_interrupted(send_with_send, 0);
     alarm(WATCHDOG_SECONDS);
-    test_send_interrupted(send_with_sendmsg);
+    test_send_interrupted(send_with_sendto, 0);
+    alarm(WATCHDOG_SECONDS);
+    test_send_interrupted(send_with_sendmsg, 0);
+    alarm(WATCHDOG_SECONDS);
+    test_send_interrupted(send_with_send, 1);
     alarm(WATCHDOG_SECONDS);
     test_send_restarted();
     alarm(WATCHDOG_SECONDS);
@@ -891,7 +1001,19 @@ int main(void)
     alarm(WATCHDOG_SECONDS);
     test_recv_restarted_nested_rpc();
     alarm(WATCHDOG_SECONDS);
-    test_recv_timeout_interrupted();
+    test_recv_timeout_interrupted(recv_with_recv, 0);
+    alarm(WATCHDOG_SECONDS);
+    test_recv_timeout_interrupted(recv_with_recv, 1);
+    alarm(WATCHDOG_SECONDS);
+    test_recv_timeout_interrupted(recv_with_recvfrom, 1);
+    alarm(WATCHDOG_SECONDS);
+    test_recv_timeout_interrupted(recv_with_recvmsg, 1);
+    alarm(WATCHDOG_SECONDS);
+    test_timeout_outlasted(0);
+    alarm(WATCHDOG_SECONDS);
+    test_timeout_outlasted(1);
+    alarm(WATCHDOG_SECONDS);
+    test_recv_canceled_by_handler();
     alarm(0);
 
     // A response left in the mailbox of the caller makes fork() fail.

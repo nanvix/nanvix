@@ -48,7 +48,8 @@ use ::sysapi::ffi::c_int;
 /// On success, the number of bytes sent is returned. On error, an error is returned. A caught
 /// signal that interrupts the wait for room makes the call fail with `Interrupted` if it sent
 /// nothing, and return the number of bytes that it sent otherwise, unless the handler of the signal
-/// was installed with `SA_RESTART`, which resumes the wait. A datagram is sent whole or not at all.
+/// was installed with `SA_RESTART` and the socket has no send timeout, which resumes the wait. A
+/// datagram is sent whole or not at all.
 ///
 pub fn sendto(
     sockfd: c_int,
@@ -114,9 +115,11 @@ pub unsafe fn sendto_raw(
     // data chunk transfer, which carries the length of the datagram, and receive the response,
     // unless a caught signal cancels the call before it sent any byte.
     let mut request: Message = SendToSocketRequest::build(tid, sockfd, flags, &address);
+    let timed_out: &[ErrorCode] = super::cancel::send_timed_out(flags);
     // SAFETY: the caller guarantees that `buffer` is valid for reads of `len` bytes.
-    let response: Message =
-        unsafe { super::cancel::call_with_raw_payload(tid, sockfd, &mut request, buffer, len) }?;
+    let response: Message = unsafe {
+        super::cancel::call_with_raw_payload(tid, sockfd, &mut request, buffer, len, timed_out)
+    }?;
 
     // Check whether system call succeeded or not.
     if response.status != 0 {

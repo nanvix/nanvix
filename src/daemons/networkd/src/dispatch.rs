@@ -207,6 +207,46 @@ pub fn is_handled_in_order(kind: &SystemCallMessageKind) -> bool {
 ///
 /// # Description
 ///
+/// Returns the timeout of its socket that bounds the cancellable call that a networking system call
+/// message starts, if any, which the call captures once, when it is admitted (see the `calls`
+/// module): the receive timeout for an `accept()` and the first wait of a receive, the send timeout
+/// for a `connect()` and a send, and what the receive may still wait for its later waits.
+///
+pub fn call_timeout(
+    endpoints: &EndpointTable,
+    syscall_msg: &SystemCallMessage,
+) -> Option<Duration> {
+    let (sockfd, timeout): (i32, Timeout) = match syscall_msg.kind() {
+        SystemCallMessageKind::AcceptSocketRequest => {
+            (AcceptSocketRequest::from_bytes(syscall_msg.payload).sockfd, Timeout::Receive)
+        },
+        SystemCallMessageKind::ConnectSocketRequest => {
+            (ConnectSocketRequest::from_bytes(syscall_msg.payload).sockfd, Timeout::Send)
+        },
+        SystemCallMessageKind::SendSocketRequest => {
+            (SendSocketRequest::from_bytes(syscall_msg.payload).sockfd, Timeout::Send)
+        },
+        SystemCallMessageKind::SendToSocketRequest => {
+            (SendToSocketRequest::from_bytes(syscall_msg.payload).sockfd, Timeout::Send)
+        },
+        SystemCallMessageKind::PollSocketRequest => {
+            let request: PollSocketRequest = PollSocketRequest::from_bytes(syscall_msg.payload);
+            match request.budget() {
+                WaitBudget::Initial => (request.sockfd(), Timeout::Receive),
+                WaitBudget::Left(left) => return left,
+            }
+        },
+        _ => return None,
+    };
+    endpoints
+        .update(to_host_fd(sockfd), |info| sockopt::recorded_timeout(*info, timeout))
+        .ok()
+        .flatten()
+}
+
+///
+/// # Description
+///
 /// Dispatches a networking system call message to the appropriate handler.
 ///
 /// # Parameters
@@ -246,7 +286,8 @@ pub fn dispatch_message(
     match syscall_msg.kind() {
         SystemCallMessageKind::AcceptSocketRequest => {
             let request: AcceptSocketRequest = AcceptSocketRequest::from_bytes(syscall_msg.payload);
-            let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()));
+            let timeout = || call_timeout(endpoints, &syscall_msg);
+            let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()), timeout);
             do_accept(backend, endpoints, &call, tid, request)
         },
         SystemCallMessageKind::BindSocketRequest => {
@@ -260,7 +301,8 @@ pub fn dispatch_message(
         SystemCallMessageKind::ConnectSocketRequest => {
             let request: ConnectSocketRequest =
                 ConnectSocketRequest::from_bytes(syscall_msg.payload);
-            let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()));
+            let timeout = || call_timeout(endpoints, &syscall_msg);
+            let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()), timeout);
             do_connect(backend, filter, ingress, endpoints, destinations, &call, tid, request)
         },
         SystemCallMessageKind::CreateSocketPairRequest => {
@@ -294,16 +336,19 @@ pub fn dispatch_message(
         },
         SystemCallMessageKind::PollSocketRequest => {
             let request: PollSocketRequest = PollSocketRequest::from_bytes(syscall_msg.payload);
-            let call: Option<Call> = request
-                .waits()
-                .then(|| calls.claim(CallKey::new(source, syscall_msg.request_id())));
+            let call: Option<Call> = request.waits().then(|| {
+                let timeout = || call_timeout(endpoints, &syscall_msg);
+                calls.claim(CallKey::new(source, syscall_msg.request_id()), timeout)
+            });
             do_poll(backend, endpoints, call.as_ref(), tid, request)
         },
         SystemCallMessageKind::SocketCancelRequest => {
             let target: RequestIdentifier = SocketCancel::target(&syscall_msg.payload);
-            let cancelled: bool = calls.cancel(CallKey::new(source, target));
+            let if_timed: bool = SocketCancel::if_timed(&syscall_msg.payload);
+            let cancelled: bool = calls.cancel_with(CallKey::new(source, target), if_timed);
             trace!(
-                "networkd::cancel(): tid={tid:?}, sockfd={}, request_id={}, cancelled={cancelled}",
+                "networkd::cancel(): tid={tid:?}, sockfd={}, request_id={}, if_timed={if_timed}, \
+                 cancelled={cancelled}",
                 SocketCancel::sockfd(&syscall_msg.payload),
                 target.raw()
             );
@@ -346,7 +391,8 @@ pub fn dispatch_send(
 ) -> Option<Message> {
     let tid: ThreadIdentifier = source.tid;
     let request: SendSocketRequest = SendSocketRequest::from_bytes(syscall_msg.payload);
-    let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()));
+    let timeout = || call_timeout(endpoints, &syscall_msg);
+    let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()), timeout);
     do_send(backend, endpoints, &call, tid, request, data)
 }
 
@@ -387,7 +433,8 @@ pub fn dispatch_sendto(
 ) -> Option<Message> {
     let tid: ThreadIdentifier = source.tid;
     let request: SendToSocketRequest = SendToSocketRequest::from_bytes(syscall_msg.payload);
-    let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()));
+    let timeout = || call_timeout(endpoints, &syscall_msg);
+    let call: Call = calls.claim(CallKey::new(source, syscall_msg.request_id()), timeout);
     do_sendto(backend, filter, ingress, endpoints, destinations, &call, tid, request, data)
 }
 
@@ -635,13 +682,11 @@ fn do_poll(
         Ok(endpoint) => {
             // A poll that waits is the wait of a receive of the guest, which does not wait
             // otherwise. The receive timeout bounds all the waits of a receive together: the first
-            // one reads it, and the others wait only for what the earlier ones left of it.
-            let timeout: Option<Duration> = match request.budget() {
-                WaitBudget::Initial => sockopt::recorded_timeout(&endpoint, Timeout::Receive),
-                WaitBudget::Left(left) => left,
-            };
-            let wait: Option<&Cancellation> = call.map(|_| {
-                endpoint.cancellation().set_timeout(timeout);
+            // one captures it, and the others wait only for what the earlier ones left of it (see
+            // `call_timeout()`).
+            let timeout: Option<Duration> = call.and_then(Call::timeout);
+            let wait: Option<&Cancellation> = call.map(|call| {
+                call.time_out();
                 endpoint.cancellation()
             });
             let start: Instant = Instant::now();
@@ -812,7 +857,7 @@ fn do_connect(
     let local = || backend.getsockname(endpoint.fd()).ok();
     let previous: Option<Option<Peer>> =
         filtered.then(|| destinations.connect(endpoint.fd(), &address, local));
-    sockopt::time_out(&endpoint, Timeout::Send);
+    call.time_out();
     let connected: Result<(), NetError> =
         backend.connect(endpoint.fd(), &address, Some(endpoint.cancellation()));
     if let (Some(previous), Err(_)) = (previous, &connected) {
@@ -906,7 +951,7 @@ fn do_accept(
             Ok(endpoint) => endpoint,
             Err(code) => return answer(call, build_error(tid, code)),
         };
-    sockopt::time_out(&endpoint, Timeout::Receive);
+    call.time_out();
     let accepted: Result<(i32, SocketAddress), NetError> =
         endpoint.complete_accept(backend.accept(endpoint.fd(), Some(endpoint.cancellation())));
     if !call.finish() {
@@ -1031,7 +1076,7 @@ fn do_send(
         };
     // A cancellation that comes after the first bytes stops the send, which then returns their
     // count, and is answered (see the `calls` module).
-    sockopt::time_out(&endpoint, Timeout::Send);
+    call.time_out();
     let sent: Result<isize, NetError> =
         backend.send(endpoint.fd(), data, count, request.flags, Some(endpoint.cancellation()));
     let response: Message = match endpoint.complete(sent) {
@@ -1079,7 +1124,7 @@ fn do_sendto(
     let pending: Option<Peer> = receives_replies_only(ingress, endpoint.info())
         .then(|| destinations.send(endpoint.fd(), &address, local))
         .flatten();
-    sockopt::time_out(&endpoint, Timeout::Send);
+    call.time_out();
     let sent: Result<isize, NetError> = backend.sendto(
         endpoint.fd(),
         data,
