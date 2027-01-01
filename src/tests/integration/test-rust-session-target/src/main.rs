@@ -15,6 +15,9 @@
 //!   held once it closed its own descriptor, writes [`ORPHAN_CHILD`] and the child on a line, and
 //!   exits with 0, so that the child joins the supervisor.
 //! - `lock [child]`: checks `child` and takes the same lock, and exits with 0.
+//! - `group`: ignores `SIGTERM`, forks a child that writes [`GROUP_READY`] once it takes the signal
+//!   and waits until a signal terminates it, and exits with 0 once the child died of a signal, so
+//!   that only a `SIGTERM` to its process group ends it.
 
 #![no_std]
 #![no_main]
@@ -37,6 +40,10 @@ use ::core::{
     sync::atomic::Ordering,
     time::Duration,
 };
+use ::proc::{
+    WaitOutcome,
+    WaitTarget,
+};
 use ::sys::{
     error::{
         Error,
@@ -52,9 +59,11 @@ use ::sysapi::{
     fcntl::file_access_mode::O_RDONLY,
     ffi::c_int,
     signal::{
+        SIG_DFL,
         SIG_IGN,
         SIGRTMAX,
         SIGRTMIN,
+        SIGTERM,
     },
     sys_file::{
         LOCK_EX,
@@ -81,6 +90,9 @@ const WAIT_READY: &str = "session-target: wait ready";
 
 /// Start of the line that the `orphan` mode writes to the console, before the child that it forked.
 const ORPHAN_CHILD: &str = "session-target: orphan child";
+
+/// Line that the child of the `group` mode writes to the console once `SIGTERM` would end it.
+const GROUP_READY: &str = "session-target: group ready\n";
 
 #[unsafe(no_mangle)]
 pub fn main() -> Result<(), Error> {
@@ -126,6 +138,25 @@ pub fn main() -> Result<(), Error> {
             reaped(child)?;
             lock()?;
             exit(0)
+        },
+        (Some("group"), None) => {
+            // The child shares the process group, to which a `CANCEL` sends its signal.
+            set_action(SIGTERM, SIG_IGN)?;
+            match do_fork() {
+                Ok(0) => {
+                    set_action(SIGTERM, SIG_DFL)?;
+                    write(STDOUT_FILENO, GROUP_READY.as_bytes())?;
+                    wait_forever()
+                },
+                Ok(child) => {
+                    let signaled: i32 = ErrorCode::Interrupted.get();
+                    match ::proc::wait(WaitTarget::Pid(ProcessIdentifier::from(child)), 0) {
+                        Ok(WaitOutcome::Reaped { status, .. }) if status == signaled => exit(0),
+                        _ => exit(FAILED),
+                    }
+                },
+                Err(_) => exit(FAILED),
+            }
         },
         _ => exit(FAILED),
     }
