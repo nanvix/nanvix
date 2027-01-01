@@ -82,7 +82,7 @@ pub fn fstatvfs(fd: i32) -> Result<FileSystemStatistics, Error> {
     ::syslog::trace!("fstatvfs(): fd={:?}", fd);
 
     // As for `fstat()`, vfsd answers for every descriptor of its table from the slot that it owns.
-    let fd: i32 = crate::fdtable::resolve_stat(fd, "fstatvfs")?;
+    let fd: i32 = crate::fdtable::resolve_slot(fd, "fstatvfs")?;
     let tid: ThreadIdentifier = ::sys::kcall::pm::__kcall_gettid()?;
     let mut request: Message =
         FileSystemStatRequest::build(tid, fd, crate::VFS_DESTINATION, crate::VFS_MESSAGE_TYPE);

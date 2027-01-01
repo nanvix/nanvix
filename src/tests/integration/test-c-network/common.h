@@ -79,4 +79,8 @@ extern void test_socket_stdio_alias(struct in_addr sin_addr);
 // Tests getsockopt() and setsockopt().
 extern void test_socket_options(struct in_addr sin_addr);
 
+// Tests the descriptors of sockets: their duplication and descriptor flags, read(), write(), and
+// lseek() on them, and asynchronous I/O on them.
+extern void test_socket_descriptors(struct in_addr sin_addr);
+
 #endif

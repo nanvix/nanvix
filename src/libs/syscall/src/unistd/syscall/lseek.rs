@@ -53,7 +53,12 @@ pub fn lseek(fd: RawFileDescriptor, offset: off_t, whence: c_int) -> Result<off_
                 );
                 return Err(Error::new(ErrorCode::IllegalSeek, "illegal seek on stdio"));
             },
-            // Sockets and unroutable descriptors are not seekable here.
+            // So is seeking a socket.
+            Some(res) if res.route == Route::Socket => {
+                ::syslog::warn!("lseek(): illegal seek on a socket (fd={fd:?})");
+                return Err(Error::new(ErrorCode::IllegalSeek, "illegal seek on a socket"));
+            },
+            // Unroutable descriptors are not open.
             _ => {
                 ::syslog::warn!("lseek(): bad file descriptor fd={fd}");
                 return Err(Error::new(ErrorCode::BadFile, "lseek: fd is not a VFS fd"));

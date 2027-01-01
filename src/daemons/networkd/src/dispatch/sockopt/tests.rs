@@ -438,7 +438,7 @@ fn recv(daemon: &NetworkDaemon, sockfd: i32, count: u32, flags: i32) -> Result<V
 /// Sends `data` on the socket `sockfd` through `daemon`, and returns how many bytes it sent.
 fn send(daemon: &NetworkDaemon, sockfd: i32, data: &[u8]) -> Result<usize, ErrorCode> {
     let count: u32 = u32::try_from(data.len()).expect("the data should fit a request");
-    let request: Message = SendSocketRequest::build(tid(), sockfd, count, 0);
+    let request: Message = SendSocketRequest::build(tid(), sockfd, count, count, 0);
     let syscall_msg: SystemCallMessage = SystemCallMessage::try_from_bytes(request.payload)
         .expect("the request should carry a system call message");
     let response: Message = daemon

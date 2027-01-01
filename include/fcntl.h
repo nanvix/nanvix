@@ -71,6 +71,8 @@ extern "C" {
 #define F_GETLK 5
 #define F_SETLK 6
 #define F_SETLKW 7
+#define F_DUPFD_CLOEXEC 14
+#define F_DUPFD_CLOFORK 15
 
 /* File-descriptor flags (F_GETFD/F_SETFD). */
 #define FD_CLOEXEC 1

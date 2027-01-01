@@ -24,7 +24,7 @@ use ::sysapi::{
 /// aliases `fd`'s open file description, sharing its offset and status flags while starting with
 /// close-on-exec cleared. Routing it through `fcntl` reuses the descriptor-table resolution and
 /// cache-refresh logic, so the duplication is performed authoritatively by vfsd's flat slot table
-/// and works uniformly for console, file, pipe, and host-backed descriptors.
+/// and works uniformly for console, file, pipe, host-backed, and socket descriptors.
 pub fn dup(fd: c_int) -> Result<c_int, Error> {
     ::syslog::trace!("dup(): fd={:?}", fd);
     // `F_DUPFD` fails with `EINVAL` from a minimum at or above the soft limit on open files, which

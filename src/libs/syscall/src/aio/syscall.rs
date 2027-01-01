@@ -24,9 +24,8 @@
 //! shared mappings of files hold: the request may reach the file that takes its place, which the C
 //! library then closes. The C library closes a duplicate without giving up the record locks of the
 //! process on its file, as the program closes no descriptor of the file. A request whose descriptor
-//! was not open when it was queued fails with `EBADF`. A request on a socket, which `fcntl()` does
-//! not duplicate, or on a console descriptor while no guest vfsd runs, whose number no `open()`
-//! reuses, uses its descriptor.
+//! was not open when it was queued fails with `EBADF`. A request on a console descriptor while no
+//! guest vfsd runs, whose number no `open()` reuses, uses its descriptor.
 //!
 //! A request that finds no worker running starts one, and the worker exits once it emptied the
 //! queue, so that a process keeps no thread for asynchronous I/O while it has no request in
@@ -88,7 +87,6 @@
 //==================================================================================================
 
 use crate::{
-    fdtable::Route,
     rpc::SignalMaskGuard,
     time::timer_thread::{
         self,
@@ -1422,17 +1420,14 @@ fn hold_all(batch: &mut [Request]) -> Result<(), Error> {
 /// Returns the descriptor that the worker runs a request on the descriptor `fd` through: a duplicate
 /// of `fd`, close-on-fork, from [`HELD_MIN_FD`] up if a descriptor is free there below the soft
 /// limit on open files, and else from the lowest one above the standard streams, or `fd` itself if
-/// it is a socket, or a console descriptor while no guest vfsd runs, or none if it is not open. It
-/// fails with [`ErrorCode::TryAgain`] if no descriptor is free for the duplicate, or if `fd` cannot
-/// be resolved or duplicated otherwise.
+/// it is a console descriptor while no guest vfsd runs, or none if it is not open. It fails with
+/// [`ErrorCode::TryAgain`] if no descriptor is free for the duplicate, or if `fd` cannot be resolved
+/// or duplicated otherwise.
 fn hold(fd: c_int) -> Result<Handle, Error> {
     let duplicated: Result<c_int, Error> = match crate::fdtable::resolve_for_poll(fd) {
         Ok(None) => return Ok(Handle::Closed),
-        // TODO (#3903): hold the descriptors of sockets too, once `fcntl()` duplicates them.
         // No `open()` reuses the number of a console descriptor while no guest vfsd runs.
-        Ok(Some((resolution, via_vfsd))) if (resolution.route == Route::Socket) || !via_vfsd => {
-            return Ok(Handle::Descriptor);
-        },
+        Ok(Some((_resolution, false))) => return Ok(Handle::Descriptor),
         // TODO (#3910): hold internal descriptors, which programs cannot target.
         Ok(Some(_)) => match crate::fcntl::fcntl(fd, F_DUPFD_CLOFORK, Some(HELD_MIN_FD)) {
             // No descriptor is free from the usual minimum (`EMFILE`), or the soft limit on open

@@ -14,7 +14,11 @@ use crate::{
     SystemCallMessage,
     SystemCallMessageKind,
 };
-use ::core::cmp;
+use ::alloc::vec::Vec;
+use ::core::{
+    cmp,
+    ptr,
+};
 use ::sys::{
     error::{
         Error,
@@ -29,7 +33,10 @@ use ::sys::{
         ThreadIdentifier,
     },
 };
-use ::sysapi::ffi::c_int;
+use ::sysapi::{
+    ffi::c_int,
+    sys_uio::iovec,
+};
 
 //==================================================================================================
 // Standalone Functions
@@ -89,6 +96,66 @@ pub unsafe fn recv_raw(
         })
     };
     received.map(|(count, ())| count)
+}
+
+///
+/// # Description
+///
+/// Receives a single message from a connected socket into the buffers of `vector`, in order, as
+/// [`recv_raw()`] receives one into a single buffer with no flags: `readv()` receives through it. A
+/// message received into several buffers is received into a new buffer first, of at most the bytes
+/// that a single receive with no flags returns, a scatter/gather pull, and then copied into them.
+/// An empty vector receives nothing, as an empty read does.
+///
+/// # Parameters
+///
+/// - `sockfd`: File descriptor of the socket.
+/// - `vector`: Buffers that store the received message, in order.
+///
+/// # Returns
+///
+/// On success, the number of bytes received is returned. On error, an error is returned.
+///
+/// # Safety
+///
+/// The buffers of `vector` must be valid for writes of their lengths until the call returns.
+///
+pub unsafe fn recv_vector_raw(sockfd: i32, vector: &[iovec]) -> Result<usize, Error> {
+    let len: usize = vector
+        .iter()
+        .fold(0, |len: usize, buffer: &iovec| len.saturating_add(buffer.iov_len));
+    if len == 0 {
+        return Ok(0);
+    }
+    if let [buffer] = vector {
+        // SAFETY: the caller guarantees that the buffer is valid for writes of its length.
+        return unsafe { recv_raw(sockfd, buffer.iov_base, buffer.iov_len, 0) };
+    }
+
+    let capacity: usize = cmp::min(len, ReceiveSocketResponse::MAX_DATA_SIZE);
+    let mut staging: Vec<u8> = Vec::with_capacity(capacity);
+    // SAFETY: `staging` is valid for writes of `capacity` bytes.
+    let received: usize = unsafe { recv_raw(sockfd, staging.as_mut_ptr(), capacity, 0) }?;
+    // SAFETY: the receive initialized the first `received` bytes of `staging`, at most `capacity`.
+    unsafe { staging.set_len(cmp::min(received, capacity)) };
+
+    // Scatter the received bytes across the buffers, in order. They may be uninitialized, so the
+    // bytes are copied through raw pointers rather than into slices over them.
+    let mut offset: usize = 0;
+    for buffer in vector {
+        let Some(rest) = staging.get(offset..) else {
+            break;
+        };
+        let chunk: usize = cmp::min(buffer.iov_len, rest.len());
+        if chunk == 0 {
+            continue;
+        }
+        // SAFETY: the caller guarantees that the buffer is valid for writes of its length, which is
+        // at least `chunk` bytes, and `rest` holds at least `chunk` bytes.
+        unsafe { ptr::copy_nonoverlapping(rest.as_ptr(), buffer.iov_base, chunk) };
+        offset += chunk;
+    }
+    Ok(staging.len())
 }
 
 /// Receives once on the networkd socket `sockfd` into the `recv_len` bytes at `buffer`, with
