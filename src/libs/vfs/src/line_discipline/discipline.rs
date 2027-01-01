@@ -42,8 +42,10 @@
 //!
 //! When `ECHO` is set, ordinary input is echoed verbatim, an erased byte is echoed as a
 //! backspace-space-backspace sequence, and a committed line is echoed as a carriage-return/newline
-//! pair so the host cursor advances correctly while the host terminal is in raw mode. `VEOF` is
-//! never echoed. When `ECHO` is cleared, no bytes are echoed.
+//! pair so the host cursor advances correctly while the host terminal is in raw mode. A caller that
+//! processes the echo as output, as a pseudo-terminal does, gets a bare newline instead (see
+//! [`LineDiscipline::set_unprocessed_echo`]). `VEOF` is never echoed. When `ECHO` is cleared, no
+//! bytes are echoed.
 //!
 //! ## Limitations
 //!
@@ -59,7 +61,11 @@
 //! - **Input translation.** Among the input-mode flags only `ICRNL` is honored; `IGNCR`, `INLCR`,
 //!   and `ISTRIP` are not.
 //! - **Output processing.** Output post-processing (`OPOST`/`ONLCR`) is not modeled here; the echo
-//!   path emits a `CR`-`LF` pair directly, and the console write path is handled separately.
+//!   path emits a `CR`-`LF` pair directly, unless the echo is unprocessed, and the console write
+//!   path is handled separately.
+//! - **Input queue bound.** [`LineDiscipline::push_input`] queues every byte it is given. A caller
+//!   that must bound the queue, as a pseudo-terminal does, feeds its input with
+//!   [`LineDiscipline::push_input_bounded`] instead.
 
 //==================================================================================================
 // Imports
@@ -118,6 +124,8 @@ pub struct LineDiscipline {
     pending: Vec<u8>,
     /// Committed, readable segments in FIFO order.
     ready: VecDeque<Segment>,
+    /// Number of units that `ready` holds: one for each byte and one for each end-of-file marker.
+    ready_len: usize,
     /// Whether the trailing `ready` segment is an open raw-mode run that new raw bytes may extend.
     ///
     /// Raw bytes coalesce only onto another raw run, never onto a committed canonical line or an
@@ -132,6 +140,9 @@ pub struct LineDiscipline {
     signals: Vec<TerminalSignal>,
     /// Whether the underlying host input stream has closed permanently.
     input_closed: bool,
+    /// Whether the echo is left for the caller to process (see
+    /// [`LineDiscipline::set_unprocessed_echo`]).
+    unprocessed_echo: bool,
 }
 
 impl Default for LineDiscipline {
@@ -141,14 +152,26 @@ impl Default for LineDiscipline {
             winsize: Winsize::console_default(),
             pending: Vec::new(),
             ready: VecDeque::new(),
+            ready_len: 0,
             raw_run_open: false,
             signals: Vec::new(),
             input_closed: false,
+            unprocessed_echo: false,
         }
     }
 }
 
 impl LineDiscipline {
+    /// Leaves the echo for the caller to process (`true`), or processes it for the raw host
+    /// terminal of the console (`false`, the default).
+    ///
+    /// Processed echo ends a committed line with a carriage-return/newline pair. Unprocessed echo
+    /// ends it with a bare newline, for a caller that applies its output processing (`OPOST` and
+    /// `ONLCR`) to the echo as to any output, as a pseudo-terminal does.
+    pub fn set_unprocessed_echo(&mut self, unprocessed: bool) {
+        self.unprocessed_echo = unprocessed;
+    }
+
     /// Replaces the terminal attributes and applies line-discipline state transitions.
     pub fn set_termios(&mut self, termios: Termios) {
         let was_canonical: bool = self.canonical();
@@ -223,6 +246,28 @@ impl LineDiscipline {
     /// available to [`LineDiscipline::read`]. Terminal-generated signals recognized while `ISIG` is
     /// set are queued for [`LineDiscipline::take_signals`] rather than acted upon here.
     pub fn push_input(&mut self, input: &[u8]) -> Vec<u8> {
+        let (_, echo): (usize, Vec<u8>) = self.push_input_bounded(input, usize::MAX);
+        echo
+    }
+
+    /// Returns the number of units that the input queue holds: the bytes of the pending line, the
+    /// committed bytes, and one for each queued end-of-file.
+    pub fn queued(&self) -> usize {
+        self.pending.len().saturating_add(self.ready_len)
+    }
+
+    /// Feeds raw input bytes through the discipline while its input queue has room, as
+    /// [`LineDiscipline::push_input`] does, and returns the number of bytes consumed and the bytes
+    /// to echo.
+    ///
+    /// A byte that grows the input queue (see [`LineDiscipline::queued`]) is consumed only while
+    /// the queue holds fewer than `capacity` units. The first byte that does not fit, and the bytes
+    /// after it, are left unconsumed, for the caller to feed again once a reader drained the queue.
+    /// In canonical mode an ordinary byte that would make the pending line `capacity` bytes long is
+    /// consumed but discarded instead, as Linux discards the input of a full line, so that the line
+    /// can always be terminated and read; it is still echoed. Line editing and signal characters
+    /// never grow the queue.
+    pub fn push_input_bounded(&mut self, input: &[u8], capacity: usize) -> (usize, Vec<u8>) {
         let mut echo: Vec<u8> = Vec::new();
         let canonical: bool = self.canonical();
         let echo_on: bool = self.echo_enabled();
@@ -235,8 +280,10 @@ impl LineDiscipline {
         let intr: Option<u8> = self.control_char(termios::VINTR);
         let quit: Option<u8> = self.control_char(termios::VQUIT);
         let susp: Option<u8> = self.control_char(termios::VSUSP);
+        // A full line keeps room for its terminator in an otherwise empty queue.
+        let line_limit: usize = capacity.saturating_sub(1);
 
-        for &raw in input {
+        for (consumed, &raw) in input.iter().enumerate() {
             // Input translation: map carriage return to newline when ICRNL is set. The host
             // terminal is in raw mode, so Enter arrives as a carriage return.
             let byte: u8 = if map_cr_to_nl && raw == b'\r' {
@@ -272,6 +319,9 @@ impl LineDiscipline {
 
             if !canonical {
                 // Raw mode: the byte becomes readable immediately and is echoed verbatim.
+                if self.queued() >= capacity {
+                    return (consumed, echo);
+                }
                 self.push_raw_byte(byte);
                 if echo_on {
                     echo.push(byte);
@@ -281,10 +331,18 @@ impl LineDiscipline {
 
             // Canonical mode: assemble and edit the pending line.
             if byte == b'\n' {
+                if self.queued() >= capacity {
+                    return (consumed, echo);
+                }
                 self.pending.push(b'\n');
                 self.commit_pending_line();
                 if echo_on {
-                    echo.extend_from_slice(b"\r\n");
+                    let newline: &[u8] = if self.unprocessed_echo {
+                        b"\n"
+                    } else {
+                        b"\r\n"
+                    };
+                    echo.extend_from_slice(newline);
                 }
             } else if Some(byte) == erase {
                 if self.pending.pop().is_some() && echo_on {
@@ -302,11 +360,23 @@ impl LineDiscipline {
                 // VEOF delivers the pending bytes immediately without a newline; on an empty line it
                 // is an end-of-file. It is never echoed.
                 if self.pending.is_empty() {
+                    if self.queued() >= capacity {
+                        return (consumed, echo);
+                    }
                     self.ready.push_back(Segment::Eof);
+                    self.ready_len += 1;
                     self.raw_run_open = false;
                 } else {
                     self.commit_pending_line();
                 }
+            } else if self.pending.len() >= line_limit {
+                // The line is full: the byte is dropped, so that a terminator still fits, but it is
+                // echoed, as Linux echoes the input that it drops.
+                if echo_on {
+                    echo.push(byte);
+                }
+            } else if self.queued() >= capacity {
+                return (consumed, echo);
             } else {
                 self.pending.push(byte);
                 if echo_on {
@@ -315,7 +385,7 @@ impl LineDiscipline {
             }
         }
 
-        echo
+        (input.len(), echo)
     }
 
     /// Signals end-of-input from the raw console stream.
@@ -344,6 +414,7 @@ impl LineDiscipline {
     fn flush_input(&mut self) {
         self.pending.clear();
         self.ready.clear();
+        self.ready_len = 0;
         self.raw_run_open = false;
     }
 
@@ -418,6 +489,7 @@ impl LineDiscipline {
                 // An end-of-file marker: consume it and report EOF.
                 Some(Segment::Eof) => {
                     self.ready.pop_front();
+                    self.ready_len = self.ready_len.saturating_sub(1);
                     return ConsoleReadOutcome::Eof;
                 },
                 Some(Segment::Data(data)) => {
@@ -437,15 +509,42 @@ impl LineDiscipline {
                     if data.is_empty() {
                         self.ready.pop_front();
                     }
+                    self.ready_len = self.ready_len.saturating_sub(n);
                     return ConsoleReadOutcome::Read(n);
                 },
             }
         }
     }
 
+    /// Discards the first `count` bytes that [`LineDiscipline::peek`] reported, or the end-of-file
+    /// marker that it reported if `count` is zero, and returns the number of bytes discarded.
+    ///
+    /// Together with [`LineDiscipline::peek`], this reads in two steps, so that a reader whose
+    /// delivery fails leaves the input queued.
+    pub fn consume(&mut self, count: usize) -> usize {
+        match self.ready.front_mut() {
+            Some(Segment::Eof) if count == 0 => {
+                self.ready.pop_front();
+                self.ready_len = self.ready_len.saturating_sub(1);
+                0
+            },
+            Some(Segment::Data(data)) => {
+                let n: usize = count.min(data.len());
+                drop(data.drain(..n));
+                if data.is_empty() {
+                    self.ready.pop_front();
+                }
+                self.ready_len = self.ready_len.saturating_sub(n);
+                n
+            },
+            Some(Segment::Eof) | None => 0,
+        }
+    }
+
     /// Commits the pending line to the cooked queue as a single readable segment.
     fn commit_pending_line(&mut self) {
         let line: VecDeque<u8> = ::core::mem::take(&mut self.pending).into();
+        self.ready_len += line.len();
         self.ready.push_back(Segment::Data(line));
         // A canonical line is a closed unit: a following raw byte must start its own segment rather
         // than extend this line, or a canonical read could later cross the line boundary.
@@ -460,6 +559,7 @@ impl LineDiscipline {
     /// self-contained segment, so a canonical read never crosses a line boundary even when `ICANON`
     /// is cleared and later restored while that line is still queued unread.
     fn push_raw_byte(&mut self, byte: u8) {
+        self.ready_len += 1;
         if self.raw_run_open {
             if let Some(Segment::Data(data)) = self.ready.back_mut() {
                 data.push_back(byte);

@@ -394,3 +394,70 @@ fn signal_char_not_echoed_without_echo() {
     assert!(echo.is_empty(), "no echo is produced when ECHO is cleared");
     assert_eq!(ld.take_signals(), ::alloc::vec![TerminalSignal::Interrupt]);
 }
+
+/// Tests that bounded input stops at the first byte that does not fit, leaving it for a later feed
+/// once a read drained the queue.
+#[test]
+fn bounded_input_stops_when_full() {
+    let mut ld: LineDiscipline = LineDiscipline::default();
+    clear_lflag(&mut ld, ICANON | ECHO);
+    assert_eq!(ld.push_input_bounded(b"abcdef", 4), (4, Vec::new()));
+    assert_eq!(ld.queued(), 4);
+    assert_eq!(read_bytes(&mut ld, 2), b"ab");
+    assert_eq!(ld.push_input_bounded(b"ef", 4), (2, Vec::new()));
+    assert_eq!(read_bytes(&mut ld, 8), b"cdef");
+    assert_eq!(ld.queued(), 0);
+}
+
+/// Tests that a full canonical line drops the bytes that would make it longer, keeping room for its
+/// terminator, while line editing still applies, and that a full queue holds back the next line.
+#[test]
+fn bounded_canonical_line_keeps_room_for_its_terminator() {
+    let mut ld: LineDiscipline = LineDiscipline::default();
+    clear_lflag(&mut ld, ECHO);
+    assert_eq!(ld.push_input_bounded(b"abcdef", 4).0, 6, "the excess bytes are consumed");
+    assert_eq!(ld.queued(), 3);
+    assert_eq!(ld.push_input_bounded(b"\x7fx\n", 4).0, 3);
+    assert_eq!(ld.push_input_bounded(b"y", 4).0, 0, "the committed line fills the queue");
+    assert_eq!(read_bytes(&mut ld, 8), b"abx\n");
+    assert_eq!(ld.push_input_bounded(b"y", 4).0, 1);
+}
+
+/// Tests that the bytes that a full canonical line drops are still echoed, as Linux echoes them.
+#[test]
+fn bounded_canonical_line_echoes_dropped_bytes() {
+    let mut ld: LineDiscipline = LineDiscipline::default();
+    assert_eq!(ld.push_input_bounded(b"abcdef\n", 4), (7, b"abcdef\r\n".to_vec()));
+    assert_eq!(read_bytes(&mut ld, 8), b"abc\n");
+}
+
+/// Tests that `consume` removes the bytes that `peek` reported, and the end-of-file that it
+/// reported only when asked for zero bytes.
+#[test]
+fn consume_completes_a_peek() {
+    let mut ld: LineDiscipline = LineDiscipline::default();
+    clear_lflag(&mut ld, ECHO);
+    ld.push_input(b"line\n\x04");
+    let mut buf: [u8; 3] = [0; 3];
+    assert_eq!(ld.peek(&mut buf), ConsoleReadOutcome::Read(3));
+    assert_eq!(ld.consume(3), 3);
+    assert_eq!(read_bytes(&mut ld, 8), b"e\n");
+    assert_eq!(ld.peek(&mut buf), ConsoleReadOutcome::Eof);
+    assert_eq!(ld.consume(1), 0, "a byte count leaves the end-of-file queued");
+    assert_eq!(ld.queued(), 1);
+    assert_eq!(ld.consume(0), 0);
+    assert_eq!(ld.peek(&mut buf), ConsoleReadOutcome::WouldBlock);
+    assert_eq!(ld.queued(), 0);
+}
+
+/// Tests that the echo of a committed line ends with a carriage-return/newline pair by default, and
+/// with a bare newline once the echo is unprocessed.
+#[test]
+fn unprocessed_echo_ends_lines_with_a_bare_newline() {
+    let mut ld: LineDiscipline = LineDiscipline::default();
+    assert_eq!(ld.push_input(b"a\n"), b"a\r\n");
+    ld.set_unprocessed_echo(true);
+    assert_eq!(ld.push_input(b"b\n"), b"b\n");
+    assert_eq!(read_bytes(&mut ld, 8), b"a\n");
+    assert_eq!(read_bytes(&mut ld, 8), b"b\n");
+}
