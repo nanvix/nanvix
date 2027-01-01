@@ -274,9 +274,9 @@ hosts, such as `::1` or `fe80::1%2`. IPv6 sockets are dual-stack by default on e
 `IPV6_V6ONLY` is off, as RFC 3493 and Linux make it, so an IPv6 socket also reaches IPv4 peers
 through their IPv4-mapped addresses (`::ffff:a.b.c.d`), which the calls that return an address
 report for them, and an IPv6 socket bound to `::` also receives IPv4 traffic. Setting `IPV6_V6ONLY`
-before `bind()` makes a socket IPv6-only: then, as on Linux, `connect()` and `sendto()` to an
-IPv4-mapped address fail with `ENETUNREACH`, and `bind()` to one with `EINVAL`. Changing
-`IPV6_V6ONLY` after `bind()` fails with `EINVAL`.
+before `bind()` makes a socket IPv6-only: then, as on Linux, an initial `connect()` and a datagram
+`sendto()` to an IPv4-mapped address fail with `ENETUNREACH`, and `bind()` to one with `EINVAL`.
+Changing `IPV6_V6ONLY` after `bind()` fails with `EINVAL`.
 
 #### Socket Options
 
