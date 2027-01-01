@@ -2,12 +2,6 @@
 // Licensed under the MIT License.
 
 use super::*;
-use crate::fat::test_images::{
-    format,
-    mount,
-    OracleFs,
-};
-use ::fatfs::FormatVolumeOptions;
 use ::std::{
     string::String,
     vec::Vec,
@@ -38,6 +32,32 @@ const NAMES: [&str; 21] = [
     "LONGFI~2.TXT",
 ];
 
+/// Short names that rust-fatfs gave the long names of [`NAMES`], in a directory in which it created
+/// them in order.
+const SHORT_NAMES: [&str; 21] = [
+    "FOO",
+    "BASHRC~1",
+    "AB~1.TXT",
+    "AB~1.C",
+    "A~1.B",
+    "XY~1",
+    "LEAD~1",
+    "HELLO.TXT",
+    "LONGFI~1.TXT",
+    "R_SUM_~1.TXT",
+    "A_B~1",
+    "ABCDEFGH.IJK",
+    "ABCDEF~1",
+    "ABC~1.DEF",
+    "README",
+    "MIXED.TXT",
+    "~1.X",
+    "A~2.B",
+    "FOOBAR~1",
+    "X_1_~1.TXT",
+    "LONGFI~2.TXT",
+];
+
 /// Returns the short name of a long name, in a directory whose entries have the given short names.
 fn short_name(long: &str, taken: &[[u8; NAME_LEN]]) -> [u8; NAME_LEN] {
     let basis: Basis = Basis::new(long);
@@ -49,32 +69,22 @@ fn short_name(long: &str, taken: &[[u8; NAME_LEN]]) -> [u8; NAME_LEN] {
         .expect("a short name should be free")
 }
 
-/// Tests that the short names of long names are those that rust-fatfs gives them.
+/// Tests that the short names of long names are those that rust-fatfs gave them.
 ///
-/// They agree up to the fourth numeric tail of a basis: rust-fatfs then derives the tail from a
+/// They agree up to the fourth numeric tail of a basis: rust-fatfs then derived the tail from a
 /// checksum, as Windows does, while the native implementation keeps counting, as the FAT
 /// specification describes. Both give unique short names.
 #[test]
 fn derives_the_short_names_that_rust_fatfs_gives() {
-    let mut image: Vec<u8> = format(1024 * 1024, FormatVolumeOptions::new());
-    let fs: OracleFs<'_> = mount(&mut image);
     let mut taken: Vec<[u8; NAME_LEN]> = Vec::new();
     for long in NAMES {
-        fs.root_dir().create_file(long).expect("create");
         taken.push(short_name(long, &taken));
     }
-    let oracle: Vec<String> = fs
-        .root_dir()
-        .iter()
-        .map(|entry| {
-            String::from_utf8_lossy(entry.expect("entry").short_file_name_as_bytes()).into()
-        })
-        .collect();
     let native: Vec<String> = taken
         .iter()
         .map(|name: &[u8; NAME_LEN]| decode(name, 0))
         .collect();
-    assert_eq!(native, oracle);
+    assert_eq!(native, SHORT_NAMES);
 }
 
 /// Tests that short names decode with their case flags, and with bytes outside ASCII replaced.

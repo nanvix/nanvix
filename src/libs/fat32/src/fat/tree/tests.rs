@@ -12,7 +12,7 @@ use crate::fat::{
         mount,
         OracleFs,
     },
-    time::FAT_EPOCH_SECS,
+    timestamp::FAT_EPOCH_SECS,
 };
 use ::fatfs::{
     Date,
