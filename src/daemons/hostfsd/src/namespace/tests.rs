@@ -344,3 +344,129 @@ fn invalid_namespaces_are_rejected() {
         .expect("missing host directory");
     assert!(error.to_string().contains("/mnt/b"), "{error}");
 }
+
+/// Returns a handle of the directory at `path`.
+fn directory(namespace: &Namespace, path: &str) -> File {
+    let mut lookup: Lookup<'_> = namespace.lookup(&wire(path), Final::Follow).expect(path);
+    let handle: &File = lookup.handle().expect(path).expect(path);
+    handle.try_clone().expect("clone handle")
+}
+
+/// A lookup of a path that `anchor` returned starts from its directory itself, `..` included: once
+/// another directory takes the path of that directory, as a host process may do between the two,
+/// the lookup fails instead of reaching into the other directory, whatever other directory, or
+/// plain path, spells the same path. The spelling of the whole path decides as for other paths, so
+/// `.` names the directory itself, below the root of the mount too.
+#[test]
+fn anchored_paths_start_from_their_directory() {
+    let a: TempDir = TempDir::new().expect("tempdir");
+    fs::create_dir_all(a.path().join("dir/sub")).expect("directory");
+    let namespace: Namespace = namespace(&[("rw", a.path(), "/mnt")]).expect("namespace");
+    let [root, dir, sub]: [File; 3] =
+        ["", "dir", "dir/sub"].map(|path| directory(&namespace, path));
+    let anchor =
+        |dir: &File, path: &str| namespace.anchor(MountId(0), dir, wire(path)).expect(path);
+    let reach = |path: &AnchoredPath| namespace.lookup(path, Final::Follow)?.path();
+    // Three paths that spell `dir/sub/..`.
+    let paths: [AnchoredPath; 3] = [
+        anchor(&dir, "sub/.."),
+        anchor(&sub, ".."),
+        anchor(&root, "dir/sub/.."),
+    ];
+    for path in &paths {
+        assert_eq!(path.as_str(), "dir/sub/..");
+        assert_eq!(reach(path).expect("anchored path"), host(&a, "dir"));
+    }
+    for dir in [&root, &dir] {
+        let itself: AnchoredPath = anchor(dir, ".");
+        assert!(namespace.lookup(&itself, Final::NoFollow).is_ok(), "{}", itself.as_str());
+    }
+    let [up, below, from_root]: [AnchoredPath; 3] = paths;
+
+    fs::rename(a.path().join("dir/sub"), a.path().join("dir/moved")).expect("host rename");
+    fs::create_dir(a.path().join("dir/sub")).expect("replacement");
+    assert_eq!(reach(&below).expect_err("moved").kind(), ErrorKind::NotFound);
+    assert_eq!(reach(&up).expect("still there"), host(&a, "dir"));
+
+    // Windows renames no directory that holds an open entry.
+    drop(sub);
+    fs::rename(a.path().join("dir"), a.path().join("gone")).expect("host rename");
+    fs::create_dir_all(a.path().join("dir/sub")).expect("replacement");
+    assert_eq!(reach(&up).expect_err("moved").kind(), ErrorKind::NotFound);
+    assert_eq!(reach(&from_root).expect("below the root"), host(&a, "dir"));
+    assert_eq!(resolve(&namespace, up.as_str(), Final::Follow).expect("plain"), host(&a, "dir"));
+}
+
+/// Once a host process puts a file, or a symbolic link that loops, in place of an open directory or
+/// of one above it, the path of the directory leads to no directory: checking the path that
+/// `path_of` read, and looking up a path that `anchor` returned, fail as missing, as they do once
+/// another directory takes the path, while a file in the way of the relative path of an anchored
+/// path is still no directory.
+#[test]
+fn directory_paths_that_lead_to_no_directory_fail_as_missing() {
+    let a: TempDir = TempDir::new().expect("tempdir");
+    for tree in ["one", "two", "three"] {
+        fs::create_dir_all(a.path().join(tree).join("dir")).expect("directory");
+        fs::write(a.path().join(tree).join("dir/file"), b"").expect("file");
+    }
+    let namespace: Namespace = namespace(&[("rw", a.path(), "/mnt")]).expect("namespace");
+    let [one, two, three]: [File; 3] =
+        ["one/dir", "two/dir", "three/dir"].map(|path| directory(&namespace, path));
+    let anchor = |dir: &File| {
+        namespace
+            .anchor(MountId(0), dir, wire("file/name"))
+            .expect("anchor")
+    };
+    let error = |path: &AnchoredPath| {
+        let lookup: io::Result<Lookup<'_>> = namespace.lookup(path, Final::Follow);
+        lookup.map(|_| ()).expect_err(path.as_str()).kind()
+    };
+    let paths: [AnchoredPath; 3] = [&one, &two, &three].map(anchor);
+    assert_eq!(error(&paths[0]), ErrorKind::NotADirectory);
+
+    fs::rename(a.path().join("one/dir"), a.path().join("one/moved")).expect("host rename");
+    fs::write(a.path().join("one/dir"), b"").expect("file in place of the directory");
+    let stale: io::Error = namespace
+        .check_path("one/dir", MountId(0), &one)
+        .expect_err("file");
+    assert_eq!(stale.kind(), ErrorKind::NotFound);
+    assert_eq!(error(&paths[0]), ErrorKind::NotFound);
+
+    // Windows renames no directory that holds an open entry.
+    drop((two, three));
+    fs::rename(a.path().join("two"), a.path().join("moved")).expect("host rename");
+    fs::write(a.path().join("two"), b"").expect("file in place of the directory above");
+    assert_eq!(error(&paths[1]), ErrorKind::NotFound);
+
+    if !symlinks_supported(a.path()) {
+        println!("skipping links: host cannot create symlinks");
+        return;
+    }
+    fs::rename(a.path().join("three"), a.path().join("gone")).expect("host rename");
+    #[cfg(unix)]
+    ::std::os::unix::fs::symlink("three", a.path().join("three")).expect("link");
+    #[cfg(windows)]
+    ::std::os::windows::fs::symlink_dir("three", a.path().join("three")).expect("link");
+    assert_eq!(error(&paths[2]), ErrorKind::NotFound);
+}
+
+/// Once a host process moves a directory that a node of the mount tree names, its path leads to the
+/// synthetic directory of the node, which no mount serves: checking the path that `path_of` read
+/// fails as missing.
+#[test]
+fn directory_paths_that_lead_to_a_synthetic_directory_fail_as_missing() {
+    let [a, b]: [TempDir; 2] = ::std::array::from_fn(|_| TempDir::new().expect("tempdir"));
+    fs::create_dir(a.path().join("x")).expect("directory at a node");
+    let namespace: Namespace =
+        namespace(&[("rw", a.path(), "/mnt"), ("ro", b.path(), "/mnt/x/y")]).expect("namespace");
+    let dir: File = directory(&namespace, "x");
+    namespace
+        .check_path("x", MountId(0), &dir)
+        .expect("path of the directory");
+
+    fs::rename(a.path().join("x"), a.path().join("moved")).expect("host rename");
+    let stale: io::Error = namespace
+        .check_path("x", MountId(0), &dir)
+        .expect_err("synthetic directory");
+    assert_eq!(stale.kind(), ErrorKind::NotFound);
+}

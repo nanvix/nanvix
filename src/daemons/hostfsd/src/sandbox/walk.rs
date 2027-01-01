@@ -6,9 +6,11 @@
 use super::{
     Lookup,
     Sandbox,
+    file_id,
     sys,
 };
 use crate::namespace::{
+    Anchor,
     Mount,
     MountId,
     Namespace,
@@ -262,24 +264,64 @@ impl<'a> Walker<'a> {
         root: Frame<'a>,
         relative: &Path,
     ) -> io::Result<Self> {
-        if relative
-            .components()
-            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
-        {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
         Ok(Self {
             namespace,
             frames: vec![root],
-            pending: components(relative)
-                .chain(final_dot(relative))
-                .map(|component| (component, 1))
-                .collect(),
+            pending: pending(relative)?,
             floor: 1,
             entry: None,
             #[cfg(windows)]
             lexical: false,
         })
+    }
+
+    /// Goes on with a walk of `relative` from the directory that the walk reached, as a walk of the
+    /// joined path would, once it checks that this directory is the directory of `anchor`, and that
+    /// it, and the directories above it that the walk holds, still lie where the walk found them
+    /// (see [`Self::check_held`]): `..` then returns to these directories.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a not-found error if the walk reached another directory, or if a host process
+    /// moved or renamed one of these directories since the walk found it; and with a permission error
+    /// if `relative` has a root or a Windows prefix.
+    pub(super) fn resume(mut self, relative: &Path, anchor: &Anchor) -> io::Result<Self> {
+        self.enter()?;
+        let host: &HostDir<'a> = self.top().host.as_ref().ok_or(ErrorKind::NotFound)?;
+        if host.mount != Some(anchor.mount) || file_id(host.handle())? != anchor.id {
+            return Err(ErrorKind::NotFound.into());
+        }
+        self.check_held()?;
+        self.pending = pending(relative)?;
+        self.floor = 1;
+        Ok(self)
+    }
+
+    /// Checks that each host directory that the walk holds, other than the root of a sandbox, is
+    /// still the entry that its name names in the directory that the walk holds before it, so that
+    /// all of them still lie where the walk found them, down from the pinned roots of their
+    /// sandboxes. The walk reached them through the handles of the directories above them, which
+    /// follow these wherever a host process moves them: out of the root, or to another name, such as
+    /// a denied one, across the mounts below them too.
+    ///
+    /// # Errors
+    ///
+    /// Fails with a not-found error if one of these directories no longer is the entry that its name
+    /// names, and as opening that entry does otherwise.
+    fn check_held(&self) -> io::Result<()> {
+        for pair in self.frames.windows(2) {
+            let (Some(parent), Some(host)) = (&pair[0].host, &pair[1].host) else {
+                continue;
+            };
+            if host.is_root() {
+                continue;
+            }
+            let entry: File = sys::open_entry(parent.handle(), &pair[1].name)?;
+            if file_id(&entry)? != file_id(host.handle())? {
+                return Err(ErrorKind::NotFound.into());
+            }
+        }
+        Ok(())
     }
 
     /// Ends the walk, keeping the directories that it holds for operations on its final entry.
@@ -718,6 +760,22 @@ fn components(path: &Path) -> impl DoubleEndedIterator<Item = WalkComponent<OsSt
         Component::ParentDir => Some(WalkComponent::Parent),
         Component::Prefix(_) | Component::RootDir => None,
     })
+}
+
+/// Returns the components of `relative` that a walk from a directory takes, each with the number of
+/// directories that a `..` among them leaves the walk at least, or fails with a permission error if
+/// `relative` has a root or a Windows prefix.
+fn pending(relative: &Path) -> io::Result<VecDeque<(WalkComponent<OsString>, usize)>> {
+    if relative
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
+    {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    Ok(components(relative)
+        .chain(final_dot(relative))
+        .map(|component| (component, 1))
+        .collect())
 }
 
 /// Keeps a final `.`, which the parser drops, as a name: Linux looks it up, and Windows drops it.

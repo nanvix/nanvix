@@ -396,11 +396,11 @@ fn test_multipart_paths_reject_invalid_wire_spelling() {
 /// A base, the remote descriptor of a directory, that no descriptor has.
 const UNKNOWN_BASE: i32 = 999;
 
-/// Every request that carries a path with a base fails with `ENOTSUP`, whichever path of a rename
-/// or a link has it, without reaching the host: hostfsd resolves no base yet, whatever descriptor
-/// it names, so no handler treats such a path as relative to the hostfs mount point.
+/// Every request that carries a path relative to a descriptor that no directory has fails with
+/// `EBADF`, whichever path of a rename or a link has it, without reaching the host, so no handler
+/// treats such a path as relative to the hostfs mount point.
 #[test]
-fn test_multipart_paths_with_a_base_fail() {
+fn test_multipart_paths_with_an_unknown_base_fail() {
     use SystemCallMessageKind::*;
     use long_msg::*;
 
@@ -451,7 +451,7 @@ fn test_multipart_paths_with_a_base_fail() {
                 .try_into()
                 .expect("response status"),
         );
-        assert_eq!(status, HOSTFS_ERR_NOT_SUPPORTED, "path with a base in {kind:?}");
+        assert_eq!(status, HOSTFS_ERR_BAD_FD, "path with a base in {kind:?}");
         assert!(handler.take_next_response_part().is_none(), "no reply may follow a failure");
     }
     assert_eq!(fs::read(tmp.path().join("file")).expect("read sentinel"), b"unchanged");

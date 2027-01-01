@@ -10,6 +10,7 @@ use crate::{
     namespace::{
         MountId,
         Namespace,
+        NodeId,
     },
 };
 use std::{
@@ -50,6 +51,8 @@ pub struct FdEntry {
     pub mount: Option<MountId>,
     /// The access of the mount of the descriptor; a synthetic directory is read-only.
     pub access: MountAccess,
+    /// The node of the mount tree of a synthetic directory, which keeps its name.
+    pub node: Option<NodeId>,
     /// Names of the nodes of the mount tree below the directory, which its listings show.
     nodes: Vec<OsString>,
     /// Names of the denied paths in the directory, whose listings show only their names and types.
@@ -100,10 +103,17 @@ impl FdEntry {
             execute_position: 0,
             mount,
             access,
+            node: None,
             nodes: Vec::new(),
             denied: Vec::new(),
             dir_cache: None,
         }
+    }
+
+    /// Records that the entry is for the synthetic directory at `node` of the mount tree.
+    pub fn at_node(mut self, node: NodeId) -> Self {
+        self.node = Some(node);
+        self
     }
 
     /// Makes listings of the directory show `nodes`, the names of the nodes of the mount tree below
