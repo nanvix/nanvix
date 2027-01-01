@@ -129,7 +129,7 @@ impl NetworkDaemon {
             format!(
                 "the block rule {rule} names one address of the local host, and a wildcard \
                  listener of the host may stay reachable through the others; block {local_host}, \
-                 which covers 127.0.0.0/8 and the host's unicast IPv4 addresses"
+                 which covers 127.0.0.0/8, ::1, and the host's unicast IPv4 and IPv6 addresses"
             )
         };
         let rules: Vec<HostRule> = filter.local_address_deny_rules();
