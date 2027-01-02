@@ -1829,6 +1829,68 @@ fn directory_times_follow_their_entries() {
     forget_processes(&[pid]);
 }
 
+/// Tests that `utimensat()` sets the times of directories, also of a nested one and of the root of
+/// a mount, and those of a file, at the resolutions of FAT, and keeps the one that it is told to
+/// omit, and that their paths and descriptors then report the modification time as the time of the
+/// last status change, which FAT does not keep.
+#[test]
+fn utimensat_sets_the_times_of_directories() {
+    // 2003-01-05T23:19:43Z, in an odd second, which FAT does not keep in modification times.
+    const TIME: i64 = 1_041_808_783;
+    const SECS_PER_DAY: i64 = 86_400;
+    const DAY: i64 = TIME - TIME % SECS_PER_DAY;
+    const OMIT: timespec = timespec {
+        tv_sec: 0,
+        tv_nsec: UTIME_OMIT,
+    };
+
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7445);
+    set_current_process(pid);
+    let mount: &str = "/dir-times";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    vfs_mkdir("/dir-times/a").expect("create directory");
+    vfs_mkdir("/dir-times/a/b").expect("create nested directory");
+    let flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    vfs_close(vfs_open("/dir-times/a/file", flags).expect("create file")).expect("close file");
+    let at = |tv_sec: i64| timespec { tv_sec, tv_nsec: 0 };
+    let set = |path: &str, times: [timespec; 2]| vfs_utimensat(AT_FDCWD, path, &times, 0);
+    // The times of the last access, modification and status change, by path and by descriptor.
+    let times = |path: &str| -> [i64; 3] {
+        let mut by_path: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+        vfs_stat(path, &mut by_path).expect("stat");
+        let fd: c_int = vfs_open(path, file_access_mode::O_RDONLY).expect("open");
+        let mut by_fd: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+        vfs_fstat(fd, &mut by_fd).expect("fstat");
+        vfs_close(fd).expect("close");
+        let [by_path, by_fd]: [[i64; 3]; 2] = [by_path, by_fd]
+            .map(|info| [info.st_atim, info.st_mtim, info.st_ctim].map(|time| time.tv_sec));
+        assert_eq!(by_path, by_fd, "{path} has the same times by path and by descriptor");
+        by_path
+    };
+
+    for path in [mount, "/dir-times/a", "/dir-times/a/b", "/dir-times/a/file"] {
+        set(path, [at(TIME), at(TIME)]).expect("set both times");
+        assert_eq!(times(path), [DAY, TIME - 1, TIME - 1], "both times of {path}");
+        set(path, [at(TIME + SECS_PER_DAY), OMIT]).expect("set the access time");
+        assert_eq!(times(path), [DAY + SECS_PER_DAY, TIME - 1, TIME - 1], "access to {path}");
+        set(path, [OMIT, at(TIME + 1)]).expect("set the modification time");
+        assert_eq!(times(path), [DAY + SECS_PER_DAY, TIME + 1, TIME + 1], "modification of {path}");
+    }
+    set("/dir-times/a/file", [OMIT, at(TIME + 3)]).expect("set the time of an entry");
+    assert_eq!(times("/dir-times/a")[1], TIME + 1, "the directory keeps its time");
+    crate::state::unmount(mount).expect("unmount filesystem");
+
+    mount_image_with_files("/dir-times-ro", true);
+    assert_eq!(
+        set("/dir-times-ro", [at(TIME), at(TIME)]),
+        Err(Fat32Error::ReadOnly),
+        "root of a read-only mount"
+    );
+    forget_processes(&[pid]);
+}
+
 /// Tests that the files of a mount report inode numbers that tell them apart and follow them, the
 /// same through `stat()`, `fstat()` and the entries of their directory, and that `fstat()` reports
 /// the times of an open file, whatever has become of its path.

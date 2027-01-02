@@ -695,9 +695,9 @@ pub struct FatStat {
     pub is_dir: bool,
     /// Last access time (Unix seconds). FAT stores this date-only.
     pub atime: i64,
-    /// Last modification time (Unix seconds).
+    /// Last modification time (Unix seconds). FAT stores this at a 2-second resolution.
     pub mtime: i64,
-    /// Creation time (Unix seconds).
+    /// Last status change time (Unix seconds). FAT stores none, so this is the same as `mtime`.
     pub ctime: i64,
     /// Number of directory entries that the entry spans: one for its short name, and one for each
     /// 13 characters of its long name, if it has one (0 for the root).
@@ -761,6 +761,10 @@ pub struct FatStats {
 //==================================================================================================
 
 /// Returns the metadata of the file of a node.
+///
+/// FAT keeps no time of the last status change, so the time of the last modification stands for it.
+/// The time of creation does not: it never changes, and as it alone keeps odd seconds, a file that
+/// is created and written in one would report that its status changed after it was modified.
 pub(super) fn fat_stat(tree: &Tree, node: NodeIndex) -> Result<FatStat, Fat32Error> {
     let stat: NodeStat = tree.stat(node)?;
     Ok(FatStat {
@@ -768,7 +772,7 @@ pub(super) fn fat_stat(tree: &Tree, node: NodeIndex) -> Result<FatStat, Fat32Err
         is_dir: stat.is_dir,
         atime: stat.accessed,
         mtime: stat.modified,
-        ctime: stat.created,
+        ctime: stat.modified,
         entries: tree.slots(node)? as usize,
         ino: stat.number,
     })

@@ -21,7 +21,7 @@ pub struct Stat {
     atime: i64,
     /// Last modification time (Unix seconds).
     mtime: i64,
-    /// Creation time (Unix seconds).
+    /// Last status change time (Unix seconds).
     ctime: i64,
     /// Inode number, if the backing filesystem tells its files apart by number.
     ino: Option<u64>,
@@ -40,7 +40,7 @@ impl Stat {
     /// - `is_dir`: Whether this entry is a directory.
     /// - `atime`: Last access time (Unix seconds).
     /// - `mtime`: Last modification time (Unix seconds).
-    /// - `ctime`: Creation time (Unix seconds).
+    /// - `ctime`: Last status change time (Unix seconds).
     pub fn new(size: u64, is_dir: bool, atime: i64, mtime: i64, ctime: i64) -> Self {
         Self {
             size,
@@ -88,7 +88,7 @@ impl Stat {
         self.mtime
     }
 
-    /// Returns the creation time (Unix seconds).
+    /// Returns the last status change time (Unix seconds).
     #[must_use]
     pub fn ctime(&self) -> i64 {
         self.ctime

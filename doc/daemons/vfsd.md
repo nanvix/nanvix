@@ -373,9 +373,10 @@ for its descriptions under a hidden name in the root of its mount, unlisted, unt
 
 Creating, removing, or renaming an entry of a RAMFS directory sets the modification time of the
 directory to the current time, and a rename across directories that of both. The hidden name of an
-unlinked file changes no time of the root. FAT stores modification times to 2 seconds and access
-times to the day. The root of a mount has no directory entry to store its times in, so `vfsd` keeps
-them in memory, and they start at the FAT epoch (1980-01-01) with each mount.
+unlinked file changes no time of the root. FAT stores modification times to 2 seconds, access times
+to the day, and no status change times, so `st_ctim` reports the modification time. The root of a
+mount has no directory entry to store its times in, so `vfsd` keeps them in memory, those that
+`utimensat` sets included, and they start at the FAT epoch (1980-01-01) with each mount.
 
 A `PipeRequest` carries the per-descriptor flags (`FD_CLOEXEC` and `FD_CLOFORK`) of both new
 descriptors and the open file status flags (`O_NONBLOCK`) of both new open file descriptions, which
