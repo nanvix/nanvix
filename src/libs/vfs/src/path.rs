@@ -167,13 +167,6 @@ impl ResolvedPath {
 /// or [`Fat32Error::NotADirectory`] if that descriptor is not a directory. A relative `AT_FDCWD`
 /// path returns [`Fat32Error::InvalidArgument`] before VFS initialization.
 ///
-/// # Limitations
-///
-/// For hostfs directory descriptors, resolution uses the guest path that the descriptor was opened
-/// with, as `fchdir()` does: if the directory is renamed after it was opened, a relative path
-/// resolves against its old path, whatever is there now. Listings and `fstat()` of such a
-/// descriptor follow the directory, as hostfsd serves them through its host handle.
-///
 /// # References
 ///
 /// - [POSIX openat()/`*at()` family — dirfd and `AT_FDCWD` semantics](https://pubs.opengroup.org/onlinepubs/9799919799/functions/openat.html)
@@ -197,7 +190,9 @@ fn resolve_directory(dirfd: c_int) -> Result<String, Fat32Error> {
     let guard = file.lock();
     let path: &str = match &guard.handle {
         VfsFileHandle::Directory(handle) => handle.path(),
-        // TODO (#3930): Resolve relative to the host handle of the directory, which follows it.
+        // vfsd sends a relative path on a hostfs directory to hostfsd with the remote descriptor of
+        // the directory, which hostfsd follows wherever a rename takes it: the guest path that the
+        // directory was opened with only routes the request.
         VfsFileHandle::HostFs(handle) if handle.is_dir() => {
             handle.path().ok_or(Fat32Error::InvalidFd)?
         },

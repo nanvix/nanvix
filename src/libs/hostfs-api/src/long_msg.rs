@@ -187,6 +187,17 @@ impl<'a> RequestPath<'a> {
     pub const fn at(base: i32, path: &'a [u8]) -> Self {
         Self { base, path }
     }
+
+    /// Returns the remote descriptor of the directory that the path is relative to, or
+    /// [`HOSTFS_NO_BASE`].
+    pub const fn base(&self) -> i32 {
+        self.base
+    }
+
+    /// Returns the bytes of the path.
+    pub const fn path(&self) -> &'a [u8] {
+        self.path
+    }
 }
 
 impl<'a> From<&'a [u8]> for RequestPath<'a> {

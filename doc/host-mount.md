@@ -131,7 +131,15 @@ name names, and goes on from there, so that no directory that takes that path me
 nor one that a host process moves or renames meanwhile, out of the root or to a denied name. Such a
 path fails with `ENOENT` once its directory no longer lies in the root of its mount, or once its
 path leads elsewhere, for example because a mount point hides it, or because a host process put a
-file in place of the directory.
+file in place of the directory. vfsd sends the relative path of an `*at()` call on a hostfs
+directory descriptor with the remote descriptor of the directory as its base, so the call follows
+the directory; an absolute path, or one relative to the working directory, has no base. For
+`fchdir()` on such a descriptor, vfsd asks hostfsd for the current path of the directory
+(`HostFsDirectoryPathRequest`, answered as a `readlink()` request), which fails as such paths do,
+and with `EACCES` for a directory that a denied path now holds, and makes it the working directory.
+As hostfsd checks these paths by walking the path of the directory from the root of its mount, they
+need search permission on the ancestors of the directory, unlike native `*at()` calls and
+`fchdir()`: they fail with `EACCES` once that permission is revoked while the descriptor is open.
 
 #### Asynchronous Request/Response Model
 
@@ -268,8 +276,7 @@ handles. The table:
   `fstat()` still reports such a directory, as reads and writes still reach an open file that a
   host process moves out of the root: a descriptor exposes the object that the guest opened, while
   a listing would show names that the guest never opened. `*at()` calls and `fchdir()` on a hostfs
-  directory descriptor still resolve the guest path that the descriptor was opened with, so they
-  do not follow a rename.
+  directory descriptor follow the directory too (see [Wire Protocol](#wire-protocol-hostfs-api)).
 - Invalidates directory caches when mutating operations (mkdir, rmdir, unlink, rename) occur.
 
 ### 3.4 Mount Lifecycle

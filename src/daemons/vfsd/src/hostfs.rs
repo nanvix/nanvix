@@ -16,6 +16,7 @@
 
 use ::hostfs_api::{
     OperationId,
+    long_msg::RequestPath,
     *,
 };
 use ::sys::{
@@ -97,18 +98,36 @@ pub(crate) enum RoutedPath {
 pub(crate) struct RoutedHostPath {
     guest: ResolvedPath,
     relative: HostResolvedPath,
+    /// Remote descriptor of the directory that `relative` is relative to, or [`HOSTFS_NO_BASE`]
+    /// for a path relative to the hostfs mount point.
+    base: i32,
 }
 
 impl RoutedHostPath {
     /// Checks the hostfs mount boundary without normalizing components or inspecting the host.
     pub(crate) fn new(guest: ResolvedPath) -> Result<Self, i32> {
         let relative = HostResolvedPath::from_guest_path(guest.as_str())?;
-        Ok(Self { guest, relative })
+        Ok(Self {
+            guest,
+            relative,
+            base: HOSTFS_NO_BASE,
+        })
     }
 
-    /// Returns the checked host-relative payload to serialize with the existing wire format.
-    pub(crate) fn host_path(&self) -> &HostResolvedPath {
-        &self.relative
+    /// Makes hostfsd resolve `path`, a relative path, from the directory of the remote descriptor
+    /// `base`, which follows that directory wherever a rename takes it, rather than from the guest
+    /// path that the directory was opened with. The guest path stays for descriptor bookkeeping.
+    pub(crate) fn at(self, base: i32, path: &str) -> Result<Self, i32> {
+        Ok(Self {
+            relative: HostResolvedPath::from_wire(path.into())?,
+            base,
+            ..self
+        })
+    }
+
+    /// Returns the checked path to send to hostfsd, with the base that it is relative to.
+    pub(crate) fn host_path(&self) -> RequestPath<'_> {
+        RequestPath::at(self.base, self.relative.as_str().as_bytes())
     }
 
     /// Returns the guest spelling retained for descriptor/cwd bookkeeping.
@@ -224,13 +243,12 @@ fn send_long_request(
 
 /// Sends an OPEN request to hostfsd as a multi-part IKC message.
 pub fn send_open_request(
-    path: &HostResolvedPath,
+    path: RequestPath<'_>,
     flags: i32,
     mode: u32,
     op_id: OperationId,
 ) -> Result<(), ErrorCode> {
-    let relative = path.as_str();
-    let buf = long_msg::serialize_long_open_request(op_id, flags, mode, relative.as_bytes())
+    let buf = long_msg::serialize_long_open_request(op_id, flags, mode, path)
         .ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsOpenRequestPart, op_id)
@@ -381,31 +399,28 @@ pub fn send_update_times_request(
 
 /// Sends a MKDIR request to hostfsd as a multi-part IKC message.
 pub fn send_mkdir_request(
-    path: &HostResolvedPath,
+    path: RequestPath<'_>,
     mode: u32,
     op_id: OperationId,
 ) -> Result<(), ErrorCode> {
-    let relative = path.as_str();
-    let buf = long_msg::serialize_long_mkdir_request(op_id, mode, relative.as_bytes())
+    let buf = long_msg::serialize_long_mkdir_request(op_id, mode, path)
         .ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsMkdirRequestPart, op_id)
 }
 
 /// Sends an RMDIR request to hostfsd as a multi-part IKC message.
-pub fn send_rmdir_request(path: &HostResolvedPath, op_id: OperationId) -> Result<(), ErrorCode> {
-    let relative = path.as_str();
-    let buf = long_msg::serialize_long_rmdir_request(op_id, relative.as_bytes())
-        .ok_or(ErrorCode::InvalidArgument)?;
+pub fn send_rmdir_request(path: RequestPath<'_>, op_id: OperationId) -> Result<(), ErrorCode> {
+    let buf =
+        long_msg::serialize_long_rmdir_request(op_id, path).ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsRmdirRequestPart, op_id)
 }
 
 /// Sends an UNLINK request to hostfsd as a multi-part IKC message.
-pub fn send_unlink_request(path: &HostResolvedPath, op_id: OperationId) -> Result<(), ErrorCode> {
-    let relative = path.as_str();
-    let buf = long_msg::serialize_long_unlink_request(op_id, relative.as_bytes())
-        .ok_or(ErrorCode::InvalidArgument)?;
+pub fn send_unlink_request(path: RequestPath<'_>, op_id: OperationId) -> Result<(), ErrorCode> {
+    let buf =
+        long_msg::serialize_long_unlink_request(op_id, path).ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsUnlinkRequestPart, op_id)
 }
@@ -424,28 +439,25 @@ pub fn send_fchmod_request(remote_fd: i32, mode: u32, op_id: OperationId) -> Res
 
 /// Sends a CHMOD request to hostfsd.
 pub fn send_chmod_request(
-    path: &HostResolvedPath,
+    path: RequestPath<'_>,
     mode: u32,
     flags: i32,
     op_id: OperationId,
 ) -> Result<(), ErrorCode> {
-    let relative = path.as_str();
-    let buf =
-        long_msg::serialize_long_mode_path_request(op_id, mode as i32, flags, relative.as_bytes())
-            .ok_or(ErrorCode::InvalidArgument)?;
+    let buf = long_msg::serialize_long_mode_path_request(op_id, mode as i32, flags, path)
+        .ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsChmodRequestPart, op_id)
 }
 
 /// Sends an ACCESS request to hostfsd.
 pub fn send_access_request(
-    path: &HostResolvedPath,
+    path: RequestPath<'_>,
     mode: i32,
     flags: i32,
     op_id: OperationId,
 ) -> Result<(), ErrorCode> {
-    let relative = path.as_str();
-    let buf = long_msg::serialize_long_mode_path_request(op_id, mode, flags, relative.as_bytes())
+    let buf = long_msg::serialize_long_mode_path_request(op_id, mode, flags, path)
         .ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsAccessRequestPart, op_id)
@@ -478,11 +490,11 @@ pub fn send_statvfs_request(remote_fd: i32, op_id: OperationId) -> Result<(), Er
 /// Sends a request for the statistics of the file system of a path to hostfsd, as a multi-part IKC
 /// message in the lstat wire format.
 pub fn send_path_statvfs_request(
-    path: &HostResolvedPath,
+    path: RequestPath<'_>,
     op_id: OperationId,
 ) -> Result<(), ErrorCode> {
-    let buf = long_msg::serialize_long_lstat_request(op_id, path.as_str().as_bytes())
-        .ok_or(ErrorCode::InvalidArgument)?;
+    let buf =
+        long_msg::serialize_long_lstat_request(op_id, path).ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsStatVfsRequestPart, op_id)
 }
@@ -514,38 +526,25 @@ pub fn send_readdir_request(
 
 /// Sends a RENAME request to hostfsd as a multi-part IKC message.
 pub fn send_rename_request(
-    old_path: &HostResolvedPath,
-    new_path: &HostResolvedPath,
+    old_path: RequestPath<'_>,
+    new_path: RequestPath<'_>,
     op_id: OperationId,
 ) -> Result<(), ErrorCode> {
-    let old_relative = old_path.as_str();
-    let new_relative = new_path.as_str();
-    let buf = long_msg::serialize_long_rename_request(
-        op_id,
-        old_relative.as_bytes(),
-        new_relative.as_bytes(),
-    )
-    .ok_or(ErrorCode::InvalidArgument)?;
+    let buf = long_msg::serialize_long_rename_request(op_id, old_path, new_path)
+        .ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsRenameRequestPart, op_id)
 }
 
 /// Sends a LINK request to hostfsd as a multi-part IKC message.
 pub fn send_link_request(
-    old_path: &HostResolvedPath,
-    new_path: &HostResolvedPath,
+    old_path: RequestPath<'_>,
+    new_path: RequestPath<'_>,
     flags: i32,
     op_id: OperationId,
 ) -> Result<(), ErrorCode> {
-    let old_relative = old_path.as_str();
-    let new_relative = new_path.as_str();
-    let buf = long_msg::serialize_long_link_request(
-        op_id,
-        flags,
-        old_relative.as_bytes(),
-        new_relative.as_bytes(),
-    )
-    .ok_or(ErrorCode::InvalidArgument)?;
+    let buf = long_msg::serialize_long_link_request(op_id, flags, old_path, new_path)
+        .ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsLinkRequestPart, op_id)
 }
@@ -562,17 +561,12 @@ pub fn send_link_request(
 /// acceptable since symlink creation is rare relative to readlink/lstat.
 pub fn send_symlink_request(
     target: &str,
-    linkpath: &HostResolvedPath,
+    linkpath: RequestPath<'_>,
     op_id: OperationId,
 ) -> Result<(), ErrorCode> {
     // The target is opaque to vfsd and stored verbatim by the host; do not strip /mnt.
-    let link_relative = linkpath.as_str();
-    let buf = long_msg::serialize_long_symlink_request(
-        op_id,
-        target.as_bytes(),
-        link_relative.as_bytes(),
-    )
-    .ok_or(ErrorCode::InvalidArgument)?;
+    let buf = long_msg::serialize_long_symlink_request(op_id, target.as_bytes(), linkpath)
+        .ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsSymlinkRequestPart, op_id)
 }
@@ -580,13 +574,13 @@ pub fn send_symlink_request(
 /// Sends a READLINK request to hostfsd.
 ///
 /// Uses the single-message inline form when the path fits within
-/// [`MAX_INLINE_PATH_LEN`], and falls back to a multi-part request otherwise.
-pub fn send_readlink_request(path: &HostResolvedPath, op_id: OperationId) -> Result<(), ErrorCode> {
-    let relative = path.as_str();
-    let path_bytes = relative.as_bytes();
-
+/// [`MAX_INLINE_PATH_LEN`], and falls back to a multi-part request otherwise, which a path with a
+/// base always takes.
+pub fn send_readlink_request(path: RequestPath<'_>, op_id: OperationId) -> Result<(), ErrorCode> {
     // Inline fast path: avoids the multi-part assembler when the path fits.
-    if let Some(req) = ReadlinkRequest::from_path(path_bytes) {
+    if path.base() == HOSTFS_NO_BASE
+        && let Some(req) = ReadlinkRequest::from_path(path.path())
+    {
         let payload = req.serialize(SystemCallMessageKind::HostFsReadlinkRequest as u16, op_id);
         return if send_request(&payload) {
             Ok(())
@@ -596,24 +590,22 @@ pub fn send_readlink_request(path: &HostResolvedPath, op_id: OperationId) -> Res
     }
 
     // Serialize the multi-part body via hostfs-api.
-    let buf = long_msg::serialize_long_readlink_request(op_id, path_bytes)
-        .ok_or(ErrorCode::InvalidArgument)?;
+    let buf =
+        long_msg::serialize_long_readlink_request(op_id, path).ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsReadlinkRequestPart, op_id)
 }
 
 /// Sends a path-based CHOWN request to hostfsd.
 pub fn send_chownat_request(
-    path: &HostResolvedPath,
+    path: RequestPath<'_>,
     owner: u32,
     group: u32,
     flags: i32,
     op_id: OperationId,
 ) -> Result<(), ErrorCode> {
-    let relative = path.as_str();
-    let buf =
-        long_msg::serialize_long_chownat_request(op_id, owner, group, flags, relative.as_bytes())
-            .ok_or(ErrorCode::InvalidArgument)?;
+    let buf = long_msg::serialize_long_chownat_request(op_id, owner, group, flags, path)
+        .ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsChownAtRequestPart, op_id)
 }
@@ -623,13 +615,12 @@ pub fn send_chownat_request(
 /// Unlike [`send_stat_request`] (which takes a remote FD), this is a path-based
 /// stat that does not follow the final symbolic link component. Uses the
 /// single-message inline form when the path fits within [`MAX_INLINE_PATH_LEN`],
-/// and falls back to a multi-part request otherwise.
-pub fn send_lstat_request(path: &HostResolvedPath, op_id: OperationId) -> Result<(), ErrorCode> {
-    let relative = path.as_str();
-    let path_bytes = relative.as_bytes();
-
+/// and falls back to a multi-part request otherwise, which a path with a base always takes.
+pub fn send_lstat_request(path: RequestPath<'_>, op_id: OperationId) -> Result<(), ErrorCode> {
     // Inline fast path: avoids the multi-part assembler when the path fits.
-    if let Some(req) = LstatRequest::from_path(path_bytes) {
+    if path.base() == HOSTFS_NO_BASE
+        && let Some(req) = LstatRequest::from_path(path.path())
+    {
         let payload = req.serialize(SystemCallMessageKind::HostFsLstatRequest as u16, op_id);
         return if send_request(&payload) {
             Ok(())
@@ -639,23 +630,21 @@ pub fn send_lstat_request(path: &HostResolvedPath, op_id: OperationId) -> Result
     }
 
     // Serialize the multi-part body via hostfs-api.
-    let buf = long_msg::serialize_long_lstat_request(op_id, path_bytes)
-        .ok_or(ErrorCode::InvalidArgument)?;
+    let buf =
+        long_msg::serialize_long_lstat_request(op_id, path).ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsLstatRequestPart, op_id)
 }
 
 /// Sends a path-based timestamp update request to hostfsd.
 pub fn send_update_times_at_request(
-    path: &HostResolvedPath,
+    path: RequestPath<'_>,
     flags: i32,
     times: &[timespec; 2],
     op_id: OperationId,
 ) -> Result<(), ErrorCode> {
-    let relative = path.as_str();
-    let buf =
-        long_msg::serialize_long_update_times_request(op_id, flags, times, relative.as_bytes())
-            .ok_or(ErrorCode::InvalidArgument)?;
+    let buf = long_msg::serialize_long_update_times_request(op_id, flags, times, path)
+        .ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsUpdateTimesAtRequestPart, op_id)
 }
@@ -667,13 +656,12 @@ pub fn send_update_times_at_request(
 /// reuses the lstat request wire format (path in, [`LstatResponse`] out) and is
 /// distinguished only by the `HostFsPathStat*` headers. Uses the single-message inline
 /// form when the path fits within [`MAX_INLINE_PATH_LEN`], and falls back to a
-/// multi-part request otherwise.
-pub fn send_pathstat_request(path: &HostResolvedPath, op_id: OperationId) -> Result<(), ErrorCode> {
-    let relative = path.as_str();
-    let path_bytes = relative.as_bytes();
-
+/// multi-part request otherwise, which a path with a base always takes.
+pub fn send_pathstat_request(path: RequestPath<'_>, op_id: OperationId) -> Result<(), ErrorCode> {
     // Inline fast path: avoids the multi-part assembler when the path fits.
-    if let Some(req) = LstatRequest::from_path(path_bytes) {
+    if path.base() == HOSTFS_NO_BASE
+        && let Some(req) = LstatRequest::from_path(path.path())
+    {
         let payload = req.serialize(SystemCallMessageKind::HostFsPathStatRequest as u16, op_id);
         return if send_request(&payload) {
             Ok(())
@@ -683,8 +671,22 @@ pub fn send_pathstat_request(path: &HostResolvedPath, op_id: OperationId) -> Res
     }
 
     // Serialize the multi-part body via hostfs-api (reuses the lstat wire format).
-    let buf = long_msg::serialize_long_lstat_request(op_id, path_bytes)
-        .ok_or(ErrorCode::InvalidArgument)?;
+    let buf =
+        long_msg::serialize_long_lstat_request(op_id, path).ok_or(ErrorCode::InvalidArgument)?;
 
     send_long_request(&buf, SystemCallMessageKind::HostFsPathStatRequestPart, op_id)
+}
+
+/// Sends a request for the path from the hostfs mount point of the directory of a remote
+/// descriptor, which follows the directory wherever a rename takes it, to hostfsd. hostfsd answers
+/// it as a READLINK request.
+pub fn send_directory_path_request(remote_fd: i32, op_id: OperationId) -> Result<(), ErrorCode> {
+    let payload: [u8; Message::PAYLOAD_SIZE] = StatRequest { fd: remote_fd }
+        .serialize(SystemCallMessageKind::HostFsDirectoryPathRequest as u16, op_id);
+
+    if send_request(&payload) {
+        Ok(())
+    } else {
+        Err(ErrorCode::IoErr)
+    }
 }
