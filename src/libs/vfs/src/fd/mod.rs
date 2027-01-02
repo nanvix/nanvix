@@ -2358,6 +2358,17 @@ pub fn vfs_dup(oldfd: c_int) -> Result<c_int, Fat32Error> {
     })
 }
 
+/// Reports whether `fd` and `other` share an open file description, as a descriptor and a duplicate
+/// of it do, so that [`vfs_dup2`] of one onto the other leaves the latter its description.
+///
+/// Returns `false` if either descriptor is invalid. This does not modify the descriptor table.
+pub fn vfs_same_description(fd: c_int, other: c_int) -> bool {
+    match (entry_arc(fd), entry_arc(other)) {
+        (Ok(file), Ok(other_file)) => Arc::ptr_eq(&file, &other_file),
+        _ => false,
+    }
+}
+
 /// Re-points `newfd` at `oldfd`'s open file description (POSIX `dup2`).
 ///
 /// After a successful call `newfd` aliases the same open file description as `oldfd` — sharing its

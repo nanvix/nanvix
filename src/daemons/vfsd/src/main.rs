@@ -37,9 +37,15 @@ extern crate nvx;
 #[cfg(target_os = "nanvix")]
 extern crate nvx_crt0;
 
-// The unit tests run on the host, which lacks the POSIX threads of the guest.
+// The unit tests run on the host, on which kernel calls fault, and which lacks the POSIX threads of
+// the guest.
 #[cfg(test)]
-use self::tests::pthread;
+use self::tests::{
+    kcall,
+    pthread,
+};
+#[cfg(not(test))]
+use ::sys::kcall;
 #[cfg(not(test))]
 use ::syscall::pthread;
 

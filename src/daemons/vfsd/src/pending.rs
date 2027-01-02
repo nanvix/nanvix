@@ -784,7 +784,7 @@ pub(crate) fn prepare_read_error(
 pub(crate) fn register_deferred_empty(
     response_context: ResponseContext,
 ) -> Result<(), ::sys::error::Error> {
-    match ::sys::kcall::ipc::__kcall_push_tagged_deferred(
+    match crate::kcall::ipc::__kcall_push_tagged_deferred(
         response_context.source_pid(),
         response_context.source_tid(),
         response_context.request_id(),

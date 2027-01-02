@@ -127,6 +127,7 @@ int main(int argc, const char *argv[])
     test_open_descriptor_flags(); // requires mkdir(), fcntl(), fork(), unlink() and rmdir().
     test_pipe2();                 // requires fcntl(), fork(), read(), write() and close().
     test_dup3();                  // requires open(), fcntl(), fork(), lseek() and unlink().
+    test_pipe_displaced();        // requires pipe(), dup(), dup2(), dup3(), fork() and alarm().
     test_create_unlink(); // tests open() and unlink().
     test_write_read();    // tests open(), close() and unlink.
     test_write_visibility(); // requires open(), write(), read(), stat(), ftruncate() and unlink().

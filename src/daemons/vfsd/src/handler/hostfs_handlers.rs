@@ -109,25 +109,10 @@ pub(crate) fn handle_close_with_hostfs(
     let req: CloseRequest = CloseRequest::from_bytes(msg.payload);
     let (fd, flags): (i32, u32) = (req.fd, req.flags);
 
-    // Pipe close: if this drops the last reference to an end, fire the matching wakeup so any
-    // suspended counterparts observe EOF (write end gone) or `EPIPE` (read end gone).
-    if let Some((pipe_id, is_write)) = ::vfs::fd::vfs_pipe_id(fd) {
-        let last_ref: bool = ::vfs::fd::vfs_pipe_is_last_ref(fd);
-        let response: Message = super::short::handle_close(source, msg);
-        if last_ref {
-            if is_write {
-                super::pipe::wake_all_readers_eof(pipe_id, pipe_wait);
-            } else {
-                super::pipe::fail_all_writers_epipe(pipe_id, pipe_wait);
-            }
-        }
-        return Some(response);
-    }
-
-    // Pseudo-terminal close: the requests suspended on the descriptor fail, and closing the last
-    // descriptor of an end may hang its pair up, so the callers parked on the pair are revived to
-    // observe it.
-    if let Some(channels) = ::vfs::fd::vfs_pty_channels(fd) {
+    // Pipe or pseudo-terminal close: the requests suspended on the descriptor fail, and closing the
+    // last descriptor of an end leaves the other end at EOF, broken, or hung up, so the callers
+    // parked through other descriptors are revived to observe it.
+    if let Some(channels) = super::pipe::wait_channels(fd) {
         let response: Message = super::short::handle_close(source, msg);
         super::pipe::fail_displaced_requests(source_pid, fd, channels, pipe_wait);
         return Some(response);
@@ -243,11 +228,11 @@ fn close_locally(
 /// per-descriptor flags that the request carries (none for `dup2`), set as its slot is re-pointed,
 /// so the flags of `dup3()` take effect atomically. Unknown flags are rejected with `EINVAL`. The
 /// descriptor previously held by `newfd` is closed with the *same* last-reference accounting as a
-/// real `close`: a displaced pipe end fires its EOF/`EPIPE` wakeup, a displaced pseudo-terminal
-/// descriptor fails the requests suspended on it, and a displaced host-backed last reference has
-/// its remote handle closed on hostfsd. That remote close is fire-and-forget — POSIX specifies that
-/// `dup2`'s implicit close ignores errors — so no pending op is registered and the main loop
-/// discards hostfsd's acknowledgement via the `FIRE_AND_FORGET` sentinel.
+/// real `close`: a displaced pipe end fires its EOF/`EPIPE` wakeup, a displaced pipe or
+/// pseudo-terminal descriptor fails the requests suspended on it, and a displaced host-backed last
+/// reference has its remote handle closed on hostfsd. That remote close is fire-and-forget — POSIX
+/// specifies that `dup2`'s implicit close ignores errors — so no pending op is registered and the
+/// main loop discards hostfsd's acknowledgement via the `FIRE_AND_FORGET` sentinel.
 ///
 /// Because the remote reclaim never blocks, this returns a response synchronously rather than
 /// deferring like the hostfs-aware close path.
@@ -277,14 +262,14 @@ pub(crate) fn handle_dup2(
 
     // Capture whatever last-reference reclaim the descriptor displaced from `newfd` owes — exactly
     // as a close of `newfd` would — before re-pointing the slot. If `newfd` already aliases
-    // `oldfd`'s description it is not a last reference, so nothing is reclaimed.
-    let displaced_pipe: Option<(u64, bool)> =
-        ::vfs::fd::vfs_pipe_id(newfd).filter(|_| ::vfs::fd::vfs_pipe_is_last_ref(newfd));
+    // `oldfd`'s description it is not a last reference, so nothing is reclaimed, and the requests
+    // suspended on it go on, as it keeps its description.
     let displaced_hostfs: Option<i32> =
         ::vfs::fd::vfs_hostfs_remote_fd(newfd).filter(|_| ::vfs::fd::vfs_hostfs_is_last_ref(newfd));
     let displaced_socket: Option<i32> =
         ::vfs::fd::vfs_socket_remote_fd(newfd).filter(|_| ::vfs::fd::vfs_socket_is_last_ref(newfd));
-    let displaced_pty: Option<(u64, u64)> = ::vfs::fd::vfs_pty_channels(newfd);
+    let displaced_channels: Option<(u64, u64)> = super::pipe::wait_channels(newfd)
+        .filter(|_| !::vfs::fd::vfs_same_description(oldfd, newfd));
 
     // Perform the authoritative table mutation: `newfd` now aliases `oldfd`'s description. This
     // drops the displaced description locally; its external reclaim is performed below.
@@ -292,18 +277,9 @@ pub(crate) fn handle_dup2(
         return build_error(source, fat32_to_error_code(&e));
     }
 
-    // A displaced pipe end fires the same EOF/`EPIPE` wakeup that closing it would.
-    if let Some((pipe_id, was_write)) = displaced_pipe {
-        if was_write {
-            super::pipe::wake_all_readers_eof(pipe_id, pipe_wait);
-        } else {
-            super::pipe::fail_all_writers_epipe(pipe_id, pipe_wait);
-        }
-    }
-
-    // A displaced pseudo-terminal descriptor fails the requests suspended on it, and revives the
-    // callers parked on its pair, as closing it would.
-    if let Some(channels) = displaced_pty {
+    // A displaced pipe or pseudo-terminal descriptor fails the requests suspended on it, and
+    // revives the callers parked through other descriptors, as closing it would.
+    if let Some(channels) = displaced_channels {
         super::pipe::fail_displaced_requests(source_pid, newfd, channels, pipe_wait);
     }
 
