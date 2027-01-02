@@ -432,13 +432,15 @@ impl LineDiscipline {
         [b'^', byte ^ 0x40]
     }
 
-    /// Returns whether a read can complete without waiting for more input.
+    /// Returns whether `poll()` reports the terminal as readable: whether the cooked queue holds a
+    /// byte or an end-of-file, or the input is closed.
+    ///
+    /// Reads honor `VMIN` and `VTIME` only when both are zero, so one byte is enough in
+    /// non-canonical mode. With both zero, a read of an empty queue returns at once, but without
+    /// any byte: as on Linux, this does not make the terminal readable, or a program that polls
+    /// before it reads would spin.
     pub fn is_readable(&self) -> bool {
-        !self.ready.is_empty()
-            || self.input_closed
-            || (!self.canonical()
-                && self.termios.c_cc[termios::VMIN] == 0
-                && self.termios.c_cc[termios::VTIME] == 0)
+        !self.ready.is_empty() || self.input_closed
     }
 
     /// Copies the bytes an immediate read would return without consuming terminal state.

@@ -4117,6 +4117,55 @@ fn console_device_outlives_init_stdin() {
     forget_processes(&[root, child]);
 }
 
+/// Tests that the console and `/dev/tty` poll readable only once a read has something to return: a
+/// complete line or an end-of-file in canonical mode, and a byte in raw mode, also with `VMIN` and
+/// `VTIME` zero, where a read of an empty terminal returns at once. Closed input makes them
+/// readable too.
+#[test]
+fn terminals_poll_readable_only_with_input() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let root: ProcessIdentifier = root_process_identifier();
+    vfs_seed_root_console(root);
+    set_current_process(root);
+    let tty: c_int = vfs_open("/dev/tty", file_access_mode::O_RDWR).expect("open tty");
+    let assert_poll = |expected: c_short, state: &str| {
+        for fd in [STDIN_FILENO, tty] {
+            assert_eq!(vfs_poll(fd, POLLIN), Ok(expected), "{state} (fd={fd})");
+        }
+    };
+    let push = |input: &[u8]| {
+        vfs_console_push_input(STDIN_FILENO, input).expect("push console input");
+    };
+    let mut buf: [u8; 4] = [0; 4];
+
+    push(b"a");
+    assert_poll(0, "an incomplete line");
+    push(b"\n");
+    assert_poll(POLLIN, "a complete line");
+    assert_eq!(vfs_console_read(tty, &mut buf), Ok(ConsoleReadOutcome::Read(2)));
+    push(b"\x04");
+    assert_poll(POLLIN, "an end-of-file");
+    assert_eq!(vfs_console_read(tty, &mut buf), Ok(ConsoleReadOutcome::Eof));
+    assert_poll(0, "no input in canonical mode");
+
+    let mut raw: Termios = vfs_tty_get_termios(tty).expect("tty get termios");
+    raw.c_lflag &= !::sysapi::termios::ICANON;
+    raw.c_cc[::sysapi::termios::VMIN] = 0;
+    raw.c_cc[::sysapi::termios::VTIME] = 0;
+    vfs_tty_set_termios(tty, raw).expect("tty set termios");
+    assert_eq!(vfs_console_read(tty, &mut buf), Ok(ConsoleReadOutcome::Read(0)));
+    assert_poll(0, "no input in raw mode, though a read returns at once");
+    push(b"x");
+    assert_poll(POLLIN, "a byte in raw mode");
+    assert_eq!(vfs_console_read(tty, &mut buf), Ok(ConsoleReadOutcome::Read(1)));
+    assert_poll(0, "the byte was read");
+    vfs_console_push_eof(tty).expect("close console input");
+    assert_poll(POLLIN, "closed input");
+
+    forget_processes(&[root]);
+}
+
 /// Tests that a forked child observes the parent's terminal attributes, because the shared
 /// terminal object flows down the fork with the console descriptor slots.
 #[test]

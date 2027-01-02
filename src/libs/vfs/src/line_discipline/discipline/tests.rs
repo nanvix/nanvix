@@ -310,15 +310,16 @@ fn noflsh_preserves_input_on_signal() {
     assert_eq!(read_bytes(&mut ld, 16), b"partial\n");
 }
 
-/// Tests that noncanonical `VMIN=0,VTIME=0` reads complete immediately when empty.
+/// Tests that noncanonical `VMIN=0,VTIME=0` reads complete immediately when empty, which does not
+/// make the terminal readable.
 #[test]
-fn raw_zero_min_zero_time_is_immediately_readable() {
+fn raw_zero_min_zero_time_reads_complete_immediately() {
     let mut ld: LineDiscipline = LineDiscipline::default();
     clear_lflag(&mut ld, ICANON | ECHO);
     ld.termios.c_cc[termios::VMIN] = 0;
     ld.termios.c_cc[termios::VTIME] = 0;
 
-    assert!(ld.is_readable());
+    assert!(!ld.is_readable(), "a read returns neither a byte nor end-of-file");
     assert_eq!(ld.read(&mut [0u8; 1]), ConsoleReadOutcome::Read(0));
 }
 

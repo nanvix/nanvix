@@ -302,9 +302,7 @@ impl PairState {
     /// Returns the events that complete at once on the slave.
     pub(crate) fn slave_poll(&self, events: c_short) -> c_short {
         let mut revents: c_short = 0;
-        // Ready when a read returns a byte or end-of-file at once. Reads, like polls, honor `VMIN`
-        // only when it and `VTIME` are zero, so one queued byte is enough in raw mode.
-        if matches!(self.slave_peek(&mut [0; 1]), PipeReadOutcome::Read(1) | PipeReadOutcome::Eof) {
+        if self.discipline.is_readable() {
             revents |= events & READ_EVENTS;
         }
         // A write progresses whatever its first byte, so a newline that a carriage return precedes
