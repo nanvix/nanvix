@@ -163,6 +163,9 @@ pub(crate) fn raw_latch() -> RawSocket {
         if latch == INVALID_SOCKET {
             return INVALID_SOCKET;
         }
+        if no_inherit(latch) == INVALID_SOCKET {
+            return INVALID_SOCKET;
+        }
         let mut addr: SockaddrIn = SockaddrIn {
             sin_family: AF_INET as SaFamilyT,
             sin_port: 0,
@@ -415,8 +418,9 @@ pub(crate) unsafe fn raw_accept(
 }
 
 /// Switches the socket `socket`, which was just created, to non-blocking mode with
-/// `ioctlsocket(FIONBIO)`, and closes it if that fails. Returns the socket, or [`INVALID_SOCKET`]
-/// if it is invalid or was closed, with the error retrievable via `WSAGetLastError`.
+/// `ioctlsocket(FIONBIO)` and makes it non-inheritable, and closes it if either fails. Returns the
+/// socket, or [`INVALID_SOCKET`] if it is invalid or was closed, with the error retrievable via
+/// `WSAGetLastError`.
 ///
 /// # Safety
 ///
@@ -426,10 +430,37 @@ unsafe fn nonblocking(socket: RawSocket) -> RawSocket {
         return INVALID_SOCKET;
     }
     let mut mode: libc::c_ulong = 1;
-    if winsock::ioctlsocket(socket, winsock::FIONBIO, &mut mode) == 0 {
+    if winsock::ioctlsocket(socket, winsock::FIONBIO, &mut mode) != 0 {
+        let error: libc::c_int = winsock::WSAGetLastError();
+        winsock::closesocket(socket);
+        winsock::WSASetLastError(error);
+        return INVALID_SOCKET;
+    }
+    // Winsock sockets are inheritable by default, so any child spawned while one is open would
+    // keep its address bound and its connection alive after the backend closes it.
+    no_inherit(socket)
+}
+
+/// Clears `HANDLE_FLAG_INHERIT` on the socket `socket` and closes it if that fails. Returns the
+/// socket, or [`INVALID_SOCKET`] if it is invalid or was closed, with the error retrievable via
+/// `WSAGetLastError`.
+///
+/// # Safety
+///
+/// `socket` must be [`INVALID_SOCKET`] or a socket of this process that no one else uses yet.
+unsafe fn no_inherit(socket: RawSocket) -> RawSocket {
+    if socket == INVALID_SOCKET {
+        return INVALID_SOCKET;
+    }
+    if ::windows_sys::Win32::Foundation::SetHandleInformation(
+        socket as ::windows_sys::Win32::Foundation::HANDLE,
+        ::windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
+        0,
+    ) != 0
+    {
         return socket;
     }
-    let error: libc::c_int = winsock::WSAGetLastError();
+    let error: libc::c_int = ::windows_sys::Win32::Foundation::GetLastError() as libc::c_int;
     winsock::closesocket(socket);
     winsock::WSASetLastError(error);
     INVALID_SOCKET
