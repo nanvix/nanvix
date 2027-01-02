@@ -4,7 +4,7 @@
 //! Non-blocking pipe write outcome.
 
 /// Outcome of a non-blocking pipe write attempt.
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum PipeWriteOutcome {
     /// Appended `N` bytes.
     Wrote(usize),

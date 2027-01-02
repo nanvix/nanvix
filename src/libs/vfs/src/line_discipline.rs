@@ -1,7 +1,7 @@
 // Copyright(c) The Maintainers of Nanvix.
 // Licensed under the MIT License.
 
-//! In-guest terminal line discipline for the vfsd console backend.
+//! In-guest terminal line discipline for the vfsd console backend and the pseudo-terminal slaves.
 
 //==================================================================================================
 // Modules

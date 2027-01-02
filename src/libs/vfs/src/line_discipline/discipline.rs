@@ -168,6 +168,7 @@ impl LineDiscipline {
     /// Processed echo ends a committed line with a carriage-return/newline pair. Unprocessed echo
     /// ends it with a bare newline, for a caller that applies its output processing (`OPOST` and
     /// `ONLCR`) to the echo as to any output, as a pseudo-terminal does.
+    /// A signal character that flushes the input drops its unprocessed echo, as Linux does.
     pub fn set_unprocessed_echo(&mut self, unprocessed: bool) {
         self.unprocessed_echo = unprocessed;
     }
@@ -306,6 +307,10 @@ impl LineDiscipline {
                     None
                 };
                 if let Some(signal) = signal {
+                    // As on Linux, a pseudo-terminal drops the echo of the input that it flushes.
+                    if !no_flush && self.unprocessed_echo {
+                        echo.clear();
+                    }
                     if echo_on {
                         echo.extend_from_slice(&Self::caret(byte));
                     }

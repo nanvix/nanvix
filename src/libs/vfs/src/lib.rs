@@ -89,7 +89,7 @@ pub mod file;
 /// Files, owners, and table of the `flock()` locks.
 pub mod flock;
 
-/// Terminal line discipline backing the vfsd console device.
+/// Terminal line discipline backing the vfsd console device and the pseudo-terminal slaves.
 pub mod line_discipline;
 
 /// Mount table and path resolution.
@@ -106,6 +106,9 @@ pub mod path;
 
 /// In-memory pipe buffers for POSIX unnamed pipes.
 pub mod pipe;
+
+/// Pseudo-terminal pairs.
+pub mod pty;
 
 /// Record locks of `fcntl()`.
 pub mod record_lock;
