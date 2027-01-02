@@ -70,8 +70,8 @@ use ::syslog::trace_syscall;
 /// - `EACCES`: `fd` is not open for reading, or `flags` holds `MAP_SHARED`, `prot` holds
 ///   `PROT_WRITE`, and `fd` is not open for writing.
 /// - `EOVERFLOW`: the mapping ends past the largest offset of a file.
-/// - `EMFILE`: `flags` holds `MAP_SHARED`, `fd` is open for reading and writing, and no descriptor
-///   above the standard streams is free below the soft limit on open files (see below).
+/// - `EMFILE`: `flags` holds `MAP_SHARED`, `fd` is open for reading and writing, and no internal
+///   descriptor of the C library is free for the duplicate of `fd` (see below).
 /// - `ENOMEM`: there is not enough memory or virtual address space.
 ///
 /// # Safety
@@ -100,13 +100,10 @@ use ::syslog::trace_syscall;
 ///   `fork()`. A byte that both change holds in the file the value that was written back last.
 /// - A shared mapping of a file that may be written keeps a copy of the bytes of the file, to tell
 ///   the bytes that changed, and writes them back through a duplicate of `fd` with `FD_CLOEXEC`
-///   set, the lowest free descriptor at or above 1024 (`MAX_OPEN_FDS / 2`), which it closes once
-///   its last page is unmapped. The program must not close or replace that descriptor: closing it
-///   makes the write-backs fail, and replacing it, with `dup2()` or `dup3()`, or by closing it and
-///   reusing its number, redirects them to another file, whose descriptor the mapping then closes.
-///   If none is free from 1024 below the soft `RLIMIT_NOFILE`, the duplicate is the lowest free
-///   descriptor above the standard streams instead, which may be one that the program expects
-///   `open()` to return.
+///   set, which it closes once its last page is unmapped. The duplicate is an internal descriptor
+///   of the C library, from 2048 (`MAX_OPEN_FDS`) up, which `open()`, `dup()`, and `fcntl()` never
+///   return, which programs cannot make a duplicate with `dup2()` or `dup3()`, and which the soft
+///   `RLIMIT_NOFILE` does not bound.
 ///   The child of a `fork()` that ran while another thread mapped the file, or unmapped the last
 ///   page of the mapping, keeps the duplicate open until it exits or replaces its image.
 /// - A mapping of a shared-memory object maps its memory: a shared one shares it with every process

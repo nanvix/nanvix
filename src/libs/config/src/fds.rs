@@ -14,6 +14,14 @@
 /// carved-out sub-range. Once a process exhausts it, allocating a descriptor fails with `EMFILE`.
 pub const MAX_OPEN_FDS: i32 = 2048;
 
+/// Number of internal descriptors, which follow the flat namespace, from [`MAX_OPEN_FDS`] up.
+///
+/// `vfsd` hands them out only to the C library, which holds them for its own use, such as the
+/// duplicates of the descriptors of asynchronous I/O requests and of shared mappings of files.
+/// Programs cannot allocate them, nor target them with `dup2()` or `dup3()`, and the soft limit on
+/// open files does not bound them.
+pub const MAX_INTERNAL_FDS: i32 = 2048;
+
 /// Base value of `networkd`'s internal socket descriptor space.
 ///
 /// `networkd` numbers the endpoints it owns by offsetting its host-side descriptors by this base.

@@ -5288,6 +5288,90 @@ fn dup_from_allocates_at_or_above_min() {
     forget_processes(&[pid]);
 }
 
+/// Tests that `vfs_dup_internal` duplicates a descriptor into the lowest free internal descriptor,
+/// from `MAX_OPEN_FDS` up, with the requested descriptor flags, whatever the soft limit on open
+/// files, that programs can neither allocate nor target internal descriptors, that the internal
+/// descriptors run out, and that closing one releases it.
+#[test]
+fn internal_descriptors_lie_beyond_those_of_programs() {
+    let _guard = FORK_TEST_GUARD.lock();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7531);
+    set_current_process(pid);
+
+    let fd: c_int = vfs_alloc_hostfs(64, false, None, file_access_mode::O_RDONLY).expect("alloc");
+    set_open_files_limits(0, MAX_OPEN_FDS).expect("the soft limit can be lowered to zero");
+    let flags: FdFlags = FdFlags::try_from_bits(FD_CLOEXEC | FD_CLOFORK).expect("valid flags");
+    let internal: c_int = vfs_dup_internal(fd, flags).expect("internal duplicate");
+    assert_eq!(internal, MAX_OPEN_FDS, "the first internal descriptor follows those of programs");
+    assert_eq!(vfs_get_fd_flags(internal), Some(flags), "the duplicate has the requested flags");
+    assert!(
+        Arc::ptr_eq(&entry_arc(fd).unwrap(), &entry_arc(internal).unwrap()),
+        "an internal duplicate must alias the same open file description"
+    );
+    let closed: Result<c_int, Fat32Error> = vfs_dup_internal(internal + 1, flags);
+    assert_eq!(closed, Err(Fat32Error::InvalidFd), "a descriptor that is not open is rejected");
+
+    // Programs allocate below the soft limit only, and `dup2()` targets no internal descriptor.
+    assert_eq!(vfs_dup(fd).unwrap_err(), Fat32Error::TooManyOpenFiles, "dup() under zero");
+    set_open_files_limits(MAX_OPEN_FDS, MAX_OPEN_FDS).expect("the soft limit can be raised back");
+    let from: Result<c_int, Fat32Error> = vfs_dup_from(fd, internal);
+    assert_eq!(from, Err(Fat32Error::InvalidArgument), "F_DUPFD from an internal descriptor");
+    assert_eq!(vfs_dup2(fd, internal), Err(Fat32Error::InvalidFd), "dup2() onto a held one");
+    assert_eq!(vfs_dup2(fd, internal + 1), Err(Fat32Error::InvalidFd), "dup2() onto a free one");
+    let dup3: Result<c_int, Fat32Error> = vfs_dup2_with_flags(fd, internal, flags);
+    assert_eq!(dup3, Err(Fat32Error::InvalidFd), "dup3() onto a held one");
+    assert_eq!(vfs_get_fd_flags(internal), Some(flags), "failed calls leave it alone");
+
+    // The internal descriptors run out, and closing one releases it for the next duplicate.
+    let mut last: c_int = internal;
+    for _ in 1..MAX_INTERNAL_FDS {
+        last = vfs_dup_internal(fd, FdFlags::default()).expect("free internal descriptor");
+    }
+    assert_eq!(last, MAX_OPEN_FDS + MAX_INTERNAL_FDS - 1, "the internal descriptors end");
+    let full: Result<c_int, Fat32Error> = vfs_dup_internal(fd, flags);
+    assert_eq!(full, Err(Fat32Error::TooManyOpenFiles), "no internal descriptor is free");
+    vfs_close(internal).expect("an internal descriptor can be closed");
+    assert_eq!(vfs_get_fd_flags(internal), None, "closing an internal descriptor releases it");
+    assert_eq!(vfs_dup_internal(fd, flags), Ok(internal), "the next duplicate takes it again");
+
+    forget_processes(&[pid]);
+}
+
+/// Tests that `fork()` drops the internal descriptors flagged close-on-fork from the child, and
+/// copies the others, that `exec()` closes those flagged close-on-exec, and that the exit of the
+/// process reclaims the files that only they still refer to.
+#[test]
+fn internal_descriptors_follow_fork_exec_and_exit() {
+    let _guard = FORK_TEST_GUARD.lock();
+    let (parent, child): (ProcessIdentifier, ProcessIdentifier) =
+        (ProcessIdentifier::from(0x7532), ProcessIdentifier::from(0x7533));
+    set_current_process(parent);
+
+    let fd: c_int = vfs_alloc_hostfs(65, false, None, file_access_mode::O_RDONLY).expect("alloc");
+    let held: FdFlags = FdFlags::try_from_bits(FD_CLOEXEC | FD_CLOFORK).expect("valid flags");
+    let shared: FdFlags = FdFlags::try_from_bits(FD_CLOEXEC).expect("valid flags");
+    let request: c_int = vfs_dup_internal(fd, held).expect("duplicate of a request");
+    let mapping: c_int = vfs_dup_internal(fd, shared).expect("duplicate of a shared mapping");
+
+    vfs_fork_clone(parent, child).expect("fork clone should succeed");
+    set_current_process(child);
+    assert_eq!(vfs_get_fd_flags(request), None, "a close-on-fork descriptor is dropped");
+    assert_eq!(vfs_get_fd_flags(mapping), Some(shared), "the other one is inherited");
+    drop(vfs_exec_cloexec(child));
+    assert_eq!(vfs_get_fd_flags(mapping), None, "a close-on-exec descriptor is closed");
+    assert_eq!(vfs_hostfs_remote_fd(fd), Some(65), "the descriptor of the program stays open");
+
+    set_current_process(parent);
+    assert_eq!(vfs_get_fd_flags(request), Some(held), "the parent keeps its descriptors");
+    vfs_close(fd).expect("close the descriptor of the program");
+    set_current_process(child);
+    vfs_close(fd).expect("close the descriptor of the program");
+    let reclaim: ProcessExitReclaim = vfs_process_exit(parent);
+    assert_eq!(reclaim.orphaned_hostfs_fds, [65], "exit reclaims the file of the internal ones");
+
+    forget_processes(&[parent, child]);
+}
+
 /// Tests that `vfs_dup2` re-points `newfd` at `oldfd`'s description across backends and that the
 /// previous occupant of `newfd` is released.
 #[test]

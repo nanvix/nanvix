@@ -121,15 +121,16 @@ pub fn fcntl(fd: i32, cmd: i32, arg: Option<c_int>) -> Result<c_int, Error> {
 }
 
 /// Returns whether `cmd` is one of the descriptor-duplication `fcntl` commands (`F_DUPFD` and its
-/// close-on-exec / close-on-fork variants), which allocate a new descriptor rather than querying or
-/// setting a flag.
+/// close-on-exec / close-on-fork variants, and the internal duplication of the C library), which
+/// allocate a new descriptor rather than querying or setting a flag.
 fn is_dup_command(cmd: i32) -> bool {
     use ::sysapi::fcntl::file_control_request::{
         F_DUPFD,
         F_DUPFD_CLOEXEC,
         F_DUPFD_CLOFORK,
+        F_DUPFD_INTERNAL,
     };
-    matches!(cmd, F_DUPFD | F_DUPFD_CLOEXEC | F_DUPFD_CLOFORK)
+    matches!(cmd, F_DUPFD | F_DUPFD_CLOEXEC | F_DUPFD_CLOFORK | F_DUPFD_INTERNAL)
 }
 
 /// Returns whether `cmd` is an `fcntl` command that vfsd serves on the slot of any descriptor,

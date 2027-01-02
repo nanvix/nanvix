@@ -165,6 +165,10 @@ pub mod file_control_request {
     pub const F_DUPFD_CLOEXEC: c_int = 14;
     /// Duplicate the file descriptor and set the close-on-fork flag.
     pub const F_DUPFD_CLOFORK: c_int = 15;
+    /// Duplicate the file descriptor into an internal descriptor of the C library, from
+    /// `MAX_OPEN_FDS` up, with the descriptor flags of the argument. Nanvix-specific: it is not
+    /// exported to C, and the `fcntl()` of C rejects it.
+    pub const F_DUPFD_INTERNAL: c_int = 0x1_0000;
 }
 
 /// Record lock types for the `l_type` field of [`flock`].

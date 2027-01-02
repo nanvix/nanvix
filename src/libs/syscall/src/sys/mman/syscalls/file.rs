@@ -58,12 +58,9 @@ use ::arch::mem::{
     PAGE_ALIGNMENT,
     PAGE_SIZE,
 };
-use ::config::{
-    fds::MAX_OPEN_FDS,
-    memory_layout::{
-        USER_MMAP_END_RAW,
-        USER_MMAP_SIZE,
-    },
+use ::config::memory_layout::{
+    USER_MMAP_END_RAW,
+    USER_MMAP_SIZE,
 };
 use ::core::{
     ops::Range,
@@ -90,9 +87,12 @@ use ::sys::{
     },
 };
 use ::sysapi::{
-    fcntl::file_control_request::{
-        F_DUPFD_CLOEXEC,
-        F_GETFL,
+    fcntl::{
+        file_control_request::{
+            F_DUPFD_INTERNAL,
+            F_GETFL,
+        },
+        file_descriptor_flags::FD_CLOEXEC,
     },
     ffi::c_int,
     sys_mman::prot_flags::{
@@ -105,7 +105,6 @@ use ::sysapi::{
         mode_t,
         off_t,
     },
-    unistd::STDERR_FILENO,
 };
 
 //==================================================================================================
@@ -114,11 +113,6 @@ use ::sysapi::{
 
 /// Largest number of bytes of a file that one read into a mapping requests.
 const READ_CHUNK_SIZE: usize = 1 << 20;
-
-/// Lowest descriptor that the duplicate of the descriptor of a shared mapping takes, so that it
-/// stays clear of the low descriptors that programs expect `open()` to return, unless none is free
-/// from it below the soft limit on open files (see [`share_file()`]).
-const SHARED_FILE_MIN_FD: c_int = MAX_OPEN_FDS / 2;
 
 /// Largest number of changed bytes that a write-back copies at once, into a buffer on its stack, so
 /// that it never allocates memory: it runs as the process exits, which a signal handler may do.
@@ -167,12 +161,13 @@ struct ChangedBytes {
 impl Drop for SharedFile {
     /// Closes the duplicate of the descriptor, which no run of a shared mapping uses anymore, once
     /// no write-back runs, as write-backs use the descriptor without a reference to the file, so
-    /// that none is left in the child of a `fork()`. The runs are dropped with the map of memory
-    /// segments unlocked, as closing a descriptor takes the descriptor cache, which comes before
-    /// the map in the lock order.
+    /// that none is left in the child of a `fork()`. The C library holds the duplicate for its own
+    /// use, so closing it gives up no record lock of the process on the file. The runs are dropped
+    /// with the map of memory segments unlocked, as closing a descriptor takes the descriptor cache,
+    /// which comes before the map in the lock order.
     fn drop(&mut self) {
         let _writer: Result<WriteBackGuard, Error> = lock_write_back();
-        if let Err(_error) = crate::unistd::close(self.fd()) {
+        if let Err(_error) = crate::unistd::syscall::close_internal(self.fd()) {
             ::syslog::warn!("drop(): failed to close (fd={}, error={_error:?})", self.fd());
         }
         SHARED_FILES.fetch_sub(1, Ordering::Relaxed);
@@ -225,9 +220,11 @@ impl Drop for SharedFile {
 ///   was read.
 /// - [`ErrorCode::PermissionDenied`]: `fd` is not open for reading, or the mapping is shared and
 ///   writable, and `fd` is not open for writing.
-/// - Any error of `mmap()`, `pread()`, `mprotect()`, or `fcntl(F_DUPFD_CLOEXEC)`, and for a
-///   shared-memory object, any error of [`map_object()`], such as
-///   [`ErrorCode::NoSuchDeviceOrAddress`] for a mapping past its last page.
+/// - [`ErrorCode::TooManyOpenFiles`]: The mapping is shared, `fd` is open for writing, and no
+///   internal descriptor is free for the duplicate of `fd` that the mapping writes back through.
+/// - Any error of `mmap()`, `pread()`, `mprotect()`, or `fcntl()`, and for a shared-memory object,
+///   any error of [`map_object()`], such as [`ErrorCode::NoSuchDeviceOrAddress`] for a mapping
+///   past its last page.
 ///
 pub fn mmap_file(
     length: usize,
@@ -544,29 +541,11 @@ fn check_file(
         })
 }
 
-/// Duplicates the descriptor of a shared mapping, for the mapping to write back through.
+/// Duplicates the descriptor of a shared mapping into an internal descriptor of the C library,
+/// close-on-exec, for the mapping to write back through. It fails with
+/// [`ErrorCode::TooManyOpenFiles`] if no internal descriptor is free.
 fn share_file(fd: RawFileDescriptor) -> Result<Arc<SharedFile>, Error> {
-    let result: Result<c_int, Error> =
-        crate::fcntl::fcntl(fd, F_DUPFD_CLOEXEC, Some(SHARED_FILE_MIN_FD));
-    let duplicate: c_int = match result {
-        // No descriptor is free from the usual minimum (`EMFILE`), or the soft limit on open files
-        // is at or below it (`EINVAL`), so take the lowest free one above the standard streams.
-        Err(error)
-            if matches!(error.code, ErrorCode::TooManyOpenFiles | ErrorCode::InvalidArgument) =>
-        {
-            // That minimum is invalid only under a soft limit that leaves no descriptor above it.
-            let low: c_int = STDERR_FILENO + 1;
-            crate::fcntl::fcntl(fd, F_DUPFD_CLOEXEC, Some(low)).map_err(|error| {
-                match error.code {
-                    ErrorCode::InvalidArgument => {
-                        Error::new(ErrorCode::TooManyOpenFiles, "no free fd")
-                    },
-                    _ => error,
-                }
-            })?
-        },
-        result => result?,
-    };
+    let duplicate: c_int = crate::fcntl::fcntl(fd, F_DUPFD_INTERNAL, Some(FD_CLOEXEC))?;
     SHARED_FILES.fetch_add(1, Ordering::Relaxed);
     let file: Arc<SharedFile> = Arc::new(SharedFile::new(duplicate));
     // Resolve the duplicate now, which records it in the descriptor cache, so that resolving it

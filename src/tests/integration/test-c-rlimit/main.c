@@ -237,28 +237,28 @@ static void test_exec(void)
     wait_success(pid);
 }
 
-// Tests that a file can be mapped shared under a low soft limit on open files: the mapping writes
-// its changes back through a descriptor of its own, which a soft limit of zero leaves none for.
+// Tests that a file can be mapped shared under a low soft limit on open files, also of zero: the
+// mapping writes its changes back through an internal descriptor of the C library, which the soft
+// limit does not bound.
 static void test_shared_mapping(void)
 {
     const rlim_t max = get_limits(RLIMIT_NOFILE).rlim_max;
     const size_t length = (size_t)sysconf(_SC_PAGESIZE);
     const int fd = open(MAPPED_FILE, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    char byte = 0;
     assert((fd >= 0) && (ftruncate(fd, (off_t)length) == 0));
-    set_limits(RLIMIT_NOFILE, LOW_LIMIT, max, 0);
 
-    char *map = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    assert(map != MAP_FAILED);
-    map[0] = 'x';
-    assert(munmap(map, length) == 0);
-    assert((pread(fd, &byte, 1, 0) == 1) && (byte == 'x'));
-
-    set_limits(RLIMIT_NOFILE, 0, max, 0);
+    const rlim_t limits[] = {LOW_LIMIT, 0};
+    for (size_t i = 0; i < (sizeof(limits) / sizeof(limits[0])); i++) {
+        set_limits(RLIMIT_NOFILE, limits[i], max, 0);
+        const char value = (char)('x' + i);
+        char byte = 0;
+        char *map = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        assert(map != MAP_FAILED);
+        map[0] = value;
+        assert(munmap(map, length) == 0);
+        assert((pread(fd, &byte, 1, 0) == 1) && (byte == value));
+    }
     CHECK_ERROR(dup(fd), EMFILE);
-    errno = 0;
-    assert(mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED);
-    assert(errno == EMFILE);
 
     set_limits(RLIMIT_NOFILE, max, max, 0);
     assert((close(fd) == 0) && (unlink(MAPPED_FILE) == 0));

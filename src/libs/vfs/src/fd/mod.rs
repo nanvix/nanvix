@@ -88,7 +88,14 @@ use ::alloc::{
     sync::Arc,
     vec::Vec,
 };
-use ::core::sync::atomic::Ordering;
+use ::config::fds::{
+    MAX_INTERNAL_FDS,
+    MAX_OPEN_FDS,
+};
+use ::core::{
+    ops::Range,
+    sync::atomic::Ordering,
+};
 use ::fat32::{
     Fat32Error,
     FatNode,
@@ -183,6 +190,9 @@ const OPEN_STATUS_FLAGS: c_int = file_access_mode::O_ACCMODE
 
 /// Status flags of an open file description that `F_SETFL` changes.
 const SETTABLE_STATUS_FLAGS: c_int = file_status_flags::O_APPEND | file_status_flags::O_NONBLOCK;
+
+/// Internal descriptors, which only the C library takes (see [`vfs_dup_internal`]).
+const INTERNAL_FDS: Range<c_int> = MAX_OPEN_FDS..(MAX_OPEN_FDS + MAX_INTERNAL_FDS);
 
 //==================================================================================================
 // Global State
@@ -661,7 +671,8 @@ pub fn vfs_exec_cloexec(pid: ProcessIdentifier) -> ProcessExitReclaim {
         (removed, state.record_locks)
     };
     if record_locks {
-        for (fd, slot) in &removed_slots {
+        // The internal descriptors of the C library give up no record lock of the process.
+        for (fd, slot) in removed_slots.iter().filter(|(fd, _)| !is_internal_fd(*fd)) {
             record_lock::closed(pid, *fd, &slot.file);
         }
     }
@@ -2168,7 +2179,8 @@ pub fn vfs_fstat(fd: c_int, buf: &mut ::sysapi::sys_stat::stat) -> Result<(), Fa
 /// In the flat namespace any descriptor present in the process's slot table can be closed by its
 /// raw number, including a low console slot — freeing it for the lowest-free allocator to reuse.
 /// The descriptor is reported if the process locks records (see [`record_lock::take_closed()`]), as
-/// is the descriptor that [`vfs_dup2`] replaces.
+/// is the descriptor that [`vfs_dup2`] replaces, unless it is an internal descriptor of the C
+/// library (see [`vfs_dup_internal`]).
 pub fn vfs_close(fd: c_int) -> Result<(), Fat32Error> {
     close_slot(fd, true)
 }
@@ -2202,7 +2214,7 @@ fn close_slot(fd: c_int, report: bool) -> Result<(), Fat32Error> {
         // The slot — and the open file description it holds — is dropped here, after the registry
         // lock has been released.
         Some((slot, record_locks)) => {
-            if record_locks && report {
+            if record_locks && report && !is_internal_fd(fd) {
                 record_lock::closed(pid, fd, &slot.file);
             }
             Ok(())
@@ -2271,6 +2283,34 @@ pub fn vfs_dup_from(oldfd: c_int, min_fd: c_int) -> Result<c_int, Fat32Error> {
     install_duplicate(state, file, min_fd, FdFlags::default())
 }
 
+/// Duplicates `oldfd` into the lowest free internal descriptor, which only the C library takes, for
+/// the descriptors that it holds for its own use: from `MAX_OPEN_FDS` up, past the descriptors of
+/// programs, which cannot make one a duplicate with `dup2()` or `dup3()`, and regardless of the
+/// soft limit on open files. The duplicate shares the open file description of `oldfd` and carries
+/// `fd_flags` as its per-descriptor flags. Closing it, also on `exec()`, gives up no record lock of
+/// the process, as the program closes no descriptor of the file.
+///
+/// # Errors
+///
+/// - [`Fat32Error::InvalidFd`] if `oldfd` refers to no open descriptor in the current process.
+/// - [`Fat32Error::TooManyOpenFiles`] if no internal descriptor is free.
+pub fn vfs_dup_internal(oldfd: c_int, fd_flags: FdFlags) -> Result<c_int, Fat32Error> {
+    let mut procs: spin::MutexGuard<'_, BTreeMap<ProcessIdentifier, ProcessState>> =
+        PROCESSES.lock();
+    let state: &mut ProcessState = procs.get_mut(&current_pid()).ok_or(Fat32Error::InvalidFd)?;
+    let file: OpenFile = state
+        .slots
+        .get(&oldfd)
+        .map(|slot| slot.file.clone())
+        .ok_or(Fat32Error::InvalidFd)?;
+    install_in(state, file, INTERNAL_FDS, fd_flags)
+}
+
+/// Returns whether `fd` is an internal descriptor of the C library (see [`vfs_dup_internal`]).
+pub fn is_internal_fd(fd: c_int) -> bool {
+    INTERNAL_FDS.contains(&fd)
+}
+
 /// Installs `file` in the lowest free descriptor of `state` at or above `min_fd`.
 ///
 /// The new slot shares `file` — and therefore its offset and status flags — with every other
@@ -2282,7 +2322,20 @@ fn install_duplicate(
     fd_flags: FdFlags,
 ) -> Result<c_int, Fat32Error> {
     // Lowest free descriptor at or above `min_fd`, below the soft limit on open files.
-    let fd: c_int = (min_fd..state.descriptor_bound())
+    let bound: c_int = state.descriptor_bound();
+    install_in(state, file, min_fd..bound, fd_flags)
+}
+
+/// Installs `file` in the lowest free descriptor of `state` in `range`, as [`install_duplicate`]
+/// does.
+fn install_in(
+    state: &mut ProcessState,
+    file: OpenFile,
+    range: Range<c_int>,
+    fd_flags: FdFlags,
+) -> Result<c_int, Fat32Error> {
+    let fd: c_int = range
+        .into_iter()
         .find(|candidate| !state.slots.contains_key(candidate))
         .ok_or(Fat32Error::TooManyOpenFiles)?;
     state.slots.insert(fd, Slot::with_fd_flags(file, fd_flags));

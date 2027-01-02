@@ -14,10 +14,10 @@
  * which exec() must then write back, waits for requests, their cancellation, close() and dup2() on
  * descriptors with requests in progress, also with a handler that forks while close() waits,
  * requests on a descriptor that closes, and whose number open() then reuses, before they run, the
- * duplicates of their descriptors that requests hold, record locks, which these duplicates do not
- * give up, synchronizations, lists of requests, and the notification of completions with
- * SIGEV_THREAD, also with fork() and exec() while notifications are pending, and along with a
- * SIGEV_THREAD timer.
+ * duplicates of their descriptors that requests hold in internal descriptors of the C library,
+ * record locks, which these duplicates do not give up, synchronizations, lists of requests, and the
+ * notification of completions with SIGEV_THREAD, also with fork() and exec() while notifications
+ * are pending, and along with a SIGEV_THREAD timer.
  *
  * The suite ELF is staged a second time in its RAMFS image as /bin/prog, which the exec() test
  * runs with argv[1] == "aio-exec" to check that the requests of the previous image completed, and
@@ -40,6 +40,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -101,9 +102,24 @@
 /* Time after which the test of a stream of notifications fails, in milliseconds. */
 #define STREAM_TIMEOUT_MS 10000
 
-/* Lowest descriptor that the C library takes for the duplicate of the descriptor of a request
- * (MAX_OPEN_FDS / 2), unless none is free from it below the soft limit on open files. */
-#define HELD_MIN_FD 1024
+/* First internal descriptor of the C library (MAX_OPEN_FDS), which programs cannot allocate, nor
+ * target with dup2(), and from which the duplicates of the descriptors of requests are taken. */
+#define INTERNAL_MIN_FD 2048
+
+/* Number of internal descriptors that count_internal() probes, more than the requests and the shared
+ * mapping of the exec() test hold. */
+#define INTERNAL_PROBES 64
+
+/* Descriptor flags of the duplicates of the descriptors of requests. */
+#define HELD_FLAGS (FD_CLOEXEC | FD_CLOFORK)
+
+/* Lowest descriptor that the C library took for the duplicates of the descriptors of requests
+ * before it had internal descriptors (MAX_OPEN_FDS / 2). */
+#define FORMER_HELD_FD 1024
+
+/* File that the descriptors that a program makes on the numbers that requests used to hold refer
+ * to. */
+#define OTHER_PATH "aio-other.tmp"
 
 //==================================================================================================
 // Helpers
@@ -376,6 +392,23 @@ static int closed_fd(int fd)
     assert(closed >= 0);
     assert(close(closed) == 0);
     return (closed);
+}
+
+/* Returns the number of open descriptors among the first INTERNAL_PROBES internal descriptors, all
+ * of which must have the descriptor flags HELD_FLAGS, or -1 if one of them has other flags. */
+static int count_internal(void)
+{
+    int count = 0;
+    for (int fd = INTERNAL_MIN_FD; fd < (INTERNAL_MIN_FD + INTERNAL_PROBES); fd++) {
+        errno = 0;
+        int flags = fcntl(fd, F_GETFD);
+        if (flags == HELD_FLAGS) {
+            count++;
+        } else if ((flags != -1) || (errno != EBADF)) {
+            return (-1);
+        }
+    }
+    return (count);
 }
 
 /* Checks that the second read of a list, on the descriptor number `closed`, which is not open, fails
@@ -1194,77 +1227,80 @@ static void test_reuse(void)
     fprintf(stderr, "passed\n");
 }
 
-/* Tests the duplicates of their descriptors that requests hold until they complete. */
+/* Tests the duplicates of their descriptors that requests hold until they complete, in internal
+ * descriptors of the C library. */
 static void test_held(void)
 {
     fprintf(stderr, "testing the descriptors that requests hold ... ");
 
-    // A read waits for data from a pipe, so the write behind it stays queued.
+    // A read waits for data from a pipe, so the writes of a list behind it stay queued. Each
+    // request holds an internal descriptor, close-on-exec and close-on-fork, although the soft
+    // limit on open files leaves no descriptor free.
     int gate[2];
     assert(pipe(gate) == 0);
+    int fd = create(FILE_PATH);
+    int spare = closed_fd(fd);
+    struct rlimit limits;
+    assert(getrlimit(RLIMIT_NOFILE, &limits) == 0);
+    const struct rlimit lowered = {.rlim_cur = (rlim_t)spare, .rlim_max = limits.rlim_max};
+    assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
     char byte = 0;
     struct aiocb rd;
     prepare(&rd, gate[0], &byte, 1, 0);
     assert(aio_read(&rd) == 0);
-    int fd = create(FILE_PATH);
     char data[] = "held";
-    struct aiocb wr;
+    struct aiocb wr, second;
     prepare(&wr, fd, data, 4, 0);
-
-    // No descriptor is free below the soft limit on open files for the duplicate of the write.
-    int spare = closed_fd(fd);
-    struct rlimit limits;
-    assert(getrlimit(RLIMIT_NOFILE, &limits) == 0);
-    struct rlimit lowered = {.rlim_cur = (rlim_t)spare, .rlim_max = limits.rlim_max};
-    assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
-    errno = 0;
-    assert((aio_write(&wr) == -1) && (errno == EAGAIN));
-
-    // One descriptor is free. A list of two writes does not hold it, as the second write finds none
-    // free, and is not queued, and a write holds it until it is canceled, or completes, but not in
-    // the child of fork().
-    lowered.rlim_cur = (rlim_t)spare + 1;
-    assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
-    struct aiocb second;
     prepare(&second, fd, data, 4, 4);
     wr.aio_lio_opcode = LIO_WRITE;
     second.aio_lio_opcode = LIO_WRITE;
     struct aiocb *writes[] = {&wr, &second};
-    errno = 0;
-    assert((lio_listio(LIO_NOWAIT, writes, 2, NULL) == -1) && (errno == EAGAIN));
-    assert(aio_error(&wr) == EAGAIN);
-    assert(aio_return(&wr) == -1);
-    assert(dup(fd) == spare);
-    assert(close(spare) == 0);
-    assert(aio_write(&wr) == 0);
+    assert(lio_listio(LIO_NOWAIT, writes, 2, NULL) == 0);
+    assert(count_internal() == 3);
     errno = 0;
     assert((dup(fd) == -1) && (errno == EMFILE));
+    assert(setrlimit(RLIMIT_NOFILE, &limits) == 0);
+
+    // The child of fork() has none of them.
     pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
-        _exit((dup(fd) == spare) ? 0 : 1);
+        _exit((count_internal() == 0) ? 0 : 1);
     }
     join_child(pid);
-    assert(aio_cancel(fd, &wr) == AIO_CANCELED);
-    assert(dup(fd) == spare);
-    assert(close(spare) == 0);
-    assert(aio_write(&wr) == 0);
+
+    // The program can replace none of them, and they take none of its numbers: open() returns the
+    // lowest free one, and dup2() takes the one from which requests took them before.
+    errno = 0;
+    assert((dup2(fd, INTERNAL_MIN_FD) == -1) && (errno == EBADF));
+    errno = 0;
+    assert((fcntl(fd, F_DUPFD, INTERNAL_MIN_FD) == -1) && (errno == EINVAL));
+    int other = create(OTHER_PATH);
+    assert(other == spare);
+    assert(dup2(other, FORMER_HELD_FD) == FORMER_HELD_FD);
+
+    // A request releases its descriptor once it is canceled, or completes, which leaves those of
+    // the program open, and their file unchanged.
+    assert(aio_cancel(fd, &second) == AIO_CANCELED);
+    assert(aio_error(&second) == ECANCELED);
+    assert(aio_return(&second) == -1);
+    assert(count_internal() == 2);
     assert(write(gate[1], "h", 1) == 1);
     expect_done(&rd, 1);
     expect_done(&wr, 4);
-    assert(dup(fd) == spare);
-    assert(close(spare) == 0);
+    assert(count_internal() == 0);
+    char got[8];
+    assert(pread(fd, got, sizeof(got), 0) == 4);
+    assert(memcmp(got, data, 4) == 0);
+    struct stat st;
+    assert((fstat(FORMER_HELD_FD, &st) == 0) && (st.st_size == 0));
+    assert(close(FORMER_HELD_FD) == 0);
+    assert(close(other) == 0);
+    assert(unlink(OTHER_PATH) == 0);
 
     // The duplicate of the first read of a list takes the number of the descriptor of the second
-    // read, which is not open: below the soft limit on open files, and from HELD_MIN_FD up.
-    lowered.rlim_cur = (rlim_t)spare + 2;
-    assert(setrlimit(RLIMIT_NOFILE, &lowered) == 0);
-    expect_unopened(fd, spare);
-    assert(setrlimit(RLIMIT_NOFILE, &limits) == 0);
-    int high = fcntl(fd, F_DUPFD, HELD_MIN_FD);
-    assert(high >= HELD_MIN_FD);
-    assert(close(high) == 0);
-    expect_unopened(fd, high);
+    // read, which is not open.
+    expect_unopened(fd, INTERNAL_MIN_FD);
 
     assert(close(gate[0]) == 0);
     assert(close(gate[1]) == 0);
@@ -1793,6 +1829,11 @@ static void test_notify_stream(void)
  */
 static int verify_exec(void)
 {
+    // The internal descriptors of the previous image, close-on-exec, are closed.
+    if (count_internal() != 0) {
+        return (20);
+    }
+
     static char buffer[5 + (NUM_BLOCKS * BLOCK_SIZE)];
     int fd = open(EXEC_FILE_PATH, O_RDONLY);
     if (fd < 0) {

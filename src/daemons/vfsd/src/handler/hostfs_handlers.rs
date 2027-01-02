@@ -131,23 +131,19 @@ pub(crate) fn handle_close_with_hostfs(
         if !::vfs::fd::vfs_hostfs_is_last_ref(fd) {
             return Some(super::short::handle_close(source, msg));
         }
-        // A lost backend may never reply: release the descriptor locally and close the remote
-        // handle on a best-effort basis.
+        // A lost backend may never reply, and the C library cannot try again to close one of its
+        // internal descriptors when vfsd cannot forward the close yet, as a failed close may have
+        // released the descriptor, and its number been reused: release the descriptor locally and
+        // close the remote handle on a best-effort basis then.
+        let internal: bool = ::vfs::fd::is_internal_fd(fd);
         if pending.is_lost() {
-            if let Err(error) =
-                hostfs::send_close_request(remote_fd, ::hostfs_api::OperationId::FIRE_AND_FORGET)
-            {
-                ::syslog::warn!(
-                    "hostfs close: remote close failed (fd={}, remote_fd={}, error={:?})",
-                    fd,
-                    remote_fd,
-                    error
-                );
-            }
-            return Some(super::short::handle_close(source, msg));
+            return Some(close_locally(source, msg, fd, remote_fd));
         }
         if let Err(error) = pending.admit() {
-            return Some(build_error(source, error));
+            return Some(match internal {
+                true => close_locally(source, msg, fd, remote_fd),
+                false => build_error(source, error),
+            });
         }
         let op_id: ::hostfs_api::OperationId = pending.alloc_op_id();
         // Reserve the pending slot BEFORE sending the IKC request so that insert
@@ -164,14 +160,20 @@ pub(crate) fn handle_close_with_hostfs(
             )
             .is_err()
         {
-            return Some(build_error(source, ErrorCode::ResourceBusy));
+            return Some(match internal {
+                true => close_locally(source, msg, fd, remote_fd),
+                false => build_error(source, ErrorCode::ResourceBusy),
+            });
         }
-        // Send the IKC close request. If the send fails, remove the pending slot
-        // and return an error so the caller can retry.
+        // Send the IKC close request. If the send fails, remove the pending slot and return an
+        // error so the caller can retry, unless the descriptor is internal.
         if hostfs::send_close_request(remote_fd, op_id).is_err() {
             ::syslog::error!("hostfs close: IKC send failed (fd={}, remote_fd={})", fd, remote_fd);
             pending.remove(op_id);
-            return Some(build_error(source, ErrorCode::IoErr));
+            return Some(match internal {
+                true => close_locally(source, msg, fd, remote_fd),
+                false => build_error(source, ErrorCode::IoErr),
+            });
         }
         // Release the local FD only after both the pending insert and IKC send succeed.
         if let Err(e) = super::short::close_descriptor(fd, flags) {
@@ -199,6 +201,28 @@ pub(crate) fn handle_close_with_hostfs(
     }
 
     Some(super::short::handle_close(source, msg))
+}
+
+/// Releases the descriptor `fd`, the last one of a HostFS file, without waiting for the host:
+/// closes the remote handle `remote_fd` of the file on a best-effort basis, and replies to `source`
+/// as for a local close.
+fn close_locally(
+    source: ThreadIdentifier,
+    msg: SystemCallMessage,
+    fd: i32,
+    remote_fd: i32,
+) -> Message {
+    if let Err(error) =
+        hostfs::send_close_request(remote_fd, ::hostfs_api::OperationId::FIRE_AND_FORGET)
+    {
+        ::syslog::warn!(
+            "hostfs close: remote close failed (fd={}, remote_fd={}, error={:?})",
+            fd,
+            remote_fd,
+            error
+        );
+    }
+    super::short::handle_close(source, msg)
 }
 
 /// Handles `dup2(oldfd, newfd)` and `dup3(oldfd, newfd, flags)` as an authoritative slot-table
