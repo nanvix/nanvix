@@ -92,11 +92,14 @@ use ::tokio::{
     },
 };
 use ::user_vm_api::UserVmIdentifier;
-use ::uservm::standalone::{
-    SignalAcknowledgment,
-    StandaloneVmController,
-    StandaloneVmHandle,
-    StandaloneVmIo,
+use ::uservm::{
+    standalone::{
+        SignalAcknowledgment,
+        StandaloneVmController,
+        StandaloneVmHandle,
+        StandaloneVmIo,
+    },
+    teardown::UncleanShutdown,
 };
 
 //==================================================================================================
@@ -1223,7 +1226,8 @@ impl Service<Request<Incoming>> for HttpClient {
 ///
 /// # Parameters
 ///
-/// - `wait`: Waits for the VM to exit, and returns the exit status of its guest.
+/// - `wait`: Waits for the VM to exit, and returns the exit status of its guest, which counts even
+///   if the VM did not shut down cleanly (see [`UncleanShutdown`]).
 /// - `stop`: Asks the VM to stop, and returns the channel of the acknowledgment, if any (see
 ///   [`StandaloneVmController::request_stop`]).
 /// - `abort`: Aborts the VM, which then fails (see [`StandaloneVmController::abort`]).
@@ -1249,7 +1253,7 @@ async fn report_exit_code(
     let mut aborted: bool = false;
     let result: Result<u16> = loop {
         tokio::select! {
-            result = &mut wait => break result,
+            result = &mut wait => break UncleanShutdown::tolerate(result),
             Some(code) = kills.recv(), if stop_request.is_none() => {
                 stop_request = stop().map(|acknowledged| (code, acknowledged));
                 abort_deadline.get_or_insert_with(|| Instant::now() + stop_timeout);

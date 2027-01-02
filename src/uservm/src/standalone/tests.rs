@@ -2,7 +2,10 @@
 // Licensed under the MIT License.
 
 use super::*;
-use crate::host_io::SnapshotCheck;
+use crate::{
+    host_io::SnapshotCheck,
+    teardown::tests::blocked_task,
+};
 use ::syscall::{
     netinet::in_::{
         Ipv4Addr,
@@ -94,6 +97,84 @@ async fn controller_aborts_vm_while_handle_waits() {
         .expect("wait must finish once the VM is aborted")
         .expect("wait task");
     assert!(result.is_err(), "an aborted VM must not report an exit status");
+}
+
+/// Returns the handle of a VM whose task is `vmm`, and whose I/O handler is `io_handle`, which the
+/// shutdown watchdog aborts soon after the task of the VM ends.
+fn vm_handle(
+    vmm: impl Future<Output = Result<u16>> + Send + 'static,
+    io_handle: JoinHandle<()>,
+) -> StandaloneVmHandle {
+    let vmm_handle: JoinHandle<Result<u16>> = tokio::spawn(vmm);
+    let watchdog_handle: JoinHandle<()> = tokio::spawn(watch_shutdown(
+        vmm_handle.abort_handle(),
+        io_handle.abort_handle(),
+        Duration::from_millis(50),
+    ));
+    StandaloneVmHandle {
+        vmm_handle,
+        io_handle,
+        watchdog_handle,
+        _io_cmd_tx: mpsc::channel(1).0,
+        _io_resp_rx: mpsc::channel(1).1,
+        signal_requests: closed_signal_requests(),
+        session: None,
+        #[cfg(feature = "profile-time")]
+        perf_timings: PerfTimings::new(),
+    }
+}
+
+/// Waits for a VM that does not shut down cleanly, and returns its report.
+async fn wait_unclean(handle: StandaloneVmHandle) -> UncleanShutdown {
+    tokio::time::timeout(REPLY_TIMEOUT, handle.wait())
+        .await
+        .expect("wait must return")
+        .expect_err("the result of the guest should not hide an unclean shutdown")
+        .downcast()
+        .expect("the error should report the unclean shutdown")
+}
+
+/// The output of a VM whose I/O handler panicked, or was aborted by the shutdown watchdog, may be
+/// incomplete, which `wait()` reports, along with the exit status of the guest.
+#[tokio::test]
+#[allow(clippy::panic)]
+async fn wait_reports_output_that_may_be_incomplete() {
+    let panicked: JoinHandle<()> = tokio::spawn(async { panic!("I/O handler failure") });
+    let parked: JoinHandle<()> = tokio::spawn(::std::future::pending());
+    for io_handle in [panicked, parked] {
+        let unclean: UncleanShutdown = wait_unclean(vm_handle(async { Ok(7) }, io_handle)).await;
+        assert!(unclean.output_incomplete(), "the I/O handler did not end by itself: {unclean}");
+        assert!(!unclean.task_running(), "every task ended: {unclean}");
+        let status: Result<u16> = UncleanShutdown::tolerate(Err(unclean.into()));
+        assert_eq!(status.expect("the guest exited"), 7);
+    }
+}
+
+/// An I/O handler that blocks in a call to the host outlives its abort: `wait()` returns all the
+/// same, and reports that it may still run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_leaves_a_blocked_io_handler_behind() {
+    let (io_handle, release) = blocked_task(()).await;
+    let unclean: UncleanShutdown = wait_unclean(vm_handle(async { Ok(7) }, io_handle)).await;
+    drop(release);
+    assert!(unclean.output_incomplete(), "the I/O handler did not end: {unclean}");
+    assert!(unclean.task_running(), "the I/O handler still blocked: {unclean}");
+}
+
+/// `wait()` passes on what the task of the VM reports about its workers, and reports that they may
+/// still run if that task was aborted, as it then did not wait for them.
+#[tokio::test]
+async fn wait_reports_workers_that_may_still_run() {
+    let vmm = async { UncleanShutdown::check(Ok(7), TaskEnd::Clean, TaskEnd::Running) };
+    let reported: UncleanShutdown = wait_unclean(vm_handle(vmm, tokio::spawn(async {}))).await;
+    assert!(reported.task_running(), "the task of the VM reported a worker: {reported}");
+    assert!(!reported.output_incomplete(), "the I/O handler ended by itself: {reported}");
+
+    let io_handle: JoinHandle<()> = tokio::spawn(::std::future::pending());
+    let handle: StandaloneVmHandle = vm_handle(::std::future::pending(), io_handle);
+    handle.controller().abort();
+    let aborted: UncleanShutdown = wait_unclean(handle).await;
+    assert!(aborted.task_running(), "nobody waited for the workers: {aborted}");
 }
 
 #[tokio::test]

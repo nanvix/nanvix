@@ -28,15 +28,25 @@ use ::nanvix::{
         SessionExecRequest,
         SessionOperationId,
     },
-    uservm::standalone::{
-        StandaloneVmController,
-        StandaloneVmHandle,
-        StandaloneVmIo,
-        StandaloneVmSession,
+    uservm::{
+        standalone::{
+            StandaloneVmController,
+            StandaloneVmHandle,
+            StandaloneVmIo,
+            StandaloneVmSession,
+        },
+        teardown::UncleanShutdown,
     },
 };
 use ::std::{
     path::Path,
+    sync::{
+        Arc,
+        atomic::{
+            AtomicBool,
+            Ordering,
+        },
+    },
     time::Duration,
 };
 use ::tokio::{
@@ -75,18 +85,57 @@ const QUIET_TIME: Duration = Duration::from_millis(500);
 /// Number of bytes of the output of the programs that the log of an iteration keeps at most.
 const OUTPUT_LIMIT: usize = 1 << 20;
 
-/// Error of an iteration whose VM did not stop on request, and may still run: the runner then runs
-/// no other test.
+/// Error of an iteration whose VM did not stop on request, or left a task behind, and may still
+/// run: the runner then runs no other test.
 #[derive(Debug)]
 pub(crate) struct VmNotStopped;
 
 impl ::std::fmt::Display for VmNotStopped {
     fn fmt(&self, formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-        formatter.write_str("the VM did not stop on request")
+        formatter.write_str("the VM did not stop on request, or left a task behind")
     }
 }
 
 impl ::std::error::Error for VmNotStopped {}
+
+/// VM of an iteration, whose exit a task of its own waits for.
+struct SessionVm {
+    /// Task that waits for the VM to exit.
+    exit: JoinHandle<Result<u16>>,
+    /// Whether the VM exited, but left a task behind, which may still run.
+    left_behind: Arc<AtomicBool>,
+}
+
+impl SessionVm {
+    /// Waits for the VM to exit, with `wait`, in a task of its own, which records whether the VM
+    /// left a task behind, whichever step of the iteration gets its result.
+    fn supervise(wait: impl Future<Output = Result<u16>> + Send + 'static) -> Self {
+        let left_behind: Arc<AtomicBool> = Arc::default();
+        let record: Arc<AtomicBool> = left_behind.clone();
+        let exit: JoinHandle<Result<u16>> = tokio::spawn(async move {
+            let result: Result<u16> = wait.await;
+            if let Err(error) = &result
+                && let Some(unclean) = error.downcast_ref::<UncleanShutdown>()
+            {
+                record.store(unclean.task_running(), Ordering::SeqCst);
+            }
+            result
+        });
+        Self { exit, left_behind }
+    }
+
+    /// Stops the VM as [`stop`] does, and returns whether it stopped on request and left no task
+    /// behind.
+    async fn stop(
+        &mut self,
+        request_stop: impl FnOnce(),
+        abort: impl FnOnce(),
+        grace: Duration,
+    ) -> bool {
+        let stopped: bool = stop(&mut self.exit, request_stop, abort, grace).await;
+        stopped && !self.left_behind.load(Ordering::SeqCst)
+    }
+}
 
 /// Start of the line that the `wait` mode of the target writes once it runs, before its tag.
 const WAIT_READY: &str = "session-target: wait ready";
@@ -187,7 +236,7 @@ pub(crate) async fn test_with_session_executor(
         });
         // A VM without a session still goes through the teardown below, which stops it.
         let mut session: Option<StandaloneVmSession> = handle.take_session();
-        let mut vm: JoinHandle<Result<u16>> = tokio::spawn(handle.wait());
+        let mut vm: SessionVm = SessionVm::supervise(handle.wait());
         // The run ends at the first error of the scenario, before the exit of the VM that may explain
         // it, so that the time limit, which cancels the run, cannot take a failure for a timeout.
         let run: Option<Result<()>> = match cancellation_token
@@ -200,16 +249,16 @@ pub(crate) async fn test_with_session_executor(
         {
             Some(Ok(())) => {
                 cancellation_token
-                    .run_until_cancelled(wait_for_exit(&mut vm))
+                    .run_until_cancelled(wait_for_exit(&mut vm.exit))
                     .await
             },
             Some(Err(e)) => {
-                Some(Err(anyhow!("{e:#} (VM exit: {:?})", timeout(QUIET_TIME, &mut vm).await)))
+                Some(Err(anyhow!("{e:#} (VM exit: {:?})", timeout(QUIET_TIME, &mut vm.exit).await)))
             },
             None => None,
         };
         let request_stop = || drop(controller.request_stop());
-        let stopped: bool = stop(&mut vm, request_stop, || controller.abort(), GRACE).await;
+        let stopped: bool = vm.stop(request_stop, || controller.abort(), GRACE).await;
         // The output ends with the VM: an output that does not, or a failed collection, fails the
         // iteration, unless its run or its teardown failed first.
         let saved: Result<()> = match timeout(GRACE, &mut output).await {
@@ -230,10 +279,11 @@ pub(crate) async fn test_with_session_executor(
 }
 
 /// Waits for the VM that `vm` waits for to exit after `SHUTDOWN`, and fails unless it exits with
-/// status 0 within [`EVENT_TIMEOUT`].
+/// status 0 within [`EVENT_TIMEOUT`], and shuts down cleanly.
 async fn wait_for_exit(vm: &mut JoinHandle<Result<u16>>) -> Result<()> {
     match timeout(EVENT_TIMEOUT, vm).await {
         Ok(Ok(Ok(0))) => Ok(()),
+        Ok(Ok(Err(error))) => Err(error.context("the VM failed after SHUTDOWN")),
         Ok(status) => Err(anyhow!("the VM did not exit with status 0 ({status:?})")),
         Err(_) => Err(anyhow!("the VM did not exit after SHUTDOWN")),
     }

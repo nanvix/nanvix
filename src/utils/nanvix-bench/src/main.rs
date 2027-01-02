@@ -45,6 +45,7 @@ use ::std::{
     fs::File,
     io::BufReader,
     path::PathBuf,
+    time::Duration,
 };
 use ::tokio::runtime::Runtime;
 
@@ -54,6 +55,9 @@ use ::tokio::runtime::Runtime;
 
 /// Default log-level (overridden by RUST_LOG environment variable if set).
 const DEFAULT_LOG_LEVEL: &str = "error";
+
+/// Maximum time to wait on exit for work that still runs on the Tokio runtime.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Name of this package, used for logging and error messages.
 const CARGO_PKG_NAME: &str = match option_env!("CARGO_PKG_NAME") {
@@ -130,7 +134,11 @@ fn main() -> Result<()> {
     }
 
     let runtime: Runtime = start_runtime(&args)?;
-    runtime.block_on(run(args, counters))
+    let result: Result<()> = runtime.block_on(run(args, counters));
+    // Do not wait for a worker that a User VM of this process left behind as it blocks in the host,
+    // as dropping the runtime would.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    result
 }
 
 ///

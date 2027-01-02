@@ -6,6 +6,7 @@ use crate::deadline::{
     TestDeadline,
     TestOutcome,
 };
+use ::nanvix::uservm::teardown::TaskEnd;
 use ::std::sync::atomic::{
     AtomicBool,
     Ordering,
@@ -83,4 +84,39 @@ async fn stop_returns_when_an_aborted_vm_does_not_end() {
     assert!(!vm.is_finished(), "the abort should have left the VM running");
     vm.abort();
     assert!(vm.await.is_err_and(|error| error.is_cancelled()), "the VM should be cancelled");
+}
+
+/// Supervises a VM whose guest exits with status 0, but that does not shut down cleanly, as its I/O
+/// handler or its workers end as given.
+fn unclean_vm(io_handler: TaskEnd, workers: TaskEnd) -> SessionVm {
+    SessionVm::supervise(async move { UncleanShutdown::check(Ok(0), io_handler, workers) })
+}
+
+/// A VM whose output may be incomplete fails the iteration, even if its guest exits with status 0,
+/// but as any other failure does, since the VM stopped.
+#[tokio::test]
+async fn vm_whose_output_may_be_incomplete_fails_the_iteration() {
+    let mut vm: SessionVm = unclean_vm(TaskEnd::Failed, TaskEnd::Clean);
+    let run: Result<()> = wait_for_exit(&mut vm.exit).await;
+    let stopped: bool = vm.stop(|| {}, || {}, GRACE).await;
+    let error: ::anyhow::Error =
+        outcome(stopped, Some(run)).expect_err("the iteration should fail");
+    assert!(!error.is::<VmNotStopped>(), "the VM stopped ({error:#})");
+    assert!(format!("{error:#}").contains("output may be incomplete"), "unexpected: {error:#}");
+}
+
+/// A VM that leaves a worker behind fails the iteration with `VmNotStopped`, whether it exits after
+/// `SHUTDOWN`, or once the teardown of a cancelled run asks it to stop, so that the runner neither
+/// runs other tests nor waits for its runtime.
+#[tokio::test]
+async fn vm_that_leaves_a_worker_behind_did_not_stop() {
+    let mut vm: SessionVm = unclean_vm(TaskEnd::Clean, TaskEnd::Running);
+    let run: Result<()> = wait_for_exit(&mut vm.exit).await;
+    let exited: bool = vm.stop(|| {}, || {}, GRACE).await;
+    let mut vm: SessionVm = unclean_vm(TaskEnd::Clean, TaskEnd::Running);
+    let cancelled: bool = vm.stop(|| {}, || {}, GRACE).await;
+    for (stopped, run) in [(exited, Some(run)), (cancelled, None)] {
+        let error: ::anyhow::Error = outcome(stopped, run).expect_err("the iteration should fail");
+        assert!(error.is::<VmNotStopped>(), "the runner should stop all tests ({error:#})");
+    }
 }

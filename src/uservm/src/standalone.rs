@@ -26,6 +26,11 @@ use crate::{
         IoControlCommand,
         IoControlResponse,
     },
+    teardown::{
+        ABORT_GRACE,
+        TaskEnd,
+        UncleanShutdown,
+    },
 };
 use ::anyhow::Result;
 use ::hostfsd::{
@@ -652,35 +657,13 @@ impl StandaloneVmHandle {
             .await;
         });
 
-        // Shutdown watchdog: once the guest VM task finishes, the I/O handler must drain any
-        // remaining guest output and then close so that consumers draining the output channel
-        // (e.g., nanvix-terminal's `bridge_io`) observe EOF and stop waiting. If the handler does
-        // not close within a grace period -- for instance because it is parked on an IKC frame or
-        // on input that will never arrive now that the guest is gone -- it is force-aborted.
-        // Aborting drops the handler's `output_tx`, which unblocks consumers and lets nanvixd
-        // exit instead of hanging indefinitely. `abort_handle()` lets the watchdog observe and
-        // abort the tasks without consuming the join handles that `wait()` awaits.
-        let vmm_observer: AbortHandle = vmm_handle.abort_handle();
-        let io_aborter: AbortHandle = io_handle.abort_handle();
-        let watchdog_handle: JoinHandle<()> = tokio::spawn(async move {
-            while !vmm_observer.is_finished() {
-                sleep(WATCHDOG_POLL_INTERVAL).await;
-            }
-            // Give the I/O handler a chance to drain and exit on its own, polling so the watchdog
-            // returns promptly on the healthy path while still bounding teardown by the grace
-            // period when the handler is wedged.
-            let deadline: Instant = Instant::now() + IO_HANDLER_SHUTDOWN_GRACE;
-            while !io_aborter.is_finished() && Instant::now() < deadline {
-                sleep(WATCHDOG_POLL_INTERVAL).await;
-            }
-            if !io_aborter.is_finished() {
-                warn!(
-                    "standalone: I/O handler still running {:?} after VM exit; forcing shutdown",
-                    IO_HANDLER_SHUTDOWN_GRACE
-                );
-                io_aborter.abort();
-            }
-        });
+        // `abort_handle()` lets the watchdog observe and abort the tasks without consuming the join
+        // handles that `wait()` awaits.
+        let watchdog_handle: JoinHandle<()> = tokio::spawn(watch_shutdown(
+            vmm_handle.abort_handle(),
+            io_handle.abort_handle(),
+            IO_HANDLER_SHUTDOWN_GRACE,
+        ));
 
         let handle: Self = Self {
             vmm_handle,
@@ -739,42 +722,72 @@ impl StandaloneVmHandle {
     /// Waits for the VM to finish and returns its exit status.
     ///
     /// Awaits both the VMM task and the I/O handler task, then returns the raw exit status
-    /// reported by the guest. The I/O handler task is always awaited regardless of the VM's
-    /// outcome.
+    /// reported by the guest. The I/O handler task is awaited regardless of the VM's outcome.
     ///
     /// # Returns
     ///
     /// On success, returns the guest's exit status as a `u16`. On failure, returns an error if
-    /// the VM task panicked or the VM itself failed.
+    /// the VM task panicked or the VM itself failed. A VM that did not shut down cleanly fails too,
+    /// with an [`UncleanShutdown`], which keeps how the guest ended: the output of the guest may be
+    /// incomplete, or a worker of the VM failed or had to be aborted, and may still run. Network
+    /// calls and hostfs requests of the guest that block in the host may outlive the VM as well,
+    /// and are not reported.
     ///
-    pub async fn wait(self) -> Result<u16> {
+    pub async fn wait(mut self) -> Result<u16> {
         let join_result: ::std::result::Result<Result<u16>, ::tokio::task::JoinError> =
-            self.vmm_handle.await;
+            (&mut self.vmm_handle).await;
         debug!("standalone: VM task settled");
 
-        // Wait for the I/O handler to finish. The shutdown watchdog guarantees this resolves even
-        // if the handler would otherwise park forever after the guest exits: the watchdog aborts
-        // it after a grace period, which surfaces here as a cancellation rather than a hang.
-        match self.io_handle.await {
-            Ok(()) => {},
-            Err(error) if error.is_cancelled() => {
-                debug!("standalone: I/O handler task was cancelled during shutdown");
-            },
-            Err(error) => {
-                warn!("standalone: I/O handler task failed (error={error:?})");
-            },
-        }
+        let io_handler: TaskEnd = self.join_io_handler().await;
 
-        // Both tasks have settled, so the watchdog is no longer needed.
+        // The watchdog has nothing left to watch.
         self.watchdog_handle.abort();
 
         // Emit performance timings to host stderr so the benchmark can parse them.
         #[cfg(feature = "profile-time")]
         self.perf_timings.emit_to_stderr();
 
-        let vm_exit_status: Result<u16> = join_result?;
+        let vm_exit_status: Result<u16> = match join_result {
+            Ok(result) => UncleanShutdown::check(result, io_handler, TaskEnd::Clean),
+            // The VM task was aborted, or panicked, so it did not wait for its workers.
+            Err(error) => UncleanShutdown::check(Err(error.into()), io_handler, TaskEnd::Running),
+        };
         debug!("standalone: VM completed (exit_status={vm_exit_status:?})");
         vm_exit_status
+    }
+
+    /// Waits for the I/O handler to end, once the VM task did. The shutdown watchdog guarantees
+    /// that this resolves even if the handler would otherwise park forever after the guest exits:
+    /// the watchdog aborts it after a grace period, which surfaces here as a cancellation rather
+    /// than a hang. An abort does not interrupt a handler that blocks in the host, which is left
+    /// behind.
+    async fn join_io_handler(&mut self) -> TaskEnd {
+        let watchdog_handle: &mut JoinHandle<()> = &mut self.watchdog_handle;
+        let aborted = async {
+            let _ = watchdog_handle.await;
+            sleep(ABORT_GRACE).await;
+        };
+        tokio::select! {
+            biased;
+            joined = &mut self.io_handle => match joined {
+                Ok(()) => TaskEnd::Clean,
+                Err(error) if error.is_cancelled() => {
+                    debug!("standalone: I/O handler task was cancelled during shutdown");
+                    TaskEnd::Failed
+                },
+                Err(error) => {
+                    warn!("standalone: I/O handler task failed (error={error:?})");
+                    TaskEnd::Failed
+                },
+            },
+            () = aborted => {
+                error!(
+                    "standalone: I/O handler still runs, as it blocks in the host; leaving it \
+                     behind"
+                );
+                TaskEnd::Running
+            },
+        }
     }
 
     ///
@@ -784,7 +797,7 @@ impl StandaloneVmHandle {
     ///
     /// # Returns
     ///
-    /// The VM exit status, or the error reported by the VM task.
+    /// The VM exit status, or an error, as for [`Self::wait`].
     ///
     pub async fn shutdown(self) -> Result<u16> {
         if self
@@ -896,6 +909,39 @@ impl StandaloneVmController {
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
+
+///
+/// # Description
+///
+/// Shutdown watchdog of a VM: once the guest VM task finishes, the I/O handler must drain any
+/// remaining guest output and then close so that consumers draining the output channel (e.g.,
+/// nanvix-terminal's `bridge_io`) observe EOF and stop waiting. If the handler does not close
+/// within a grace period -- for instance because it is parked on an IKC frame or on input that will
+/// never arrive now that the guest is gone -- it is force-aborted. Aborting drops the handler's
+/// `output_tx`, which unblocks consumers and lets nanvixd exit instead of hanging indefinitely.
+///
+/// # Parameters
+///
+/// - `vmm`: Observes the guest VM task.
+/// - `io_handler`: Observes and aborts the I/O handler.
+/// - `grace`: Time that the I/O handler has to close by itself.
+///
+async fn watch_shutdown(vmm: AbortHandle, io_handler: AbortHandle, grace: Duration) {
+    while !vmm.is_finished() {
+        sleep(WATCHDOG_POLL_INTERVAL).await;
+    }
+    // Give the I/O handler a chance to drain and exit on its own, polling so the watchdog returns
+    // promptly on the healthy path while still bounding teardown by the grace period when the
+    // handler is wedged.
+    let deadline: Instant = Instant::now() + grace;
+    while !io_handler.is_finished() && Instant::now() < deadline {
+        sleep(WATCHDOG_POLL_INTERVAL).await;
+    }
+    if !io_handler.is_finished() {
+        warn!("standalone: I/O handler still running {grace:?} after VM exit; forcing shutdown");
+        io_handler.abort();
+    }
+}
 
 ///
 /// # Description

@@ -30,6 +30,11 @@ use ::nanvix_sandbox_config::{
 use ::std::{
     env,
     process::ExitCode,
+    time::Duration,
+};
+use ::tokio::runtime::{
+    Builder,
+    Runtime,
 };
 use ::uservm::{
     args::{
@@ -40,6 +45,7 @@ use ::uservm::{
         StandaloneVmHandle,
         StandaloneVmIo,
     },
+    teardown::UncleanShutdown,
 };
 
 //==================================================================================================
@@ -49,12 +55,36 @@ use ::uservm::{
 /// Default log-level (overridden by RUST_LOG environment variable if set).
 const DEFAULT_LOG_LEVEL: &str = "error";
 
+/// Maximum time to wait on exit for work that still runs on the Tokio runtime, such as a worker
+/// that the user VM left behind. Dropping the runtime would wait for as long as it blocks in the
+/// host.
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
 //==================================================================================================
 // Standalone Functions
 //==================================================================================================
 
-#[tokio::main]
-pub async fn main() -> Result<ExitCode> {
+pub fn main() -> Result<ExitCode> {
+    let runtime: Runtime = Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| ::anyhow::anyhow!("failed to build tokio runtime: {error}"))?;
+    let result: Result<ExitCode> = runtime.block_on(async_main());
+    // Work that still runs after the timeout ends when the process exits.
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    result
+}
+
+///
+/// # Description
+///
+/// Parses the command-line arguments and runs the user VM.
+///
+/// # Returns
+///
+/// On success, returns the guest's exit code. On failure, returns an error.
+///
+async fn async_main() -> Result<ExitCode> {
     let mut args: Args = args::Args::parse(env::args().collect())?;
     let kernel_filename: String = args.kernel_filename().to_string();
     let initrd_filename: Option<String> = args.initrd_filename();
@@ -132,7 +162,7 @@ async fn run(
         gdb_port,
     );
 
-    convert_exit_status(handle.wait().await)
+    convert_exit_status(UncleanShutdown::tolerate(handle.wait().await))
 }
 
 ///
