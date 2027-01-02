@@ -14,6 +14,8 @@ pub enum VfsRoute {
     Console,
     /// A terminal device served by vfsd.
     Terminal,
+    /// A pseudo-terminal served by vfsd.
+    Pty,
     /// An object served by vfsd.
     Vfs,
     /// A socket served by networkd.

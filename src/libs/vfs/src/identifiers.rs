@@ -13,6 +13,14 @@ use ::sysapi::sys_types::{
 };
 
 //==================================================================================================
+// Constants
+//==================================================================================================
+
+/// Inode identifier of the slave of the first pseudo-terminal pair in the devfs namespace, which
+/// the index of a pair offsets, above every fixed devfs inode identifier.
+const PTS_INODE_BASE: ino_t = 0x100;
+
+//==================================================================================================
 // Enumerations
 //==================================================================================================
 
@@ -70,6 +78,10 @@ pub enum DevFsInodeId {
     Stdout = 6,
     /// The `/dev/stderr` descriptor alias.
     Stderr = 7,
+    /// The `/dev/ptmx` pseudo-terminal multiplexer.
+    Ptmx = 8,
+    /// The `/dev/pts` directory of the pseudo-terminal slaves.
+    PtsDirectory = 9,
 }
 
 /// Fixed inode identifiers in the console-stream namespace.
@@ -134,6 +146,15 @@ impl From<DevFsCharacterDeviceId> for dev_t {
     fn from(value: DevFsCharacterDeviceId) -> Self {
         value as Self
     }
+}
+
+//==================================================================================================
+// Standalone Functions
+//==================================================================================================
+
+/// Returns the inode identifier of the slave of the pseudo-terminal pair whose index is `index`.
+pub fn pts_inode(index: u32) -> ino_t {
+    PTS_INODE_BASE + ino_t::from(index)
 }
 
 //==================================================================================================

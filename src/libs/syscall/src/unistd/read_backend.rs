@@ -31,7 +31,7 @@ pub(super) enum ReadBackend {
     KernelConsole,
     /// Terminal input parked in VFSD's console wait table.
     VfsConsole,
-    /// File or pipe input served by VFSD.
+    /// File, pipe, or pseudo-terminal input served by VFSD.
     Vfs,
 }
 
@@ -45,7 +45,7 @@ impl TryFrom<Route> for ReadBackend {
     fn try_from(route: Route) -> Result<Self, Self::Error> {
         match route {
             Route::Console | Route::Terminal => Ok(Self::VfsConsole),
-            Route::Vfs => Ok(Self::Vfs),
+            Route::Vfs | Route::Pty => Ok(Self::Vfs),
             Route::Socket => Err(Error::new(ErrorCode::BadFile, "read: unsupported socket route")),
         }
     }

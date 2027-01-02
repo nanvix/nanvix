@@ -180,7 +180,7 @@ fn open_file_statistics(file: &OpenFile) -> Result<FileSystemStatistics, Fat32Er
                 None => DescriptorFileSystem::Synthetic(FilesystemDeviceId::DevFs),
             },
             VfsFileHandle::HostFs(_) => return Err(Fat32Error::NotSupported),
-            VfsFileHandle::Null(_) | VfsFileHandle::Terminal(_) => {
+            VfsFileHandle::Null(_) | VfsFileHandle::Terminal(_) | VfsFileHandle::Pty(_) => {
                 DescriptorFileSystem::Synthetic(FilesystemDeviceId::DevFs)
             },
             VfsFileHandle::Pipe(_) => DescriptorFileSystem::Synthetic(FilesystemDeviceId::PipeFs),

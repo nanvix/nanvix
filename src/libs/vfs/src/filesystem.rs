@@ -586,6 +586,9 @@ pub(crate) fn mkdir(path: AnchoredPath) -> Result<(), Fat32Error> {
             | DevicePath::Null
             | DevicePath::Tty
             | DevicePath::Console
+            | DevicePath::Ptmx
+            | DevicePath::PtsDirectory
+            | DevicePath::Pts(_)
             | DevicePath::Alias(_),
         ) => {
             return Err(Fat32Error::AlreadyExists);
@@ -969,6 +972,9 @@ fn reject_device_mutation(path: Option<DevicePath>) -> Result<(), Fat32Error> {
             | DevicePath::Null
             | DevicePath::Tty
             | DevicePath::Console
+            | DevicePath::Ptmx
+            | DevicePath::PtsDirectory
+            | DevicePath::Pts(_)
             | DevicePath::Alias(_),
         ) => Err(Fat32Error::PermissionDenied),
         Some(DevicePath::Missing) => Err(Fat32Error::NotFound),
@@ -984,6 +990,9 @@ fn reject_device_destination(path: Option<DevicePath>) -> Result<(), Fat32Error>
             | DevicePath::Null
             | DevicePath::Tty
             | DevicePath::Console
+            | DevicePath::Ptmx
+            | DevicePath::PtsDirectory
+            | DevicePath::Pts(_)
             | DevicePath::Alias(_)
             | DevicePath::Missing,
         ) => Err(Fat32Error::PermissionDenied),
@@ -1163,6 +1172,9 @@ fn check_open(
             | DevicePath::Null
             | DevicePath::Tty
             | DevicePath::Console
+            | DevicePath::Ptmx
+            | DevicePath::PtsDirectory
+            | DevicePath::Pts(_)
             | DevicePath::Alias(_),
         ) => Err(Fat32Error::NotAFile),
         Some(DevicePath::Missing) if create || create_new => Err(Fat32Error::PermissionDenied),

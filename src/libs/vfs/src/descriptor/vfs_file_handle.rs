@@ -23,6 +23,7 @@ use crate::{
         ReadOnlyFile,
     },
     pipe::PipeEnd,
+    pty::PtyEnd,
     state,
 };
 use ::fat32::Fat32Error;
@@ -62,6 +63,8 @@ pub enum VfsFileHandle {
     Console(ConsoleHandle),
     /// An opened named terminal device.
     Terminal(TerminalHandle),
+    /// The master or the slave of a pseudo-terminal pair.
+    Pty(PtyEnd),
     /// Routing token for a socket, holding the descriptor assigned by `networkd`.
     Socket(SocketHandle),
     /// Open file description of a POSIX shared-memory object, which processes map rather than read
@@ -86,6 +89,7 @@ impl VfsFileHandle {
             VfsFileHandle::Pipe(_) => Err(Fat32Error::NotSupported),
             VfsFileHandle::Console(_)
             | VfsFileHandle::Terminal(_)
+            | VfsFileHandle::Pty(_)
             | VfsFileHandle::Socket(_)
             | VfsFileHandle::SharedMemory(_) => Err(Fat32Error::NotSupported),
         }
@@ -104,6 +108,7 @@ impl VfsFileHandle {
             VfsFileHandle::Pipe(_) => Err(Fat32Error::NotSupported),
             VfsFileHandle::Console(_)
             | VfsFileHandle::Terminal(_)
+            | VfsFileHandle::Pty(_)
             | VfsFileHandle::Socket(_)
             | VfsFileHandle::SharedMemory(_) => Err(Fat32Error::NotSupported),
         }
@@ -127,6 +132,7 @@ impl VfsFileHandle {
             VfsFileHandle::Pipe(_) => Err(Fat32Error::NotSupported),
             VfsFileHandle::Console(_)
             | VfsFileHandle::Terminal(_)
+            | VfsFileHandle::Pty(_)
             | VfsFileHandle::Socket(_)
             | VfsFileHandle::SharedMemory(_) => Err(Fat32Error::NotSupported),
         }
@@ -142,9 +148,10 @@ impl VfsFileHandle {
             VfsFileHandle::HostFs(_) => Ok(0),
             VfsFileHandle::Null(_) => Ok(0),
             VfsFileHandle::Pipe(_) => Ok(0),
-            VfsFileHandle::Console(_) | VfsFileHandle::Terminal(_) | VfsFileHandle::Socket(_) => {
-                Ok(0)
-            },
+            VfsFileHandle::Console(_)
+            | VfsFileHandle::Terminal(_)
+            | VfsFileHandle::Pty(_)
+            | VfsFileHandle::Socket(_) => Ok(0),
             // A shared-memory object is mapped rather than read or written, so it has no file size
             // that reads and writes could stop at; `vfs_fstat()` reports its size.
             VfsFileHandle::SharedMemory(_) => Err(Fat32Error::NotSupported),

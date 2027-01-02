@@ -41,3 +41,21 @@ fn fixed_identifiers_are_nonzero_and_unique() {
         DevFsCharacterDeviceId::Console.into(),
     ]);
 }
+
+#[test]
+fn pseudo_terminal_inodes_are_distinct_from_fixed_devfs_inodes() {
+    let fixed: [u64; 9] = [
+        DevFsInodeId::Directory.into(),
+        DevFsInodeId::Null.into(),
+        DevFsInodeId::Tty.into(),
+        DevFsInodeId::Console.into(),
+        DevFsInodeId::Stdin.into(),
+        DevFsInodeId::Stdout.into(),
+        DevFsInodeId::Stderr.into(),
+        DevFsInodeId::Ptmx.into(),
+        DevFsInodeId::PtsDirectory.into(),
+    ];
+    assert_valid_namespace(&fixed);
+    let slaves: [u64; 2] = [pts_inode(0), pts_inode(crate::pty::PTY_MAX - 1)];
+    assert_valid_namespace(&[fixed.as_slice(), slaves.as_slice()].concat());
+}

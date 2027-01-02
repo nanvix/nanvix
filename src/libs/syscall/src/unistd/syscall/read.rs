@@ -390,7 +390,7 @@ pub unsafe fn read_raw(
         },
         ConsoleLookup::Other => match resolve_result(fd)? {
             // VFS-backed descriptors go to vfsd.
-            Some(res) if matches!(res.route, Route::Vfs | Route::Terminal) => unsafe {
+            Some(res) if matches!(res.route, Route::Vfs | Route::Terminal | Route::Pty) => unsafe {
                 read_ipc(res.backend_fd, buffer, len, ReadBackend::try_from(res.route)?)
             },
             // A socket reads as `recv()` with no flags does, as POSIX specifies, but an empty read

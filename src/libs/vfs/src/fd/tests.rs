@@ -179,10 +179,11 @@ fn devfs_directory() {
     assert_eq!(root[0].inode(), directory.st_ino);
     assert_eq!(
         dev.iter().map(|entry| entry.name()).collect::<Vec<_>>(),
-        ["null", "tty", "console", "stdin", "stdout", "stderr"]
+        ["null", "tty", "console", "ptmx", "pts", "stdin", "stdout", "stderr"]
     );
-    assert!(dev[..3].iter().all(|entry| entry.is_character_device()));
-    assert!(dev[3..].iter().all(|entry| entry.is_descriptor_alias()));
+    assert!(dev[..4].iter().all(|entry| entry.is_character_device()));
+    assert!(dev[4].is_dir());
+    assert!(dev[5..].iter().all(|entry| entry.is_descriptor_alias()));
 
     let fd: c_int = vfs_open("/dev", file_access_mode::O_RDONLY).expect("open /dev");
     let mut opened: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
@@ -196,7 +197,8 @@ fn devfs_directory() {
     let rest: Vec<::sysapi::dirent::posix_dent> =
         vfs_getdents(fd, dev.len()).expect("getdents rest of /dev");
     assert_eq!(rest.len(), dev.len() - 1);
-    assert!(rest[2..]
+    assert_eq!(rest[3].d_type, ::sysapi::dirent::dirent_file_type::DT_DIR);
+    assert!(rest[4..]
         .iter()
         .all(|dent| dent.d_type == ::sysapi::dirent::dirent_file_type::DT_UNKNOWN));
     vfs_close(fd).expect("close /dev");
@@ -2188,6 +2190,212 @@ fn device_exclusive_execute_open_errors() {
         assert_eq!(vfs_open(path, flags), Err(error), "{path}");
     }
     forget_processes(&[pid]);
+}
+
+// -- Pseudo-terminal tests ----------------------------------------------------
+
+/// Returns the path of the slave of the pair of the master `master`.
+fn slave_path(master: c_int) -> String {
+    let index: u32 = vfs_pty_index(master).expect("pair index");
+    alloc::format!("/dev/pts/{index}")
+}
+
+/// Opens a pair through `/dev/ptmx`, unlocks it, and opens its slave, both read-write.
+fn open_pty_pair() -> (c_int, c_int) {
+    let master: c_int = vfs_open("/dev/ptmx", file_access_mode::O_RDWR).expect("open ptmx");
+    vfs_pty_set_locked(master, false).expect("unlock slave");
+    let slave: c_int = vfs_open(&slave_path(master), file_access_mode::O_RDWR).expect("open slave");
+    (master, slave)
+}
+
+/// Reads what a read of the pseudo-terminal `fd` returns now, as vfsd does.
+fn pty_read(fd: c_int) -> Result<Vec<u8>, Fat32Error> {
+    let mut buf: [u8; 64] = [0; 64];
+    match vfs_pipe_peek(fd, &mut buf)? {
+        PipeReadOutcome::Read(n) => {
+            assert_eq!(vfs_pipe_consume(fd, n), Ok(n));
+            Ok(buf[..n].to_vec())
+        },
+        PipeReadOutcome::Eof => Ok(Vec::new()),
+        PipeReadOutcome::WouldBlock => Err(Fat32Error::FileLocked),
+    }
+}
+
+/// Tests that `/dev/ptmx` allocates a pair whose slave appears in `/dev/pts` once unlocked, and
+/// that both ends are pseudo-terminal descriptors that carry data both ways.
+#[test]
+fn pty_pairs_open_and_carry_data() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7601);
+    set_current_process(pid);
+
+    let master: c_int = vfs_open("/dev/ptmx", file_access_mode::O_RDWR).expect("open ptmx");
+    let path: String = slave_path(master);
+    let index: String = String::from(&path["/dev/pts/".len()..]);
+    let listed: Vec<filesystem::DirEntry> = vfs_readdir("/dev/pts").expect("read /dev/pts");
+    assert!(listed
+        .iter()
+        .any(|entry| entry.name() == index && entry.is_character_device()));
+    assert_eq!(vfs_open(&path, file_access_mode::O_RDWR), Err(Fat32Error::IoError), "locked");
+    vfs_pty_set_locked(master, false).expect("unlock slave");
+    let slave: c_int = vfs_open(&path, file_access_mode::O_RDWR).expect("open slave");
+
+    for fd in [master, slave] {
+        assert_eq!(vfs_resolve(fd), Some((VfsRoute::Pty, fd)));
+        assert_eq!(vfs_terminal_access(fd), Err(TtyError::NotTty), "not the console");
+        assert!(vfs_tty_get_termios(fd).is_ok());
+    }
+    assert_eq!(vfs_pty_index(slave), Err(TtyError::NotTty), "only a master has a pair index");
+    let (master_read, master_write): (u64, u64) = vfs_pty_channels(master).expect("channels");
+    assert_eq!(vfs_pty_channels(slave), Some((master_write, master_read)));
+
+    assert_eq!(vfs_pipe_write(master, b"ping\n"), Ok(PipeWriteOutcome::Wrote(5)));
+    assert_eq!(pty_read(slave), Ok(b"ping\n".to_vec()));
+    assert_eq!(pty_read(master), Ok(b"ping\r\n".to_vec()), "the input is echoed");
+    assert_eq!(vfs_pipe_write(slave, b"pong\n"), Ok(PipeWriteOutcome::Wrote(5)));
+    assert_eq!(vfs_poll(master, POLLIN), Ok(POLLIN));
+    assert_eq!(pty_read(master), Ok(b"pong\r\n".to_vec()));
+    assert_eq!(vfs_poll(master, POLLIN), Ok(0));
+
+    let mut by_path: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+    let mut by_fd: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+    vfs_stat(&path, &mut by_path).expect("stat slave");
+    vfs_fstat(slave, &mut by_fd).expect("fstat slave");
+    assert_eq!(by_fd.st_mode & file_type::S_IFMT, file_type::S_IFCHR);
+    assert_eq!(
+        (by_fd.st_dev, by_fd.st_ino, by_fd.st_rdev),
+        (by_path.st_dev, by_path.st_ino, by_path.st_rdev)
+    );
+    vfs_fstat(master, &mut by_fd).expect("fstat master");
+    vfs_stat("/dev/ptmx", &mut by_path).expect("stat ptmx");
+    assert_eq!(by_fd.st_rdev, ::sysapi::pty::PTMX_DEVICE);
+    assert_eq!(by_fd.st_ino, by_path.st_ino);
+
+    vfs_close(master).expect("close master");
+    assert_eq!(vfs_stat(&path, &mut by_path), Err(Fat32Error::NotFound), "the slave is gone");
+    assert_eq!(pty_read(slave), Ok(Vec::new()), "the slave is hung up");
+    assert_eq!(vfs_pipe_write(slave, b"x"), Err(Fat32Error::IoError));
+    vfs_close(slave).expect("close slave");
+    forget_processes(&[pid]);
+}
+
+/// Tests that opening an end of a pseudo-terminal pair without a free descriptor fails and leaves
+/// the pair as it was: a slave that could not open does not hang its master up.
+#[test]
+fn pty_open_without_free_descriptor_leaves_the_pair() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7605);
+    set_current_process(pid);
+    let master: c_int = vfs_open("/dev/ptmx", file_access_mode::O_RDWR).expect("open ptmx");
+    vfs_pty_set_locked(master, false).expect("unlock slave");
+    let path: String = slave_path(master);
+    set_open_files_limits(master + 1, MAX_OPEN_FDS).expect("lower the limit");
+    while vfs_dup(master).is_ok() {}
+
+    let full: Result<c_int, Fat32Error> = Err(Fat32Error::TooManyOpenFiles);
+    assert_eq!(vfs_open(&path, file_access_mode::O_RDWR), full, "no slave descriptor");
+    assert_eq!(vfs_open("/dev/ptmx", file_access_mode::O_RDWR), full, "no master descriptor");
+    assert_eq!(vfs_poll(master, POLLIN), Ok(0), "the master is not hung up");
+    forget_processes(&[pid]);
+}
+
+/// Tests that each pair has its own terminal attributes and window size, which its two ends share,
+/// apart from those of the console and of the other pairs.
+#[test]
+fn pty_terminal_state_is_per_pair() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = root_process_identifier();
+    vfs_seed_root_console(pid);
+    set_current_process(pid);
+
+    let (master, slave) = open_pty_pair();
+    let (other_master, other_slave) = open_pty_pair();
+    let console: Winsize = vfs_tty_get_winsize(STDIN_FILENO).expect("console winsize");
+    assert_eq!(vfs_tty_get_winsize(slave), Ok(Winsize::default()));
+    let resized: Winsize = Winsize {
+        ws_row: 25,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    vfs_tty_set_winsize(master, resized).expect("resize through the master");
+    assert_eq!(vfs_tty_get_winsize(slave), Ok(resized));
+    assert_eq!(vfs_tty_get_winsize(other_slave), Ok(Winsize::default()));
+    assert_eq!(vfs_tty_get_winsize(STDIN_FILENO), Ok(console));
+
+    let mut raw: Termios = vfs_tty_get_termios(slave).expect("slave termios");
+    raw.c_lflag &= !::sysapi::termios::ICANON;
+    vfs_tty_set_termios(slave, raw).expect("raw slave");
+    assert_eq!(vfs_tty_get_termios(master), Ok(raw));
+    assert_ne!(vfs_tty_get_termios(other_master), Ok(raw));
+    assert_ne!(vfs_tty_get_termios(STDIN_FILENO), Ok(raw));
+
+    for fd in [master, slave, other_master, other_slave] {
+        vfs_close(fd).expect("close pseudo-terminal");
+    }
+    forget_processes(&[pid]);
+}
+
+/// Tests the errors of the paths of the pseudo-terminals.
+#[test]
+fn pty_path_errors() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7602);
+    set_current_process(pid);
+
+    let exclusive: c_int =
+        file_access_mode::O_RDWR | file_creation_flags::O_CREAT | file_creation_flags::O_EXCL;
+    assert_eq!(vfs_open("/dev/ptmx", exclusive), Err(Fat32Error::AlreadyExists));
+    assert_eq!(vfs_open("/dev/ptmx", file_access_mode::O_EXEC), Err(Fat32Error::PermissionDenied));
+    assert_eq!(vfs_open("/dev/ptmx/", file_access_mode::O_RDWR), Err(Fat32Error::NotADirectory));
+    assert_eq!(vfs_open("/dev/pts", file_access_mode::O_WRONLY), Err(Fat32Error::NotAFile));
+    assert_eq!(vfs_mkdir("/dev/pts"), Err(Fat32Error::AlreadyExists));
+    assert_eq!(vfs_unlink("/dev/ptmx"), Err(Fat32Error::PermissionDenied));
+    for path in ["/dev/pts/63", "/dev/pts/01", "/dev/pts/x", "/dev/pts/63/x"] {
+        assert_eq!(vfs_open(path, file_access_mode::O_RDWR), Err(Fat32Error::NotFound), "{path}");
+    }
+
+    let (master, slave) = open_pty_pair();
+    let path: String = slave_path(master);
+    let mut stat: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+    assert_eq!(vfs_stat(&alloc::format!("{path}/x"), &mut stat), Err(Fat32Error::NotADirectory));
+    assert_eq!(vfs_fsync(slave), Err(Fat32Error::InvalidArgument));
+    assert_eq!(vfs_pty_set_locked(slave, true), Err(TtyError::NotTty));
+    vfs_close(slave).expect("close slave");
+    vfs_close(master).expect("close master");
+    forget_processes(&[pid]);
+}
+
+/// Tests that the exit of the process that holds the last descriptor of an end of a pair reports a
+/// channel of the pair, and that the pair is reclaimed once both ends are closed.
+#[test]
+fn pty_process_exit_reports_channels() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let parent: ProcessIdentifier = ProcessIdentifier::from(0x7603);
+    let child: ProcessIdentifier = ProcessIdentifier::from(0x7604);
+    set_current_process(parent);
+
+    let (master, slave) = open_pty_pair();
+    let (master_read, _): (u64, u64) = vfs_pty_channels(master).expect("channels");
+    let path: String = slave_path(master);
+    vfs_fork_clone(parent, child).expect("fork pair");
+    vfs_close(master).expect("close the master of the parent");
+    let shared: ProcessExitReclaim = vfs_process_exit(parent);
+    assert!(shared.pty_channels.is_empty(), "the child still holds both ends");
+
+    let reclaim: ProcessExitReclaim = vfs_process_exit(child);
+    assert_eq!(reclaim.pty_channels.len(), 2);
+    assert!(reclaim.pty_channels.contains(&master_read));
+    set_current_process(parent);
+    let mut stat: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+    assert_eq!(vfs_stat(&path, &mut stat), Err(Fat32Error::NotFound));
+    assert_eq!(vfs_close(slave), Err(Fat32Error::InvalidFd), "the parent exited");
+    forget_processes(&[parent, child]);
 }
 
 // -- DirectReadHandle tests --------------------------------------------------

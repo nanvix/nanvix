@@ -229,7 +229,9 @@ pub(crate) fn resolve_vfs(fd: i32, syscall_name: &str) -> Result<i32, Error> {
     use ::sys::error::ErrorCode;
 
     match resolve_result(fd)? {
-        Some(resolution) if matches!(resolution.route, Route::Vfs | Route::Terminal) => {
+        Some(resolution)
+            if matches!(resolution.route, Route::Vfs | Route::Terminal | Route::Pty) =>
+        {
             Ok(resolution.backend_fd)
         },
         _ => {
@@ -276,7 +278,10 @@ pub(crate) fn resolve_table_op(fd: i32, syscall_name: &str) -> Result<i32, Error
 
     match resolve_result(fd)? {
         Some(resolution)
-            if matches!(resolution.route, Route::Vfs | Route::Console | Route::Terminal) =>
+            if matches!(
+                resolution.route,
+                Route::Vfs | Route::Console | Route::Terminal | Route::Pty
+            ) =>
         {
             Ok(fd)
         },
@@ -303,7 +308,7 @@ pub(crate) fn resolve_slot(fd: i32, syscall_name: &str) -> Result<i32, Error> {
 
     match resolve_result(fd)? {
         Some(Resolution {
-            route: Route::Vfs | Route::Console | Route::Terminal | Route::Socket,
+            route: Route::Vfs | Route::Console | Route::Terminal | Route::Pty | Route::Socket,
             ..
         }) => Ok(fd),
         None => {
@@ -316,16 +321,20 @@ pub(crate) fn resolve_slot(fd: i32, syscall_name: &str) -> Result<i32, Error> {
 /// Resolves `fd` for a terminal-control `ioctl` request (`TCGETS`/`TCSETS`/`TIOCGWINSZ`/
 /// `TIOCSWINSZ`) and returns the flat descriptor `vfsd` expects.
 ///
-/// A descriptor is a terminal when it resolves to a direct console or vfsd terminal route. It is
-/// returned unchanged because vfsd owns terminal state keyed by the flat number; a valid
-/// non-terminal descriptor is rejected with `ENOTTY`, and an unknown descriptor with `EBADF`.
-/// This is the ioctl counterpart of [`resolve_socket`] and [`resolve_vfs`], the "new resolver arm"
-/// for terminal probing.
+/// A descriptor is a terminal when it resolves to a direct console, vfsd terminal, or
+/// pseudo-terminal route. It is returned unchanged because vfsd owns terminal state keyed by the
+/// flat number; a valid non-terminal descriptor is rejected with `ENOTTY`, and an unknown
+/// descriptor with `EBADF`. This is the ioctl counterpart of [`resolve_socket`] and
+/// [`resolve_vfs`], the "new resolver arm" for terminal probing.
 pub(crate) fn resolve_tty(fd: i32, syscall_name: &str) -> Result<i32, Error> {
     use ::sys::error::ErrorCode;
 
     match resolve_result(fd)? {
-        Some(resolution) if matches!(resolution.route, Route::Console | Route::Terminal) => Ok(fd),
+        Some(resolution)
+            if matches!(resolution.route, Route::Console | Route::Terminal | Route::Pty) =>
+        {
+            Ok(fd)
+        },
         Some(_) => {
             ::syslog::warn!("{syscall_name}(): fd is not a terminal fd={fd}");
             Err(Error::new(ErrorCode::NotTerminal, "fd is not a terminal"))
@@ -436,6 +445,7 @@ fn resolve_via_vfsd(fd: i32) -> Result<VfsdResolution, Error> {
         ResolveFdResponse::ROUTE_VFS => Route::Vfs,
         ResolveFdResponse::ROUTE_SOCKET => Route::Socket,
         ResolveFdResponse::ROUTE_TERMINAL => Route::Terminal,
+        ResolveFdResponse::ROUTE_PTY => Route::Pty,
         other => {
             ::syslog::warn!("resolve_via_vfsd(): unknown route tag {other} (fd={fd})");
             return Ok(VfsdResolution::BadFile);
