@@ -839,3 +839,37 @@ fn resolve_nofollow_rejects_parent_symlink_escape() {
             .is_err()
     );
 }
+
+/// A rename that requires a directory moves only a directory: a file, or a link to a directory,
+/// that a host process put in place of the directory that a lookup reached stays in place, and the
+/// rename fails with `ENOTDIR`.
+#[test]
+fn rename_directory_refuses_what_replaced_the_directory() {
+    let (_tmp, sandbox) = make_sandbox();
+    let target: PathBuf = sandbox.root().join("target");
+    fs::create_dir(&target).expect("create the target of the link");
+    let lookup = |name: &str| {
+        sandbox
+            .lookup(&wire_path(name), Final::NoFollow)
+            .expect("look up entry")
+    };
+    let links: bool = symlinks_supported();
+    for name in ["file", "link"]
+        .into_iter()
+        .filter(|&name| name == "file" || links)
+    {
+        let entry: PathBuf = sandbox.root().join(name);
+        fs::create_dir(&entry).expect("create directory");
+        let (from, mut to) = (lookup(name), lookup("moved"));
+        fs::remove_dir(&entry).expect("remove directory");
+        match name {
+            "file" => fs::write(&entry, b"file").expect("put a file in its place"),
+            _ => symlink_dir(&target, &entry).expect("put a link in its place"),
+        }
+
+        let error: io::Error = from.rename_directory(&mut to).expect_err("move the entry");
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory, "{name}");
+        assert!(fs::symlink_metadata(&entry).is_ok(), "{name} stays in place");
+        assert!(fs::symlink_metadata(sandbox.root().join("moved")).is_err(), "{name}");
+    }
+}

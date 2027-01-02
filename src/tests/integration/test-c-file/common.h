@@ -127,6 +127,9 @@ extern void test_mkdir(void);
 // Tests path edge case errno values.
 extern void test_path_errno(void);
 
+// Tests whether a trailing slash after a file fails its unlink() and rename() with ENOTDIR.
+extern void test_path_errno_trailing_slash(void);
+
 // Tests whether `mkfifo()` reports that FIFO special files are unsupported.
 extern void test_mkfifo(void);
 

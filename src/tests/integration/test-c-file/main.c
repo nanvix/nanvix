@@ -174,6 +174,7 @@ int main(int argc, const char *argv[])
     test_mkdirat();    // requires stat() and unlinkat().
     test_mkdir();      // requires stat() and unlinkat().
     test_path_errno(); // path edge case errno values.
+    test_path_errno_trailing_slash(); // requires open(), mkdir(), stat() and rmdir().
     test_realpath();
     test_mkfifo();     // mkfifo() is unsupported; verifies it fails with ENOTSUP.
     test_mknod();      // mknod() is unsupported; verifies it fails with ENOTSUP.
@@ -212,6 +213,7 @@ int main(int argc, const char *argv[])
         test_lchmod();   // requires open(), close(), stat(), link() and unlinkat().
         test_faccessat(); // requires open(), close() and unlinkat().
         test_access();    // requires open(), close() and unlink().
+        test_path_errno_trailing_slash(); // requires open(), mkdir(), stat() and rmdir().
         test_dirent_streams(); // requires mkdir(), open(), openat(), dup() and unlinkat().
         test_dirent_rename();  // requires mkdir(), rename(), futimens(), getcwd() and rmdir().
         assert(fchdir(cwd) == 0);

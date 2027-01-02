@@ -263,6 +263,19 @@ impl Lookup<'_> {
 
     /// Renames the final entry itself to the final entry of `to`, which it replaces if it exists.
     pub(crate) fn rename(&self, to: &mut Lookup<'_>) -> io::Result<()> {
+        self.move_to(to, false)
+    }
+
+    /// As [`Lookup::rename()`], for a path that requires a directory: the host moves the final
+    /// entry only if it is a directory as it moves it, and fails with `ENOTDIR` otherwise, so that
+    /// a file that a host process put in place of the directory since its lookup stays in place.
+    pub(crate) fn rename_directory(&self, to: &mut Lookup<'_>) -> io::Result<()> {
+        self.move_to(to, true)
+    }
+
+    /// Renames the final entry itself to the final entry of `to`, provided that the final entry is a
+    /// directory if `directory` is set.
+    fn move_to(&self, to: &mut Lookup<'_>, directory: bool) -> io::Result<()> {
         let from: &OsStr = self.entry_name(ErrorKind::PermissionDenied)?;
         let from_dir: &File = self.existing_dir()?;
         // Do not keep the entry that the rename replaces open.
@@ -270,7 +283,7 @@ impl Lookup<'_> {
             entry.file = None;
         }
         let name: &OsStr = to.entry_name(ErrorKind::PermissionDenied)?;
-        sys::rename(from_dir, from, to.creating_dir()?, name)
+        sys::rename(from_dir, from, directory, to.creating_dir()?, name)
     }
 
     /// Creates the final entry of `to` as a hard link to the final entry itself.

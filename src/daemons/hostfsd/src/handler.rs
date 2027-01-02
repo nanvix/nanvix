@@ -87,6 +87,7 @@ use std::{
         Write,
     },
     path::{
+        Component,
         Path,
         PathBuf,
     },
@@ -1076,14 +1077,6 @@ impl HostFsHandler {
         ) else {
             return;
         };
-        let mut from: Lookup<'_> = match self.namespace.lookup(&old_relative, Final::FollowOrLink) {
-            Ok(from) => from,
-            Err(error) => {
-                set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
-                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
-                return;
-            },
-        };
         let Some(new_relative) = self.check_anchored_path(
             req.new_base,
             req.new_path,
@@ -1092,11 +1085,30 @@ impl HostFsHandler {
         ) else {
             return;
         };
+        let (from_last, to_last): (Final, Final) = (
+            rename_final(old_relative.host_path(), new_relative.host_path()),
+            rename_final(new_relative.host_path(), old_relative.host_path()),
+        );
+        let mut from: Lookup<'_> = match self.namespace.lookup(&old_relative, from_last) {
+            Ok(from) => from,
+            Err(error) => {
+                set_kind(response, SystemCallMessageKind::HostFsRenameResponse as u16);
+                set_payload_data(response, &io_error_to_code(&error).to_le_bytes());
+                return;
+            },
+        };
 
-        let result: io::Result<()> = self
-            .namespace
-            .lookup(&new_relative, Final::FollowOrLink)
-            .and_then(|mut to| rename_entry(&mut from, &mut to));
+        let result: io::Result<()> =
+            self.namespace
+                .lookup(&new_relative, to_last)
+                .and_then(|mut to| {
+                    rename_entry(
+                        old_relative.host_path(),
+                        &mut from,
+                        new_relative.host_path(),
+                        &mut to,
+                    )
+                });
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -1190,8 +1202,8 @@ impl HostFsHandler {
 
         let result: io::Result<()> = self
             .namespace
-            .lookup(&path, Final::NoFollow)
-            .and_then(|mut lookup| unlink_entry(&mut lookup));
+            .lookup(&path, entry_final(path.host_path()))
+            .and_then(|mut lookup| unlink_entry(path.host_path(), &mut lookup));
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -2821,8 +2833,8 @@ impl HostFsHandler {
 
         let result: io::Result<()> = self
             .namespace
-            .lookup(&path, Final::NoFollow)
-            .and_then(|mut lookup| unlink_entry(&mut lookup));
+            .lookup(&path, entry_final(&path))
+            .and_then(|mut lookup| unlink_entry(&path, &mut lookup));
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -2871,14 +2883,17 @@ impl HostFsHandler {
                 },
             };
 
-        let result: io::Result<()> = self
-            .namespace
-            .lookup(&old_relative, Final::FollowOrLink)
-            .and_then(|mut from| {
-                let mut to: Lookup<'_> =
-                    self.namespace.lookup(&new_relative, Final::FollowOrLink)?;
-                rename_entry(&mut from, &mut to)
-            });
+        let (from_last, to_last): (Final, Final) = (
+            rename_final(&old_relative, &new_relative),
+            rename_final(&new_relative, &old_relative),
+        );
+        let result: io::Result<()> =
+            self.namespace
+                .lookup(&old_relative, from_last)
+                .and_then(|mut from| {
+                    let mut to: Lookup<'_> = self.namespace.lookup(&new_relative, to_last)?;
+                    rename_entry(&old_relative, &mut from, &new_relative, &mut to)
+                });
         match result {
             Ok(()) => {
                 self.fd_table.invalidate_dir_caches();
@@ -3173,13 +3188,55 @@ fn io_error_to_code(e: &io::Error) -> i32 {
     }
 }
 
-/// Renames the final entry of `from` to the final entry of `to`.
+/// Whether `path` ends with a separator, `.` or `..`, which require it to name a directory, while
+/// a lookup of `path` drops a trailing separator, so that its final entry may be a file. The
+/// separators are those that the lookup splits at: `/`, and also `\` on Windows.
+fn names_directory(path: &HostResolvedPath) -> bool {
+    let separator = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    matches!(path.as_str().rsplit(separator).next(), Some("" | "." | ".."))
+}
+
+/// Returns how an operation on the final entry of `path` itself looks `path` up: without following
+/// a final link, unless `path` ends with `..`, or is a lone `.`, which names no entry but a
+/// directory that the lookup resolves, so that it fails as its prefix does, with `ENOTDIR` after a
+/// file or `ENOENT` after a missing entry, while a lookup that leaves the final component
+/// uninspected rejects it (`EACCES`).
+fn entry_final(path: &HostResolvedPath) -> Final {
+    match Path::new(path.as_str()).components().next_back() {
+        Some(Component::Normal(_)) => Final::NoFollow,
+        _ => Final::FollowOrLink,
+    }
+}
+
+/// Returns how a rename between `path` and `other` looks `path` up: as it follows a final link,
+/// unless either path requires a directory (see [`names_directory()`]), which only the entries
+/// themselves may be, as on Linux, where a link named so fails with `ENOTDIR`, whatever it leads
+/// to (see [`entry_final()`]).
+fn rename_final(path: &HostResolvedPath, other: &HostResolvedPath) -> Final {
+    match names_directory(path) || names_directory(other) {
+        true => entry_final(path),
+        false => Final::FollowOrLink,
+    }
+}
+
+/// Renames the final entry of `from`, the lookup of `from_path`, to the final entry of `to`, the
+/// lookup of `to_path`.
 ///
 /// The root of a mount and the directories of the namespace keep their names, so renaming or
 /// replacing one fails with `EBUSY`, and an entry cannot move to another mount (`EXDEV`). Nor can
 /// a directory move from or to a path that a denied path extends (`EACCES`): it would take a denied
 /// entry out of the path, or bring one into it, unknown to the descriptors open in the directory.
-fn rename_entry(from: &mut Lookup<'_>, to: &mut Lookup<'_>) -> io::Result<()> {
+/// A path that requires a directory (see [`names_directory()`]) never moves a file: it fails with
+/// `ENOTDIR`, or with `EISDIR` if only `to_path` requires one and names a directory, which a file
+/// cannot replace, but with `ENOENT` for a missing source, whatever the destination is. Nor does a
+/// directory then replace anything but a directory (`ENOTDIR`), as on Linux, and the host moves
+/// the source only if it still is a directory.
+fn rename_entry(
+    from_path: &HostResolvedPath,
+    from: &mut Lookup<'_>,
+    to_path: &HostResolvedPath,
+    to: &mut Lookup<'_>,
+) -> io::Result<()> {
     if from.node().is_some() || to.node().is_some() {
         return Err(io::ErrorKind::ResourceBusy.into());
     }
@@ -3192,7 +3249,21 @@ fn rename_entry(from: &mut Lookup<'_>, to: &mut Lookup<'_>) -> io::Result<()> {
         return Err(io::ErrorKind::CrossesDevices.into());
     }
     check_writable(from, Change::Remove)?;
-    from.rename(to)
+    if !names_directory(from_path) && !names_directory(to_path) {
+        return from.rename(to);
+    }
+    let moved: EntryKind = from.inspect()?.ok_or(io::ErrorKind::NotFound)?;
+    let replaced: Option<EntryKind> = to.inspect()?;
+    if moved == EntryKind::Directory {
+        if replaced.is_some_and(|kind| kind != EntryKind::Directory) {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        return from.rename_directory(to);
+    }
+    if !names_directory(from_path) && replaced == Some(EntryKind::Directory) {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    Err(io::ErrorKind::NotADirectory.into())
 }
 
 /// Creates the final entry of `to` as a hard link to the final entry of `from`, which must be in
@@ -3208,13 +3279,23 @@ fn link_entry(from: &Lookup<'_>, to: &mut Lookup<'_>) -> io::Result<()> {
     from.link(to)
 }
 
-/// Removes the final entry of `lookup`, which must not be a directory: the root of a mount and the
-/// directories of the namespace are directories.
-fn unlink_entry(lookup: &mut Lookup<'_>) -> io::Result<()> {
+/// Removes the final entry of `lookup`, the lookup of `path`, which must not be a directory: the
+/// root of a mount and the directories of the namespace are directories. A path that requires a
+/// directory (see [`names_directory()`]) removes nothing: it fails with `EISDIR` for a directory,
+/// `ENOTDIR` for another entry, and `ENOENT` for a missing one, whatever replaces it meanwhile.
+fn unlink_entry(path: &HostResolvedPath, lookup: &mut Lookup<'_>) -> io::Result<()> {
     if lookup.node().is_some() {
         return Err(io::ErrorKind::IsADirectory.into());
     }
     check_writable(lookup, Change::Remove)?;
+    if names_directory(path) {
+        return Err(match lookup.inspect()? {
+            None => io::ErrorKind::NotFound,
+            Some(EntryKind::Directory) => io::ErrorKind::IsADirectory,
+            Some(_) => io::ErrorKind::NotADirectory,
+        }
+        .into());
+    }
     lookup.unlink()
 }
 

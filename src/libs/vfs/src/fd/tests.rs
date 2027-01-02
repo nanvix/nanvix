@@ -1132,6 +1132,51 @@ fn renames_between_spellings_of_an_entry_do_nothing() {
     forget_processes(&[pid]);
 }
 
+/// Tests that a trailing slash, which requires a directory, fails the unlink of a file, and its
+/// rename from or to a name with one, with `ENOTDIR`, and leaves the files as they were, unless the
+/// destination is a directory, which a file cannot replace, or a directory of its path is missing,
+/// while a directory still renames to a name with a trailing slash.
+#[test]
+fn trailing_slashes_require_directories() {
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7442);
+    set_current_process(pid);
+    let mount: &str = "/trailing";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    let flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    for path in ["/trailing/file", "/trailing/other"] {
+        let fd: c_int = vfs_open(path, flags).expect("create file");
+        write_all(fd, path.as_bytes());
+        vfs_close(fd).expect("close file");
+    }
+    vfs_mkdir("/trailing/dir").expect("create directory");
+
+    for (old, new, error) in [
+        ("/trailing/file", "/trailing/missing/", Fat32Error::NotADirectory),
+        ("/trailing/file", "/trailing/other/", Fat32Error::NotADirectory),
+        ("/trailing/file/", "/trailing/missing", Fat32Error::NotADirectory),
+        ("/trailing/file", "/trailing/dir/", Fat32Error::NotAFile),
+        ("/trailing/file", "/trailing/nodir/missing/", Fat32Error::NotFound),
+    ] {
+        assert_eq!(vfs_rename(old, new), Err(error), "rename {old} to {new}");
+    }
+    assert_eq!(vfs_unlink("/trailing/file/"), Err(Fat32Error::NotADirectory));
+    assert_eq!(vfs_unlinkat(AT_FDCWD, "/trailing/file/", 0), Err(Fat32Error::NotADirectory));
+    assert_eq!(vfs_unlink("/trailing/missing/"), Err(Fat32Error::NotFound));
+    assert_eq!(vfs_unlink("/trailing/dir/"), Err(Fat32Error::NotAFile));
+    for path in ["/trailing/file", "/trailing/other"] {
+        let fd: c_int = vfs_open(path, file_access_mode::O_RDONLY).expect("open file");
+        assert_eq!(read_to_end(fd), path.as_bytes(), "{path} keeps its data");
+        vfs_close(fd).expect("close file");
+    }
+    assert_eq!(crate::file::stat("/trailing/missing"), Err(Fat32Error::NotFound));
+    vfs_rename("/trailing/dir", "/trailing/moved/").expect("rename the directory");
+    assert_eq!(crate::file::stat("/trailing/moved").map(|stat| stat.is_dir()), Ok(true));
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
 /// Writes all of `data` to a descriptor, looping on short writes.
 fn write_all(fd: c_int, data: &[u8]) {
     let mut written: usize = 0;

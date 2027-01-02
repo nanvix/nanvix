@@ -167,14 +167,31 @@ pub(super) fn remove_dir(dir: &File, name: &OsStr) -> io::Result<()> {
     at(dir, name, |dir, name| unsafe { libc::unlinkat(dir, name, libc::AT_REMOVEDIR) })
 }
 
-/// Renames the entry `from` of `from_dir` to `to` in `to_dir`, replacing an existing entry.
-pub(super) fn rename(from_dir: &File, from: &OsStr, to_dir: &File, to: &OsStr) -> io::Result<()> {
+/// Renames the entry `from` of `from_dir` to `to` in `to_dir`, replacing an existing entry, and
+/// only if `from` is a directory as the kernel moves it, if `directory` is set (`ENOTDIR`).
+pub(super) fn rename(
+    from_dir: &File,
+    from: &OsStr,
+    directory: bool,
+    to_dir: &File,
+    to: &OsStr,
+) -> io::Result<()> {
     let to: CString = entry_name(to)?;
-    // SAFETY: `at()` passes an open descriptor and a NUL-terminated name, and `to_dir` and `to`
-    // are an open descriptor and a NUL-terminated name.
-    at(from_dir, from, |dir, name| unsafe {
-        libc::renameat(dir, name, to_dir.as_raw_fd(), to.as_ptr())
-    })
+    let mut from: Vec<u8> = entry_name(from)?.into_bytes();
+    // A trailing slash requires a directory, which the kernel checks as it moves the entry. The
+    // slash names the entry itself: a rename follows no link, so it resolves no further path.
+    if directory {
+        from.push(b'/');
+    }
+    let from: CString = CString::new(from).map_err(|_| io::Error::from(ErrorKind::InvalidInput))?;
+    // SAFETY: `from_dir` and `to_dir` are open descriptors, and `from` and `to` NUL-terminated names.
+    let result: libc::c_int = unsafe {
+        libc::renameat(from_dir.as_raw_fd(), from.as_ptr(), to_dir.as_raw_fd(), to.as_ptr())
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Creates `to` in `to_dir` as a hard link to the entry `from` of `from_dir` itself.
