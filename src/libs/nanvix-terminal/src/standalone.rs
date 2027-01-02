@@ -45,9 +45,12 @@ use ::tokio::{
     },
     sync::mpsc,
 };
-use ::uservm::standalone::{
-    StandaloneVmHandle,
-    StandaloneVmIo,
+use ::uservm::{
+    standalone::{
+        StandaloneVmHandle,
+        StandaloneVmIo,
+    },
+    teardown::UncleanShutdown,
 };
 
 //==================================================================================================
@@ -305,7 +308,8 @@ impl Terminal {
             return Err(e);
         }
 
-        match handle.wait().await {
+        // The guest's exit status counts, even if its VM did not shut down cleanly.
+        match UncleanShutdown::tolerate(handle.wait().await) {
             Ok(exit_status) => {
                 info!("VM exited (exit_status={exit_status})");
                 Ok(i32::from(exit_status))

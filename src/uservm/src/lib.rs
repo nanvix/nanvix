@@ -60,6 +60,7 @@ pub mod pal;
 #[cfg(feature = "profile-time")]
 pub mod perf;
 pub mod standalone;
+pub mod teardown;
 pub mod vmm;
 
 //==================================================================================================
@@ -88,6 +89,7 @@ use crate::{
         VcpuControlCommand,
         VcpuControlResponse,
     },
+    teardown::join_workers,
     vmm::{
         MicroVmArgs,
         ShutdownRequest,
@@ -157,7 +159,6 @@ use ::tokio::{
         },
     },
     task::JoinHandle,
-    time::timeout,
 };
 
 //==================================================================================================
@@ -181,6 +182,7 @@ pub const CHANNEL_CAPACITY: usize = 1024;
 /// alive forever. The in-process shutdown watchdog in [`standalone::StandaloneVmHandle`] only fires
 /// after this VMM task completes, so without this bound a wedged teardown worker would leave
 /// `nanvixd` hung with no stdout and no exit (the rare standalone interactive boot/teardown wedge).
+/// The VMM task then reports the worker (see [`teardown::UncleanShutdown`]).
 ///
 const TEARDOWN_JOIN_GRACE: Duration = Duration::from_secs(5);
 
@@ -310,7 +312,9 @@ pub struct UserVmArgs {
 pub struct UserVm;
 
 impl UserVm {
-    /// Launches a user virtual machine on a Tokio task and returns a handle to its completion.
+    /// Launches a user virtual machine on a Tokio task and returns a handle to its completion,
+    /// which yields its exit status, or an error: a [`teardown::UncleanShutdown`], which keeps the
+    /// exit status, if a worker of the virtual machine did not end by itself.
     pub fn spawn(args: UserVmArgs) -> JoinHandle<Result<u16>> {
         tokio::spawn(async move { UserVm::run(args).await })
     }
@@ -330,7 +334,7 @@ impl UserVm {
     /// # Returns
     ///
     /// Upon successful completion, this method returns the exit status of the virtual machine.
-    /// Otherwise, it returns an error.
+    /// Otherwise, it returns an error (see [`Self::spawn`]).
     ///
     async fn run(args: UserVmArgs) -> Result<u16> {
         trace!("spawn()");
@@ -494,7 +498,7 @@ impl UserVm {
             add_credit_fn(guest.clone(), vmem.clone(), microvm.ikc_notifier(), args.host_io),
             args.counters.clone(),
         );
-        let mut memory_thread: JoinHandle<()> = memory_thread.spawn();
+        let memory_thread: JoinHandle<()> = memory_thread.spawn();
 
         // If this task is aborted before the vCPU exits, dropping its thread asks it to stop.
         let vcpu_thread: VcpuThread = Vmm::spawn(microvm.clone())?;
@@ -531,7 +535,7 @@ impl UserVm {
             shutdown_vcpu_fn(microvm.clone()),
         );
 
-        let mut orchestrator_thread_handle: JoinHandle<Result<()>> = orchestrator_thread.spawn();
+        let orchestrator_thread_handle: JoinHandle<Result<()>> = orchestrator_thread.spawn();
 
         #[cfg(feature = "profile-time")]
         #[allow(clippy::cast_possible_truncation)]
@@ -539,44 +543,11 @@ impl UserVm {
 
         let exit_code: Result<u16> = vcpu_thread.wait().await;
 
-        // The guest/vCPU has exited (`vcpu_thread` reported it above). The orchestrator and memory
-        // worker tasks should now observe the shutdown signal and unwind promptly, so bound each
-        // join with a grace period: a worker that fails to terminate must not keep this VMM task —
-        // and therefore the uservm/`nanvixd` process — alive forever (the shutdown watchdog in
-        // `standalone::StandaloneVmHandle` only fires once this task completes). If a join exceeds
-        // the grace period, abort the task; the guest is already gone, so its only remaining work is
-        // cleanup that is safe to drop.
-        match timeout(TEARDOWN_JOIN_GRACE, &mut orchestrator_thread_handle).await {
-            // Joined; the orchestrator's run result is intentionally not propagated, matching the
-            // prior behavior of this teardown path.
-            Ok(Ok(_)) => {},
-            Ok(Err(error)) => {
-                error!("spawn(): failed to join orchestrator thread (error={error:?})");
-            },
-            Err(_elapsed) => {
-                warn!(
-                    "spawn(): orchestrator thread did not terminate within {:?} after guest exit; \
-                     aborting to avoid wedging VM teardown",
-                    TEARDOWN_JOIN_GRACE
-                );
-                orchestrator_thread_handle.abort();
-            },
-        }
-
-        match timeout(TEARDOWN_JOIN_GRACE, &mut memory_thread).await {
-            Ok(Ok(())) => {},
-            Ok(Err(error)) => {
-                error!("spawn(): error joining memory thread (error={error:?})");
-            },
-            Err(_elapsed) => {
-                warn!(
-                    "spawn(): memory thread did not terminate within {:?} after guest exit; \
-                     aborting to avoid wedging VM teardown",
-                    TEARDOWN_JOIN_GRACE
-                );
-                memory_thread.abort();
-            },
-        }
+        // The guest/vCPU has exited (`vcpu_thread` reported it above), so the orchestrator and
+        // memory worker tasks should now observe the shutdown signal and unwind promptly.
+        let exit_code: Result<u16> =
+            join_workers(exit_code, orchestrator_thread_handle, memory_thread, TEARDOWN_JOIN_GRACE)
+                .await;
 
         #[cfg(feature = "profile-time")]
         #[allow(clippy::cast_possible_truncation)]

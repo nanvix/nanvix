@@ -27,6 +27,7 @@ use ::tokio::{
         timeout,
     },
 };
+use ::uservm::teardown::TaskEnd;
 
 /// Time after which a gateway bridge is deemed to keep relaying input.
 const INPUT_RELAY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -489,6 +490,37 @@ async fn kill_keeps_exit_status_of_vm_that_shut_down() {
         .await
         .expect("supervisor should report the exit code");
     assert_eq!(exit.code, 3, "a VM that exited on its own should keep its exit status");
+}
+
+#[tokio::test]
+async fn unclean_shutdown_keeps_exit_code_of_vm() {
+    fn unclean(status: u16) -> Result<u16> {
+        UncleanShutdown::check(Ok(status), TaskEnd::Failed, TaskEnd::Running)
+    }
+
+    // A KILL request stops a VM that does not shut down cleanly.
+    let (kills, _exit, _stops, exit_code) = supervise_fake_vm(|| Some(unclean(0)));
+    kills
+        .send(143)
+        .await
+        .expect("supervisor should take the request");
+    let killed: VmExit = HttpClient::wait_for_exit(exit_code)
+        .await
+        .expect("supervisor should report the exit code");
+    assert_eq!(killed.code, 143, "KILL should report 128 + the signal of the request");
+
+    // The guest of such a VM exits on its own.
+    let (_kills, exit, _stops, exit_code) = supervise_fake_vm(|| None);
+    let exit_tx: oneshot::Sender<Result<u16>> = exit
+        .lock()
+        .expect("fake VM lock poisoned")
+        .take()
+        .expect("fake VM already exited");
+    assert!(exit_tx.send(unclean(3)).is_ok(), "supervisor should wait for the VM");
+    let exited: VmExit = HttpClient::wait_for_exit(exit_code)
+        .await
+        .expect("supervisor should report the exit code");
+    assert_eq!(exited.code, 3, "WAIT should report the exit status of the guest");
 }
 
 #[tokio::test]
