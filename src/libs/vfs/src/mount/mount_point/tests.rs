@@ -6,7 +6,10 @@ use ::alloc::{
     vec,
     vec::Vec,
 };
-use ::fat32::FatFile;
+use ::fat32::{
+    FatFile,
+    FAT_EPOCH_SECS,
+};
 
 /// Size of the image that backs the filesystem of a test mount.
 const IMAGE_SIZE: usize = 64 * 1024;
@@ -300,6 +303,42 @@ fn stat_follows_set_times() {
         .expect("file should exist");
     assert_eq!(after.mtime(), FILE_TIME, "the new modification time should be reported");
     assert_coherent(&mut test.mount, &["file.txt"]);
+}
+
+/// Tests that the modification time of a directory follows the changes of its entries, which do not
+/// name the directory.
+#[test]
+fn stat_follows_changes_of_directory_entries() {
+    let mut test: TestMount = TestMount::new(false);
+    for name in ["", "dir"] {
+        test.mount
+            .fat()
+            .set_times(&path(name), None, Some(FILE_TIME))
+            .expect("set_times should succeed");
+    }
+    // The modification times of the root and of the directory.
+    let modified = |mount: &mut Mount| -> [i64; 2] {
+        assert_coherent(mount, &["", "dir"]);
+        ["", "dir"].map(|name| {
+            mount
+                .stat(&path(name))
+                .expect("directory should exist")
+                .mtime()
+        })
+    };
+    assert_eq!(modified(&mut test.mount), [FILE_TIME, FILE_TIME]);
+
+    // The clock of the filesystem reads the FAT epoch in tests.
+    test.mount
+        .fat()
+        .create_new(&path("dir/child.txt"), false, true)
+        .expect("create should succeed");
+    assert_eq!(modified(&mut test.mount), [FILE_TIME, FAT_EPOCH_SECS], "after the creation");
+    test.mount
+        .fat()
+        .rename(&path("dir/child.txt"), &path("child.txt"))
+        .expect("rename should succeed");
+    assert_eq!(modified(&mut test.mount), [FAT_EPOCH_SECS, FAT_EPOCH_SECS], "after the move");
 }
 
 /// Tests that a read-only mount reports the metadata of its filesystem, including when the cache

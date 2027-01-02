@@ -53,6 +53,13 @@ use ::core::fmt;
 /// [`FatStat::ino`]. Renaming a file moves its node along with its entry, so the files that are
 /// open keep reading and writing the right file. A file that is removed while it is open keeps its
 /// data until the last of its handles is dropped.
+///
+/// # Times of Directories
+///
+/// Creating, removing and renaming an entry sets the modification time of its directory, and that
+/// of both directories if the entry moves between two. The root directory has no directory entry to
+/// hold its times, so the filesystem keeps them in memory, and they start at the FAT epoch every
+/// time that it is opened.
 pub struct Fat {
     /// Files and directories of the filesystem, on the heap, like the epoch: the files that are
     /// opened from the filesystem borrow both, which stay where they are when the filesystem moves.
@@ -367,7 +374,7 @@ impl Fat {
     /// # Returns
     ///
     /// File metadata, or an error. The root directory has no directory entry, so it reports the
-    /// FAT epoch as its times until they are set.
+    /// FAT epoch as its times until they are set, or its entries change.
     ///
     /// # Errors
     ///

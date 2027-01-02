@@ -623,7 +623,7 @@ pub(crate) fn close_file(id: OpenFileId) {
         if let Some(mount) = state.vfs.get_mount_by_id(closed.mount_id) {
             // The file left the namespace when it was unlinked, so a failure here only leaves its
             // data under its hidden name, which no listing shows.
-            let _ = mount.fat().unlink(&path);
+            let _ = OpenFiles::remove_hidden(mount.fat(), &path);
         }
     }
     if let Some(mount_path) = closed.tracked_mount {

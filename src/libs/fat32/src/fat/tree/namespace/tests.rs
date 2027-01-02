@@ -393,3 +393,175 @@ fn ignores_orphan_long_entries() {
     let names: Vec<(String, String)> = reread_list(&mut image, "");
     assert_eq!(names, pairs(&[("C.TXT", "C.TXT")]), "renamed in place");
 }
+
+/// Time that the tests give to directories before they change them: 2024-01-01T00:00:04Z.
+const OLD: i64 = 1_704_067_204;
+
+/// A change that a test makes to a tree.
+type Change<'a> = &'a dyn Fn() -> Result<(), Fat32Error>;
+
+/// Sets when directories were last modified to [`OLD`].
+fn age(tree: &Tree, directories: &[NodeIndex]) {
+    for &directory in directories {
+        tree.set_times(directory, None, Some(OLD))
+            .expect("set times");
+    }
+}
+
+/// Returns when a directory was last modified, as its node keeps it, and checks that its entry in
+/// the image, which the root directory does not have, holds the same.
+fn modified(tree: &Tree, directory: NodeIndex) -> i64 {
+    let node: Node = tree
+        .nodes()
+        .and_then(|nodes| nodes.get(directory).cloned())
+        .expect("node");
+    if let Some(location) = node.location {
+        let stored: [u8; ENTRY_SIZE] = tree.volume.image().read_array(location).expect("entry");
+        assert_eq!(stored, node.entry.encode(), "entry of the directory in the image");
+    }
+    node.entry.modified.to_unix()
+}
+
+/// Tests that creating, removing and renaming an entry stamps the directories that it changes, both
+/// of them if the entry moves, and no other, and that renaming an entry to the name that it has
+/// stamps none.
+#[test]
+fn stamps_the_directories_whose_entries_change() {
+    for fat_type in [FatType::Fat12, FatType::Fat16, FatType::Fat32] {
+        let mut image: Vec<u8> = image(fat_type);
+        let tree: Tree = tree(&mut image);
+        let a: NodeIndex = tree.create(ROOT, "a", true).expect("create");
+        let b: NodeIndex = tree.create(a, "b", true).expect("create");
+        let unlink_open = || {
+            tree.open(tree.lookup("x")?)
+                .and_then(|()| tree.unlink(ROOT, "x"))
+        };
+        // Each change, and when it leaves the root, `a` and `a/b` last modified.
+        let changes: [(&str, Change<'_>, [i64; 3]); 11] = [
+            ("create a file", &|| tree.create(a, "file", false).map(|_| ()), [OLD, NOW, OLD]),
+            ("create a directory", &|| tree.create(b, "dir", true).map(|_| ()), [OLD, OLD, NOW]),
+            ("create in the root", &|| tree.create(ROOT, "x", false).map(|_| ()), [NOW, OLD, OLD]),
+            ("rename", &|| tree.rename(a, "file", a, "a long name"), [OLD, NOW, OLD]),
+            ("spell anew", &|| tree.rename(a, "a long name", a, "A Long Name"), [OLD, NOW, OLD]),
+            ("keep the name", &|| tree.rename(a, "A Long Name", a, "A Long Name"), [OLD; 3]),
+            ("move a file", &|| tree.rename(a, "A Long Name", b, "file"), [OLD, NOW, NOW]),
+            ("move a directory", &|| tree.rename(b, "dir", ROOT, "dir"), [NOW, OLD, NOW]),
+            ("remove a file", &|| tree.unlink(b, "file"), [OLD, OLD, NOW]),
+            ("remove an open file", &unlink_open, [NOW, OLD, OLD]),
+            ("remove a directory", &|| tree.rmdir(ROOT, "dir"), [NOW, OLD, OLD]),
+        ];
+        for (what, change, expected) in changes {
+            age(&tree, &[ROOT, a, b]);
+            change().expect(what);
+            let times: [i64; 3] = [ROOT, a, b].map(|directory| modified(&tree, directory));
+            assert_eq!(times, expected, "{what} on {fat_type:?}");
+        }
+    }
+}
+
+/// Tests that a directory that moved is stamped at its new entry, and not where its old one was,
+/// which the entry of another file takes, also when the directory grows.
+#[test]
+fn stamps_moved_directories_at_their_new_entries() {
+    let mut image: Vec<u8> = image(FatType::Fat16);
+    let tree: Tree = tree(&mut image);
+    let (a, b): (NodeIndex, NodeIndex) =
+        (tree.create(ROOT, "a", true).expect("a"), tree.create(ROOT, "b", true).expect("b"));
+    let directory: NodeIndex = tree.create(a, "dir", true).expect("create directory");
+    let location = |node: NodeIndex| {
+        tree.nodes()
+            .expect("nodes")
+            .get(node)
+            .expect("node")
+            .location
+    };
+    let left: Option<usize> = location(directory);
+    tree.rename(a, "dir", b, "moved").expect("move directory");
+    let file: NodeIndex = tree.create(a, "file", false).expect("create");
+    assert_eq!(location(file), left, "the file takes the place that the directory left");
+
+    age(&tree, &[directory, file]);
+    // The dot entries and 14 files fill the cluster of 16 slots of the directory, which then grows.
+    for index in 0..20 {
+        tree.create(directory, &format!("F{index}"), false)
+            .expect("create");
+    }
+    drop(tree);
+    let tree: Tree = self::tree(&mut image);
+    let (directory, file): (NodeIndex, NodeIndex) =
+        (tree.lookup("b/moved").expect("directory"), tree.lookup("a/file").expect("file"));
+    assert_eq!([directory, file].map(|node| modified(&tree, node)), [NOW, OLD]);
+    assert_eq!(tree.read_dir(directory).map(|listing| listing.len()), Ok(20), "entries");
+}
+
+/// Tests that a change that fails, as each does on a read-only volume, stamps no directory.
+#[test]
+fn failed_changes_stamp_no_directory() {
+    let mut image: Vec<u8> = image(FatType::Fat12);
+    let tree: Tree = tree(&mut image);
+    let a: NodeIndex = tree.create(ROOT, "a", true).expect("create");
+    let b: NodeIndex = tree.create(a, "b", true).expect("create");
+    tree.create(ROOT, "x", false).expect("create");
+    // The dot entries and 14 files fill the cluster of 16 slots of `a/b`, which then cannot grow.
+    for index in 0..14 {
+        tree.create(b, &format!("F{index}"), false).expect("create");
+    }
+    while tree.volume.free_clusters().expect("free clusters") > 0 {
+        tree.volume.allocate(None).expect("allocate");
+    }
+    let changes: [(Change<'_>, Fat32Error); 9] = [
+        (&|| tree.create(a, "b", false).map(|_| ()), Fat32Error::AlreadyExists),
+        (&|| tree.create(b, "new", false).map(|_| ()), Fat32Error::NoSpace),
+        (&|| tree.create(ROOT, "new", true).map(|_| ()), Fat32Error::NoSpace),
+        (&|| tree.unlink(a, "missing"), Fat32Error::NotFound),
+        (&|| tree.unlink(a, "b"), Fat32Error::NotAFile),
+        (&|| tree.rmdir(a, "b"), Fat32Error::NotEmpty),
+        (&|| tree.rename(ROOT, "x", a, "b"), Fat32Error::AlreadyExists),
+        (&|| tree.rename(ROOT, "x", b, "x"), Fat32Error::NoSpace),
+        (&|| tree.rename(ROOT, "a", b, "a"), Fat32Error::InvalidArgument),
+    ];
+    for (change, error) in changes {
+        age(&tree, &[ROOT, a, b]);
+        assert_eq!(change(), Err(error));
+        let times: [i64; 3] = [ROOT, a, b].map(|directory| modified(&tree, directory));
+        assert_eq!(times, [OLD; 3], "{error:?}");
+    }
+    drop(tree);
+
+    // SAFETY: The image outlives the tree.
+    let view: Image =
+        unsafe { Image::new(image.as_mut_ptr(), image.len(), false) }.expect("read-only image");
+    let tree: Tree = Tree::new(Volume::new(view).expect("volume"), || NOW);
+    let (a, b): (NodeIndex, NodeIndex) =
+        (tree.lookup("a").expect("a"), tree.lookup("a/b").expect("b"));
+    assert_eq!(tree.create(a, "new", false), Err(Fat32Error::ReadOnly));
+    assert_eq!(tree.rename(b, "F0", a, "F0"), Err(Fat32Error::ReadOnly));
+    assert_eq!([a, b].map(|directory| modified(&tree, directory)), [OLD; 2], "read-only volume");
+}
+
+/// Tests that a change stands, and succeeds, even if the time of its directory cannot be written to
+/// the image, and that the node of the directory keeps the time.
+#[test]
+fn changes_stand_if_their_time_cannot_be_written() {
+    let mut image: Vec<u8> = image(FatType::Fat12);
+    let tree: Tree = tree(&mut image);
+    let directory: NodeIndex = tree.create(ROOT, "dir", true).expect("create directory");
+    age(&tree, &[directory]);
+    // Nothing can be written past the end of the image.
+    let end: usize = tree.volume.image().len();
+    tree.nodes()
+        .and_then(|mut nodes| nodes.relocate(directory, Some(end)))
+        .expect("relocate");
+    assert_eq!(tree.set_times(directory, None, Some(OLD)), Err(Fat32Error::IoError));
+
+    tree.create(directory, "file", false).expect("create");
+    assert_eq!(tree.stat(directory).map(|stat| stat.modified), Ok(NOW), "time of the change");
+    tree.rename(directory, "file", ROOT, "file").expect("move");
+    tree.rename(ROOT, "file", directory, "back")
+        .expect("move back");
+    tree.unlink(directory, "back").expect("unlink");
+    tree.create(directory, "sub", true)
+        .expect("create directory");
+    tree.rmdir(directory, "sub").expect("rmdir");
+    assert_eq!(tree.read_dir(directory).map(|listing| listing.len()), Ok(0), "changes made");
+}

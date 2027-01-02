@@ -1743,6 +1743,92 @@ fn stat_follows_rename_and_times() {
     forget_processes(&[pid]);
 }
 
+/// Tests that the modification time of a directory follows the changes of its entries, as its path
+/// and a descriptor of it report, but not a rename between two names of one entry, nor, in the root
+/// of a mount, the hidden entry that keeps the data of an open file once the file is unlinked or
+/// replaced.
+#[test]
+fn directory_times_follow_their_entries() {
+    // A timestamp within the FAT range (2024-06-15T12:30:00Z), which the clock of the tests, which
+    // reads the FAT epoch, never gives.
+    const TIME: i64 = 1_718_454_600;
+
+    let _guard = FORK_TEST_GUARD.lock();
+    init_vfs();
+    let pid: ProcessIdentifier = ProcessIdentifier::from(0x7443);
+    set_current_process(pid);
+    let mount: &str = "/entry-times";
+    crate::state::create_mount(mount, crate::state::MIN_FAT_SIZE).expect("create mount");
+    vfs_mkdir("/entry-times/a").expect("create directory");
+    vfs_mkdir("/entry-times/b").expect("create directory");
+    let directories: [(&str, c_int); 3] = [mount, "/entry-times/a", "/entry-times/b"]
+        .map(|path| (path, vfs_open(path, file_access_mode::O_RDONLY).expect("open directory")));
+    // Sets the times of the directories, makes a change, and tells which of them it modified.
+    let modified_by = |change: &dyn Fn() -> Result<(), Fat32Error>| -> [bool; 3] {
+        for (path, _) in directories {
+            crate::state::with_state(|state| {
+                let (mount_id, path): (MountId, ::fat32::FatResolvedPath) =
+                    state.vfs_mut().resolve_normalized(path)?;
+                let mount = state.vfs().get_mount_by_id(mount_id);
+                let fat: &::fat32::Fat = mount.ok_or(Fat32Error::NotFound)?.fat();
+                fat.set_times(&path, None, Some(TIME))
+            })
+            .expect("set the times of a directory");
+        }
+        change().expect("change the entries");
+        directories.map(|(path, fd)| {
+            let mut by_path: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+            vfs_stat(path, &mut by_path).expect("stat directory");
+            let mut by_fd: ::sysapi::sys_stat::stat = ::sysapi::sys_stat::stat::default();
+            vfs_fstat(fd, &mut by_fd).expect("fstat directory");
+            assert_eq!(by_path.st_mtim.tv_sec, by_fd.st_mtim.tv_sec, "{path} has one time");
+            by_path.st_mtim.tv_sec != TIME
+        })
+    };
+
+    let flags: c_int = file_access_mode::O_RDWR | file_creation_flags::O_CREAT;
+    let create = |path: &str| vfs_open(path, flags).and_then(vfs_close);
+    assert_eq!(modified_by(&|| create("/entry-times/a/file")), [false, true, false], "create");
+    assert_eq!(modified_by(&|| create("/entry-times/a/file")), [false; 3], "open what exists");
+    assert_eq!(
+        modified_by(&|| vfs_rename("/entry-times/a/file", "/entry-times/a/FILE")),
+        [false; 3],
+        "rename between two names of one entry"
+    );
+    assert_eq!(
+        modified_by(&|| vfs_rename("/entry-times/a/file", "/entry-times/b/file")),
+        [false, true, true],
+        "move"
+    );
+    assert_eq!(modified_by(&|| vfs_mkdir("/entry-times/dir")), [true, false, false], "mkdir");
+    assert_eq!(modified_by(&|| vfs_rmdir("/entry-times/dir")), [true, false, false], "rmdir");
+
+    // The root holds the hidden entry of an unlinked file until its last descriptor is closed.
+    create("/entry-times/file").expect("create file");
+    for (path, modified) in [
+        ("/entry-times/b/file", [false, false, true]),
+        ("/entry-times/file", [true, false, false]),
+    ] {
+        let fd: c_int = vfs_open(path, flags).expect("open file");
+        assert_eq!(modified_by(&|| vfs_unlink(path)), modified, "unlink {path} while it is open");
+        assert_eq!(modified_by(&|| vfs_close(fd)), [false; 3], "close {path}");
+    }
+    create("/entry-times/a/source").expect("create file");
+    let replaced: c_int = vfs_open("/entry-times/b/target", flags).expect("open file");
+    assert_eq!(
+        modified_by(&|| vfs_rename("/entry-times/a/source", "/entry-times/b/target")),
+        [false, true, true],
+        "replace an open file"
+    );
+    assert_eq!(modified_by(&|| vfs_close(replaced)), [false; 3], "close the replaced file");
+
+    for (_, fd) in directories {
+        vfs_close(fd).expect("close directory");
+    }
+    crate::state::unmount(mount).expect("unmount filesystem");
+    forget_processes(&[pid]);
+}
+
 /// Tests that the files of a mount report inode numbers that tell them apart and follow them, the
 /// same through `stat()`, `fstat()` and the entries of their directory, and that `fstat()` reports
 /// the times of an open file, whatever has become of its path.
