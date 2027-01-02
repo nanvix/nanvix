@@ -1198,6 +1198,87 @@ async fn console_poll_reply_is_in_transit_once_taken() {
     assert_eq!(counters.get_io_handler_messages_sent(), 1, "the reply should be in transit");
 }
 
+/// Hands a console poll of vfsd for input bytes to `broker`, as the I/O handler does once it gets
+/// the pull of the poll.
+async fn take_data_poll(
+    vm_stdin_tx: &mpsc::Sender<IkcFrame>,
+    broker: &mpsc::Sender<ConsoleInputRequest>,
+    counters: &MessageCounters,
+) {
+    let tid: ThreadIdentifier = ThreadIdentifier::from(21);
+    let source: MessageSender = MessageSender::new(ProcessIdentifier::VFSD, tid);
+    let context: ConsoleResponseContext =
+        ConsoleResponseContext::new(source, RequestIdentifier::from_raw(1));
+    let pull_header: DataChunkHeader = DataChunkHeader::new_tagged(
+        ProcessIdentifier::VFSD,
+        tid,
+        ProcessIdentifier::KERNEL,
+        ThreadIdentifier::KERNEL,
+        0,
+        PULL_LEN,
+        1,
+    );
+    let poll: PollInputRequest = PollInputRequest::new(PULL_LEN);
+    handle_poll_input_request(vm_stdin_tx, broker, context, &poll, Some(pull_header), counters)
+        .await;
+}
+
+/// The reply to a console poll for input bytes is in transit once the I/O handler takes the poll,
+/// before the console input broker replies, so that a snapshot requested meanwhile waits for it.
+/// The reply counts once, and comes even if no input awaits, so a guest that waits for input can
+/// take a snapshot once it received the reply.
+#[tokio::test]
+async fn console_data_poll_reply_is_in_transit_once_taken() {
+    let counters: MessageCounters = MessageCounters::new();
+    let host_io: HostIo = HostIo::new(counters.clone());
+    let (vm_stdin_tx, mut guest_rx) = mpsc::channel::<IkcFrame>(CHANNEL_CAPACITY);
+    // The test holds the poll on its way from the I/O handler to the broker.
+    let (held_tx, mut held_rx) = mpsc::channel::<ConsoleInputRequest>(CHANNEL_CAPACITY);
+    take_data_poll(&vm_stdin_tx, &held_tx, &counters).await;
+    let busy: Option<String> = snapshot_busy(&host_io).await;
+    assert_eq!(busy.as_deref(), Some("live host I/O (messages in transit to the guest: 1)"));
+
+    // Standard input is open and idle.
+    let (_input_tx, input_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
+    let weak: mpsc::WeakSender<IkcFrame> = vm_stdin_tx.downgrade();
+    let broker: mpsc::Sender<ConsoleInputRequest> =
+        spawn_console_input_broker(input_rx, weak, counters.clone(), host_io.clone(), false);
+    let poll: ConsoleInputRequest = held_rx
+        .try_recv()
+        .expect("the I/O handler should hand over the poll");
+    broker
+        .send(poll)
+        .await
+        .expect("the broker should take the poll");
+    let reply: IkcFrame = tokio::time::timeout(REPLY_TIMEOUT, guest_rx.recv())
+        .await
+        .expect("the broker should reply before the timeout")
+        .expect("the broker should keep the guest channel open");
+    let empty: [u8; 1] = [PollInputRequest::STATUS_EMPTY];
+    let replied: bool = matches!(&reply, IkcFrame::Bulk(reply) if reply.data() == empty);
+    assert!(replied, "the reply should complete the pull, and report that no input awaits");
+    // Like the vCPU, count the reply once the guest receives it.
+    counters.increment_vmm_thread_messages_received();
+    let busy: Option<String> = snapshot_busy(&host_io).await;
+    assert_eq!(busy, None, "a guest that received the reply can take a snapshot");
+}
+
+/// If the console input broker is gone, the I/O handler completes the pull of a console poll for
+/// input bytes itself, with an empty transfer, which counts once too.
+#[tokio::test]
+async fn console_data_poll_reply_counts_once_without_broker() {
+    let counters: MessageCounters = MessageCounters::new();
+    let (vm_stdin_tx, mut guest_rx) = mpsc::channel::<IkcFrame>(CHANNEL_CAPACITY);
+    let (broker, broker_rx) = mpsc::channel::<ConsoleInputRequest>(CHANNEL_CAPACITY);
+    drop(broker_rx);
+    take_data_poll(&vm_stdin_tx, &broker, &counters).await;
+    let reply: IkcFrame = guest_rx.try_recv().expect("the I/O handler should reply");
+    let replied: bool = matches!(&reply, IkcFrame::Bulk(reply) if reply.data().is_empty());
+    assert!(replied, "the reply should complete the pull with an empty transfer");
+    assert!(guest_rx.try_recv().is_err(), "the poll should get one reply");
+    assert_eq!(counters.get_io_handler_messages_sent(), 1, "the reply should count once");
+}
+
 /// The end of a program waits until the host served the network calls of the guest, such as the
 /// closes of the sockets that the program left open, before the session reports it.
 #[tokio::test]

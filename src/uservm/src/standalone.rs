@@ -2016,6 +2016,9 @@ async fn handle_poll_input_request(
 
     let max_response: usize = pull_header.data_len() as usize;
     let max_data: usize = core::cmp::min(request.count() as usize, max_response.saturating_sub(1));
+    // The reply is in transit to the guest from now on, so that no snapshot can miss it. The broker
+    // sends it even if no input awaits, so no snapshot waits for input.
+    counters.increment_io_handler_messages_sent();
     if console_input_tx
         .send(ConsoleInputRequest::Poll {
             source_pid,
@@ -2026,7 +2029,7 @@ async fn handle_poll_input_request(
         .is_err()
     {
         error!("standalone io_handler: console input broker is unavailable");
-        send_empty_pull_response(vm_stdin_tx, &pull_header, counters).await;
+        send_console_poll_response(vm_stdin_tx, pull_header, Vec::new()).await;
     }
 }
 
@@ -2228,13 +2231,7 @@ fn spawn_console_input_broker(
                             let Some(sender) = vm_stdin_tx.upgrade() else {
                                 break;
                             };
-                            send_console_poll_response(
-                                &sender,
-                                pull_header,
-                                data,
-                                &counters,
-                            )
-                            .await;
+                            send_console_poll_response(&sender, pull_header, data).await;
                             if notifications_enabled
                                 && !notification_pending
                                 && (drained
@@ -2340,22 +2337,22 @@ async fn send_console_read_response(
     }
 }
 
-/// Sends an immediate console input snapshot through the pending pull.
+/// Sends an immediate console input snapshot through the pending pull. The I/O handler counted the
+/// reply as in transit when it took the poll, so this always sends one, which is empty on an
+/// unexpected overflow: a counted reply that never comes would keep every snapshot busy.
 async fn send_console_poll_response(
     vm_stdin_tx: &mpsc::Sender<IkcFrame>,
     pull_header: DataChunkHeader,
     data: Vec<u8>,
-    counters: &MessageCounters,
 ) {
-    let data_len: u32 = match u32::try_from(data.len()) {
-        Ok(data_len) => data_len,
+    let (data_len, data): (u32, Vec<u8>) = match u32::try_from(data.len()) {
+        Ok(data_len) => (data_len, data),
         Err(_) => {
             error!("standalone io_handler: poll-input response length overflows u32");
-            return;
+            (0, Vec::new())
         },
     };
     let response_header: DataChunkHeader = pull_header.with_data_len(data_len);
-    counters.increment_io_handler_messages_sent();
     if vm_stdin_tx
         .send(IkcFrame::Bulk(DataChunk::new(response_header, data)))
         .await
