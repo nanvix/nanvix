@@ -373,8 +373,8 @@ impl ProcessRefMut<'_> {
     /// `kill()`. They first take their effects on job control (see [`Self::apply_job_control`]),
     /// `SIGCONT` before the stop signals that expire along with it. Then they queue the
     /// notifications of their timers, or take their default actions at once (see
-    /// [`SignalControl::expire_posix_timers`]): a stop signal stops the process, unless a pending
-    /// `SIGKILL` has to terminate it.
+    /// [`SignalControl::expire_posix_timers`]): a stop signal stops the process, unless the process
+    /// has to die (see [`ProcessState::set_stopped`]).
     pub(crate) fn expire_posix_timers(&mut self, now: &TimerNow) {
         let generated: SigSet = self.state_mut().signals().timers().due_signals(now);
         let continued: SigSet = generated & ((1u64 << (SIGCONT - 1)) | (1u64 << (SIGKILL - 1)));
@@ -385,9 +385,7 @@ impl ProcessRefMut<'_> {
             .signals_mut()
             .expire_posix_timers(now, kept);
         self.apply_job_control(generated & !continued);
-        let killed: bool = (self.state_mut().signals().pending() & (1u64 << (SIGKILL - 1))) != 0;
-        if stops != 0 && !killed {
-            self.state_mut().set_stopped(true);
+        if stops != 0 && self.state_mut().set_stopped(true) {
             let pid: ProcessIdentifier = self.state_mut().pid();
             trace!("stopped by timer signal (pid={pid:?}, signals={stops:#x})");
         }
@@ -547,6 +545,9 @@ pub struct ProcessState {
     /// the scheduler — none of its threads run — until it is continued, modelling the POSIX
     /// *stopped* state without a dedicated scheduling list.
     stopped: bool,
+    /// Whether the process is terminating: the kernel terminated it, or one of its threads exited
+    /// it, and its remaining threads only run to finish its exit. It is never cleared.
+    terminating: bool,
     /// CPU time charged to all threads of the process, including terminated ones, in nanoseconds.
     cpu_time_ns: u64,
     /// CPU time of the terminated children that the process waited for, including that of the
@@ -578,6 +579,7 @@ impl ProcessState {
             pending_exit_status: None,
             signals: SignalControl::default(),
             stopped: false,
+            terminating: false,
             cpu_time_ns: 0,
             children_cpu_time_ns: 0,
         }
@@ -834,12 +836,34 @@ impl ProcessState {
     /// `SIGCONT`) makes the process schedulable again, resuming its threads from where they were
     /// suspended.
     ///
+    /// A process that has to die does not stop, as it must run to finish its exit: one that is
+    /// terminating (see [`Self::set_terminating`]), or that a pending `SIGKILL` terminates once it
+    /// runs.
+    ///
     /// # Parameters
     ///
     /// - `stopped`: `true` to stop the process, `false` to continue it.
     ///
-    pub fn set_stopped(&mut self, stopped: bool) {
-        self.stopped = stopped;
+    /// # Returns
+    ///
+    /// `true` if the process is now stopped, `false` otherwise.
+    ///
+    pub fn set_stopped(&mut self, stopped: bool) -> bool {
+        let killed: bool = (self.signals.pending() & (1u64 << (SIGKILL - 1))) != 0;
+        self.stopped = stopped && !self.terminating && !killed;
+        self.stopped
+    }
+
+    ///
+    /// # Description
+    ///
+    /// Marks the process as terminating, and continues it if it is stopped. From then on, its
+    /// remaining threads only run to finish its exit, so stop signals no longer stop it (see
+    /// [`Self::set_stopped`]).
+    ///
+    pub fn set_terminating(&mut self) {
+        self.terminating = true;
+        self.stopped = false;
     }
 
     ///

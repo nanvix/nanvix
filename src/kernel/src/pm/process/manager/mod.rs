@@ -1280,7 +1280,8 @@ impl ProcessManager {
     /// and a candidate thread is woken so that delivery is evaluated at its return-to-user
     /// checkpoint. Any other blockable signal, even an ignored one, stays pending while every live
     /// thread blocks it, and takes its action once a thread permits delivery. A thread that waits
-    /// for the signal in `sigtimedwait()` is woken instead, to take it, whatever its action.
+    /// for the signal in `sigtimedwait()` is woken instead, to take it, whatever its action. A stop
+    /// signal is discarded if the process is already terminating, so that it finishes its exit.
     ///
     /// A process that signals itself is reported as the sender of the signal (`SI_USER`). A
     /// privileged process that signals another one posts the signal without information: the
@@ -1621,6 +1622,9 @@ impl ProcessManager {
     /// threads keep their underlying state, so a later `SIGCONT` resumes them from where they were.
     /// The posting path has already discarded pending `SIGCONT` instances at generation.
     ///
+    /// A process that has to die does not stop, so that it finishes its exit: the signal is then
+    /// discarded (see [`ProcessState::set_stopped`]).
+    ///
     /// The target is never the running process here, unless the kernel signals it on behalf of the
     /// host within one of its kernel calls: cross-process posting is otherwise relayed through the
     /// process-manager daemon (which is the running process during the kernel call). A process
@@ -1642,8 +1646,11 @@ impl ProcessManager {
             return Err(Error::new(ErrorCode::InvalidArgument, reason));
         }
         let mut process: ProcessRefMut = self.find_process_mut(pid)?;
-        process.state_mut().set_stopped(true);
-        trace!("stopped process (pid={pid:?})");
+        if process.state_mut().set_stopped(true) {
+            trace!("stopped process (pid={pid:?})");
+        } else {
+            trace!("discarded stop signal of a dying process (pid={pid:?})");
+        }
         Ok(())
     }
 
@@ -2896,6 +2903,10 @@ impl ProcessManager {
         // threads that would otherwise block forever.
         self.cleanup_rendezvous(running_process.state().pid(), "do_exit");
 
+        // As in `terminate()`, the blocked threads of the process have yet to run to complete its
+        // exit, so no stop signal may stop it from now on.
+        running_process.state_mut().set_terminating();
+
         // Terminate the calling thread.
         let previous_context: *mut ContextInformation =
             match running_process.exit(status, &mut |pending| {
@@ -3063,7 +3074,8 @@ impl ProcessManager {
     ///
     /// # Description
     ///
-    /// Terminates a non-running process and marks its remaining threads for termination.
+    /// Terminates a non-running process and marks its remaining threads for termination. From then
+    /// on, stop signals no longer stop the process.
     ///
     /// # Parameters
     ///
@@ -3103,11 +3115,11 @@ impl ProcessManager {
         // counterpart threads that would otherwise block forever.
         self.cleanup_rendezvous(pid, "terminate");
 
-        // Clear any job-control stopped flag so the doomed process is schedulable again and can run
-        // its own termination; a stopped process is otherwise skipped by the scheduler and could
-        // never complete its exit. The flag is harmless to clear when it was not set.
+        // Mark the doomed process as terminating, which also continues it, so that it can run its
+        // own termination: the scheduler skips a process that is stopped, now or by a later
+        // signal, which could then never complete its exit.
         if let Ok(mut process) = self.find_process_mut(pid) {
-            process.state_mut().set_stopped(false);
+            process.state_mut().set_terminating();
         }
 
         // Check if target process is ready.

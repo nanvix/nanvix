@@ -344,9 +344,8 @@ fn start_failure(read_end: c_int) -> Result<Option<i32>, Error> {
 /// Lets `child` run its program, before any signal, unless a `SIGKILL` came first, the only signal
 /// that it then gets, and waits for it to exit, sending it the signals that the host asks for, but
 /// only `SIGKILL` once a `SIGKILL` reached it, which each later `CANCEL(SIGKILL)` repeats, as does
-/// each pass after `SHUTDOWN`: a stop that another process sends a killed process before it ran
-/// again keeps it from finishing its exit, until a `SIGKILL` or a `SIGCONT` reaches it. Returns the
-/// status of `child` with the last signal that may have ended it.
+/// each pass after `SHUTDOWN`. Returns the status of `child` with the last signal that may have
+/// ended it.
 fn supervise(child: ProcessIdentifier, unblocked: SigSet) -> Result<(i32, Option<c_int>), Error> {
     let (mut delivered, mut held): (Option<c_int>, bool) = (None, true);
     loop {
