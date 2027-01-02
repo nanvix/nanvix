@@ -576,6 +576,7 @@ functions = [
     "getgroups",
     "gethostid",
     "getlogin_r",
+    "ttyname",
     "ttyname_r",
     "getpagesize",
 ]
