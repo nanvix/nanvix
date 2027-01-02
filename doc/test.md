@@ -356,6 +356,10 @@ thread blocks stays pending once it is generated, even if it is ignored, until a
 an ignored `SIGALRM` too, whether its alarm expires at a scheduling point or as `alarm()` replaces
 or cancels it. A pending `SIGCONT` is discarded once deliverable, except for its instance pending
 against a thread that still blocks it.
+They check that stop signals do not keep a process that is terminating from finishing its exit,
+whether a fatal signal terminated it, in any state, or one of its threads exited it, and whether
+`kill()`, `sigqueue()` or a timer posts them, nor stop a process that a pending `SIGKILL` of a timer
+terminates.
 They also check that a thread waiting in `sigtimedwait()` takes the lowest-numbered pending signal
 of its set, the instance pending against the thread before the one pending against its process, with
 the value of the timer for the notification of a timer, and that a signal of its set that `kill()`,

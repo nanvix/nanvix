@@ -2841,6 +2841,181 @@ fn test_default_job_control_timers_keep_sleepers() -> bool {
     true
 }
 
+/// What posts a stop signal to a process.
+#[derive(Clone, Copy, Debug)]
+enum StopSource {
+    /// `kill()`, which posts `SIGSTOP`.
+    Kill,
+    /// `sigqueue()`, which posts `SIGTSTP` as the process-manager daemon does to relay a `kill()`.
+    Sigqueue,
+    /// An expired timer of the process, which posts `SIGTSTP` at the next scheduling point.
+    Timer,
+}
+
+/// Has `source` post a stop signal to `target`, on behalf of the running process.
+fn post_stop(manager: &mut ProcessManager, target: ProcessIdentifier, source: StopSource) -> bool {
+    let sender: ProcessIdentifier = manager.get_pid();
+    let posted: Result<KillOutcome, Error> = match source {
+        StopSource::Kill => manager.kill(sender, target, SIGSTOP),
+        StopSource::Sigqueue => {
+            let request: SigQueueRequest = SigQueueRequest {
+                signo: SIGTSTP as u32,
+                ..sigqueue_request(target, sender, SI_USER, 0)
+            };
+            manager.sigqueue(sender, &request)
+        },
+        StopSource::Timer => {
+            return manager.find_process_mut(target).is_ok_and(|mut process| {
+                arm_expired_timers(process.state_mut().signals_mut(), &[SIGTSTP]).is_some()
+            });
+        },
+    };
+    matches!(posted, Ok(KillOutcome::Done))
+}
+
+///
+/// # Description
+///
+/// Creates a local process manager with a process that is terminating, and whose blocked threads
+/// have yet to run to finish its exit. It is the process of [`sleeping_sibling_manager`]: one of
+/// its threads exits it if it runs, or else another process terminates it with `SIGTERM`. Until
+/// then, stop signals stop it, and `SIGCONT` continues it.
+///
+/// # Parameters
+///
+/// - `location`: State of the process when its termination starts.
+///
+/// # Returns
+///
+/// The process manager, whose running process may signal the others, and the identifier of the
+/// terminating process, or [`None`] if the fixture could not be prepared.
+///
+fn terminating_process(location: SleeperLocation) -> Option<(ProcessManager, ProcessIdentifier)> {
+    // A process that runs starts as a ready one, so that another one is ready once it exits.
+    let exits: bool = matches!(location, SleeperLocation::Running);
+    let location: SleeperLocation = if exits {
+        SleeperLocation::Ready
+    } else {
+        location
+    };
+    let (mut manager, pid, _) = sleeping_sibling_manager(location, 0, 0)?;
+    let sender: ProcessIdentifier = manager.get_pid();
+    manager
+        .get_running_mut()
+        .state_mut()
+        .set_capability(Capability::ProcessManagement);
+    if exits {
+        manager.schedule();
+        if manager.get_pid() != pid {
+            error!("the scheduler did not run the process that exits");
+            return None;
+        }
+        manager.do_exit(ExitStatus::ok());
+        return Some((manager, pid));
+    }
+    for (signum, stopped) in [
+        (SIGSTOP, true),
+        (SIGCONT, false),
+        (SIGSTOP, true),
+        (SIGTERM, false),
+    ] {
+        let posted: Result<KillOutcome, Error> = manager.kill(sender, pid, signum);
+        let is_stopped: bool = manager.find_process(pid).ok()?.state().is_stopped();
+        if !matches!(posted, Ok(KillOutcome::Done)) || is_stopped != stopped {
+            error!("a signal did not stop or continue a process (signum={signum})");
+            return None;
+        }
+    }
+    Some((manager, pid))
+}
+
+/// Starts the termination of a process (see [`terminating_process`]), and runs the scheduler until
+/// the process finishes its exit, with `source` posting it a stop signal before each scheduling
+/// decision.
+fn finishes_exit(location: SleeperLocation, source: StopSource) -> bool {
+    let Some((mut manager, pid)) = terminating_process(location) else {
+        return false;
+    };
+    // At most two threads are left to run, and the sender may run again before each of them.
+    for _ in 0..8 {
+        if !post_stop(&mut manager, pid, source) {
+            error!("failed to post a stop signal ({location:?}, {source:?})");
+            return false;
+        }
+        manager.schedule();
+        if manager.get_pid() != pid {
+            continue;
+        }
+        // A killed thread exits its process once it runs, as the kernel-call dispatcher does.
+        if manager.interrupt_reason() != Some(InterruptReason::Killed) {
+            error!("a thread of a terminating process was not killed ({location:?}, {source:?})");
+            return false;
+        }
+        manager.do_exit(ErrorCode::Interrupted.into());
+        if manager
+            .zombies
+            .iter()
+            .any(|zombie| zombie.state().pid() == pid)
+        {
+            return true;
+        }
+    }
+    error!("a stop signal kept a terminating process alive ({location:?}, {source:?})");
+    false
+}
+
+/// Verifies that stop signals do not keep a terminating process from finishing its exit, whether a
+/// fatal signal terminated it in any state or one of its threads exited it, and whatever posts the
+/// stop signals.
+fn test_terminating_process_does_not_stop() -> bool {
+    // The scheduler replaces the exception-entry guard of the boot stack, on which the tests run.
+    #[cfg(feature = "exception-stack-guard")]
+    let boot_stack_guard: u32 =
+        crate::mm::kstack::EXCP_STACK_GUARD.load(::core::sync::atomic::Ordering::Acquire);
+    let mut passed: bool = true;
+    for location in [
+        SleeperLocation::Running,
+        SleeperLocation::Ready,
+        SleeperLocation::Suspended,
+        SleeperLocation::Interrupted,
+    ] {
+        for source in [StopSource::Kill, StopSource::Sigqueue, StopSource::Timer] {
+            passed &= finishes_exit(location, source);
+        }
+    }
+    #[cfg(feature = "exception-stack-guard")]
+    crate::mm::kstack::set_active_guard(boot_stack_guard);
+    passed
+}
+
+/// Verifies that stop signals, whether a timer or the host posts them, do not stop a process that a
+/// pending `SIGKILL` of a timer terminates once the process runs.
+fn test_pending_sigkill_prevents_stop() -> bool {
+    let Some((mut manager, pid, _)) = sleeping_sibling_manager(SleeperLocation::Suspended, 0, 0)
+    else {
+        return false;
+    };
+    manager.initial_process = Some(pid);
+    let armed: Option<()> = manager.find_process_mut(pid).ok().and_then(|mut process| {
+        arm_expired_timers(process.state_mut().signals_mut(), &[SIGKILL, SIGTSTP])
+    });
+    manager.check_alarm();
+    let posted: Result<(), Error> = manager.signal_initial_process(SIGSTOP);
+    let Ok(process) = manager.find_process(pid) else {
+        return false;
+    };
+    let pending: SigSet = process.state().signals().pending();
+    let stopped: bool = process.state().is_stopped();
+    if armed.is_none() || posted.is_err() || pending != signal_bit(SIGKILL) || stopped {
+        error!(
+            "a stop signal stopped a process that SIGKILL terminates (posted={posted:?}, \
+             pending={pending:#x}, stopped={stopped})"
+        );
+        return false;
+    }
+    true
+}
+
 /// Verifies that a retained interrupted thread, which cannot run before the ready threads block,
 /// does not keep a timer signal from waking an eligible sleeper.
 fn test_retained_interruption_does_not_hide_timer_recipient() -> bool {
@@ -5003,6 +5178,8 @@ pub(in crate::pm::process) fn test() -> bool {
     passed &= run_test!(test_timer_signals_apply_job_control);
     passed &= run_test!(test_timer_sigcont_precedes_stop_timers);
     passed &= run_test!(test_default_job_control_timers_keep_sleepers);
+    passed &= run_test!(test_terminating_process_does_not_stop);
+    passed &= run_test!(test_pending_sigkill_prevents_stop);
     passed &= run_test!(test_retained_interruption_does_not_hide_timer_recipient);
     passed &= run_test!(test_with_timers_expires_timers);
     passed &= run_test!(test_thread_timer_wakes_waiter);
