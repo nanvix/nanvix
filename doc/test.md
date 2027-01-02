@@ -459,6 +459,10 @@ parent and the child of `fork()`, each write back only the bytes that they chang
 writes back through an internal descriptor of the C library, close-on-exec, which `dup2()` cannot
 target, and which it releases once it is unmapped, while `dup2()` onto the descriptor from which it
 took its duplicate before, and `dup()`, which returns the lowest free one, leave it alone.
+The suite also has a thread block in `read()` or `write()` on a pipe until the descriptor of the
+call is closed, or replaced with `dup2()` or `dup3()`. The call must then end at once, with `EBADF`,
+or with the count of the bytes that a write wrote before it blocked, and a read whose descriptor the
+handler of a signal closes must not hold up that of a child while the handler runs.
 The `posix/test-c-execvp` suite also checks that the changes that a child makes to a shared mapping
 of a file, and does not synchronize, reach the file when it replaces its image, before the new
 program is read: a child that breaks the ELF magic of `/bin/prog`, and restores it through such a

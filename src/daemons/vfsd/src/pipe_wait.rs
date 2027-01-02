@@ -10,8 +10,10 @@
 //! caller from [`super::handler::pipe`].
 //!
 //! State is keyed by the pipe's stable identity (`pipe_id`), which never recycles, so a stale
-//! wakeup can never target the wrong pipe. Only IPC identity lives here; the buffer bytes live in
-//! the VFS library next to the FD table.
+//! wakeup can never target the wrong pipe. A request names its descriptor by number, though, which
+//! each wakeup resolves again, so the handlers fail the requests on a descriptor as soon as its
+//! process closes or replaces it. Only IPC identity lives here; the buffer bytes live in the VFS
+//! library next to the FD table.
 //!
 //! The table holds at most [`::vfs::parking::PARKED_PER_THREAD_MAX`] readers and writers of a
 //! thread, each under its own request identifier, and refuses others (see [`::vfs::parking`]).
@@ -52,7 +54,7 @@ pub(crate) struct BlockedReader {
     pub fd: i32,
     /// Number of bytes the caller requested.
     pub count: usize,
-    /// Error to report once the caller registers its pull.
+    /// Error that the next wakeup to reach the read reports, if the read failed.
     pub error: Option<ErrorCode>,
 }
 

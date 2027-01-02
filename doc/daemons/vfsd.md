@@ -588,6 +588,17 @@ Reader revival uses a zero-duration push and peeks before consuming pipe bytes. 
 not registered its pull yet, `vfsd` preserves the bytes, sends itself `PipeReadRetry`, and retries
 through the event loop.
 
+A parked request names its descriptor by number, which each wakeup resolves again, so it could reach
+another file once its process closed the descriptor, or replaced it with `dup2` or `dup3`. `vfsd`
+therefore completes the requests that the process parked on the descriptor at once, even if their
+callers run signal handlers: a read, or a write that wrote nothing, fails with `EBADF`, and a write
+that wrote some of its bytes returns their count. POSIX leaves this case unspecified, and Linux lets
+such a request go on. The requests of other processes, and those through other descriptors of the
+pipe, keep waiting in order, and proceed if only a failed one held them up. A descriptor that is
+replaced with a duplicate of it keeps its open file description, so its requests go on, too. Each
+request of a `write()` larger than a page resolves the descriptor, though: if it is replaced between
+two of them, while none is parked, the rest of the bytes still goes to the new file.
+
 When a signal interrupts a parked pipe operation, the client sends `PipeOpCancelRequest`. The
 daemon removes operations matching the kernel-attested PID/TID and request ID, then returns
 `PipeOpCancelResponse`, including the number of write bytes already accepted. It then rebalances
@@ -959,7 +970,7 @@ stateDiagram-v2
     Dispatch --> ConsoleParked: no cooked input
     ConsoleParked --> ReplyReady: input, EOF, or error
     Dispatch --> PipeParked: empty read or full write
-    PipeParked --> ReplyReady: peer progress, EOF, or broken pipe
+    PipeParked --> ReplyReady: peer progress, EOF, broken pipe, or displaced descriptor
     ConsoleParked --> Cancelled: cancel request
     PipeParked --> Cancelled: cancel request
     Assembling --> Dropped: exec, process exit, or thread exit

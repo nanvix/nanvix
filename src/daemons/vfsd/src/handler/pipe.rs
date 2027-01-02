@@ -7,7 +7,8 @@
 //! callers that would block and reviving them from the complementary operation. They mirror the
 //! MINIX VFS `suspend`/`revive` model on vfsd's single-threaded event loop: a parked reader stays
 //! blocked inside its `__kcall_pull`, and a parked writer inside its `__kcall_recv`, until the
-//! counterpart makes progress (or the pipe transitions to EOF/broken).
+//! counterpart makes progress (or the pipe transitions to EOF/broken), or until its process closes
+//! or replaces the descriptor of the request (see [`fail_displaced_requests()`]).
 //!
 //! They serve the reads and the writes of pseudo-terminals too: each pair has two wait channels,
 //! which take the place of the identity of a pipe, one for each of its queues (see `::vfs::pty`).
@@ -22,6 +23,7 @@ use crate::{
         build_error,
         fat32_to_error_code,
     },
+    kcall,
     pending::prepare_read_error,
     pipe_wait::{
         BlockedReader,
@@ -66,9 +68,11 @@ use ::vfs::{
         set_current_process,
         vfs_get_status_flags,
         vfs_pipe_consume,
+        vfs_pipe_id,
         vfs_pipe_peek,
         vfs_pipe_with_flags,
         vfs_pipe_write,
+        vfs_pty_channels,
     },
 };
 
@@ -121,6 +125,15 @@ fn is_nonblocking(fd: i32) -> bool {
     vfs_get_status_flags(fd) & ::sysapi::fcntl::file_status_flags::O_NONBLOCK != 0
 }
 
+/// Returns the wait channels of the descriptor `fd` of the current process, on which its reads and
+/// its writes are suspended, or `None` if it is neither a pipe nor a pseudo-terminal. Both are the
+/// identity of the pipe for a pipe.
+pub(crate) fn wait_channels(fd: i32) -> Option<(u64, u64)> {
+    vfs_pipe_id(fd)
+        .map(|(pipe_id, _)| (pipe_id, pipe_id))
+        .or_else(|| vfs_pty_channels(fd))
+}
+
 /// Outcome of pushing data to a parked reader.
 enum PushOutcome {
     /// The caller received the data.
@@ -137,7 +150,7 @@ fn push_empty(
     tid: ThreadIdentifier,
     request_id: RequestIdentifier,
 ) -> PushOutcome {
-    let result: Result<(), Error> = ::sys::kcall::ipc::__kcall_push_tagged_timed(
+    let result: Result<(), Error> = kcall::ipc::__kcall_push_tagged_timed(
         pid,
         tid,
         &[],
@@ -223,7 +236,7 @@ fn try_serve_reader(
     let read: Result<PipeReadOutcome, Fat32Error> = vfs_pipe_peek(fd, buf);
     match read {
         Ok(PipeReadOutcome::Read(n)) => {
-            let push: Result<(), Error> = ::sys::kcall::ipc::__kcall_push_tagged_timed(
+            let push: Result<(), Error> = kcall::ipc::__kcall_push_tagged_timed(
                 pid,
                 tid,
                 &buf[..n],
@@ -342,7 +355,7 @@ pub(crate) fn handle_pipe_read(
     let source_pid: ProcessIdentifier = response_context.source_pid();
     let source_tid: ThreadIdentifier = response_context.source_tid();
     let request_id: RequestIdentifier = response_context.request_id();
-    // The caller as a parked reader, with the error to report once it registers its pull, if any.
+    // The caller as a parked reader, with the error to report, if any.
     let reader = |error: Option<ErrorCode>| BlockedReader {
         response_context,
         source_tid,
@@ -449,7 +462,7 @@ pub(crate) fn handle_pipe_write(
     let pulled: usize = {
         // SAFETY: single-threaded; the borrow is released at the end of this block.
         let buf: &mut [u8] = unsafe { &mut PIPE_BULK_BUFFER[..cap] };
-        match ::sys::kcall::ipc::__kcall_pull_tagged_timed(
+        match kcall::ipc::__kcall_pull_tagged_timed(
             source_pid,
             source_tid,
             buf,
@@ -565,29 +578,14 @@ fn wake_readers(pipe_id: u64, pipe_wait: &mut PipeWaitTable) -> bool {
     while let Some(reader) = pipe_wait.front_reader(pipe_id) {
         set_current_process(reader.source_pid);
         if let Some(error) = reader.error {
-            match push_empty(
-                reader.source_pid,
-                reader.source_tid,
-                reader.response_context.request_id(),
-            ) {
-                PushOutcome::Delivered => {
-                    pipe_wait.pop_reader(pipe_id);
-                    reader
-                        .response_context
-                        .send(&build_error(reader.source_tid, error));
-                    progress = true;
-                    continue;
-                },
-                PushOutcome::Retry => {
-                    schedule_pipe_read_retry(pipe_id, pipe_wait);
-                    break;
-                },
-                PushOutcome::Failed => {
-                    pipe_wait.pop_reader(pipe_id);
-                    progress = true;
-                    continue;
-                },
+            // The push that releases the caller is deferred, so that a caller that is not in its
+            // pull, such as one that runs a signal handler, holds up none of the readers behind it.
+            pipe_wait.pop_reader(pipe_id);
+            if let Some(response) = prepare_read_error(reader.response_context, error) {
+                reader.response_context.send(&response);
             }
+            progress = true;
+            continue;
         }
         match try_serve_reader(
             reader.source_pid,
@@ -761,8 +759,8 @@ pub(crate) fn wake_all_readers_eof(pipe_id: u64, pipe_wait: &mut PipeWaitTable) 
 
 /// Fails all writers suspended on `pipe_id` with `EPIPE`.
 ///
-/// Invoked when the last read end closes (or its owner exits): every parked writer is answered with
-/// a broken-pipe error.
+/// Invoked when a process exits or replaces its image, and the last read end closes with it: every
+/// parked writer is answered with a broken-pipe error.
 pub(crate) fn fail_all_writers_epipe(pipe_id: u64, pipe_wait: &mut PipeWaitTable) {
     for writer in pipe_wait.drain_writers(pipe_id) {
         writer
@@ -771,14 +769,16 @@ pub(crate) fn fail_all_writers_epipe(pipe_id: u64, pipe_wait: &mut PipeWaitTable
     }
 }
 
-/// Fails the requests that process `pid` suspended on its descriptor `fd` of a pseudo-terminal end,
-/// whose wait channels are `channels`, once `close()` or `dup2()` displaced the descriptor, and
-/// revives the callers suspended on the pair.
+/// Fails the requests that process `pid` suspended on its descriptor `fd`, whose wait channels were
+/// `channels` (see [`wait_channels()`]), once `close()` or `dup2()` displaced the descriptor, and
+/// revives the callers suspended on these channels through other descriptors.
 ///
 /// A revive resolves the descriptor of a suspended request again, so a request that outlived its
 /// descriptor would reach whatever the descriptor refers to next. A displaced reader gets `EBADF`,
 /// and a displaced writer gets the count of the bytes that it wrote, as the last response of the
-/// write, or `EBADF` if it wrote none.
+/// write, or `EBADF` if it wrote none. The other callers keep their order: those queued behind a
+/// displaced one may proceed now, and if the end lost its last descriptor, those of the other end
+/// observe it.
 pub(crate) fn fail_displaced_requests(
     pid: ProcessIdentifier,
     fd: i32,
@@ -801,3 +801,10 @@ pub(crate) fn fail_displaced_requests(
     // The failed readers head their queue, and the requests behind a failed writer may proceed.
     rebalance(read_channel, pipe_wait);
 }
+
+//==================================================================================================
+// Tests
+//==================================================================================================
+
+#[cfg(test)]
+mod tests;

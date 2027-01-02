@@ -75,7 +75,7 @@ impl ResponseContext {
     pub(crate) fn try_send(self, response: &Message) -> Result<(), ::sys::error::Error> {
         let mut response: Message = response.clone();
         self.prepare_response(&mut response);
-        ::sys::kcall::ipc::__kcall_send(&response)
+        crate::kcall::ipc::__kcall_send(&response)
     }
 }
 

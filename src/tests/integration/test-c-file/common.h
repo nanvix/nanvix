@@ -45,6 +45,10 @@ extern void test_pipe2(void);
 // Tests the descriptor flags that dup3() sets, their effect on fork(), and the errors of dup3().
 extern void test_dup3(void);
 
+// Tests that a read or a write that blocks on a pipe ends once its descriptor is closed or
+// replaced, and does not hold up those through other descriptors.
+extern void test_pipe_displaced(void);
+
 // Tests whether we can create and unlink a file.
 extern void test_create_unlink(void);
 
