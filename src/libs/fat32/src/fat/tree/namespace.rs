@@ -8,6 +8,10 @@
 //! loses its entry, but keeps its node and its clusters until its last handle closes it. A rename
 //! moves the entry, and the node of the file follows it, so the file keeps its number, and its open
 //! handles keep reaching it.
+//!
+//! Each of these changes, once it is complete, stamps the directories whose entries it changed as
+//! modified now: both of them if a rename moves an entry to another directory, and none if it gives
+//! an entry the name that it has.
 
 //==================================================================================================
 // Imports
@@ -105,7 +109,8 @@ impl Tree {
         if existing.is_some() {
             return Err(Fat32Error::AlreadyExists);
         }
-        let created: Timestamp = Timestamp::from_unix((self.clock)());
+        let now: i64 = (self.clock)();
+        let created: Timestamp = Timestamp::from_unix(now);
         let mut entry: ShortEntry = ShortEntry {
             name: pick_short_name(name, &taken)?,
             attributes: if directory {
@@ -146,6 +151,8 @@ impl Tree {
         let mut nodes: RefMut<'_, NodeTable> = self.nodes()?;
         let node: NodeIndex = nodes.find_or_insert(offset, &entry);
         nodes.get_mut(node)?.slots = count;
+        drop(nodes);
+        self.stamp_directory(parent, now);
         Ok(node)
     }
 
@@ -189,14 +196,16 @@ impl Tree {
         if let Some(node) = node {
             let mut nodes: RefMut<'_, NodeTable> = self.nodes()?;
             if open {
-                return nodes.relocate(node, None);
+                nodes.relocate(node, None)?;
+            } else {
+                nodes.remove(node)?;
             }
-            nodes.remove(node)?;
         }
-        match first {
-            0 => Ok(()),
-            first => self.volume.free_chain(first),
+        if !open && first != 0 {
+            self.volume.free_chain(first)?;
         }
+        self.stamp_directory(parent, (self.clock)());
+        Ok(())
     }
 
     /// Removes an empty directory, and frees its clusters.
@@ -233,7 +242,9 @@ impl Tree {
                 nodes.remove(index)?;
             }
         }
-        self.volume.free_chain(first)
+        self.volume.free_chain(first)?;
+        self.stamp_directory(parent, (self.clock)());
+        Ok(())
     }
 
     /// Renames a file or directory, which may move to another directory.
@@ -333,6 +344,9 @@ impl Tree {
             dot_dot.set_first_cluster(fat_type, self.parent_cluster(new_parent, target));
             self.volume.image().write(at, &dot_dot.encode())?;
         }
+        let now: i64 = (self.clock)();
+        self.stamp_directory(old_parent, now);
+        self.stamp_directory(new_parent, now);
         Ok(())
     }
 

@@ -475,6 +475,9 @@ It checks, on the RAMFS and on a host mount, that `unlink()` of a file named wit
 and `rename()` of a file from or to a name with one, fail with `ENOTDIR` and leave the files in
 place, while `rename()` of a missing file still fails with `ENOENT`, and a directory still renames
 to a name with a trailing slash.
+It checks, on the RAMFS, that `utimensat()` sets the times of a directory, and that creating,
+renaming, and removing entries then sets the modification times of the directories that hold them,
+both of them for a `rename()` across directories, and of no others, to the current time.
 It also checks that one `read()` returns every byte of a regular file that
 fits in its buffer, from a contiguous, a fragmented, and a read-write descriptor, and that a read
 that fails after it transferred bytes returns them. It also checks that a `read()` returns at once

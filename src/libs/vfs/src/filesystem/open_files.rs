@@ -255,7 +255,8 @@ impl OpenFiles {
     ///
     /// The file moves to a hidden name in the root of its mount, which is removed once the last
     /// handle of the file is closed, see [`OpenFiles::release()`], as POSIX keeps the data of a
-    /// file that is unlinked for the descriptors that still refer to it.
+    /// file that is unlinked for the descriptors that still refer to it. Nobody sees the hidden
+    /// entry, so only the directory that the file leaves looks modified.
     ///
     /// # Parameters
     ///
@@ -268,6 +269,8 @@ impl OpenFiles {
     /// left in place.
     pub(crate) fn unlink(&mut self, fat: &Fat, id: OpenFileId) -> Result<(), Fat32Error> {
         let file: &mut OpenFile = self.files.get_mut(&id).ok_or(Fat32Error::NotFound)?;
+        let root: FatResolvedPath = FatResolvedPath::new(String::new())?;
+        let root_modified: i64 = fat.stat(&root)?.mtime;
         // The hidden entry is reserved first, under a name that no entry has, which skips the names
         // that entries have: no room fails it before any move.
         let mut suffix: u64 = id.0;
@@ -281,12 +284,37 @@ impl OpenFiles {
             }
         };
         fat.unlink(&hidden)?;
-        if let Err(error) = fat.rename(&file.path, &hidden) {
+        let moved: Result<(), Fat32Error> = fat.rename(&file.path, &hidden);
+        if moved.is_err() || file.path.as_str().contains('/') {
+            // The file did not leave the root, which therefore must not look modified.
+            let _ = fat.set_times(&root, None, Some(root_modified));
+        }
+        if let Err(error) = moved {
             file.stale = fat.stat(&file.path).is_err();
             return Err(error);
         }
         file.reopen(fat, hidden);
         file.unlinked = true;
+        Ok(())
+    }
+
+    /// Removes the hidden entry of a file that was unlinked while it was open, see
+    /// [`OpenFiles::unlink()`], once the file is closed. The root does not look modified then
+    /// either.
+    ///
+    /// # Parameters
+    ///
+    /// - `fat`: The filesystem of the mount of the file.
+    /// - `hidden`: The hidden path of the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the removal, in which case the hidden entry stays.
+    pub(crate) fn remove_hidden(fat: &Fat, hidden: &FatResolvedPath) -> Result<(), Fat32Error> {
+        let root: FatResolvedPath = FatResolvedPath::new(String::new())?;
+        let root_modified: i64 = fat.stat(&root)?.mtime;
+        fat.unlink(hidden)?;
+        let _ = fat.set_times(&root, None, Some(root_modified));
         Ok(())
     }
 }

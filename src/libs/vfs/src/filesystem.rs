@@ -510,7 +510,8 @@ pub(crate) fn stat_node(mount_id: MountId, node: FatNode) -> Result<Stat, Fat32E
 
 /// Sets access and/or modification times on a path.
 ///
-/// `None` leaves that timestamp unchanged (POSIX `UTIME_OMIT`).
+/// `None` leaves that timestamp unchanged (POSIX `UTIME_OMIT`). The root of a mount has no
+/// directory entry, so it keeps the times that are set in memory, until it is unmounted.
 ///
 /// # Errors
 ///
@@ -539,11 +540,6 @@ pub(crate) fn set_times(
         let mount = vfs
             .get_mount_by_id(fat_path.mount_id)
             .ok_or(Fat32Error::NotFound)?;
-
-        // Mount root has no writable time entry; nothing to do.
-        if fat_path.path.as_str().is_empty() {
-            return Ok(());
-        }
 
         check_writable(mount)?;
         let fat: &Fat = mount.fat();

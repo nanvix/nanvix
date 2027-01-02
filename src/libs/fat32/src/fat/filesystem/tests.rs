@@ -1359,6 +1359,37 @@ fn set_times_on_directory() {
     assert_eq!((info.mtime, info.atime), (EPOCH_TEST_TIME, day), "times of the directory");
 }
 
+/// Tests that a file that is created and written in an odd second does not report that its status
+/// changed after it was last modified, although FAT keeps odd seconds of creation times only,
+/// whether its path, its node or a handle reports it.
+#[test]
+fn status_changes_with_the_last_modification() {
+    // 2026-08-11T21:02:05Z.
+    const ODD_SECOND: i64 = 1_786_482_125;
+
+    let mut image: Vec<u8> = vec![0u8; IMG_SIZE];
+    format_volume(&mut image).expect("format should succeed");
+    // SAFETY: The image outlives the filesystem.
+    let view: Image = unsafe { Image::new(image.as_mut_ptr(), IMG_SIZE, true) }.expect("image");
+    let volume: Volume = Volume::new(view).expect("volume should be valid");
+    let fat: Fat = Fat {
+        tree: Box::new(Tree::new(volume, || ODD_SECOND)),
+        epoch: Box::new(Epoch::new()),
+    };
+    let path: FatResolvedPath = test_path("file.txt");
+    let mut file: FatFile<'_> = fat
+        .create_new(&path, false, true)
+        .expect("create should succeed");
+    write_all(&mut file, b"data");
+    let node: FatNode = fat.node(&path).expect("node should exist");
+    assert_eq!(fat.tree.stat(node.index).map(|stat| stat.created), Ok(ODD_SECOND));
+
+    for info in [fat.stat(&path), fat.stat_node(node), file.stat()] {
+        let info: FatStat = info.expect("stat should succeed");
+        assert_eq!((info.mtime, info.ctime), (ODD_SECOND - 1, ODD_SECOND - 1));
+    }
+}
+
 /// Tests that the number of a file tells it apart from other files, follows it when it is renamed,
 /// and goes with it when it is removed.
 #[test]

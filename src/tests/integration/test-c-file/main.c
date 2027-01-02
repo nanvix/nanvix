@@ -230,6 +230,7 @@ int main(int argc, const char *argv[])
     test_utimensat(false);
     test_utimensat_now();
     test_utime_preserve_imported_timestamps();
+    test_directory_times(); // requires mkdir(), rename(), utimensat(), unlink() and rmdir().
     if (getenv("NANVIX_TEST_HOSTFS") != NULL) {
         char cwd[PATH_MAX];
         assert(getcwd(cwd, sizeof(cwd)) != NULL);

@@ -251,6 +251,10 @@ extern void test_umask_ramfs(void);
 extern void test_utimensat(bool update_access_time);
 extern void test_utimensat_now(void);
 
+// Tests whether utimensat() sets the times of directories, and whether changing the entries of a
+// directory sets its modification time.
+extern void test_directory_times(void);
+
 // Tests whether we can update file timestamps with `utimes()`.
 extern void test_utimes(void);
 

@@ -53,6 +53,13 @@ use ::core::fmt;
 /// [`FatStat::ino`]. Renaming a file moves its node along with its entry, so the files that are
 /// open keep reading and writing the right file. A file that is removed while it is open keeps its
 /// data until the last of its handles is dropped.
+///
+/// # Times of Directories
+///
+/// Creating, removing and renaming an entry sets the modification time of its directory, and that
+/// of both directories if the entry moves between two. The root directory has no directory entry to
+/// hold its times, so the filesystem keeps them in memory, and they start at the FAT epoch every
+/// time that it is opened.
 pub struct Fat {
     /// Files and directories of the filesystem, on the heap, like the epoch: the files that are
     /// opened from the filesystem borrow both, which stay where they are when the filesystem moves.
@@ -367,7 +374,7 @@ impl Fat {
     /// # Returns
     ///
     /// File metadata, or an error. The root directory has no directory entry, so it reports the
-    /// FAT epoch as its times until they are set.
+    /// FAT epoch as its times until they are set, or its entries change.
     ///
     /// # Errors
     ///
@@ -688,9 +695,9 @@ pub struct FatStat {
     pub is_dir: bool,
     /// Last access time (Unix seconds). FAT stores this date-only.
     pub atime: i64,
-    /// Last modification time (Unix seconds).
+    /// Last modification time (Unix seconds). FAT stores this at a 2-second resolution.
     pub mtime: i64,
-    /// Creation time (Unix seconds).
+    /// Last status change time (Unix seconds). FAT stores none, so this is the same as `mtime`.
     pub ctime: i64,
     /// Number of directory entries that the entry spans: one for its short name, and one for each
     /// 13 characters of its long name, if it has one (0 for the root).
@@ -754,6 +761,10 @@ pub struct FatStats {
 //==================================================================================================
 
 /// Returns the metadata of the file of a node.
+///
+/// FAT keeps no time of the last status change, so the time of the last modification stands for it.
+/// The time of creation does not: it never changes, and as it alone keeps odd seconds, a file that
+/// is created and written in one would report that its status changed after it was modified.
 pub(super) fn fat_stat(tree: &Tree, node: NodeIndex) -> Result<FatStat, Fat32Error> {
     let stat: NodeStat = tree.stat(node)?;
     Ok(FatStat {
@@ -761,7 +772,7 @@ pub(super) fn fat_stat(tree: &Tree, node: NodeIndex) -> Result<FatStat, Fat32Err
         is_dir: stat.is_dir,
         atime: stat.accessed,
         mtime: stat.modified,
-        ctime: stat.created,
+        ctime: stat.modified,
         entries: tree.slots(node)? as usize,
         ino: stat.number,
     })

@@ -218,6 +218,33 @@ impl Tree {
         Ok(())
     }
 
+    /// Stamps a directory whose entries changed as modified.
+    ///
+    /// # Description
+    ///
+    /// The operations that change entries call this last, once the change is complete, so that one
+    /// that fails stamps nothing. From then on the change stands, so this does not report that the
+    /// time could not be written to the entry of the directory, which would make the operation look
+    /// failed: the node of the directory still keeps the time, as that of the root directory, which
+    /// has no entry, always does.
+    ///
+    /// # Parameters
+    ///
+    /// - `directory`: Node of the directory.
+    /// - `now`: Time of the change, in seconds since the Unix epoch.
+    pub(super) fn stamp_directory(&self, directory: NodeIndex, now: i64) {
+        let Ok(mut nodes) = self.nodes() else {
+            return;
+        };
+        let Ok(node) = nodes.get_mut(directory) else {
+            return;
+        };
+        node.entry.modified = modification_time(now);
+        if let Some(location) = node.location {
+            let _ = self.volume.image().write(location, &node.entry.encode());
+        }
+    }
+
     /// Fails with [`Fat32Error::ReadOnly`] if the volume is read-only.
     pub(super) fn check_writable(&self) -> Result<(), Fat32Error> {
         if self.volume.image().is_writable() {
