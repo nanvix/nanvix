@@ -319,7 +319,8 @@ pub(crate) fn resolve_slot(fd: i32, syscall_name: &str) -> Result<i32, Error> {
 }
 
 /// Resolves `fd` for a terminal-control `ioctl` request (`TCGETS`/`TCSETS`/`TIOCGWINSZ`/
-/// `TIOCSWINSZ`) and returns the flat descriptor `vfsd` expects.
+/// `TIOCSWINSZ`, and `TIOCGPTN`/`TIOCSPTLCK` on a pseudo-terminal master) and returns the flat
+/// descriptor `vfsd` expects.
 ///
 /// A descriptor is a terminal when it resolves to a direct console, vfsd terminal, or
 /// pseudo-terminal route. It is returned unchanged because vfsd owns terminal state keyed by the

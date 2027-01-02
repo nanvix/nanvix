@@ -21,6 +21,8 @@
 pub const TCGETS: i32 = 0x5401;
 /// Set the terminal attributes (`struct termios`).
 pub const TCSETS: i32 = 0x5402;
+/// Make the terminal the controlling terminal of the calling process (`int`, by value).
+pub const TIOCSCTTY: i32 = 0x540e;
 /// Get the foreground process group of the terminal (`pid_t`).
 pub const TIOCGPGRP: i32 = 0x540f;
 /// Set the foreground process group of the terminal (`pid_t`).
@@ -31,6 +33,14 @@ pub const TIOCGWINSZ: i32 = 0x5413;
 pub const TIOCSWINSZ: i32 = 0x5414;
 /// Get the number of bytes available to read.
 pub const FIONREAD: i32 = 0x541b;
+/// Get the index of the pseudo-terminal pair of a master (`unsigned int`), which names its slave.
+///
+/// The request number is `_IOR('T', 0x30, unsigned int)`, as on Linux, read as a signed integer.
+pub const TIOCGPTN: i32 = 0x8004_5430_u32 as i32;
+/// Lock (non-zero) or unlock (zero) the slave of the pseudo-terminal pair of a master (`int`).
+///
+/// The request number is `_IOW('T', 0x31, int)`, as on Linux.
+pub const TIOCSPTLCK: i32 = 0x4004_5431;
 
 //==================================================================================================
 // Request Encoding

@@ -245,7 +245,8 @@ pub fn read_chunks(
 pub struct WriteReply {
     /// Number of bytes that the request wrote, at most the requested number.
     pub count: usize,
-    /// Whether a caught signal interrupted the request.
+    /// Whether the request ends the write: a caught signal interrupted it, or the destination
+    /// failed after it wrote `count` bytes.
     pub interrupted: bool,
 }
 
@@ -258,7 +259,9 @@ pub struct WriteReply {
 /// A short reply does not end the write: a destination may cap the bytes that one request writes,
 /// as HostFS and pipes do, and a request may cover only the start of its chunk, as one of
 /// `pwrite()` does, which carries at most the inline payload of a message. The next request starts
-/// at the first byte that was not written. A signal, or a reply that wrote nothing, ends the write.
+/// at the first byte that was not written. A signal, a reply that wrote nothing, or one that the
+/// destination marks as the last (a pseudo-terminal whose request failed after it wrote some bytes)
+/// ends the write.
 /// An error after some bytes were written ends the write with their count, whatever the error,
 /// because those bytes reached the destination: a caller that retried the whole buffer would write
 /// them twice. A persistent error is then reported by the next write.

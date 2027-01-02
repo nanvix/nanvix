@@ -4,8 +4,10 @@
 //! Client-side `ioctl` for terminal-control requests.
 //!
 //! Terminal probes (`TCGETS`/`TCSETS`/`TIOCGWINSZ`/`TIOCSWINSZ`) are routed to the descriptor's
-//! owning backend: when the descriptor resolves to the console backend the request is forwarded to
-//! vfsd, which owns the shared terminal state. Every other request keeps the historical permissive
+//! owning backend: when the descriptor resolves to a terminal the request is forwarded to vfsd,
+//! which owns the terminal state, as are the pseudo-terminal requests `TIOCGPTN` and `TIOCSPTLCK`.
+//! A pseudo-terminal is never a controlling terminal: `TIOCSCTTY` fails on it with `EPERM`, and
+//! `TIOCGPGRP`/`TIOCSPGRP` with `ENOTTY`. Every other request keeps the historical permissive
 //! behavior of returning success without acting, so non-terminal callers are unaffected.
 //!
 //! The `termios`/`winsize` payload does not fit in a single IPC message, so it is transferred out of
@@ -39,14 +41,16 @@ const BULK_PUSH_TIMEOUT: Duration = Duration::from_secs(1);
 ///
 /// Performs a control operation on the device referred to by `fd`.
 ///
-/// Terminal-control requests on a console descriptor are routed to vfsd; every other request
-/// returns `0` without acting.
+/// Terminal-control requests on a terminal descriptor are routed to vfsd, and so are the
+/// pseudo-terminal requests on a master; `TIOCSCTTY` fails on a pseudo-terminal; every other
+/// request returns `0` without acting.
 ///
 /// # Parameters
 ///
 /// - `fd`: File descriptor.
 /// - `request`: The device-dependent request code.
-/// - `arg`: Pointer to the request's argument (for terminal requests, a `termios` or `winsize`).
+/// - `arg`: Pointer to the request's argument (for terminal requests, a `termios` or `winsize`; an
+///   `unsigned int` for `TIOCGPTN` and an `int` for `TIOCSPTLCK`).
 ///
 /// # Returns
 ///
@@ -55,7 +59,8 @@ const BULK_PUSH_TIMEOUT: Duration = Duration::from_secs(1);
 /// # Safety
 ///
 /// For terminal-control requests, `arg` must point to a valid object of the type the request
-/// expects (`struct termios` for `TCGETS`/`TCSETS`, `struct winsize` for `TIOCGWINSZ`/`TIOCSWINSZ`).
+/// expects (`struct termios` for `TCGETS`/`TCSETS`, `struct winsize` for `TIOCGWINSZ`/`TIOCSWINSZ`,
+/// `unsigned int` for `TIOCGPTN`, and `int` for `TIOCSPTLCK`).
 pub unsafe fn ioctl(fd: c_int, request: c_int, arg: *mut c_void) -> Result<c_int, Error> {
     ioctl_vfsd(fd, request, arg)
 }
@@ -68,8 +73,11 @@ fn ioctl_vfsd(fd: c_int, request: c_int, arg: *mut c_void) -> Result<c_int, Erro
             TCGETS,
             TCSETS,
             TIOCGPGRP,
+            TIOCGPTN,
             TIOCGWINSZ,
+            TIOCSCTTY,
             TIOCSPGRP,
+            TIOCSPTLCK,
             TIOCSWINSZ,
         },
         termios::Termios,
@@ -81,10 +89,27 @@ fn ioctl_vfsd(fd: c_int, request: c_int, arg: *mut c_void) -> Result<c_int, Erro
         return ioctl_pgrp(fd, request, arg);
     }
 
+    // The argument of `TIOCSCTTY` is an integer, not a pointer. A pseudo-terminal never becomes a
+    // controlling terminal; on any other descriptor, the request keeps the historical permissive
+    // behavior.
+    if request == TIOCSCTTY {
+        if is_pty(fd)? {
+            ::syslog::debug!(
+                "ioctl(): a pseudo-terminal is never a controlling terminal (fd={fd})"
+            );
+            return Err(Error::new(
+                ErrorCode::OperationNotPermitted,
+                "ioctl: a pseudo-terminal is never a controlling terminal",
+            ));
+        }
+        return Ok(0);
+    }
+
     // Classify the request by payload length.
     let len: usize = match request {
         TCGETS | TCSETS => Termios::SIZE,
         TIOCGWINSZ | TIOCSWINSZ => Winsize::SIZE,
+        TIOCGPTN | TIOCSPTLCK => ::core::mem::size_of::<c_int>(),
         // Not a terminal-control request: keep the historical permissive behavior.
         _ => {
             ::syslog::debug!("ioctl(): unsupported request {request:#x}, ignoring (fd={fd})");
@@ -98,11 +123,12 @@ fn ioctl_vfsd(fd: c_int, request: c_int, arg: *mut c_void) -> Result<c_int, Erro
         return Err(Error::new(ErrorCode::BadAddress, "ioctl: null argument pointer"));
     }
 
-    // Only a console descriptor is a terminal; a non-console fd is ENOTTY, an unknown fd is EBADF.
+    // Only a terminal (the console, a named terminal, or a pseudo-terminal) passes: another fd
+    // is ENOTTY, and an unknown fd is EBADF.
     let tty_fd: i32 = crate::fdtable::resolve_tty(fd, "ioctl")?;
 
     match request {
-        TCGETS | TIOCGWINSZ => tty_pull(tty_fd, request, arg as *mut u8, len),
+        TCGETS | TIOCGWINSZ | TIOCGPTN => tty_pull(tty_fd, request, arg as *mut u8, len),
         TCSETS => {
             let termios: &Termios = unsafe { &*(arg as *const Termios) };
             tty_push(tty_fd, request, &termios.to_bytes())
@@ -111,8 +137,22 @@ fn ioctl_vfsd(fd: c_int, request: c_int, arg: *mut c_void) -> Result<c_int, Erro
             let winsize: &Winsize = unsafe { &*(arg as *const Winsize) };
             tty_push(tty_fd, request, winsize.as_bytes())
         },
+        TIOCSPTLCK => {
+            // Safety: `arg` is non-null and points to an `int` the caller owns.
+            let lock: c_int = unsafe { ::core::ptr::read_unaligned(arg as *const c_int) };
+            tty_push(tty_fd, request, &lock.to_ne_bytes())
+        },
         _ => unreachable!("terminal-control request was classified above"),
     }
+}
+
+/// Returns whether `fd` is the master or the slave of a pseudo-terminal pair.
+fn is_pty(fd: c_int) -> Result<bool, Error> {
+    use crate::fdtable::{
+        resolve_result,
+        Route,
+    };
+    Ok(matches!(resolve_result(fd)?, Some(resolution) if resolution.route == Route::Pty))
 }
 
 /// Answers a foreground-process-group ioctl (`TIOCGPGRP`/`TIOCSPGRP`) on a terminal descriptor by
@@ -134,8 +174,13 @@ fn ioctl_pgrp(fd: c_int, request: c_int, arg: *mut c_void) -> Result<c_int, Erro
         return Err(Error::new(ErrorCode::BadAddress, "ioctl: null argument pointer"));
     }
 
-    // Only a console descriptor is a terminal; a non-console fd is ENOTTY, an unknown fd is EBADF.
+    // Only a terminal (the console, a named terminal, or a pseudo-terminal) passes: another fd
+    // is ENOTTY, and an unknown fd is EBADF.
     let _tty_fd: i32 = crate::fdtable::resolve_tty(fd, "ioctl")?;
+    // A pseudo-terminal is a terminal, but never the controlling terminal of a process.
+    if is_pty(fd)? {
+        return Err(Error::new(ErrorCode::NotTerminal, "ioctl: not a controlling terminal"));
+    }
 
     if request == TIOCGPGRP {
         let pgrp: ProcessIdentifier = ::proc::tcgetpgrp()?;

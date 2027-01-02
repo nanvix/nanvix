@@ -168,6 +168,45 @@ impl PipeWaitTable {
         self.writers.remove(&pipe_id).unwrap_or_default()
     }
 
+    /// Fails the readers of `pipe_id` that `failed` selects: each gets `error` to report, and moves
+    /// to the front of the queue, in order, so that the next wakeup of the pipe answers it before
+    /// any reader that it would serve.
+    pub fn fail_readers(
+        &mut self,
+        pipe_id: u64,
+        failed: impl Fn(&BlockedReader) -> bool,
+        error: ErrorCode,
+    ) {
+        if let Some(queue) = self.readers.get_mut(&pipe_id) {
+            let (mut front, rest): (VecDeque<BlockedReader>, VecDeque<BlockedReader>) =
+                queue.drain(..).partition(|reader| failed(reader));
+            for reader in &mut front {
+                reader.error = Some(error);
+            }
+            front.extend(rest);
+            *queue = front;
+        }
+    }
+
+    /// Removes and returns the writers of `pipe_id` that `taken` selects, in order.
+    pub fn take_writers(
+        &mut self,
+        pipe_id: u64,
+        taken: impl Fn(&BlockedWriter) -> bool,
+    ) -> VecDeque<BlockedWriter> {
+        let Some(queue) = self.writers.get_mut(&pipe_id) else {
+            return VecDeque::new();
+        };
+        let (selected, kept): (VecDeque<BlockedWriter>, VecDeque<BlockedWriter>) =
+            queue.drain(..).partition(|writer| taken(writer));
+        if kept.is_empty() {
+            self.writers.remove(&pipe_id);
+        } else {
+            *queue = kept;
+        }
+        selected
+    }
+
     /// Marks a pipe-read retry as pending.
     ///
     /// Returns `true` when the caller should enqueue a retry event, or `false` if one is already

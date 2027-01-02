@@ -124,6 +124,15 @@ pub(crate) fn handle_close_with_hostfs(
         return Some(response);
     }
 
+    // Pseudo-terminal close: the requests suspended on the descriptor fail, and closing the last
+    // descriptor of an end may hang its pair up, so the callers parked on the pair are revived to
+    // observe it.
+    if let Some(channels) = ::vfs::fd::vfs_pty_channels(fd) {
+        let response: Message = super::short::handle_close(source, msg);
+        super::pipe::fail_displaced_requests(source_pid, fd, channels, pipe_wait);
+        return Some(response);
+    }
+
     if let Some(remote_fd) = ::vfs::fd::vfs_hostfs_remote_fd(fd) {
         // A forked child may share this open file description with its parent. Only forward the
         // close to hostfsd when this is the last descriptor referencing it; otherwise just drop the
@@ -234,14 +243,16 @@ fn close_locally(
 /// per-descriptor flags that the request carries (none for `dup2`), set as its slot is re-pointed,
 /// so the flags of `dup3()` take effect atomically. Unknown flags are rejected with `EINVAL`. The
 /// descriptor previously held by `newfd` is closed with the *same* last-reference accounting as a
-/// real `close`: a displaced pipe end fires its EOF/`EPIPE` wakeup, and a displaced host-backed
-/// last reference has its remote handle closed on hostfsd. That remote close is fire-and-forget —
-/// POSIX specifies that `dup2`'s implicit close ignores errors — so no pending op is registered and
-/// the main loop discards hostfsd's acknowledgement via the `FIRE_AND_FORGET` sentinel.
+/// real `close`: a displaced pipe end fires its EOF/`EPIPE` wakeup, a displaced pseudo-terminal
+/// descriptor fails the requests suspended on it, and a displaced host-backed last reference has
+/// its remote handle closed on hostfsd. That remote close is fire-and-forget — POSIX specifies that
+/// `dup2`'s implicit close ignores errors — so no pending op is registered and the main loop
+/// discards hostfsd's acknowledgement via the `FIRE_AND_FORGET` sentinel.
 ///
 /// Because the remote reclaim never blocks, this returns a response synchronously rather than
 /// deferring like the hostfs-aware close path.
 pub(crate) fn handle_dup2(
+    source_pid: ProcessIdentifier,
     source: ThreadIdentifier,
     msg: SystemCallMessage,
     pipe_wait: &mut PipeWaitTable,
@@ -273,6 +284,7 @@ pub(crate) fn handle_dup2(
         ::vfs::fd::vfs_hostfs_remote_fd(newfd).filter(|_| ::vfs::fd::vfs_hostfs_is_last_ref(newfd));
     let displaced_socket: Option<i32> =
         ::vfs::fd::vfs_socket_remote_fd(newfd).filter(|_| ::vfs::fd::vfs_socket_is_last_ref(newfd));
+    let displaced_pty: Option<(u64, u64)> = ::vfs::fd::vfs_pty_channels(newfd);
 
     // Perform the authoritative table mutation: `newfd` now aliases `oldfd`'s description. This
     // drops the displaced description locally; its external reclaim is performed below.
@@ -287,6 +299,12 @@ pub(crate) fn handle_dup2(
         } else {
             super::pipe::fail_all_writers_epipe(pipe_id, pipe_wait);
         }
+    }
+
+    // A displaced pseudo-terminal descriptor fails the requests suspended on it, and revives the
+    // callers parked on its pair, as closing it would.
+    if let Some(channels) = displaced_pty {
+        super::pipe::fail_displaced_requests(source_pid, newfd, channels, pipe_wait);
     }
 
     // A displaced host-backed last reference must have its remote handle closed so it does not leak.
@@ -331,8 +349,8 @@ pub(crate) fn handle_seek_with_hostfs(
         return Some(super::short::handle_seek(source, msg));
     }
 
-    // A pipe is not seekable: report `ESPIPE` without touching the buffer.
-    if ::vfs::fd::vfs_pipe_id(fd).is_some() {
+    // A pipe or a pseudo-terminal is not seekable: report `ESPIPE` without touching the buffer.
+    if ::vfs::fd::vfs_pipe_id(fd).is_some() || ::vfs::fd::vfs_pty_channels(fd).is_some() {
         return Some(build_error(source, ErrorCode::IllegalSeek));
     }
 
@@ -935,6 +953,18 @@ pub(crate) fn handle_read_with_hostfs(
         );
     }
 
+    // Pseudo-terminal: served by the pipe handler on the channel of the queue that it reads.
+    if let Some((read_channel, _)) = ::vfs::fd::vfs_pty_channels(fd) {
+        return super::pipe::handle_pipe_read(
+            response_context,
+            fd,
+            req.count as usize,
+            false,
+            read_channel,
+            pipe_wait,
+        );
+    }
+
     // Pipe read end: served by the pipe handler (which may park the caller).
     if let Some((pipe_id, is_write)) = ::vfs::fd::vfs_pipe_id(fd) {
         return super::pipe::handle_pipe_read(
@@ -1011,6 +1041,18 @@ pub(crate) fn handle_write_with_hostfs(
 
     if let Ok((_, writable)) = ::vfs::fd::vfs_terminal_access(fd) {
         return super::readwrite::handle_terminal_write(response_context, msg, writable);
+    }
+
+    // Pseudo-terminal: served by the pipe handler on the channel of the queue that it writes.
+    if let Some((_, write_channel)) = ::vfs::fd::vfs_pty_channels(fd) {
+        return super::pipe::handle_pipe_write(
+            response_context,
+            fd,
+            req.count as usize,
+            true,
+            write_channel,
+            pipe_wait,
+        );
     }
 
     // Pipe write end: served by the pipe handler (which may park the caller).

@@ -13,9 +13,12 @@
  * Declares `ioctl()` and the terminal-control requests used by interactive
  * ports. In standalone mode the terminal-attribute and window-size requests
  * (`TCGETS`/`TCSETS`/`TIOCGWINSZ`/`TIOCSWINSZ`) are served by the vfsd console
- * backend, while foreground process-group requests (`TIOCGPGRP`/`TIOCSPGRP`)
- * are served by procd; hosted deployments have no guest terminal device and
- * ignore them.
+ * and pseudo-terminal backends, as are the requests of a pseudo-terminal
+ * master (`TIOCGPTN`/`TIOCSPTLCK`), while foreground process-group requests
+ * (`TIOCGPGRP`/`TIOCSPGRP`) are served by procd; hosted deployments have no
+ * guest terminal device and ignore them. A pseudo-terminal is never a
+ * controlling terminal: `TIOCSCTTY` fails on it with `EPERM`, and the
+ * foreground process-group requests with `ENOTTY`.
  */
 
 #ifdef __cplusplus
@@ -40,11 +43,14 @@ struct winsize {
 
 #define TCGETS 0x5401
 #define TCSETS 0x5402
+#define TIOCSCTTY 0x540e
 #define TIOCGPGRP 0x540f
 #define TIOCSPGRP 0x5410
 #define TIOCGWINSZ 0x5413
 #define TIOCSWINSZ 0x5414
 #define FIONREAD 0x541b
+#define TIOCGPTN 0x80045430
+#define TIOCSPTLCK 0x40045431
 
 /*==================================================================================================
  * Request Encoding

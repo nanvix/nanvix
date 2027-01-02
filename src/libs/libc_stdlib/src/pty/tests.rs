@@ -2,45 +2,22 @@
 // Licensed under the MIT License.
 
 use super::{
-    grantpt,
-    posix_openpt,
-    ptsname,
-    ptsname_r,
-    unlockpt,
-};
-use crate::set_errno;
-use ::core::ptr::null_mut;
-use ::sysapi::{
-    errno::{
-        __errno_location,
-        ENOSYS,
-    },
-    ffi::c_int,
+    slave_name,
+    NAME_CAPACITY,
 };
 
-fn get_errno() -> c_int {
-    unsafe { *__errno_location() }
-}
-
+/// The name of a slave is its prefix followed by the decimal digits of its index, NUL-terminated.
 #[test]
-fn pty_stubs_fail_with_enosys() {
-    set_errno(0);
-    assert_eq!(unsafe { posix_openpt(0) }, -1);
-    assert_eq!(get_errno(), ENOSYS);
-
-    set_errno(0);
-    assert_eq!(unsafe { grantpt(0) }, -1);
-    assert_eq!(get_errno(), ENOSYS);
-
-    set_errno(0);
-    assert_eq!(unsafe { unlockpt(0) }, -1);
-    assert_eq!(get_errno(), ENOSYS);
-
-    set_errno(0);
-    assert!(unsafe { ptsname(0) }.is_null());
-    assert_eq!(get_errno(), ENOSYS);
-
-    set_errno(0);
-    assert_eq!(unsafe { ptsname_r(0, null_mut(), 0) }, ENOSYS);
-    assert_eq!(get_errno(), 0);
+fn slave_names_spell_the_index() {
+    for (index, expected) in [
+        (0, &b"/dev/pts/0"[..]),
+        (7, &b"/dev/pts/7"[..]),
+        (63, &b"/dev/pts/63"[..]),
+        (u32::MAX, &b"/dev/pts/4294967295"[..]),
+    ] {
+        let mut name: [u8; NAME_CAPACITY] = [0xff; NAME_CAPACITY];
+        let len: usize = slave_name(index, &mut name);
+        assert_eq!(&name[..len], expected, "index {index}");
+        assert_eq!(name[len], 0, "the name of index {index} is NUL-terminated");
+    }
 }

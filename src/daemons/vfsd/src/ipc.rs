@@ -230,6 +230,9 @@ fn handle_system_message(
                             handler::pipe::fail_all_writers_epipe(closure.pipe_id, pipe_wait);
                         }
                     }
+                    for channel in reclaim.pty_channels {
+                        handler::pipe::rebalance(channel, pipe_wait);
+                    }
                     for remote_fd in reclaim.orphaned_hostfs_fds {
                         // Fire-and-forget close: the requesting process is gone, so there is no
                         // caller to acknowledge. As in the leak-avoidance path in `complete_open`,
@@ -303,6 +306,9 @@ fn handle_system_message(
                         } else {
                             handler::pipe::fail_all_writers_epipe(closure.pipe_id, pipe_wait);
                         }
+                    }
+                    for channel in reclaim.pty_channels {
+                        handler::pipe::rebalance(channel, pipe_wait);
                     }
                     for remote_fd in reclaim.orphaned_hostfs_fds {
                         // Fire-and-forget close: the descriptor is gone from the exec'd image, so
@@ -512,7 +518,8 @@ pub(crate) fn handle_ipc_message(
             response_context.send(&response);
         },
         SystemCallMessageKind::Dup2Request => {
-            let response: Message = handler::handle_dup2(source_tid, syscall_msg, pipe_wait);
+            let response: Message =
+                handler::handle_dup2(source_pid, source_tid, syscall_msg, pipe_wait);
             response_context.send(&response);
         },
         SystemCallMessageKind::SeekRequest => {
@@ -691,7 +698,7 @@ pub(crate) fn handle_ipc_message(
         //==========================================================================================
         SystemCallMessageKind::TtyControlRequest => {
             if let Some(response) =
-                handler::handle_tty_control(response_context, syscall_msg, console_wait)
+                handler::handle_tty_control(response_context, syscall_msg, console_wait, pipe_wait)
             {
                 response_context.send(&response);
             }
