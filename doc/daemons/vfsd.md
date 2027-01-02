@@ -566,6 +566,11 @@ Nonblocking reads receive `TryAgain` when no cooked data is ready. A revive uses
 push so a client that has not registered its pull cannot stall the event loop. In that race,
 `vfsd` sends itself `ConsoleReadRetry` and tries again after yielding.
 
+`poll` reports the console readable while cooked input or EOF is buffered, and once its input is
+closed. Otherwise, it fetches a raw-input snapshot, as in step 4, and checks again. In
+non-canonical mode with `VMIN` and `VTIME` both zero, a read of an empty console returns 0 at
+once, yet the console does not poll readable, as on Linux.
+
 If a signal interrupts the client's pull, the client sends `ConsoleReadCancelRequest`. `vfsd`
 removes reads for that PID/TID and returns `ConsoleReadCancelResponse`, which the client drains
 before reporting interruption. If it removed a read, `vfsd` first serves the reads that now head the

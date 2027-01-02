@@ -1244,6 +1244,10 @@ pub fn vfs_resolve(fd: c_int) -> Option<(VfsRoute, c_int)> {
 }
 
 /// Returns the events that can complete immediately on `fd` without performing I/O.
+///
+/// A terminal reports no read event for a read that returns at once without a byte or end-of-file,
+/// as one of an empty terminal in raw mode with `VMIN` and `VTIME` zero does (see
+/// [`LineDiscipline::is_readable()`]).
 pub fn vfs_poll(fd: c_int, events: c_short) -> Result<c_short, Fat32Error> {
     const READ_EVENTS: c_short = POLLIN | POLLRDNORM;
     const WRITE_EVENTS: c_short = POLLOUT | POLLWRNORM;
